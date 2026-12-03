@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { createEvent, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import SplashPage from "./SplashPage.tsx";
 
@@ -155,9 +155,94 @@ describe("SplashPage", () => {
 
     fireEvent.dragOver(dropzone, { dataTransfer: { files: [] } });
     expect(dropzone).toHaveAttribute("data-drag-over", "true");
+    // The data attribute is a test hook; confirm it actually corresponds to
+    // the real visual class, not just itself, by checking for the exact
+    // token (not a substring match -- "hover:bg-muted" also contains
+    // "bg-muted" as a substring and would false-positive that check).
+    expect(dropzone.className.split(" ")).toContain("bg-muted");
 
     fireEvent.dragLeave(dropzone, { dataTransfer: { files: [] } });
     expect(dropzone).toHaveAttribute("data-drag-over", "false");
+    expect(dropzone.className.split(" ")).not.toContain("bg-muted");
+  });
+
+  it("keeps the drag-over highlight when dragLeave bubbles from an inner child but the cursor stays in the zone", () => {
+    render(<SplashPage />);
+
+    const dropzone = screen.getByTestId("resume-upload-dropzone");
+    const primaryText = screen.getByText(/click to choose a file, or drag one here/i);
+    const secondaryText = screen.getByText(/pdf, doc, or docx, up to 10mb/i);
+
+    fireEvent.dragOver(dropzone, { dataTransfer: { files: [] } });
+    expect(dropzone).toHaveAttribute("data-drag-over", "true");
+
+    // The drop zone is a <label> with two <span> children. "dragleave"
+    // bubbles, so moving the cursor from one inner span to the other fires
+    // dragleave on the zone's handler even though the pointer never left
+    // the zone -- relatedTarget (the span being moved onto) is still a
+    // descendant of the zone, so the highlight must survive.
+    //
+    // relatedTarget is a readonly property that jsdom's DragEvent
+    // constructor doesn't accept through its init dict (verified: passing
+    // `relatedTarget` to fireEvent.dragLeave's init silently drops it), so
+    // it has to be set directly on the constructed event object instead.
+    const dragLeaveEvent = createEvent.dragLeave(primaryText, { dataTransfer: { files: [] } });
+    Object.defineProperty(dragLeaveEvent, "relatedTarget", { value: secondaryText });
+    fireEvent(primaryText, dragLeaveEvent);
+    expect(dropzone).toHaveAttribute("data-drag-over", "true");
+  });
+
+  it("calls preventDefault on dragOver and drop, the thing that stops a real browser from navigating away to the dropped file", async () => {
+    render(<SplashPage />);
+
+    const dropzone = screen.getByTestId("resume-upload-dropzone");
+    const file = new File(["%PDF-1.4 fake resume bytes"], "resume.pdf", {
+      type: "application/pdf",
+    });
+
+    // fireEvent's shorthand helpers (fireEvent.dragOver / fireEvent.drop)
+    // dispatch unconditionally and don't expose whether the handler called
+    // preventDefault -- they'd pass even against a handler that never
+    // calls it. createEvent builds the event object up front so we can
+    // inspect defaultPrevented on it after dispatch.
+    const dragOverEvent = createEvent.dragOver(dropzone, { dataTransfer: { files: [file] } });
+    fireEvent(dropzone, dragOverEvent);
+    expect(dragOverEvent.defaultPrevented).toBe(true);
+
+    const dropEvent = createEvent.drop(dropzone, { dataTransfer: { files: [file] } });
+    fireEvent(dropzone, dropEvent);
+    expect(dropEvent.defaultPrevented).toBe(true);
+
+    // Let the upload the drop triggered settle before the test ends, so
+    // its state update doesn't land outside of act() on a later test.
+    await waitFor(() => {
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("uses only the first dropped file when multiple files are dropped at once, ignoring the rest", async () => {
+    render(<SplashPage />);
+
+    const first = new File(["first file"], "resume-v1.pdf", { type: "application/pdf" });
+    const second = new File(["second file"], "resume-v2.pdf", { type: "application/pdf" });
+    const dropzone = screen.getByTestId("resume-upload-dropzone");
+
+    fireEvent.drop(dropzone, { dataTransfer: { files: [first, second] } });
+
+    await waitFor(() => {
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    const [, requestInit] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
+    const uploaded = (requestInit.body as FormData).get("resume") as File;
+    expect(uploaded.name).toBe("resume-v1.pdf");
+    expect(uploaded.name).not.toBe("resume-v2.pdf");
+
+    await waitFor(() => {
+      expect(screen.getByTestId("resume-upload-status").textContent).toMatch(
+        /got it — resume-v1\.pdf is in/i,
+      );
+    });
   });
 
   it("has a prominent connect-email CTA that links to the placeholder route", () => {

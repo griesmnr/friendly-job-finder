@@ -75,6 +75,14 @@ export default function SplashPage() {
 
   function handleDragLeave(event: DragEvent<HTMLLabelElement>) {
     event.preventDefault();
+
+    // dragleave bubbles from the label's own child <span>s, so moving the
+    // cursor from the label's padding onto its inner text fires this even
+    // though the pointer never actually left the drop zone. Only clear the
+    // highlight when the cursor's new target is truly outside the zone --
+    // otherwise the highlight flickers on every pixel of internal movement.
+    if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+
     setIsDragOver(false);
   }
 
