@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
-import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
+import { MAGIC_LINK_RATE_LIMIT_MAX, SESSION_COOKIE_NAME } from "../src/auth/config.js";
 import { hashToken } from "../src/auth/tokens.js";
 import { closePool, getPool } from "../src/db/client.js";
 import { createMagicLinkToken, createSession, findUserByEmail } from "../src/db/queries.js";
@@ -429,6 +429,98 @@ describe("POST /auth/magic-link", () => {
 
     expect(response.statusCode).toBe(502);
     expect((response.json() as { error: string }).error).toBe("email_send_failed");
+  });
+});
+
+describe("POST /auth/magic-link rate limiting", () => {
+  /**
+   * Fires one request too many from a single simulated source IP and
+   * returns both the responses and the sender's log, so each test below
+   * can assert on whichever part it cares about.
+   */
+  async function hammer(
+    app: ReturnType<typeof buildApp>,
+    sender: FakeSender,
+    remoteAddress: string,
+    count: number,
+  ) {
+    const responses = [];
+    for (let i = 0; i < count; i++) {
+      responses.push(
+        await app.inject({
+          method: "POST",
+          url: "/auth/magic-link",
+          remoteAddress,
+          payload: { email: "nicole@example.com" },
+        }),
+      );
+    }
+    return { responses, sentCount: sender.sent.length };
+  }
+
+  it("rate-limits rapid repeated requests from the same source instead of emailing every one of them", async () => {
+    const sender = fakeSender();
+    const app = buildApp({ logger: false, emailSender: sender });
+
+    // One more than the configured max, all from the same simulated IP and
+    // in quick succession -- exactly the "automated client hammering the
+    // route" scenario the limiter exists for.
+    const { responses, sentCount } = await hammer(
+      app,
+      sender,
+      "203.0.113.5",
+      MAGIC_LINK_RATE_LIMIT_MAX + 1,
+    );
+
+    const allowed = responses.filter((response) => response.statusCode === 202);
+    const limited = responses.filter((response) => response.statusCode === 429);
+    expect(allowed).toHaveLength(MAGIC_LINK_RATE_LIMIT_MAX);
+    expect(limited).toHaveLength(1);
+
+    // The request that got a 429 never reached the handler: no corresponding
+    // (mocked) email went out for it. A real, unmocked send would have cost
+    // real provider quota -- this is the property the ticket exists for.
+    expect(sentCount).toBe(MAGIC_LINK_RATE_LIMIT_MAX);
+
+    // The 429 body says only "too many requests" -- nothing about IP,
+    // email, or whether an account exists, and no more than the normal 202
+    // already reveals (which is nothing).
+    const limitedBody = limited[0].json() as { error: string; message: string };
+    expect(limitedBody.error).toBe("rate_limited");
+    expect(limitedBody.message).not.toMatch(/exist|account|registered|ip address/i);
+    expect(JSON.stringify(limitedBody)).not.toContain("nicole@example.com");
+    expect(JSON.stringify(limitedBody)).not.toContain("203.0.113.5");
+  });
+
+  it("leaves normal usage -- a few requests under the limit -- unaffected", async () => {
+    const sender = fakeSender();
+    const app = buildApp({ logger: false, emailSender: sender });
+
+    // Comfortably below the limit: one deliberate request plus a couple of
+    // spaced-out retries, the way a real user actually behaves.
+    const under = Math.min(3, MAGIC_LINK_RATE_LIMIT_MAX - 1);
+    const { responses, sentCount } = await hammer(app, sender, "198.51.100.9", under);
+
+    expect(responses.every((response) => response.statusCode === 202)).toBe(true);
+    expect(sentCount).toBe(under);
+  });
+
+  it("tracks the limit per source IP, so one exhausted client does not block another", async () => {
+    const sender = fakeSender();
+    const app = buildApp({ logger: false, emailSender: sender });
+
+    const attacker = await hammer(app, sender, "203.0.113.77", MAGIC_LINK_RATE_LIMIT_MAX + 1);
+    expect(attacker.responses.at(-1)?.statusCode).toBe(429);
+
+    // A different source, right after, is unaffected by the first one's
+    // exhausted bucket.
+    const legitimate = await app.inject({
+      method: "POST",
+      url: "/auth/magic-link",
+      remoteAddress: "198.51.100.42",
+      payload: { email: "someoneelse@example.com" },
+    });
+    expect(legitimate.statusCode).toBe(202);
   });
 });
 
