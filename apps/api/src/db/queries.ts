@@ -366,3 +366,53 @@ export async function getApplicationStatusHistory(applicationId: string): Promis
   );
   return result.rows.map(mapStatusEventRow);
 }
+
+export interface ListApplicationsForUserOptions {
+  limit: number;
+  offset: number;
+}
+
+export interface ApplicationsPage {
+  applications: Application[];
+  /** Total number of applications the user has, independent of this page's limit/offset. */
+  total: number;
+}
+
+/**
+ * One user's applications, newest-created first, for the dashboard list
+ * (GET /applications). Scoped by user_id in the WHERE clause -- not filtered
+ * after the fact -- so this is the one place that has to be right for one
+ * user never to see another's applications.
+ *
+ * `id DESC` is a tiebreaker for rows sharing a created_at (ids are uuids, so
+ * this is not chronological, only a stable total order), the same role
+ * `id ASC` plays in getApplicationStatusHistory's ORDER BY -- without it,
+ * two applications created in the same request could change relative order
+ * between pages as Postgres's plan varies.
+ *
+ * The count query runs unpaginated (ignores limit/offset) so callers can
+ * build "page X of Y" / "N total" without a second round trip later.
+ */
+export async function listApplicationsForUser(
+  userId: string,
+  options: ListApplicationsForUserOptions,
+): Promise<ApplicationsPage> {
+  const [rowsResult, countResult] = await Promise.all([
+    getPool().query<ApplicationRow>(
+      `SELECT id, user_id, company, role, notes, created_at
+       FROM applications
+       WHERE user_id = $1
+       ORDER BY created_at DESC, id DESC
+       LIMIT $2 OFFSET $3`,
+      [userId, options.limit, options.offset],
+    ),
+    getPool().query<{ count: string }>(
+      "SELECT COUNT(*) AS count FROM applications WHERE user_id = $1",
+      [userId],
+    ),
+  ]);
+  return {
+    applications: rowsResult.rows.map(mapApplicationRow),
+    total: Number(countResult.rows[0].count),
+  };
+}

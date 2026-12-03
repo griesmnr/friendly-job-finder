@@ -1,0 +1,345 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { buildApp } from "../src/app.js";
+import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
+import { generateToken, hashToken } from "../src/auth/tokens.js";
+import { closePool, getPool } from "../src/db/client.js";
+import { addStatusEvent, createApplication, createSession, createUser } from "../src/db/queries.js";
+
+// --------------------------------------------------------------------------
+// Runs against a REAL Postgres, migrated with apps/api's migrate:up -- same
+// requirements and reasoning as test/db.test.ts and test/auth.test.ts's
+// headers. See test/db.test.ts for setup steps if these fail to connect.
+// --------------------------------------------------------------------------
+
+const pool = getPool();
+
+beforeAll(async () => {
+  try {
+    await pool.query("SELECT 1 FROM applications LIMIT 0");
+  } catch (err) {
+    const host = process.env.POSTGRES_HOST ?? "localhost";
+    const port = process.env.POSTGRES_PORT ?? "5432";
+    const db = process.env.POSTGRES_DB ?? "(POSTGRES_DB unset)";
+    throw new Error(
+      `applications.test.ts needs a real, migrated Postgres. Checked ${host}:${port}/${db} and got: ${(err as Error).message}. Fix: run "pnpm --filter @friendly-job-finder/api migrate:up" against it -- see test/db.test.ts's header.`,
+    );
+  }
+});
+
+beforeEach(async () => {
+  await pool.query(
+    "TRUNCATE users, applications, status_events, magic_link_tokens, sessions RESTART IDENTITY CASCADE",
+  );
+});
+
+afterAll(async () => {
+  await closePool();
+});
+
+/**
+ * Establishes a session for a user directly through the query layer,
+ * bypassing the magic-link flow -- these tests are about /applications, not
+ * sign-in (already covered by test/auth.test.ts), so going straight to a
+ * session keeps each test focused on what it's actually checking.
+ */
+async function signInAs(userId: string): Promise<string> {
+  const token = generateToken();
+  await createSession({
+    userId,
+    tokenHash: hashToken(token),
+    expiresAt: new Date(Date.now() + 60_000),
+  });
+  return token;
+}
+
+describe("GET /applications", () => {
+  it("requires authentication: an unauthenticated request gets 401", async () => {
+    const app = buildApp({ logger: false });
+
+    const response = await app.inject({ method: "GET", url: "/applications" });
+
+    expect(response.statusCode).toBe(401);
+    expect((response.json() as { error: string }).error).toBe("unauthenticated");
+  });
+
+  it("rejects a bogus session cookie the same way as no cookie", async () => {
+    const app = buildApp({ logger: false });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: "not-a-real-session-token" },
+    });
+
+    expect(response.statusCode).toBe(401);
+  });
+
+  it("returns an empty list -- not an error, not a 404 -- for a user with no applications", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("empty@example.com");
+    const token = await signInAs(user.id);
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({
+      applications: [],
+      pagination: { limit: 20, offset: 0, total: 0 },
+    });
+  });
+
+  it("returns the user's applications with current status and status history", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("has-apps@example.com");
+    const token = await signInAs(user.id);
+
+    const application = await createApplication({
+      userId: user.id,
+      company: "Acme Corp",
+      role: "Staff Engineer",
+      notes: "Referred by a friend",
+    });
+    await addStatusEvent({
+      applicationId: application.id,
+      status: "applied",
+      source: "manual",
+      detectedAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    await addStatusEvent({
+      applicationId: application.id,
+      status: "interviewing",
+      source: "email",
+      detectedAt: new Date("2026-01-05T00:00:00Z"),
+      rawNote: "Recruiter screen scheduled",
+    });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as {
+      applications: Array<{
+        id: string;
+        company: string;
+        role: string;
+        notes: string | null;
+        currentStatus: string | null;
+        statusHistory: Array<{ status: string; source: string; rawNote: string | null }>;
+      }>;
+      pagination: { limit: number; offset: number; total: number };
+    };
+
+    expect(body.pagination).toEqual({ limit: 20, offset: 0, total: 1 });
+    expect(body.applications).toHaveLength(1);
+    const returned = body.applications[0];
+    expect(returned.id).toBe(application.id);
+    expect(returned.company).toBe("Acme Corp");
+    expect(returned.role).toBe("Staff Engineer");
+    expect(returned.notes).toBe("Referred by a friend");
+    expect(returned.currentStatus).toBe("interviewing");
+    expect(returned.statusHistory.map((event) => event.status)).toEqual([
+      "applied",
+      "interviewing",
+    ]);
+    expect(returned.statusHistory[1].source).toBe("email");
+    expect(returned.statusHistory[1].rawNote).toBe("Recruiter screen scheduled");
+  });
+
+  it("returns null currentStatus and empty history for an application with no status events yet", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("fresh-app@example.com");
+    const token = await signInAs(user.id);
+    await createApplication({ userId: user.id, company: "Beta Inc", role: "PM" });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    const body = response.json() as {
+      applications: Array<{ currentStatus: string | null; statusHistory: unknown[] }>;
+    };
+    expect(body.applications[0].currentStatus).toBeNull();
+    expect(body.applications[0].statusHistory).toEqual([]);
+  });
+
+  it("never returns another user's applications -- cross-user isolation", async () => {
+    const app = buildApp({ logger: false });
+    const userA = await createUser("alice@example.com");
+    const userB = await createUser("bob@example.com");
+    const tokenA = await signInAs(userA.id);
+    const tokenB = await signInAs(userB.id);
+
+    const appA = await createApplication({ userId: userA.id, company: "Alice Co", role: "Eng" });
+    const appB = await createApplication({ userId: userB.id, company: "Bob Co", role: "Sales" });
+    await addStatusEvent({ applicationId: appA.id, status: "applied", source: "manual" });
+    await addStatusEvent({ applicationId: appB.id, status: "offer", source: "manual" });
+
+    const responseA = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: tokenA },
+    });
+    const responseB = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: tokenB },
+    });
+
+    const bodyA = responseA.json() as { applications: Array<{ company: string }> };
+    const bodyB = responseB.json() as { applications: Array<{ company: string }> };
+
+    expect(bodyA.applications).toHaveLength(1);
+    expect(bodyA.applications[0].company).toBe("Alice Co");
+    expect(bodyB.applications).toHaveLength(1);
+    expect(bodyB.applications[0].company).toBe("Bob Co");
+
+    // Neither response contains the other user's data anywhere in its body.
+    expect(JSON.stringify(bodyA)).not.toContain("Bob Co");
+    expect(JSON.stringify(bodyB)).not.toContain("Alice Co");
+  });
+
+  it("only returns the most recent STATUS_HISTORY_LIMIT events but still reports the true currentStatus", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("long-history@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({ userId: user.id, company: "Gamma", role: "QA" });
+
+    const statuses = [
+      "applied",
+      "applied",
+      "applied",
+      "interviewing",
+      "interviewing",
+      "interviewing",
+      "offer",
+    ] as const;
+    const base = new Date("2026-01-01T00:00:00Z");
+    for (let i = 0; i < statuses.length; i++) {
+      await addStatusEvent({
+        applicationId: application.id,
+        status: statuses[i],
+        source: "manual",
+        detectedAt: new Date(base.getTime() + i * 86_400_000),
+      });
+    }
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    const body = response.json() as {
+      applications: Array<{ currentStatus: string; statusHistory: Array<{ status: string }> }>;
+    };
+    expect(body.applications[0].currentStatus).toBe("offer");
+    // Only the last 5 of the 7 events logged.
+    expect(body.applications[0].statusHistory).toHaveLength(5);
+    expect(body.applications[0].statusHistory.map((event) => event.status)).toEqual([
+      "applied",
+      "interviewing",
+      "interviewing",
+      "interviewing",
+      "offer",
+    ]);
+  });
+
+  it("orders applications newest-created first", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("order@example.com");
+    const token = await signInAs(user.id);
+
+    await createApplication({ userId: user.id, company: "First", role: "A" });
+    await createApplication({ userId: user.id, company: "Second", role: "B" });
+    await createApplication({ userId: user.id, company: "Third", role: "C" });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    const body = response.json() as { applications: Array<{ company: string }> };
+    expect(body.applications.map((application) => application.company)).toEqual([
+      "Third",
+      "Second",
+      "First",
+    ]);
+  });
+
+  it("paginates with limit/offset and reports a stable total", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("paged@example.com");
+    const token = await signInAs(user.id);
+
+    for (let i = 0; i < 5; i++) {
+      await createApplication({ userId: user.id, company: `Company ${i}`, role: "Role" });
+    }
+
+    const firstPage = await app.inject({
+      method: "GET",
+      url: "/applications?limit=2&offset=0",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+    const secondPage = await app.inject({
+      method: "GET",
+      url: "/applications?limit=2&offset=2",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    const firstBody = firstPage.json() as {
+      applications: Array<{ company: string }>;
+      pagination: { limit: number; offset: number; total: number };
+    };
+    const secondBody = secondPage.json() as {
+      applications: Array<{ company: string }>;
+      pagination: { limit: number; offset: number; total: number };
+    };
+
+    expect(firstBody.applications).toHaveLength(2);
+    expect(firstBody.pagination).toEqual({ limit: 2, offset: 0, total: 5 });
+    expect(secondBody.applications).toHaveLength(2);
+    expect(secondBody.pagination).toEqual({ limit: 2, offset: 2, total: 5 });
+    // No overlap between the two pages.
+    const firstCompanies = firstBody.applications.map((application) => application.company);
+    const secondCompanies = secondBody.applications.map((application) => application.company);
+    for (const company of secondCompanies) {
+      expect(firstCompanies).not.toContain(company);
+    }
+  });
+
+  it("falls back to the default limit for an invalid or out-of-range limit, and clamps an excessive one", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("bad-params@example.com");
+    const token = await signInAs(user.id);
+    await createApplication({ userId: user.id, company: "Only Co", role: "Role" });
+
+    const invalid = await app.inject({
+      method: "GET",
+      url: "/applications?limit=not-a-number&offset=-5",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+    const excessive = await app.inject({
+      method: "GET",
+      url: "/applications?limit=99999",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(invalid.statusCode).toBe(200);
+    const invalidBody = invalid.json() as { pagination: { limit: number; offset: number } };
+    expect(invalidBody.pagination).toEqual({ limit: 20, offset: 0, total: 1 });
+
+    expect(excessive.statusCode).toBe(200);
+    const excessiveBody = excessive.json() as { pagination: { limit: number } };
+    expect(excessiveBody.pagination.limit).toBe(100);
+  });
+});
