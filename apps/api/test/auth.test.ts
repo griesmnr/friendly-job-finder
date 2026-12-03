@@ -530,8 +530,20 @@ describe("POST /auth/magic-link rate limiting", () => {
     // Nothing protects that scoping from regressing -- a future change to
     // `global: true`, or a global `max`/`timeWindow` added to the plugin's
     // own registration options, would silently start throttling every
-    // route in the app. Firing well more than this route's own limit at an
-    // unrelated route, from the same source, pins that it stays unaffected.
+    // OTHER route registered inside the same app.register(async (instance)
+    // => {...}) wrapper as /auth/magic-link (see app.ts) -- i.e. the rest
+    // of this file's routes: /auth/session, /auth/sign-out, /auth/verify.
+    // It would NOT reach /health, /applications, or /onboarding/resume,
+    // which sit directly on the root app, registered before that wrapper
+    // ever boots, and so are structurally unreachable by the plugin's
+    // onRoute hook regardless of its config (the exact avvio-ordering trap
+    // documented at the registerApplicationRoutes(app) call site).
+    //
+    // GET /auth/session is picked deliberately: it IS inside that wrapper
+    // (so this test actually exercises the plugin's global reach, unlike
+    // asserting on a root route, which would pass unconditionally) and it
+    // needs no setup to call repeatedly -- an unauthenticated request just
+    // answers 401 every time.
     const app = buildApp({ logger: false, emailSender: fakeSender() });
 
     const responses = [];
@@ -539,13 +551,13 @@ describe("POST /auth/magic-link rate limiting", () => {
       responses.push(
         await app.inject({
           method: "GET",
-          url: "/health",
+          url: "/auth/session",
           remoteAddress: "203.0.113.200",
         }),
       );
     }
 
-    expect(responses.every((response) => response.statusCode === 200)).toBe(true);
+    expect(responses.every((response) => response.statusCode === 401)).toBe(true);
     expect(responses.some((response) => response.statusCode === 429)).toBe(false);
   });
 });
