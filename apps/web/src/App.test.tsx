@@ -36,6 +36,12 @@ describe("App", () => {
     expect(screen.queryByText(/here to help you find a job/i)).not.toBeInTheDocument();
   });
 
+  it("renders in dark mode by default (the .dark class is applied to the document root)", () => {
+    render(<App />);
+
+    expect(document.documentElement.classList.contains("dark")).toBe(true);
+  });
+
   it("redirects a signed-out visitor hitting /dashboard directly to the splash page", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 401 })));
     window.history.pushState({}, "", "/dashboard");
