@@ -30,12 +30,28 @@ describe("redactSensitiveQuery", () => {
     expect(redactSensitiveQuery("/x?%74oken=abc")).toBe("/x?%74oken=REDACTED");
   });
 
-  it("covers the other credential-shaped parameter names a future route might use", () => {
-    expect(redactSensitiveQuery("/oauth/callback?code=xyz&state=ok")).toBe(
-      "/oauth/callback?code=REDACTED&state=ok",
+  it("redacts both of the credential-shaped parameters the Google callback actually carries", () => {
+    // This is the live case: GET /auth/google/callback?code=...&state=...
+    // The code is redeemable for a mailbox refresh token until it is spent.
+    expect(redactSensitiveQuery("/auth/google/callback?code=4%2Fxyz&state=abc")).toBe(
+      "/auth/google/callback?code=REDACTED&state=REDACTED",
     );
-    expect(redactSensitiveQuery("/x?access_token=a&refresh_token=b")).toBe(
-      "/x?access_token=REDACTED&refresh_token=REDACTED",
+    // And a Google-side refusal, which carries no credential but must not
+    // lose the diagnostic part of the line.
+    expect(redactSensitiveQuery("/auth/google/callback?error=access_denied&state=abc")).toBe(
+      "/auth/google/callback?error=access_denied&state=REDACTED",
+    );
+  });
+
+  it("covers the other credential-shaped parameter names a future route might use", () => {
+    expect(redactSensitiveQuery("/x?access_token=a&refresh_token=b&id_token=c")).toBe(
+      "/x?access_token=REDACTED&refresh_token=REDACTED&id_token=REDACTED",
+    );
+    expect(redactSensitiveQuery("/x?client_secret=a&code_verifier=b")).toBe(
+      "/x?client_secret=REDACTED&code_verifier=REDACTED",
+    );
+    expect(redactSensitiveQuery("/x?secret=a&password=b&api_key=c&apikey=d")).toBe(
+      "/x?secret=REDACTED&password=REDACTED&api_key=REDACTED&apikey=REDACTED",
     );
   });
 

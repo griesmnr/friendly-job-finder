@@ -28,7 +28,7 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   await pool.query(
-    "TRUNCATE users, applications, status_events, magic_link_tokens, sessions RESTART IDENTITY CASCADE",
+    "TRUNCATE users, applications, status_events, google_oauth_tokens, sessions RESTART IDENTITY CASCADE",
   );
 });
 
@@ -38,7 +38,7 @@ afterAll(async () => {
 
 /**
  * Establishes a session for a user directly through the query layer,
- * bypassing the magic-link flow -- these tests are about /applications, not
+ * bypassing the Google sign-in flow -- these tests are about /applications, not
  * sign-in (already covered by test/auth.test.ts), so going straight to a
  * session keeps each test focused on what it's actually checking.
  */

@@ -1,0 +1,472 @@
+import { createHash } from "node:crypto";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  GMAIL_READONLY_SCOPE,
+  GOOGLE_AUTH_ENDPOINT,
+  GOOGLE_CALLBACK_PATH,
+  GOOGLE_OAUTH_SCOPES,
+  GOOGLE_TOKEN_ENDPOINT,
+  GoogleOAuthNotConfiguredError,
+  buildGoogleRedirectUri,
+  readGoogleOAuthConfig,
+} from "../src/integrations/google/config.js";
+import {
+  GoogleEmailUnverifiedError,
+  GoogleIdentityError,
+  GoogleOAuthError,
+  buildAuthorizationUrl,
+  createPkcePair,
+  createStateValue,
+  exchangeAuthorizationCode,
+  grantedScopes,
+  readIdentityFromTokenEndpointIdToken,
+  revokeGoogleToken,
+} from "../src/integrations/google/oauth.js";
+import {
+  ALL_SCOPES_GRANTED,
+  TEST_CLIENT_ID,
+  TEST_CLIENT_SECRET,
+  makeIdToken,
+  oauthErrorResponse,
+  stubGoogle,
+  tokenResponseBody,
+} from "./helpers/google.js";
+
+// No database and no network. Config functions all take `env`, so nothing
+// here mutates process.env; the two that make HTTP calls run against the
+// stubbed fetch in ./helpers/google.ts.
+
+const CONFIG = {
+  clientId: TEST_CLIENT_ID,
+  clientSecret: TEST_CLIENT_SECRET,
+  redirectUri: `http://localhost:5173/api${GOOGLE_CALLBACK_PATH}`,
+};
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("readGoogleOAuthConfig", () => {
+  it("throws lazily, naming each missing variable, when the client is not configured", () => {
+    expect(() => readGoogleOAuthConfig({})).toThrow(GoogleOAuthNotConfiguredError);
+
+    try {
+      readGoogleOAuthConfig({});
+      expect.unreachable("should have thrown");
+    } catch (err) {
+      const message = (err as Error).message;
+      expect(message).toContain("GOOGLE_CLIENT_ID");
+      expect(message).toContain("GOOGLE_CLIENT_SECRET");
+      // The message has to say where to GET them, not just what is missing.
+      expect(message).toContain("console.cloud.google.com");
+      // And it has to say the exact redirect URI to register, since a
+      // mismatch there fails before the user sees a consent screen.
+      expect(message).toContain(`/api${GOOGLE_CALLBACK_PATH}`);
+    }
+  });
+
+  it("names only the one that is missing", () => {
+    expect(() => readGoogleOAuthConfig({ GOOGLE_CLIENT_ID: "id" })).toThrow(
+      /GOOGLE_CLIENT_SECRET is not set/,
+    );
+    expect(() => readGoogleOAuthConfig({ GOOGLE_CLIENT_SECRET: "secret" })).toThrow(
+      /GOOGLE_CLIENT_ID is not set/,
+    );
+  });
+
+  it("treats a whitespace-only value as unset", () => {
+    expect(() =>
+      readGoogleOAuthConfig({ GOOGLE_CLIENT_ID: "   ", GOOGLE_CLIENT_SECRET: "secret" }),
+    ).toThrow(GoogleOAuthNotConfiguredError);
+  });
+
+  it("returns the credentials and the derived redirect URI when configured", () => {
+    expect(
+      readGoogleOAuthConfig({
+        GOOGLE_CLIENT_ID: TEST_CLIENT_ID,
+        GOOGLE_CLIENT_SECRET: TEST_CLIENT_SECRET,
+      }),
+    ).toEqual(CONFIG);
+  });
+});
+
+describe("buildGoogleRedirectUri", () => {
+  it("defaults to the WEB app's origin plus the /api proxy prefix, not the API's own origin", () => {
+    // The callback's response sets the session cookie; set from the API's
+    // own origin it would be third-party relative to the page and silently
+    // useless.
+    expect(buildGoogleRedirectUri({})).toBe(`http://localhost:5173/api${GOOGLE_CALLBACK_PATH}`);
+    expect(buildGoogleRedirectUri({ WEB_APP_BASE_URL: "https://jobs.example.com/" })).toBe(
+      `https://jobs.example.com/api${GOOGLE_CALLBACK_PATH}`,
+    );
+  });
+
+  it("honours an explicit override verbatim, since Google matches it byte for byte", () => {
+    expect(
+      buildGoogleRedirectUri({ GOOGLE_OAUTH_REDIRECT_URI: "https://app.example.com/oauth/cb" }),
+    ).toBe("https://app.example.com/oauth/cb");
+  });
+
+  it("rejects an override that is not an absolute http(s) URL", () => {
+    expect(() => buildGoogleRedirectUri({ GOOGLE_OAUTH_REDIRECT_URI: "/oauth/cb" })).toThrow(
+      GoogleOAuthNotConfiguredError,
+    );
+    expect(() =>
+      buildGoogleRedirectUri({ GOOGLE_OAUTH_REDIRECT_URI: "javascript:alert(1)" }),
+    ).toThrow(GoogleOAuthNotConfiguredError);
+  });
+});
+
+describe("buildAuthorizationUrl", () => {
+  function params(url: string): URLSearchParams {
+    return new URL(url).searchParams;
+  }
+
+  it("asks for identity AND Gmail read access in one consent screen", () => {
+    // This single assertion is the point of the whole Google-only pivot:
+    // one screen, both grants.
+    const scope = params(
+      buildAuthorizationUrl({ config: CONFIG, state: "s", codeChallenge: "c" }),
+    ).get("scope");
+
+    expect(scope).toBe("openid email profile https://www.googleapis.com/auth/gmail.readonly");
+    expect(scope?.split(" ")).toEqual([...GOOGLE_OAUTH_SCOPES]);
+    expect(scope).toContain(GMAIL_READONLY_SCOPE);
+  });
+
+  it("asks for the narrowest Gmail scope that can read mail, and no write scope", () => {
+    const scope =
+      params(buildAuthorizationUrl({ config: CONFIG, state: "s", codeChallenge: "c" })).get(
+        "scope",
+      ) ?? "";
+
+    // gmail.modify / the full gmail scope would let this app delete
+    // someone's mail. It must never be able to, even by accident.
+    expect(scope).not.toContain("gmail.modify");
+    expect(scope).not.toContain("gmail.send");
+    expect(scope).not.toContain("https://mail.google.com/");
+    expect(scope).not.toMatch(/auth\/gmail(\s|$)/);
+  });
+
+  it("targets Google's authorization endpoint with the documented parameters", () => {
+    const url = buildAuthorizationUrl({
+      config: CONFIG,
+      state: "state-value",
+      codeChallenge: "challenge-value",
+    });
+
+    expect(url.startsWith(`${GOOGLE_AUTH_ENDPOINT}?`)).toBe(true);
+    const query = params(url);
+    expect(query.get("client_id")).toBe(TEST_CLIENT_ID);
+    expect(query.get("redirect_uri")).toBe(CONFIG.redirectUri);
+    expect(query.get("response_type")).toBe("code");
+    expect(query.get("state")).toBe("state-value");
+    expect(query.get("code_challenge")).toBe("challenge-value");
+    expect(query.get("code_challenge_method")).toBe("S256");
+    // Without access_type=offline there is no refresh token, so mailbox
+    // access would die an hour after each sign-in.
+    expect(query.get("access_type")).toBe("offline");
+    // Without prompt=consent Google omits the refresh token on a repeat
+    // authorization.
+    expect(query.get("prompt")).toBe("consent");
+  });
+
+  it("never puts the client secret in the URL the browser is sent to", () => {
+    const url = buildAuthorizationUrl({ config: CONFIG, state: "s", codeChallenge: "c" });
+
+    expect(url).not.toContain(TEST_CLIENT_SECRET);
+    expect(url).not.toContain("client_secret");
+  });
+});
+
+describe("createPkcePair / createStateValue", () => {
+  it("derives the challenge as base64url(SHA-256(verifier)), per RFC 7636 §4.2", () => {
+    const { verifier, challenge } = createPkcePair();
+
+    expect(challenge).toBe(createHash("sha256").update(verifier, "ascii").digest("base64url"));
+  });
+
+  it("produces a verifier in RFC 7636's allowed length and alphabet", () => {
+    const { verifier } = createPkcePair();
+
+    expect(verifier.length).toBeGreaterThanOrEqual(43);
+    expect(verifier.length).toBeLessThanOrEqual(128);
+    expect(verifier).toMatch(/^[A-Za-z0-9\-._~]+$/);
+  });
+
+  it("produces unpredictable, non-repeating values", () => {
+    const states = new Set(Array.from({ length: 50 }, () => createStateValue()));
+    const verifiers = new Set(Array.from({ length: 50 }, () => createPkcePair().verifier));
+
+    expect(states.size).toBe(50);
+    expect(verifiers.size).toBe(50);
+  });
+});
+
+describe("exchangeAuthorizationCode", () => {
+  it("posts the documented form to Google's token endpoint and maps the response", async () => {
+    const stub = stubGoogle();
+
+    const tokens = await exchangeAuthorizationCode({
+      config: CONFIG,
+      code: "4/auth-code",
+      codeVerifier: "verifier-value",
+    });
+
+    expect(stub.tokenCalls).toHaveLength(1);
+    const form = stub.tokenCalls[0];
+    expect(form.get("grant_type")).toBe("authorization_code");
+    expect(form.get("code")).toBe("4/auth-code");
+    expect(form.get("code_verifier")).toBe("verifier-value");
+    expect(form.get("client_id")).toBe(TEST_CLIENT_ID);
+    expect(form.get("client_secret")).toBe(TEST_CLIENT_SECRET);
+    // Must be byte-identical to the authorization request's (RFC 6749 §4.1.3).
+    expect(form.get("redirect_uri")).toBe(CONFIG.redirectUri);
+
+    expect(tokens.accessToken).toBe("ya29.test-access-token-value");
+    expect(tokens.refreshToken).toBe("1//test-refresh-token-value");
+    expect(tokens.expiresInSeconds).toBe(3599);
+    expect(tokens.scope).toBe(ALL_SCOPES_GRANTED);
+    expect(tokens.idToken).not.toBe("");
+    expect(stub.otherCalls).toEqual([]);
+  });
+
+  it("reports a missing refresh token as null rather than inventing one", async () => {
+    stubGoogle({ token: () => new Response(tokenResponseBody({ refresh_token: undefined })) });
+
+    const tokens = await exchangeAuthorizationCode({
+      config: CONFIG,
+      code: "c",
+      codeVerifier: "v",
+    });
+
+    expect(tokens.refreshToken).toBeNull();
+  });
+
+  it("surfaces Google's own error code and description on a rejection", async () => {
+    stubGoogle({
+      token: oauthErrorResponse(400, "invalid_grant", "Code was already redeemed."),
+    });
+
+    await expect(
+      exchangeAuthorizationCode({ config: CONFIG, code: "c", codeVerifier: "v" }),
+    ).rejects.toThrow(GoogleOAuthError);
+    await expect(
+      exchangeAuthorizationCode({ config: CONFIG, code: "c", codeVerifier: "v" }),
+    ).rejects.toThrow(/invalid_grant: Code was already redeemed/);
+  });
+
+  it("never echoes the request or response body into the error it throws", async () => {
+    // The request carries the client secret, the code and the PKCE
+    // verifier; the response can carry tokens. An error message that pastes
+    // either in is how a credential reaches a log file.
+    stubGoogle({
+      token: () =>
+        new Response(
+          JSON.stringify({
+            error: "invalid_client",
+            error_description: "Unauthorized",
+            access_token: "ya29.LEAKED-ACCESS-TOKEN",
+            refresh_token: "1//LEAKED-REFRESH-TOKEN",
+          }),
+          { status: 401 },
+        ),
+    });
+
+    try {
+      await exchangeAuthorizationCode({
+        config: CONFIG,
+        code: "4/SECRET-CODE",
+        codeVerifier: "SECRET-VERIFIER",
+      });
+      expect.unreachable("should have thrown");
+    } catch (err) {
+      const message = (err as Error).message;
+      expect(message).toContain("invalid_client");
+      expect(message).not.toContain("LEAKED-ACCESS-TOKEN");
+      expect(message).not.toContain("LEAKED-REFRESH-TOKEN");
+      expect(message).not.toContain("SECRET-CODE");
+      expect(message).not.toContain("SECRET-VERIFIER");
+      expect(message).not.toContain(TEST_CLIENT_SECRET);
+    }
+  });
+
+  it("fails clearly when Google cannot be reached at all", async () => {
+    vi.stubGlobal("fetch", async () => {
+      throw new Error("getaddrinfo ENOTFOUND oauth2.googleapis.com");
+    });
+
+    await expect(
+      exchangeAuthorizationCode({ config: CONFIG, code: "c", codeVerifier: "v" }),
+    ).rejects.toThrow(GoogleOAuthError);
+    await expect(
+      exchangeAuthorizationCode({ config: CONFIG, code: "c", codeVerifier: "v" }),
+    ).rejects.toThrow(new RegExp(GOOGLE_TOKEN_ENDPOINT.replace(/[/.]/g, "\\$&")));
+  });
+
+  it("rejects a 200 that is not a usable token response", async () => {
+    for (const body of [
+      "",
+      "<html>not json</html>",
+      "[]",
+      JSON.stringify({ token_type: "Bearer" }),
+    ]) {
+      stubGoogle({ token: () => new Response(body, { status: 200 }) });
+      await expect(
+        exchangeAuthorizationCode({ config: CONFIG, code: "c", codeVerifier: "v" }),
+      ).rejects.toThrow(GoogleOAuthError);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("refuses a token response with no id_token, since there is then no verified identity", async () => {
+    stubGoogle({ token: () => new Response(tokenResponseBody({ id_token: undefined })) });
+
+    await expect(
+      exchangeAuthorizationCode({ config: CONFIG, code: "c", codeVerifier: "v" }),
+    ).rejects.toThrow(/no id_token/);
+  });
+});
+
+describe("readIdentityFromTokenEndpointIdToken", () => {
+  it("reads the verified identity out of a well-formed ID token", () => {
+    expect(readIdentityFromTokenEndpointIdToken(makeIdToken(), TEST_CLIENT_ID)).toEqual({
+      subject: "100000000000000000001",
+      email: "nicole@example.com",
+      name: "Nicole Griesmeyer",
+    });
+  });
+
+  it("accepts either spelling of Google's issuer", () => {
+    for (const iss of ["https://accounts.google.com", "accounts.google.com"]) {
+      expect(readIdentityFromTokenEndpointIdToken(makeIdToken({ iss }), TEST_CLIENT_ID).email).toBe(
+        "nicole@example.com",
+      );
+    }
+  });
+
+  it("REFUSES an unverified email address", () => {
+    // The load-bearing check. This app keys accounts on the email address,
+    // so accepting an unverified claim would mean anyone who can type an
+    // address into a Google account could sign in as its owner here.
+    for (const emailVerified of [false, "true", 1, null, undefined]) {
+      expect(() =>
+        readIdentityFromTokenEndpointIdToken(
+          makeIdToken({ email_verified: emailVerified }),
+          TEST_CLIENT_ID,
+        ),
+      ).toThrow(GoogleEmailUnverifiedError);
+    }
+  });
+
+  it("refuses a token minted for a different OAuth client", () => {
+    expect(() =>
+      readIdentityFromTokenEndpointIdToken(
+        makeIdToken({ aud: "999-someone-elses.apps.googleusercontent.com" }),
+        TEST_CLIENT_ID,
+      ),
+    ).toThrow(/different OAuth client/);
+  });
+
+  it("accepts an array aud that contains our client id, per OIDC §3.1.3.7", () => {
+    expect(
+      readIdentityFromTokenEndpointIdToken(
+        makeIdToken({ aud: ["other-client", TEST_CLIENT_ID] }),
+        TEST_CLIENT_ID,
+      ).email,
+    ).toBe("nicole@example.com");
+    expect(() =>
+      readIdentityFromTokenEndpointIdToken(makeIdToken({ aud: ["other-client"] }), TEST_CLIENT_ID),
+    ).toThrow(GoogleIdentityError);
+  });
+
+  it("refuses a token from the wrong issuer", () => {
+    for (const iss of ["https://evil.example.com", "", undefined, 42]) {
+      expect(() =>
+        readIdentityFromTokenEndpointIdToken(makeIdToken({ iss }), TEST_CLIENT_ID),
+      ).toThrow(/accounts\.google\.com/);
+    }
+  });
+
+  it("refuses an expired token, with no clock leeway", () => {
+    const now = new Date();
+    expect(() =>
+      readIdentityFromTokenEndpointIdToken(
+        makeIdToken({ exp: Math.floor(now.getTime() / 1000) - 1 }),
+        TEST_CLIENT_ID,
+        now,
+      ),
+    ).toThrow(/expired/);
+    expect(() =>
+      readIdentityFromTokenEndpointIdToken(makeIdToken({ exp: undefined }), TEST_CLIENT_ID, now),
+    ).toThrow(/exp claim/);
+  });
+
+  it("refuses a token with no sub or no email", () => {
+    expect(() =>
+      readIdentityFromTokenEndpointIdToken(makeIdToken({ sub: undefined }), TEST_CLIENT_ID),
+    ).toThrow(/sub claim/);
+    expect(() =>
+      readIdentityFromTokenEndpointIdToken(makeIdToken({ email: undefined }), TEST_CLIENT_ID),
+    ).toThrow(/no email address/);
+  });
+
+  it("refuses a structurally broken token instead of throwing something unexpected", () => {
+    for (const bogus of [
+      "",
+      "a.b",
+      "not.a.jwt",
+      "a.!!!!.c",
+      `a.${Buffer.from("[]").toString("base64url")}.c`,
+    ]) {
+      expect(() => readIdentityFromTokenEndpointIdToken(bogus, TEST_CLIENT_ID), bogus).toThrow(
+        GoogleIdentityError,
+      );
+    }
+  });
+
+  it("reports a missing name as null rather than an empty string", () => {
+    expect(
+      readIdentityFromTokenEndpointIdToken(makeIdToken({ name: "" }), TEST_CLIENT_ID).name,
+    ).toBeNull();
+    expect(
+      readIdentityFromTokenEndpointIdToken(makeIdToken({ name: undefined }), TEST_CLIENT_ID).name,
+    ).toBeNull();
+  });
+});
+
+describe("grantedScopes", () => {
+  it("splits Google's space-delimited scope string", () => {
+    expect(grantedScopes(ALL_SCOPES_GRANTED)).toEqual([
+      "openid",
+      "email",
+      "profile",
+      GMAIL_READONLY_SCOPE,
+    ]);
+    expect(grantedScopes("")).toEqual([]);
+    expect(grantedScopes("  openid   email  ")).toEqual(["openid", "email"]);
+  });
+});
+
+describe("revokeGoogleToken", () => {
+  it("posts the token to Google's revoke endpoint", async () => {
+    const stub = stubGoogle();
+
+    await expect(revokeGoogleToken("1//refresh")).resolves.toBe(true);
+
+    expect(stub.revokeCalls).toHaveLength(1);
+    expect(stub.revokeCalls[0].get("token")).toBe("1//refresh");
+  });
+
+  it("treats an already-revoked token as success, since that is the desired end state", async () => {
+    stubGoogle({ revoke: oauthErrorResponse(400, "invalid_token") });
+
+    await expect(revokeGoogleToken("1//already-gone")).resolves.toBe(true);
+  });
+
+  it("raises on any other refusal so the caller can report it honestly", async () => {
+    stubGoogle({ revoke: oauthErrorResponse(500, "backend_error") });
+
+    await expect(revokeGoogleToken("1//refresh")).rejects.toThrow(GoogleOAuthError);
+  });
+});
