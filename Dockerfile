@@ -1,4 +1,4 @@
-# Dev container for the AI-assisted job search project.
+# Dev container for the job-application tracker/manager project.
 #
 # A few technical notes on choices made below:
 #
@@ -14,9 +14,10 @@
 #      v0.10.1's Makefile `install` target is just `go generate; go install`,
 #      with no webui/pnpm/Vite step (that lives in a separate `pack-webui`
 #      target that `install` never calls). We still clone and `make install`
-#      below instead, for parity/clarity, not because `go install` is broken
-#      at this tag. If this Dockerfile ever tracks a newer git-bug tag where
-#      the webui build IS back on the `install` path, re-check this comment.
+#      below instead -- a stylistic preference, not because `go install` is
+#      broken at this tag. If this Dockerfile ever tracks a newer git-bug
+#      tag where the webui build IS back on the `install` path, re-check
+#      this comment.
 #   3. Ubuntu 24.04's `apt install nodejs` gives Node 18, which is too old for
 #      current pnpm. Fix: install Node 22 from the NodeSource repository
 #      instead of the Ubuntu package. (This project's own toolchain needs
@@ -34,9 +35,10 @@
 #
 # Claude Code ships in this image so Claude can run as project manager from
 # inside a reproducible container rather than a hand-built one. Installed
-# after the verification RUN below so a broken npm registry fetch for the
-# (occasionally-updated) Claude Code package can't mask a failure in the
-# toolchain steps that came before it.
+# before the verification RUN below, so that RUN's `claude --version` check
+# (alongside node/pnpm/go/git-bug/rtk) catches a broken npm registry fetch
+# for the (occasionally-updated) Claude Code package instead of letting it
+# fail silently later.
 
 FROM ubuntu:24.04
 
@@ -96,7 +98,7 @@ RUN npm install -g pnpm
 # --- git-bug, built from source at a pinned tag ---
 # `go install github.com/git-bug/git-bug@v0.10.1` would also work standalone
 # at this tag -- see the top-of-file note. We still clone and `make install`
-# here for parity/clarity, not because `go install` is broken. GOBIN is
+# here as a matter of style, not because `go install` is broken. GOBIN is
 # pinned to a directory already on PATH so the resulting binary is usable
 # without further PATH changes. The Go module/build cache from this compile
 # is pruned in the same layer so it doesn't bloat the image.
