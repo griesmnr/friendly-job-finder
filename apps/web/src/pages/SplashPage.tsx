@@ -1,5 +1,5 @@
 import { motion } from "framer-motion";
-import { type ChangeEvent, useState } from "react";
+import { type ChangeEvent, type DragEvent, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -28,18 +28,13 @@ const MAX_RESUME_SIZE_BYTES = 10 * 1024 * 1024;
 export default function SplashPage() {
   const [uploadState, setUploadState] = useState<UploadState>("idle");
   const [fileName, setFileName] = useState<string | null>(null);
+  const [isDragOver, setIsDragOver] = useState(false);
 
-  async function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
-    const input = event.target;
-    const file = input.files?.[0];
-    if (!file) return;
-
-    // Browsers only fire "change" when the input's value actually changes,
-    // so re-selecting the exact same file (e.g. retrying after an error)
-    // would otherwise silently do nothing. Clearing it here means the next
-    // pick -- even of the same file -- fires change again.
-    input.value = "";
-
+  // Shared by both the click-to-browse path (handleFileChange, via the
+  // hidden <input>) and the drag-and-drop path (handleDrop) so the
+  // validation/upload behavior -- and the UI states it produces -- can't
+  // drift between the two.
+  async function handleFile(file: File) {
     setFileName(file.name);
 
     if (file.size > MAX_RESUME_SIZE_BYTES) {
@@ -55,6 +50,54 @@ export default function SplashPage() {
     } catch {
       setUploadState("error");
     }
+  }
+
+  async function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
+    const input = event.target;
+    const file = input.files?.[0];
+    if (!file) return;
+
+    // Browsers only fire "change" when the input's value actually changes,
+    // so re-selecting the exact same file (e.g. retrying after an error)
+    // would otherwise silently do nothing. Clearing it here means the next
+    // pick -- even of the same file -- fires change again.
+    input.value = "";
+
+    await handleFile(file);
+  }
+
+  function handleDragOver(event: DragEvent<HTMLLabelElement>) {
+    // Required to allow a drop to register at all, and to stop the
+    // browser's default "navigate to the dropped file" behavior.
+    event.preventDefault();
+    setIsDragOver(true);
+  }
+
+  function handleDragLeave(event: DragEvent<HTMLLabelElement>) {
+    event.preventDefault();
+
+    // dragleave bubbles from the label's own child <span>s, so moving the
+    // cursor from the label's padding onto its inner text fires this even
+    // though the pointer never actually left the drop zone. Only clear the
+    // highlight when the cursor's new target is truly outside the zone --
+    // otherwise the highlight flickers on every pixel of internal movement.
+    if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+
+    setIsDragOver(false);
+  }
+
+  async function handleDrop(event: DragEvent<HTMLLabelElement>) {
+    event.preventDefault();
+    setIsDragOver(false);
+
+    // If multiple files are dropped at once, take only the first and
+    // ignore the rest -- this mirrors the click-to-browse <input> (which
+    // isn't `multiple`) rather than silently uploading several or
+    // requiring extra multi-file UI the product doesn't need yet.
+    const file = event.dataTransfer.files?.[0];
+    if (!file) return;
+
+    await handleFile(file);
   }
 
   return (
@@ -96,7 +139,14 @@ export default function SplashPage() {
             <CardContent className="mt-auto">
               <label
                 htmlFor="resume-upload"
-                className="flex cursor-pointer flex-col items-center justify-center gap-2 rounded-md border-2 border-dashed border-border px-4 py-8 text-center transition-colors hover:border-primary hover:bg-muted"
+                data-testid="resume-upload-dropzone"
+                data-drag-over={isDragOver}
+                onDragOver={handleDragOver}
+                onDragLeave={handleDragLeave}
+                onDrop={handleDrop}
+                className={`flex cursor-pointer flex-col items-center justify-center gap-2 rounded-md border-2 border-dashed px-4 py-8 text-center transition-colors hover:border-primary hover:bg-muted ${
+                  isDragOver ? "border-primary bg-muted" : "border-border"
+                }`}
               >
                 <span className="text-sm font-medium">
                   {fileName ?? "Click to choose a file, or drag one here"}
