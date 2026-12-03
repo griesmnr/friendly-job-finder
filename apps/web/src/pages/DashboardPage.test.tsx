@@ -1,0 +1,227 @@
+import type { ApplicationResponse, ListApplicationsResponse } from "@friendly-job-finder/shared";
+import { render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import DashboardPage from "./DashboardPage.tsx";
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function makeApplication(overrides: Partial<ApplicationResponse>): ApplicationResponse {
+  return {
+    id: "app-1",
+    company: "Acme Co",
+    role: "Senior Widget Engineer",
+    notes: null,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    currentStatus: "applied",
+    statusHistory: [],
+    ...overrides,
+  };
+}
+
+describe("DashboardPage", () => {
+  beforeEach(() => {
+    window.history.pushState({}, "", "/dashboard");
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    window.history.pushState({}, "", "/");
+  });
+
+  it("redirects to the splash page instead of rendering dashboard content when signed out", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValue(
+          jsonResponse({ error: "unauthenticated", message: "Sign in to continue." }, 401),
+        ),
+    );
+    const replaceSpy = vi.spyOn(window.history, "replaceState");
+    const pushSpy = vi.spyOn(window.history, "pushState");
+
+    render(<DashboardPage />);
+
+    await waitFor(() => {
+      expect(window.location.pathname).toBe("/");
+    });
+
+    // Replace, not push -- see router.tsx: an unasked-for redirect must not
+    // leave "/dashboard" as a Back-able history entry.
+    expect(replaceSpy).toHaveBeenCalled();
+    expect(pushSpy).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("application-list")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("dashboard-empty-state")).not.toBeInTheDocument();
+
+    replaceSpy.mockRestore();
+    pushSpy.mockRestore();
+  });
+
+  it("shows a friendly empty state for a user with zero applications", async () => {
+    const body: ListApplicationsResponse = {
+      applications: [],
+      pagination: { limit: 20, offset: 0, total: 0 },
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+    render(<DashboardPage />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("dashboard-empty-state")).toBeInTheDocument();
+    });
+    expect(screen.getByText(/nothing to show yet/i)).toBeInTheDocument();
+    expect(screen.queryByText(/lorem ipsum/i)).not.toBeInTheDocument();
+    // Must not imply the 5-event statusHistory tail is a complete record.
+    expect(screen.queryByText(/full history/i)).not.toBeInTheDocument();
+  });
+
+  it("renders a populated list with visually distinct status indicators", async () => {
+    const body: ListApplicationsResponse = {
+      applications: [
+        makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "applied" }),
+        makeApplication({
+          id: "2",
+          company: "Globex",
+          role: "Designer",
+          currentStatus: "interviewing",
+        }),
+        makeApplication({ id: "3", company: "Initech", role: "PM", currentStatus: "offer" }),
+        makeApplication({
+          id: "4",
+          company: "Umbrella",
+          role: "Analyst",
+          currentStatus: "rejected",
+        }),
+        makeApplication({ id: "5", company: "Hooli", role: "Intern", currentStatus: null }),
+      ],
+      pagination: { limit: 20, offset: 0, total: 5 },
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+    render(<DashboardPage />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("application-list")).toBeInTheDocument();
+    });
+
+    const cards = screen.getAllByTestId("application-card");
+    expect(cards).toHaveLength(5);
+
+    const badges = screen.getAllByTestId("status-badge");
+    expect(badges).toHaveLength(5);
+
+    // Each status (including "no status yet") gets its own class set --
+    // the "visually distinguished by status category" acceptance criterion.
+    const classNames = badges.map((badge) => badge.className);
+    expect(new Set(classNames).size).toBe(classNames.length);
+
+    expect(screen.getByText("Acme")).toBeInTheDocument();
+    expect(screen.getByText("Applied")).toBeInTheDocument();
+    expect(screen.getByText("Interviewing")).toBeInTheDocument();
+    expect(screen.getByText("Offer")).toBeInTheDocument();
+    expect(screen.getByText("Rejected")).toBeInTheDocument();
+    expect(screen.getByText("No status yet")).toBeInTheDocument();
+
+    // When the fetched page already holds every application the user has,
+    // the subtitle must not claim a count it can't back up either way --
+    // but it also has nothing to caveat here, so no "Showing X of Y".
+    expect(screen.getByTestId("dashboard-subtitle").textContent).not.toMatch(/showing \d+ of/i);
+  });
+
+  it("shows a generic error state on a non-401 failure, without redirecting", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 500 })));
+
+    render(<DashboardPage />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("dashboard-error")).toBeInTheDocument();
+    });
+    expect(window.location.pathname).toBe("/dashboard");
+  });
+
+  it("shows a generic error state, without redirecting, when fetch itself rejects (offline/DNS/CORS)", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+
+    render(<DashboardPage />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("dashboard-error")).toBeInTheDocument();
+    });
+    expect(window.location.pathname).toBe("/dashboard");
+  });
+
+  it("shows a generic error state, without redirecting, when the response body is not valid JSON", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response("<html>not json</html>", {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        }),
+      ),
+    );
+
+    render(<DashboardPage />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("dashboard-error")).toBeInTheDocument();
+    });
+    expect(window.location.pathname).toBe("/dashboard");
+  });
+
+  it("does not overclaim completeness when the page is truncated by pagination", async () => {
+    const applications = Array.from({ length: 20 }, (_, i) =>
+      makeApplication({ id: `app-${i}`, company: `Company ${i}`, role: "Engineer" }),
+    );
+    const body: ListApplicationsResponse = {
+      applications,
+      // The real total (57) is far larger than this page's 20 -- the
+      // dashboard must say so, not claim this is "everything you're
+      // tracking".
+      pagination: { limit: 20, offset: 0, total: 57 },
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+    render(<DashboardPage />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("application-list")).toBeInTheDocument();
+    });
+
+    expect(screen.getAllByTestId("application-card")).toHaveLength(20);
+    const subtitle = screen.getByTestId("dashboard-subtitle").textContent ?? "";
+    expect(subtitle).toMatch(/showing 20 of 57/i);
+    expect(subtitle).not.toMatch(/everything/i);
+  });
+
+  it("shows the raw status instead of falsely claiming 'no status yet' for a status this build doesn't recognize", async () => {
+    const body: ListApplicationsResponse = {
+      applications: [
+        makeApplication({
+          id: "1",
+          company: "FutureCo",
+          role: "Engineer",
+          // A status a newer apps/api might start returning before this
+          // page's STATUS_META is updated to know about it.
+          currentStatus: "withdrawn" as unknown as ApplicationResponse["currentStatus"],
+        }),
+      ],
+      pagination: { limit: 20, offset: 0, total: 1 },
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+    render(<DashboardPage />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("application-list")).toBeInTheDocument();
+    });
+
+    expect(screen.getByText("withdrawn")).toBeInTheDocument();
+    expect(screen.queryByText("No status yet")).not.toBeInTheDocument();
+  });
+});
