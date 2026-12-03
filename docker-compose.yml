@@ -1,4 +1,45 @@
 services:
+  # Referenced by `dev`'s POSTGRES_HOST above and started by a plain
+  # `docker compose up -d` (no profile -- unlike `dev`, which needs
+  # --profile dev). Not previously defined in this file even though `dev`
+  # already assumed it existed; added here by the data-model ticket
+  # (d67bfbc), which needed a real Postgres to run migrations against.
+  # RabbitMQ is referenced the same way but intentionally left undefined --
+  # no ticket has needed it yet.
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      # USER/PASSWORD/DB are read directly by this container (see
+      # .env.example) to initialize the database on first boot. HOST/PORT
+      # are deliberately NOT passed through here -- .env.example documents
+      # those as host-side values for code/tools connecting to the
+      # published port below, not something the container itself reads.
+      #
+      # Deliberately no `env_file: - .env` on this service (unlike `dev`
+      # below): that would inject the WHOLE .env file -- ANTHROPIC_API_KEY,
+      # SENDGRID_API_KEY, RESEND_API_KEY, RABBITMQ_DEFAULT_PASS, all of it --
+      # into the Postgres container for no reason. These three vars are the
+      # only ones Postgres's image actually reads, so they're listed
+      # individually instead.
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      # Loopback only, same reasoning as `dev`'s ports above. Published on
+      # the HOST side at POSTGRES_PORT (.env.example's host-side port for
+      # code/tools connecting in -- defaults to 5432 if unset, e.g. when
+      # another local Postgres already owns 5432) but always the
+      # container's native 5432 on the right of the mapping -- that's fixed
+      # by the postgres image itself, not configurable via env.
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER}"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
   dev:
     # Not started by a plain `docker compose up -d` -- only postgres and
     # rabbitmq are (the profiles list on THIS service, not on the others).
@@ -42,3 +83,6 @@ services:
     working_dir: /workspace
     tty: true
     stdin_open: true
+
+volumes:
+  postgres-data:
