@@ -1,28 +1,23 @@
-# Dev container for the AI-assisted job search project.
+# Dev container for the job-application tracker/manager project.
 #
-# Reproduces the environment documented in SETUP_HISTORY.md, in Dockerfile
-# form, fixing the failures recorded there:
+# A few technical notes on choices made below:
 #
-#   1. CA certificates were missing, so `go install` (and anything else doing
-#      TLS) failed with "tls: failed to verify certificate". Fix: install
-#      ca-certificates and run update-ca-certificates BEFORE any step that
-#      talks to the network over HTTPS (go build/install, npm, curl).
-#   2. `go install github.com/.../git-bug@latest` failed when SETUP_HISTORY.md
-#      was recorded, against git-bug's floating master branch. This
-#      Dockerfile instead builds git-bug at the pinned tag v0.10.1 for a
-#      reproducible image -- and at that specific tag, `go install
-#      github.com/git-bug/git-bug@v0.10.1` would in fact work standalone:
-#      go.mod has no `replace` directives, and (unlike master at the time
-#      this was first written) the web UI ships as committed, pre-generated
-#      Go source (webui/packed_assets.go, produced by vfsgen) rather than an
-#      embedded `dist/` directory that has to be built at compile time --
+#   1. CA certificates are installed and activated (update-ca-certificates)
+#      BEFORE any step that talks to the network over HTTPS (go
+#      build/install, npm, curl) -- otherwise `go install` (and anything
+#      else doing TLS) fails with "tls: failed to verify certificate".
+#   2. `go install github.com/git-bug/git-bug@v0.10.1` would in fact work
+#      standalone at this tag: go.mod has no `replace` directives, and the
+#      web UI ships as committed, pre-generated Go source
+#      (webui/packed_assets.go, produced by vfsgen) rather than an embedded
+#      `dist/` directory that has to be built at compile time --
 #      v0.10.1's Makefile `install` target is just `go generate; go install`,
 #      with no webui/pnpm/Vite step (that lives in a separate `pack-webui`
 #      target that `install` never calls). We still clone and `make install`
-#      below, for parity with the exact sequence SETUP_HISTORY.md recorded
-#      and verified working -- not because `go install` is broken at this
-#      tag. If this Dockerfile ever tracks a newer git-bug tag where the
-#      webui build IS back on the `install` path, re-check this comment.
+#      below instead -- a stylistic preference, not because `go install` is
+#      broken at this tag. If this Dockerfile ever tracks a newer git-bug
+#      tag where the webui build IS back on the `install` path, re-check
+#      this comment.
 #   3. Ubuntu 24.04's `apt install nodejs` gives Node 18, which is too old for
 #      current pnpm. Fix: install Node 22 from the NodeSource repository
 #      instead of the Ubuntu package. (This project's own toolchain needs
@@ -38,13 +33,12 @@
 # first) and network access, and can add a few minutes to the first
 # `docker compose build`. This is normal, not a hang.
 #
-# Claude Code ships in this image (added 2026-09-02, ticket 69608fc): the
-# ticket originally scoped this out as "disruptive mid-project", but Nicole
-# is now actively running Claude Code from inside a hand-built container
-# with no reproducible source, which is the exact gap this ticket exists to
-# close. Installed after the verification RUN below so a broken npm registry
-# fetch for the (occasionally-updated) Claude Code package can't mask a
-# failure in the toolchain steps that came before it.
+# Claude Code ships in this image so Claude can run as project manager from
+# inside a reproducible container rather than a hand-built one. Installed
+# before the verification RUN below, so that RUN's `claude --version` check
+# (alongside node/pnpm/go/git-bug/rtk) catches a broken npm registry fetch
+# for the (occasionally-updated) Claude Code package instead of letting it
+# fail silently later.
 
 FROM ubuntu:24.04
 
@@ -59,11 +53,9 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ENV DEBIAN_FRONTEND=noninteractive
 ENV GOTOOLCHAIN=auto
 
-# Nicole's local timezone, not the base image's UTC default (added
-# 2026-09-02, after the running container's bare-UTC clock and Nicole's
-# actual local time drifted 7 hours apart -- an America/Los_Angeles offset
-# from UTC that matched exactly). tzdata ships in Ubuntu 24.04 already;
-# this just points /etc/localtime at it instead of leaving it on UTC.
+# Nicole's local timezone, not the base image's UTC default. tzdata ships
+# in Ubuntu 24.04 already; this just points /etc/localtime at it instead of
+# leaving it on UTC.
 ENV TZ=America/Los_Angeles
 RUN ln -snf "/usr/share/zoneinfo/${TZ}" /etc/localtime \
     && echo "${TZ}" > /etc/timezone
@@ -76,7 +68,7 @@ ENV RTK_VERSION=v0.45.0
 # --- Base tools + CA certificates FIRST ---
 # ca-certificates must be installed and activated before any step below that
 # performs HTTPS (go build/install, npm, curl scripts) or TLS verification
-# fails, per SETUP_HISTORY.md Step 5-6.
+# fails.
 # build-essential: nothing in git-bug v0.10.1's module graph was found to
 # require cgo (checked go.mod directly -- bleve v1.0.14 here is pure Go, and
 # there is no go-faiss dependency at this tag). Kept anyway as cheap
@@ -106,11 +98,10 @@ RUN npm install -g pnpm
 # --- git-bug, built from source at a pinned tag ---
 # `go install github.com/git-bug/git-bug@v0.10.1` would also work standalone
 # at this tag -- see the top-of-file note. We still clone and `make install`
-# here for parity with the exact sequence SETUP_HISTORY.md recorded and
-# verified working, not because `go install` is broken. GOBIN is pinned to a
-# directory already on PATH so the resulting binary is usable without
-# further PATH changes. The Go module/build cache from this compile is
-# pruned in the same layer so it doesn't bloat the image.
+# here as a matter of style, not because `go install` is broken. GOBIN is
+# pinned to a directory already on PATH so the resulting binary is usable
+# without further PATH changes. The Go module/build cache from this compile
+# is pruned in the same layer so it doesn't bloat the image.
 ENV GOBIN=/usr/local/bin
 RUN git clone --branch "${GIT_BUG_VERSION}" --depth 1 \
         https://github.com/git-bug/git-bug.git /tmp/git-bug \
