@@ -30,15 +30,20 @@ const STATUS_META: Record<ApplicationStatus, { label: string; variant: BadgeProp
  * page's auth gate is still GET /applications alone -- a 401 from that
  * exact call means "not signed in" (apps/api's requireSession answers 401
  * uniformly for a missing, malformed, unknown or expired session; see
- * apps/api/src/auth/session.ts), and nothing else redirects. GET
- * /auth/session is now also fetched, in parallel, but only to read the
- * signed-in user's email for the greeting below -- its result is never
- * used to gate or redirect. That keeps the race the original version of
- * this comment warned about (the session lapsing between two sequential
- * calls) from mattering here: if /auth/session happens to fail while
- * /applications still succeeds, the page just renders without a name in
- * the greeting rather than erroring or bouncing the user who, per
- * /applications, is still signed in.
+ * apps/api/src/auth/session.ts), and nothing else redirects.
+ *
+ * GET /auth/session is also fetched now, to read the signed-in user's email
+ * for the greeting below, but deliberately in a SEPARATE effect rather than
+ * alongside /applications in one Promise.all. Those are not the same
+ * thing: Promise.all would keep its gating logic correct (still only
+ * /applications' 401 redirects) but would still make /applications'
+ * already-successful result wait on /auth/session before anything renders
+ * -- a slow or hanging /auth/session would hold the whole page on
+ * "Loading..." for no reason. Two independent effects mean /applications
+ * drives `state` (loading/redirecting/error/loaded) entirely on its own
+ * timing, and /auth/session only ever touches `displayName`, whenever it
+ * happens to resolve -- even after the page has already rendered, even if
+ * it never resolves at all.
  */
 export default function DashboardPage() {
   const [state, setState] = useState<LoadState>("loading");
@@ -49,23 +54,20 @@ export default function DashboardPage() {
   useEffect(() => {
     let cancelled = false;
 
-    async function load() {
-      // Neither listApplications() nor getSession() rejects (see api.ts) --
-      // each reports every failure, network-level included, through its own
-      // discriminated result. This try/catch is a second line of defense in
-      // case that contract is ever broken by a future edit, so a surprise
+    async function loadApplications() {
+      // listApplications() itself never rejects (see api.ts) -- it reports
+      // every failure, network-level included, through the discriminated
+      // result below. This try/catch is a second line of defense in case
+      // that contract is ever broken by a future edit, so a surprise
       // rejection still lands on the error state instead of leaving the
       // page stuck on "Loading..." with an unhandled rejection in the
       // console.
       try {
-        const [applicationsResult, sessionResult] = await Promise.all([
-          listApplications(),
-          getSession(),
-        ]);
+        const result = await listApplications();
         if (cancelled) return;
 
-        if (!applicationsResult.ok) {
-          if (applicationsResult.status === 401) {
+        if (!result.ok) {
+          if (result.status === 401) {
             // Replace, not push -- see router.tsx's module comment on why a
             // redirect the user didn't ask for shouldn't leave "/dashboard"
             // as a Back-able history entry.
@@ -77,26 +79,54 @@ export default function DashboardPage() {
           return;
         }
 
-        setApplications(applicationsResult.data.applications);
-        setPagination(applicationsResult.data.pagination);
-
-        // Defensive about the response shape, not just the ok/fail split:
-        // this is a second origin (and a second test double) from
-        // /applications, and a malformed or unexpected body here should
-        // just mean "no name in the greeting," never an error state for a
-        // user whose applications loaded fine.
-        const email = sessionResult.ok ? sessionResult.data.user?.email : undefined;
-        if (typeof email === "string" && email.length > 0) {
-          setDisplayName(deriveDisplayName(email));
-        }
-
+        setApplications(result.data.applications);
+        setPagination(result.data.pagination);
         setState("loaded");
       } catch {
         if (!cancelled) setState("error");
       }
     }
 
-    load();
+    loadApplications();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadDisplayName() {
+      // getSession() itself never rejects (see api.ts); guarded the same
+      // way as loadApplications() above for the same reason. Any failure
+      // here -- a rejection, a non-ok status, a malformed/unexpected body,
+      // even a literal `null` -- must only ever mean "no name in the
+      // greeting." It must never set `state` to "error": this effect has
+      // nothing to do with whether the page loaded, only with how it
+      // greets whoever is looking at it.
+      try {
+        const result = await getSession();
+        if (cancelled) return;
+
+        // Optional-chained on `.data` itself, not just `.data.user`: a 200
+        // with a literal JSON `null` body is a real response a server can
+        // send, and it parses to a JS `null`, not an object -- `data?.user`
+        // alone still throws on that. ESLint/TS let the mistake through
+        // because the declared type says `data` is always `{ user: ... }`,
+        // but that's a compile-time promise about the shape, not a
+        // runtime guarantee about what actually came back over HTTP.
+        const email = result.ok ? result.data?.user?.email : undefined;
+        if (typeof email === "string" && email.length > 0) {
+          setDisplayName(deriveDisplayName(email));
+        }
+      } catch {
+        // Swallow: see the comment above this function -- this effect
+        // never reports failure as a page-level error.
+      }
+    }
+
+    loadDisplayName();
 
     return () => {
       cancelled = true;

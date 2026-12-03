@@ -254,6 +254,100 @@ describe("DashboardPage", () => {
     expect(screen.queryByTestId("dashboard-error")).not.toBeInTheDocument();
   });
 
+  it("shows the greeting without a name, without erroring the page, when GET /auth/session returns a literal JSON null body", async () => {
+    // A 200 with a `null` body is a real response shape a server can send;
+    // response.json() resolves it to the JS value `null`, not an object.
+    // getSession() returns {ok:true, data:null} in that case -- the bug
+    // this guards is reaching into `.user` on that `null` without an
+    // optional-chain on `.data` itself.
+    const body: ListApplicationsResponse = {
+      applications: [],
+      pagination: { limit: 20, offset: 0, total: 0 },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/auth/session")) {
+          return Promise.resolve(
+            new Response("null", { status: 200, headers: { "content-type": "application/json" } }),
+          );
+        }
+        return Promise.resolve(jsonResponse(body));
+      }),
+    );
+
+    render(<DashboardPage />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("dashboard-greeting")).toBeInTheDocument();
+    });
+
+    const greeting = screen.getByTestId("dashboard-greeting").textContent ?? "";
+    expect(greeting).toMatch(/^good (morning|afternoon|evening)\.$/i);
+    expect(screen.queryByTestId("dashboard-error")).not.toBeInTheDocument();
+  });
+
+  it("renders the already-successful applications list promptly even when GET /auth/session hangs indefinitely", async () => {
+    const applications = [makeApplication({ id: "1", company: "Acme", role: "Engineer" })];
+    const body: ListApplicationsResponse = {
+      applications,
+      pagination: { limit: 20, offset: 0, total: 1 },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/auth/session")) {
+          // Never resolves -- simulates a hung/very slow /auth/session.
+          return new Promise<Response>(() => {});
+        }
+        return Promise.resolve(jsonResponse(body));
+      }),
+    );
+
+    render(<DashboardPage />);
+
+    // A short timeout on purpose: this is the regression this test exists
+    // to catch -- if the applications list were still waiting on the
+    // hung /auth/session call (e.g. a shared Promise.all), this would
+    // still be on "Loading your dashboard..." well past this window.
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("application-list")).toBeInTheDocument();
+      },
+      { timeout: 300 },
+    );
+
+    // The greeting still renders (time-of-day only), just without a name --
+    // /auth/session never got the chance to resolve.
+    const greeting = screen.getByTestId("dashboard-greeting").textContent ?? "";
+    expect(greeting).toMatch(/^good (morning|afternoon|evening)\.$/i);
+  });
+
+  it("redirects a signed-out visitor promptly even when GET /auth/session hangs indefinitely", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/auth/session")) {
+          // Never resolves -- the redirect must not wait on this either.
+          return new Promise<Response>(() => {});
+        }
+        return Promise.resolve(new Response(null, { status: 401 }));
+      }),
+    );
+
+    render(<DashboardPage />);
+
+    await waitFor(
+      () => {
+        expect(window.location.pathname).toBe("/");
+      },
+      { timeout: 300 },
+    );
+  });
+
   it("shows the raw status instead of falsely claiming 'no status yet' for a status this build doesn't recognize", async () => {
     const body: ListApplicationsResponse = {
       applications: [

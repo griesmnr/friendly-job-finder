@@ -25,4 +25,15 @@ describe("deriveDisplayName", () => {
   it("works generically for any user's email, not just a hardcoded one", () => {
     expect(deriveDisplayName("jordan.smith@anycompany.io")).toBe("Jordan Smith");
   });
+
+  it("drops a '+tag' sub-addressing suffix rather than treating it as part of the name", () => {
+    // Deliberate choice: a "+jobs"-style tag is mail-routing metadata, not
+    // part of anyone's name, and is specifically common for this app's own
+    // users (filtering application email into its own folder).
+    expect(deriveDisplayName("nicole+jobs@gmail.com")).toBe("Nicole");
+  });
+
+  it("drops a '+tag' suffix even when the local-part also has a separator", () => {
+    expect(deriveDisplayName("first.last+jobs@example.com")).toBe("First Last");
+  });
 });
