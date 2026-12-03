@@ -11,6 +11,12 @@ export default defineConfig({
   },
   server: {
     port: 5173,
+    // Bind all interfaces, not just the container's loopback -- Docker's
+    // published port (docker-compose.yml's "127.0.0.1:5173:5173" on the
+    // HOST side) forwards to the container's actual network interface, not
+    // its loopback, so a server bound to localhost-only here is reachable
+    // from inside the container but not from the host Mac.
+    host: true,
     proxy: {
       // apps/web (5173) and apps/api (3000) are different origins in dev.
       // Without this, a browser fetch from the splash page to apps/api
