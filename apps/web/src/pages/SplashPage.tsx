@@ -6,12 +6,18 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { uploadResume } from "@/lib/api";
 import { Link } from "@/lib/router";
 
-type UploadState = "idle" | "uploading" | "success" | "error";
+type UploadState = "idle" | "uploading" | "success" | "error" | "too-large";
 
 const cardVariants = {
   hidden: { opacity: 0, y: 16 },
   visible: { opacity: 1, y: 0 },
 };
+
+// Keep in sync with the bodyLimit on POST /onboarding/resume
+// (apps/api/src/app.ts) -- checking client-side first gives a specific,
+// honest message instead of a generic "Something went wrong" after a 413
+// round-trip, but the server limit is the real enforcement.
+const MAX_RESUME_SIZE_BYTES = 10 * 1024 * 1024;
 
 /**
  * The logged-out splash/onboarding screen -- the first thing any visitor
@@ -24,10 +30,23 @@ export default function SplashPage() {
   const [fileName, setFileName] = useState<string | null>(null);
 
   async function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
+    const input = event.target;
+    const file = input.files?.[0];
     if (!file) return;
 
+    // Browsers only fire "change" when the input's value actually changes,
+    // so re-selecting the exact same file (e.g. retrying after an error)
+    // would otherwise silently do nothing. Clearing it here means the next
+    // pick -- even of the same file -- fires change again.
+    input.value = "";
+
     setFileName(file.name);
+
+    if (file.size > MAX_RESUME_SIZE_BYTES) {
+      setUploadState("too-large");
+      return;
+    }
+
     setUploadState("uploading");
 
     try {
@@ -82,7 +101,7 @@ export default function SplashPage() {
                 <span className="text-sm font-medium">
                   {fileName ?? "Click to choose a file, or drag one here"}
                 </span>
-                <span className="text-xs text-muted-foreground">PDF, DOC, or DOCX</span>
+                <span className="text-xs text-muted-foreground">PDF, DOC, or DOCX, up to 10MB</span>
               </label>
               <input
                 id="resume-upload"
@@ -100,6 +119,8 @@ export default function SplashPage() {
                 {uploadState === "uploading" && "Uploading..."}
                 {uploadState === "success" && `Got it — ${fileName} is in.`}
                 {uploadState === "error" && "Something went wrong. Mind trying again?"}
+                {uploadState === "too-large" &&
+                  `${fileName} is over 10MB — try a smaller file, or a plain-text export of it.`}
               </p>
             </CardContent>
           </Card>
