@@ -12,14 +12,14 @@ import {
 } from "../src/integrations/google/config.js";
 import {
   GoogleEmailUnverifiedError,
+  type GoogleIdentity,
   GoogleIdentityError,
   GoogleOAuthError,
+  GoogleTokenResponse,
   buildAuthorizationUrl,
   createPkcePair,
   createStateValue,
-  exchangeAuthorizationCode,
   grantedScopes,
-  readIdentityFromTokenEndpointIdToken,
   revokeGoogleToken,
 } from "../src/integrations/google/oauth.js";
 import {
@@ -203,11 +203,11 @@ describe("createPkcePair / createStateValue", () => {
   });
 });
 
-describe("exchangeAuthorizationCode", () => {
+describe("GoogleTokenResponse.exchangeAuthorizationCode", () => {
   it("posts the documented form to Google's token endpoint and maps the response", async () => {
     const stub = stubGoogle();
 
-    const tokens = await exchangeAuthorizationCode({
+    const tokens = await GoogleTokenResponse.exchangeAuthorizationCode({
       config: CONFIG,
       code: "4/auth-code",
       codeVerifier: "verifier-value",
@@ -227,14 +227,17 @@ describe("exchangeAuthorizationCode", () => {
     expect(tokens.refreshToken).toBe("1//test-refresh-token-value");
     expect(tokens.expiresInSeconds).toBe(3599);
     expect(tokens.scope).toBe(ALL_SCOPES_GRANTED);
-    expect(tokens.idToken).not.toBe("");
+    // The ID token itself is deliberately NOT readable off the response
+    // (it is a `#private` field) -- the only thing that can be done with it
+    // is read an identity out of it, so that is what is asserted.
+    expect(tokens.readVerifiedIdentity(TEST_CLIENT_ID).email).toBe("nicole@example.com");
     expect(stub.otherCalls).toEqual([]);
   });
 
   it("reports a missing refresh token as null rather than inventing one", async () => {
     stubGoogle({ token: () => new Response(tokenResponseBody({ refresh_token: undefined })) });
 
-    const tokens = await exchangeAuthorizationCode({
+    const tokens = await GoogleTokenResponse.exchangeAuthorizationCode({
       config: CONFIG,
       code: "c",
       codeVerifier: "v",
@@ -249,10 +252,18 @@ describe("exchangeAuthorizationCode", () => {
     });
 
     await expect(
-      exchangeAuthorizationCode({ config: CONFIG, code: "c", codeVerifier: "v" }),
+      GoogleTokenResponse.exchangeAuthorizationCode({
+        config: CONFIG,
+        code: "c",
+        codeVerifier: "v",
+      }),
     ).rejects.toThrow(GoogleOAuthError);
     await expect(
-      exchangeAuthorizationCode({ config: CONFIG, code: "c", codeVerifier: "v" }),
+      GoogleTokenResponse.exchangeAuthorizationCode({
+        config: CONFIG,
+        code: "c",
+        codeVerifier: "v",
+      }),
     ).rejects.toThrow(/invalid_grant: Code was already redeemed/);
   });
 
@@ -274,7 +285,7 @@ describe("exchangeAuthorizationCode", () => {
     });
 
     try {
-      await exchangeAuthorizationCode({
+      await GoogleTokenResponse.exchangeAuthorizationCode({
         config: CONFIG,
         code: "4/SECRET-CODE",
         codeVerifier: "SECRET-VERIFIER",
@@ -297,10 +308,18 @@ describe("exchangeAuthorizationCode", () => {
     });
 
     await expect(
-      exchangeAuthorizationCode({ config: CONFIG, code: "c", codeVerifier: "v" }),
+      GoogleTokenResponse.exchangeAuthorizationCode({
+        config: CONFIG,
+        code: "c",
+        codeVerifier: "v",
+      }),
     ).rejects.toThrow(GoogleOAuthError);
     await expect(
-      exchangeAuthorizationCode({ config: CONFIG, code: "c", codeVerifier: "v" }),
+      GoogleTokenResponse.exchangeAuthorizationCode({
+        config: CONFIG,
+        code: "c",
+        codeVerifier: "v",
+      }),
     ).rejects.toThrow(new RegExp(GOOGLE_TOKEN_ENDPOINT.replace(/[/.]/g, "\\$&")));
   });
 
@@ -313,7 +332,11 @@ describe("exchangeAuthorizationCode", () => {
     ]) {
       stubGoogle({ token: () => new Response(body, { status: 200 }) });
       await expect(
-        exchangeAuthorizationCode({ config: CONFIG, code: "c", codeVerifier: "v" }),
+        GoogleTokenResponse.exchangeAuthorizationCode({
+          config: CONFIG,
+          code: "c",
+          codeVerifier: "v",
+        }),
       ).rejects.toThrow(GoogleOAuthError);
       vi.unstubAllGlobals();
     }
@@ -323,115 +346,165 @@ describe("exchangeAuthorizationCode", () => {
     stubGoogle({ token: () => new Response(tokenResponseBody({ id_token: undefined })) });
 
     await expect(
-      exchangeAuthorizationCode({ config: CONFIG, code: "c", codeVerifier: "v" }),
+      GoogleTokenResponse.exchangeAuthorizationCode({
+        config: CONFIG,
+        code: "c",
+        codeVerifier: "v",
+      }),
     ).rejects.toThrow(/no id_token/);
   });
 });
 
-describe("readIdentityFromTokenEndpointIdToken", () => {
-  it("reads the verified identity out of a well-formed ID token", () => {
-    expect(readIdentityFromTokenEndpointIdToken(makeIdToken(), TEST_CLIENT_ID)).toEqual({
+describe("GoogleTokenResponse.readVerifiedIdentity", () => {
+  /**
+   * The ONLY way to reach the identity check: through a stubbed token
+   * endpoint. GoogleTokenResponse has a private constructor and a
+   * `#idToken` private field, so a test cannot fabricate one and hand it a
+   * chosen ID token -- which is exactly the misuse the class exists to make
+   * impossible, and it applies to test code too. These tests therefore
+   * exercise the real path rather than a shortcut around it.
+   */
+  async function identityFrom(
+    idToken: string,
+    expectedClientId: string = TEST_CLIENT_ID,
+    now?: Date,
+  ): Promise<GoogleIdentity> {
+    vi.unstubAllGlobals();
+    stubGoogle({ token: () => new Response(tokenResponseBody({ id_token: idToken })) });
+    const tokens = await GoogleTokenResponse.exchangeAuthorizationCode({
+      config: CONFIG,
+      code: "c",
+      codeVerifier: "v",
+    });
+    return tokens.readVerifiedIdentity(expectedClientId, now);
+  }
+
+  it("reads the verified identity out of a well-formed ID token", async () => {
+    await expect(identityFrom(makeIdToken())).resolves.toEqual({
       subject: "100000000000000000001",
       email: "nicole@example.com",
       name: "Nicole Griesmeyer",
     });
   });
 
-  it("accepts either spelling of Google's issuer", () => {
+  it("accepts either spelling of Google's issuer", async () => {
     for (const iss of ["https://accounts.google.com", "accounts.google.com"]) {
-      expect(readIdentityFromTokenEndpointIdToken(makeIdToken({ iss }), TEST_CLIENT_ID).email).toBe(
-        "nicole@example.com",
-      );
+      const identity = await identityFrom(makeIdToken({ iss }));
+      expect(identity.email, String(iss)).toBe("nicole@example.com");
     }
   });
 
-  it("REFUSES an unverified email address", () => {
+  it("REFUSES an unverified email address", async () => {
     // The load-bearing check. This app keys accounts on the email address,
     // so accepting an unverified claim would mean anyone who can type an
     // address into a Google account could sign in as its owner here.
     for (const emailVerified of [false, "true", 1, null, undefined]) {
-      expect(() =>
-        readIdentityFromTokenEndpointIdToken(
-          makeIdToken({ email_verified: emailVerified }),
-          TEST_CLIENT_ID,
-        ),
-      ).toThrow(GoogleEmailUnverifiedError);
+      await expect(identityFrom(makeIdToken({ email_verified: emailVerified }))).rejects.toThrow(
+        GoogleEmailUnverifiedError,
+      );
     }
   });
 
-  it("refuses a token minted for a different OAuth client", () => {
-    expect(() =>
-      readIdentityFromTokenEndpointIdToken(
-        makeIdToken({ aud: "999-someone-elses.apps.googleusercontent.com" }),
-        TEST_CLIENT_ID,
-      ),
-    ).toThrow(/different OAuth client/);
+  it("refuses a token minted for a different OAuth client", async () => {
+    await expect(
+      identityFrom(makeIdToken({ aud: "999-someone-elses.apps.googleusercontent.com" })),
+    ).rejects.toThrow(/different OAuth client/);
   });
 
-  it("accepts an array aud that contains our client id, per OIDC §3.1.3.7", () => {
-    expect(
-      readIdentityFromTokenEndpointIdToken(
-        makeIdToken({ aud: ["other-client", TEST_CLIENT_ID] }),
-        TEST_CLIENT_ID,
-      ).email,
-    ).toBe("nicole@example.com");
-    expect(() =>
-      readIdentityFromTokenEndpointIdToken(makeIdToken({ aud: ["other-client"] }), TEST_CLIENT_ID),
-    ).toThrow(GoogleIdentityError);
+  it("accepts an array aud that contains our client id, per OIDC §3.1.3.7", async () => {
+    await expect(
+      identityFrom(makeIdToken({ aud: ["other-client", TEST_CLIENT_ID] })),
+    ).resolves.toMatchObject({ email: "nicole@example.com" });
+    await expect(identityFrom(makeIdToken({ aud: ["other-client"] }))).rejects.toThrow(
+      GoogleIdentityError,
+    );
   });
 
-  it("refuses a token from the wrong issuer", () => {
+  it("refuses a token from the wrong issuer", async () => {
     for (const iss of ["https://evil.example.com", "", undefined, 42]) {
-      expect(() =>
-        readIdentityFromTokenEndpointIdToken(makeIdToken({ iss }), TEST_CLIENT_ID),
-      ).toThrow(/accounts\.google\.com/);
+      await expect(identityFrom(makeIdToken({ iss }))).rejects.toThrow(/accounts\.google\.com/);
     }
   });
 
-  it("refuses an expired token, with no clock leeway", () => {
+  it("refuses an expired token, with no clock leeway", async () => {
     const now = new Date();
-    expect(() =>
-      readIdentityFromTokenEndpointIdToken(
-        makeIdToken({ exp: Math.floor(now.getTime() / 1000) - 1 }),
-        TEST_CLIENT_ID,
-        now,
-      ),
-    ).toThrow(/expired/);
-    expect(() =>
-      readIdentityFromTokenEndpointIdToken(makeIdToken({ exp: undefined }), TEST_CLIENT_ID, now),
-    ).toThrow(/exp claim/);
+    await expect(
+      identityFrom(makeIdToken({ exp: Math.floor(now.getTime() / 1000) - 1 }), TEST_CLIENT_ID, now),
+    ).rejects.toThrow(/expired/);
+    await expect(
+      identityFrom(makeIdToken({ exp: undefined }), TEST_CLIENT_ID, now),
+    ).rejects.toThrow(/exp claim/);
   });
 
-  it("refuses a token with no sub or no email", () => {
-    expect(() =>
-      readIdentityFromTokenEndpointIdToken(makeIdToken({ sub: undefined }), TEST_CLIENT_ID),
-    ).toThrow(/sub claim/);
-    expect(() =>
-      readIdentityFromTokenEndpointIdToken(makeIdToken({ email: undefined }), TEST_CLIENT_ID),
-    ).toThrow(/no email address/);
+  it("refuses a token with no sub or no email", async () => {
+    await expect(identityFrom(makeIdToken({ sub: undefined }))).rejects.toThrow(/sub claim/);
+    await expect(identityFrom(makeIdToken({ email: undefined }))).rejects.toThrow(
+      /no email address/,
+    );
   });
 
-  it("refuses a structurally broken token instead of throwing something unexpected", () => {
+  it("refuses a structurally broken token instead of throwing something unexpected", async () => {
     for (const bogus of [
-      "",
       "a.b",
       "not.a.jwt",
       "a.!!!!.c",
       `a.${Buffer.from("[]").toString("base64url")}.c`,
     ]) {
-      expect(() => readIdentityFromTokenEndpointIdToken(bogus, TEST_CLIENT_ID), bogus).toThrow(
-        GoogleIdentityError,
-      );
+      await expect(identityFrom(bogus), bogus).rejects.toThrow(GoogleIdentityError);
     }
   });
 
-  it("reports a missing name as null rather than an empty string", () => {
-    expect(
-      readIdentityFromTokenEndpointIdToken(makeIdToken({ name: "" }), TEST_CLIENT_ID).name,
-    ).toBeNull();
-    expect(
-      readIdentityFromTokenEndpointIdToken(makeIdToken({ name: undefined }), TEST_CLIENT_ID).name,
-    ).toBeNull();
+  it("reports a missing name as null rather than an empty string", async () => {
+    await expect(identityFrom(makeIdToken({ name: "" }))).resolves.toMatchObject({ name: null });
+    await expect(identityFrom(makeIdToken({ name: undefined }))).resolves.toMatchObject({
+      name: null,
+    });
+  });
+});
+
+describe("GoogleTokenResponse provenance", () => {
+  it("cannot be constructed except by exchanging an authorization code", async () => {
+    // The fix fable's review required: "this ID token came from the token
+    // endpoint" is a compile-time guarantee, not a comment asking people
+    // not to misuse an exported function.
+    //
+    // The real enforcement is in the type system -- a `private constructor`
+    // plus a `#idToken` private field means no object literal is assignable
+    // to GoogleTokenResponse and `new GoogleTokenResponse(...)` does not
+    // compile outside the module, so the dangerous call simply cannot be
+    // written. Neither of those is observable at runtime, so what this test
+    // pins is the runtime half of the same shape: the class exposes no way
+    // to supply an ID token, and the only route to an instance is the
+    // static exchange.
+    const descriptors = Object.getOwnPropertyNames(GoogleTokenResponse.prototype);
+    expect(descriptors).toContain("readVerifiedIdentity");
+    expect(descriptors).not.toContain("idToken");
+
+    stubGoogle();
+    const tokens = await GoogleTokenResponse.exchangeAuthorizationCode({
+      config: CONFIG,
+      code: "c",
+      codeVerifier: "v",
+    });
+    expect(tokens).toBeInstanceOf(GoogleTokenResponse);
+    // The raw ID token is not reachable through the instance at all.
+    expect(Object.keys(tokens)).not.toContain("idToken");
+    expect((tokens as unknown as Record<string, unknown>).idToken).toBeUndefined();
+  });
+
+  it("fails loudly rather than silently authenticating when a fake is forced through by a cast", () => {
+    // TypeScript still permits a deliberate `as GoogleTokenResponse`
+    // assertion -- an explicit, greppable lie rather than an
+    // innocent-looking call, but worth pinning what it actually buys.
+    // Answer: nothing. readVerifiedIdentity reads `this.#idToken`, and
+    // touching a private field on an object that is not a real instance is
+    // a TypeError. A forged response cannot produce an identity.
+    const forged = { accessToken: "x", refreshToken: null, expiresInSeconds: null, scope: "" };
+    Object.setPrototypeOf(forged, GoogleTokenResponse.prototype);
+
+    expect(() => (forged as GoogleTokenResponse).readVerifiedIdentity(TEST_CLIENT_ID)).toThrow(
+      TypeError,
+    );
   });
 });
 

@@ -169,19 +169,6 @@ export function buildAuthorizationUrl(input: AuthorizationUrlInput): string {
   return url.toString();
 }
 
-/** Google's token response. Field names and types are RFC 6749 §5.1 + OIDC §3.1.3.3. */
-export interface GoogleTokenResponse {
-  accessToken: string;
-  /** Absent when Google chose not to issue one (see prompt=consent above). */
-  refreshToken: string | null;
-  /** Seconds until the access token expires, as Google reported it. */
-  expiresInSeconds: number | null;
-  /** Space-delimited list of the scopes ACTUALLY granted, which can be narrower than requested. */
-  scope: string;
-  /** The OIDC ID token. Required: this flow requests the `openid` scope. */
-  idToken: string;
-}
-
 /**
  * Pulls the human-readable complaint out of an OAuth error response
  * (RFC 6749 §5.2: `{ error, error_description, error_uri }`).
@@ -233,73 +220,6 @@ export interface ExchangeCodeInput {
   codeVerifier: string;
 }
 
-/**
- * Trades the authorization code for tokens (RFC 6749 §4.1.3).
- *
- * The client secret goes in the POST body rather than an Authorization:
- * Basic header. Both are allowed -- §2.3.1 permits the body form and
- * Google's own documentation uses it -- and the body keeps the secret out
- * of any header-logging middleware.
- */
-export async function exchangeAuthorizationCode(
-  input: ExchangeCodeInput,
-): Promise<GoogleTokenResponse> {
-  const form = new URLSearchParams({
-    code: input.code,
-    client_id: input.config.clientId,
-    client_secret: input.config.clientSecret,
-    // Must be byte-identical to the one in the authorization request
-    // (§4.1.3) -- which is why it comes from the same single builder.
-    redirect_uri: input.config.redirectUri,
-    grant_type: "authorization_code",
-    code_verifier: input.codeVerifier,
-  });
-
-  const response = await postForm(GOOGLE_TOKEN_ENDPOINT, form);
-  const body = await response.text();
-
-  if (!response.ok) {
-    throw new GoogleOAuthError(describeOAuthError(response.status, body));
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(body);
-  } catch {
-    throw new GoogleOAuthError("Google's token response was not valid JSON");
-  }
-  if (parsed === null || typeof parsed !== "object") {
-    throw new GoogleOAuthError("Google's token response was not a JSON object");
-  }
-  const record = parsed as Record<string, unknown>;
-
-  const accessToken = typeof record.access_token === "string" ? record.access_token : "";
-  if (accessToken === "") {
-    throw new GoogleOAuthError("Google's token response contained no access_token");
-  }
-
-  const idToken = typeof record.id_token === "string" ? record.id_token : "";
-  if (idToken === "") {
-    // This means the `openid` scope did not make it into the request, which
-    // is a bug in this app rather than something a user did -- and without
-    // an ID token there is no verified identity to sign anyone in as.
-    throw new GoogleOAuthError(
-      "Google's token response contained no id_token, so there is no verified identity to sign in with",
-    );
-  }
-
-  return {
-    accessToken,
-    refreshToken: typeof record.refresh_token === "string" ? record.refresh_token : null,
-    expiresInSeconds:
-      typeof record.expires_in === "number" && Number.isFinite(record.expires_in)
-        ? record.expires_in
-        : null,
-    scope: typeof record.scope === "string" ? record.scope : "",
-    idToken,
-  };
-}
-
 export interface GoogleIdentity {
   /** Google's stable, never-reused account identifier (OIDC `sub`). */
   subject: string;
@@ -343,105 +263,248 @@ function decodeJwtPayload(idToken: string): IdTokenClaims {
 }
 
 /**
- * Reads the verified identity out of an ID token that came back IN THE
- * TOKEN ENDPOINT'S RESPONSE BODY -- and nowhere else. The name is long on
- * purpose, because that provenance is the whole security argument.
+ * Google's token response, and the only thing that can read an identity out
+ * of it.
  *
- * ON NOT VERIFYING THE SIGNATURE. This function does not fetch Google's
- * JWKS and does not check the RS256 signature, and that is a deliberate,
- * spec-sanctioned decision, not an oversight. OpenID Connect Core 1.0
- * §3.1.3.7 step 6 says: "If the ID Token is received via direct
- * communication between the Client and the Token Endpoint (which it is in
- * this flow), the TLS server validation MAY be used to validate the issuer
- * in place of checking the token signature." Every precondition for that
- * sentence holds here:
+ * A CLASS, not the interface this used to be, and that is a security
+ * decision rather than a style one. The identity check below trusts its ID
+ * token WITHOUT verifying the token's signature, which is only sound
+ * because of where that token came from (see readVerifiedIdentity). The
+ * previous shape of this code -- an exported function taking a bare
+ * `idToken: string` -- made that provenance a naming convention and a
+ * comment asking people not to misuse it. Nothing stopped a later caller
+ * from passing a string pulled out of a query parameter, a cookie or a
+ * request body, and that call would have compiled, run, and been a complete
+ * authentication bypass.
  *
- *  * The token arrives as the body of OUR OWN outbound HTTPS POST to a
- *    hard-coded https://oauth2.googleapis.com/token (see config.ts), with
- *    Node's default certificate validation on. It is not read from a
- *    request, a query string, a cookie or a header.
- *  * That POST is authenticated with the client secret, so the response is
- *    not something an unauthenticated party can elicit.
- *  * The code being redeemed was bound to a PKCE verifier that never left
- *    this app's cookie on the user's browser.
+ * So provenance is now structural:
  *
- * Verifying the signature anyway would add a JWKS fetch, a key cache, a
- * cache-invalidation story and a new way for sign-in to fail, to defend
- * against an attacker who can already MITM TLS to Google -- who could
- * equally serve us their own JWKS. What it WOULD buy is defence in depth
- * against a future refactor that starts feeding this function tokens from
- * somewhere untrusted, and that is a real risk: an ID token accepted from a
- * request parameter with no signature check is a complete authentication
- * bypass. Hence the name, hence this comment, and hence the rule: if an ID
- * token ever needs to be accepted from anywhere other than the token
- * endpoint response, this function must NOT be reused -- a real
- * JWKS-verifying implementation is required instead.
+ *  * The constructor is `private`, so only code inside this class body can
+ *    make an instance -- which in practice means only
+ *    exchangeAuthorizationCode() below, after a successful HTTPS POST to
+ *    the hard-coded token endpoint.
+ *  * `#idToken` is a true private field, which makes this class NOMINALLY
+ *    typed: no object literal, however carefully shaped, is assignable to
+ *    GoogleTokenResponse. A caller cannot fabricate one.
+ *  * The raw ID token is not readable from outside at all, so it cannot be
+ *    extracted here and fed to something else later.
  *
- * Claims are still validated: issuer, audience, expiry, and -- the one that
- * actually matters for account takeover -- `email_verified`.
+ * The residual escape hatch, stated honestly: TypeScript still permits a
+ * deliberate `{...} as GoogleTokenResponse` assertion. That does not get an
+ * attacker an identity, though -- readVerifiedIdentity reads `this.#idToken`,
+ * and touching a private field on an object that is not a real instance is a
+ * TypeError at runtime, which the test suite pins. So the remaining bypass
+ * requires writing an explicit, greppable type assertion AND still fails
+ * loudly instead of silently authenticating someone.
+ *
+ * Field names and types below follow RFC 6749 §5.1 and OIDC §3.1.3.3.
  */
-export function readIdentityFromTokenEndpointIdToken(
-  idToken: string,
-  expectedClientId: string,
-  now: Date = new Date(),
-): GoogleIdentity {
-  const claims = decodeJwtPayload(idToken);
+export class GoogleTokenResponse {
+  readonly accessToken: string;
+  /** Absent when Google chose not to issue one (see prompt=consent above). */
+  readonly refreshToken: string | null;
+  /** Seconds until the access token expires, as Google reported it. */
+  readonly expiresInSeconds: number | null;
+  /** Space-delimited list of the scopes ACTUALLY granted, which can be narrower than requested. */
+  readonly scope: string;
 
-  const issuer = typeof claims.iss === "string" ? claims.iss : "";
-  if (!GOOGLE_ID_TOKEN_ISSUERS.includes(issuer)) {
-    throw new GoogleIdentityError("Google's id_token was not issued by accounts.google.com");
+  /**
+   * The OIDC ID token, kept private. Deliberately not exposed: the ONLY
+   * legitimate thing to do with it is readVerifiedIdentity() below, and a
+   * public getter would hand the next developer back exactly the footgun
+   * this class exists to remove.
+   */
+  readonly #idToken: string;
+
+  private constructor(fields: {
+    accessToken: string;
+    refreshToken: string | null;
+    expiresInSeconds: number | null;
+    scope: string;
+    idToken: string;
+  }) {
+    this.accessToken = fields.accessToken;
+    this.refreshToken = fields.refreshToken;
+    this.expiresInSeconds = fields.expiresInSeconds;
+    this.scope = fields.scope;
+    this.#idToken = fields.idToken;
   }
 
-  // `aud` is the client id this token was minted for. Checking it is what
-  // stops a token Google issued for a DIFFERENT application from being
-  // accepted here (OIDC §3.1.3.7 step 3). `aud` may legitimately be a
-  // single string or an array of strings.
-  const audience = claims.aud;
-  const audienceMatches = Array.isArray(audience)
-    ? audience.includes(expectedClientId)
-    : audience === expectedClientId;
-  if (!audienceMatches) {
-    throw new GoogleIdentityError("Google's id_token was issued for a different OAuth client");
+  /**
+   * Trades the authorization code for tokens (RFC 6749 §4.1.3). The one and
+   * only way to obtain a GoogleTokenResponse.
+   *
+   * The client secret goes in the POST body rather than an Authorization:
+   * Basic header. Both are allowed -- §2.3.1 permits the body form and
+   * Google's own documentation uses it -- and the body keeps the secret out
+   * of any header-logging middleware.
+   */
+  static async exchangeAuthorizationCode(input: ExchangeCodeInput): Promise<GoogleTokenResponse> {
+    const form = new URLSearchParams({
+      code: input.code,
+      client_id: input.config.clientId,
+      client_secret: input.config.clientSecret,
+      // Must be byte-identical to the one in the authorization request
+      // (§4.1.3) -- which is why it comes from the same single builder.
+      redirect_uri: input.config.redirectUri,
+      grant_type: "authorization_code",
+      code_verifier: input.codeVerifier,
+    });
+
+    // GOOGLE_TOKEN_ENDPOINT is a module constant (see ./config.ts): a
+    // hard-coded https:// URL that no request, header or environment
+    // variable can influence. That is load-bearing for
+    // readVerifiedIdentity below, not incidental.
+    const response = await postForm(GOOGLE_TOKEN_ENDPOINT, form);
+    const body = await response.text();
+
+    if (!response.ok) {
+      throw new GoogleOAuthError(describeOAuthError(response.status, body));
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      throw new GoogleOAuthError("Google's token response was not valid JSON");
+    }
+    if (parsed === null || typeof parsed !== "object") {
+      throw new GoogleOAuthError("Google's token response was not a JSON object");
+    }
+    const record = parsed as Record<string, unknown>;
+
+    const accessToken = typeof record.access_token === "string" ? record.access_token : "";
+    if (accessToken === "") {
+      throw new GoogleOAuthError("Google's token response contained no access_token");
+    }
+
+    const idToken = typeof record.id_token === "string" ? record.id_token : "";
+    if (idToken === "") {
+      // This means the `openid` scope did not make it into the request,
+      // which is a bug in this app rather than something a user did -- and
+      // without an ID token there is no verified identity to sign anyone in
+      // as.
+      throw new GoogleOAuthError(
+        "Google's token response contained no id_token, so there is no verified identity to sign in with",
+      );
+    }
+
+    return new GoogleTokenResponse({
+      accessToken,
+      refreshToken: typeof record.refresh_token === "string" ? record.refresh_token : null,
+      expiresInSeconds:
+        typeof record.expires_in === "number" && Number.isFinite(record.expires_in)
+          ? record.expires_in
+          : null,
+      scope: typeof record.scope === "string" ? record.scope : "",
+      idToken,
+    });
   }
 
-  // `exp` is seconds since the epoch (OIDC §2). No leeway is granted: this
-  // token is seconds old, and accepting an expired one buys nothing.
-  const exp = typeof claims.exp === "number" && Number.isFinite(claims.exp) ? claims.exp : null;
-  if (exp === null) {
-    throw new GoogleIdentityError("Google's id_token has no usable exp claim");
-  }
-  if (exp * 1000 <= now.getTime()) {
-    throw new GoogleIdentityError("Google's id_token has already expired");
-  }
+  /**
+   * Reads the verified identity out of this response's ID token.
+   *
+   * ON NOT VERIFYING THE SIGNATURE. This does not fetch Google's JWKS and
+   * does not check the RS256 signature, and that is a deliberate,
+   * spec-sanctioned decision. OpenID Connect Core 1.0 §3.1.3.7 step 6 says:
+   * "If the ID Token is received via direct communication between the
+   * Client and the Token Endpoint (which it is in this flow), the TLS
+   * server validation MAY be used to validate the issuer in place of
+   * checking the token signature." Every precondition for that sentence
+   * holds, and -- unlike in the earlier version of this code -- the type
+   * system now holds them rather than a comment:
+   *
+   *  * The token arrived as the body of this class's OWN outbound HTTPS
+   *    POST to a hard-coded https://oauth2.googleapis.com/token, with
+   *    Node's default certificate validation on. It cannot have come from
+   *    a request, a query string, a cookie or a header, because the only
+   *    code that can put a value in #idToken is
+   *    exchangeAuthorizationCode above, and `private constructor` plus the
+   *    `#idToken` private field make this class impossible to fabricate
+   *    from outside the module.
+   *  * That POST is authenticated with the client secret, so the response
+   *    is not something an unauthenticated party can elicit.
+   *  * The code being redeemed was bound to a PKCE verifier that never
+   *    left this app's HttpOnly cookie on the user's browser.
+   *
+   * Verifying the signature anyway would add a JWKS fetch, a key cache, a
+   * cache-invalidation story and a new way for sign-in to fail, to defend
+   * against an attacker who can already MITM TLS to Google -- who could
+   * equally serve us their own JWKS. The defence-in-depth argument for
+   * doing it anyway was "a future refactor might feed this function a
+   * token from somewhere untrusted"; that refactor is now a compile error,
+   * which is a better answer than a signature check would have been.
+   *
+   * If an ID token ever has to be accepted from anywhere OTHER than this
+   * class's own token-endpoint response -- a client-side flow, a
+   * Google-issued assertion forwarded by something else -- it must NOT be
+   * routed through here. That needs a separate, real JWKS-verifying
+   * implementation.
+   *
+   * Claims are still validated: issuer, audience, expiry, and -- the one
+   * that actually matters for account takeover -- `email_verified`.
+   */
+  readVerifiedIdentity(expectedClientId: string, now: Date = new Date()): GoogleIdentity {
+    const claims = decodeJwtPayload(this.#idToken);
 
-  const subject = typeof claims.sub === "string" ? claims.sub.trim() : "";
-  if (subject === "") {
-    throw new GoogleIdentityError("Google's id_token has no sub claim");
-  }
+    const issuer = typeof claims.iss === "string" ? claims.iss : "";
+    if (!GOOGLE_ID_TOKEN_ISSUERS.includes(issuer)) {
+      throw new GoogleIdentityError("Google's id_token was not issued by accounts.google.com");
+    }
 
-  const email = typeof claims.email === "string" ? claims.email.trim() : "";
-  if (email === "") {
-    throw new GoogleIdentityError(
-      "Google's id_token carries no email address, so there is no identity to sign in as",
-    );
-  }
+    // `aud` is the client id this token was minted for. Checking it is what
+    // stops a token Google issued for a DIFFERENT application from being
+    // accepted here (OIDC §3.1.3.7 step 3). `aud` may legitimately be a
+    // single string or an array of strings.
+    const audience = claims.aud;
+    const audienceMatches = Array.isArray(audience)
+      ? audience.includes(expectedClientId)
+      : audience === expectedClientId;
+    if (!audienceMatches) {
+      throw new GoogleIdentityError("Google's id_token was issued for a different OAuth client");
+    }
 
-  // THE load-bearing check. This app keys accounts on the email address, so
-  // an UNVERIFIED email claim would mean anyone who can create a Google
-  // account with an arbitrary address typed into it could sign in as the
-  // owner of that address here. Google sends this as a real boolean;
-  // compared strictly so the string "false" cannot pass as truthy.
-  if (claims.email_verified !== true) {
-    throw new GoogleEmailUnverifiedError(
-      "Google has not verified that email address, so it cannot be used to sign in",
-    );
-  }
+    // `exp` is seconds since the epoch (OIDC §2). No leeway is granted:
+    // this token is seconds old, and accepting an expired one buys nothing.
+    const exp = typeof claims.exp === "number" && Number.isFinite(claims.exp) ? claims.exp : null;
+    if (exp === null) {
+      throw new GoogleIdentityError("Google's id_token has no usable exp claim");
+    }
+    if (exp * 1000 <= now.getTime()) {
+      throw new GoogleIdentityError("Google's id_token has already expired");
+    }
 
-  return {
-    subject,
-    email,
-    name: typeof claims.name === "string" && claims.name.trim() !== "" ? claims.name.trim() : null,
-  };
+    const subject = typeof claims.sub === "string" ? claims.sub.trim() : "";
+    if (subject === "") {
+      throw new GoogleIdentityError("Google's id_token has no sub claim");
+    }
+
+    const email = typeof claims.email === "string" ? claims.email.trim() : "";
+    if (email === "") {
+      throw new GoogleIdentityError(
+        "Google's id_token carries no email address, so there is no identity to sign in as",
+      );
+    }
+
+    // THE load-bearing check. This app keys accounts on the email address,
+    // so an UNVERIFIED email claim would mean anyone who can create a
+    // Google account with an arbitrary address typed into it could sign in
+    // as the owner of that address here. Google sends this as a real
+    // boolean; compared strictly so the string "false" cannot pass as
+    // truthy.
+    if (claims.email_verified !== true) {
+      throw new GoogleEmailUnverifiedError(
+        "Google has not verified that email address, so it cannot be used to sign in",
+      );
+    }
+
+    return {
+      subject,
+      email,
+      name:
+        typeof claims.name === "string" && claims.name.trim() !== "" ? claims.name.trim() : null,
+    };
+  }
 }
 
 /** Did the user actually grant Gmail read access, or did they untick it? */

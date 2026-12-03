@@ -22,14 +22,14 @@ import {
 } from "../integrations/google/config.js";
 import {
   GoogleEmailUnverifiedError,
+  type GoogleIdentity,
   GoogleIdentityError,
   GoogleOAuthError,
+  GoogleTokenResponse,
   buildAuthorizationUrl,
   createPkcePair,
   createStateValue,
-  exchangeAuthorizationCode,
   grantedScopes,
-  readIdentityFromTokenEndpointIdToken,
   revokeGoogleToken,
 } from "../integrations/google/oauth.js";
 import {
@@ -286,9 +286,13 @@ export function registerAuthRoutes(app: FastifyInstance): void {
     // behalf of an unauthenticated caller, and it happens only after the
     // state check above has established that this really is a sign-in this
     // app started.
-    let tokens: Awaited<ReturnType<typeof exchangeAuthorizationCode>>;
+    let tokens: GoogleTokenResponse;
     try {
-      tokens = await exchangeAuthorizationCode({ config, code, codeVerifier });
+      tokens = await GoogleTokenResponse.exchangeAuthorizationCode({
+        config,
+        code,
+        codeVerifier,
+      });
     } catch (err) {
       if (err instanceof GoogleOAuthError) {
         request.log.error(
@@ -320,12 +324,14 @@ export function registerAuthRoutes(app: FastifyInstance): void {
       }
     };
 
-    // 5. Who is this? Claims only, from the ID token that came back in the
-    // token response -- see readIdentityFromTokenEndpointIdToken for why
-    // that provenance is what makes it trustworthy.
-    let identity: ReturnType<typeof readIdentityFromTokenEndpointIdToken>;
+    // 5. Who is this? Claims only, read off the ID token that came back in
+    // the token response. `tokens` is a GoogleTokenResponse, which only
+    // GoogleTokenResponse.exchangeAuthorizationCode can construct -- that
+    // is what makes the ID token's provenance (and therefore skipping its
+    // signature check) sound; see readVerifiedIdentity's comment.
+    let identity: GoogleIdentity;
     try {
-      identity = readIdentityFromTokenEndpointIdToken(tokens.idToken, config.clientId);
+      identity = tokens.readVerifiedIdentity(config.clientId);
     } catch (err) {
       if (err instanceof GoogleIdentityError) {
         request.log.error(

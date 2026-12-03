@@ -113,7 +113,7 @@ export function buildDashboardUrl(env: NodeJS.ProcessEnv = process.env): string 
  *    the whole remedy.
  *  * email_unverified -- Google has the address but has not verified it, so
  *    it cannot be used as an identity here (see
- *    readIdentityFromTokenEndpointIdToken).
+ *    GoogleTokenResponse.readVerifiedIdentity).
  *  * sign_in_failed -- anything else, deliberately undifferentiated: a
  *    rejected code, an unreachable Google, a misconfigured client. The
  *    detail goes in the server log, not in a URL the user's browser (and

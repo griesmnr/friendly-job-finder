@@ -39,12 +39,18 @@ export interface IdTokenClaimOverrides {
  * signature.
  *
  * A fake signature is correct here, not a shortcut, because
- * readIdentityFromTokenEndpointIdToken deliberately does not verify
- * signatures -- see the long comment on that function for the OIDC
- * §3.1.3.7 reasoning (the token's trust comes from arriving in the body of
- * our own authenticated HTTPS POST to the token endpoint, which is exactly
- * what the stub below simulates). What the tests DO exercise is every claim
- * check: issuer, audience, expiry and email_verified.
+ * GoogleTokenResponse.readVerifiedIdentity deliberately does not verify
+ * signatures -- see the long comment on that method for the OIDC §3.1.3.7
+ * reasoning (the token's trust comes from arriving in the body of our own
+ * authenticated HTTPS POST to the token endpoint, which is exactly what the
+ * stub below simulates). What the tests DO exercise is every claim check:
+ * issuer, audience, expiry and email_verified.
+ *
+ * Note that this means a test cannot hand an ID token straight to the
+ * identity check any more: the only way in is through a stubbed token
+ * endpoint, because GoogleTokenResponse cannot be constructed from outside
+ * its own module. That is the point of the class, and it makes these tests
+ * exercise the real path rather than a shortcut around it.
  */
 export function makeIdToken(overrides: IdTokenClaimOverrides = {}): string {
   const header = { alg: "RS256", kid: "test-key", typ: "JWT" };
