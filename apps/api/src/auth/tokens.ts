@@ -1,11 +1,16 @@
 import { createHash, randomBytes } from "node:crypto";
 
 /**
- * Bearer-token generation and hashing, shared by magic links and sessions.
+ * Bearer-token generation and hashing for session tokens.
  *
- * Both are the same kind of secret -- an unguessable string that whoever
- * holds it can present to become a user -- so they get the same treatment:
+ * A session token is an unguessable string that whoever holds it can
+ * present to become a user, so it gets the corresponding treatment:
  * generated from the OS CSPRNG, stored only as a digest, never logged.
+ *
+ * Note what does NOT belong here: the Google access and refresh tokens.
+ * Those are credentials issued to this app BY GOOGLE which have to be
+ * recovered in plaintext and presented back, so they are encrypted rather
+ * than hashed -- see src/crypto/secrets.ts.
  */
 
 /**
@@ -14,8 +19,7 @@ import { createHash, randomBytes } from "node:crypto";
  * Not Math.random(), not a uuid: v4 uuids carry 122 bits and, more to the
  * point, some uuid versions are partly derived from clock and node values,
  * which is a terrible property for a credential. base64url so the value is
- * safe both in a query string (magic link) and in a cookie value (session)
- * with no percent-encoding in between to get wrong.
+ * safe in a cookie value with no percent-encoding in between to get wrong.
  */
 export function generateToken(): string {
   return randomBytes(32).toString("base64url");

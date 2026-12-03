@@ -44,11 +44,13 @@ const STATUS_HISTORY_LIMIT = 5;
 type ParamResult = { ok: true; value: number } | { ok: false; message: string };
 
 /**
- * `limit`/`offset` validation, matching the style of the one other
- * client-input-validating route in this codebase (POST /auth/magic-link):
- * malformed input gets an explicit 400 with an error code, not a silent
- * fallback to a default -- a client sending garbage should find out, not
- * quietly get page 1 forever with no signal anything was wrong.
+ * `limit`/`offset` validation: malformed input gets an explicit 400 with an
+ * error code, not a silent fallback to a default -- a client sending
+ * garbage should find out, not quietly get page 1 forever with no signal
+ * anything was wrong. (This is now the only route in the codebase that
+ * validates query parameters from a client; sign-in's own parameter
+ * handling answers a browser mid-redirect, so it redirects with an
+ * `?error=` reason instead of a JSON 400 -- see src/auth/routes.ts.)
  *
  * A `limit` that is merely too large is different: that's a ceiling, not an
  * invalid value, so it clamps to MAX_LIMIT instead of erroring. `offset` has

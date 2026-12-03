@@ -1,8 +1,10 @@
 import type { ApplicationStatus } from "@friendly-job-finder/shared";
+import { openSecret, sealSecret } from "../crypto/secrets.js";
 import { getPool } from "./client.js";
 import type {
   Application,
-  MagicLinkToken,
+  GoogleConnection,
+  GoogleTokens,
   Session,
   StatusEvent,
   StatusEventSource,
@@ -37,12 +39,15 @@ interface StatusEventRow {
   raw_note: string | null;
 }
 
-interface MagicLinkTokenRow {
-  id: string;
+interface GoogleOAuthTokenRow {
   user_id: string;
-  expires_at: Date;
-  consumed_at: Date | null;
+  google_subject: string;
+  access_token_encrypted: string;
+  refresh_token_encrypted: string | null;
+  access_token_expires_at: Date | null;
+  scope: string;
   created_at: Date;
+  updated_at: Date;
 }
 
 interface SessionRow {
@@ -67,13 +72,15 @@ function mapApplicationRow(row: ApplicationRow): Application {
   };
 }
 
-function mapMagicLinkTokenRow(row: MagicLinkTokenRow): MagicLinkToken {
+function mapGoogleConnectionRow(row: GoogleOAuthTokenRow): GoogleConnection {
   return {
-    id: row.id,
     userId: row.user_id,
-    expiresAt: row.expires_at,
-    consumedAt: row.consumed_at,
+    googleSubject: row.google_subject,
+    hasRefreshToken: row.refresh_token_encrypted !== null,
+    accessTokenExpiresAt: row.access_token_expires_at,
+    scope: row.scope,
     createdAt: row.created_at,
+    updatedAt: row.updated_at,
   };
 }
 
@@ -109,11 +116,16 @@ function mapStatusEventRow(row: StatusEventRow): StatusEvent {
  *
  * The original note on createUser said "this is the only place users get
  * inserted right now... if a second insert path appears later, it needs the
- * same normalization". Magic-link sign-in IS that second path
+ * same normalization". Sign-in IS that second path
  * (findOrCreateUserByEmail below), so the rule now lives in one function
  * that every read and write path calls, rather than being duplicated.
  * A DB-level `lower(email)` unique index remains the stronger fix if
  * inserts ever happen from outside this module.
+ *
+ * Still correct now that the address comes from Google's `email` claim
+ * rather than from a form: Google returns addresses in whatever case the
+ * account was created with, so without this the same person signing in
+ * before and after a Workspace rename could end up with two rows.
  */
 export function normalizeEmail(email: string): string {
   const normalized = email.trim().toLowerCase();
@@ -140,13 +152,13 @@ export async function findUserByEmail(email: string): Promise<User | null> {
 }
 
 /**
- * The magic-link sign-in path: there is no separate sign-up, so the first
- * link request for an address creates the account and every later one finds
- * it.
+ * The sign-in path: there is no separate sign-up, so the first Google
+ * callback for a verified address creates the account and every later one
+ * finds it.
  *
  * `ON CONFLICT ... DO UPDATE` with a no-op SET rather than the more obvious
  * SELECT-then-INSERT, or `DO NOTHING` + a second SELECT: both of those have
- * a race where two concurrent link requests for a brand-new address either
+ * a race where two concurrent sign-ins for a brand-new address either
  * both try to insert (one gets a unique violation, so one sign-in request
  * fails for no good reason) or the follow-up SELECT runs on a snapshot
  * taken before the other transaction committed and finds no row at all.
@@ -169,97 +181,166 @@ export async function findOrCreateUserByEmail(email: string): Promise<User> {
   return mapUserRow(result.rows[0]);
 }
 
-export interface CreateMagicLinkTokenInput {
-  userId: string;
-  /** SHA-256 digest of the token. The raw token must never be passed here. */
-  tokenHash: string;
-  expiresAt: Date;
+/**
+ * The additional-authenticated-data label a stored Google token is sealed
+ * with (see src/crypto/secrets.ts).
+ *
+ * It binds each ciphertext to BOTH the user it belongs to and the column it
+ * lives in, so an attacker with database write access cannot move a
+ * ciphertext between rows or between columns and have it decrypt: pasting
+ * user A's refresh-token envelope into user B's row, or into B's access
+ * token column, makes it undecryptable rather than making it B's
+ * credential. Not secret, not stored -- recomputed here on both the seal
+ * and the open.
+ */
+function googleTokenContext(userId: string, field: "access_token" | "refresh_token"): string {
+  return `google_oauth_tokens:${field}:${userId}`;
 }
 
-export async function createMagicLinkToken(
-  input: CreateMagicLinkTokenInput,
-): Promise<MagicLinkToken> {
-  const result = await getPool().query<MagicLinkTokenRow>(
-    `INSERT INTO magic_link_tokens (user_id, token_hash, expires_at)
-     VALUES ($1, $2, $3)
-     RETURNING id, user_id, expires_at, consumed_at, created_at`,
-    [input.userId, input.tokenHash, input.expiresAt],
-  );
-  return mapMagicLinkTokenRow(result.rows[0]);
+export interface UpsertGoogleOAuthTokenInput {
+  userId: string;
+  /** Google's `sub` claim for the account that granted access. */
+  googleSubject: string;
+  /** PLAINTEXT access token. Sealed here; it never reaches the database as-is. */
+  accessToken: string;
+  /** PLAINTEXT refresh token, or null when Google issued none this time. */
+  refreshToken: string | null;
+  accessTokenExpiresAt: Date | null;
+  /** Space-delimited list of what Google actually granted. */
+  scope: string;
 }
 
 /**
- * Marks every still-unspent magic link for a user as consumed, so that
- * requesting a new link leaves exactly one valid link outstanding.
+ * Stores (or replaces) a user's Google grant, encrypting both tokens on the
+ * way in.
  *
- * Returns how many were invalidated. The visible trade-off: if a user asks
- * for a second link and then clicks the FIRST email, that click fails and
- * they have to use the newer one. That is the usual behaviour for this kind
- * of sign-in and it is the right side to err on -- the alternative is an
- * account accumulating several simultaneously-valid bearer credentials,
- * each sitting in an inbox, every time someone impatiently clicks "send me
- * a link" twice.
+ * Encryption happens HERE rather than at the route, so there is exactly one
+ * place in the codebase that knows the at-rest format and no caller can
+ * accidentally write a plaintext token by forgetting a step. The route hands
+ * this function the tokens it got from Google and never sees a ciphertext.
+ *
+ * `refresh_token_encrypted` is COALESCEd rather than overwritten on
+ * conflict, and that is the important line in this statement. Google does
+ * not reissue a refresh token on every authorization -- it returns one on a
+ * fresh grant, and otherwise only when consent is re-prompted. Writing
+ * EXCLUDED.refresh_token_encrypted unconditionally would mean that the
+ * first sign-in where Google happens to omit one silently destroys the
+ * stored long-lived credential, and the symptom (background sync stops
+ * working an hour after each sign-in) would appear nowhere near the cause.
+ * Keeping the existing value is always at least as useful: a refresh token
+ * stays valid until it is revoked.
  */
-export async function invalidateUserMagicLinkTokens(userId: string): Promise<number> {
-  const result = await getPool().query(
-    "UPDATE magic_link_tokens SET consumed_at = now() WHERE user_id = $1 AND consumed_at IS NULL",
+export async function upsertGoogleOAuthToken(
+  input: UpsertGoogleOAuthTokenInput,
+): Promise<GoogleConnection> {
+  const accessTokenEncrypted = sealSecret(
+    input.accessToken,
+    googleTokenContext(input.userId, "access_token"),
+  );
+  const refreshTokenEncrypted =
+    input.refreshToken === null
+      ? null
+      : sealSecret(input.refreshToken, googleTokenContext(input.userId, "refresh_token"));
+
+  const result = await getPool().query<GoogleOAuthTokenRow>(
+    `INSERT INTO google_oauth_tokens
+       (user_id, google_subject, access_token_encrypted, refresh_token_encrypted,
+        access_token_expires_at, scope)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     ON CONFLICT (user_id) DO UPDATE SET
+       google_subject = EXCLUDED.google_subject,
+       access_token_encrypted = EXCLUDED.access_token_encrypted,
+       refresh_token_encrypted = COALESCE(
+         EXCLUDED.refresh_token_encrypted,
+         google_oauth_tokens.refresh_token_encrypted
+       ),
+       access_token_expires_at = EXCLUDED.access_token_expires_at,
+       scope = EXCLUDED.scope,
+       updated_at = now()
+     RETURNING user_id, google_subject, access_token_encrypted, refresh_token_encrypted,
+               access_token_expires_at, scope, created_at, updated_at`,
+    [
+      input.userId,
+      input.googleSubject,
+      accessTokenEncrypted,
+      refreshTokenEncrypted,
+      input.accessTokenExpiresAt,
+      input.scope,
+    ],
+  );
+  return mapGoogleConnectionRow(result.rows[0]);
+}
+
+/**
+ * A user's Google grant WITHOUT the tokens -- enough to answer "is Gmail
+ * connected and with what scopes", which is all any caller needs today.
+ *
+ * Nothing is decrypted here, deliberately: a read that does not need
+ * plaintext should not be able to produce it, and this is the function the
+ * rest of the app is expected to use.
+ */
+export async function findGoogleConnection(userId: string): Promise<GoogleConnection | null> {
+  const result = await getPool().query<GoogleOAuthTokenRow>(
+    `SELECT user_id, google_subject, access_token_encrypted, refresh_token_encrypted,
+            access_token_expires_at, scope, created_at, updated_at
+     FROM google_oauth_tokens
+     WHERE user_id = $1`,
     [userId],
   );
-  return result.rowCount ?? 0;
+  return result.rows.length > 0 ? mapGoogleConnectionRow(result.rows[0]) : null;
 }
 
 /**
- * Is this token currently usable -- known, unspent and unexpired -- WITHOUT
- * spending it?
+ * Decrypts and returns a user's Google tokens.
  *
- * Read-only by design. It backs the confirmation page GET /auth/verify
- * renders, which must be safe for anything that merely fetches the URL
- * (mail-security link scanners prefetch every link in a message). Only the
- * POST that a human submits calls consumeMagicLinkToken.
+ * The ONLY caller today is the disconnect route, which has to present the
+ * real refresh token to Google's revoke endpoint. Kept as a separate,
+ * explicitly-named function rather than a field on findGoogleConnection so
+ * that producing plaintext credentials is always a deliberate call someone
+ * can grep for -- and so a future route that merely wants to show
+ * connection status cannot pick them up by accident.
  *
- * The answer is advisory: it can go stale between this call and the
- * consume, so nothing may treat `true` as permission. The consume is still
- * the single atomic authority on whether the token is spent.
+ * Throws SecretDecryptionError (from src/crypto/secrets.ts) if the stored
+ * envelope does not open -- a rotated or wrong SECRET_ENCRYPTION_KEY, or
+ * tampered rows. That is deliberately NOT swallowed into a null: "there is
+ * no grant" and "there is a grant we can no longer read" need different
+ * handling, and conflating them would make a key misconfiguration look like
+ * a user who simply never connected Gmail.
  */
-export async function isMagicLinkTokenPending(tokenHash: string): Promise<boolean> {
-  const result = await getPool().query(
-    `SELECT 1
-     FROM magic_link_tokens
-     WHERE token_hash = $1
-       AND consumed_at IS NULL
-       AND expires_at > now()`,
-    [tokenHash],
+export async function readGoogleTokens(userId: string): Promise<GoogleTokens | null> {
+  const result = await getPool().query<
+    Pick<GoogleOAuthTokenRow, "access_token_encrypted" | "refresh_token_encrypted">
+  >(
+    `SELECT access_token_encrypted, refresh_token_encrypted
+     FROM google_oauth_tokens
+     WHERE user_id = $1`,
+    [userId],
   );
-  return result.rows.length > 0;
+  if (result.rows.length === 0) {
+    return null;
+  }
+  const row = result.rows[0];
+  return {
+    accessToken: openSecret(row.access_token_encrypted, googleTokenContext(userId, "access_token")),
+    refreshToken:
+      row.refresh_token_encrypted === null
+        ? null
+        : openSecret(row.refresh_token_encrypted, googleTokenContext(userId, "refresh_token")),
+  };
 }
 
 /**
- * Spends a magic-link token, returning the user it belongs to, or null if
- * the token is unknown, already spent, or expired.
+ * Forgets a user's stored Google tokens. Returns true if a row was deleted.
  *
- * The check and the spend are ONE statement on purpose. A read-then-write
- * version ("select it, see that consumed_at is null, update it") lets two
- * requests carrying the same token both pass the read before either writes,
- * so a single-use token gets used twice -- exactly the property this is
- * supposed to guarantee. Here Postgres takes a row lock for the UPDATE and
- * re-evaluates `consumed_at IS NULL` against the committed row, so the
- * second caller matches no rows and gets null.
- *
- * `expires_at > now()` is evaluated by the database rather than compared in
- * Node, so expiry does not depend on the API container's clock agreeing
- * with whatever clock wrote the row.
+ * Local only: it does not tell Google anything. The disconnect route calls
+ * Google's revoke endpoint first and then this, in that order -- see the
+ * route for why it deletes even when the revoke call fails.
  */
-export async function consumeMagicLinkToken(tokenHash: string): Promise<{ userId: string } | null> {
-  const result = await getPool().query<{ user_id: string }>(
-    `UPDATE magic_link_tokens
-     SET consumed_at = now()
-     WHERE token_hash = $1
-       AND consumed_at IS NULL
-       AND expires_at > now()
-     RETURNING user_id`,
-    [tokenHash],
-  );
-  return result.rows.length > 0 ? { userId: result.rows[0].user_id } : null;
+export async function deleteGoogleOAuthToken(userId: string): Promise<boolean> {
+  const result = await getPool().query("DELETE FROM google_oauth_tokens WHERE user_id = $1", [
+    userId,
+  ]);
+  return (result.rowCount ?? 0) > 0;
 }
 
 export interface CreateSessionInput {
@@ -281,9 +362,9 @@ export async function createSession(input: CreateSessionInput): Promise<Session>
 
 /**
  * Resolves a session token digest to its owner, or null if there is no such
- * session or it has expired. Expiry is checked in SQL (same reasoning as
- * consumeMagicLinkToken) so an expired session can never be resurrected by
- * a wrong clock in the API process.
+ * session or it has expired. Expiry is checked in SQL, not compared in
+ * Node, so an expired session can never be resurrected by a wrong clock in
+ * the API process.
  */
 export async function findSessionUser(tokenHash: string): Promise<User | null> {
   const result = await getPool().query<UserRow>(

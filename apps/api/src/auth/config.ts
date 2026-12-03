@@ -1,23 +1,13 @@
 /**
- * Configuration and timing constants for magic-link sign-in.
- */
-
-/**
- * How long an emailed sign-in link stays valid: 20 minutes.
+ * Configuration and timing constants for sign-in and sessions.
  *
- * The window has to cover the slowest realistic "request link -> email is
- * delivered -> person notices it and clicks" round trip. Transactional mail
- * is usually seconds, but greylisting at the recipient's server routinely
- * delays a first message by several minutes, and people switch to their
- * phone to read it. Much below ~15 minutes and ordinary users start hitting
- * expired links; much above ~30 and a link sitting in an unattended,
- * already-compromised or shared inbox stays usable for no good reason. 20
- * minutes sits in the middle of that band.
- *
- * Note this is the OUTER bound only -- the token is single-use, so the
- * normal lifetime of a link is "until it is clicked once".
+ * Sign-in is Google OAuth only (ticket 3036c3d) -- the Google-specific
+ * pieces (client credentials, scopes, endpoints, redirect URI) live in
+ * src/integrations/google/config.ts. What stays here is everything that is
+ * independent of HOW a session got created: the session cookie, its
+ * lifetime, and the handful of URLs on the web app that sign-in redirects
+ * to.
  */
-export const MAGIC_LINK_TTL_MS = 20 * 60 * 1000;
 
 /** How long a signed-in session lasts before the user must sign in again. */
 export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -25,69 +15,46 @@ export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 /** Cookie carrying the opaque session token. */
 export const SESSION_COOKIE_NAME = "fjf_session";
 
+/** Cookie carrying the OAuth `state` nonce while the user is away at Google. */
+export const OAUTH_STATE_COOKIE_NAME = "fjf_oauth_state";
+
+/** Cookie carrying the PKCE code_verifier while the user is away at Google. */
+export const OAUTH_VERIFIER_COOKIE_NAME = "fjf_oauth_verifier";
+
 /**
- * Rate limit for POST /auth/magic-link: how many requests a single source
- * IP may make before getting a 429.
+ * How long a half-finished sign-in stays valid: 15 minutes.
  *
- * Dimension chosen: per-IP, not per-email. The risk this closes (flagged in
- * review of the magic-link ticket) is cost/nuisance -- an automated client
- * hammering the route burns our email-provider quota and, at volume, could
- * make the service rate-limit or suspend our provider account. That risk
- * scales with how fast a single client can fire requests, which is exactly
- * what a per-IP limiter bounds. It is not an anti-enumeration measure
- * (POST /auth/magic-link already answers identically regardless of whether
- * the address has an account, limiter or not).
- *
- * This BOUNDS the abuse, it does not eliminate it: at this limit, one IP
- * can still make 10 requests/minute indefinitely -- 14,400/day to a single
- * address. That is real mailbombing, and at that volume it would exhaust a
- * typical free-tier provider quota (e.g. Resend's 3,000/month) in about 5
- * hours. The point of this limiter is to make that cost deliberate and
- * slow instead of free and instantaneous (which is what "no rate limit at
- * all" meant), not to make sustained single-IP abuse impossible. Getting
- * closer to "impossible" would mean a much lower limit, which starts
- * fighting legitimate retries, or a smarter (e.g. exponentially backing
- * off, or multi-tier) limiter -- out of scope for the "doesn't need to be
- * sophisticated" v1 this ticket asked for.
- *
- * Per-email limiting was considered and deliberately left out of v1: it
- * would require parsing/validating the body before the limiter can even
- * run (today it's a cheap preHandler keyed on nothing but the connection),
- * and it only helps against a distributed (many-IP) attacker targeting one
- * address specifically -- a real but lower-severity residual risk (inbox
- * nuisance to that one person, not cost to us) that the ticket's "doesn't
- * need to be sophisticated" framing does not ask for. It can be layered on
- * later without touching this constant.
- *
- * 10 requests per minute per IP: comfortably above anything a legitimate
- * user does (one request, maybe a deliberate retry or two) and comfortably
- * above the heaviest *sequential* request count any single existing test
- * fires against one app instance (5, in the "rejects a body with no
- * email..." case) -- while still low enough to make automated hammering
- * visibly throttled within a short test run.
+ * This is the window between "we redirected you to Google" and "Google
+ * redirected you back", so it only has to cover reading a consent screen
+ * and -- the slow case -- signing into a Google account first, possibly
+ * with 2FA on a second device. Fifteen minutes covers that comfortably
+ * while making an abandoned attempt's cookies clear themselves out rather
+ * than sitting in the browser indefinitely. Nothing security-critical
+ * depends on the exact number: the `state` nonce is single-use in practice
+ * (both cookies are cleared the moment the callback runs) and the
+ * authorization code Google issues has its own short life.
  */
-export const MAGIC_LINK_RATE_LIMIT_MAX = 10;
-export const MAGIC_LINK_RATE_LIMIT_WINDOW = "1 minute";
+export const OAUTH_TRANSACTION_TTL_MS = 15 * 60 * 1000;
 
 /**
  * Path prefix the WEB app (apps/web) proxies through to this API.
  *
- * The emailed link must point at the web origin, not at this API's origin,
- * for two independent reasons:
+ * Sign-in URLs must be on the web origin, not this API's origin, for two
+ * independent reasons:
  *
- *  1. .env.example is explicit that the link target is WEB_APP_BASE_URL.
- *  2. The session cookie is set by the response to that link. Set from the
- *     API's own origin (localhost:3000) it would be a third-party cookie
- *     relative to the page at localhost:5173 and silently useless; set via
- *     the proxy it is a first-party cookie on the origin the app actually
- *     runs on.
+ *  1. The session cookie is set by the response to the OAuth callback. Set
+ *     from the API's own origin (localhost:3000) it would be a third-party
+ *     cookie relative to the page at localhost:5173 and silently useless;
+ *     set via the proxy it is a first-party cookie on the origin the app
+ *     actually runs on.
+ *  2. Google only redirects to redirect_uri values registered in the Cloud
+ *     console, and the one registered there is the web-origin URL (see
+ *     src/integrations/google/config.ts).
  *
  * "/api" is the convention already established by apps/web (see
- * apps/web/vite.config.ts's proxy and apps/web/src/lib/api.ts, which
- * documents the same prefix for production behind a single reverse proxy).
- * It is a constant rather than a new environment variable on purpose:
- * adding an undocumented env var would put this out of step with
- * .env.example, which this ticket must not edit.
+ * apps/web/vite.config.ts's proxy, which strips the prefix before
+ * forwarding, and apps/web/src/lib/api.ts, which documents the same prefix
+ * for production behind a single reverse proxy).
  */
 export const WEB_API_PATH_PREFIX = "/api";
 
@@ -97,11 +64,11 @@ export const WEB_API_PATH_PREFIX = "/api";
  *
  * This value is never derived from the request. .env.example spells out
  * why: Origin/Referer on an inbound request are attacker-controlled, so
- * building the link from them would turn POST /auth/magic-link into a
- * machine for mailing somebody a valid sign-in token pointed at a site of
- * the attacker's choosing. Reading it only from the environment is what
- * makes that impossible, so this function takes no request parameter at
- * all -- there is nothing a caller could accidentally pass in.
+ * building a redirect target from them would let a caller steer where a
+ * sign-in lands -- and in the OAuth flow, where the authorization code
+ * itself gets delivered. Reading it only from the environment is what makes
+ * that impossible, so this function takes no request parameter at all --
+ * there is nothing a caller could accidentally pass in.
  */
 export function readWebAppBaseUrl(env: NodeJS.ProcessEnv = process.env): string {
   const raw = env.WEB_APP_BASE_URL?.trim();
@@ -122,36 +89,45 @@ export function readWebAppBaseUrl(env: NodeJS.ProcessEnv = process.env): string 
   }
 
   // Strip any trailing slash so callers can concatenate a rooted path
-  // without producing "//auth/verify".
+  // without producing "//dashboard".
   return value.replace(/\/+$/, "");
 }
 
-/** The URL that goes in the sign-in email. */
-export function buildMagicLinkUrl(token: string, env: NodeJS.ProcessEnv = process.env): string {
-  const base = readWebAppBaseUrl(env);
-  return `${base}${WEB_API_PATH_PREFIX}/auth/verify?token=${encodeURIComponent(token)}`;
-}
-
-/**
- * The URL the confirmation page's form POSTs to -- the same path as the
- * emailed link, through the web origin's proxy prefix, so the POST is
- * same-origin with the page and the session cookie it sets is first-party.
- *
- * Built from configuration, not from the incoming request, for the same
- * reason the link itself is (see readWebAppBaseUrl).
- */
-export function buildVerifyFormAction(env: NodeJS.ProcessEnv = process.env): string {
-  return `${readWebAppBaseUrl(env)}${WEB_API_PATH_PREFIX}/auth/verify`;
-}
-
-/** Where a successful sign-in lands. The page itself is a separate ticket. */
+/** Where a successful sign-in lands. */
 export function buildDashboardUrl(env: NodeJS.ProcessEnv = process.env): string {
   return `${readWebAppBaseUrl(env)}/dashboard`;
 }
 
-/** Where a bad/expired/already-used link lands. */
+/**
+ * Why a sign-in attempt did not finish. These exact strings are what
+ * apps/web's splash page matches on to show a message (see
+ * apps/web/src/pages/SplashPage.tsx), so they are a contract between the
+ * two apps, not free text.
+ *
+ *  * sign_in_cancelled -- the user said no at Google's consent screen, or
+ *    closed it. Not an error; the page says so gently.
+ *  * sign_in_expired -- the browser came back without the state/verifier
+ *    cookies this app set before the redirect: the attempt is older than
+ *    OAUTH_TRANSACTION_TTL_MS, or the cookies were cleared, or the callback
+ *    was reached without going through /auth/google first. "Start again" is
+ *    the whole remedy.
+ *  * email_unverified -- Google has the address but has not verified it, so
+ *    it cannot be used as an identity here (see
+ *    readIdentityFromTokenEndpointIdToken).
+ *  * sign_in_failed -- anything else, deliberately undifferentiated: a
+ *    rejected code, an unreachable Google, a misconfigured client. The
+ *    detail goes in the server log, not in a URL the user's browser (and
+ *    its history, and any proxy in between) keeps.
+ */
+export type SignInErrorReason =
+  | "sign_in_cancelled"
+  | "sign_in_expired"
+  | "email_unverified"
+  | "sign_in_failed";
+
+/** Where a failed or abandoned sign-in lands. */
 export function buildSignInErrorUrl(
-  reason: "invalid_link",
+  reason: SignInErrorReason,
   env: NodeJS.ProcessEnv = process.env,
 ): string {
   return `${readWebAppBaseUrl(env)}/?error=${reason}`;
@@ -170,8 +146,8 @@ export interface SessionCookieOptions {
  *
  *  * httpOnly: script on the page can never read the session token, so an
  *    XSS bug cannot exfiltrate it.
- *  * sameSite=lax, NOT strict: the sign-in link is a top-level navigation
- *    that starts in the user's mail client, i.e. cross-site. Lax is sent on
+ *  * sameSite=lax, NOT strict: the OAuth callback is a top-level navigation
+ *    that starts at accounts.google.com, i.e. cross-site. Lax is sent on
  *    exactly that case (top-level GET) while still being withheld from
  *    cross-site POSTs and subresource requests, which is the CSRF-relevant
  *    part. Strict is withheld on cross-site-initiated navigations and their
@@ -195,5 +171,42 @@ export function sessionCookieOptions(env: NodeJS.ProcessEnv = process.env): Sess
     sameSite: "lax",
     secure: readWebAppBaseUrl(env).startsWith("https:"),
     maxAge: Math.floor(SESSION_TTL_MS / 1000),
+  };
+}
+
+/**
+ * Attributes for the two short-lived cookies that carry a sign-in attempt's
+ * `state` nonce and PKCE verifier across the trip to Google.
+ *
+ * Same httpOnly/secure reasoning as the session cookie. Two differences
+ * that matter:
+ *
+ *  * sameSite MUST be lax, for a stronger reason than the session cookie's:
+ *    these cookies are READ on the callback request, which is a cross-site
+ *    top-level navigation from accounts.google.com. Under `strict` the
+ *    browser would not send them at all, and every single sign-in would
+ *    fail its own state check. (This is also why they cannot be `none`
+ *    without `secure`, which is why `secure` is derived the same way.)
+ *  * maxAge is minutes, not weeks: an abandoned attempt should stop being
+ *    a live half-transaction quickly, and these cookies are useless the
+ *    moment the callback has run (it clears them).
+ *
+ * Path is "/" rather than the callback's own path because the browser only
+ * sends a cookie whose path is a prefix of the request path, and these are
+ * set on a response to /auth/google but read on a request to
+ * /auth/google/callback -- which, through the web app's proxy, the browser
+ * sees as /api/auth/google/callback. "/" is the one value that is correct
+ * for every deployment shape, including one where the API is mounted
+ * somewhere other than /api.
+ */
+export function oauthTransactionCookieOptions(
+  env: NodeJS.ProcessEnv = process.env,
+): SessionCookieOptions {
+  return {
+    path: "/",
+    httpOnly: true,
+    sameSite: "lax",
+    secure: readWebAppBaseUrl(env).startsWith("https:"),
+    maxAge: Math.floor(OAUTH_TRANSACTION_TTL_MS / 1000),
   };
 }
