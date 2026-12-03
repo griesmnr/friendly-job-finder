@@ -101,6 +101,65 @@ describe("SplashPage", () => {
     expect(input.value).toBe("");
   });
 
+  it("uploads a file dropped onto the drop zone via the same flow as click-to-browse", async () => {
+    render(<SplashPage />);
+
+    const file = new File(["%PDF-1.4 fake resume bytes"], "resume.pdf", {
+      type: "application/pdf",
+    });
+    const dropzone = screen.getByTestId("resume-upload-dropzone");
+
+    fireEvent.dragOver(dropzone, { dataTransfer: { files: [file] } });
+    fireEvent.drop(dropzone, { dataTransfer: { files: [file] } });
+
+    await waitFor(() => {
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    const [url, requestInit] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/onboarding/resume");
+    expect(requestInit.method).toBe("POST");
+    expect(requestInit.body).toBeInstanceOf(FormData);
+    expect((requestInit.body as FormData).get("resume")).toBe(file);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it/i);
+    });
+  });
+
+  it("rejects an oversized file dropped onto the drop zone, without calling the upload endpoint", async () => {
+    render(<SplashPage />);
+
+    const oversizedFile = new File([new Uint8Array(11 * 1024 * 1024)], "huge-resume.pdf", {
+      type: "application/pdf",
+    });
+    const dropzone = screen.getByTestId("resume-upload-dropzone");
+
+    fireEvent.drop(dropzone, { dataTransfer: { files: [oversizedFile] } });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/over 10mb/i);
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("shows drag-over visual feedback on dragOver and removes it on dragLeave", () => {
+    render(<SplashPage />);
+
+    const dropzone = screen.getByTestId("resume-upload-dropzone");
+
+    // Use the explicit data attribute (rather than parsing className) so
+    // this doesn't get confused by the "hover:border-primary" class, which
+    // is always present in the class string regardless of drag state.
+    expect(dropzone).toHaveAttribute("data-drag-over", "false");
+
+    fireEvent.dragOver(dropzone, { dataTransfer: { files: [] } });
+    expect(dropzone).toHaveAttribute("data-drag-over", "true");
+
+    fireEvent.dragLeave(dropzone, { dataTransfer: { files: [] } });
+    expect(dropzone).toHaveAttribute("data-drag-over", "false");
+  });
+
   it("has a prominent connect-email CTA that links to the placeholder route", () => {
     render(<SplashPage />);
 
