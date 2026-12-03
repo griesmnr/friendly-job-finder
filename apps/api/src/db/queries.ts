@@ -1,6 +1,13 @@
 import type { ApplicationStatus } from "@friendly-job-finder/shared";
 import { pool } from "./client.js";
-import type { Application, StatusEvent, StatusEventSource, User } from "./types.js";
+import type {
+  Application,
+  MagicLinkToken,
+  Session,
+  StatusEvent,
+  StatusEventSource,
+  User,
+} from "./types.js";
 
 // Raw row shapes as Postgres returns them (snake_case columns), kept
 // private to this module -- callers only ever see the camelCase domain
@@ -30,6 +37,21 @@ interface StatusEventRow {
   raw_note: string | null;
 }
 
+interface MagicLinkTokenRow {
+  id: string;
+  user_id: string;
+  expires_at: Date;
+  consumed_at: Date | null;
+  created_at: Date;
+}
+
+interface SessionRow {
+  id: string;
+  user_id: string;
+  expires_at: Date;
+  created_at: Date;
+}
+
 function mapUserRow(row: UserRow): User {
   return { id: row.id, email: row.email, createdAt: row.created_at };
 }
@@ -41,6 +63,25 @@ function mapApplicationRow(row: ApplicationRow): Application {
     company: row.company,
     role: row.role,
     notes: row.notes,
+    createdAt: row.created_at,
+  };
+}
+
+function mapMagicLinkTokenRow(row: MagicLinkTokenRow): MagicLinkToken {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    expiresAt: row.expires_at,
+    consumedAt: row.consumed_at,
+    createdAt: row.created_at,
+  };
+}
+
+function mapSessionRow(row: SessionRow): Session {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    expiresAt: row.expires_at,
     createdAt: row.created_at,
   };
 }
@@ -59,26 +100,182 @@ function mapStatusEventRow(row: StatusEventRow): StatusEvent {
   };
 }
 
-export async function createUser(email: string): Promise<User> {
-  // Normalized to lowercase before insert (and so before the `users.email`
-  // unique constraint ever sees it) so "Nicole@Example.com" and
-  // "nicole@example.com" collide as the same account -- relevant because
-  // the upcoming magic-link ticket will create/find users by email, and
-  // email addresses are conventionally case-insensitive. This is the only
-  // place users get inserted right now, so normalizing here is enough;
-  // if a second insert path appears later, it needs the same normalization
-  // (or this should move to a DB-level `lower(email)` unique index/check
-  // instead of relying on every caller to remember).
-  const normalizedEmail = email.trim().toLowerCase();
-  if (normalizedEmail === "") {
+/**
+ * Lowercases and trims an email before it is stored or looked up, so that
+ * "Nicole@Example.com" and "nicole@example.com" are the same account --
+ * email addresses are conventionally case-insensitive, and the
+ * `users.email` unique constraint is a plain btree on the stored text, so
+ * it only collides if callers normalize first.
+ *
+ * The original note on createUser said "this is the only place users get
+ * inserted right now... if a second insert path appears later, it needs the
+ * same normalization". Magic-link sign-in IS that second path
+ * (findOrCreateUserByEmail below), so the rule now lives in one function
+ * that every read and write path calls, rather than being duplicated.
+ * A DB-level `lower(email)` unique index remains the stronger fix if
+ * inserts ever happen from outside this module.
+ */
+export function normalizeEmail(email: string): string {
+  const normalized = email.trim().toLowerCase();
+  if (normalized === "") {
     throw new Error("email must not be empty");
   }
+  return normalized;
+}
 
+export async function createUser(email: string): Promise<User> {
   const result = await pool.query<UserRow>(
     "INSERT INTO users (email) VALUES ($1) RETURNING id, email, created_at",
-    [normalizedEmail],
+    [normalizeEmail(email)],
   );
   return mapUserRow(result.rows[0]);
+}
+
+export async function findUserByEmail(email: string): Promise<User | null> {
+  const result = await pool.query<UserRow>(
+    "SELECT id, email, created_at FROM users WHERE email = $1",
+    [normalizeEmail(email)],
+  );
+  return result.rows.length > 0 ? mapUserRow(result.rows[0]) : null;
+}
+
+/**
+ * The magic-link sign-in path: there is no separate sign-up, so the first
+ * link request for an address creates the account and every later one finds
+ * it.
+ *
+ * `ON CONFLICT ... DO UPDATE` with a no-op SET rather than the more obvious
+ * SELECT-then-INSERT, or `DO NOTHING` + a second SELECT: both of those have
+ * a race where two concurrent link requests for a brand-new address either
+ * both try to insert (one gets a unique violation, so one sign-in request
+ * fails for no good reason) or the follow-up SELECT runs on a snapshot
+ * taken before the other transaction committed and finds no row at all.
+ * The upsert is a single statement, so Postgres resolves the conflict
+ * internally and both callers get the row.
+ *
+ * Cost of the no-op update, stated honestly: it writes a new row version
+ * on every sign-in request, so these rows accumulate dead tuples for
+ * autovacuum to reclaim. At one write per sign-in attempt that is
+ * irrelevant here; it would be worth revisiting if this ever became a
+ * high-frequency path.
+ */
+export async function findOrCreateUserByEmail(email: string): Promise<User> {
+  const result = await pool.query<UserRow>(
+    `INSERT INTO users (email) VALUES ($1)
+     ON CONFLICT (email) DO UPDATE SET email = users.email
+     RETURNING id, email, created_at`,
+    [normalizeEmail(email)],
+  );
+  return mapUserRow(result.rows[0]);
+}
+
+export interface CreateMagicLinkTokenInput {
+  userId: string;
+  /** SHA-256 digest of the token. The raw token must never be passed here. */
+  tokenHash: string;
+  expiresAt: Date;
+}
+
+export async function createMagicLinkToken(
+  input: CreateMagicLinkTokenInput,
+): Promise<MagicLinkToken> {
+  const result = await pool.query<MagicLinkTokenRow>(
+    `INSERT INTO magic_link_tokens (user_id, token_hash, expires_at)
+     VALUES ($1, $2, $3)
+     RETURNING id, user_id, expires_at, consumed_at, created_at`,
+    [input.userId, input.tokenHash, input.expiresAt],
+  );
+  return mapMagicLinkTokenRow(result.rows[0]);
+}
+
+/**
+ * Marks every still-unspent magic link for a user as consumed, so that
+ * requesting a new link leaves exactly one valid link outstanding.
+ *
+ * Returns how many were invalidated. The visible trade-off: if a user asks
+ * for a second link and then clicks the FIRST email, that click fails and
+ * they have to use the newer one. That is the usual behaviour for this kind
+ * of sign-in and it is the right side to err on -- the alternative is an
+ * account accumulating several simultaneously-valid bearer credentials,
+ * each sitting in an inbox, every time someone impatiently clicks "send me
+ * a link" twice.
+ */
+export async function invalidateUserMagicLinkTokens(userId: string): Promise<number> {
+  const result = await pool.query(
+    "UPDATE magic_link_tokens SET consumed_at = now() WHERE user_id = $1 AND consumed_at IS NULL",
+    [userId],
+  );
+  return result.rowCount ?? 0;
+}
+
+/**
+ * Spends a magic-link token, returning the user it belongs to, or null if
+ * the token is unknown, already spent, or expired.
+ *
+ * The check and the spend are ONE statement on purpose. A read-then-write
+ * version ("select it, see that consumed_at is null, update it") lets two
+ * requests carrying the same token both pass the read before either writes,
+ * so a single-use token gets used twice -- exactly the property this is
+ * supposed to guarantee. Here Postgres takes a row lock for the UPDATE and
+ * re-evaluates `consumed_at IS NULL` against the committed row, so the
+ * second caller matches no rows and gets null.
+ *
+ * `expires_at > now()` is evaluated by the database rather than compared in
+ * Node, so expiry does not depend on the API container's clock agreeing
+ * with whatever clock wrote the row.
+ */
+export async function consumeMagicLinkToken(tokenHash: string): Promise<{ userId: string } | null> {
+  const result = await pool.query<{ user_id: string }>(
+    `UPDATE magic_link_tokens
+     SET consumed_at = now()
+     WHERE token_hash = $1
+       AND consumed_at IS NULL
+       AND expires_at > now()
+     RETURNING user_id`,
+    [tokenHash],
+  );
+  return result.rows.length > 0 ? { userId: result.rows[0].user_id } : null;
+}
+
+export interface CreateSessionInput {
+  userId: string;
+  /** SHA-256 digest of the session token. The raw token must never be passed here. */
+  tokenHash: string;
+  expiresAt: Date;
+}
+
+export async function createSession(input: CreateSessionInput): Promise<Session> {
+  const result = await pool.query<SessionRow>(
+    `INSERT INTO sessions (user_id, token_hash, expires_at)
+     VALUES ($1, $2, $3)
+     RETURNING id, user_id, expires_at, created_at`,
+    [input.userId, input.tokenHash, input.expiresAt],
+  );
+  return mapSessionRow(result.rows[0]);
+}
+
+/**
+ * Resolves a session token digest to its owner, or null if there is no such
+ * session or it has expired. Expiry is checked in SQL (same reasoning as
+ * consumeMagicLinkToken) so an expired session can never be resurrected by
+ * a wrong clock in the API process.
+ */
+export async function findSessionUser(tokenHash: string): Promise<User | null> {
+  const result = await pool.query<UserRow>(
+    `SELECT users.id, users.email, users.created_at
+     FROM sessions
+     JOIN users ON users.id = sessions.user_id
+     WHERE sessions.token_hash = $1
+       AND sessions.expires_at > now()`,
+    [tokenHash],
+  );
+  return result.rows.length > 0 ? mapUserRow(result.rows[0]) : null;
+}
+
+/** Revokes one session (sign-out). Returns true if a row was actually deleted. */
+export async function deleteSession(tokenHash: string): Promise<boolean> {
+  const result = await pool.query("DELETE FROM sessions WHERE token_hash = $1", [tokenHash]);
+  return (result.rowCount ?? 0) > 0;
 }
 
 export interface CreateApplicationInput {
