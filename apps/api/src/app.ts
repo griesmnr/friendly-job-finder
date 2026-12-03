@@ -1,5 +1,10 @@
+import fastifyCookie from "@fastify/cookie";
+import fastifyFormBody from "@fastify/formbody";
 import { type ApplicationStatus, isApplicationStatus } from "@friendly-job-finder/shared";
 import Fastify, { type FastifyInstance } from "fastify";
+import { registerAuthRoutes } from "./auth/routes.js";
+import type { EmailSender } from "./email/sender.js";
+import { redactSensitiveQuery } from "./logging/redact.js";
 
 export interface HealthResponse {
   status: "ok";
@@ -12,6 +17,17 @@ export interface HealthResponse {
 export interface BuildAppOptions {
   /** Defaults to true so boot and request logs are never silent in normal operation. */
   logger?: boolean;
+  /**
+   * Where log lines go. Defaults to pino's own destination (stdout).
+   *
+   * This is here so the test suite can assert on what is actually written
+   * -- specifically that a raw magic-link token never appears in a log line
+   * (see src/logging/redact.ts). That property is not checkable from
+   * outside the process, and it is worth a seam this small.
+   */
+  logDestination?: { write(msg: string): void };
+  /** Test seam for the email provider -- see AuthRoutesOptions.emailSender. */
+  emailSender?: EmailSender;
 }
 
 export interface OnboardingResumeResponse {
@@ -21,7 +37,61 @@ export interface OnboardingResumeResponse {
 const DEFAULT_SAMPLE_STATUS: ApplicationStatus = "applied";
 
 export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
-  const app = Fastify({ logger: options.logger ?? true });
+  const app = Fastify({
+    logger:
+      (options.logger ?? true) === false
+        ? false
+        : {
+            // Mirrors Fastify's own default req serializer, except that the
+            // URL is passed through redactSensitiveQuery first. Set here,
+            // at the instance, rather than per route: GET /auth/verify
+            // carries a live single-use credential in its query string, and
+            // request/response/error logging would otherwise print it
+            // verbatim. Doing it once here also means a future route that
+            // takes a token in a URL is covered without anyone having to
+            // remember.
+            serializers: {
+              req(rawRequest) {
+                // At runtime Fastify hands the serializer its own request
+                // object (hence host/ip), while the type says
+                // IncomingMessage; narrowed structurally rather than with
+                // `any`.
+                const request = rawRequest as unknown as {
+                  method?: string;
+                  url?: string;
+                  host?: string;
+                  ip?: string;
+                  socket?: { remotePort?: number };
+                };
+                return {
+                  method: request.method,
+                  url: redactSensitiveQuery(request.url ?? ""),
+                  host: request.host,
+                  remoteAddress: request.ip,
+                  remotePort: request.socket?.remotePort,
+                };
+              },
+            },
+            ...(options.logDestination === undefined ? {} : { stream: options.logDestination }),
+          },
+  });
+
+  // Session cookie reading/writing for the auth routes below (and any
+  // future route that needs request.cookies). No `secret` is configured:
+  // the session cookie's value is an opaque 256-bit random token that is
+  // looked up server-side, so a signature would add key management without
+  // adding anything a forged value could get past -- see
+  // src/auth/session.ts.
+  app.register(fastifyCookie);
+
+  // application/x-www-form-urlencoded bodies. Fastify parses only JSON and
+  // text/plain out of the box, and the sign-in confirmation page
+  // (GET /auth/verify) submits a plain HTML form -- no JavaScript, so no
+  // way to choose a different content type. The official plugin rather
+  // than a hand-rolled parser: urlencoded has enough corners (repeated
+  // keys, "+" for space, percent-encoding) that bespoke parsing semantics
+  // on a route that establishes sessions is not worth saving a dependency.
+  app.register(fastifyFormBody);
 
   app.get("/health", async (): Promise<HealthResponse> => {
     // Runs isApplicationStatus (a real function from packages/shared, not
@@ -73,6 +143,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       return { status: "received" };
     },
   );
+
+  registerAuthRoutes(app, { emailSender: options.emailSender });
 
   return app;
 }

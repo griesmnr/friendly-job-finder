@@ -1,6 +1,6 @@
 import { APPLICATION_STATUSES } from "@friendly-job-finder/shared";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { closePool, pool } from "../src/db/client.js";
+import { closePool, getPool } from "../src/db/client.js";
 import {
   addStatusEvent,
   createApplication,
@@ -25,6 +25,12 @@ import {
 // Skipping either step fails every test in this file -- see the
 // connectivity check below for what that failure looks like.
 // --------------------------------------------------------------------------
+
+// The pool is built lazily (src/db/client.ts), so it has to be asked for.
+// Doing that once here, at module scope, is fine in THIS file and not in
+// production code: every test below needs Postgres anyway, so there is
+// nothing to be gained by deferring it further.
+const pool = getPool();
 
 beforeAll(async () => {
   try {

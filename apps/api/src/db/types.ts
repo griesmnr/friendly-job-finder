@@ -16,6 +16,33 @@ export interface Application {
 }
 
 /**
+ * A single-use, time-limited magic-link token record.
+ *
+ * Deliberately has NO token/token_hash field even though the column exists:
+ * callers never need the digest back (they either supply a token to consume
+ * or they supplied the digest to create the row), and the less the hash
+ * travels through application code, request bodies and log lines, the
+ * smaller the chance of it ending up somewhere it shouldn't. The raw token
+ * is of course never anywhere near this type.
+ */
+export interface MagicLinkToken {
+  id: string;
+  userId: string;
+  expiresAt: Date;
+  /** null until the token is spent or invalidated by a newer link request. */
+  consumedAt: Date | null;
+  createdAt: Date;
+}
+
+/** A server-side session, keyed in the DB by the hash of the cookie's token. */
+export interface Session {
+  id: string;
+  userId: string;
+  expiresAt: Date;
+  createdAt: Date;
+}
+
+/**
  * Provenance of a status event: did a person log it by hand, or did it come
  * from parsing an email. Kept local to apps/api -- unlike ApplicationStatus,
  * the ticket for this table doesn't ask for this list to live in
