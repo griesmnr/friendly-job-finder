@@ -1,19 +1,37 @@
-import { render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import App from "./App.tsx";
 
 describe("App", () => {
-  it("renders the app heading, not the default Vite template", () => {
-    render(<App />);
-
-    expect(screen.getByText("friendly-job-finder")).toBeInTheDocument();
-    expect(screen.queryByText(/Vite \+ React/i)).not.toBeInTheDocument();
-    expect(screen.queryByText(/count is/i)).not.toBeInTheDocument();
+  beforeEach(() => {
+    window.history.pushState({}, "", "/");
   });
 
-  it("shows a sample application status from the shared package", () => {
+  afterEach(() => {
+    window.history.pushState({}, "", "/");
+  });
+
+  it("renders the splash page at the root route", () => {
     render(<App />);
 
-    expect(screen.getByTestId("status-pill").textContent).toMatch(/Sample status:/);
+    expect(screen.getByText(/here to help you find a job/i)).toBeInTheDocument();
+    expect(screen.getByTestId("connect-email-cta")).toBeInTheDocument();
+  });
+
+  it("navigates to the connect-email placeholder when the CTA is clicked", () => {
+    render(<App />);
+
+    fireEvent.click(screen.getByTestId("connect-email-cta"));
+
+    expect(window.location.pathname).toBe("/connect-email");
+    expect(screen.getByText(/isn't built yet/i)).toBeInTheDocument();
+  });
+
+  it("renders the connect-email placeholder directly when that is the current path", () => {
+    window.history.pushState({}, "", "/connect-email");
+    render(<App />);
+
+    expect(screen.getByText(/isn't built yet/i)).toBeInTheDocument();
+    expect(screen.queryByText(/here to help you find a job/i)).not.toBeInTheDocument();
   });
 });
