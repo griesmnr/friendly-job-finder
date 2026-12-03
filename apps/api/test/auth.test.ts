@@ -522,6 +522,32 @@ describe("POST /auth/magic-link rate limiting", () => {
     });
     expect(legitimate.statusCode).toBe(202);
   });
+
+  it("leaves other routes alone -- the limiter is scoped to this route, not global", async () => {
+    // @fastify/rate-limit is registered app-wide with `global: false` (see
+    // src/app.ts) so that it does nothing unless a route opts in via
+    // `config.rateLimit`, which only POST /auth/magic-link does today.
+    // Nothing protects that scoping from regressing -- a future change to
+    // `global: true`, or a global `max`/`timeWindow` added to the plugin's
+    // own registration options, would silently start throttling every
+    // route in the app. Firing well more than this route's own limit at an
+    // unrelated route, from the same source, pins that it stays unaffected.
+    const app = buildApp({ logger: false, emailSender: fakeSender() });
+
+    const responses = [];
+    for (let i = 0; i < MAGIC_LINK_RATE_LIMIT_MAX + 5; i++) {
+      responses.push(
+        await app.inject({
+          method: "GET",
+          url: "/health",
+          remoteAddress: "203.0.113.200",
+        }),
+      );
+    }
+
+    expect(responses.every((response) => response.statusCode === 200)).toBe(true);
+    expect(responses.some((response) => response.statusCode === 429)).toBe(false);
+  });
 });
 
 describe("GET /auth/verify (confirmation page)", () => {

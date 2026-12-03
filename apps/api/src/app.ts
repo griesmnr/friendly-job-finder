@@ -181,6 +181,15 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   app.register(async (instance) => {
     registerAuthRoutes(instance, { emailSender: options.emailSender });
   });
+  // Called directly on `app`, NOT wrapped in its own register() the way
+  // registerAuthRoutes is above -- fine today because no applications
+  // route sets `config.rateLimit`. If one ever does, it will hit the exact
+  // same silent-no-op trap documented on registerAuthRoutes's wrapper: a
+  // route defined directly on `app` right after an unawaited
+  // app.register(fastifyRateLimit, ...) can race ahead of that plugin's
+  // onRoute hook and have its rate-limit config quietly ignored. Wrap this
+  // call in its own app.register(async (instance) => {...}) too, the same
+  // way, before adding rate limiting to anything registered here.
   registerApplicationRoutes(app);
 
   return app;

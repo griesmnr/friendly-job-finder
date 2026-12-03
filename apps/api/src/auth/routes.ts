@@ -202,14 +202,38 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRoutesOpti
           // address, never anything derived from the request body, so a
           // request that fails body validation (bad/missing email) still
           // counts against the same per-IP bucket as a valid one.
+          //
+          // request.ip is only a meaningful per-client key if Fastify is
+          // told to trust and parse a proxy's X-Forwarded-For -- which
+          // today it is not (no `trustProxy` option is set anywhere this
+          // app is built). Right now that's harmless: nothing sits in
+          // front of this app and there's no browser-facing sign-in UI yet
+          // that would hit this route through one. But apps/web's
+          // vite.config.ts already documents that production runs behind a
+          // reverse proxy, and the moment that's true here too, EVERY
+          // request from EVERY user will arrive from the proxy's one
+          // address, request.ip will be that same address for all of
+          // them, and this limiter silently becomes a single shared
+          // 10-requests/minute cap for the whole userbase -- a
+          // self-inflicted DoS, not a per-user guard. Whoever wires up the
+          // reverse proxy MUST also configure Fastify's `trustProxy`
+          // (https://fastify.dev/docs/latest/Reference/Server/#trustproxy)
+          // correctly for the proxy topology in front of it, or this
+          // keyGenerator needs to change with it.
           keyGenerator: (request) => request.ip,
           // @fastify/rate-limit throws whatever this returns, and Fastify's
           // error handling reads the status code off a `statusCode`
           // property on the thrown value -- omit it and a blocked request
           // gets a 500 instead of a 429 (easy to miss because the body
           // still looks right). `context.statusCode` is the plugin's own
-          // 429, so this just keeps the house {error, message} shape
-          // instead of the plugin's default plain-text Error message.
+          // 429. The resulting body is {statusCode, error, message} --
+          // NOT the plain {error, message} shape every other error on this
+          // route uses (invalid_email, email_not_configured,
+          // email_send_failed): statusCode can't be dropped without losing
+          // the real 429, so this is the one error body in this codebase
+          // that carries it. Kept `error`/`message` matching the house
+          // style anyway, rather than the plugin's default plain-text
+          // Error message, so callers get a parseable reason code too.
           errorResponseBuilder: (_request, context) => ({
             statusCode: context.statusCode,
             error: "rate_limited",

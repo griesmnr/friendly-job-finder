@@ -36,9 +36,19 @@ export const SESSION_COOKIE_NAME = "fjf_session";
  * scales with how fast a single client can fire requests, which is exactly
  * what a per-IP limiter bounds. It is not an anti-enumeration measure
  * (POST /auth/magic-link already answers identically regardless of whether
- * the address has an account, limiter or not) and it is not trying to stop
- * someone from emailing a stranger one unwanted sign-in link -- a single
- * link is harmless noise, not the nuisance this is for.
+ * the address has an account, limiter or not).
+ *
+ * This BOUNDS the abuse, it does not eliminate it: at this limit, one IP
+ * can still make 10 requests/minute indefinitely -- 14,400/day to a single
+ * address. That is real mailbombing, and at that volume it would exhaust a
+ * typical free-tier provider quota (e.g. Resend's 3,000/month) in about 5
+ * hours. The point of this limiter is to make that cost deliberate and
+ * slow instead of free and instantaneous (which is what "no rate limit at
+ * all" meant), not to make sustained single-IP abuse impossible. Getting
+ * closer to "impossible" would mean a much lower limit, which starts
+ * fighting legitimate retries, or a smarter (e.g. exponentially backing
+ * off, or multi-tier) limiter -- out of scope for the "doesn't need to be
+ * sophisticated" v1 this ticket asked for.
  *
  * Per-email limiting was considered and deliberately left out of v1: it
  * would require parsing/validating the body before the limiter can even
