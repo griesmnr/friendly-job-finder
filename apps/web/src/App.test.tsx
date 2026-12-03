@@ -1,5 +1,5 @@
-import { fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App.tsx";
 
 describe("App", () => {
@@ -8,6 +8,7 @@ describe("App", () => {
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     window.history.pushState({}, "", "/");
   });
 
@@ -33,5 +34,17 @@ describe("App", () => {
 
     expect(screen.getByText(/isn't built yet/i)).toBeInTheDocument();
     expect(screen.queryByText(/here to help you find a job/i)).not.toBeInTheDocument();
+  });
+
+  it("redirects a signed-out visitor hitting /dashboard directly to the splash page", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 401 })));
+    window.history.pushState({}, "", "/dashboard");
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/here to help you find a job/i)).toBeInTheDocument();
+    });
+    expect(window.location.pathname).toBe("/");
   });
 });
