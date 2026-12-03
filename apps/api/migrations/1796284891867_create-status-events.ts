@@ -5,11 +5,20 @@ export const shorthands: ColumnDefinitions | undefined = undefined;
 
 // Allowed `status` values come from packages/shared's APPLICATION_STATUSES
 // -- the single source of truth for the status list -- rather than being
-// retyped here. If that list changes, this CHECK constraint's SQL text
-// changes with it on the next migration that touches it (CHECK constraints
-// can't "import" a runtime array -- Postgres only sees the literal SQL
-// below), but at least the TypeScript source never duplicates the list by
-// hand.
+// retyped here. But this only fixes the constraint's SQL text AT THE TIME
+// THIS FILE WAS WRITTEN: node-pg-migrate keys applied migrations by
+// filename, so once this migration has run against a DB, editing this file
+// is a permanent no-op there -- `up` will just report "No migrations to
+// run!" and the already-created constraint keeps whatever values were
+// baked in originally. If APPLICATION_STATUSES ever gains or loses a
+// value, that does NOT update this constraint automatically -- it requires
+// a NEW migration that ALTERs/replaces this CHECK constraint. Until that
+// migration exists, shared and the DB can silently drift apart: fresh DBs
+// would even pass a naive "is this status accepted" test (nothing to
+// compare against yet), while existing DBs would reject the new status at
+// runtime. See db.test.ts's "DB CHECK constraint matches
+// APPLICATION_STATUSES" test, which exists specifically to catch that
+// drift instead of letting it pass silently.
 const statusCheck = `status IN (${APPLICATION_STATUSES.map((status) => `'${status}'`).join(", ")})`;
 
 // "source" here is e-mail/manual provenance of the status event itself (did

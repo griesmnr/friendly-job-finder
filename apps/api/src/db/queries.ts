@@ -60,9 +60,23 @@ function mapStatusEventRow(row: StatusEventRow): StatusEvent {
 }
 
 export async function createUser(email: string): Promise<User> {
+  // Normalized to lowercase before insert (and so before the `users.email`
+  // unique constraint ever sees it) so "Nicole@Example.com" and
+  // "nicole@example.com" collide as the same account -- relevant because
+  // the upcoming magic-link ticket will create/find users by email, and
+  // email addresses are conventionally case-insensitive. This is the only
+  // place users get inserted right now, so normalizing here is enough;
+  // if a second insert path appears later, it needs the same normalization
+  // (or this should move to a DB-level `lower(email)` unique index/check
+  // instead of relying on every caller to remember).
+  const normalizedEmail = email.trim().toLowerCase();
+  if (normalizedEmail === "") {
+    throw new Error("email must not be empty");
+  }
+
   const result = await pool.query<UserRow>(
     "INSERT INTO users (email) VALUES ($1) RETURNING id, email, created_at",
-    [email],
+    [normalizedEmail],
   );
   return mapUserRow(result.rows[0]);
 }

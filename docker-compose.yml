@@ -9,22 +9,30 @@ services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
-    env_file:
-      - .env
     environment:
       # USER/PASSWORD/DB are read directly by this container (see
       # .env.example) to initialize the database on first boot. HOST/PORT
       # are deliberately NOT passed through here -- .env.example documents
       # those as host-side values for code/tools connecting to the
       # published port below, not something the container itself reads.
+      #
+      # Deliberately no `env_file: - .env` on this service (unlike `dev`
+      # below): that would inject the WHOLE .env file -- ANTHROPIC_API_KEY,
+      # SENDGRID_API_KEY, RESEND_API_KEY, RABBITMQ_DEFAULT_PASS, all of it --
+      # into the Postgres container for no reason. These three vars are the
+      # only ones Postgres's image actually reads, so they're listed
+      # individually instead.
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB}
     ports:
       # Loopback only, same reasoning as `dev`'s ports above. Published on
-      # the container's native 5432 regardless of host POSTGRES_PORT --
-      # .env.example's POSTGRES_PORT is for host-side tools, not this file.
-      - "127.0.0.1:5432:5432"
+      # the HOST side at POSTGRES_PORT (.env.example's host-side port for
+      # code/tools connecting in -- defaults to 5432 if unset, e.g. when
+      # another local Postgres already owns 5432) but always the
+      # container's native 5432 on the right of the mapping -- that's fixed
+      # by the postgres image itself, not configurable via env.
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:

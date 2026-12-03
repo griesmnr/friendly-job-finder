@@ -3,6 +3,13 @@
 // the rest of apps/api, instead of node-pg-migrate's default DATABASE_URL.
 //
 // Usage: tsx scripts/migrate.ts up|down [count]
+//
+// `count` is passed straight through to node-pg-migrate. Note its default
+// (when omitted) is NOT symmetric between directions: `up` with no count
+// runs ALL pending migrations, but `down` with no count rolls back only
+// ONE. `pnpm migrate:down` (apps/api/package.json) therefore undoes a
+// single migration, not the whole schema -- pass an explicit count
+// (`pnpm migrate:down -- 3`) to roll back more than one.
 import { runner } from "node-pg-migrate";
 import { readPostgresConfig } from "../src/db/config.js";
 
@@ -13,7 +20,14 @@ if (direction !== "up" && direction !== "down") {
 }
 
 const countArg = process.argv[3];
-const count = countArg === undefined ? undefined : Number(countArg);
+let count: number | undefined;
+if (countArg !== undefined) {
+  count = Number(countArg);
+  if (!Number.isInteger(count)) {
+    console.error(`Usage: migrate.ts <up|down> [count] -- "${countArg}" is not an integer`);
+    process.exit(1);
+  }
+}
 
 await runner({
   databaseUrl: readPostgresConfig(),
