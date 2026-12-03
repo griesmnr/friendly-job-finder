@@ -18,8 +18,8 @@ services:
       #
       # Deliberately no `env_file: - .env` on this service (unlike `dev`
       # below): that would inject the WHOLE .env file -- ANTHROPIC_API_KEY,
-      # SENDGRID_API_KEY, RESEND_API_KEY, RABBITMQ_DEFAULT_PASS, all of it --
-      # into the Postgres container for no reason. These three vars are the
+      # GOOGLE_CLIENT_SECRET, SECRET_ENCRYPTION_KEY, RABBITMQ_DEFAULT_PASS,
+      # all of it -- into the Postgres container for no reason. These three vars are the
       # only ones Postgres's image actually reads, so they're listed
       # individually instead.
       POSTGRES_USER: ${POSTGRES_USER}
