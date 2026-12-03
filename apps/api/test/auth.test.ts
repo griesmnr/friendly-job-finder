@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { buildApp } from "../src/app.js";
 import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
 import { hashToken } from "../src/auth/tokens.js";
-import { closePool, pool } from "../src/db/client.js";
+import { closePool, getPool } from "../src/db/client.js";
 import { createMagicLinkToken, createSession, findUserByEmail } from "../src/db/queries.js";
 import type { EmailMessage, EmailSender } from "../src/email/sender.js";
 
@@ -18,6 +18,11 @@ import type { EmailMessage, EmailSender } from "../src/email/sender.js";
 // test/email-sender.test.ts covers the provider HTTP calls themselves with
 // fetch stubbed.
 // --------------------------------------------------------------------------
+
+// Lazily-built pool (src/db/client.ts), asked for once here. Same note as
+// test/db.test.ts: fine in a suite that cannot run without Postgres, not
+// something production code should do.
+const pool = getPool();
 
 /**
  * Environment variables these tests own. Each test starts with all of them
@@ -98,6 +103,29 @@ async function requestMagicLink(
   });
   expect(response.statusCode).toBe(202);
   return tokenFromEmail(sender.sent[sender.sent.length - 1]);
+}
+
+/**
+ * Submits the confirmation form the way a browser would: an
+ * application/x-www-form-urlencoded POST with the token in a hidden field.
+ * This -- not the GET -- is what actually spends the token.
+ */
+async function confirmSignIn(app: ReturnType<typeof buildApp>, token: string) {
+  return app.inject({
+    method: "POST",
+    url: "/auth/verify",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    payload: `token=${encodeURIComponent(token)}`,
+  });
+}
+
+/** Whether the token is still unspent, read straight from the table. */
+async function tokenIsUnspent(token: string): Promise<boolean> {
+  const rows = await pool.query<{ consumed_at: Date | null }>(
+    "SELECT consumed_at FROM magic_link_tokens WHERE token_hash = $1",
+    [hashToken(token)],
+  );
+  return rows.rows.length === 1 && rows.rows[0].consumed_at === null;
 }
 
 beforeAll(async () => {
@@ -320,19 +348,23 @@ describe("POST /auth/magic-link", () => {
     const secondToken = await requestMagicLink(app, sender, "nicole@example.com");
     expect(secondToken).not.toBe(firstToken);
 
-    const stale = await app.inject({
+    // The stale link fails at both steps: its confirmation page is not even
+    // offered, and submitting it anyway is refused.
+    const stalePage = await app.inject({
       method: "GET",
       url: `/auth/verify?token=${encodeURIComponent(firstToken)}`,
     });
-    expect(stale.statusCode).toBe(302);
-    expect(stale.headers.location).toBe("http://localhost:5173/?error=invalid_link");
-    expect(setCookieHeader(stale.headers)).toBeUndefined();
+    expect(stalePage.statusCode).toBe(302);
+    expect(stalePage.headers.location).toBe("http://localhost:5173/?error=invalid_link");
+    expect(setCookieHeader(stalePage.headers)).toBeUndefined();
 
-    const fresh = await app.inject({
-      method: "GET",
-      url: `/auth/verify?token=${encodeURIComponent(secondToken)}`,
-    });
-    expect(fresh.statusCode).toBe(302);
+    const staleConfirm = await confirmSignIn(app, firstToken);
+    expect(staleConfirm.statusCode).toBe(303);
+    expect(staleConfirm.headers.location).toBe("http://localhost:5173/?error=invalid_link");
+    expect(setCookieHeader(staleConfirm.headers)).toBeUndefined();
+
+    const fresh = await confirmSignIn(app, secondToken);
+    expect(fresh.statusCode).toBe(303);
     expect(fresh.headers.location).toBe("http://localhost:5173/dashboard");
   });
 
@@ -400,8 +432,39 @@ describe("POST /auth/magic-link", () => {
   });
 });
 
-describe("GET /auth/verify", () => {
-  it("signs the user in: redirects to the dashboard and sets an HttpOnly, SameSite=Lax session cookie", async () => {
+describe("GET /auth/verify (confirmation page)", () => {
+  it("does NOT consume the token -- an automated prefetch of the link leaves it usable", async () => {
+    // The scenario this exists for: Microsoft Defender Safe Links, Google's
+    // link scanner and most mail security gateways fetch every URL in a
+    // message before the recipient touches it. If that GET spent the token,
+    // sign-in would be broken for everyone on a managed mail tenant.
+    const sender = fakeSender();
+    const app = buildApp({ logger: false, emailSender: sender });
+    const token = await requestMagicLink(app, sender, "nicole@example.com");
+
+    // Several GETs, as a scanner and then the user's own browser would do.
+    for (let i = 0; i < 3; i++) {
+      const page = await app.inject({
+        method: "GET",
+        url: `/auth/verify?token=${encodeURIComponent(token)}`,
+      });
+      expect(page.statusCode).toBe(200);
+      // No session is established by a GET, at all.
+      expect(setCookieHeader(page.headers)).toBeUndefined();
+    }
+
+    expect(await tokenIsUnspent(token)).toBe(true);
+    expect((await pool.query("SELECT id FROM sessions")).rows).toHaveLength(0);
+
+    // Only the form submission signs in -- and only then is it spent.
+    const confirmed = await confirmSignIn(app, token);
+    expect(confirmed.statusCode).toBe(303);
+    expect(confirmed.headers.location).toBe("http://localhost:5173/dashboard");
+    expect(await tokenIsUnspent(token)).toBe(false);
+    expect((await pool.query("SELECT id FROM sessions")).rows).toHaveLength(1);
+  });
+
+  it("renders a no-JavaScript form that POSTs the token back, with the token HTML-escaped", async () => {
     const sender = fakeSender();
     const app = buildApp({ logger: false, emailSender: sender });
     const token = await requestMagicLink(app, sender, "nicole@example.com");
@@ -411,7 +474,79 @@ describe("GET /auth/verify", () => {
       url: `/auth/verify?token=${encodeURIComponent(token)}`,
     });
 
-    expect(response.statusCode).toBe(302);
+    expect(response.statusCode).toBe(200);
+    expect(response.headers["content-type"]).toContain("text/html");
+    // A page carrying a live token must not be cached anywhere.
+    expect(response.headers["cache-control"]).toBe("no-store");
+    expect(response.headers["referrer-policy"]).toBe("no-referrer");
+
+    const html = response.body;
+    expect(html).toContain('method="post"');
+    expect(html).toContain('action="http://localhost:5173/api/auth/verify"');
+    expect(html).toContain(`name="token" value="${token}"`);
+    expect(html).toContain('type="submit"');
+    // A scanner will not press a button; it also must find nothing that
+    // runs or fetches on its own.
+    expect(html).not.toContain("<script");
+    expect(html).not.toContain("javascript:");
+  });
+
+  it("escapes a hostile token instead of reflecting it into the page", async () => {
+    // Unreachable today (the page only renders for a token that is
+    // currently valid, and valid tokens are base64url) -- escaped anyway,
+    // because "currently unreachable" is not a security property.
+    const app = buildApp({ logger: false, emailSender: fakeSender() });
+    const user = await pool.query<{ id: string }>(
+      "INSERT INTO users (email) VALUES ('xss@example.com') RETURNING id",
+    );
+    const token = '"><script>alert(1)</script>';
+    await createMagicLinkToken({
+      userId: user.rows[0].id,
+      tokenHash: hashToken(token),
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+
+    const response = await app.inject({
+      method: "GET",
+      url: `/auth/verify?token=${encodeURIComponent(token)}`,
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.body).not.toContain("<script>alert(1)</script>");
+    expect(response.body).toContain("&quot;&gt;&lt;script&gt;");
+  });
+
+  it("redirects an unknown, expired or already-spent token away without rendering a form", async () => {
+    const sender = fakeSender();
+    const app = buildApp({ logger: false, emailSender: sender });
+    const token = await requestMagicLink(app, sender, "nicole@example.com");
+    await confirmSignIn(app, token);
+
+    const spent = await app.inject({
+      method: "GET",
+      url: `/auth/verify?token=${encodeURIComponent(token)}`,
+    });
+    const unknown = await app.inject({ method: "GET", url: "/auth/verify?token=nope" });
+    const missing = await app.inject({ method: "GET", url: "/auth/verify" });
+    const empty = await app.inject({ method: "GET", url: "/auth/verify?token=" });
+
+    for (const response of [spent, unknown, missing, empty]) {
+      expect(response.statusCode).toBe(302);
+      expect(response.headers.location).toBe("http://localhost:5173/?error=invalid_link");
+      expect(response.body).not.toContain("Confirm sign-in");
+    }
+  });
+});
+
+describe("POST /auth/verify", () => {
+  it("signs the user in: redirects to the dashboard and sets an HttpOnly, SameSite=Lax session cookie", async () => {
+    const sender = fakeSender();
+    const app = buildApp({ logger: false, emailSender: sender });
+    const token = await requestMagicLink(app, sender, "nicole@example.com");
+
+    const response = await confirmSignIn(app, token);
+
+    expect(response.statusCode).toBe(303);
     expect(response.headers.location).toBe("http://localhost:5173/dashboard");
 
     const header = setCookieHeader(response.headers) ?? "";
@@ -431,10 +566,7 @@ describe("GET /auth/verify", () => {
     const app = buildApp({ logger: false, emailSender: sender });
     const token = await requestMagicLink(app, sender, "nicole@example.com");
 
-    const response = await app.inject({
-      method: "GET",
-      url: `/auth/verify?token=${encodeURIComponent(token)}`,
-    });
+    const response = await confirmSignIn(app, token);
 
     expect(response.headers.location).toBe("https://jobs.example.com/dashboard");
     expect(setCookieHeader(response.headers) ?? "").toContain("Secure");
@@ -446,10 +578,7 @@ describe("GET /auth/verify", () => {
     const app = buildApp({ logger: false, emailSender: sender });
     const token = await requestMagicLink(app, sender, "nicole@example.com");
 
-    const response = await app.inject({
-      method: "GET",
-      url: `/auth/verify?token=${encodeURIComponent(token)}`,
-    });
+    const response = await confirmSignIn(app, token);
     const sessionToken = sessionTokenFromHeaders(response.headers);
 
     const rows = await pool.query("SELECT * FROM sessions");
@@ -463,19 +592,13 @@ describe("GET /auth/verify", () => {
     const app = buildApp({ logger: false, emailSender: sender });
     const token = await requestMagicLink(app, sender, "nicole@example.com");
 
-    const first = await app.inject({
-      method: "GET",
-      url: `/auth/verify?token=${encodeURIComponent(token)}`,
-    });
-    expect(first.statusCode).toBe(302);
+    const first = await confirmSignIn(app, token);
+    expect(first.statusCode).toBe(303);
     expect(first.headers.location).toBe("http://localhost:5173/dashboard");
     const sessionToken = sessionTokenFromHeaders(first.headers);
 
-    const second = await app.inject({
-      method: "GET",
-      url: `/auth/verify?token=${encodeURIComponent(token)}`,
-    });
-    expect(second.statusCode).toBe(302);
+    const second = await confirmSignIn(app, token);
+    expect(second.statusCode).toBe(303);
     expect(second.headers.location).toBe("http://localhost:5173/?error=invalid_link");
     expect(setCookieHeader(second.headers)).toBeUndefined();
 
@@ -498,11 +621,7 @@ describe("GET /auth/verify", () => {
     const app = buildApp({ logger: false, emailSender: sender });
     const token = await requestMagicLink(app, sender, "nicole@example.com");
 
-    const results = await Promise.all(
-      Array.from({ length: 5 }, () =>
-        app.inject({ method: "GET", url: `/auth/verify?token=${encodeURIComponent(token)}` }),
-      ),
-    );
+    const results = await Promise.all(Array.from({ length: 5 }, () => confirmSignIn(app, token)));
 
     const signedIn = results.filter(
       (result) => result.headers.location === "http://localhost:5173/dashboard",
@@ -526,29 +645,81 @@ describe("GET /auth/verify", () => {
       expiresAt: new Date(Date.now() - 1000),
     });
 
-    const response = await app.inject({
-      method: "GET",
-      url: `/auth/verify?token=${encodeURIComponent(token)}`,
-    });
+    const response = await confirmSignIn(app, token);
 
-    expect(response.statusCode).toBe(302);
+    expect(response.statusCode).toBe(303);
     expect(response.headers.location).toBe("http://localhost:5173/?error=invalid_link");
     expect(setCookieHeader(response.headers)).toBeUndefined();
     expect((await pool.query("SELECT id FROM sessions")).rows).toHaveLength(0);
   });
 
-  it("rejects an unknown or missing token with the same response as every other failure", async () => {
+  it("rejects an unknown, missing or empty token with the same response as every other failure", async () => {
     const app = buildApp({ logger: false, emailSender: fakeSender() });
 
-    const unknown = await app.inject({ method: "GET", url: "/auth/verify?token=nope" });
-    const missing = await app.inject({ method: "GET", url: "/auth/verify" });
-    const empty = await app.inject({ method: "GET", url: "/auth/verify?token=" });
+    const unknown = await confirmSignIn(app, "nope");
+    const empty = await confirmSignIn(app, "");
+    const noField = await app.inject({
+      method: "POST",
+      url: "/auth/verify",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      payload: "",
+    });
 
-    for (const response of [unknown, missing, empty]) {
-      expect(response.statusCode).toBe(302);
+    for (const response of [unknown, empty, noField]) {
+      expect(response.statusCode).toBe(303);
       expect(response.headers.location).toBe("http://localhost:5173/?error=invalid_link");
       expect(setCookieHeader(response.headers)).toBeUndefined();
     }
+  });
+
+  it("accepts a JSON body too, so the web app can confirm without a form post", async () => {
+    const sender = fakeSender();
+    const app = buildApp({ logger: false, emailSender: sender });
+    const token = await requestMagicLink(app, sender, "nicole@example.com");
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/auth/verify",
+      payload: { token },
+    });
+
+    expect(response.statusCode).toBe(303);
+    expect(response.headers.location).toBe("http://localhost:5173/dashboard");
+  });
+
+  it("refuses a cross-site form submission (login CSRF) without consuming the token", async () => {
+    const sender = fakeSender();
+    const app = buildApp({ logger: false, emailSender: sender });
+    const token = await requestMagicLink(app, sender, "nicole@example.com");
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/auth/verify",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        "sec-fetch-site": "cross-site",
+      },
+      payload: `token=${encodeURIComponent(token)}`,
+    });
+
+    expect(response.statusCode).toBe(403);
+    expect(setCookieHeader(response.headers)).toBeUndefined();
+    // Refused before the consume, so a blocked attempt does not burn the
+    // user's link.
+    expect(await tokenIsUnspent(token)).toBe(true);
+
+    // Same-origin submission still works.
+    const sameOrigin = await app.inject({
+      method: "POST",
+      url: "/auth/verify",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        "sec-fetch-site": "same-origin",
+      },
+      payload: `token=${encodeURIComponent(token)}`,
+    });
+    expect(sameOrigin.statusCode).toBe(303);
+    expect(sameOrigin.headers.location).toBe("http://localhost:5173/dashboard");
   });
 });
 
@@ -588,10 +759,7 @@ describe("requireSession", () => {
     const sender = fakeSender();
     const app = buildApp({ logger: false, emailSender: sender });
     const token = await requestMagicLink(app, sender, "nicole@example.com");
-    const verify = await app.inject({
-      method: "GET",
-      url: `/auth/verify?token=${encodeURIComponent(token)}`,
-    });
+    const verify = await confirmSignIn(app, token);
     const sessionToken = sessionTokenFromHeaders(verify.headers);
 
     const response = await app.inject({
@@ -632,10 +800,7 @@ describe("POST /auth/sign-out", () => {
     const sender = fakeSender();
     const app = buildApp({ logger: false, emailSender: sender });
     const token = await requestMagicLink(app, sender, "nicole@example.com");
-    const verify = await app.inject({
-      method: "GET",
-      url: `/auth/verify?token=${encodeURIComponent(token)}`,
-    });
+    const verify = await confirmSignIn(app, token);
     const sessionToken = sessionTokenFromHeaders(verify.headers);
 
     const signOut = await app.inject({
@@ -686,13 +851,11 @@ describe("logging", () => {
     });
 
     const token = await requestMagicLink(app, sender, "nicole@example.com");
+    // Both steps of the flow: the GET carries the token in its URL (the
+    // leak this guards), the POST carries it in a body (never logged).
     await app.inject({ method: "GET", url: `/auth/verify?token=${encodeURIComponent(token)}` });
-    const sessionTokenRequest = await app.inject({
-      method: "POST",
-      url: "/auth/magic-link",
-      payload: { email: "nicole@example.com" },
-    });
-    expect(sessionTokenRequest.statusCode).toBe(202);
+    const confirmed = await confirmSignIn(app, token);
+    expect(confirmed.statusCode).toBe(303);
 
     const logOutput = lines.join("\n");
     // Sanity check that logging actually happened -- otherwise this test

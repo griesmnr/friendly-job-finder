@@ -88,6 +88,18 @@ export function buildMagicLinkUrl(token: string, env: NodeJS.ProcessEnv = proces
   return `${base}${WEB_API_PATH_PREFIX}/auth/verify?token=${encodeURIComponent(token)}`;
 }
 
+/**
+ * The URL the confirmation page's form POSTs to -- the same path as the
+ * emailed link, through the web origin's proxy prefix, so the POST is
+ * same-origin with the page and the session cookie it sets is first-party.
+ *
+ * Built from configuration, not from the incoming request, for the same
+ * reason the link itself is (see readWebAppBaseUrl).
+ */
+export function buildVerifyFormAction(env: NodeJS.ProcessEnv = process.env): string {
+  return `${readWebAppBaseUrl(env)}${WEB_API_PATH_PREFIX}/auth/verify`;
+}
+
 /** Where a successful sign-in lands. The page itself is a separate ticket. */
 export function buildDashboardUrl(env: NodeJS.ProcessEnv = process.env): string {
   return `${readWebAppBaseUrl(env)}/dashboard`;

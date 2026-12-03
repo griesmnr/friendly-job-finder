@@ -1,5 +1,5 @@
 import type { ApplicationStatus } from "@friendly-job-finder/shared";
-import { pool } from "./client.js";
+import { getPool } from "./client.js";
 import type {
   Application,
   MagicLinkToken,
@@ -124,7 +124,7 @@ export function normalizeEmail(email: string): string {
 }
 
 export async function createUser(email: string): Promise<User> {
-  const result = await pool.query<UserRow>(
+  const result = await getPool().query<UserRow>(
     "INSERT INTO users (email) VALUES ($1) RETURNING id, email, created_at",
     [normalizeEmail(email)],
   );
@@ -132,7 +132,7 @@ export async function createUser(email: string): Promise<User> {
 }
 
 export async function findUserByEmail(email: string): Promise<User | null> {
-  const result = await pool.query<UserRow>(
+  const result = await getPool().query<UserRow>(
     "SELECT id, email, created_at FROM users WHERE email = $1",
     [normalizeEmail(email)],
   );
@@ -160,7 +160,7 @@ export async function findUserByEmail(email: string): Promise<User | null> {
  * high-frequency path.
  */
 export async function findOrCreateUserByEmail(email: string): Promise<User> {
-  const result = await pool.query<UserRow>(
+  const result = await getPool().query<UserRow>(
     `INSERT INTO users (email) VALUES ($1)
      ON CONFLICT (email) DO UPDATE SET email = users.email
      RETURNING id, email, created_at`,
@@ -179,7 +179,7 @@ export interface CreateMagicLinkTokenInput {
 export async function createMagicLinkToken(
   input: CreateMagicLinkTokenInput,
 ): Promise<MagicLinkToken> {
-  const result = await pool.query<MagicLinkTokenRow>(
+  const result = await getPool().query<MagicLinkTokenRow>(
     `INSERT INTO magic_link_tokens (user_id, token_hash, expires_at)
      VALUES ($1, $2, $3)
      RETURNING id, user_id, expires_at, consumed_at, created_at`,
@@ -201,11 +201,36 @@ export async function createMagicLinkToken(
  * a link" twice.
  */
 export async function invalidateUserMagicLinkTokens(userId: string): Promise<number> {
-  const result = await pool.query(
+  const result = await getPool().query(
     "UPDATE magic_link_tokens SET consumed_at = now() WHERE user_id = $1 AND consumed_at IS NULL",
     [userId],
   );
   return result.rowCount ?? 0;
+}
+
+/**
+ * Is this token currently usable -- known, unspent and unexpired -- WITHOUT
+ * spending it?
+ *
+ * Read-only by design. It backs the confirmation page GET /auth/verify
+ * renders, which must be safe for anything that merely fetches the URL
+ * (mail-security link scanners prefetch every link in a message). Only the
+ * POST that a human submits calls consumeMagicLinkToken.
+ *
+ * The answer is advisory: it can go stale between this call and the
+ * consume, so nothing may treat `true` as permission. The consume is still
+ * the single atomic authority on whether the token is spent.
+ */
+export async function isMagicLinkTokenPending(tokenHash: string): Promise<boolean> {
+  const result = await getPool().query(
+    `SELECT 1
+     FROM magic_link_tokens
+     WHERE token_hash = $1
+       AND consumed_at IS NULL
+       AND expires_at > now()`,
+    [tokenHash],
+  );
+  return result.rows.length > 0;
 }
 
 /**
@@ -225,7 +250,7 @@ export async function invalidateUserMagicLinkTokens(userId: string): Promise<num
  * with whatever clock wrote the row.
  */
 export async function consumeMagicLinkToken(tokenHash: string): Promise<{ userId: string } | null> {
-  const result = await pool.query<{ user_id: string }>(
+  const result = await getPool().query<{ user_id: string }>(
     `UPDATE magic_link_tokens
      SET consumed_at = now()
      WHERE token_hash = $1
@@ -245,7 +270,7 @@ export interface CreateSessionInput {
 }
 
 export async function createSession(input: CreateSessionInput): Promise<Session> {
-  const result = await pool.query<SessionRow>(
+  const result = await getPool().query<SessionRow>(
     `INSERT INTO sessions (user_id, token_hash, expires_at)
      VALUES ($1, $2, $3)
      RETURNING id, user_id, expires_at, created_at`,
@@ -261,7 +286,7 @@ export async function createSession(input: CreateSessionInput): Promise<Session>
  * a wrong clock in the API process.
  */
 export async function findSessionUser(tokenHash: string): Promise<User | null> {
-  const result = await pool.query<UserRow>(
+  const result = await getPool().query<UserRow>(
     `SELECT users.id, users.email, users.created_at
      FROM sessions
      JOIN users ON users.id = sessions.user_id
@@ -274,7 +299,7 @@ export async function findSessionUser(tokenHash: string): Promise<User | null> {
 
 /** Revokes one session (sign-out). Returns true if a row was actually deleted. */
 export async function deleteSession(tokenHash: string): Promise<boolean> {
-  const result = await pool.query("DELETE FROM sessions WHERE token_hash = $1", [tokenHash]);
+  const result = await getPool().query("DELETE FROM sessions WHERE token_hash = $1", [tokenHash]);
   return (result.rowCount ?? 0) > 0;
 }
 
@@ -286,7 +311,7 @@ export interface CreateApplicationInput {
 }
 
 export async function createApplication(input: CreateApplicationInput): Promise<Application> {
-  const result = await pool.query<ApplicationRow>(
+  const result = await getPool().query<ApplicationRow>(
     `INSERT INTO applications (user_id, company, role, notes)
      VALUES ($1, $2, $3, $4)
      RETURNING id, user_id, company, role, notes, created_at`,
@@ -305,7 +330,7 @@ export interface AddStatusEventInput {
 }
 
 export async function addStatusEvent(input: AddStatusEventInput): Promise<StatusEvent> {
-  const result = await pool.query<StatusEventRow>(
+  const result = await getPool().query<StatusEventRow>(
     `INSERT INTO status_events (application_id, status, source, detected_at, raw_note)
      VALUES ($1, $2, $3, COALESCE($4, now()), $5)
      RETURNING id, application_id, status, detected_at, source, raw_note`,
@@ -332,7 +357,7 @@ export async function addStatusEvent(input: AddStatusEventInput): Promise<Status
  * events created back-to-back in the same request or test.
  */
 export async function getApplicationStatusHistory(applicationId: string): Promise<StatusEvent[]> {
-  const result = await pool.query<StatusEventRow>(
+  const result = await getPool().query<StatusEventRow>(
     `SELECT id, application_id, status, detected_at, source, raw_note
      FROM status_events
      WHERE application_id = $1

@@ -1,4 +1,5 @@
 import fastifyCookie from "@fastify/cookie";
+import fastifyFormBody from "@fastify/formbody";
 import { type ApplicationStatus, isApplicationStatus } from "@friendly-job-finder/shared";
 import Fastify, { type FastifyInstance } from "fastify";
 import { registerAuthRoutes } from "./auth/routes.js";
@@ -82,6 +83,15 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   // adding anything a forged value could get past -- see
   // src/auth/session.ts.
   app.register(fastifyCookie);
+
+  // application/x-www-form-urlencoded bodies. Fastify parses only JSON and
+  // text/plain out of the box, and the sign-in confirmation page
+  // (GET /auth/verify) submits a plain HTML form -- no JavaScript, so no
+  // way to choose a different content type. The official plugin rather
+  // than a hand-rolled parser: urlencoded has enough corners (repeated
+  // keys, "+" for space, percent-encoding) that bespoke parsing semantics
+  // on a route that establishes sessions is not worth saving a dependency.
+  app.register(fastifyFormBody);
 
   app.get("/health", async (): Promise<HealthResponse> => {
     // Runs isApplicationStatus (a real function from packages/shared, not

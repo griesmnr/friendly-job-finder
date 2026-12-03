@@ -4,6 +4,7 @@ import {
   createMagicLinkToken,
   findOrCreateUserByEmail,
   invalidateUserMagicLinkTokens,
+  isMagicLinkTokenPending,
 } from "../db/queries.js";
 import { EmailNotConfiguredError, type EmailSender, resolveEmailSender } from "../email/sender.js";
 import {
@@ -11,6 +12,7 @@ import {
   buildDashboardUrl,
   buildMagicLinkUrl,
   buildSignInErrorUrl,
+  buildVerifyFormAction,
 } from "./config.js";
 import { endSession, requireSession, startSession } from "./session.js";
 import { generateToken, hashToken } from "./tokens.js";
@@ -34,6 +36,10 @@ interface MagicLinkBody {
 }
 
 interface VerifyQuery {
+  token?: string;
+}
+
+interface VerifyBody {
   token?: string;
 }
 
@@ -102,6 +108,63 @@ function escapeHtml(value: string): string {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+
+/**
+ * The one-button confirmation page GET /auth/verify renders.
+ *
+ * Minimal on purpose: no JavaScript (so it works with scripting off and has
+ * no bundle to serve), no external stylesheet, font or image (so nothing
+ * can leak the token-bearing URL through a Referer header), and no shared
+ * markup with apps/web. The only interactive element is a submit button,
+ * because a submit button is precisely what an automated link scanner will
+ * not press.
+ *
+ * `token` arrives from the query string, so it is caller-controlled text
+ * going into an HTML attribute: escaped, not interpolated raw. (The handler
+ * also only renders this page for a token that is currently valid, which
+ * makes arbitrary reflected junk unlikely -- but "unlikely to be reachable"
+ * is not a reason to skip escaping.)
+ */
+function renderConfirmPage(token: string): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Sign in to friendly-job-finder</title>
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    margin: 0; min-height: 100vh; display: grid; place-items: center;
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: Canvas; color: CanvasText;
+  }
+  main { max-width: 26rem; padding: 2rem; text-align: center; }
+  h1 { font-size: 1.25rem; margin: 0 0 0.75rem; }
+  p { margin: 0 0 1.5rem; }
+  button {
+    font: inherit; font-weight: 600; cursor: pointer;
+    padding: 0.7rem 1.4rem; border: 0; border-radius: 0.5rem;
+    background: #1f6feb; color: #fff;
+  }
+  small { display: block; margin-top: 1.5rem; opacity: 0.7; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Sign in to friendly-job-finder</h1>
+  <p>You asked for a sign-in link. Confirm below to finish signing in.</p>
+  <form method="post" action="${escapeHtml(buildVerifyFormAction())}">
+    <input type="hidden" name="token" value="${escapeHtml(token)}">
+    <button type="submit">Confirm sign-in</button>
+  </form>
+  <small>This link can only be used once.</small>
+</main>
+</body>
+</html>
+`;
 }
 
 export function registerAuthRoutes(app: FastifyInstance, options: AuthRoutesOptions = {}): void {
@@ -200,15 +263,27 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRoutesOpti
   );
 
   /**
-   * GET because it is the target of a link in an email -- a click is a
-   * top-level GET navigation and nothing else is available there.
+   * The emailed link's target. It renders a confirmation page and
+   * deliberately does NOT spend the token.
    *
-   * Known limitation, stated rather than hidden: some mail security
-   * products (link scanners, "safe links" rewriters) fetch URLs found in
-   * mail before the recipient clicks, which spends a single-use token and
-   * leaves the user with a dead link. The standard mitigation is an
-   * interstitial page that POSTs the token on a real click; that needs a
-   * web page, which belongs with the dashboard/sign-in UI ticket, not here.
+   * This is not caution about a theoretical problem. Managed mail tenants
+   * run link scanners -- Microsoft Defender for Office 365 Safe Links,
+   * Google's equivalent, and most mail security gateways -- which fetch
+   * every URL in a message to check it for malware, before the recipient
+   * has done anything. If the fetch itself spent the token, the user's
+   * actual click would land on "this link has already been used", and it
+   * would do so for everyone on such a tenant: a large fraction of real
+   * users, failing in a way they cannot work around.
+   *
+   * The fix is that consuming requires a POST, which only arrives when a
+   * person submits the form below. Scanners issue GETs; they do not fill in
+   * and submit HTML forms. No JavaScript is involved, so the page works
+   * with scripting disabled.
+   *
+   * This page is a stopgap in plain server-rendered HTML -- no apps/web
+   * dependency, and nothing the sign-in UI ticket needs to inherit or
+   * match. When that ticket builds a real page, it can own this step and
+   * this handler can shrink to a redirect into it.
    */
   app.get<{ Querystring: VerifyQuery }>("/auth/verify", async (request, reply) => {
     const token = request.query.token;
@@ -220,18 +295,71 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRoutesOpti
       return reply.redirect(buildSignInErrorUrl("invalid_link"), 302);
     }
 
+    // Read-only check: it decides whether to show the button or the "this
+    // link is no longer valid" redirect. It is NOT authorisation -- the
+    // POST re-checks atomically while spending the token, so a token that
+    // expires or gets used in between still fails there.
+    const pending = await isMagicLinkTokenPending(hashToken(token));
+    if (!pending) {
+      return reply.redirect(buildSignInErrorUrl("invalid_link"), 302);
+    }
+
+    return (
+      reply
+        .code(200)
+        .header("content-type", "text/html; charset=utf-8")
+        // The page body carries a live token: keep it out of shared caches
+        // and out of the browser's back/forward cache store on disk.
+        .header("cache-control", "no-store")
+        // Nothing is loaded from anywhere and no script runs: say so, so a
+        // future edit that adds either has to change this line too.
+        .header(
+          "content-security-policy",
+          `default-src 'none'; style-src 'unsafe-inline'; form-action ${buildVerifyFormAction()}`,
+        )
+        // The URL in the address bar contains the token; do not hand it to
+        // anything the user navigates to next.
+        .header("referrer-policy", "no-referrer")
+        .send(renderConfirmPage(token))
+    );
+  });
+
+  /**
+   * Where signing in actually happens: spends the token (atomically, once)
+   * and establishes the session. Reached only by submitting the form above.
+   */
+  app.post<{ Body: VerifyBody }>("/auth/verify", async (request, reply) => {
+    // Cheap, config-free CSRF guard. Browsers label a cross-site form
+    // submission `Sec-Fetch-Site: cross-site`, so refusing that one value
+    // blocks login-CSRF (a third-party page silently POSTing ITS token to
+    // sign a visitor into the attacker's account) while leaving same-origin
+    // submissions, and clients that send no such header at all, alone.
+    // Deliberately not an Origin check against WEB_APP_BASE_URL: that
+    // breaks every sign-in whenever the configured origin and the browser's
+    // real one disagree, which is a worse failure than the one it prevents.
+    if (request.headers["sec-fetch-site"] === "cross-site") {
+      return reply
+        .code(403)
+        .send({ error: "cross_site_blocked", message: "Sign-in must start from this site." });
+    }
+
+    const raw: unknown = request.body?.token;
+    const token = typeof raw === "string" ? raw : "";
+    if (token === "") {
+      return reply.redirect(buildSignInErrorUrl("invalid_link"), 303);
+    }
+
     const consumed = await consumeMagicLinkToken(hashToken(token));
     if (consumed === null) {
-      return reply.redirect(buildSignInErrorUrl("invalid_link"), 302);
+      return reply.redirect(buildSignInErrorUrl("invalid_link"), 303);
     }
 
     await startSession(reply, consumed.userId);
 
-    // Redirect rather than a JSON body: the user got here by clicking a
-    // link in their mail client, so the response is rendered as a page. The
-    // dashboard route itself is a separate ticket; this is the agreed
-    // target for it.
-    return reply.redirect(buildDashboardUrl(), 302);
+    // 303, not 302: the browser must follow this with a GET of the
+    // dashboard rather than re-POSTing to it. The dashboard route itself is
+    // a separate ticket; this is the agreed target for it.
+    return reply.redirect(buildDashboardUrl(), 303);
   });
 
   /**
