@@ -2,7 +2,6 @@ import { useEffect } from "react";
 
 import { usePathname } from "@/lib/router";
 import { applyDarkTheme } from "@/lib/theme";
-import ConnectEmailPage from "@/pages/ConnectEmailPage";
 import DashboardPage from "@/pages/DashboardPage";
 import SplashPage from "@/pages/SplashPage";
 
@@ -17,10 +16,6 @@ export default function App() {
   useEffect(() => {
     applyDarkTheme();
   }, []);
-
-  if (pathname === "/connect-email") {
-    return <ConnectEmailPage />;
-  }
 
   if (pathname === "/dashboard") {
     return <DashboardPage />;

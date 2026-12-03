@@ -1,5 +1,63 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { getSession, listApplications } from "./api.ts";
+import { disconnectGmail, getSession, googleSignInUrl, listApplications } from "./api.ts";
+
+describe("googleSignInUrl", () => {
+  it("is a relative /api path, so apps/api's cookies are first-party", () => {
+    // An absolute cross-origin URL here would make the OAuth state cookie
+    // and the session cookie third-party relative to the page, which
+    // browsers either block or silently drop -- sign-in would appear to
+    // work and then fail its own state check.
+    const url = googleSignInUrl();
+
+    expect(url).toBe("/api/auth/google");
+    expect(url.startsWith("http")).toBe(false);
+  });
+});
+
+describe("disconnectGmail", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("reports whether Google confirmed the revocation", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ status: "disconnected", revokedAtGoogle: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      ),
+    );
+
+    const result = await disconnectGmail();
+
+    expect(result).toEqual({ ok: true, revokedAtGoogle: true });
+    const [url, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/auth/google/disconnect");
+    expect(init.method).toBe("POST");
+  });
+
+  it("reports revokedAtGoogle: false when the API disconnected locally but Google did not confirm", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ status: "disconnected", revokedAtGoogle: false }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      ),
+    );
+
+    await expect(disconnectGmail()).resolves.toEqual({ ok: true, revokedAtGoogle: false });
+  });
+
+  it("returns a failure result instead of throwing when fetch itself rejects", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+
+    await expect(disconnectGmail()).resolves.toEqual({ ok: false, status: 0 });
+  });
+});
 
 describe("listApplications", () => {
   afterEach(() => {

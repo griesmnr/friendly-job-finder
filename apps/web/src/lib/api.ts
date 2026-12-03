@@ -25,6 +25,70 @@ export interface UploadResumeResult {
   status: number;
 }
 
+/**
+ * Where the "Sign in with Google" button points: apps/api's
+ * GET /auth/google, which sets the OAuth state/PKCE cookies and redirects
+ * on to Google's consent screen.
+ *
+ * A URL rather than a fetch() helper, on purpose. Sign-in is a top-level
+ * BROWSER NAVIGATION -- the user has to actually leave this origin for
+ * accounts.google.com and come back -- so it belongs in an <a href>, not in
+ * JavaScript. Fetching it would follow the redirect inside the page and
+ * achieve nothing.
+ *
+ * Built on the same relative API_BASE_URL as every other call here, so the
+ * cookies apps/api sets on the way out (and the session cookie it sets on
+ * the way back) are first-party on the origin serving this page. An
+ * absolute cross-origin URL would make them third-party and silently
+ * useless -- see the module comment above.
+ */
+export function googleSignInUrl(): string {
+  return `${API_BASE_URL}/auth/google`;
+}
+
+export type DisconnectGmailResult =
+  | { ok: true; revokedAtGoogle: boolean }
+  | { ok: false; status: number };
+
+/**
+ * Disconnects Gmail: apps/api revokes the grant at Google and forgets the
+ * stored tokens. The session deliberately survives (see the route's comment
+ * in apps/api/src/auth/routes.ts) -- the user stays signed in, looking at
+ * their own data, with tracking paused until they reconnect.
+ *
+ * `revokedAtGoogle: false` on a successful call means the tokens are gone
+ * from this app but Google did not confirm the revocation, so whatever UI
+ * calls this has to tell the user to finish the job at
+ * https://myaccount.google.com/permissions rather than report a clean
+ * disconnect.
+ *
+ * NOTE: nothing in apps/web calls this yet. The only signed-in page is the
+ * dashboard, which the ticket that added this flow was explicitly not
+ * allowed to change, so the button that belongs here is a follow-up
+ * ticket. The function exists so that ticket is UI work only.
+ *
+ * Same never-rejects, discriminated-result contract as listApplications.
+ */
+export async function disconnectGmail(): Promise<DisconnectGmailResult> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}/auth/google/disconnect`, { method: "POST" });
+  } catch {
+    return { ok: false, status: 0 };
+  }
+
+  if (!response.ok) {
+    return { ok: false, status: response.status };
+  }
+
+  try {
+    const data = (await response.json()) as { revokedAtGoogle?: boolean };
+    return { ok: true, revokedAtGoogle: data?.revokedAtGoogle === true };
+  } catch {
+    return { ok: false, status: 0 };
+  }
+}
+
 export type ListApplicationsResult =
   | { ok: true; data: ListApplicationsResponse }
   | { ok: false; status: number };
@@ -85,13 +149,26 @@ export interface SessionUser {
   email: string;
 }
 
+/** Whether the signed-in user's Google grant can actually read their mail. */
+export interface SessionGmail {
+  connected: boolean;
+  /**
+   * Reported separately from `connected` because they genuinely differ:
+   * Google's consent screen lets a user untick individual permissions, so
+   * someone can sign in (identity granted) while withholding
+   * gmail.readonly -- connected, but unable to read anything.
+   */
+  readonlyGranted: boolean;
+}
+
 export type GetSessionResult =
-  | { ok: true; data: { user: SessionUser } }
+  | { ok: true; data: { user: SessionUser; gmail?: SessionGmail } }
   | { ok: false; status: number };
 
 /**
  * Fetches the signed-in user's own identity from GET /auth/session --
- * `{ user: { id, email } }` on success (see apps/api/src/auth/routes.ts).
+ * `{ user: { id, email }, gmail: { connected, readonlyGranted } }` on
+ * success (see apps/api/src/auth/routes.ts).
  * Used by DashboardPage purely to derive a display name for the greeting;
  * it is NOT this app's auth gate (see the module comment on
  * DashboardPage.tsx for why GET /applications' own 401 already serves that
@@ -115,7 +192,7 @@ export async function getSession(): Promise<GetSessionResult> {
   }
 
   try {
-    const data = (await response.json()) as { user: SessionUser };
+    const data = (await response.json()) as { user: SessionUser; gmail?: SessionGmail };
     return { ok: true, data };
   } catch {
     return { ok: false, status: 0 };

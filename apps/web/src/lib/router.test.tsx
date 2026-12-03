@@ -10,11 +10,11 @@ describe("navigate", () => {
     const pushSpy = vi.spyOn(window.history, "pushState");
     const replaceSpy = vi.spyOn(window.history, "replaceState");
 
-    navigate("/connect-email");
+    navigate("/dashboard");
 
-    expect(pushSpy).toHaveBeenCalledWith({}, "", "/connect-email");
+    expect(pushSpy).toHaveBeenCalledWith({}, "", "/dashboard");
     expect(replaceSpy).not.toHaveBeenCalled();
-    expect(window.location.pathname).toBe("/connect-email");
+    expect(window.location.pathname).toBe("/dashboard");
 
     pushSpy.mockRestore();
     replaceSpy.mockRestore();
