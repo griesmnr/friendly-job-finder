@@ -23,10 +23,13 @@ or manual-fallback modes. Bots are explicitly out of v1 scope.
   React), `packages/shared` for shared types/utilities. None of these exist
   yet; scaffolded via ticket.
 - **Data/infra**: Postgres, RabbitMQ (docker-compose, dev profile).
-- **Auth**: magic-link email sign-in (SendGrid or Resend).
-- **Email integration**: OAuth into the user's own inbox to track
-  application status (Gmail first; Outlook deferred). Security-sensitive —
-  `opus`-reviewed, not `sonnet`.
+- **Auth**: Google OAuth only — one consent flow grants both account
+  identity and Gmail read access for status tracking (Outlook deferred).
+  No separate/fallback sign-in method; a user without a Google account
+  cannot use this app in v1. Decided 2026-12-03 after the magic-link +
+  SendGrid/Resend system (built and merged earlier) turned out to be
+  pointless friction given every real user needs to grant Gmail access
+  anyway. Security-sensitive — `opus`-reviewed, not `sonnet`.
 - **AI**: Anthropic API for resume parsing and/or email-status
   classification.
 - **Test runner**: Vitest (`rtk vitest`).
