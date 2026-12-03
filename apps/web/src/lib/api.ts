@@ -80,6 +80,48 @@ export async function listApplications(): Promise<ListApplicationsResult> {
   }
 }
 
+export interface SessionUser {
+  id: string;
+  email: string;
+}
+
+export type GetSessionResult =
+  | { ok: true; data: { user: SessionUser } }
+  | { ok: false; status: number };
+
+/**
+ * Fetches the signed-in user's own identity from GET /auth/session --
+ * `{ user: { id, email } }` on success (see apps/api/src/auth/routes.ts).
+ * Used by DashboardPage purely to derive a display name for the greeting;
+ * it is NOT this app's auth gate (see the module comment on
+ * DashboardPage.tsx for why GET /applications' own 401 already serves that
+ * role, and why adding this call doesn't change that).
+ *
+ * Same never-rejects, discriminated-result contract as listApplications
+ * above, for the same two reasons (fetch itself can reject; a 200 can still
+ * carry a body that isn't valid JSON) -- see its comment for the detail.
+ * Both map to `{ ok: false, status: 0 }`.
+ */
+export async function getSession(): Promise<GetSessionResult> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}/auth/session`);
+  } catch {
+    return { ok: false, status: 0 };
+  }
+
+  if (!response.ok) {
+    return { ok: false, status: response.status };
+  }
+
+  try {
+    const data = (await response.json()) as { user: SessionUser };
+    return { ok: true, data };
+  } catch {
+    return { ok: false, status: 0 };
+  }
+}
+
 /**
  * Sends the resume file to the stub onboarding endpoint. The endpoint does
  * not parse or persist the file yet (future ticket) -- this call only

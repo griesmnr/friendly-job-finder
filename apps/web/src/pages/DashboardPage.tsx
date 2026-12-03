@@ -8,7 +8,9 @@ import { useEffect, useState } from "react";
 
 import { Badge, type BadgeProps } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { listApplications } from "@/lib/api";
+import { getSession, listApplications } from "@/lib/api";
+import { deriveDisplayName } from "@/lib/displayName";
+import { getTimeOfDayGreeting } from "@/lib/greeting";
 import { navigate } from "@/lib/router";
 
 type LoadState = "loading" | "redirecting" | "error" | "loaded";
@@ -25,24 +27,34 @@ const STATUS_META: Record<ApplicationStatus, { label: string; variant: BadgeProp
  * each with its current status.
  *
  * Auth gate: there is no separate "am I signed in" check before this. The
- * page makes the one request it needs anyway -- GET /applications -- and
- * treats a 401 from that exact call as "not signed in" (apps/api's
- * requireSession answers 401 uniformly for a missing, malformed, unknown or
- * expired session; see apps/api/src/auth/session.ts). A separate GET
- * /auth/session call first would add a network round trip and open a race
- * (the session could lapse between the two calls) for no benefit: this
- * route has nothing to show a signed-out visitor either way, so the one
- * call already answers both "can I see this" and "what do I show".
+ * page's auth gate is still GET /applications alone -- a 401 from that
+ * exact call means "not signed in" (apps/api's requireSession answers 401
+ * uniformly for a missing, malformed, unknown or expired session; see
+ * apps/api/src/auth/session.ts), and nothing else redirects.
+ *
+ * GET /auth/session is also fetched now, to read the signed-in user's email
+ * for the greeting below, but deliberately in a SEPARATE effect rather than
+ * alongside /applications in one Promise.all. Those are not the same
+ * thing: Promise.all would keep its gating logic correct (still only
+ * /applications' 401 redirects) but would still make /applications'
+ * already-successful result wait on /auth/session before anything renders
+ * -- a slow or hanging /auth/session would hold the whole page on
+ * "Loading..." for no reason. Two independent effects mean /applications
+ * drives `state` (loading/redirecting/error/loaded) entirely on its own
+ * timing, and /auth/session only ever touches `displayName`, whenever it
+ * happens to resolve -- even after the page has already rendered, even if
+ * it never resolves at all.
  */
 export default function DashboardPage() {
   const [state, setState] = useState<LoadState>("loading");
   const [applications, setApplications] = useState<ApplicationResponse[]>([]);
   const [pagination, setPagination] = useState<ApplicationsPagination | null>(null);
+  const [displayName, setDisplayName] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
 
-    async function load() {
+    async function loadApplications() {
       // listApplications() itself never rejects (see api.ts) -- it reports
       // every failure, network-level included, through the discriminated
       // result below. This try/catch is a second line of defense in case
@@ -75,7 +87,46 @@ export default function DashboardPage() {
       }
     }
 
-    load();
+    loadApplications();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadDisplayName() {
+      // getSession() itself never rejects (see api.ts); guarded the same
+      // way as loadApplications() above for the same reason. Any failure
+      // here -- a rejection, a non-ok status, a malformed/unexpected body,
+      // even a literal `null` -- must only ever mean "no name in the
+      // greeting." It must never set `state` to "error": this effect has
+      // nothing to do with whether the page loaded, only with how it
+      // greets whoever is looking at it.
+      try {
+        const result = await getSession();
+        if (cancelled) return;
+
+        // Optional-chained on `.data` itself, not just `.data.user`: a 200
+        // with a literal JSON `null` body is a real response a server can
+        // send, and it parses to a JS `null`, not an object -- `data?.user`
+        // alone still throws on that. ESLint/TS let the mistake through
+        // because the declared type says `data` is always `{ user: ... }`,
+        // but that's a compile-time promise about the shape, not a
+        // runtime guarantee about what actually came back over HTTP.
+        const email = result.ok ? result.data?.user?.email : undefined;
+        if (typeof email === "string" && email.length > 0) {
+          setDisplayName(deriveDisplayName(email));
+        }
+      } catch {
+        // Swallow: see the comment above this function -- this effect
+        // never reports failure as a page-level error.
+      }
+    }
+
+    loadDisplayName();
 
     return () => {
       cancelled = true;
@@ -103,6 +154,8 @@ export default function DashboardPage() {
     );
   }
 
+  const greeting = getTimeOfDayGreeting(new Date());
+
   return (
     <main className="min-h-screen bg-background px-4 py-16 text-foreground">
       <div className="mx-auto max-w-4xl">
@@ -112,6 +165,12 @@ export default function DashboardPage() {
           transition={{ duration: 0.4 }}
           className="mb-10"
         >
+          <p
+            className="mb-1 text-sm font-medium text-muted-foreground"
+            data-testid="dashboard-greeting"
+          >
+            {displayName ? `${greeting}, ${displayName}.` : `${greeting}.`}
+          </p>
           <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">Your applications</h1>
           <p className="mt-2 text-lg text-muted-foreground" data-testid="dashboard-subtitle">
             {pagination && pagination.total > applications.length
