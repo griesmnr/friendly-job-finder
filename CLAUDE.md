@@ -12,17 +12,31 @@ behind adversarial review, and performs the merges itself.
 
 ## Project Stack
 
-STATUS: PENDING INTERVIEW. The repo's checked-in Dockerfile/.env.example/
-docker-compose.yml describe a job-board aggregator (Greenhouse, Lever, etc.)
-— that is leftover from unrelated prior projects and is NOT this app. The
-actual app idea, language, and frameworks are still to be determined;
-that infra content should be stripped once the real stack is known.
+**friendly-job-finder**: a job-application tracker and manager. Not a job
+board — it tracks application status via a connected email account, surfaces
+it on a dashboard, and will eventually run application-assistant bots
+(auto-apply, draft/send follow-up emails) in full-auto, review-before-submit,
+or manual-fallback modes. Bots are explicitly out of v1 scope.
 
-Known so far (infra-independent, likely to carry over regardless of app
-idea): Node 22 + pnpm are already installed in the dev container, and
-git-bug + rtk are set up for ticket tracking and token-optimized commands
-respectively. Everything else — language choice, frameworks, data store,
-test runner — is open.
+- **Language/runtime**: TypeScript on Node 22.
+- **Monorepo**: pnpm workspaces — `apps/api` (Fastify), `apps/web` (Vite +
+  React), `packages/shared` for shared types/utilities. None of these exist
+  yet; scaffolded via ticket.
+- **Data/infra**: Postgres, RabbitMQ (docker-compose, dev profile).
+- **Auth**: magic-link email sign-in (SendGrid or Resend).
+- **Email integration**: OAuth into the user's own inbox to track
+  application status (Gmail first; Outlook deferred). Security-sensitive —
+  `opus`-reviewed, not `sonnet`.
+- **AI**: Anthropic API for resume parsing and/or email-status
+  classification.
+- **Test runner**: Vitest (`rtk vitest`).
+- **Lint/format**: Biome (one tool, fast) — not ESLint+Prettier.
+- **Frontend polish**: Tailwind CSS + shadcn/ui + Framer Motion, especially
+  for the logged-out splash page — this should look sharp, not placeholder.
+- **Task running**: plain pnpm workspace scripts (`pnpm -r build/test/lint`)
+  — no Turborepo until the package count justifies it.
+- Commands run through `rtk` (see the RTK section below) — build, test,
+  lint, git, pnpm, every one of them, not a sample.
 
 ## Model Roster and Escalation Ladder
 
