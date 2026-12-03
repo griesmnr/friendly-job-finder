@@ -14,6 +14,10 @@ export interface BuildAppOptions {
   logger?: boolean;
 }
 
+export interface OnboardingResumeResponse {
+  status: "received";
+}
+
 const DEFAULT_SAMPLE_STATUS: ApplicationStatus = "applied";
 
 export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
@@ -28,6 +32,47 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
 
     return { status: "ok", sampleStatus };
   });
+
+  // The onboarding splash page (apps/web) posts the resume file here as
+  // multipart/form-data. Fastify's built-in parsers only cover
+  // application/json and text/plain, so without *some* parser registered,
+  // multipart would 415 before the handler ever ran. Scoped narrowly to
+  // "multipart/form-data" (not "*"): a wildcard parser would silently
+  // swallow every other content type too, across every route this app
+  // ever grows -- e.g. a future JSON route (magic-link auth, applications
+  // CRUD) sent a bogus content-type would get a raw Buffer body instead of
+  // the correct, honest 415 Fastify gives out of the box. This parser is
+  // a no-op beyond buffering, since this stub never reads the body.
+  app.addContentTypeParser(
+    "multipart/form-data",
+    { parseAs: "buffer" },
+    (_request, payload, done) => {
+      done(null, payload);
+    },
+  );
+
+  app.post<{ Body: Buffer }>(
+    "/onboarding/resume",
+    {
+      // Fastify's default bodyLimit is 1MB, which rejects perfectly
+      // ordinary resume PDFs/DOCXs with a plain 413 -- raised here to give
+      // real files headroom. Kept as a per-route override (not a global
+      // default) since this is the one upload route; other routes should
+      // keep Fastify's normal limit unless they have the same reason not
+      // to. Mirrored client-side in apps/web/src/pages/SplashPage.tsx so
+      // users see a specific message before they even upload, not just a
+      // bare 413.
+      bodyLimit: 10 * 1024 * 1024,
+    },
+    async (): Promise<OnboardingResumeResponse> => {
+      // TODO(future ticket): validate file type/size, persist the resume
+      // (object storage) and kick off resume parsing/analysis. This stub
+      // deliberately does neither -- it only exists so the onboarding
+      // splash page has a real endpoint to upload to. No file contents
+      // are read, stored, or inspected here.
+      return { status: "received" };
+    },
+  );
 
   return app;
 }
