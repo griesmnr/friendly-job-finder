@@ -38,20 +38,46 @@ export type ListApplicationsResult =
  * show an error), and a discriminated result makes both callable without
  * try/catch at the call site.
  *
+ * This function never rejects. Two distinct things can go wrong besides an
+ * HTTP error status, and both are caught here rather than left to crash the
+ * caller:
+ *
+ *  1. fetch() itself can reject -- offline, DNS failure, a CORS block --
+ *     with no Response and so no status to report.
+ *  2. response.json() can reject even on a 200: an empty body, or a
+ *     misconfigured reverse proxy / gateway returning an HTML error page
+ *     with a 200 status (not hypothetical -- this is exactly the shape of
+ *     failure a misrouted proxy produces).
+ *
+ * Both are reported back as `{ ok: false, status: 0 }` -- 0 is not a real
+ * HTTP status (browsers already use it for network-level failures, e.g.
+ * TypeError: Failed to fetch), so it can never be confused with a real 401
+ * and always falls into DashboardPage's generic "something went wrong"
+ * branch rather than its sign-in redirect.
+ *
  * Cookies ride along for free: this is a same-origin request (through the
  * "/api" proxy, same as uploadResume above), and fetch's default credentials
  * mode already sends same-origin cookies -- no explicit `credentials`
  * option needed.
  */
 export async function listApplications(): Promise<ListApplicationsResult> {
-  const response = await fetch(`${API_BASE_URL}/applications`);
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}/applications`);
+  } catch {
+    return { ok: false, status: 0 };
+  }
 
   if (!response.ok) {
     return { ok: false, status: response.status };
   }
 
-  const data = (await response.json()) as ListApplicationsResponse;
-  return { ok: true, data };
+  try {
+    const data = (await response.json()) as ListApplicationsResponse;
+    return { ok: true, data };
+  } catch {
+    return { ok: false, status: 0 };
+  }
 }
 
 /**

@@ -1,4 +1,8 @@
-import type { ApplicationResponse, ApplicationStatus } from "@friendly-job-finder/shared";
+import type {
+  ApplicationResponse,
+  ApplicationStatus,
+  ApplicationsPagination,
+} from "@friendly-job-finder/shared";
 import { motion } from "framer-motion";
 import { useEffect, useState } from "react";
 
@@ -33,29 +37,42 @@ const STATUS_META: Record<ApplicationStatus, { label: string; variant: BadgeProp
 export default function DashboardPage() {
   const [state, setState] = useState<LoadState>("loading");
   const [applications, setApplications] = useState<ApplicationResponse[]>([]);
+  const [pagination, setPagination] = useState<ApplicationsPagination | null>(null);
 
   useEffect(() => {
     let cancelled = false;
 
     async function load() {
-      const result = await listApplications();
-      if (cancelled) return;
+      // listApplications() itself never rejects (see api.ts) -- it reports
+      // every failure, network-level included, through the discriminated
+      // result below. This try/catch is a second line of defense in case
+      // that contract is ever broken by a future edit, so a surprise
+      // rejection still lands on the error state instead of leaving the
+      // page stuck on "Loading..." with an unhandled rejection in the
+      // console.
+      try {
+        const result = await listApplications();
+        if (cancelled) return;
 
-      if (!result.ok) {
-        if (result.status === 401) {
-          // Replace, not push -- see router.tsx's module comment on why a
-          // redirect the user didn't ask for shouldn't leave "/dashboard"
-          // as a Back-able history entry.
-          setState("redirecting");
-          navigate("/", { replace: true });
+        if (!result.ok) {
+          if (result.status === 401) {
+            // Replace, not push -- see router.tsx's module comment on why a
+            // redirect the user didn't ask for shouldn't leave "/dashboard"
+            // as a Back-able history entry.
+            setState("redirecting");
+            navigate("/", { replace: true });
+            return;
+          }
+          setState("error");
           return;
         }
-        setState("error");
-        return;
-      }
 
-      setApplications(result.data.applications);
-      setState("loaded");
+        setApplications(result.data.applications);
+        setPagination(result.data.pagination);
+        setState("loaded");
+      } catch {
+        if (!cancelled) setState("error");
+      }
     }
 
     load();
@@ -96,8 +113,10 @@ export default function DashboardPage() {
           className="mb-10"
         >
           <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">Your applications</h1>
-          <p className="mt-2 text-lg text-muted-foreground">
-            Here's the latest status I've picked up for everything you're tracking.
+          <p className="mt-2 text-lg text-muted-foreground" data-testid="dashboard-subtitle">
+            {pagination && pagination.total > applications.length
+              ? `Showing ${applications.length} of ${pagination.total} -- here's the latest status I've picked up for each.`
+              : "Here's the latest status I've picked up for each one."}
           </p>
         </motion.div>
 
@@ -125,7 +144,20 @@ export default function DashboardPage() {
 }
 
 function ApplicationCard({ application }: { application: ApplicationResponse }) {
-  const meta = application.currentStatus ? STATUS_META[application.currentStatus] : null;
+  const status = application.currentStatus;
+  // Indexing with a value JSON actually sent, not the type-level
+  // guarantee: STATUS_META is exhaustive against *this build's*
+  // ApplicationStatus, but a deployed web bundle can lag behind a newer
+  // apps/api that already returns a status this map doesn't know about
+  // yet. In that case `meta` is genuinely undefined at runtime even though
+  // TypeScript thinks every ApplicationStatus is covered.
+  const meta = status ? STATUS_META[status] : null;
+  // null means "no status events yet" (a real, distinct state); an
+  // unmapped non-null status means "this page doesn't recognize that
+  // status," which must not be displayed the same way -- showing "No
+  // status yet" for it would misreport an application that does have a
+  // status as having none.
+  const label = status === null ? "No status yet" : (meta?.label ?? status);
 
   return (
     <motion.div
@@ -139,7 +171,7 @@ function ApplicationCard({ application }: { application: ApplicationResponse }) 
             <CardDescription>{application.company}</CardDescription>
           </div>
           <Badge variant={meta?.variant ?? "default"} data-testid="status-badge">
-            {meta?.label ?? "No status yet"}
+            {label}
           </Badge>
         </CardHeader>
       </Card>

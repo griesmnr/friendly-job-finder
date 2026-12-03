@@ -126,6 +126,11 @@ describe("DashboardPage", () => {
     expect(screen.getByText("Offer")).toBeInTheDocument();
     expect(screen.getByText("Rejected")).toBeInTheDocument();
     expect(screen.getByText("No status yet")).toBeInTheDocument();
+
+    // When the fetched page already holds every application the user has,
+    // the subtitle must not claim a count it can't back up either way --
+    // but it also has nothing to caveat here, so no "Showing X of Y".
+    expect(screen.getByTestId("dashboard-subtitle").textContent).not.toMatch(/showing \d+ of/i);
   });
 
   it("shows a generic error state on a non-401 failure, without redirecting", async () => {
@@ -137,5 +142,86 @@ describe("DashboardPage", () => {
       expect(screen.getByTestId("dashboard-error")).toBeInTheDocument();
     });
     expect(window.location.pathname).toBe("/dashboard");
+  });
+
+  it("shows a generic error state, without redirecting, when fetch itself rejects (offline/DNS/CORS)", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+
+    render(<DashboardPage />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("dashboard-error")).toBeInTheDocument();
+    });
+    expect(window.location.pathname).toBe("/dashboard");
+  });
+
+  it("shows a generic error state, without redirecting, when the response body is not valid JSON", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response("<html>not json</html>", {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        }),
+      ),
+    );
+
+    render(<DashboardPage />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("dashboard-error")).toBeInTheDocument();
+    });
+    expect(window.location.pathname).toBe("/dashboard");
+  });
+
+  it("does not overclaim completeness when the page is truncated by pagination", async () => {
+    const applications = Array.from({ length: 20 }, (_, i) =>
+      makeApplication({ id: `app-${i}`, company: `Company ${i}`, role: "Engineer" }),
+    );
+    const body: ListApplicationsResponse = {
+      applications,
+      // The real total (57) is far larger than this page's 20 -- the
+      // dashboard must say so, not claim this is "everything you're
+      // tracking".
+      pagination: { limit: 20, offset: 0, total: 57 },
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+    render(<DashboardPage />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("application-list")).toBeInTheDocument();
+    });
+
+    expect(screen.getAllByTestId("application-card")).toHaveLength(20);
+    const subtitle = screen.getByTestId("dashboard-subtitle").textContent ?? "";
+    expect(subtitle).toMatch(/showing 20 of 57/i);
+    expect(subtitle).not.toMatch(/everything/i);
+  });
+
+  it("shows the raw status instead of falsely claiming 'no status yet' for a status this build doesn't recognize", async () => {
+    const body: ListApplicationsResponse = {
+      applications: [
+        makeApplication({
+          id: "1",
+          company: "FutureCo",
+          role: "Engineer",
+          // A status a newer apps/api might start returning before this
+          // page's STATUS_META is updated to know about it.
+          currentStatus: "withdrawn" as unknown as ApplicationResponse["currentStatus"],
+        }),
+      ],
+      pagination: { limit: 20, offset: 0, total: 1 },
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+    render(<DashboardPage />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("application-list")).toBeInTheDocument();
+    });
+
+    expect(screen.getByText("withdrawn")).toBeInTheDocument();
+    expect(screen.queryByText("No status yet")).not.toBeInTheDocument();
   });
 });
