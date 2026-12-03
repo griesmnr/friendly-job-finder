@@ -3,7 +3,7 @@ import { buildApp } from "../src/app.js";
 
 describe("GET /health", () => {
   it("returns 200 with an ok status body", async () => {
-    const app = buildApp();
+    const app = buildApp({ logger: false });
 
     const response = await app.inject({
       method: "GET",

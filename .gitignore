@@ -2,3 +2,6 @@
 push.sh
 start.sh
 .worktrees/
+node_modules/
+dist/
+coverage/
