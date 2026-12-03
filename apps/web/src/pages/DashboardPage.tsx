@@ -8,7 +8,9 @@ import { useEffect, useState } from "react";
 
 import { Badge, type BadgeProps } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { listApplications } from "@/lib/api";
+import { getSession, listApplications } from "@/lib/api";
+import { deriveDisplayName } from "@/lib/displayName";
+import { getTimeOfDayGreeting } from "@/lib/greeting";
 import { navigate } from "@/lib/router";
 
 type LoadState = "loading" | "redirecting" | "error" | "loaded";
@@ -25,37 +27,45 @@ const STATUS_META: Record<ApplicationStatus, { label: string; variant: BadgeProp
  * each with its current status.
  *
  * Auth gate: there is no separate "am I signed in" check before this. The
- * page makes the one request it needs anyway -- GET /applications -- and
- * treats a 401 from that exact call as "not signed in" (apps/api's
- * requireSession answers 401 uniformly for a missing, malformed, unknown or
- * expired session; see apps/api/src/auth/session.ts). A separate GET
- * /auth/session call first would add a network round trip and open a race
- * (the session could lapse between the two calls) for no benefit: this
- * route has nothing to show a signed-out visitor either way, so the one
- * call already answers both "can I see this" and "what do I show".
+ * page's auth gate is still GET /applications alone -- a 401 from that
+ * exact call means "not signed in" (apps/api's requireSession answers 401
+ * uniformly for a missing, malformed, unknown or expired session; see
+ * apps/api/src/auth/session.ts), and nothing else redirects. GET
+ * /auth/session is now also fetched, in parallel, but only to read the
+ * signed-in user's email for the greeting below -- its result is never
+ * used to gate or redirect. That keeps the race the original version of
+ * this comment warned about (the session lapsing between two sequential
+ * calls) from mattering here: if /auth/session happens to fail while
+ * /applications still succeeds, the page just renders without a name in
+ * the greeting rather than erroring or bouncing the user who, per
+ * /applications, is still signed in.
  */
 export default function DashboardPage() {
   const [state, setState] = useState<LoadState>("loading");
   const [applications, setApplications] = useState<ApplicationResponse[]>([]);
   const [pagination, setPagination] = useState<ApplicationsPagination | null>(null);
+  const [displayName, setDisplayName] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
 
     async function load() {
-      // listApplications() itself never rejects (see api.ts) -- it reports
-      // every failure, network-level included, through the discriminated
-      // result below. This try/catch is a second line of defense in case
-      // that contract is ever broken by a future edit, so a surprise
+      // Neither listApplications() nor getSession() rejects (see api.ts) --
+      // each reports every failure, network-level included, through its own
+      // discriminated result. This try/catch is a second line of defense in
+      // case that contract is ever broken by a future edit, so a surprise
       // rejection still lands on the error state instead of leaving the
       // page stuck on "Loading..." with an unhandled rejection in the
       // console.
       try {
-        const result = await listApplications();
+        const [applicationsResult, sessionResult] = await Promise.all([
+          listApplications(),
+          getSession(),
+        ]);
         if (cancelled) return;
 
-        if (!result.ok) {
-          if (result.status === 401) {
+        if (!applicationsResult.ok) {
+          if (applicationsResult.status === 401) {
             // Replace, not push -- see router.tsx's module comment on why a
             // redirect the user didn't ask for shouldn't leave "/dashboard"
             // as a Back-able history entry.
@@ -67,8 +77,19 @@ export default function DashboardPage() {
           return;
         }
 
-        setApplications(result.data.applications);
-        setPagination(result.data.pagination);
+        setApplications(applicationsResult.data.applications);
+        setPagination(applicationsResult.data.pagination);
+
+        // Defensive about the response shape, not just the ok/fail split:
+        // this is a second origin (and a second test double) from
+        // /applications, and a malformed or unexpected body here should
+        // just mean "no name in the greeting," never an error state for a
+        // user whose applications loaded fine.
+        const email = sessionResult.ok ? sessionResult.data.user?.email : undefined;
+        if (typeof email === "string" && email.length > 0) {
+          setDisplayName(deriveDisplayName(email));
+        }
+
         setState("loaded");
       } catch {
         if (!cancelled) setState("error");
@@ -103,6 +124,8 @@ export default function DashboardPage() {
     );
   }
 
+  const greeting = getTimeOfDayGreeting(new Date());
+
   return (
     <main className="min-h-screen bg-background px-4 py-16 text-foreground">
       <div className="mx-auto max-w-4xl">
@@ -112,6 +135,12 @@ export default function DashboardPage() {
           transition={{ duration: 0.4 }}
           className="mb-10"
         >
+          <p
+            className="mb-1 text-sm font-medium text-muted-foreground"
+            data-testid="dashboard-greeting"
+          >
+            {displayName ? `${greeting}, ${displayName}.` : `${greeting}.`}
+          </p>
           <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">Your applications</h1>
           <p className="mt-2 text-lg text-muted-foreground" data-testid="dashboard-subtitle">
             {pagination && pagination.total > applications.length

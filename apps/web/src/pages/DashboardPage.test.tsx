@@ -199,6 +199,61 @@ describe("DashboardPage", () => {
     expect(subtitle).not.toMatch(/everything/i);
   });
 
+  it("shows the time-of-day greeting with the signed-in user's derived display name when GET /auth/session succeeds", async () => {
+    const body: ListApplicationsResponse = {
+      applications: [],
+      pagination: { limit: 20, offset: 0, total: 0 },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/auth/session")) {
+          return Promise.resolve(
+            jsonResponse({ user: { id: "u1", email: "nicole@griesmeyer.org" } }),
+          );
+        }
+        return Promise.resolve(jsonResponse(body));
+      }),
+    );
+
+    render(<DashboardPage />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("dashboard-greeting")).toBeInTheDocument();
+    });
+
+    const greeting = screen.getByTestId("dashboard-greeting").textContent ?? "";
+    expect(greeting).toMatch(/^good (morning|afternoon|evening), Nicole\.$/i);
+  });
+
+  it("shows the greeting without a name when GET /auth/session fails, without erroring the whole page", async () => {
+    const body: ListApplicationsResponse = {
+      applications: [],
+      pagination: { limit: 20, offset: 0, total: 0 },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/auth/session")) {
+          return Promise.resolve(new Response(null, { status: 401 }));
+        }
+        return Promise.resolve(jsonResponse(body));
+      }),
+    );
+
+    render(<DashboardPage />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("dashboard-greeting")).toBeInTheDocument();
+    });
+
+    const greeting = screen.getByTestId("dashboard-greeting").textContent ?? "";
+    expect(greeting).toMatch(/^good (morning|afternoon|evening)\.$/i);
+    expect(screen.queryByTestId("dashboard-error")).not.toBeInTheDocument();
+  });
+
   it("shows the raw status instead of falsely claiming 'no status yet' for a status this build doesn't recognize", async () => {
     const body: ListApplicationsResponse = {
       applications: [
