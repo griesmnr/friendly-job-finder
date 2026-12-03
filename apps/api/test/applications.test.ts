@@ -194,13 +194,27 @@ describe("GET /applications", () => {
       cookies: { [SESSION_COOKIE_NAME]: tokenB },
     });
 
-    const bodyA = responseA.json() as { applications: Array<{ company: string }> };
-    const bodyB = responseB.json() as { applications: Array<{ company: string }> };
+    const bodyA = responseA.json() as {
+      applications: Array<{ company: string }>;
+      pagination: { total: number };
+    };
+    const bodyB = responseB.json() as {
+      applications: Array<{ company: string }>;
+      pagination: { total: number };
+    };
 
     expect(bodyA.applications).toHaveLength(1);
     expect(bodyA.applications[0].company).toBe("Alice Co");
     expect(bodyB.applications).toHaveLength(1);
     expect(bodyB.applications[0].company).toBe("Bob Co");
+
+    // Not just the returned rows: the reported total must also be scoped to
+    // the requesting user, not a global count across every user's
+    // applications. A count query that dropped its WHERE user_id clause
+    // would still pass every assertion above (each user has exactly one
+    // application) while leaking the global total of 2 here instead of 1.
+    expect(bodyA.pagination.total).toBe(1);
+    expect(bodyB.pagination.total).toBe(1);
 
     // Neither response contains the other user's data anywhere in its body.
     expect(JSON.stringify(bodyA)).not.toContain("Bob Co");
@@ -317,29 +331,98 @@ describe("GET /applications", () => {
     }
   });
 
-  it("falls back to the default limit for an invalid or out-of-range limit, and clamps an excessive one", async () => {
+  it("clamps an excessively large limit to MAX_LIMIT instead of erroring", async () => {
     const app = buildApp({ logger: false });
-    const user = await createUser("bad-params@example.com");
+    const user = await createUser("big-limit@example.com");
     const token = await signInAs(user.id);
     await createApplication({ userId: user.id, company: "Only Co", role: "Role" });
 
-    const invalid = await app.inject({
-      method: "GET",
-      url: "/applications?limit=not-a-number&offset=-5",
-      cookies: { [SESSION_COOKIE_NAME]: token },
-    });
-    const excessive = await app.inject({
+    const response = await app.inject({
       method: "GET",
       url: "/applications?limit=99999",
       cookies: { [SESSION_COOKIE_NAME]: token },
     });
 
-    expect(invalid.statusCode).toBe(200);
-    const invalidBody = invalid.json() as { pagination: { limit: number; offset: number } };
-    expect(invalidBody.pagination).toEqual({ limit: 20, offset: 0, total: 1 });
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as { pagination: { limit: number } };
+    expect(body.pagination.limit).toBe(100);
+  });
 
-    expect(excessive.statusCode).toBe(200);
-    const excessiveBody = excessive.json() as { pagination: { limit: number } };
-    expect(excessiveBody.pagination.limit).toBe(100);
+  it("400s on a non-integer or negative limit instead of silently falling back", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("bad-limit@example.com");
+    const token = await signInAs(user.id);
+
+    for (const limit of ["not-a-number", "-1", "0", "1.5", "NaN"]) {
+      const response = await app.inject({
+        method: "GET",
+        url: `/applications?limit=${encodeURIComponent(limit)}`,
+        cookies: { [SESSION_COOKIE_NAME]: token },
+      });
+      expect(response.statusCode, limit).toBe(400);
+      expect((response.json() as { error: string }).error, limit).toBe("invalid_limit");
+    }
+  });
+
+  it("400s on a non-integer or negative offset instead of silently falling back", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("bad-offset@example.com");
+    const token = await signInAs(user.id);
+
+    for (const offset of ["not-a-number", "-1", "-5", "1.5", "NaN"]) {
+      const response = await app.inject({
+        method: "GET",
+        url: `/applications?offset=${encodeURIComponent(offset)}`,
+        cookies: { [SESSION_COOKIE_NAME]: token },
+      });
+      expect(response.statusCode, offset).toBe(400);
+      expect((response.json() as { error: string }).error, offset).toBe("invalid_offset");
+    }
+  });
+
+  it("clamps an absurdly large offset instead of ever reaching Postgres with it", async () => {
+    // These are exactly the values that previously 500ed with a raw
+    // Postgres SQLSTATE/error message in the response body: offset values
+    // bigger than Postgres's bigint OFFSET can represent. They must now
+    // either clamp to a safe value (what this asserts) or 400 -- the one
+    // outcome that is never acceptable is a 500 leaking a database error.
+    const app = buildApp({ logger: false });
+    const user = await createUser("huge-offset@example.com");
+    const token = await signInAs(user.id);
+    await createApplication({ userId: user.id, company: "Only Co", role: "Role" });
+
+    for (const offset of ["1e21", "99999999999999999999", "9223372036854775807"]) {
+      const response = await app.inject({
+        method: "GET",
+        url: `/applications?offset=${encodeURIComponent(offset)}`,
+        cookies: { [SESSION_COOKIE_NAME]: token },
+      });
+      expect(response.statusCode, offset).toBe(200);
+      const body = response.json() as { pagination: { offset: number } };
+      // Clamped well below the absurd requested value -- and in particular
+      // small enough that Postgres never sees the original number.
+      expect(body.pagination.offset, offset).toBeLessThanOrEqual(1_000_000);
+      // An offset this far past the one application that exists simply
+      // yields an empty page, not an error.
+      expect((response.json() as { applications: unknown[] }).applications).toEqual([]);
+    }
+  });
+
+  it("paginates with valid limit/offset together with no invalid-param rejection", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("valid-params@example.com");
+    const token = await signInAs(user.id);
+    await createApplication({ userId: user.id, company: "Only Co", role: "Role" });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applications?limit=10&offset=0",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(
+      (response.json() as { pagination: { limit: number; offset: number } }).pagination,
+    ).toEqual({ limit: 10, offset: 0, total: 1 });
   });
 });

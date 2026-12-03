@@ -1,46 +1,13 @@
-import type { ApplicationStatus } from "@friendly-job-finder/shared";
-import type { FastifyInstance } from "fastify";
+import type { ApplicationResponse, ListApplicationsResponse } from "@friendly-job-finder/shared";
+import type { FastifyInstance, FastifyReply } from "fastify";
 import { requireSession } from "../auth/session.js";
 import { getApplicationStatusHistory, listApplicationsForUser } from "../db/queries.js";
-import type { StatusEventSource } from "../db/types.js";
 
-/**
- * GET /applications's response shape.
- *
- * `currentStatus` is the most recently detected status (null for an
- * application with no status events logged yet -- e.g. just created).
- * `statusHistory` is intentionally short: the most recent
- * STATUS_HISTORY_LIMIT events only, oldest-first, so the dashboard list can
- * render a timeline without pulling an application's entire history for
- * every row. A future "show full history" affordance can always call
- * GET /applications/:id/history (not built yet) for the rest.
- */
-export interface ApplicationStatusEventResponse {
-  id: string;
-  status: ApplicationStatus;
-  detectedAt: string;
-  source: StatusEventSource;
-  rawNote: string | null;
-}
-
-export interface ApplicationResponse {
-  id: string;
-  company: string;
-  role: string;
-  notes: string | null;
-  createdAt: string;
-  currentStatus: ApplicationStatus | null;
-  statusHistory: ApplicationStatusEventResponse[];
-}
-
-export interface ListApplicationsResponse {
-  applications: ApplicationResponse[];
-  pagination: {
-    limit: number;
-    offset: number;
-    total: number;
-  };
-}
+// The response types (ApplicationResponse, ApplicationStatusEventResponse,
+// ListApplicationsResponse, StatusEventSource) live in packages/shared, not
+// here -- apps/web depends only on @friendly-job-finder/shared, not on
+// apps/api, so the wire contract has to live where apps/web can actually
+// import it. See that package's src/index.ts for the documented shape.
 
 interface ListApplicationsQuery {
   limit?: string;
@@ -61,29 +28,58 @@ interface ListApplicationsQuery {
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
 
+/**
+ * Ceiling for `offset`. Unlike `limit`, there's no useful request this
+ * blocks -- nobody has enough applications to legitimately need an offset
+ * anywhere near this -- it exists purely so a value Postgres's bigint OFFSET
+ * can't represent (e.g. `?offset=1e21`) is clamped in JS before it ever
+ * reaches a query, instead of reaching Postgres and 500ing with a raw
+ * SQLSTATE error in the response body.
+ */
+const MAX_OFFSET = 1_000_000;
+
 /** How many of an application's most recent status events ride along in the list response. */
 const STATUS_HISTORY_LIMIT = 5;
 
-function parseLimit(raw: string | undefined): number {
+type ParamResult = { ok: true; value: number } | { ok: false; message: string };
+
+/**
+ * `limit`/`offset` validation, matching the style of the one other
+ * client-input-validating route in this codebase (POST /auth/magic-link):
+ * malformed input gets an explicit 400 with an error code, not a silent
+ * fallback to a default -- a client sending garbage should find out, not
+ * quietly get page 1 forever with no signal anything was wrong.
+ *
+ * A `limit` that is merely too large is different: that's a ceiling, not an
+ * invalid value, so it clamps to MAX_LIMIT instead of erroring. `offset` has
+ * no legitimate upper bound to signal to the client about, so it is clamped
+ * to MAX_OFFSET rather than 400ing -- see MAX_OFFSET's comment for why that
+ * clamp has to exist at all.
+ */
+function parseLimit(raw: string | undefined): ParamResult {
   if (raw === undefined || raw === "") {
-    return DEFAULT_LIMIT;
+    return { ok: true, value: DEFAULT_LIMIT };
   }
   const parsed = Number(raw);
   if (!Number.isInteger(parsed) || parsed < 1) {
-    return DEFAULT_LIMIT;
+    return { ok: false, message: "limit must be a positive integer." };
   }
-  return Math.min(parsed, MAX_LIMIT);
+  return { ok: true, value: Math.min(parsed, MAX_LIMIT) };
 }
 
-function parseOffset(raw: string | undefined): number {
+function parseOffset(raw: string | undefined): ParamResult {
   if (raw === undefined || raw === "") {
-    return 0;
+    return { ok: true, value: 0 };
   }
   const parsed = Number(raw);
   if (!Number.isInteger(parsed) || parsed < 0) {
-    return 0;
+    return { ok: false, message: "offset must be a non-negative integer." };
   }
-  return parsed;
+  return { ok: true, value: Math.min(parsed, MAX_OFFSET) };
+}
+
+function badRequest(reply: FastifyReply, error: string, message: string): FastifyReply {
+  return reply.code(400).send({ error, message });
 }
 
 export function registerApplicationRoutes(app: FastifyInstance): void {
@@ -96,12 +92,21 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
   app.get<{ Querystring: ListApplicationsQuery }>(
     "/applications",
     { preHandler: requireSession },
-    async (request): Promise<ListApplicationsResponse> => {
+    async (request, reply) => {
       // Sound: requireSession either populated this or already replied 401,
       // in which case this handler does not run.
       const user = request.authUser as NonNullable<typeof request.authUser>;
-      const limit = parseLimit(request.query.limit);
-      const offset = parseOffset(request.query.offset);
+
+      const limitResult = parseLimit(request.query.limit);
+      if (!limitResult.ok) {
+        return badRequest(reply, "invalid_limit", limitResult.message);
+      }
+      const offsetResult = parseOffset(request.query.offset);
+      if (!offsetResult.ok) {
+        return badRequest(reply, "invalid_offset", offsetResult.message);
+      }
+      const limit = limitResult.value;
+      const offset = offsetResult.value;
 
       const { applications, total } = await listApplicationsForUser(user.id, { limit, offset });
 
@@ -135,7 +140,7 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
       return {
         applications: applicationResponses,
         pagination: { limit, offset, total },
-      };
+      } satisfies ListApplicationsResponse;
     },
   );
 }

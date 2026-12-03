@@ -1,4 +1,10 @@
-import type { ApplicationStatus } from "@friendly-job-finder/shared";
+import type { ApplicationStatus, StatusEventSource } from "@friendly-job-finder/shared";
+
+// Re-exported so existing local imports (`from "./types.js"`) keep working
+// unchanged -- the definition itself now lives in packages/shared because
+// it is part of GET /applications's public response shape and apps/web
+// (which does not depend on apps/api) needs to be able to import it.
+export type { StatusEventSource };
 
 export interface User {
   id: string;
@@ -41,14 +47,6 @@ export interface Session {
   expiresAt: Date;
   createdAt: Date;
 }
-
-/**
- * Provenance of a status event: did a person log it by hand, or did it come
- * from parsing an email. Kept local to apps/api -- unlike ApplicationStatus,
- * the ticket for this table doesn't ask for this list to live in
- * packages/shared, and nothing outside apps/api needs it (yet).
- */
-export type StatusEventSource = "manual" | "email";
 
 export interface StatusEvent {
   // status_events.id is a bigserial, not a uuid (see the migration) so that
