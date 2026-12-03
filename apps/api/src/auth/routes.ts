@@ -8,6 +8,8 @@ import {
 } from "../db/queries.js";
 import { EmailNotConfiguredError, type EmailSender, resolveEmailSender } from "../email/sender.js";
 import {
+  MAGIC_LINK_RATE_LIMIT_MAX,
+  MAGIC_LINK_RATE_LIMIT_WINDOW,
   MAGIC_LINK_TTL_MS,
   buildDashboardUrl,
   buildMagicLinkUrl,
@@ -169,19 +171,77 @@ function renderConfirmPage(token: string): string {
 
 export function registerAuthRoutes(app: FastifyInstance, options: AuthRoutesOptions = {}): void {
   /**
-   * NOT rate limited, and that is a known gap rather than an oversight.
-   * Anyone who can reach this route can make the service mail an arbitrary
-   * address repeatedly (nuisance to that person, and the provider's quota
-   * is ours to burn). The fix is a per-IP and per-address limiter, which
-   * means a plugin choice and a shared counter store, and it belongs across
-   * every public route rather than bolted onto this one -- a separate
-   * ticket. Nothing here depends on the limiter existing: the token is
-   * still single-use and still expires, and an unrequested sign-in email
-   * grants nobody access.
+   * Rate limited per-IP (see MAGIC_LINK_RATE_LIMIT_MAX/_WINDOW in
+   * ./config.ts for the limit chosen and why per-IP rather than per-email).
+   * `config.rateLimit` works because app.ts registers @fastify/rate-limit
+   * with `global: false` -- it is otherwise a no-op, and only applies here
+   * because this route opts in.
+   *
+   * A request blocked by the limiter never reaches this handler, so it
+   * gets @fastify/rate-limit's own 429 response, not the 202 below. That
+   * response is a flat "too many requests" with no mention of IP, email, or
+   * account state -- it reveals nothing beyond "you are sending too many
+   * requests", which is strictly less than the normal 202 already reveals
+   * (nothing about account existence, since that response is identical
+   * either way).
+   *
+   * Nothing below depends on the limiter existing: the token is still
+   * single-use and still expires, and an unrequested sign-in email grants
+   * nobody access. This closes a cost/nuisance gap, not an auth one.
    */
   app.post<{ Body: MagicLinkBody }>(
     "/auth/magic-link",
-    { schema: { body: MAGIC_LINK_BODY_SCHEMA } },
+    {
+      schema: { body: MAGIC_LINK_BODY_SCHEMA },
+      config: {
+        rateLimit: {
+          max: MAGIC_LINK_RATE_LIMIT_MAX,
+          timeWindow: MAGIC_LINK_RATE_LIMIT_WINDOW,
+          // Explicit even though it matches @fastify/rate-limit's own
+          // default: the key this route throttles on is the connection's
+          // address, never anything derived from the request body, so a
+          // request that fails body validation (bad/missing email) still
+          // counts against the same per-IP bucket as a valid one.
+          //
+          // request.ip is only a meaningful per-client key if Fastify is
+          // told to trust and parse a proxy's X-Forwarded-For -- which
+          // today it is not (no `trustProxy` option is set anywhere this
+          // app is built). Right now that's harmless: nothing sits in
+          // front of this app and there's no browser-facing sign-in UI yet
+          // that would hit this route through one. But apps/web's
+          // vite.config.ts already documents that production runs behind a
+          // reverse proxy, and the moment that's true here too, EVERY
+          // request from EVERY user will arrive from the proxy's one
+          // address, request.ip will be that same address for all of
+          // them, and this limiter silently becomes a single shared
+          // 10-requests/minute cap for the whole userbase -- a
+          // self-inflicted DoS, not a per-user guard. Whoever wires up the
+          // reverse proxy MUST also configure Fastify's `trustProxy`
+          // (https://fastify.dev/docs/latest/Reference/Server/#trustproxy)
+          // correctly for the proxy topology in front of it, or this
+          // keyGenerator needs to change with it.
+          keyGenerator: (request) => request.ip,
+          // @fastify/rate-limit throws whatever this returns, and Fastify's
+          // error handling reads the status code off a `statusCode`
+          // property on the thrown value -- omit it and a blocked request
+          // gets a 500 instead of a 429 (easy to miss because the body
+          // still looks right). `context.statusCode` is the plugin's own
+          // 429. The resulting body is {statusCode, error, message} --
+          // NOT the plain {error, message} shape every other error on this
+          // route uses (invalid_email, email_not_configured,
+          // email_send_failed): statusCode can't be dropped without losing
+          // the real 429, so this is the one error body in this codebase
+          // that carries it. Kept `error`/`message` matching the house
+          // style anyway, rather than the plugin's default plain-text
+          // Error message, so callers get a parseable reason code too.
+          errorResponseBuilder: (_request, context) => ({
+            statusCode: context.statusCode,
+            error: "rate_limited",
+            message: "Too many sign-in requests. Please wait a bit and try again.",
+          }),
+        },
+      },
+    },
     async (request, reply) => {
       // Fastify's Ajv is configured with coerceTypes: 'array' by default,
       // which turns a one-element array into the scalar and a number into

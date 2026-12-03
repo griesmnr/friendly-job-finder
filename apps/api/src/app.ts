@@ -1,5 +1,6 @@
 import fastifyCookie from "@fastify/cookie";
 import fastifyFormBody from "@fastify/formbody";
+import fastifyRateLimit from "@fastify/rate-limit";
 import { type ApplicationStatus, isApplicationStatus } from "@friendly-job-finder/shared";
 import Fastify, { type FastifyInstance } from "fastify";
 import { registerApplicationRoutes } from "./applications/routes.js";
@@ -94,6 +95,26 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   // on a route that establishes sessions is not worth saving a dependency.
   app.register(fastifyFormBody);
 
+  // Rate limiting. Registered with global: false so it does nothing unless
+  // a route explicitly opts in via its `config.rateLimit` -- see
+  // src/auth/routes.ts for the one route that currently does (POST
+  // /auth/magic-link). Scoping it that way, rather than applying a blanket
+  // limit to every route, keeps the blast radius equal to the ticket that
+  // asked for it: this is a targeted fix for the magic-link endpoint's
+  // cost/nuisance exposure, not a general API-wide policy.
+  //
+  // The store backing this (and every per-route limiter below) is an
+  // in-memory Map living inside this Fastify instance's process. It is NOT
+  // shared across processes -- if apps/api is ever scaled to more than one
+  // instance (horizontally, or multiple Node workers behind a load
+  // balancer), each instance enforces its own independent limit, so the
+  // effective ceiling across the whole deployment multiplies by the
+  // instance count instead of staying fixed. That is a known, accepted
+  // limitation for v1 (single apps/api instance), not something this
+  // ticket solves -- fixing it for real would mean a shared store (e.g.
+  // Redis), which is explicitly out of scope here.
+  app.register(fastifyRateLimit, { global: false });
+
   app.get("/health", async (): Promise<HealthResponse> => {
     // Runs isApplicationStatus (a real function from packages/shared, not
     // just an erased type) against an overridable candidate, falling back
@@ -145,7 +166,30 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     },
   );
 
-  registerAuthRoutes(app, { emailSender: options.emailSender });
+  // Wrapped in its own register() rather than called directly on `app`, and
+  // specifically registered AFTER the rate-limit plugin above: Fastify (via
+  // avvio) boots sibling registrations in the order they were declared, and
+  // a route's `config.rateLimit` is only honoured if @fastify/rate-limit's
+  // `onRoute` hook is already installed at the moment that route is
+  // defined. Calling registerAuthRoutes(app, ...) directly here -- i.e.
+  // synchronously, not inside a register() of its own -- would define
+  // /auth/magic-link before the rate-limit plugin above has actually
+  // finished booting (plugin registration is deferred, not synchronous),
+  // so its `config.rateLimit` would be silently ignored. Wrapping it like
+  // this is what makes avvio sequence "rate-limit plugin boots" before
+  // "auth routes get defined".
+  app.register(async (instance) => {
+    registerAuthRoutes(instance, { emailSender: options.emailSender });
+  });
+  // Called directly on `app`, NOT wrapped in its own register() the way
+  // registerAuthRoutes is above -- fine today because no applications
+  // route sets `config.rateLimit`. If one ever does, it will hit the exact
+  // same silent-no-op trap documented on registerAuthRoutes's wrapper: a
+  // route defined directly on `app` right after an unawaited
+  // app.register(fastifyRateLimit, ...) can race ahead of that plugin's
+  // onRoute hook and have its rate-limit config quietly ignored. Wrap this
+  // call in its own app.register(async (instance) => {...}) too, the same
+  // way, before adding rate limiting to anything registered here.
   registerApplicationRoutes(app);
 
   return app;

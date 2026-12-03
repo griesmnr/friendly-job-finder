@@ -26,6 +26,50 @@ export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const SESSION_COOKIE_NAME = "fjf_session";
 
 /**
+ * Rate limit for POST /auth/magic-link: how many requests a single source
+ * IP may make before getting a 429.
+ *
+ * Dimension chosen: per-IP, not per-email. The risk this closes (flagged in
+ * review of the magic-link ticket) is cost/nuisance -- an automated client
+ * hammering the route burns our email-provider quota and, at volume, could
+ * make the service rate-limit or suspend our provider account. That risk
+ * scales with how fast a single client can fire requests, which is exactly
+ * what a per-IP limiter bounds. It is not an anti-enumeration measure
+ * (POST /auth/magic-link already answers identically regardless of whether
+ * the address has an account, limiter or not).
+ *
+ * This BOUNDS the abuse, it does not eliminate it: at this limit, one IP
+ * can still make 10 requests/minute indefinitely -- 14,400/day to a single
+ * address. That is real mailbombing, and at that volume it would exhaust a
+ * typical free-tier provider quota (e.g. Resend's 3,000/month) in about 5
+ * hours. The point of this limiter is to make that cost deliberate and
+ * slow instead of free and instantaneous (which is what "no rate limit at
+ * all" meant), not to make sustained single-IP abuse impossible. Getting
+ * closer to "impossible" would mean a much lower limit, which starts
+ * fighting legitimate retries, or a smarter (e.g. exponentially backing
+ * off, or multi-tier) limiter -- out of scope for the "doesn't need to be
+ * sophisticated" v1 this ticket asked for.
+ *
+ * Per-email limiting was considered and deliberately left out of v1: it
+ * would require parsing/validating the body before the limiter can even
+ * run (today it's a cheap preHandler keyed on nothing but the connection),
+ * and it only helps against a distributed (many-IP) attacker targeting one
+ * address specifically -- a real but lower-severity residual risk (inbox
+ * nuisance to that one person, not cost to us) that the ticket's "doesn't
+ * need to be sophisticated" framing does not ask for. It can be layered on
+ * later without touching this constant.
+ *
+ * 10 requests per minute per IP: comfortably above anything a legitimate
+ * user does (one request, maybe a deliberate retry or two) and comfortably
+ * above the heaviest *sequential* request count any single existing test
+ * fires against one app instance (5, in the "rejects a body with no
+ * email..." case) -- while still low enough to make automated hammering
+ * visibly throttled within a short test run.
+ */
+export const MAGIC_LINK_RATE_LIMIT_MAX = 10;
+export const MAGIC_LINK_RATE_LIMIT_WINDOW = "1 minute";
+
+/**
  * Path prefix the WEB app (apps/web) proxies through to this API.
  *
  * The emailed link must point at the web origin, not at this API's origin,
