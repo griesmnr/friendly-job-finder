@@ -1,0 +1,336 @@
+import type { DataSourceId } from "@friendly-job-finder/shared";
+import { DATA_SOURCE_IDS } from "@friendly-job-finder/shared";
+import { type KeyboardEvent, useEffect, useState } from "react";
+
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { getPreferences, savePreferences } from "@/lib/api";
+import { navigate } from "@/lib/router";
+
+type LoadState = "loading" | "redirecting" | "error" | "ready";
+type SaveState = "idle" | "saving" | "saved" | "error";
+
+/**
+ * Display labels for the 8 known adapter ids. Names only -- no adapter
+ * code lives in this app yet (ticket 6fd665c); this is just the
+ * human-readable label for each checkbox.
+ */
+const DATA_SOURCE_LABELS: Record<DataSourceId, string> = {
+  greenhouse: "Greenhouse",
+  lever: "Lever",
+  ashby: "Ashby",
+  smartrecruiters: "SmartRecruiters",
+  rippling: "Rippling",
+  recruitee: "Recruitee",
+  workable: "Workable",
+  usajobs: "USAJOBS",
+};
+
+/**
+ * Onboarding step 3: what to search for. Pure preference capture (ticket
+ * 6fd665c) -- saving here does not run any search, fetch any job, or talk
+ * to any adapter. No salary field anywhere on this page: it was in the
+ * ticket's original scope but removed by a follow-up comment before this
+ * was built (git-bug 6fd665c) -- deferred to its own future ticket, not
+ * implemented here.
+ *
+ * Auth gate: same pattern as DashboardPage -- there is no separate "am I
+ * signed in" check. GET /preferences' own 401 is what redirects; see
+ * DashboardPage.tsx's module comment for the full reasoning (requireSession
+ * answers 401 uniformly for missing/malformed/unknown/expired sessions).
+ *
+ * Reachable as a linked page (apps/web/src/App.tsx registers "/preferences"),
+ * not a forced redirect-before-dashboard gate -- the ticket's own guidance
+ * explicitly prefers the simpler linked-page approach, and DashboardPage's
+ * empty state links here for a user who hasn't configured anything yet.
+ */
+export default function PreferencesPage() {
+  const [loadState, setLoadState] = useState<LoadState>("loading");
+  const [saveState, setSaveState] = useState<SaveState>("idle");
+
+  const [titleInclude, setTitleInclude] = useState<string[]>([]);
+  const [nearLocations, setNearLocations] = useState<string[]>([]);
+  const [remoteOk, setRemoteOk] = useState(false);
+  const [dataSources, setDataSources] = useState<DataSourceId[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function load() {
+      try {
+        const result = await getPreferences();
+        if (cancelled) return;
+
+        if (!result.ok) {
+          if (result.status === 401) {
+            // Replace, not push -- same reasoning as DashboardPage's own
+            // 401 redirect (router.tsx's module comment): an unasked-for
+            // redirect should not leave "/preferences" as a Back-able
+            // history entry.
+            setLoadState("redirecting");
+            navigate("/", { replace: true });
+            return;
+          }
+          setLoadState("error");
+          return;
+        }
+
+        setTitleInclude(result.data.titleInclude);
+        setNearLocations(result.data.nearLocations);
+        setRemoteOk(result.data.remoteOk);
+        setDataSources(result.data.dataSources);
+        setLoadState("ready");
+      } catch {
+        if (!cancelled) setLoadState("error");
+      }
+    }
+
+    load();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  function toggleDataSource(id: DataSourceId) {
+    setDataSources((current) =>
+      current.includes(id) ? current.filter((value) => value !== id) : [...current, id],
+    );
+  }
+
+  async function handleSave() {
+    setSaveState("saving");
+    try {
+      const result = await savePreferences({ titleInclude, nearLocations, remoteOk, dataSources });
+      if (!result.ok) {
+        if (result.status === 401) {
+          setLoadState("redirecting");
+          navigate("/", { replace: true });
+          return;
+        }
+        setSaveState("error");
+        return;
+      }
+      setSaveState("saved");
+    } catch {
+      setSaveState("error");
+    }
+  }
+
+  if (loadState === "loading" || loadState === "redirecting") {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-background text-foreground">
+        <output className="text-sm text-muted-foreground">Loading your preferences...</output>
+      </main>
+    );
+  }
+
+  if (loadState === "error") {
+    return (
+      <main className="flex min-h-screen flex-col items-center justify-center gap-2 bg-background px-4 text-center text-foreground">
+        <p data-testid="preferences-error" className="text-muted-foreground">
+          Something went wrong loading your preferences. Mind trying again?
+        </p>
+      </main>
+    );
+  }
+
+  return (
+    <main className="min-h-screen bg-background px-4 py-16 text-foreground">
+      <div className="mx-auto max-w-2xl">
+        <div className="mb-10">
+          <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">
+            What are you looking for?
+          </h1>
+          <p className="mt-2 text-lg text-muted-foreground">
+            Tell me what to look for, and I'll use this once job search execution exists -- for now
+            this just saves.
+          </p>
+        </div>
+
+        <div className="flex flex-col gap-6">
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-xl">Job titles</CardTitle>
+              <CardDescription>
+                Phrases that qualify a role, e.g. "Staff Engineer". Any match passes.
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <ChipInput
+                values={titleInclude}
+                onChange={setTitleInclude}
+                placeholder="Type a title and press Enter"
+                testIdPrefix="title"
+              />
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-xl">Cities</CardTitle>
+              <CardDescription>Places you'd consider commuting to.</CardDescription>
+            </CardHeader>
+            <CardContent>
+              <ChipInput
+                values={nearLocations}
+                onChange={setNearLocations}
+                placeholder="Type a city and press Enter"
+                testIdPrefix="city"
+              />
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-xl">Remote</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  data-testid="remote-ok-checkbox"
+                  checked={remoteOk}
+                  onChange={(event) => setRemoteOk(event.target.checked)}
+                  className="h-4 w-4 rounded border-border"
+                />
+                Accept confirmed-remote roles anywhere
+              </label>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-xl">Where to look</CardTitle>
+              <CardDescription>
+                Which sources to check. Names only for now -- no search runs yet. Selecting none is
+                fine.
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-2">
+                {DATA_SOURCE_IDS.map((id) => (
+                  <label key={id} className="flex items-center gap-2 text-sm">
+                    <input
+                      type="checkbox"
+                      data-testid={`data-source-checkbox-${id}`}
+                      checked={dataSources.includes(id)}
+                      onChange={() => toggleDataSource(id)}
+                      className="h-4 w-4 rounded border-border"
+                    />
+                    {DATA_SOURCE_LABELS[id]}
+                  </label>
+                ))}
+              </div>
+            </CardContent>
+          </Card>
+
+          <div className="flex items-center gap-3">
+            <Button
+              data-testid="save-preferences-button"
+              onClick={handleSave}
+              disabled={saveState === "saving"}
+            >
+              {saveState === "saving" ? "Saving..." : "Save preferences"}
+            </Button>
+            <output data-testid="save-preferences-status" aria-live="polite" className="text-sm">
+              {saveState === "saved" && "Saved."}
+              {saveState === "error" && "Something went wrong. Mind trying again?"}
+            </output>
+          </div>
+        </div>
+      </div>
+    </main>
+  );
+}
+
+interface ChipInputProps {
+  values: string[];
+  onChange: (values: string[]) => void;
+  placeholder: string;
+  testIdPrefix: string;
+}
+
+/**
+ * A tag-style "type, press Enter, get a chip" input, shared by the title
+ * and city fields. Duplicate entries (after trimming) are silently
+ * ignored rather than added twice -- there's no useful meaning to the
+ * same phrase appearing in the list two different ways. The API also
+ * dedupes server-side on save (apps/api/src/preferences/routes.ts), so
+ * this is belt-and-suspenders, not the only place it happens -- a value
+ * loaded straight from a GET response is never re-validated here.
+ */
+function ChipInput({ values, onChange, placeholder, testIdPrefix }: ChipInputProps) {
+  const [draft, setDraft] = useState("");
+
+  function commitDraft() {
+    const trimmed = draft.trim();
+    if (trimmed === "") return;
+    if (!values.includes(trimmed)) {
+      onChange([...values, trimmed]);
+    }
+    setDraft("");
+  }
+
+  function handleKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    // Enter only -- NOT comma. This input is also used for city names
+    // ("Portland, OR"), and a comma trigger would split a single,
+    // perfectly normal chip into two ("Portland" + "OR") the instant the
+    // user typed it (review finding on ticket 6fd665c's first round).
+    // Titles could in principle want a comma-separated-list shortcut, but
+    // sharing one input behavior for both fields is worth more than that
+    // convenience, and cities must never split on comma.
+    if (event.key === "Enter") {
+      event.preventDefault();
+      commitDraft();
+    }
+  }
+
+  function removeValue(value: string) {
+    onChange(values.filter((entry) => entry !== value));
+  }
+
+  return (
+    <div>
+      <input
+        type="text"
+        data-testid={`${testIdPrefix}-chip-input`}
+        value={draft}
+        onChange={(event) => setDraft(event.target.value)}
+        onKeyDown={handleKeyDown}
+        onBlur={commitDraft}
+        placeholder={placeholder}
+        className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      />
+      {values.length > 0 && (
+        <div className="mt-3 flex flex-wrap gap-2" data-testid={`${testIdPrefix}-chip-list`}>
+          {values.map((value) => (
+            // Keyed on the value alone: biome's array-index-key rule
+            // rightly objects to index-based keys, and it's correct here
+            // because duplicates genuinely cannot reach this list anymore
+            // -- this component already refuses to add one locally
+            // (commitDraft above), and the API dedupes server-side before
+            // storing (apps/api/src/preferences/routes.ts), so a value
+            // loaded from GET can't contain one either. If either of
+            // those guarantees is ever removed, this key needs revisiting
+            // too (a key collision here means removing one duplicate chip
+            // removes both -- the review finding this component used to
+            // guard against with an index).
+            <Badge key={value} className="gap-1 pr-1" data-testid={`${testIdPrefix}-chip`}>
+              {value}
+              <button
+                type="button"
+                aria-label={`Remove ${value}`}
+                onClick={() => removeValue(value)}
+                className="ml-1 rounded-full px-1 hover:bg-background/50"
+              >
+                &times;
+              </button>
+            </Badge>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

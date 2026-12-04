@@ -4,6 +4,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { registerApplicationRoutes } from "./applications/routes.js";
 import { registerAuthRoutes } from "./auth/routes.js";
 import { redactSensitiveQuery } from "./logging/redact.js";
+import { registerPreferencesRoutes } from "./preferences/routes.js";
 
 export interface HealthResponse {
   status: "ok";
@@ -169,6 +170,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   // call in its own app.register(async (instance) => {...}) too: see the
   // trap documented on registerAuthRoutes's wrapper above.
   registerApplicationRoutes(app);
+  // Same reasoning, same lack of per-route plugin config today.
+  registerPreferencesRoutes(app);
 
   return app;
 }

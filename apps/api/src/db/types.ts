@@ -75,6 +75,31 @@ export interface Session {
   createdAt: Date;
 }
 
+/**
+ * A user's current search preferences (ticket 6fd665c) -- a single
+ * current-state row per user, not a history: saving twice overwrites in
+ * place (see upsertSearchPreferences in ./queries.ts). NO salary field --
+ * removed from this ticket's scope before implementation (git-bug 6fd665c,
+ * comment #1); deliberately not represented here at all.
+ */
+export interface SearchPreferences {
+  userId: string;
+  titleInclude: string[];
+  nearLocations: string[];
+  remoteOk: boolean;
+  /**
+   * Stored as plain text, not DataSourceId -- the DB has no way to enforce
+   * that constraint (see the migration's comment), so a row could in
+   * principle contain something stale if the known-id list ever shrank.
+   * src/preferences/routes.ts is what guarantees every value written here
+   * is a current DataSourceId; readers that need the narrower type cast at
+   * that boundary, not here.
+   */
+  dataSources: string[];
+  createdAt: Date;
+  updatedAt: Date;
+}
+
 export interface StatusEvent {
   // status_events.id is a bigserial, not a uuid (see the migration) so that
   // insertion order is a meaningful ORDER BY tiebreaker. pg returns int8

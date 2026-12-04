@@ -7,11 +7,12 @@ import { motion } from "framer-motion";
 import { useEffect, useState } from "react";
 
 import { Badge, type BadgeProps } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { getSession, listApplications } from "@/lib/api";
 import { deriveDisplayName } from "@/lib/displayName";
 import { getTimeOfDayGreeting } from "@/lib/greeting";
-import { navigate } from "@/lib/router";
+import { Link, navigate } from "@/lib/router";
 
 type LoadState = "loading" | "redirecting" | "error" | "loaded";
 
@@ -169,13 +170,30 @@ export default function DashboardPage() {
           transition={{ duration: 0.4 }}
           className="mb-10"
         >
-          <p
-            className="mb-1 text-sm font-medium text-muted-foreground"
-            data-testid="dashboard-greeting"
-          >
-            {displayName ? `${greeting}, ${displayName}.` : `${greeting}.`}
-          </p>
-          <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">Your applications</h1>
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <p
+                className="mb-1 text-sm font-medium text-muted-foreground"
+                data-testid="dashboard-greeting"
+              >
+                {displayName ? `${greeting}, ${displayName}.` : `${greeting}.`}
+              </p>
+              <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">Your applications</h1>
+            </div>
+            {/*
+              Persistent, not just the empty-state CTA: without this, a user
+              who already has applications has no way back to /preferences
+              at all once their dashboard is no longer empty (review finding
+              on ticket 6fd665c's first round).
+            */}
+            <Link
+              to="/preferences"
+              data-testid="preferences-link"
+              className="shrink-0 whitespace-nowrap text-sm font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+            >
+              Edit search preferences
+            </Link>
+          </div>
           <p className="mt-2 text-lg text-muted-foreground" data-testid="dashboard-subtitle">
             {pagination && pagination.total > applications.length
               ? `Showing ${applications.length} of ${pagination.total} -- here's the latest status I've picked up for each.`
@@ -246,17 +264,30 @@ function ApplicationCard({ application }: { application: ApplicationResponse }) 
  * A user with no applications yet. Matches the splash page's voice
  * (warm, first-person, no corporate "No data available") rather than a
  * blank page or a generic placeholder.
+ *
+ * Also carries the CTA into /preferences (ticket 6fd665c) -- exactly the
+ * reachable, non-gating link the ticket asks for: a user who hasn't
+ * configured what they're looking for is the one who most needs pointing
+ * there, and this empty state is already the place that greets them.
+ * Deliberately NOT a forced redirect to /preferences before this page
+ * renders -- the ticket's own guidance prefers the simpler linked-page
+ * approach unless a full gate were nearly free, and it isn't (it would
+ * mean a new "has this user ever saved preferences" check on every
+ * dashboard load, for a UX call the ticket explicitly leaves optional).
  */
 function EmptyState() {
   return (
     <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.4 }}>
       <Card data-testid="dashboard-empty-state">
-        <CardContent className="flex flex-col items-center gap-2 py-16 text-center">
+        <CardContent className="flex flex-col items-center gap-3 py-16 text-center">
           <CardTitle className="text-xl">Nothing to show yet</CardTitle>
           <CardDescription className="max-w-sm text-base">
             Once you start applying, I'll pick up status updates from your inbox and they'll show up
             here automatically.
           </CardDescription>
+          <Button asChild data-testid="preferences-cta">
+            <Link to="/preferences">Tell me what you're looking for</Link>
+          </Button>
         </CardContent>
       </Card>
     </motion.div>

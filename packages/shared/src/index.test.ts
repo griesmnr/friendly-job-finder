@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { APPLICATION_STATUSES, isApplicationStatus } from "./index.js";
+import {
+  APPLICATION_STATUSES,
+  DATA_SOURCE_IDS,
+  isApplicationStatus,
+  isDataSourceId,
+} from "./index.js";
 
 describe("isApplicationStatus", () => {
   it("accepts every known status", () => {
@@ -31,6 +36,37 @@ describe("APPLICATION_STATUSES", () => {
       "offer",
       "rejected",
       "closed",
+    ]);
+  });
+});
+
+describe("isDataSourceId", () => {
+  it("accepts every known data source id", () => {
+    for (const id of DATA_SOURCE_IDS) {
+      expect(isDataSourceId(id)).toBe(true);
+    }
+  });
+
+  it("rejects an unknown id", () => {
+    expect(isDataSourceId("linkedin")).toBe(false);
+  });
+
+  it("rejects a min_salary-shaped value -- that field was removed from scope (git-bug 6fd665c)", () => {
+    expect(isDataSourceId("min_salary")).toBe(false);
+  });
+});
+
+describe("DATA_SOURCE_IDS", () => {
+  it("is exactly the 8 adapter ids from the reference repo's registry, no more and no fewer", () => {
+    expect(DATA_SOURCE_IDS).toEqual([
+      "usajobs",
+      "greenhouse",
+      "lever",
+      "ashby",
+      "smartrecruiters",
+      "workable",
+      "recruitee",
+      "rippling",
     ]);
   });
 });
