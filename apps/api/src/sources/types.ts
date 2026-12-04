@@ -166,9 +166,21 @@ export type TokenOutcome = {
    * "not-found" and "error" (nothing was successfully fetched) and
    * possible for "empty" (nothing to read a name from).
    *
-   * This is free text an employer typed into a form field, not a stable
-   * key -- a caller correlating results back to a token by matching this
-   * name is not something this type guarantees is safe.
+   * WARNING: this is free text an employer typed into a form field, not a
+   * stable key. A caller that correlates results back to a token by
+   * matching this name against a posting's own `company` field can
+   * silently misattribute:
+   *   - two different tokens can self-report the identical name (a
+   *     double-count: both entries claim the same results)
+   *   - the FIRST posting's name can differ from the name on postings that
+   *     actually matched (a board with mixed casing/legal-entity-suffix
+   *     listings, e.g. "Acme" vs "Acme, Inc.")
+   *   - `undefined` here (missing company name on the first item) drops
+   *     every one of that token's results to zero in such a correlation,
+   *     even if all of them have a `company` set
+   * None of this is asserted to be rare or impossible -- it is a latent
+   * hazard inherent to treating free text as a key, not a guarantee this
+   * type makes safe.
    */
   companyName: string | undefined;
   /** Present only when `status` is `"error"` -- the underlying failure's
