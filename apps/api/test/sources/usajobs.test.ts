@@ -9,7 +9,11 @@ import {
   TransientSourceError,
   UnexpectedStatusError,
 } from "../../src/sources/types.js";
-import { UsajobsSource, createUsajobsSourceFromEnv } from "../../src/sources/usajobs.js";
+import {
+  UsajobsNotConfiguredError,
+  UsajobsSource,
+  createUsajobsSourceFromEnv,
+} from "../../src/sources/usajobs.js";
 
 // ---------------------------------------------------------------------------
 // Fixture: a real, live-captured USAJOBS response (Fields=Full, HTTP 200,
@@ -165,6 +169,16 @@ describe("UsajobsSource — mapping against a real captured response", () => {
     const url = fetchImpl.mock.calls[0]?.[0] as URL;
     expect(url.searchParams.get("Keyword")).toBe("engineer");
     expect(url.searchParams.has("PositionTitle")).toBe(false);
+  });
+
+  it("sends Keyword VERBATIM, unnormalized — a cheap guard against the reference project's PositionTitle-only hyphen/slash/plus/underscore normalization (not ported here; see this file's top-of-file comment) ever leaking into this single-query path, since Keyword=Writer-Editor and Keyword=Writer Editor are a genuinely different query to USAJOBS", async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(real));
+    const source = makeSource(fetchImpl);
+
+    await source.search({ keyword: "Writer-Editor" });
+
+    const url = fetchImpl.mock.calls[0]?.[0] as URL;
+    expect(url.searchParams.get("Keyword")).toBe("Writer-Editor");
   });
 
   it("also sends criteria.location via LocationName", async () => {
@@ -496,21 +510,32 @@ describe("createUsajobsSourceFromEnv — lazy-fail contract", () => {
     expect(typeof createUsajobsSourceFromEnv).toBe("function");
   });
 
-  it("throws lazily, naming each missing variable, when called with neither set", () => {
+  it("throws naming BOTH variables when neither is set", () => {
+    expect(() => createUsajobsSourceFromEnv({})).toThrow(UsajobsNotConfiguredError);
     expect(() => createUsajobsSourceFromEnv({})).toThrow(/USAJOBS_API_KEY/);
     expect(() => createUsajobsSourceFromEnv({})).toThrow(/USAJOBS_USER_AGENT/);
   });
 
-  it("throws when USAJOBS_API_KEY is missing", () => {
-    expect(() =>
-      createUsajobsSourceFromEnv({ USAJOBS_USER_AGENT: "jobsearch@example.com" }),
-    ).toThrow(/USAJOBS_API_KEY/);
+  it("when only USAJOBS_USER_AGENT is set, names USAJOBS_API_KEY and ONLY USAJOBS_API_KEY -- proves the message reports the actually-missing variable, not both unconditionally", () => {
+    let message = "";
+    try {
+      createUsajobsSourceFromEnv({ USAJOBS_USER_AGENT: "jobsearch@example.com" });
+    } catch (err) {
+      message = (err as Error).message;
+    }
+    expect(message).toMatch(/USAJOBS_API_KEY/);
+    expect(message).not.toMatch(/USAJOBS_USER_AGENT/);
   });
 
-  it("throws when USAJOBS_USER_AGENT is missing", () => {
-    expect(() => createUsajobsSourceFromEnv({ USAJOBS_API_KEY: "abc123" })).toThrow(
-      /USAJOBS_USER_AGENT/,
-    );
+  it("when only USAJOBS_API_KEY is set, names USAJOBS_USER_AGENT and ONLY USAJOBS_USER_AGENT -- the mirror image of the case above, so a regression that always names both (or always names the wrong one) fails one of these two", () => {
+    let message = "";
+    try {
+      createUsajobsSourceFromEnv({ USAJOBS_API_KEY: "abc123" });
+    } catch (err) {
+      message = (err as Error).message;
+    }
+    expect(message).toMatch(/USAJOBS_USER_AGENT/);
+    expect(message).not.toMatch(/USAJOBS_API_KEY/);
   });
 
   it("fails the same way on every call -- not a one-time import-time side effect that only throws once", () => {

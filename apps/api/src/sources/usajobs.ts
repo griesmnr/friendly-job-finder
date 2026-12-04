@@ -50,7 +50,15 @@ import {
 // field-mapping finding, which are independent of which query parameter
 // filled the page. If a later ticket adds `SearchCriteria.keywords`, the
 // `PositionTitle` fan-out is real, measured prior art — see this adapter's
-// origin repo — not something to redesign from scratch.
+// origin repo — not something to redesign from scratch. Worth knowing
+// before reaching for it, though: the origin project's own measurements
+// found the single-query `Keyword` path this file DOES port is low
+// precision on its own — a real 10-chip run fetched roughly 3,400 distinct
+// postings for 6 real matches (~570 fetched per match) before the
+// `PositionTitle` fan-out existed, and no caller in that project used the
+// plain `Keyword` path directly once the fan-out was built. That's useful
+// context for whoever eventually wires real search execution to this
+// adapter, not a reason to avoid using what's ported here now.
 //
 // Real field-mapping findings preserved from the original adapter:
 //
@@ -93,6 +101,19 @@ const DEFAULT_RESULTS_PER_PAGE = 25;
 const DEFAULT_MAX_PAGES = 200;
 const DEFAULT_TIMEOUT_MS = 15_000;
 
+/** Thrown by `createUsajobsSourceFromEnv` when USAJOBS_API_KEY and/or
+ * USAJOBS_USER_AGENT are unset. Named (not a plain `Error`) for the same
+ * reason apps/api/src/integrations/google/config.ts's
+ * `GoogleOAuthNotConfiguredError` is: a caller that wants to distinguish
+ * "USAJOBS isn't configured" from any other startup/config failure can
+ * `instanceof` it rather than pattern-match a message string. */
+export class UsajobsNotConfiguredError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UsajobsNotConfiguredError";
+  }
+}
+
 export type UsajobsConfig = {
   /** From `USAJOBS_API_KEY`. Sent as the `Authorization-Key` header. */
   apiKey: string;
@@ -109,12 +130,13 @@ export type UsajobsConfig = {
 };
 
 /**
- * Reads USAJOBS credentials from the environment. Throws synchronously if
- * either is missing — this is a startup misconfiguration, not something a
- * caller should retry, so it is a plain `Error`, not a `SourceError`. This
- * is called LAZILY: nothing at module load time reads `process.env` or
- * constructs a `UsajobsSource` — only an actual call to this factory
- * function (at request/use time, same contract as this app's
+ * Reads USAJOBS credentials from the environment. Throws synchronously
+ * naming exactly which variable(s) are actually missing — not both,
+ * regardless of which one is actually unset — this is a startup
+ * misconfiguration, not something a caller should retry. This is called
+ * LAZILY: nothing at module load time reads `process.env` or constructs a
+ * `UsajobsSource` — only an actual call to this factory function (at
+ * request/use time, same contract as this app's
  * apps/api/src/integrations/google/config.ts `readGoogleOAuthConfig`) can
  * throw, so importing this file, or every other adapter in this app, never
  * fails just because USAJOBS_API_KEY/USAJOBS_USER_AGENT happen to be unset
@@ -123,19 +145,54 @@ export type UsajobsConfig = {
  * is a separate, later step for whoever wires search execution together,
  * not something this ticket obtains or requires.
  *
+ * Builds the list of ACTUALLY missing variables and reports only those —
+ * same pattern as `readGoogleOAuthConfig` (apps/api/src/integrations/
+ * google/config.ts), which builds a `missing` array rather than a single
+ * combined `||` check. A combined check (`!apiKey || !userAgent`) is a trap
+ * here specifically: it makes the thrown message identical no matter which
+ * one is actually missing, and that is a real bug class, not merely
+ * imprecise wording — a developer who set USAJOBS_API_KEY but mistyped
+ * USAJOBS_USER_AGENT gets told "set both", which sends them to double-check
+ * the one variable that was already correct. See usajobs.test.ts's
+ * "lazy-fail contract" tests for the regression this guards: asserting the
+ * message both contains the one missing name AND omits the other missing
+ * name is the only way to actually prove this, since a message naming both
+ * unconditionally would pass a test that only checks "the name appears".
+ *
  * Never logs `env`; only the two keys we need are read out of it.
  */
 export function createUsajobsSourceFromEnv(env: NodeJS.ProcessEnv = process.env): UsajobsSource {
   const apiKey = env.USAJOBS_API_KEY;
   const userAgent = env.USAJOBS_USER_AGENT;
-  if (!apiKey || !userAgent) {
-    throw new Error(
-      "USAJOBS_API_KEY and USAJOBS_USER_AGENT must both be set. " +
-        "USAJOBS_USER_AGENT must be the email address registered with USAJOBS. " +
-        "Request credentials at https://developer.usajobs.gov/apirequest/ (see .env.example).",
+
+  const missing = [
+    apiKey ? undefined : "USAJOBS_API_KEY",
+    userAgent ? undefined : "USAJOBS_USER_AGENT",
+  ].filter((name): name is string => name !== undefined);
+
+  if (missing.length > 0) {
+    // The USAJOBS_USER_AGENT-specific hint is appended ONLY when that
+    // variable is itself one of the actually-missing ones -- naming it
+    // unconditionally (even in the USAJOBS_API_KEY-only-missing case) would
+    // reintroduce the exact bug this function exists to avoid: a message
+    // that mentions a variable's name regardless of whether IT is the one
+    // that's actually wrong. See usajobs.test.ts's "lazy-fail contract"
+    // tests, which assert the OTHER variable's name is absent entirely,
+    // not just that the missing one is present.
+    const userAgentHint = missing.includes("USAJOBS_USER_AGENT")
+      ? " USAJOBS_USER_AGENT must be the email address registered with USAJOBS."
+      : "";
+    throw new UsajobsNotConfiguredError(
+      `${missing.join(" and ")} must ${missing.length === 1 ? "be" : "both be"} set.${userAgentHint} Request credentials at https://developer.usajobs.gov/apirequest/ (see .env.example).`,
     );
   }
-  return new UsajobsSource({ apiKey, userAgent });
+
+  return new UsajobsSource({
+    // Non-null assertions are sound: `missing` is empty here, which is
+    // exactly the condition that both are non-empty strings.
+    apiKey: apiKey as string,
+    userAgent: userAgent as string,
+  });
 }
 
 export class UsajobsSource implements JobSource {
