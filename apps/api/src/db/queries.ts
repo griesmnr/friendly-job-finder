@@ -27,6 +27,7 @@ interface ApplicationRow {
   company: string;
   role: string;
   notes: string | null;
+  job_url: string | null;
   created_at: Date;
 }
 
@@ -68,6 +69,7 @@ function mapApplicationRow(row: ApplicationRow): Application {
     company: row.company,
     role: row.role,
     notes: row.notes,
+    jobUrl: row.job_url,
     createdAt: row.created_at,
   };
 }
@@ -389,16 +391,130 @@ export interface CreateApplicationInput {
   company: string;
   role: string;
   notes?: string | null;
+  /** The posting's URL, or omitted/null when there isn't one (see Application.jobUrl). */
+  jobUrl?: string | null;
 }
 
 export async function createApplication(input: CreateApplicationInput): Promise<Application> {
   const result = await getPool().query<ApplicationRow>(
-    `INSERT INTO applications (user_id, company, role, notes)
-     VALUES ($1, $2, $3, $4)
-     RETURNING id, user_id, company, role, notes, created_at`,
-    [input.userId, input.company, input.role, input.notes ?? null],
+    `INSERT INTO applications (user_id, company, role, notes, job_url)
+     VALUES ($1, $2, $3, $4, $5)
+     RETURNING id, user_id, company, role, notes, job_url, created_at`,
+    [input.userId, input.company, input.role, input.notes ?? null, input.jobUrl ?? null],
   );
   return mapApplicationRow(result.rows[0]);
+}
+
+/**
+ * Finds an existing application for this user by its exact job URL --
+ * the primary match key the tracker-import script (ticket 36e2c49) uses
+ * when an export entry has a real URL, per the field guide's "no url is
+ * duplicated" guarantee. Returns null rather than throwing on "no match";
+ * a genuine duplicate (two rows sharing a URL for one user) is not
+ * possible through createApplication's own matching logic, but this
+ * still returns only the first row if that invariant is ever violated by
+ * hand, rather than erroring on a situation the caller didn't cause.
+ */
+export async function findApplicationByJobUrl(
+  userId: string,
+  jobUrl: string,
+): Promise<Application | null> {
+  const result = await getPool().query<ApplicationRow>(
+    `SELECT id, user_id, company, role, notes, job_url, created_at
+     FROM applications
+     WHERE user_id = $1 AND job_url = $2
+     LIMIT 1`,
+    [userId, jobUrl],
+  );
+  return result.rows.length > 0 ? mapApplicationRow(result.rows[0]) : null;
+}
+
+/**
+ * Finds existing NO-JOB-URL applications for this user matching
+ * (company, role) case- and whitespace-insensitively -- the only
+ * fallback match the tracker-import script uses for an entry with no
+ * URL of its own, whether that entry is matching normally or checking
+ * whether it's really an entry that used to be NO_URL and just gained a
+ * real link (ticket 36e2c49's review fix #3). Returns every match
+ * rather than just the first: the caller treats more than one as
+ * ambiguous and skips the entry (see tracker-export-README.md's
+ * Zillow-collision warning) instead of guessing which one an incoming
+ * entry actually refers to.
+ *
+ * Deliberately restricted to `job_url IS NULL` rather than matching ANY
+ * application on (company, role) -- a URL-less entry matching an
+ * application that already has a (different) URL used to be exactly how
+ * two distinct jobs with the same company+role (one posted with a link,
+ * one tracked as a referral/"heard from" note without one -- the shape
+ * tracker-export-README.md's Zillow warning describes) could get
+ * silently merged into one row (ticket 36e2c49's second review round).
+ * Holding this as a DB-level invariant -- a URL-less entry can only ever
+ * match a URL-less existing row -- is defense in depth alongside the
+ * import script's own within-batch collision scan; it does not by
+ * itself prevent two URL-less entries in the SAME incoming batch from
+ * colliding with each other, since neither exists in the database yet
+ * when both are being matched.
+ */
+export async function findApplicationsWithoutJobUrlByCompanyAndRole(
+  userId: string,
+  company: string,
+  role: string,
+): Promise<Application[]> {
+  const result = await getPool().query<ApplicationRow>(
+    `SELECT id, user_id, company, role, notes, job_url, created_at
+     FROM applications
+     WHERE user_id = $1
+       AND job_url IS NULL
+       AND lower(btrim(company)) = lower(btrim($2))
+       AND lower(btrim(role)) = lower(btrim($3))`,
+    [userId, company, role],
+  );
+  return result.rows.map(mapApplicationRow);
+}
+
+/**
+ * Sets an application's job_url -- used by the tracker-import script to
+ * backfill a URL onto a previously NO_URL application once the tracker
+ * export gives it one (ticket 36e2c49's review fix #3), rather than
+ * creating a duplicate application for the same job.
+ */
+export async function updateApplicationJobUrl(
+  applicationId: string,
+  jobUrl: string,
+): Promise<void> {
+  await getPool().query("UPDATE applications SET job_url = $1 WHERE id = $2", [
+    jobUrl,
+    applicationId,
+  ]);
+}
+
+/**
+ * Overwrites an application's notes column outright. Exists as a thin,
+ * named primitive for the rare case that really does call for a full
+ * replace; the tracker-import script itself now goes through
+ * mergeTrackerNotes (scripts/import-tracker.ts) before calling this, so a
+ * status-change import never destroys notes someone wrote by hand or a
+ * richer note an earlier sync left behind (ticket 36e2c49's review fix
+ * #2 -- a plain overwrite here used to erase exactly that).
+ */
+export async function updateApplicationNotes(
+  applicationId: string,
+  notes: string | null,
+): Promise<void> {
+  await getPool().query("UPDATE applications SET notes = $1 WHERE id = $2", [notes, applicationId]);
+}
+
+/**
+ * The status of an application's most recently detected status event, or
+ * null if it has none yet. Thin wrapper over getApplicationStatusHistory
+ * (same ordering) rather than its own query, so "what counts as most
+ * recent" can never drift between the two call sites.
+ */
+export async function getCurrentApplicationStatus(
+  applicationId: string,
+): Promise<ApplicationStatus | null> {
+  const history = await getApplicationStatusHistory(applicationId);
+  return history.length > 0 ? history[history.length - 1].status : null;
 }
 
 export interface AddStatusEventInput {
