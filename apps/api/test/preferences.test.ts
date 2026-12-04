@@ -4,6 +4,7 @@ import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
 import { generateToken, hashToken } from "../src/auth/tokens.js";
 import { closePool, getPool } from "../src/db/client.js";
 import { createSession, createUser } from "../src/db/queries.js";
+import { truncateTestTables } from "./helpers/test-db-guard.js";
 
 // --------------------------------------------------------------------------
 // Runs against a REAL Postgres, migrated with apps/api's migrate:up -- same
@@ -27,7 +28,7 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
-  await pool.query("TRUNCATE users, search_preferences, sessions RESTART IDENTITY CASCADE");
+  await truncateTestTables(pool, ["users", "search_preferences", "sessions"]);
 });
 
 afterAll(async () => {
