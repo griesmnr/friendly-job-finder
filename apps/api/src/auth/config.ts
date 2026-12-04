@@ -118,12 +118,21 @@ export function buildDashboardUrl(env: NodeJS.ProcessEnv = process.env): string 
  *    rejected code, an unreachable Google, a misconfigured client. The
  *    detail goes in the server log, not in a URL the user's browser (and
  *    its history, and any proxy in between) keeps.
+ *  * resume_required -- ticket 95e99a7: GET /auth/google refused to even
+ *    start a sign-in because the browser presented no valid resume
+ *    correlation cookie (src/resumes/config.ts). This is the hard gate the
+ *    ticket asks for ("no resume, no 'Sign in with Google'") made real on
+ *    the server, not just a disabled button -- see that route's comment.
+ *    Reachable in normal use only by bypassing/outrunning the disabled
+ *    button apps/web renders for the same condition (a direct navigation,
+ *    a stale page, or a forged/expired cookie).
  */
 export type SignInErrorReason =
   | "sign_in_cancelled"
   | "sign_in_expired"
   | "email_unverified"
-  | "sign_in_failed";
+  | "sign_in_failed"
+  | "resume_required";
 
 /** Where a failed or abandoned sign-in lands. */
 export function buildSignInErrorUrl(

@@ -3,7 +3,14 @@ import { buildApp } from "../src/app.js";
 import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
 import { generateToken, hashToken } from "../src/auth/tokens.js";
 import { closePool, getPool } from "../src/db/client.js";
-import { addStatusEvent, createApplication, createSession, createUser } from "../src/db/queries.js";
+import {
+  addStatusEvent,
+  createAnonymousResumeUpload,
+  createApplication,
+  createSession,
+  createUser,
+  linkResumeToUser,
+} from "../src/db/queries.js";
 
 // --------------------------------------------------------------------------
 // Runs against a REAL Postgres, migrated with apps/api's migrate:up -- same
@@ -16,6 +23,7 @@ const pool = getPool();
 beforeAll(async () => {
   try {
     await pool.query("SELECT 1 FROM applications LIMIT 0");
+    await pool.query("SELECT 1 FROM resumes LIMIT 0");
   } catch (err) {
     const host = process.env.POSTGRES_HOST ?? "localhost";
     const port = process.env.POSTGRES_PORT ?? "5432";
@@ -28,7 +36,7 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   await pool.query(
-    "TRUNCATE users, applications, status_events, google_oauth_tokens, sessions RESTART IDENTITY CASCADE",
+    "TRUNCATE users, applications, status_events, google_oauth_tokens, sessions, resumes RESTART IDENTITY CASCADE",
   );
 });
 
@@ -41,6 +49,13 @@ afterAll(async () => {
  * bypassing the Google sign-in flow -- these tests are about /applications, not
  * sign-in (already covered by test/auth.test.ts), so going straight to a
  * session keeps each test focused on what it's actually checking.
+ *
+ * ALSO links a resume to the user directly through the query layer, for the
+ * same reason: GET /applications is now gated on requireResume as well as
+ * requireSession (ticket 95e99a7), and every test below except the
+ * dedicated "no resume" describe block is about applications data, not the
+ * resume gate -- so they all need a resume-having user to even reach the
+ * handler. The "no resume" gate itself is covered on its own below.
  */
 async function signInAs(userId: string): Promise<string> {
   const token = generateToken();
@@ -49,6 +64,13 @@ async function signInAs(userId: string): Promise<string> {
     tokenHash: hashToken(token),
     expiresAt: new Date(Date.now() + 60_000),
   });
+  await createAnonymousResumeUpload({
+    correlationTokenHash: `test-resume-for-${userId}`,
+    fileName: "resume.pdf",
+    contentType: "application/pdf",
+    fileBytes: Buffer.from("test resume bytes"),
+  });
+  await linkResumeToUser(`test-resume-for-${userId}`, userId);
   return token;
 }
 
@@ -424,5 +446,85 @@ describe("GET /applications", () => {
     expect(
       (response.json() as { pagination: { limit: number; offset: number } }).pagination,
     ).toEqual({ limit: 10, offset: 0, total: 1 });
+  });
+});
+
+/**
+ * The dashboard's second gate (ticket 95e99a7): a signed-in user still
+ * needs a linked resume to get past GET /applications, which is -- per
+ * apps/web/src/pages/DashboardPage.tsx's own module comment -- the
+ * dashboard's entire auth/onboarding check. Deliberately separate from
+ * signInAs above (which links a resume for every OTHER test in this file)
+ * so these tests can construct a signed-in-but-resume-less user on purpose.
+ */
+describe("GET /applications -- the resume gate (requireResume)", () => {
+  /** Like signInAs, but WITHOUT linking a resume -- the state this block exists to test. */
+  async function signInWithoutResume(userId: string): Promise<string> {
+    const token = generateToken();
+    await createSession({
+      userId,
+      tokenHash: hashToken(token),
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    return token;
+  }
+
+  it("blocks a signed-in user with no resume on file: 403 resume_required, not the application data", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("no-resume@example.com");
+    const token = await signInWithoutResume(user.id);
+    // Prove there WOULD be data to leak if the gate were missing.
+    await createApplication({ userId: user.id, company: "Should Not Be Seen Co", role: "Role" });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(403);
+    expect(response.json()).toEqual({
+      error: "resume_required",
+      message: "Upload a resume to continue.",
+    });
+  });
+
+  it("runs requireResume AFTER requireSession: an unauthenticated request still gets 401, not 403", async () => {
+    const app = buildApp({ logger: false });
+
+    const response = await app.inject({ method: "GET", url: "/applications" });
+
+    // If this were ever 403, requireResume would be running for a request
+    // with no request.authUser at all -- a crash waiting to happen (it
+    // reads request.authUser.id) that 401-first prevents.
+    expect(response.statusCode).toBe(401);
+  });
+
+  it("lets the same user through once a resume is linked -- the gate re-checks live state, not a cached flag", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("gains-a-resume@example.com");
+    const token = await signInWithoutResume(user.id);
+
+    const before = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+    expect(before.statusCode).toBe(403);
+
+    await createAnonymousResumeUpload({
+      correlationTokenHash: "gains-a-resume-token-hash",
+      fileName: "resume.pdf",
+      contentType: "application/pdf",
+      fileBytes: Buffer.from("test"),
+    });
+    await linkResumeToUser("gains-a-resume-token-hash", user.id);
+
+    const after = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+    expect(after.statusCode).toBe(200);
   });
 });

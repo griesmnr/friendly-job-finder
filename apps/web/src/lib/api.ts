@@ -101,10 +101,12 @@ export type ListApplicationsResult =
  * Fetches the signed-in user's applications from GET /applications.
  *
  * Deliberately returns the raw status on failure rather than throwing: the
- * one failure DashboardPage actually has to distinguish is 401
- * ("not signed in" -- redirect) from anything else ("something broke" --
- * show an error), and a discriminated result makes both callable without
- * try/catch at the call site.
+ * failures DashboardPage actually has to distinguish are 401 ("not signed
+ * in") and 403 ("signed in, but no resume on file yet" -- ticket 95e99a7's
+ * dashboard gate) from anything else ("something broke" -- show an error).
+ * Both 401 and 403 redirect to "/", the one place onboarding (sign-in,
+ * resume upload) happens; a discriminated result makes all three callable
+ * without try/catch at the call site.
  *
  * This function never rejects. Two distinct things can go wrong besides an
  * HTTP error status, and both are caught here rather than left to crash the
@@ -120,8 +122,8 @@ export type ListApplicationsResult =
  * Both are reported back as `{ ok: false, status: 0 }` -- 0 is not a real
  * HTTP status (browsers already use it for network-level failures, e.g.
  * TypeError: Failed to fetch), so it can never be confused with a real 401
- * and always falls into DashboardPage's generic "something went wrong"
- * branch rather than its sign-in redirect.
+ * or 403 and always falls into DashboardPage's generic "something went
+ * wrong" branch rather than its onboarding redirect.
  *
  * Cookies ride along for free: this is a same-origin request (through the
  * "/api" proxy, same as uploadResume above), and fetch's default credentials

@@ -62,6 +62,37 @@ describe("DashboardPage", () => {
     pushSpy.mockRestore();
   });
 
+  it("redirects to the splash page instead of rendering dashboard content when signed in but no resume is linked (ticket 95e99a7)", async () => {
+    // apps/api/src/applications/routes.ts's requireResume answers exactly
+    // this -- 403 resume_required -- for a signed-in user with no linked
+    // resume. The dashboard gate has to treat it the same as a 401: back
+    // to "/", where both halves of onboarding live.
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValue(
+          jsonResponse({ error: "resume_required", message: "Upload a resume to continue." }, 403),
+        ),
+    );
+    const replaceSpy = vi.spyOn(window.history, "replaceState");
+    const pushSpy = vi.spyOn(window.history, "pushState");
+
+    render(<DashboardPage />);
+
+    await waitFor(() => {
+      expect(window.location.pathname).toBe("/");
+    });
+
+    expect(replaceSpy).toHaveBeenCalled();
+    expect(pushSpy).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("application-list")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("dashboard-empty-state")).not.toBeInTheDocument();
+
+    replaceSpy.mockRestore();
+    pushSpy.mockRestore();
+  });
+
   it("shows a friendly empty state for a user with zero applications", async () => {
     const body: ListApplicationsResponse = {
       applications: [],

@@ -5,6 +5,7 @@ import type {
   Application,
   GoogleConnection,
   GoogleTokens,
+  Resume,
   SearchPreferences,
   Session,
   StatusEvent,
@@ -59,6 +60,15 @@ interface SessionRow {
   created_at: Date;
 }
 
+interface ResumeRow {
+  id: string;
+  user_id: string | null;
+  file_name: string;
+  content_type: string;
+  file_size: number;
+  created_at: Date;
+}
+
 interface SearchPreferencesRow {
   user_id: string;
   title_include: string[];
@@ -102,6 +112,17 @@ function mapSessionRow(row: SessionRow): Session {
     id: row.id,
     userId: row.user_id,
     expiresAt: row.expires_at,
+    createdAt: row.created_at,
+  };
+}
+
+function mapResumeRow(row: ResumeRow): Resume {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    fileName: row.file_name,
+    contentType: row.content_type,
+    fileSize: row.file_size,
     createdAt: row.created_at,
   };
 }
@@ -698,4 +719,102 @@ export async function findSearchPreferences(userId: string): Promise<SearchPrefe
     [userId],
   );
   return result.rows.length > 0 ? mapSearchPreferencesRow(result.rows[0]) : null;
+}
+
+export interface CreateAnonymousResumeUploadInput {
+  /** SHA-256 digest of the random correlation token. The raw token must never be passed here. */
+  correlationTokenHash: string;
+  fileName: string;
+  contentType: string;
+  fileBytes: Buffer;
+}
+
+/**
+ * Stores a resume uploaded by an anonymous (not-yet-signed-in) visitor.
+ * `user_id` starts null -- see linkResumeToUser below for how it gets
+ * filled in, and the resumes migration's header comment for why that's the
+ * right shape rather than requiring a user_id up front.
+ */
+export async function createAnonymousResumeUpload(
+  input: CreateAnonymousResumeUploadInput,
+): Promise<Resume> {
+  const result = await getPool().query<ResumeRow>(
+    `INSERT INTO resumes (correlation_token_hash, file_name, content_type, file_size, file_bytes)
+     VALUES ($1, $2, $3, $4, $5)
+     RETURNING id, user_id, file_name, content_type, file_size, created_at`,
+    [
+      input.correlationTokenHash,
+      input.fileName,
+      input.contentType,
+      input.fileBytes.length,
+      input.fileBytes,
+    ],
+  );
+  return mapResumeRow(result.rows[0]);
+}
+
+/**
+ * Whether a pending (unlinked) anonymous upload exists for this correlation
+ * token hash -- the gate GET /auth/google checks before starting a Google
+ * sign-in at all (see src/auth/routes.ts): no resume on file for this
+ * browser, no sign-in.
+ */
+export async function findPendingResumeByCorrelationTokenHash(
+  correlationTokenHash: string,
+): Promise<Resume | null> {
+  const result = await getPool().query<ResumeRow>(
+    `SELECT id, user_id, file_name, content_type, file_size, created_at
+     FROM resumes
+     WHERE correlation_token_hash = $1`,
+    [correlationTokenHash],
+  );
+  return result.rows.length > 0 ? mapResumeRow(result.rows[0]) : null;
+}
+
+/**
+ * Links an anonymous upload to the real user it belongs to, once the Google
+ * OAuth callback knows who that is. Returns true if a row was actually
+ * linked.
+ *
+ * `AND user_id IS NULL` is the important clause, for two reasons:
+ *
+ *  1. Idempotency/safety against a forged or replayed cookie value. The
+ *     resumes migration's header comment explains why the correlation token
+ *     has to be unguessable in the first place; this clause is the other
+ *     half of that defence. If a token has already been linked to someone,
+ *     a second callback presenting that same (guessed, stolen, or
+ *     legitimately reused) token cannot re-link it to a different account --
+ *     the UPDATE simply matches zero rows instead of silently moving
+ *     someone else's resume.
+ *  2. It's what makes this safe to call unconditionally -- the callback
+ *     does not need to first check "is this still unlinked" in a separate
+ *     round trip that could race with a concurrent callback for the same
+ *     token.
+ */
+export async function linkResumeToUser(
+  correlationTokenHash: string,
+  userId: string,
+): Promise<boolean> {
+  const result = await getPool().query(
+    "UPDATE resumes SET user_id = $1 WHERE correlation_token_hash = $2 AND user_id IS NULL",
+    [userId, correlationTokenHash],
+  );
+  return (result.rowCount ?? 0) > 0;
+}
+
+/**
+ * Whether a signed-in user has ANY resume linked to them yet -- the
+ * dashboard gate (requireResume, src/resumes/routes.ts). A real query
+ * against current state, run on every request that needs it, deliberately
+ * not a cached/one-time flag set at sign-in: see ticket 95e99a7's
+ * acceptance criteria for why (a user who later lost their only linked
+ * resume, if that ever becomes possible, must be re-gated rather than
+ * waved through on stale information).
+ */
+export async function userHasResume(userId: string): Promise<boolean> {
+  const result = await getPool().query<{ exists: boolean }>(
+    "SELECT EXISTS (SELECT 1 FROM resumes WHERE user_id = $1) AS exists",
+    [userId],
+  );
+  return result.rows[0].exists;
 }

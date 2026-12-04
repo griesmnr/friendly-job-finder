@@ -1,10 +1,13 @@
 import fastifyCookie from "@fastify/cookie";
+import fastifyMultipart from "@fastify/multipart";
 import { type ApplicationStatus, isApplicationStatus } from "@friendly-job-finder/shared";
 import Fastify, { type FastifyInstance } from "fastify";
 import { registerApplicationRoutes } from "./applications/routes.js";
 import { registerAuthRoutes } from "./auth/routes.js";
 import { redactSensitiveQuery } from "./logging/redact.js";
 import { registerPreferencesRoutes } from "./preferences/routes.js";
+import { MAX_RESUME_SIZE_BYTES } from "./resumes/config.js";
+import { registerResumeRoutes } from "./resumes/routes.js";
 
 export interface HealthResponse {
   status: "ok";
@@ -27,10 +30,6 @@ export interface BuildAppOptions {
    * process, and it is worth a seam this small.
    */
   logDestination?: { write(msg: string): void };
-}
-
-export interface OnboardingResumeResponse {
-  status: "received";
 }
 
 const DEFAULT_SAMPLE_STATUS: ApplicationStatus = "applied";
@@ -86,6 +85,19 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   // value could get past. See src/auth/session.ts.
   app.register(fastifyCookie);
 
+  // Backs the pre-auth resume upload step (src/resumes/routes.ts) --
+  // without it, a multipart/form-data POST has no registered content-type
+  // parser at all and Fastify answers a plain 415 before any route code
+  // runs. `fileSize` matches MAX_RESUME_SIZE_BYTES so a too-large upload
+  // fails the same way whichever limit trips first (this plugin's own, or
+  // the route's `bodyLimit` below); see registerResumeRoutes' doc comment
+  // for why both exist. Wrapped with fastify-plugin internally (not
+  // something this app did), so -- unlike @fastify/rate-limit's onRoute
+  // hook, see the avvio-ordering note on registerAuthRoutes below -- its
+  // hooks apply regardless of where in the boot sequence this call sits
+  // relative to route registration.
+  app.register(fastifyMultipart, { limits: { fileSize: MAX_RESUME_SIZE_BYTES, files: 1 } });
+
   // @fastify/formbody and @fastify/rate-limit were both registered here for
   // magic-link sign-in and were removed with it (ticket 3036c3d):
   // formbody existed for the no-JavaScript confirmation form that POSTed a
@@ -106,47 +118,6 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
 
     return { status: "ok", sampleStatus };
   });
-
-  // The onboarding splash page (apps/web) posts the resume file here as
-  // multipart/form-data. Fastify's built-in parsers only cover
-  // application/json and text/plain, so without *some* parser registered,
-  // multipart would 415 before the handler ever ran. Scoped narrowly to
-  // "multipart/form-data" (not "*"): a wildcard parser would silently
-  // swallow every other content type too, across every route this app
-  // ever grows -- e.g. a JSON route (auth, applications CRUD) sent a bogus
-  // content-type would get a raw Buffer body instead of the correct,
-  // honest 415 Fastify gives out of the box. This parser is
-  // a no-op beyond buffering, since this stub never reads the body.
-  app.addContentTypeParser(
-    "multipart/form-data",
-    { parseAs: "buffer" },
-    (_request, payload, done) => {
-      done(null, payload);
-    },
-  );
-
-  app.post<{ Body: Buffer }>(
-    "/onboarding/resume",
-    {
-      // Fastify's default bodyLimit is 1MB, which rejects perfectly
-      // ordinary resume PDFs/DOCXs with a plain 413 -- raised here to give
-      // real files headroom. Kept as a per-route override (not a global
-      // default) since this is the one upload route; other routes should
-      // keep Fastify's normal limit unless they have the same reason not
-      // to. Mirrored client-side in apps/web/src/pages/SplashPage.tsx so
-      // users see a specific message before they even upload, not just a
-      // bare 413.
-      bodyLimit: 10 * 1024 * 1024,
-    },
-    async (): Promise<OnboardingResumeResponse> => {
-      // TODO(future ticket): validate file type/size, persist the resume
-      // (object storage) and kick off resume parsing/analysis. This stub
-      // deliberately does neither -- it only exists so the onboarding
-      // splash page has a real endpoint to upload to. No file contents
-      // are read, stored, or inspected here.
-      return { status: "received" };
-    },
-  );
 
   // Wrapped in its own register() rather than called directly on `app`.
   // Nothing requires it today -- the plugin that did (@fastify/rate-limit)
@@ -172,6 +143,12 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   registerApplicationRoutes(app);
   // Same reasoning, same lack of per-route plugin config today.
   registerPreferencesRoutes(app);
+  // Same reasoning again. registerApplicationRoutes above already uses
+  // requireResume (src/resumes/routes.ts) even though it's registered
+  // AFTER this call -- that's fine, since requireResume is a plain
+  // imported function, not something this registration has to run first
+  // to make available.
+  registerResumeRoutes(app);
 
   return app;
 }
