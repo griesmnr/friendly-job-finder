@@ -16,14 +16,6 @@ import { findSearchPreferences, upsertSearchPreferences } from "../db/queries.js
 // #1) -- it is not a TODO, it is a field that does not exist here on
 // purpose.
 
-/** A save request's raw JSON body, before any of it is trusted. */
-interface SavePreferencesBody {
-  titleInclude?: unknown;
-  nearLocations?: unknown;
-  remoteOk?: unknown;
-  dataSources?: unknown;
-}
-
 /** What GET /preferences answers for a user who has never saved anything yet. */
 const DEFAULT_PREFERENCES: SearchPreferencesResponse = {
   titleInclude: [],
@@ -32,6 +24,36 @@ const DEFAULT_PREFERENCES: SearchPreferencesResponse = {
   dataSources: [],
 };
 
+/**
+ * Per-entry and per-array caps for titleInclude/nearLocations/dataSources.
+ *
+ * Both exist for the same reason: round-4 adversarial review on this
+ * ticket got a 200 back for a single 500,000-character title and for a
+ * 50,000-entry array -- there was no limit at all before this. These
+ * numbers are deliberately generous rather than tight (nobody's real list
+ * of target cities or job titles comes close), but they cap how much one
+ * request can force this app to store and echo back on every later GET.
+ * dataSources is also capped by MAX_ENTRIES_PER_LIST even though
+ * DATA_SOURCE_IDS only has 8 members -- isDataSourceId rejects anything
+ * else anyway, so this specific cap is mostly belt-and-suspenders there,
+ * but it keeps one rule instead of a special case per field.
+ */
+const MAX_ENTRY_LENGTH = 200;
+const MAX_ENTRIES_PER_LIST = 50;
+
+/**
+ * C0 control characters (U+0000-U+001F) and DEL (U+007F) -- most notably
+ * the null byte, U+0000. Round-4 review sent a literal null byte in a
+ * title and got back a raw Postgres encoding error ("invalid byte
+ * sequence for encoding "UTF8": 0x00") as a 500, because
+ * nothing rejected it before the INSERT reached the database. This is
+ * checked explicitly so that case (and other invisible/control bytes that
+ * have no business in a job title or city name) becomes a clean 400
+ * instead of a leaked database error.
+ */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: the control characters are the point of this pattern.
+const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/;
+
 type FieldResult<T> = { ok: true; value: T } | { ok: false; message: string };
 
 function badRequest(reply: FastifyReply, error: string, message: string): FastifyReply {
@@ -39,25 +61,68 @@ function badRequest(reply: FastifyReply, error: string, message: string): Fastif
 }
 
 /**
- * Validates `titleInclude`/`nearLocations`: both are a plain array of
- * non-empty strings, or omitted entirely (treated as "no restriction",
- * same as an empty array). Entries are trimmed -- a chip the web UI
- * collected via "type, then press Enter" can easily carry leading/trailing
- * whitespace, and storing it verbatim would make an otherwise-matching
- * phrase fail a future exact/trim-sensitive comparison for no reason the
- * user could see on screen.
+ * Validates that a PUT body is a genuine JSON object -- not missing, not
+ * `null`, not an array, not a bare string (what Fastify hands back for a
+ * `text/plain` content-type, since it only JSON-parses
+ * `application/json`) -- before any individual field is even looked at.
  *
- * Rejects (400), rather than silently dropping, anything that isn't a
- * string or is empty after trimming -- same "a client sending garbage
- * should find out" rule applicable elsewhere in this app (see
- * src/applications/routes.ts's parseLimit/parseOffset).
+ * This single check is what round-4 adversarial review's worst finding
+ * needed: previously the route did `request.body ?? {}` and then read
+ * each field independently with "missing means empty" semantics, so a
+ * literal `null` body, a `[]` body, a plain-text body, or a body using
+ * snake_case keys all slipped through this check's old absence, got
+ * treated as "every field omitted", and SAVED THE USER'S REAL PREFERENCES
+ * OVER WITH ALL-EMPTY DEFAULTS -- a 200, with no error, destroying
+ * whatever was there before. Nothing below this function runs, and
+ * nothing reaches the database, until the body is confirmed to be a real
+ * object to begin with.
+ */
+function parseBody(raw: unknown): FieldResult<Record<string, unknown>> {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return {
+      ok: false,
+      message:
+        "Request body must be a JSON object with titleInclude, nearLocations, remoteOk, and dataSources.",
+    };
+  }
+  return { ok: true, value: raw as Record<string, unknown> };
+}
+
+/**
+ * Validates `titleInclude`/`nearLocations`: a required array of
+ * non-empty strings, each at most MAX_ENTRY_LENGTH characters and free of
+ * control characters, with at most MAX_ENTRIES_PER_LIST entries.
+ *
+ * REQUIRED, not "omitted means empty" -- that leniency is exactly what let
+ * a wrong-shaped body (e.g. snake_case keys, where titleInclude is simply
+ * never present) sail through as "the user wants this field cleared"
+ * instead of being rejected as the malformed request it actually is (see
+ * parseBody's comment for the full story). savePreferences in
+ * apps/web/src/lib/api.ts already always sends the complete desired
+ * state, so no legitimate caller is affected by dropping the "omitted"
+ * leniency.
+ *
+ * Entries are trimmed and deduped (after trimming) -- round-4 review
+ * showed `["Seattle", "Seattle", " Seattle "]` being stored as three
+ * separate rows worth of the same city after trimming, which both wastes
+ * storage and, on the web side, risks two chips sharing one React key
+ * (see PreferencesPage.tsx's ChipInput). Case-SENSITIVE dedup only
+ * ("Seattle" vs "seattle" stays two entries) -- this is deliberately not
+ * trying to be a fuzzy/case-insensitive matcher, only to stop exact,
+ * byte-identical repeats.
  */
 function parseStringList(raw: unknown, fieldName: string): FieldResult<string[]> {
   if (raw === undefined) {
-    return { ok: true, value: [] };
+    return { ok: false, message: `${fieldName} is required.` };
   }
   if (!Array.isArray(raw)) {
     return { ok: false, message: `${fieldName} must be an array of strings.` };
+  }
+  if (raw.length > MAX_ENTRIES_PER_LIST) {
+    return {
+      ok: false,
+      message: `${fieldName} must have at most ${MAX_ENTRIES_PER_LIST} entries.`,
+    };
   }
 
   const values: string[] = [];
@@ -69,15 +134,26 @@ function parseStringList(raw: unknown, fieldName: string): FieldResult<string[]>
     if (trimmed === "") {
       return { ok: false, message: `${fieldName} entries must not be empty.` };
     }
-    values.push(trimmed);
+    if (trimmed.length > MAX_ENTRY_LENGTH) {
+      return {
+        ok: false,
+        message: `${fieldName} entries must be at most ${MAX_ENTRY_LENGTH} characters.`,
+      };
+    }
+    if (CONTROL_CHARACTER_PATTERN.test(trimmed)) {
+      return { ok: false, message: `${fieldName} entries must not contain control characters.` };
+    }
+    if (!values.includes(trimmed)) {
+      values.push(trimmed);
+    }
   }
   return { ok: true, value: values };
 }
 
-/** Validates `remoteOk`: a real boolean, or omitted (defaults to false). */
+/** Validates `remoteOk`: a required, real boolean. */
 function parseRemoteOk(raw: unknown): FieldResult<boolean> {
   if (raw === undefined) {
-    return { ok: true, value: false };
+    return { ok: false, message: "remoteOk is required." };
   }
   if (typeof raw !== "boolean") {
     return { ok: false, message: "remoteOk must be a boolean." };
@@ -86,20 +162,24 @@ function parseRemoteOk(raw: unknown): FieldResult<boolean> {
 }
 
 /**
- * Validates `dataSources`: an array of known adapter ids (DATA_SOURCE_IDS),
- * or omitted (defaults to none selected). An EMPTY array is explicitly
- * valid -- per the ticket's acceptance criteria, "selecting zero sources"
- * must not crash or be rejected; what zero sources means downstream is
- * deferred to whoever builds search execution. An UNKNOWN id, by contrast,
- * is rejected outright: silently dropping it would make a typo'd/stale
- * client-side id look like it saved successfully when it didn't.
+ * Validates `dataSources`: a required array of known adapter ids
+ * (DATA_SOURCE_IDS), deduped, with at most MAX_ENTRIES_PER_LIST entries.
+ * An EMPTY array is explicitly valid -- per the ticket's acceptance
+ * criteria, "selecting zero sources" must not crash or be rejected; what
+ * zero sources means downstream is deferred to whoever builds search
+ * execution. An UNKNOWN id, by contrast, is rejected outright: silently
+ * dropping it would make a typo'd/stale client-side id look like it saved
+ * successfully when it didn't.
  */
 function parseDataSources(raw: unknown): FieldResult<DataSourceId[]> {
   if (raw === undefined) {
-    return { ok: true, value: [] };
+    return { ok: false, message: "dataSources is required." };
   }
   if (!Array.isArray(raw)) {
     return { ok: false, message: "dataSources must be an array." };
+  }
+  if (raw.length > MAX_ENTRIES_PER_LIST) {
+    return { ok: false, message: `dataSources must have at most ${MAX_ENTRIES_PER_LIST} entries.` };
   }
 
   const values: DataSourceId[] = [];
@@ -110,7 +190,9 @@ function parseDataSources(raw: unknown): FieldResult<DataSourceId[]> {
         message: `dataSources entries must be one of: ${DATA_SOURCE_IDS.join(", ")}.`,
       };
     }
-    values.push(entry);
+    if (!values.includes(entry)) {
+      values.push(entry);
+    }
   }
   return { ok: true, value: values };
 }
@@ -155,13 +237,25 @@ export function registerPreferencesRoutes(app: FastifyInstance): void {
    * history (see upsertSearchPreferences in db/queries.ts), so saving
    * twice with different values is expected to replace, not merge or
    * append.
+   *
+   * EVERY validation below runs, and must pass, before
+   * upsertSearchPreferences is ever called -- nothing partially-valid
+   * reaches the database write path. See parseBody's comment for why that
+   * ordering is the actual fix for this ticket's worst review finding
+   * (a malformed body silently wiping real saved data instead of being
+   * rejected).
    */
-  app.put<{ Body: SavePreferencesBody }>(
+  app.put<{ Body: unknown }>(
     "/preferences",
     { preHandler: requireSession },
     async (request, reply) => {
       const user = request.authUser as NonNullable<typeof request.authUser>;
-      const body = request.body ?? {};
+
+      const bodyResult = parseBody(request.body);
+      if (!bodyResult.ok) {
+        return badRequest(reply, "invalid_body", bodyResult.message);
+      }
+      const body = bodyResult.value;
 
       const titleIncludeResult = parseStringList(body.titleInclude, "titleInclude");
       if (!titleIncludeResult.ok) {

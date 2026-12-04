@@ -90,7 +90,7 @@ describe("DashboardPage", () => {
     expect(cta).toHaveAttribute("href", "/preferences");
   });
 
-  it("does not show the /preferences CTA once the user has applications", async () => {
+  it("does not show the /preferences CTA once the user has applications, but keeps the persistent header link", async () => {
     const body: ListApplicationsResponse = {
       applications: [makeApplication({})],
       pagination: { limit: 20, offset: 0, total: 1 },
@@ -103,6 +103,27 @@ describe("DashboardPage", () => {
       expect(screen.getByTestId("application-list")).toBeInTheDocument();
     });
     expect(screen.queryByTestId("preferences-cta")).not.toBeInTheDocument();
+
+    // Without this, a user with applications already has no way back to
+    // /preferences at all -- the empty-state CTA only ever rendered for a
+    // user with zero applications (review finding on ticket 6fd665c's
+    // first round).
+    expect(screen.getByTestId("preferences-link")).toHaveAttribute("href", "/preferences");
+  });
+
+  it("shows the persistent /preferences link even for a user with zero applications", async () => {
+    const body: ListApplicationsResponse = {
+      applications: [],
+      pagination: { limit: 20, offset: 0, total: 0 },
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+    render(<DashboardPage />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("dashboard-empty-state")).toBeInTheDocument();
+    });
+    expect(screen.getByTestId("preferences-link")).toHaveAttribute("href", "/preferences");
   });
 
   it("renders a populated list with visually distinct status indicators", async () => {

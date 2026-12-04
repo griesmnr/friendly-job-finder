@@ -170,13 +170,30 @@ export default function DashboardPage() {
           transition={{ duration: 0.4 }}
           className="mb-10"
         >
-          <p
-            className="mb-1 text-sm font-medium text-muted-foreground"
-            data-testid="dashboard-greeting"
-          >
-            {displayName ? `${greeting}, ${displayName}.` : `${greeting}.`}
-          </p>
-          <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">Your applications</h1>
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <p
+                className="mb-1 text-sm font-medium text-muted-foreground"
+                data-testid="dashboard-greeting"
+              >
+                {displayName ? `${greeting}, ${displayName}.` : `${greeting}.`}
+              </p>
+              <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">Your applications</h1>
+            </div>
+            {/*
+              Persistent, not just the empty-state CTA: without this, a user
+              who already has applications has no way back to /preferences
+              at all once their dashboard is no longer empty (review finding
+              on ticket 6fd665c's first round).
+            */}
+            <Link
+              to="/preferences"
+              data-testid="preferences-link"
+              className="shrink-0 whitespace-nowrap text-sm font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+            >
+              Edit search preferences
+            </Link>
+          </div>
           <p className="mt-2 text-lg text-muted-foreground" data-testid="dashboard-subtitle">
             {pagination && pagination.total > applications.length
               ? `Showing ${applications.length} of ${pagination.total} -- here's the latest status I've picked up for each.`

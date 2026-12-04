@@ -154,6 +154,32 @@ describe("PreferencesPage", () => {
     });
   });
 
+  it("does not split a city containing a comma into two chips (e.g. 'Portland, OR')", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(EMPTY_PREFERENCES)));
+
+    render(<PreferencesPage />);
+    await waitFor(() => {
+      expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+    });
+
+    const cityInput = screen.getByTestId("city-chip-input");
+    fireEvent.change(cityInput, { target: { value: "Portland, OR" } });
+    fireEvent.keyDown(cityInput, { key: "," });
+    // A bare comma keypress must not have committed anything -- the input
+    // still holds the full, un-split draft.
+    expect((cityInput as HTMLInputElement).value).toBe("Portland, OR");
+
+    fireEvent.keyDown(cityInput, { key: "Enter" });
+
+    // Exactly one chip, with the comma intact -- not "Portland" and "OR"
+    // as two separate chips (review finding on ticket 6fd665c's first
+    // round).
+    expect(screen.getAllByTestId("city-chip")).toHaveLength(1);
+    expect(screen.getByText("Portland, OR")).toBeInTheDocument();
+    expect(screen.queryByText("Portland")).not.toBeInTheDocument();
+    expect(screen.queryByText("OR")).not.toBeInTheDocument();
+  });
+
   it("does not add a duplicate or empty chip", async () => {
     vi.stubGlobal(
       "fetch",

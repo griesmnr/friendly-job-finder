@@ -256,9 +256,10 @@ interface ChipInputProps {
  * A tag-style "type, press Enter, get a chip" input, shared by the title
  * and city fields. Duplicate entries (after trimming) are silently
  * ignored rather than added twice -- there's no useful meaning to the
- * same phrase appearing in the list two different ways, and the API's own
- * validation (apps/api/src/preferences/routes.ts) doesn't dedupe, so this
- * is the one place that has to.
+ * same phrase appearing in the list two different ways. The API also
+ * dedupes server-side on save (apps/api/src/preferences/routes.ts), so
+ * this is belt-and-suspenders, not the only place it happens -- a value
+ * loaded straight from a GET response is never re-validated here.
  */
 function ChipInput({ values, onChange, placeholder, testIdPrefix }: ChipInputProps) {
   const [draft, setDraft] = useState("");
@@ -273,7 +274,14 @@ function ChipInput({ values, onChange, placeholder, testIdPrefix }: ChipInputPro
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLInputElement>) {
-    if (event.key === "Enter" || event.key === ",") {
+    // Enter only -- NOT comma. This input is also used for city names
+    // ("Portland, OR"), and a comma trigger would split a single,
+    // perfectly normal chip into two ("Portland" + "OR") the instant the
+    // user typed it (review finding on ticket 6fd665c's first round).
+    // Titles could in principle want a comma-separated-list shortcut, but
+    // sharing one input behavior for both fields is worth more than that
+    // convenience, and cities must never split on comma.
+    if (event.key === "Enter") {
       event.preventDefault();
       commitDraft();
     }
@@ -298,6 +306,17 @@ function ChipInput({ values, onChange, placeholder, testIdPrefix }: ChipInputPro
       {values.length > 0 && (
         <div className="mt-3 flex flex-wrap gap-2" data-testid={`${testIdPrefix}-chip-list`}>
           {values.map((value) => (
+            // Keyed on the value alone: biome's array-index-key rule
+            // rightly objects to index-based keys, and it's correct here
+            // because duplicates genuinely cannot reach this list anymore
+            // -- this component already refuses to add one locally
+            // (commitDraft above), and the API dedupes server-side before
+            // storing (apps/api/src/preferences/routes.ts), so a value
+            // loaded from GET can't contain one either. If either of
+            // those guarantees is ever removed, this key needs revisiting
+            // too (a key collision here means removing one duplicate chip
+            // removes both -- the review finding this component used to
+            // guard against with an index).
             <Badge key={value} className="gap-1 pr-1" data-testid={`${testIdPrefix}-chip`}>
               {value}
               <button
