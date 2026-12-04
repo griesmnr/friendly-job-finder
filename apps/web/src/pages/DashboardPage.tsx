@@ -292,23 +292,36 @@ export default function DashboardPage() {
           <>
             <StatusSummary counts={counts} meta={STATUS_META} />
 
-            <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <StatusFilterPills
-                meta={STATUS_META}
-                counts={counts}
-                active={statusFilter}
-                onChange={setStatusFilter}
-              />
-              <input
-                type="search"
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
-                placeholder="Search by company or role..."
-                aria-label="Search applications by company or role"
-                data-testid="application-search"
-                className="h-9 w-full rounded-md border border-border bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring sm:w-64"
-              />
-            </div>
+            {/*
+              Wrapped in a Card specifically so the filter pills' Badge
+              colors composite onto --card (the brown surface their dark-
+              mode math is computed against, see badge.tsx), not the plain
+              page --background behind everything else here. Before this,
+              these pills sat directly on the page and every status washed
+              toward the same muddy near-black once --background and --card
+              stopped being identical values (2026-12-04's brown-theme
+              change) -- the per-row status chips never had this problem
+              because ApplicationRow already renders them inside a Card.
+            */}
+            <Card className="mb-4 p-3">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <StatusFilterPills
+                  meta={STATUS_META}
+                  counts={counts}
+                  active={statusFilter}
+                  onChange={setStatusFilter}
+                />
+                <input
+                  type="search"
+                  value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                  placeholder="Search by company or role..."
+                  aria-label="Search applications by company or role"
+                  data-testid="application-search"
+                  className="h-9 w-full rounded-md border border-border bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring sm:w-64"
+                />
+              </div>
+            </Card>
 
             {visibleApplications.length === 0 ? (
               <p
