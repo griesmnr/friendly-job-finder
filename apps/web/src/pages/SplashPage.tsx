@@ -35,6 +35,13 @@ const SIGN_IN_ERROR_MESSAGES: Record<string, string> = {
   email_unverified:
     "Google hasn't verified that email address yet, so it can't be used to sign in. Verify it with Google, then try again.",
   sign_in_failed: "Something went wrong signing you in. Mind trying again?",
+  // apps/api's GET /auth/google redirects here with this reason when it
+  // receives no valid resume correlation cookie (ticket 95e99a7) -- the
+  // server-side half of the same gate this page enforces by disabling its
+  // own "Sign in with Google" button below. Reachable in practice only by
+  // outrunning or bypassing that disabled state (a stale tab, a direct
+  // navigation, an expired upload cookie), not through ordinary use.
+  resume_required: "Upload your resume first, then sign in with Google.",
 };
 
 const GENERIC_SIGN_IN_ERROR = SIGN_IN_ERROR_MESSAGES.sign_in_failed;
@@ -55,40 +62,54 @@ function readSignInError(): string | null {
 }
 
 /**
- * The logged-out splash screen -- the first thing any visitor sees, and now
- * the ONLY way into the app.
+ * The logged-out splash screen -- the first thing any visitor sees, and the
+ * ONLY way into the app.
  *
  * It used to offer two steps, "upload your resume" then "connect your
  * email", the second of which pointed at a placeholder page. Both of those
  * are gone as a pair of equal CTAs: signing in with Google IS connecting
  * the email account (one consent screen covers identity and Gmail read
- * access), so there is exactly one primary action here.
+ * access).
  *
- * WHY THE RESUME UPLOAD STAYS, AND STAYS PRE-AUTH. The ticket left this as
- * a judgment call, so: it stays, demoted from "Step 1 of 2" to an
- * explicitly optional extra, because
+ * RESUME UPLOAD IS REQUIRED, AND COMES FIRST (ticket 95e99a7). This
+ * reverses an earlier call made before real sign-in existed, which left
+ * the upload as a dismissible, optional extra. Nicole's own live testing
+ * settled both the "required" question (she reached the dashboard having
+ * never uploaded a resume -- "you need to have both things before you
+ * redirect them") and the ORDER question, in that order, then corrected
+ * the order itself in a follow-up: resume upload belongs BEFORE sign-in,
+ * not after, because asking a visitor for a low-stakes thing (a file)
+ * before a high-stakes one (mailbox access) is better onboarding
+ * psychology -- the exact reasoning this component already carried in its
+ * very first version, below, before it was a requirement. "Sign in with
+ * Google" is disabled (a real `disabled` button, not a styled-to-look-
+ * disabled link) until `uploadState === "success"`.
  *
- *  * moving it behind sign-in would mean building new post-auth UI for it,
- *    and the only post-auth page is the dashboard, which this ticket is
- *    explicitly not allowed to change;
- *  * it would not become any more useful there either -- POST
- *    /onboarding/resume is still a stub that persists nothing, so there is
- *    nothing yet to attach to a user account;
- *  * and a low-commitment thing a visitor can do before handing over
- *    mailbox access is worth keeping on a page whose job is to earn that
- *    trust.
+ * THIS DISABLED BUTTON IS NOT THE ENFORCEMENT. It is the UX reflection of
+ * one: apps/api's GET /auth/google independently refuses to start a
+ * sign-in without a valid resume correlation cookie (see that route's
+ * comment in apps/api/src/auth/routes.ts), regardless of what this
+ * component renders -- a disabled attribute stops nothing for a caller
+ * that skips the browser (curl, a stale tab, dev tools). If the server
+ * ever does reject one anyway, SIGN_IN_ERROR_MESSAGES.resume_required is
+ * what explains it back to whoever got redirected here.
  *
- * It is no longer presented as a step on the way in, though, so the page
- * does not read as "do these two things" when only one of them signs you
- * in. The follow-up that belongs in a future ticket: once sign-in is real,
- * move the upload to just after it and actually store the file against the
- * user.
+ * The resume itself is genuinely stored now (apps/api/src/resumes/
+ * routes.ts), anonymously, and linked to the real user inside the Google
+ * OAuth callback once sign-in completes -- see that module and
+ * src/db/queries.ts's linkResumeToUser for the mechanism. No UI exists
+ * here to re-view or replace an already-uploaded resume; that's out of
+ * this ticket's scope.
  */
 export default function SplashPage() {
   const [uploadState, setUploadState] = useState<UploadState>("idle");
   const [fileName, setFileName] = useState<string | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
   const [signInError] = useState<string | null>(readSignInError);
+
+  // The gate this page enforces visually -- see the module comment above
+  // for why the real enforcement lives server-side instead.
+  const canSignIn = uploadState === "success";
 
   // Shared by both the click-to-browse path (handleFileChange, via the
   // hidden <input>) and the drag-and-drop path (handleDrop) so the
@@ -202,40 +223,11 @@ export default function SplashPage() {
         }}
         className="flex w-full max-w-xl flex-col gap-6"
       >
-        <motion.div variants={cardVariants} transition={{ duration: 0.4 }}>
-          <Card className="flex h-full flex-col">
-            <CardHeader>
-              <CardTitle>Sign in with Google</CardTitle>
-              <CardDescription>
-                One step: signing in with your Google account is also what lets me watch for
-                rejections, interview requests and offers in your Gmail. I only ever read — never
-                send, never delete — and you can disconnect whenever you like.
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="mt-auto">
-              <motion.div
-                whileHover={{ scale: 1.03 }}
-                whileTap={{ scale: 0.97 }}
-                className="inline-block"
-              >
-                {/*
-                  A plain <a>, NOT the client-side <Link>: this has to be a
-                  real top-level navigation that leaves this origin for
-                  accounts.google.com, via apps/api's redirect. Link would
-                  intercept the click and try to route it inside the SPA,
-                  which would do nothing at all.
-                */}
-                <Button asChild size="lg" data-testid="google-sign-in-cta">
-                  <a href={googleSignInUrl()}>Sign in with Google</a>
-                </Button>
-              </motion.div>
-              <p className="mt-3 text-xs text-muted-foreground">
-                Read-only Gmail access. No posting, no sending, no deleting.
-              </p>
-            </CardContent>
-          </Card>
-        </motion.div>
-
+        {/*
+          Resume upload comes FIRST, visually and in document order -- see
+          this component's module comment for why (ticket 95e99a7): ask for
+          the low-stakes thing before the high-stakes one.
+        */}
         <motion.div variants={cardVariants} transition={{ duration: 0.4 }}>
           <Card className="flex h-full flex-col">
             <CardHeader>
@@ -281,6 +273,62 @@ export default function SplashPage() {
                 {uploadState === "error" && "Something went wrong. Mind trying again?"}
                 {uploadState === "too-large" &&
                   `${fileName} is over 10MB — try a smaller file, or a plain-text export of it.`}
+              </p>
+            </CardContent>
+          </Card>
+        </motion.div>
+
+        <motion.div variants={cardVariants} transition={{ duration: 0.4 }}>
+          <Card className="flex h-full flex-col">
+            <CardHeader>
+              <CardTitle>Sign in with Google</CardTitle>
+              <CardDescription>
+                One step: signing in with your Google account is also what lets me watch for
+                rejections, interview requests and offers in your Gmail. I only ever read — never
+                send, never delete — and you can disconnect whenever you like.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="mt-auto">
+              <motion.div
+                whileHover={canSignIn ? { scale: 1.03 } : undefined}
+                whileTap={canSignIn ? { scale: 0.97 } : undefined}
+                className="inline-block"
+              >
+                {canSignIn ? (
+                  // A plain <a>, NOT the client-side <Link>: this has to be a
+                  // real top-level navigation that leaves this origin for
+                  // accounts.google.com, via apps/api's redirect. Link would
+                  // intercept the click and try to route it inside the SPA,
+                  // which would do nothing at all.
+                  <Button asChild size="lg" data-testid="google-sign-in-cta">
+                    <a href={googleSignInUrl()}>Sign in with Google</a>
+                  </Button>
+                ) : (
+                  // A real <button disabled>, not a styled-to-look-disabled
+                  // <a> -- see the module comment above for why this has to
+                  // be the real thing (no href to navigate to, actually
+                  // inert) rather than a cosmetic approximation. Same
+                  // data-testid either way, so a test (or a screen reader
+                  // user re-querying after upload) finds the same control
+                  // in both states.
+                  <Button
+                    size="lg"
+                    type="button"
+                    disabled
+                    data-testid="google-sign-in-cta"
+                    aria-describedby="google-sign-in-hint"
+                  >
+                    Sign in with Google
+                  </Button>
+                )}
+              </motion.div>
+              {!canSignIn && (
+                <p id="google-sign-in-hint" className="mt-3 text-xs text-muted-foreground">
+                  Add a resume above first — it only takes a second.
+                </p>
+              )}
+              <p className="mt-3 text-xs text-muted-foreground">
+                Read-only Gmail access. No posting, no sending, no deleting.
               </p>
             </CardContent>
           </Card>

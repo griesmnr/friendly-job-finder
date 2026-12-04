@@ -9,8 +9,15 @@ import {
 import { hashToken } from "../src/auth/tokens.js";
 import { SECRET_ENCRYPTION_KEY_ENV, openSecret } from "../src/crypto/secrets.js";
 import { closePool, getPool } from "../src/db/client.js";
-import { createSession, createUser, findUserByEmail } from "../src/db/queries.js";
+import {
+  createAnonymousResumeUpload,
+  createSession,
+  createUser,
+  findUserByEmail,
+  linkResumeToUser,
+} from "../src/db/queries.js";
 import { GMAIL_READONLY_SCOPE, GOOGLE_AUTH_ENDPOINT } from "../src/integrations/google/config.js";
+import { RESUME_TOKEN_COOKIE_NAME } from "../src/resumes/config.js";
 import {
   ALL_SCOPES_GRANTED,
   TEST_CLIENT_ID,
@@ -100,9 +107,55 @@ interface SignInAttempt {
   authorizationUrl: string;
 }
 
-/** Runs GET /auth/google and captures what the browser would now be holding. */
+/**
+ * Uploads a trivial resume via the real multipart route and returns the
+ * resume correlation token the browser would now hold in its cookie --
+ * ticket 95e99a7 made this a PREREQUISITE of GET /auth/google, so any test
+ * that wants past that gate has to go through here first, exactly as a
+ * real browser would via the splash page's upload-before-sign-in flow.
+ */
+async function uploadTestResume(app: ReturnType<typeof buildApp>): Promise<string> {
+  const boundary = "test-boundary";
+  const payload = [
+    `--${boundary}`,
+    'Content-Disposition: form-data; name="resume"; filename="resume.pdf"',
+    "Content-Type: application/pdf",
+    "",
+    "%PDF-1.4 fake resume bytes for test purposes only",
+    `--${boundary}--`,
+    "",
+  ].join("\r\n");
+
+  const response = await app.inject({
+    method: "POST",
+    url: "/onboarding/resume",
+    headers: { "content-type": `multipart/form-data; boundary=${boundary}` },
+    payload,
+  });
+  const token = cookieValue(response.headers, RESUME_TOKEN_COOKIE_NAME);
+  if (token === undefined || token === "") {
+    throw new Error(
+      `resume upload did not set a ${RESUME_TOKEN_COOKIE_NAME} cookie: ${setCookieHeader(response.headers)}`,
+    );
+  }
+  return token;
+}
+
+/**
+ * Runs GET /auth/google and captures what the browser would now be holding.
+ * Uploads a resume first -- see uploadTestResume's comment -- and carries
+ * its cookie forward in `cookies` so completeCallback (below) presents it
+ * at the callback too, the same way a real browser would hold onto it
+ * across the whole round trip to Google and back.
+ */
 async function startSignIn(app: ReturnType<typeof buildApp>): Promise<SignInAttempt> {
-  const response = await app.inject({ method: "GET", url: "/auth/google" });
+  const resumeToken = await uploadTestResume(app);
+
+  const response = await app.inject({
+    method: "GET",
+    url: "/auth/google",
+    cookies: { [RESUME_TOKEN_COOKIE_NAME]: resumeToken },
+  });
   expect(response.statusCode, response.body).toBe(302);
 
   const state = cookieValue(response.headers, OAUTH_STATE_COOKIE_NAME);
@@ -117,6 +170,7 @@ async function startSignIn(app: ReturnType<typeof buildApp>): Promise<SignInAtte
     cookies: {
       [OAUTH_STATE_COOKIE_NAME]: state,
       [OAUTH_VERIFIER_COOKIE_NAME]: verifier,
+      [RESUME_TOKEN_COOKIE_NAME]: resumeToken,
     },
     authorizationUrl: String(response.headers.location),
   };
@@ -170,12 +224,13 @@ beforeAll(async () => {
   try {
     await pool.query("SELECT 1 FROM google_oauth_tokens LIMIT 0");
     await pool.query("SELECT 1 FROM sessions LIMIT 0");
+    await pool.query("SELECT 1 FROM resumes LIMIT 0");
   } catch (err) {
     const host = process.env.POSTGRES_HOST ?? "localhost";
     const port = process.env.POSTGRES_PORT ?? "5432";
     const db = process.env.POSTGRES_DB ?? "(POSTGRES_DB unset)";
     throw new Error(
-      `auth.test.ts needs a real, migrated Postgres (google_oauth_tokens and sessions tables). Checked ${host}:${port}/${db} and got: ${(err as Error).message}. Fix: run "pnpm --filter @friendly-job-finder/api migrate:up" against it -- see test/db.test.ts's header.`,
+      `auth.test.ts needs a real, migrated Postgres (google_oauth_tokens, sessions and resumes tables). Checked ${host}:${port}/${db} and got: ${(err as Error).message}. Fix: run "pnpm --filter @friendly-job-finder/api migrate:up" against it -- see test/db.test.ts's header.`,
     );
   }
 });
@@ -192,6 +247,7 @@ beforeEach(async () => {
     "status_events",
     "google_oauth_tokens",
     "sessions",
+    "resumes",
   ]);
 });
 
@@ -215,8 +271,13 @@ describe("GET /auth/google", () => {
   it("redirects to Google's consent screen asking for identity and Gmail together", async () => {
     configureGoogle();
     const app = buildApp({ logger: false });
+    const resumeToken = await uploadTestResume(app);
 
-    const response = await app.inject({ method: "GET", url: "/auth/google" });
+    const response = await app.inject({
+      method: "GET",
+      url: "/auth/google",
+      cookies: { [RESUME_TOKEN_COOKIE_NAME]: resumeToken },
+    });
 
     expect(response.statusCode).toBe(302);
     const location = new URL(String(response.headers.location));
@@ -234,8 +295,13 @@ describe("GET /auth/google", () => {
   it("sets HttpOnly, SameSite=Lax state and verifier cookies the callback will check", async () => {
     configureGoogle();
     const app = buildApp({ logger: false });
+    const resumeToken = await uploadTestResume(app);
 
-    const response = await app.inject({ method: "GET", url: "/auth/google" });
+    const response = await app.inject({
+      method: "GET",
+      url: "/auth/google",
+      cookies: { [RESUME_TOKEN_COOKIE_NAME]: resumeToken },
+    });
 
     const header = setCookieHeader(response.headers) ?? "";
     for (const name of [OAUTH_STATE_COOKIE_NAME, OAUTH_VERIFIER_COOKIE_NAME]) {
@@ -261,8 +327,13 @@ describe("GET /auth/google", () => {
     configureGoogle();
     process.env.WEB_APP_BASE_URL = "https://jobs.example.com";
     const app = buildApp({ logger: false });
+    const resumeToken = await uploadTestResume(app);
 
-    const response = await app.inject({ method: "GET", url: "/auth/google" });
+    const response = await app.inject({
+      method: "GET",
+      url: "/auth/google",
+      cookies: { [RESUME_TOKEN_COOKIE_NAME]: resumeToken },
+    });
 
     expect(setCookieHeader(response.headers) ?? "").toContain("Secure");
     expect(new URL(String(response.headers.location)).searchParams.get("redirect_uri")).toBe(
@@ -327,6 +398,17 @@ describe("GET /auth/google", () => {
       tokenHash: hashToken(sessionToken),
       expiresAt: new Date(Date.now() + 60_000),
     });
+    // GET /applications now also requires a linked resume (requireResume,
+    // ticket 95e99a7) -- inserted directly rather than through the upload
+    // route, since this test is about every OTHER route surviving a
+    // Google misconfiguration, not about the resume flow itself.
+    await createAnonymousResumeUpload({
+      correlationTokenHash: "test-hash-for-other-routes-still-work",
+      fileName: "resume.pdf",
+      contentType: "application/pdf",
+      fileBytes: Buffer.from("test"),
+    });
+    await linkResumeToUser("test-hash-for-other-routes-still-work", user.id);
 
     expect((await app.inject({ method: "GET", url: "/health" })).statusCode).toBe(200);
     expect(
@@ -334,8 +416,16 @@ describe("GET /auth/google", () => {
         await app.inject({
           method: "POST",
           url: "/onboarding/resume",
-          headers: { "content-type": "multipart/form-data; boundary=x" },
-          payload: "--x--",
+          headers: { "content-type": "multipart/form-data; boundary=test-boundary" },
+          payload: [
+            "--test-boundary",
+            'Content-Disposition: form-data; name="resume"; filename="resume.pdf"',
+            "Content-Type: application/pdf",
+            "",
+            "%PDF-1.4 fake resume bytes",
+            "--test-boundary--",
+            "",
+          ].join("\r\n"),
         })
       ).statusCode,
     ).toBe(200);
@@ -361,6 +451,99 @@ describe("GET /auth/google", () => {
     // And the server is still up after the one route that does fail.
     await app.inject({ method: "GET", url: "/auth/google" });
     expect((await app.inject({ method: "GET", url: "/health" })).statusCode).toBe(200);
+  });
+});
+
+/**
+ * Direct coverage of the actual enforcement mechanism (adversarial review,
+ * round 1, on ticket 95e99a7): every other test in this file reaches
+ * GET /auth/google only through startSignIn/uploadTestResume, which always
+ * presents a cookie that matches a genuine pending upload. That proves the
+ * HAPPY path works, but it never exercises the route's own refusal logic --
+ * a mutation test that deleted the gate entirely still passed all of them.
+ * These tests call the route directly with the cookie states a real
+ * attacker or a confused browser could actually present.
+ */
+describe("GET /auth/google -- the resume gate itself (ticket 95e99a7)", () => {
+  it("refuses with no resume cookie at all: redirects to the splash page with ?error=resume_required, never to Google", async () => {
+    configureGoogle();
+    const app = buildApp({ logger: false });
+
+    const response = await app.inject({ method: "GET", url: "/auth/google" });
+
+    expect(response.statusCode).toBe(302);
+    expect(response.headers.location).toBe("http://localhost:5173/?error=resume_required");
+    // Not Google, and nothing security-sensitive was set.
+    expect(String(response.headers.location)).not.toContain(GOOGLE_AUTH_ENDPOINT);
+    expect(setCookieHeader(response.headers)).toBeUndefined();
+  });
+
+  it("refuses a resume cookie that matches no stored upload at all (garbage/unknown value)", async () => {
+    configureGoogle();
+    const app = buildApp({ logger: false });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/auth/google",
+      cookies: { [RESUME_TOKEN_COOKIE_NAME]: "not-a-real-token-nobody-ever-uploaded-this" },
+    });
+
+    expect(response.statusCode).toBe(302);
+    expect(response.headers.location).toBe("http://localhost:5173/?error=resume_required");
+    expect(String(response.headers.location)).not.toContain(GOOGLE_AUTH_ENDPOINT);
+  });
+
+  it("refuses an empty-string resume cookie the same way as a missing one", async () => {
+    configureGoogle();
+    const app = buildApp({ logger: false });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/auth/google",
+      cookies: { [RESUME_TOKEN_COOKIE_NAME]: "" },
+    });
+
+    expect(response.statusCode).toBe(302);
+    expect(response.headers.location).toBe("http://localhost:5173/?error=resume_required");
+  });
+
+  it("refuses a resume cookie whose upload has ALREADY been linked to a user by a completed sign-in (fix for review round 1)", async () => {
+    // The exact scenario the reviewer's mutation test found: upload once,
+    // sign in once (linking the resume), then reuse that SAME cookie to
+    // start a second sign-in. Before this fix,
+    // findPendingResumeByCorrelationTokenHash matched the row regardless of
+    // whether it was already linked, so this returned 302 straight to
+    // Google -- letting an already-spent resume cookie be replayed to start
+    // sign-in for a second account with no new upload at all.
+    configureGoogle();
+    stubGoogle();
+    const app = buildApp({ logger: false });
+
+    const attempt = await startSignIn(app);
+    const firstSignIn = await completeCallback(app, attempt);
+    expect(firstSignIn.statusCode, firstSignIn.body).toBe(302);
+    expect(firstSignIn.headers.location).toBe("http://localhost:5173/dashboard");
+
+    // The resume is confirmed linked (belt-and-suspenders on the scenario).
+    const linkedRow = await pool.query<{ user_id: string | null }>(
+      "SELECT user_id FROM resumes WHERE correlation_token_hash = $1",
+      [hashToken(attempt.cookies[RESUME_TOKEN_COOKIE_NAME])],
+    );
+    expect(linkedRow.rows[0]?.user_id).not.toBeNull();
+
+    // Reuse of the SAME resume cookie -- the callback clears it on success
+    // in a real browser, but nothing stops a client from replaying an
+    // older Cookie header regardless, so this has to be refused on its own
+    // merits, not rely on the browser having already discarded it.
+    const replay = await app.inject({
+      method: "GET",
+      url: "/auth/google",
+      cookies: { [RESUME_TOKEN_COOKIE_NAME]: attempt.cookies[RESUME_TOKEN_COOKIE_NAME] },
+    });
+
+    expect(replay.statusCode).toBe(302);
+    expect(replay.headers.location).toBe("http://localhost:5173/?error=resume_required");
+    expect(String(replay.headers.location)).not.toContain(GOOGLE_AUTH_ENDPOINT);
   });
 });
 
@@ -407,6 +590,48 @@ describe("GET /auth/google/callback", () => {
       user: { id: user?.id, email: "nicole@example.com" },
       gmail: { connected: true, readonlyGranted: true },
     });
+  });
+
+  it("links the resume uploaded before sign-in to the real user, and unblocks the dashboard (ticket 95e99a7 happy path)", async () => {
+    configureGoogle();
+    stubGoogle();
+    const app = buildApp({ logger: false });
+
+    // The full flow: upload (anonymous) -> sign in -> resume linked ->
+    // dashboard reachable. startSignIn already uploads a resume before
+    // calling GET /auth/google (see its comment above) -- this test is
+    // what proves the callback actually finishes the job.
+    const attempt = await startSignIn(app);
+    const response = await completeCallback(app, attempt);
+    expect(response.statusCode, response.body).toBe(302);
+
+    const user = await findUserByEmail("nicole@example.com");
+    expect(user).not.toBeNull();
+
+    // Durably linked in the database -- not just "the callback didn't
+    // error", but a real row with this exact user's id on it.
+    const resumeRows = await pool.query<{ user_id: string | null; file_name: string }>(
+      "SELECT user_id, file_name FROM resumes",
+    );
+    expect(resumeRows.rows).toHaveLength(1);
+    expect(resumeRows.rows[0].user_id).toBe(user?.id);
+    expect(resumeRows.rows[0].file_name).toBe("resume.pdf");
+
+    // The resume cookie is spent -- no further use for it once linked.
+    expect(setCookieHeader(response.headers) ?? "").toMatch(
+      new RegExp(`${RESUME_TOKEN_COOKIE_NAME}=;`),
+    );
+
+    // And the dashboard's actual gate (GET /applications, see
+    // test/applications.test.ts's dedicated requireResume block) now lets
+    // this exact user through.
+    const sessionToken = sessionTokenFromHeaders(response.headers);
+    const dashboardCall = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+    });
+    expect(dashboardCall.statusCode).toBe(200);
   });
 
   it("finds the existing user instead of creating a second one, matching the address case-insensitively", async () => {

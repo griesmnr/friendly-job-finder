@@ -9,6 +9,8 @@ import {
   deleteGoogleOAuthToken,
   findGoogleConnection,
   findOrCreateUserByEmail,
+  findPendingResumeByCorrelationTokenHash,
+  linkResumeToUser,
   readGoogleTokens,
   upsertGoogleOAuthToken,
 } from "../db/queries.js";
@@ -32,6 +34,7 @@ import {
   grantedScopes,
   revokeGoogleToken,
 } from "../integrations/google/oauth.js";
+import { RESUME_TOKEN_COOKIE_NAME } from "../resumes/config.js";
 import {
   OAUTH_STATE_COOKIE_NAME,
   OAUTH_VERIFIER_COOKIE_NAME,
@@ -41,6 +44,7 @@ import {
   oauthTransactionCookieOptions,
 } from "./config.js";
 import { endSession, requireSession, startSession } from "./session.js";
+import { hashToken } from "./tokens.js";
 
 /**
  * Sign-in, sign-out, and the Gmail grant that is the same thing as
@@ -149,6 +153,19 @@ export function registerAuthRoutes(app: FastifyInstance): void {
    * the browser has to actually leave this origin for accounts.google.com.
    * apps/web links to it with a real <a href> for the same reason (see
    * apps/web/src/pages/SplashPage.tsx).
+   *
+   * GATE (ticket 95e99a7): resume upload comes FIRST now, and is required
+   * -- a visitor with no resume on file cannot reach Google at all. The
+   * splash page already disables its "Sign in with Google" link until an
+   * upload succeeds (apps/web/src/pages/SplashPage.tsx), but THIS check,
+   * not that disabled attribute, is the actual gate: a disabled link is a
+   * UI nicety that stops nothing on its own (view source, curl, a stale
+   * tab, a race between the two requests), so sign-in has to refuse on its
+   * own authority too. The disabled button and this check are two views of
+   * the same server-side truth, not two independent mechanisms -- the
+   * client calls the resume endpoint and then simply enables a link that
+   * points here; whether this route accepts the resulting request is
+   * decided here, every time, regardless of what the client believed.
    */
   app.get(GOOGLE_SIGN_IN_PATH, async (request, reply) => {
     let config: GoogleOAuthConfig;
@@ -159,6 +176,21 @@ export function registerAuthRoutes(app: FastifyInstance): void {
         return replyNotConfigured(request, reply, err);
       }
       throw err;
+    }
+
+    const resumeToken = request.cookies[RESUME_TOKEN_COOKIE_NAME];
+    if (resumeToken === undefined || resumeToken === "") {
+      request.log.warn("sign-in was requested with no resume correlation cookie");
+      return reply.redirect(buildSignInErrorUrl("resume_required"), 302);
+    }
+    const pendingResume = await findPendingResumeByCorrelationTokenHash(hashToken(resumeToken));
+    if (pendingResume === null) {
+      // The cookie is present but matches no row -- garbage, forged, or a
+      // token from a resume the OAuth cookie's own TTL outlived. Same
+      // outcome as "no cookie at all": the browser has no resume this app
+      // can find.
+      request.log.warn("sign-in was requested with a resume correlation cookie matching no upload");
+      return reply.redirect(buildSignInErrorUrl("resume_required"), 302);
     }
 
     const state = createStateValue();
@@ -369,6 +401,38 @@ export function registerAuthRoutes(app: FastifyInstance): void {
             : new Date(Date.now() + tokens.expiresInSeconds * 1000),
         scope: tokens.scope,
       });
+
+      // 7.5. The resume (ticket 95e99a7). GET /auth/google above already
+      // required a resume correlation cookie matching a pending upload
+      // before it would even redirect to Google, so the cookie is expected
+      // to still be here and still match -- but re-checked for real rather
+      // than assumed, since several minutes of user time (reading a
+      // consent screen, maybe signing into Google itself) separate that
+      // check from this one. A miss here is NOT treated as a sign-in
+      // failure: it does not undo anything already done above, because the
+      // dashboard's own gate (requireResume, src/resumes/routes.ts) runs a
+      // fresh "does this user have a resume" check on every request
+      // regardless of how a resume did or didn't get linked here, and will
+      // catch it. The miss is still logged, since it should be rare given
+      // GET /auth/google's own check moments earlier.
+      const resumeToken = request.cookies[RESUME_TOKEN_COOKIE_NAME];
+      if (resumeToken !== undefined && resumeToken !== "") {
+        const linked = await linkResumeToUser(hashToken(resumeToken), user.id);
+        if (!linked) {
+          request.log.warn(
+            { userId: user.id },
+            "signed in with no resume linked -- the resume correlation cookie matched no pending upload at callback time",
+          );
+        }
+        // Consumed either way: a resume cookie has no further use once this
+        // sign-in attempt has resolved one way or the other.
+        reply.clearCookie(RESUME_TOKEN_COOKIE_NAME, { path: "/" });
+      } else {
+        request.log.warn(
+          { userId: user.id },
+          "signed in with no resume correlation cookie present at callback time",
+        );
+      }
 
       // 8. The session, through the unchanged session-creation path.
       await startSession(reply, user.id);

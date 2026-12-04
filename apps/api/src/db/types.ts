@@ -100,6 +100,25 @@ export interface SearchPreferences {
   updatedAt: Date;
 }
 
+/**
+ * An uploaded resume, WITHOUT the file bytes themselves.
+ *
+ * This is deliberately the only shape exposed outside src/db/queries.ts --
+ * nothing today needs to read a resume's bytes back out (no download route
+ * exists; see src/resumes/routes.ts), so there is no reason for the large
+ * bytea payload to travel through application code any further than the
+ * one INSERT that writes it. userId is null until the Google OAuth callback
+ * links this upload to a real signed-in user (see linkResumeToUser).
+ */
+export interface Resume {
+  id: string;
+  userId: string | null;
+  fileName: string;
+  contentType: string;
+  fileSize: number;
+  createdAt: Date;
+}
+
 export interface StatusEvent {
   // status_events.id is a bigserial, not a uuid (see the migration) so that
   // insertion order is a meaningful ORDER BY tiebreaker. pg returns int8

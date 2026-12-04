@@ -2,6 +2,7 @@ import type { ApplicationResponse, ListApplicationsResponse } from "@friendly-jo
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { requireSession } from "../auth/session.js";
 import { getApplicationStatusHistory, listApplicationsForUser } from "../db/queries.js";
+import { requireResume } from "../resumes/routes.js";
 
 // The response types (ApplicationResponse, ApplicationStatusEventResponse,
 // ListApplicationsResponse, StatusEventSource) live in packages/shared, not
@@ -89,11 +90,23 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
    * The authenticated user's applications, newest-created first, each with
    * its current status and a short recent history. Requires a valid
    * session -- requireSession answers 401 before this handler ever runs
-   * for an unauthenticated request.
+   * for an unauthenticated request -- AND a linked resume: requireResume
+   * (src/resumes/routes.ts) answers 403 `resume_required` for a signed-in
+   * user who has none.
+   *
+   * This is also, today, the dashboard's ENTIRE auth/onboarding gate: per
+   * DashboardPage.tsx's own module comment, the page's only check is this
+   * exact call's response -- a 401 or a 403 `resume_required` both send the
+   * visitor back to "/" (see apps/web/src/lib/api.ts and DashboardPage.tsx).
+   * requireResume runs a real "does this user have a resume" query on every
+   * request rather than trusting a flag set once at sign-in, per ticket
+   * 95e99a7's acceptance criteria -- a user who later lost their only
+   * linked resume (not possible today; no delete route exists) would be
+   * re-gated the next time this runs, not waved through on stale state.
    */
   app.get<{ Querystring: ListApplicationsQuery }>(
     "/applications",
-    { preHandler: requireSession },
+    { preHandler: [requireSession, requireResume] },
     async (request, reply) => {
       // Sound: requireSession either populated this or already replied 401,
       // in which case this handler does not run.

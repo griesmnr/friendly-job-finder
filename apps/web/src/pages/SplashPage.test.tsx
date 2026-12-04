@@ -22,7 +22,7 @@ describe("SplashPage", () => {
     expect(screen.queryByText(/lorem ipsum/i)).not.toBeInTheDocument();
   });
 
-  it("offers Google sign-in as the one entry point, with no competing connect-your-email CTA", () => {
+  it("offers Google sign-in as the one entry point once a resume is uploaded, with no competing connect-your-email CTA", async () => {
     // The page used to present two equal "Step 1 / Step 2" CTAs, the second
     // of which pointed at a placeholder page. Sign-in with Google IS the
     // email connection now, so a second one would contradict it.
@@ -32,6 +32,15 @@ describe("SplashPage", () => {
     expect(screen.queryByTestId("connect-email-cta")).not.toBeInTheDocument();
     expect(document.querySelectorAll('a[href="/connect-email"]')).toHaveLength(0);
 
+    // Ticket 95e99a7: sign-in is gated on a successful resume upload -- see
+    // the dedicated describe block below for the pre-upload disabled state.
+    const file = new File(["%PDF-1.4 fake resume"], "resume.pdf", { type: "application/pdf" });
+    const input = screen.getByTestId("resume-upload-input") as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [file] } });
+    await waitFor(() => {
+      expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it/i);
+    });
+
     const cta = screen.getByTestId("google-sign-in-cta");
     // A real <a> doing a top-level navigation to the API route, which is
     // what leaves this origin for accounts.google.com. Relative, so the
@@ -39,6 +48,69 @@ describe("SplashPage", () => {
     expect(cta.tagName).toBe("A");
     expect(cta).toHaveAttribute("href", "/api/auth/google");
     expect(cta).toHaveTextContent(/sign in with google/i);
+  });
+
+  describe("gating sign-in on a resume upload (ticket 95e99a7)", () => {
+    it("renders Sign in with Google as a real disabled button -- not a styled link -- before any upload", () => {
+      render(<SplashPage />);
+
+      const cta = screen.getByTestId("google-sign-in-cta");
+      expect(cta.tagName).toBe("BUTTON");
+      expect(cta).toBeDisabled();
+      // Crucially, there is no href anywhere to navigate to -- this is not
+      // a disabled-looking <a>, it is an inert control.
+      expect(cta).not.toHaveAttribute("href");
+      expect(screen.getByText(/add a resume above first/i)).toBeInTheDocument();
+    });
+
+    it("enables the real Sign in with Google link only after a successful upload", async () => {
+      render(<SplashPage />);
+
+      expect(screen.getByTestId("google-sign-in-cta")).toBeDisabled();
+
+      const file = new File(["%PDF-1.4 fake resume"], "resume.pdf", { type: "application/pdf" });
+      const input = screen.getByTestId("resume-upload-input") as HTMLInputElement;
+      fireEvent.change(input, { target: { files: [file] } });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it/i);
+      });
+
+      const cta = screen.getByTestId("google-sign-in-cta");
+      expect(cta.tagName).toBe("A");
+      expect(cta).toHaveAttribute("href", "/api/auth/google");
+    });
+
+    it("keeps Sign in with Google disabled if the upload itself fails", async () => {
+      render(<SplashPage />);
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 500 })));
+
+      const file = new File(["x"], "resume.pdf", { type: "application/pdf" });
+      const input = screen.getByTestId("resume-upload-input") as HTMLInputElement;
+      fireEvent.change(input, { target: { files: [file] } });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-upload-status").textContent).toMatch(
+          /something went wrong/i,
+        );
+      });
+
+      expect(screen.getByTestId("google-sign-in-cta")).toBeDisabled();
+    });
+
+    it("explains a server-side resume_required rejection the same way as any other sign-in error", () => {
+      // apps/api's GET /auth/google redirects here with this reason if it
+      // is ever reached without a valid resume cookie -- see
+      // apps/api/src/auth/routes.ts. Reachable in practice only by
+      // bypassing the disabled button above, but the message still has to
+      // be a real, non-generic explanation rather than falling through to
+      // the catch-all.
+      window.history.replaceState({}, "", "/?error=resume_required");
+
+      render(<SplashPage />);
+
+      expect(screen.getByTestId("sign-in-error").textContent).toMatch(/upload your resume first/i);
+    });
   });
 
   it("says plainly that Gmail access is read-only, since that is what the consent screen grants", () => {

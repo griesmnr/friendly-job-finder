@@ -31,11 +31,18 @@ const STATUS_META: Record<ApplicationStatus, { label: string; variant: BadgeProp
  * The signed-in dashboard: every application GET /applications reports,
  * each with its current status.
  *
- * Auth gate: there is no separate "am I signed in" check before this. The
- * page's auth gate is still GET /applications alone -- a 401 from that
- * exact call means "not signed in" (apps/api's requireSession answers 401
- * uniformly for a missing, malformed, unknown or expired session; see
- * apps/api/src/auth/session.ts), and nothing else redirects.
+ * Auth/onboarding gate: there is no separate "am I allowed here" check
+ * before this. The page's entire gate is still GET /applications alone --
+ * apps/api/src/applications/routes.ts runs requireSession THEN
+ * requireResume (ticket 95e99a7) on that exact route, so its response code
+ * tells this page everything it needs: 401 means "not signed in" (missing,
+ * malformed, unknown or expired session -- see
+ * apps/api/src/auth/session.ts), 403 means "signed in, but no resume
+ * linked yet" (apps/api/src/resumes/routes.ts's requireResume). Both send
+ * the visitor back to "/" -- that's deliberate, not an approximation: "/"
+ * is where BOTH halves of onboarding (resume upload, Google sign-in) live,
+ * so there is nowhere more specific to send either case. Nothing else
+ * redirects.
  *
  * GET /auth/session is also fetched now, to read the signed-in user's email
  * for the greeting below, but deliberately in a SEPARATE effect rather than
@@ -72,7 +79,10 @@ export default function DashboardPage() {
         if (cancelled) return;
 
         if (!result.ok) {
-          if (result.status === 401) {
+          if (result.status === 401 || result.status === 403) {
+            // 401 (not signed in) and 403 (signed in, no resume linked yet --
+            // ticket 95e99a7) both land here: both mean "onboarding isn't
+            // done", and "/" is where both halves of onboarding happen.
             // Replace, not push -- see router.tsx's module comment on why a
             // redirect the user didn't ask for shouldn't leave "/dashboard"
             // as a Back-able history entry.
