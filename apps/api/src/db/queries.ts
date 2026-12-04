@@ -27,6 +27,7 @@ interface ApplicationRow {
   company: string;
   role: string;
   notes: string | null;
+  job_url: string | null;
   created_at: Date;
 }
 
@@ -68,6 +69,7 @@ function mapApplicationRow(row: ApplicationRow): Application {
     company: row.company,
     role: row.role,
     notes: row.notes,
+    jobUrl: row.job_url,
     createdAt: row.created_at,
   };
 }
@@ -389,16 +391,94 @@ export interface CreateApplicationInput {
   company: string;
   role: string;
   notes?: string | null;
+  /** The posting's URL, or omitted/null when there isn't one (see Application.jobUrl). */
+  jobUrl?: string | null;
 }
 
 export async function createApplication(input: CreateApplicationInput): Promise<Application> {
   const result = await getPool().query<ApplicationRow>(
-    `INSERT INTO applications (user_id, company, role, notes)
-     VALUES ($1, $2, $3, $4)
-     RETURNING id, user_id, company, role, notes, created_at`,
-    [input.userId, input.company, input.role, input.notes ?? null],
+    `INSERT INTO applications (user_id, company, role, notes, job_url)
+     VALUES ($1, $2, $3, $4, $5)
+     RETURNING id, user_id, company, role, notes, job_url, created_at`,
+    [input.userId, input.company, input.role, input.notes ?? null, input.jobUrl ?? null],
   );
   return mapApplicationRow(result.rows[0]);
+}
+
+/**
+ * Finds an existing application for this user by its exact job URL --
+ * the primary match key the tracker-import script (ticket 36e2c49) uses
+ * when an export entry has a real URL, per the field guide's "no url is
+ * duplicated" guarantee. Returns null rather than throwing on "no match";
+ * a genuine duplicate (two rows sharing a URL for one user) is not
+ * possible through createApplication's own matching logic, but this
+ * still returns only the first row if that invariant is ever violated by
+ * hand, rather than erroring on a situation the caller didn't cause.
+ */
+export async function findApplicationByJobUrl(
+  userId: string,
+  jobUrl: string,
+): Promise<Application | null> {
+  const result = await getPool().query<ApplicationRow>(
+    `SELECT id, user_id, company, role, notes, job_url, created_at
+     FROM applications
+     WHERE user_id = $1 AND job_url = $2
+     LIMIT 1`,
+    [userId, jobUrl],
+  );
+  return result.rows.length > 0 ? mapApplicationRow(result.rows[0]) : null;
+}
+
+/**
+ * Finds existing applications for this user matching (company, role) case-
+ * and whitespace-insensitively -- the fallback match the tracker-import
+ * script uses for "NO_URL" entries. Returns every match rather than just
+ * the first: the caller treats more than one as ambiguous and skips the
+ * entry (see tracker-export-README.md's Zillow-collision warning) instead
+ * of guessing which one an incoming entry actually refers to.
+ */
+export async function findApplicationsByCompanyAndRole(
+  userId: string,
+  company: string,
+  role: string,
+): Promise<Application[]> {
+  const result = await getPool().query<ApplicationRow>(
+    `SELECT id, user_id, company, role, notes, job_url, created_at
+     FROM applications
+     WHERE user_id = $1
+       AND lower(btrim(company)) = lower(btrim($2))
+       AND lower(btrim(role)) = lower(btrim($3))`,
+    [userId, company, role],
+  );
+  return result.rows.map(mapApplicationRow);
+}
+
+/**
+ * Overwrites an application's notes column. Used by the tracker-import
+ * script to refresh notes from the latest export entry (free-text fields
+ * like `need` change as Nicole's tracker does) whenever it creates an
+ * application or logs a status change for one -- never on a true no-op
+ * (unchanged status), so re-running the same export twice still touches
+ * zero rows the second time.
+ */
+export async function updateApplicationNotes(
+  applicationId: string,
+  notes: string | null,
+): Promise<void> {
+  await getPool().query("UPDATE applications SET notes = $1 WHERE id = $2", [notes, applicationId]);
+}
+
+/**
+ * The status of an application's most recently detected status event, or
+ * null if it has none yet. Thin wrapper over getApplicationStatusHistory
+ * (same ordering) rather than its own query, so "what counts as most
+ * recent" can never drift between the two call sites.
+ */
+export async function getCurrentApplicationStatus(
+  applicationId: string,
+): Promise<ApplicationStatus | null> {
+  const history = await getApplicationStatusHistory(applicationId);
+  return history.length > 0 ? history[history.length - 1].status : null;
 }
 
 export interface AddStatusEventInput {

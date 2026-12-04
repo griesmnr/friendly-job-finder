@@ -18,6 +18,13 @@ export interface Application {
   company: string;
   role: string;
   notes: string | null;
+  /**
+   * The posting's original URL, or null when the source had none (the
+   * tracker-import script's "NO_URL" case -- see
+   * apps/api/scripts/import-tracker.ts). Used as a match key for that
+   * script; nothing else reads it today.
+   */
+  jobUrl: string | null;
   createdAt: Date;
 }
 

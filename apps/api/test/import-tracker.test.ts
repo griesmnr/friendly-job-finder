@@ -1,0 +1,382 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  type TrackerExport,
+  type TrackerExportEntry,
+  buildNotes,
+  importTrackerData,
+  mapTrackerStatus,
+} from "../scripts/import-tracker.js";
+import { closePool, getPool } from "../src/db/client.js";
+import {
+  addStatusEvent,
+  createApplication,
+  createUser,
+  getApplicationStatusHistory,
+} from "../src/db/queries.js";
+
+// --------------------------------------------------------------------------
+// Runs against a REAL Postgres, migrated with apps/api's migrate:up -- same
+// requirements and reasoning as test/db.test.ts and test/applications.test.ts's
+// headers. See test/db.test.ts for setup steps if these fail to connect.
+//
+// Fixtures below are hand-built excerpts in the real tracker export's shape
+// (see tracker-export-README.md, gitignored, not committed) rather than a
+// copy of the real 140-entry file: the real file is Nicole's personal job-
+// search data and never gets committed, so a test that depended on it being
+// present would fail on any clean checkout/CI. The real file was read by
+// hand (see the ticket) to confirm the Zillow fixture below matches its
+// actual shape: two Zillow entries with no job_url, same company, but
+// DIFFERENT roles ("Senior Software Development Engineer - Big Data" vs.
+// "Warm intro from Ben") -- so they do NOT collide under (company, role)
+// fallback matching. The genuine-collision test further down instead
+// constructs a same-company-same-role pair by hand, to prove the "skip as
+// ambiguous" path actually works for the case the field guide warned about,
+// even though the real sample happens not to exercise it.
+// --------------------------------------------------------------------------
+
+const OWNER_EMAIL = "nicole@griesmeyer.org";
+
+const pool = getPool();
+
+beforeAll(async () => {
+  try {
+    await pool.query("SELECT 1 FROM applications LIMIT 0");
+  } catch (err) {
+    const host = process.env.POSTGRES_HOST ?? "localhost";
+    const port = process.env.POSTGRES_PORT ?? "5432";
+    const db = process.env.POSTGRES_DB ?? "(POSTGRES_DB unset)";
+    throw new Error(
+      `import-tracker.test.ts needs a real, migrated Postgres. Checked ${host}:${port}/${db} and got: ${(err as Error).message}. Fix: run "pnpm --filter @friendly-job-finder/api migrate:up" against it -- see test/db.test.ts's header.`,
+    );
+  }
+});
+
+beforeEach(async () => {
+  await pool.query(
+    "TRUNCATE users, applications, status_events, google_oauth_tokens, sessions RESTART IDENTITY CASCADE",
+  );
+});
+
+afterAll(async () => {
+  await closePool();
+});
+
+/** Fills in every optional field as absent, so each fixture only states what it cares about. */
+function entry(
+  overrides: Partial<TrackerExportEntry> & Pick<TrackerExportEntry, "co" | "role" | "status">,
+): TrackerExportEntry {
+  return { job_url: "NO_URL", ...overrides };
+}
+
+function exportOf(apps: TrackerExportEntry[]): TrackerExport {
+  return { exported_at: "2026-12-03T00:00:00Z", stage_values: [], apps };
+}
+
+async function countRows(table: "applications" | "status_events"): Promise<number> {
+  const result = await pool.query<{ count: string }>(`SELECT COUNT(*) AS count FROM ${table}`);
+  return Number(result.rows[0].count);
+}
+
+describe("mapTrackerStatus", () => {
+  it("maps every known Claude Duet code to the right ApplicationStatus, merging short into backlog", () => {
+    const entryStub = { co: "Acme", role: "Eng" };
+    expect(mapTrackerStatus("backlog", entryStub)).toBe("backlog");
+    expect(mapTrackerStatus("short", entryStub)).toBe("backlog");
+    expect(mapTrackerStatus("need", entryStub)).toBe("needs_action");
+    expect(mapTrackerStatus("sent", entryStub)).toBe("applied");
+    expect(mapTrackerStatus("heard", entryStub)).toBe("heard_back");
+    expect(mapTrackerStatus("interview", entryStub)).toBe("interviewing");
+    expect(mapTrackerStatus("offer", entryStub)).toBe("offer");
+    expect(mapTrackerStatus("rejected", entryStub)).toBe("rejected");
+    expect(mapTrackerStatus("closed", entryStub)).toBe("closed");
+  });
+
+  it("throws, naming the exact unrecognized value and the entry, rather than guessing", () => {
+    expect(() => mapTrackerStatus("withdrawn", { co: "Globex", role: "Sales" })).toThrow(
+      /Unrecognized tracker status "withdrawn" on entry "Globex \/ Sales"/,
+    );
+  });
+});
+
+describe("buildNotes", () => {
+  it("includes every sparse field that's present, labeled, without inventing a column per field", () => {
+    const notes = buildNotes(
+      entry({
+        co: "Zillow",
+        role: "SDE",
+        status: "need",
+        need: "Wait for referral",
+        fit: "Strong backend match",
+        where: "Remote USA",
+        pay: "See posting",
+        source: "Referral",
+        resume: "Impact",
+        firstReply: "2026-12-01",
+        age: "Posted Dec 1",
+        rank: 2,
+        by: "you",
+        pin: true,
+        date: "2026-12-01",
+      }),
+    );
+
+    expect(notes).toContain("Need: Wait for referral");
+    expect(notes).toContain("Fit: Strong backend match");
+    expect(notes).toContain("Where: Remote USA");
+    expect(notes).toContain("Pay: See posting");
+    expect(notes).toContain("Source: Referral");
+    expect(notes).toContain("Resume: Impact");
+    expect(notes).toContain("First reply: 2026-12-01");
+    expect(notes).toContain("Age: Posted Dec 1");
+    expect(notes).toContain("Rank: 2");
+    expect(notes).toContain("Submitted by: you");
+    expect(notes).toContain("Pinned: true");
+    // "need" status -> date means "prepared date", not "applied"/"found".
+    expect(notes).toContain("Prepared date: 2026-12-01");
+  });
+
+  it("returns null rather than an empty string when every optional field is absent", () => {
+    expect(
+      buildNotes(entry({ co: "Acme", role: "Eng", status: "sent", job_url: "https://x" })),
+    ).toBeNull();
+  });
+});
+
+describe("importTrackerData", () => {
+  it("errors loudly before writing anything when any entry has an unrecognized status", async () => {
+    await createUser(OWNER_EMAIL);
+    const data = exportOf([
+      entry({ co: "Acme", role: "Eng", status: "sent", job_url: "https://acme.example/job/1" }),
+      entry({ co: "Globex", role: "Sales", status: "withdrawn" }),
+    ]);
+
+    await expect(importTrackerData(data, OWNER_EMAIL)).rejects.toThrow(
+      /Unrecognized tracker status "withdrawn" on entry "Globex \/ Sales"/,
+    );
+
+    // The FIRST entry (a recognized "sent") never got written either --
+    // validation runs over the whole file before any database write, so a
+    // bad entry anywhere aborts the entire import, not just itself.
+    expect(await countRows("applications")).toBe(0);
+    expect(await countRows("status_events")).toBe(0);
+  });
+
+  it("throws when the owner email has no existing user, rather than creating one", async () => {
+    const data = exportOf([entry({ co: "Acme", role: "Eng", status: "backlog" })]);
+
+    await expect(importTrackerData(data, OWNER_EMAIL)).rejects.toThrow(/No existing user found/);
+    expect(await countRows("applications")).toBe(0);
+  });
+
+  it("creates a new application + initial status_event for an unmatched job_url entry", async () => {
+    const user = await createUser(OWNER_EMAIL);
+    const data = exportOf([
+      entry({
+        co: "Honor",
+        role: "Senior Backend Engineer",
+        status: "sent",
+        job_url: "https://job-boards.greenhouse.io/honor/jobs/8382000002",
+      }),
+    ]);
+
+    const summary = await importTrackerData(data, OWNER_EMAIL);
+
+    expect(summary).toMatchObject({ created: 1, updated: [], unchanged: 0, skippedAmbiguous: [] });
+    const rows = await pool.query<{ company: string; role: string; job_url: string | null }>(
+      "SELECT company, role, job_url FROM applications WHERE user_id = $1",
+      [user.id],
+    );
+    expect(rows.rows).toEqual([
+      {
+        company: "Honor",
+        role: "Senior Backend Engineer",
+        job_url: "https://job-boards.greenhouse.io/honor/jobs/8382000002",
+      },
+    ]);
+  });
+
+  it("matches the job_url-missing fallback path on (company, role), case/whitespace-tolerant", async () => {
+    const user = await createUser(OWNER_EMAIL);
+    // Pre-existing application created with slightly different casing and
+    // surrounding whitespace to the incoming entry -- the fallback match
+    // must still find it.
+    const existing = await createApplication({
+      userId: user.id,
+      company: "  headway ",
+      role: "SENIOR APPLIED AI ENGINEER, AI PLATFORM",
+    });
+
+    const data = exportOf([
+      entry({
+        co: "Headway",
+        role: "Senior Applied AI Engineer, AI Platform",
+        status: "sent", // was never given a status event yet -> treated as changed
+        job_url: "NO_URL",
+      }),
+    ]);
+
+    const summary = await importTrackerData(data, OWNER_EMAIL);
+
+    expect(summary.created).toBe(0);
+    expect(summary.updated).toEqual([
+      {
+        company: "Headway",
+        role: "Senior Applied AI Engineer, AI Platform",
+        from: null,
+        to: "applied",
+      },
+    ]);
+    const history = await getApplicationStatusHistory(existing.id);
+    expect(history.map((e) => e.status)).toEqual(["applied"]);
+  });
+
+  it("resolves the Zillow-style case correctly: two distinct NO_URL entries for the same company " +
+    "but DIFFERENT roles never collide, each gets its own application", async () => {
+    await createUser(OWNER_EMAIL);
+    const data = exportOf([
+      entry({
+        co: "Zillow",
+        role: "Senior Software Development Engineer - Big Data",
+        status: "need",
+        job_url: "NO_URL",
+      }),
+      entry({
+        co: "Zillow",
+        role: "Warm intro from Ben",
+        status: "heard",
+        job_url: "NO_URL",
+      }),
+    ]);
+
+    const summary = await importTrackerData(data, OWNER_EMAIL);
+
+    expect(summary.created).toBe(2);
+    expect(summary.skippedAmbiguous).toEqual([]);
+    expect(await countRows("applications")).toBe(2);
+  });
+
+  it("treats a GENUINE (company, role) collision among existing applications as ambiguous and " +
+    "skips it, reporting it in the summary, rather than guessing which one to update", async () => {
+    const user = await createUser(OWNER_EMAIL);
+    // Two existing applications that really do share the same normalized
+    // company+role (e.g. two separate manual entries, or two different
+    // postings for an identical title) -- exactly the scenario the field
+    // guide's Zillow warning was about, constructed by hand since the
+    // real sample file doesn't happen to contain an actual collision.
+    await createApplication({ userId: user.id, company: "Acme Corp", role: "Backend Engineer" });
+    await createApplication({ userId: user.id, company: "Acme Corp", role: "Backend Engineer" });
+
+    const data = exportOf([
+      entry({ co: "Acme Corp", role: "Backend Engineer", status: "sent", job_url: "NO_URL" }),
+    ]);
+
+    const summary = await importTrackerData(data, OWNER_EMAIL);
+
+    expect(summary.created).toBe(0);
+    expect(summary.updated).toEqual([]);
+    expect(summary.unchanged).toBe(0);
+    expect(summary.skippedAmbiguous).toHaveLength(1);
+    expect(summary.skippedAmbiguous[0]).toMatchObject({
+      company: "Acme Corp",
+      role: "Backend Engineer",
+    });
+    expect(summary.skippedAmbiguous[0].reason).toMatch(/2 existing applications match/);
+    // Neither existing row was touched.
+    expect(await countRows("status_events")).toBe(0);
+  });
+
+  it("no-ops (zero writes) when matched and the mapped status is unchanged", async () => {
+    const user = await createUser(OWNER_EMAIL);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Acme",
+      role: "Eng",
+      jobUrl: "https://acme.example/job/1",
+    });
+    await addStatusEvent({ applicationId: application.id, status: "applied", source: "manual" });
+
+    const data = exportOf([
+      entry({ co: "Acme", role: "Eng", status: "sent", job_url: "https://acme.example/job/1" }),
+    ]);
+
+    const before = await countRows("status_events");
+    const summary = await importTrackerData(data, OWNER_EMAIL);
+    const after = await countRows("status_events");
+
+    expect(summary).toMatchObject({ created: 0, updated: [], unchanged: 1, skippedAmbiguous: [] });
+    expect(after).toBe(before);
+  });
+
+  it("adds a new status_event (preserving history) rather than overwriting on a real status change", async () => {
+    const user = await createUser(OWNER_EMAIL);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Acme",
+      role: "Eng",
+      jobUrl: "https://acme.example/job/1",
+    });
+    await addStatusEvent({ applicationId: application.id, status: "applied", source: "manual" });
+
+    const data = exportOf([
+      entry({
+        co: "Acme",
+        role: "Eng",
+        status: "interview",
+        job_url: "https://acme.example/job/1",
+      }),
+    ]);
+
+    const summary = await importTrackerData(data, OWNER_EMAIL);
+
+    expect(summary.updated).toEqual([
+      { company: "Acme", role: "Eng", from: "applied", to: "interviewing" },
+    ]);
+    const history = await getApplicationStatusHistory(application.id);
+    // Both events present, oldest first -- the old one was not overwritten.
+    expect(history.map((e) => e.status)).toEqual(["applied", "interviewing"]);
+  });
+
+  it("running the same export TWICE produces zero new applications/status_events the second " +
+    "time (idempotency), across a mix of job_url and NO_URL entries", async () => {
+    await createUser(OWNER_EMAIL);
+    const data = exportOf([
+      entry({
+        co: "Honor",
+        role: "Backend Engineer",
+        status: "sent",
+        job_url: "https://honor.example/1",
+      }),
+      entry({
+        co: "Fictiv",
+        role: "Platform Engineer",
+        status: "backlog",
+        job_url: "https://fictiv.example/2",
+      }),
+      entry({ co: "Headway", role: "AI Engineer", status: "short", job_url: "NO_URL" }),
+      entry({ co: "Amperity", role: "SDE II", status: "closed", job_url: "NO_URL" }),
+      entry({
+        co: "People Inc",
+        role: "SWE 1",
+        status: "rejected",
+        job_url: "https://people.example/3",
+      }),
+      entry({ co: "Zillow", role: "Senior SDE - Big Data", status: "need", job_url: "NO_URL" }),
+      entry({ co: "Zillow", role: "Warm intro from Ben", status: "heard", job_url: "NO_URL" }),
+    ]);
+
+    const first = await importTrackerData(data, OWNER_EMAIL);
+    expect(first.created).toBe(7);
+    expect(first.skippedAmbiguous).toEqual([]);
+
+    const applicationsAfterFirst = await countRows("applications");
+    const eventsAfterFirst = await countRows("status_events");
+    expect(applicationsAfterFirst).toBe(7);
+    expect(eventsAfterFirst).toBe(7);
+
+    const second = await importTrackerData(data, OWNER_EMAIL);
+
+    expect(second).toMatchObject({ created: 0, updated: [], unchanged: 7, skippedAmbiguous: [] });
+    expect(await countRows("applications")).toBe(applicationsAfterFirst);
+    expect(await countRows("status_events")).toBe(eventsAfterFirst);
+  });
+});
