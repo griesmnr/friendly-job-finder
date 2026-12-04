@@ -8,3 +8,4 @@ coverage/
 .pnpm-store/
 tracker-export-*.json
 tracker-export-README.md
+.reference/
