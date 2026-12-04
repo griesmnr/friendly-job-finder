@@ -23,52 +23,73 @@ import { cn } from "@/lib/utils";
  *   variant        light(100/800)   dark(blended-500/20% / 300)
  *   backlog          6.37             10.19
  *   needs_action      6.38              9.37
- *   applied           6.59              9.18
+ *   applied           8.59              9.70
  *   heard_back        6.49             10.47
  *   interviewing      6.73             10.12
  *   offer              6.78              9.92
- *   rejected           6.68              8.85
+ *   rejected           5.17              8.38
  *   closed              8.06              8.30
  *
- * backlog/heard_back/interviewing were re-picked on 2026-12-04, replacing
- * the original lime/violet/amber set, after Nicole sampled the actual
- * rendered pixel colors of her previous tracker ("Claude Duet")'s status
- * legend and asked to adopt that palette for status categories: backlog ->
- * amber (a direct hue match for Claude Duet's sampled gold/tan, #caa569,
- * HSL hue 37 -- what was lime read as "bright green, almost putrid"
- * against this app's dark theme), heard_back -> green (Claude Duet's
- * sampled sage, #7dcd9a, hue 142, used for its merged "heard
- * back/interviewing" bucket). interviewing moved off amber (now
- * backlog's) to teal, continuing the green/heard_back -> emerald/offer
- * progression rather than colliding with it.
+ * The full eight were re-picked on 2026-12-04 after Nicole sampled the
+ * actual rendered pixel colors of her previous tracker ("Claude Duet")'s
+ * status legend and asked to re-hue this app's own palette toward that
+ * feel. First pass only touched backlog/heard_back/interviewing (the one
+ * status she'd explicitly called out as ugly, plus the two that shared
+ * its old hue slots) and left applied/rejected as sky/rose on the
+ * reasoning that Claude Duet's own samples for those two were either too
+ * close to white to port (applied, see below) or already reasonably
+ * matched (rejected). She came back still unhappy with the half-ported
+ * result and asked for the full set re-hued despite that reasoning, so:
  *
- * `applied` was also tried as a port of Claude Duet's sampled near-white
- * swatch (#ede9e4) via the nearest neutral Tailwind family, stone --
+ *   backlog       -> amber   (direct hue match for Claude Duet's sampled
+ *                             gold/tan, #caa569, HSL hue 37 -- what was
+ *                             lime read as "bright green, almost putrid")
+ *   heard_back    -> green   (Claude Duet's sampled sage, #7dcd9a, hue
+ *                             142, from its merged "heard back/
+ *                             interviewing" bucket)
+ *   interviewing  -> teal    (moved off amber, now backlog's, to continue
+ *                             the green/heard_back -> emerald/offer
+ *                             progression instead of colliding with it)
+ *   applied       -> blue    (Claude Duet's own sample is a near-white
+ *                             neutral, #ede9e4, which doesn't survive as
+ *                             a badge color at all -- see below for why a
+ *                             literal neutral port was tried and reverted
+ *                             -- so this is a deliberate pick in the
+ *                             Claude Duet's "calm/cool" direction rather
+ *                             than a literal sample port)
+ *   rejected      -> red     (Claude Duet's sample is also a near-neutral
+ *                             taupe, #6a655e -- same issue as applied, so
+ *                             this leans into red's standard "bad outcome"
+ *                             meaning instead, which rose already covered
+ *                             adequately but red reads more intentional)
+ *   needs_action, offer, closed are unchanged: needs_action's sampled
+ *   coral (hue 12) already sits close enough to this app's orange (hue
+ *   25); offer and closed had no distinct Claude Duet equivalent worth
+ *   chasing (offer isn't a separate category there; closed's sample is
+ *   itself near-black/near-invisible).
+ *
+ * `applied` was tried as a literal port of Claude Duet's sampled
+ * near-white swatch via the nearest neutral Tailwind family, stone --
  * but stone-100 (#f5f5f4) turned out perceptually indistinguishable from
  * this theme's own default/secondary slate-100 (#f1f5f9, see below),
  * caught by the exact distinctness test this comment already describes
- * for backlog, just hitting a different gray family. `applied` was kept
- * as sky rather than force a neutral port that fails that test: the
- * lesson generalizes past backlog specifically -- any very-light desaturated
+ * for backlog, just hitting a different gray family. The lesson
+ * generalizes past backlog specifically -- any very-light desaturated
  * gray-100 shade reads as close to slate-100 by this metric, almost
- * regardless of hue, so no gray family is a safe swap for "no status yet"
- * at this lightness. needs_action/offer/rejected/closed are unchanged:
- * Claude Duet's sampled equivalents for these were either already a close
- * match (needs_action's sampled coral, hue 12, sits close enough to this
- * app's existing orange, hue 25) or didn't translate to a usable swatch at
- * all (Claude Duet's "closed" sample is itself near-black/near-invisible),
- * so existing judgment calls were kept rather than forcing an unclear port.
+ * regardless of hue, so no gray family is a safe literal port for
+ * Claude Duet's "applied" or "closed" samples at this lightness; `blue`
+ * is a genuine accent color instead, not an attempted neutral match.
  *
  * Hues were also chosen to be distinguishable from one another at a glance
- * (not just individually accessible): sky/emerald/rose/indigo from the
- * original four statuses, plus amber, orange, green and teal for the four
- * new ones -- spread around the color wheel rather than clustered, with
- * the one deliberate exception of orange/amber (hues 25/38, ~13 degrees
- * apart) and green/emerald/teal (hues 142/160/175, ~15-18 degrees apart
- * each) -- tight but still each individually distinct per the
- * pairwise-distance test in badge.test.tsx, and no tighter than the
- * orange/amber pairing this palette already shipped with before this
- * change.
+ * (not just individually accessible): emerald/indigo from the original
+ * four statuses, plus amber, orange, blue, green, teal and red for the
+ * other six -- spread around the color wheel rather than clustered, with
+ * the deliberate exceptions of orange/amber (hues 25/38, ~13 degrees
+ * apart), green/emerald/teal (hues 142/160/175, ~15-18 degrees apart
+ * each), and blue/indigo (hues ~221/239, ~18 degrees apart) -- tight but
+ * still each individually distinct per the pairwise-distance test in
+ * badge.test.tsx, and no tighter than the orange/amber pairing this
+ * palette already shipped with before any of these changes.
  *
  * `backlog` is deliberately NOT slate/gray (an earlier version of this
  * variant used it): this theme's `default` variant (`bg-secondary

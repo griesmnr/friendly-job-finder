@@ -27,11 +27,37 @@
   }
 
   .dark {
-    --background: 222.2 84% 4.9%;
+    /*
+     * background/card/popover were re-picked on 2026-12-04 from the same
+     * screenshot-sampled source as badge.tsx's status colors (Nicole's
+     * previous tracker, "Claude Duet") after she asked for its brown
+     * background too, on top of the status re-hue. Unlike the status
+     * colors, this wasn't a single flat brown: pixel-sampling the actual
+     * screenshots (clean areas, not text/anti-aliased edges) found two
+     * distinct surfaces -- the page body is a warm near-black (#171513,
+     * HSL 30 9.5% 8.2%), and only the card/detail-panel surface is a
+     * genuine brown (#362019, HSL 14.5 36.7% 15.5%). Before this change
+     * --background and --card were identical (222.2 84% 4.9%), so cards
+     * had no visible boundary against the page at all; giving them Claude
+     * Duet's real two-layer split is also what makes cards read as
+     * distinct surfaces here for the first time, not just a palette swap.
+     * --popover follows --card (same floating-surface treatment).
+     * --secondary/--muted/--accent/--border/--input were deliberately left
+     * on the original cool navy-gray rather than ported too: Claude Duet
+     * has no direct equivalent for several of them, badge.tsx's "backlog
+     * isn't slate" contrast reasoning depends on --secondary's exact
+     * value, and re-verifying the whole token set against this warm
+     * background in one pass risked exactly the kind of unscoped redesign
+     * this app has been trying to avoid tonight. If the cool-gray
+     * borders/inputs read as mismatched against the new warm
+     * background/card, that's the next thing to re-pick, not a reason to
+     * have skipped shipping this part first.
+     */
+    --background: 30 9.5% 8.2%;
     --foreground: 210 40% 98%;
-    --card: 222.2 84% 4.9%;
+    --card: 14.5 36.7% 15.5%;
     --card-foreground: 210 40% 98%;
-    --popover: 222.2 84% 4.9%;
+    --popover: 14.5 36.7% 15.5%;
     --popover-foreground: 210 40% 98%;
     --primary: 210 40% 98%;
     --primary-foreground: 222.2 47.4% 11.2%;
