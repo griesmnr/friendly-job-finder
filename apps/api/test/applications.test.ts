@@ -373,7 +373,7 @@ describe("GET /applications", () => {
 
     expect(response.statusCode).toBe(200);
     const body = response.json() as { pagination: { limit: number } };
-    expect(body.pagination.limit).toBe(100);
+    expect(body.pagination.limit).toBe(1000);
   });
 
   it("400s on a non-integer or negative limit instead of silently falling back", async () => {

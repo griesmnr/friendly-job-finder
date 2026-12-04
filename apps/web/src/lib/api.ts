@@ -129,11 +129,20 @@ export type ListApplicationsResult =
  * "/api" proxy, same as uploadResume above), and fetch's default credentials
  * mode already sends same-origin cookies -- no explicit `credentials`
  * option needed.
+ *
+ * Requests `limit=1000` explicitly rather than taking the endpoint's
+ * DEFAULT_LIMIT (20): the dashboard's status summary, filter pills and
+ * search all operate over whatever this call returns, so a partial page
+ * would silently hide applications from all three instead of just from an
+ * unfetched "next page" -- there is no pagination UI to get the rest.
+ * 1000 matches GET /applications' own MAX_LIMIT ceiling (see
+ * apps/api/src/applications/routes.ts), which is itself sized to cover a
+ * real single-person total with headroom, not just today's count.
  */
 export async function listApplications(): Promise<ListApplicationsResult> {
   let response: Response;
   try {
-    response = await fetch(`${API_BASE_URL}/applications`);
+    response = await fetch(`${API_BASE_URL}/applications?limit=1000`);
   } catch {
     return { ok: false, status: 0 };
   }

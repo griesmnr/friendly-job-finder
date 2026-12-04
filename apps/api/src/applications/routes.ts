@@ -23,11 +23,15 @@ interface ListApplicationsQuery {
  * low hundreds of applications, not the kind of volume offset pagination
  * struggles with (that problem shows up at "page 10,000", not "page 5") --
  * so the simpler scheme is the right one here rather than premature cursor
- * machinery. 20 keeps a first load light; 100 is a ceiling so a client can't
- * force an unbounded query by passing an absurd limit.
+ * machinery. 20 keeps a first load light; 1000 is a ceiling so a client
+ * can't force an unbounded query by passing an absurd limit, while still
+ * comfortably covering a real single-person total (raised from 100 after
+ * it clipped a real account's 140 applications on the dashboard, which
+ * fetches with an explicit high `limit` specifically to get everything in
+ * one request -- see apps/web/src/lib/api.ts's listApplications).
  */
 const DEFAULT_LIMIT = 20;
-const MAX_LIMIT = 100;
+const MAX_LIMIT = 1000;
 
 /**
  * Ceiling for `offset`. Unlike `limit`, there's no useful request this

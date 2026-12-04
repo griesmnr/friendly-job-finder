@@ -4,7 +4,7 @@ import type { ApplicationStatus } from "@friendly-job-finder/shared";
  * Solid fill color per status, used for the dashboard's status-summary bar.
  *
  * Deliberately the SAME hue family as each status's Badge variant in
- * apps/web/src/components/ui/badge.tsx (lime/orange/sky/violet/amber/
+ * apps/web/src/components/ui/badge.tsx (amber/orange/sky/green/teal/
  * emerald/rose/indigo) -- matched hue, not matched shade. The badge uses a
  * pastel wash (`{color}-100`/`{color}-800`, or the `{color}-500/20` dark
  * pair) because it sits under running text and has to clear a contrast
@@ -14,11 +14,11 @@ import type { ApplicationStatus } from "@friendly-job-finder/shared";
  * against.
  */
 export const STATUS_BAR_COLOR: Record<ApplicationStatus, string> = {
-  backlog: "bg-lime-500",
+  backlog: "bg-amber-500",
   needs_action: "bg-orange-500",
   applied: "bg-sky-500",
-  heard_back: "bg-violet-500",
-  interviewing: "bg-amber-500",
+  heard_back: "bg-green-500",
+  interviewing: "bg-teal-500",
   offer: "bg-emerald-500",
   rejected: "bg-rose-500",
   closed: "bg-indigo-500",
