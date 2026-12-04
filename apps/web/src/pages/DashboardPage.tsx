@@ -232,6 +232,20 @@ export default function DashboardPage() {
 
   const greeting = getTimeOfDayGreeting(new Date());
 
+  // Which mechanism produced an empty `visibleApplications` -- the status
+  // filter, the search box, or both -- so the empty-state message can
+  // name the actual reason instead of always blaming "search" (a status
+  // pill with zero matches and no search text typed is not a search
+  // result at all).
+  const hasActiveStatusFilter = statusFilter !== "all";
+  const hasActiveSearch = search.trim().length > 0;
+  const emptyResultsMessage =
+    hasActiveStatusFilter && hasActiveSearch
+      ? "No applications match that status and your search."
+      : hasActiveStatusFilter
+        ? "No applications match that status."
+        : "No applications match your search.";
+
   return (
     <main className="min-h-screen bg-background px-4 py-16 text-foreground">
       <div className="mx-auto max-w-4xl">
@@ -301,7 +315,7 @@ export default function DashboardPage() {
                 data-testid="application-list-empty"
                 className="py-10 text-center text-sm text-muted-foreground"
               >
-                No applications match your search.
+                {emptyResultsMessage}
               </p>
             ) : (
               <motion.div

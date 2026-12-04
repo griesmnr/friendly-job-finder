@@ -549,6 +549,102 @@ describe("DashboardPage", () => {
       expect(screen.getByText("Acme")).toBeInTheDocument();
       expect(screen.getByText("Globex")).toBeInTheDocument();
     });
+
+    it("blames the status filter, not search, for an empty result when no search text was typed", async () => {
+      // Regression: clicking a status pill with zero matching applications,
+      // with the search box untouched, must not claim "No applications
+      // match your search" -- nothing was searched for. The empty result
+      // here is entirely the filter's doing.
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "applied" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+
+      // "Offer" has zero matching applications in this dataset.
+      fireEvent.click(screen.getByTestId("status-filter-offer"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-list-empty")).toBeInTheDocument();
+      });
+      const message = screen.getByTestId("application-list-empty").textContent ?? "";
+      expect(message).not.toMatch(/search/i);
+      expect(message).toMatch(/status/i);
+    });
+  });
+
+  describe("summary and pill counts reflect the full dataset, not the current filter/search", () => {
+    it("keeps the summary bar's data-count and pill counts unchanged while a status filter and a search are both active", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "backlog" }),
+          makeApplication({ id: "2", company: "Globex", role: "PM", currentStatus: "backlog" }),
+          makeApplication({
+            id: "3",
+            company: "Initech",
+            role: "Designer",
+            currentStatus: "applied",
+          }),
+          makeApplication({
+            id: "4",
+            company: "Umbrella",
+            role: "Analyst",
+            currentStatus: "offer",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 4 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(4);
+      });
+
+      // Baseline counts before touching the filter/search.
+      expect(screen.getByTestId("status-summary-segment-backlog")).toHaveAttribute(
+        "data-count",
+        "2",
+      );
+      expect(screen.getByTestId("status-summary-segment-applied")).toHaveAttribute(
+        "data-count",
+        "1",
+      );
+      expect(screen.getByTestId("status-summary-segment-offer")).toHaveAttribute("data-count", "1");
+
+      // Narrow the visible list down to a single row via both a status
+      // filter and a search term.
+      fireEvent.click(screen.getByTestId("status-filter-backlog"));
+      fireEvent.change(screen.getByTestId("application-search"), { target: { value: "Acme" } });
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+
+      // The summary bar and pill labels must still report the FULL
+      // dataset's counts -- unaffected by the now-narrowed visible list.
+      expect(screen.getByTestId("status-summary-segment-backlog")).toHaveAttribute(
+        "data-count",
+        "2",
+      );
+      expect(screen.getByTestId("status-summary-segment-applied")).toHaveAttribute(
+        "data-count",
+        "1",
+      );
+      expect(screen.getByTestId("status-summary-segment-offer")).toHaveAttribute("data-count", "1");
+      expect(screen.getByTestId("status-filter-backlog").textContent).toMatch(/\(2\)/);
+      expect(screen.getByTestId("status-filter-applied").textContent).toMatch(/\(1\)/);
+      expect(screen.getByTestId("status-filter-offer").textContent).toMatch(/\(1\)/);
+    });
   });
 
   describe("search", () => {
@@ -608,6 +704,88 @@ describe("DashboardPage", () => {
         expect(screen.getByTestId("application-list-empty")).toBeInTheDocument();
       });
       expect(screen.queryByTestId("application-row")).not.toBeInTheDocument();
+    });
+
+    it("treats a whitespace-only search as empty, showing everything rather than matching nothing", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Acme Co", role: "Engineer" }),
+          makeApplication({ id: "2", company: "Globex", role: "Designer" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+
+      fireEvent.change(screen.getByTestId("application-search"), { target: { value: "   " } });
+
+      // Still both rows -- the trimmed query is empty, so this is not "no
+      // match", it's "no search typed".
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+      expect(screen.queryByTestId("application-list-empty")).not.toBeInTheDocument();
+    });
+  });
+
+  describe("status filter and search combine with AND", () => {
+    it("shows only applications that match BOTH the active status filter and the search term, not the union of either alone", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Acme Co",
+            role: "Engineer",
+            currentStatus: "applied",
+          }),
+          makeApplication({
+            id: "2",
+            company: "Globex",
+            role: "Designer",
+            currentStatus: "applied",
+          }),
+          makeApplication({
+            id: "3",
+            company: "Acme Industries",
+            role: "PM",
+            currentStatus: "offer",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 3 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(3);
+      });
+
+      // Filter to "applied" (2 rows: Acme Co, Globex), then search "Acme"
+      // (matches Acme Co among the applied rows, AND would also match
+      // Acme Industries if the filter weren't actually applied). Only the
+      // intersection -- Acme Co -- should remain.
+      fireEvent.click(screen.getByTestId("status-filter-applied"));
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+
+      fireEvent.change(screen.getByTestId("application-search"), { target: { value: "acme" } });
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+      expect(screen.getByText("Acme Co")).toBeInTheDocument();
+      // Neither the search-only match (Acme Industries, wrong status) nor
+      // the filter-only match (Globex, doesn't match "acme") should show.
+      expect(screen.queryByText("Acme Industries")).not.toBeInTheDocument();
+      expect(screen.queryByText("Globex")).not.toBeInTheDocument();
     });
   });
 
