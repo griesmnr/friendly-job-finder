@@ -15,16 +15,15 @@ import {
 } from "./types.js";
 
 // ---------------------------------------------------------------------------
-// Adapter for Rippling's public ATS Job Board API (ticket a14e3e7), fifth
-// ATS ecosystem after Greenhouse, Lever, Ashby, and SmartRecruiters:
+// Adapter for Rippling's public ATS Job Board API, one list request plus one
+// detail request per posting per configured board slug:
 //
 //   GET https://api.rippling.com/platform/api/ats/v1/board/{board_slug}/jobs
 //   GET https://api.rippling.com/platform/api/ats/v1/board/{board_slug}/jobs/{uuid}
 //
 // No auth on either endpoint. Everything below was verified live 2026-09-23
-// (see this ticket's own report for the exact commands); real captured
-// responses, trimmed, are committed under
-// __fixtures__/rippling-real-response-*.
+// -- see this file's report for the exact commands; real captured responses,
+// trimmed, are committed under __fixtures__/rippling-real-response-*.
 //
 // ---------------------------------------------------------------------------
 // FINDING 1 — the list endpoint has NO description field, at all, ever, and
@@ -38,9 +37,8 @@ import {
 // data — verified across all 612 rows of the real `rippling` board's own
 // response (`__fixtures__/rippling-real-response-rippling-list.json` is a
 // trimmed subset). Full text, company name, employment type, and pay
-// figures exist only on the per-posting detail endpoint, so — same as
-// SmartRecruiters (see smartrecruiters.ts, Finding 2/5) — a detail fetch is
-// mandatory for every posting this adapter returns, not an optional
+// figures exist only on the per-posting detail endpoint, so a detail fetch
+// is mandatory for every posting this adapter returns, not an optional
 // enrichment. `#fetchDetail`, `buildDescription`, and the bounded
 // concurrency + budget below exist for exactly this reason.
 //
@@ -76,13 +74,12 @@ import {
 // `workLocation.label`s collected across that uuid's five list rows
 // (verified: `__fixtures__/rippling-real-response-rippling-detail-
 // accounting-manager.json`). So unlike a truly hidden second field (Lever's
-// `lists`, SmartRecruiters' `qualifications`), this one IS derivable from
-// the list response alone (by aggregating every row sharing a uuid) — no
-// extra request is needed just to learn a posting's full location set,
-// which is why `criteria.location` is safe to apply at the list-grouping
-// stage (`#groupByUuid`'s aggregated `locationLabels`), before the detail
-// fetch, matching SmartRecruiters' Finding 5 reasoning for the same
-// optimization. `normalizeItem` still prefers the DETAIL response's
+// `lists`), this one IS derivable from the list response alone (by
+// aggregating every row sharing a uuid) — no extra request is needed just
+// to learn a posting's full location set, which is why `criteria.location`
+// is safe to apply at the list-grouping stage (`#groupByUuid`'s aggregated
+// `locationLabels`), before the detail fetch. `normalizeItem` still prefers
+// the DETAIL response's
 // `workLocations` when a detail was actually fetched (it's the more
 // authoritative, single-source-of-truth field), falling back to the
 // list-aggregated labels only if detail parsing somehow omits it.
@@ -123,13 +120,12 @@ import {
 //     a substring, so a caller can't use it with a free-text location like
 //     this project's own `SearchCriteria.location`.
 //
-// So per this ticket's own instruction ("if they don't work as expected,
-// don't use them, just fetch everything and filter client-side"):
+// So, per this project's standing rule for query params that don't work as
+// expected ("don't use them, just fetch everything and filter client-side"):
 // `searchTerm` is real but TITLE-ONLY — using it to prefilter
 // `criteria.keyword` would silently miss a keyword that exists only in the
-// description, the exact failure class smartrecruiters.ts's Finding 3 named
-// "this project's own recurring bug class." `workLocation` is real but
-// EXACT-MATCH-ONLY — unusable for a substring `criteria.location` without
+// description, this project's own recurring bug class. `workLocation` is
+// real but EXACT-MATCH-ONLY — unusable for a substring `criteria.location` without
 // first knowing the board's own location-label vocabulary. Neither is used
 // by `search()`; every board's full, unfiltered list is always fetched and
 // filtering happens client-side against real fetched data (location at the
@@ -146,7 +142,7 @@ import {
 // both single-encoded ordinary HTML (real `<div>`/`<p>`/`<strong>` tags
 // directly, only the markup's own entities encoded — confirmed on every
 // real detail fixture: `&amp;` present, zero literal `&lt;`/`&gt;`
-// anywhere), same pipeline as Lever/SmartRecruiters, `doubleEncoded: false`.
+// anywhere), same pipeline as Lever's single-encoded markup, `doubleEncoded: false`.
 // `company` is generic "About Rippling"-style boilerplate, IDENTICAL across
 // every posting on a given board (verified: byte-identical company section
 // text across five different real Rippling detail fixtures) — not
@@ -181,9 +177,9 @@ import {
 // `department` object) maps cleanly onto both `payType` (`SALARIED_FT` ->
 // "salary", `HOURLY_FT` -> "hourly") and `commitment` (`SALARIED_FT`/
 // `HOURLY_FT` -> "full-time", `CONTRACTOR` -> "contract"). `TEMP` (a
-// temp/intern relationship) maps to neither — same reasoning Lever's and
-// SmartRecruiters' `mapCommitment` already apply to "Internship"/"intern".
-// An employment type value not seen during this adapter's development
+// temp/intern relationship) maps to neither — same reasoning Lever's
+// `mapCommitment` already applies to "Internship"/"intern". An employment
+// type value not seen during this adapter's development
 // safely falls through to `undefined` rather than being guessed at.
 //
 // `payRangeDetails` (an array of `{location, currency, frequency,
@@ -206,25 +202,22 @@ const DEFAULT_TIMEOUT_MS = 15_000;
  * a follow-up batch of 12 requests at concurrency 5 completed with zero
  * errors or 429s (though with more request-to-request jitter, 0.2s-1.4s,
  * consistent with ordinary network variance rather than throttling). Kept
- * at the same conservative value SmartRecruiters uses for the identical
- * per-posting-detail-fetch shape, rather than pushing to whatever ceiling a
- * small sample happened to tolerate. */
+ * conservative rather than pushing to whatever ceiling a small sample
+ * happened to tolerate. */
 const DEFAULT_DETAIL_CONCURRENCY = 5;
 
 /**
  * Caps the total number of per-posting detail requests issued across this
  * adapter instance's ENTIRE `search()` call, shared across every configured
- * board — same reasoning as SmartRecruiters' `DEFAULT_MAX_POSTINGS` (see
- * that file's doc comment for why a per-board cap doesn't compose with a
- * whole-`search()` worker deadline). Unlike SmartRecruiters, this budget
- * only ever bounds the DETAIL fan-out, never list pagination: Finding 5
- * established there is no list pagination here at all (one request per
- * board, always), so there is no equivalent of SmartRecruiters' "a
- * zero-budget company still pays full list-pagination cost" gap to close —
- * every configured board's list is always fetched in full regardless of
- * remaining budget, which is also what lets `search()` still report an
- * accurate "not-found"/"empty"/"ok" `TokenOutcome` for a board whose detail
- * fetches were entirely cut by the budget (see `search()`).
+ * board — a per-board cap alone doesn't compose with a whole-`search()`
+ * worker deadline once enough boards are configured, which is why this
+ * budget is shared across all of them rather than applied per-board. This
+ * budget only ever bounds the DETAIL fan-out, never list pagination: Finding
+ * 5 established there is no list pagination here at all (one request per
+ * board, always) — every configured board's list is always fetched in full
+ * regardless of remaining budget, which is also what lets `search()` still
+ * report an accurate "not-found"/"empty"/"ok" `TokenOutcome` for a board
+ * whose detail fetches were entirely cut by the budget (see `search()`).
  *
  * 1,000 is comfortably above the real `rippling` board's own 328 distinct
  * jobs (the largest board measured during this adapter's development) while
@@ -256,10 +249,9 @@ export type RipplingConfig = {
    * configured board. See `DEFAULT_MAX_POSTINGS`'s doc comment. Must be a
    * finite number >= 0; anything else (unset, `NaN`, a negative value)
    * falls back to `DEFAULT_MAX_POSTINGS` rather than silently disabling the
-   * cap — same config-validation discipline as SmartRecruiters'
-   * `maxPostings` (see that file's constructor for the concrete failure
-   * this guards against: `candidates.length > NaN` is `false` for every
-   * possible length, which would otherwise disable the cap on a typo). */
+   * cap -- a plain `candidates.length > maxPostings` guard would otherwise
+   * disable the cap on a typo, since `candidates.length > NaN` is `false`
+   * for every possible length. */
   maxPostings?: number;
 };
 
@@ -324,10 +316,11 @@ export class RipplingSource implements JobSource {
     this.#fetchImpl = config.fetchImpl ?? fetch;
     this.#requestTimeoutMs = config.requestTimeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.#detailConcurrency = config.detailConcurrency ?? DEFAULT_DETAIL_CONCURRENCY;
-    // Same "??  only substitutes on null/undefined, not on nonsense" guard
-    // SmartRecruiters' constructor uses for its own maxPostings — see that
-    // file's doc comment (F5 fix) for the concrete NaN/negative failure
-    // this closes.
+    // "??" alone only substitutes on null/undefined, not on nonsense -- a
+    // plain `config.maxPostings ?? DEFAULT_MAX_POSTINGS` would let a caller
+    // pass NaN or a negative number straight through and silently disable
+    // the cap (see `maxPostings`'s own doc comment above for the concrete
+    // failure this guards against).
     this.#maxPostings =
       typeof config.maxPostings === "number" &&
       Number.isFinite(config.maxPostings) &&
@@ -344,8 +337,8 @@ export class RipplingSource implements JobSource {
     // -----------------------------------------------------------------
     // Phase A: fetch every configured board's list, ALWAYS — one request
     // per board, always issued regardless of the detail-fetch budget below
-    // (Finding 5: unlike SmartRecruiters, there is no list pagination cost
-    // to short-circuit here). This is also what lets a board whose detail
+    // (Finding 5: there is no list pagination cost to short-circuit here).
+    // This is also what lets a board whose detail
     // fetches get entirely cut by `#maxPostings` still be reported as a
     // real "ok" board with a real (pre-filter) posting count, rather than
     // silently looking identical to "not-found".
@@ -377,8 +370,8 @@ export class RipplingSource implements JobSource {
         // hundreds of requests per board (Finding 1's mandatory detail
         // fetch), proportionally far more surface for one board's own
         // hiccup than a single-request-per-board adapter like Greenhouse
-        // has, same reasoning SmartRecruiters' search() gives for its own
-        // broader per-company isolation.
+        // has, which is why a list-fetch failure here is isolated to this
+        // one board rather than aborting the whole search.
         const message = err instanceof Error ? err.message : String(err);
         tokenOutcomesByIndex[i] = {
           token: boardSlug,
@@ -435,10 +428,10 @@ export class RipplingSource implements JobSource {
     // across every board into one pool, apply the shared maxPostings
     // budget, then fan out detail fetches at bounded concurrency. A
     // truncated pool is reported as a single skip naming the cut, never as
-    // a silently short result — same principle as SmartRecruiters'
-    // maxPostings (see that file's DEFAULT_MAX_POSTINGS doc comment for why
-    // "truncated indistinguishable from complete" is this project's own
-    // recurring failure shape).
+    // a silently short result -- "truncated indistinguishable from
+    // complete" is this project's own recurring failure shape, which is
+    // exactly what `DEFAULT_MAX_POSTINGS`'s own doc comment above guards
+    // against.
     // -----------------------------------------------------------------
     type FlatCandidate = { boardIndex: number; boardSlug: string; candidate: ListCandidate };
     const flat: FlatCandidate[] = [];
@@ -518,12 +511,9 @@ export class RipplingSource implements JobSource {
    * error, a 404 on a posting that vanished between the list and detail
    * fetch, malformed JSON, a structurally invalid record) is caught here
    * and turned into a per-record result, so one bad posting can never take
-   * down the rest of a board's search — same discipline as
-   * SmartRecruiters' `#fetchAndNormalize` (see that file's doc comment for
-   * the two real bugs its own try/catch boundary was widened to close:
-   * this one is written with both already in mind, `externalId` declared
-   * before the try and assigned inside it with a guard so even a hostile
-   * `candidate` can't escape this function unhandled).
+   * down the rest of a board's search — `externalId` is declared before the
+   * try and assigned inside it with a guard so even a hostile `candidate`
+   * can't escape this function unhandled.
    */
   async #fetchAndNormalize(
     boardSlug: string,
@@ -679,11 +669,10 @@ function parseRetryAfter(header: string | null): number | undefined {
 }
 
 // ---------------------------------------------------------------------------
-// Bounded concurrency for the per-posting detail fan-out (Finding 1),
-// identical shape to SmartRecruiters' own `mapWithConcurrency` — kept as a
-// local copy rather than imported from smartrecruiters.ts, matching this
-// project's convention that each adapter is self-contained apart from the
-// shared `types.ts`/`html.ts`.
+// Bounded concurrency for the per-posting detail fan-out (Finding 1). Kept
+// local to this file rather than factored into a shared helper, matching
+// this project's convention that each adapter is self-contained apart from
+// the shared `types.ts`/`html.ts`.
 // ---------------------------------------------------------------------------
 
 async function mapWithConcurrency<T, R>(
@@ -772,13 +761,12 @@ function parseDetailShape(body: unknown, boardSlug: string, uuid: string): Rippl
 // List-level grouping — see Finding 1. A malformed/hostile row (a `null` in
 // the array, a non-string `uuid`) is simply skipped from grouping rather
 // than thrown: `parseListShape` only validates that the body IS an array,
-// never that its elements are well-formed, same discipline SmartRecruiters'
-// `parsePostingsPageShape` doc comment explains — a malformed row silently
+// never that its elements are well-formed. A malformed row silently
 // contributing nothing to `grouped` is acceptable here (unlike dropping a
-// row inside the per-record pipeline, which SmartRecruiters' comment warns
-// against) because a row with no usable `uuid` was never going to produce a
-// distinct, addressable job anyway; there's no `SkippedRecord` to lose since
-// nothing about this row was ever going to become one.
+// row inside the per-record pipeline, where a skip needs to be surfaced as
+// a `SkippedRecord`) because a row with no usable `uuid` was never going to
+// produce a distinct, addressable job anyway; there's no `SkippedRecord` to
+// lose since nothing about this row was ever going to become one.
 // ---------------------------------------------------------------------------
 
 function groupByUuid(rows: RipplingJobSummary[]): ListCandidate[] {
@@ -826,8 +814,10 @@ function candidateMatchesLocation(candidate: ListCandidate, location: string): b
 
 /** Returns `value` trimmed if it's a non-empty string, `undefined`
  * otherwise — including when `value` isn't a string at all. Optional
- * chaining alone only guards null/undefined, not a wrong runtime type; same
- * reasoning SmartRecruiters' `asTrimmedString` doc comment gives. */
+ * chaining alone only guards null/undefined, not a wrong runtime type: the
+ * raw response is read off an unvalidated cast (see `parseListShape`/
+ * `parseDetailShape`), so a malformed/non-conforming field isn't ruled out
+ * at the type level. */
 function asTrimmedString(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();

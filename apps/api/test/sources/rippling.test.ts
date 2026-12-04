@@ -459,6 +459,13 @@ describe("RipplingSource — payType and commitment mapping", () => {
 
   it("TEMP (temp/intern) maps to commitment undefined, not forced into full-time or contract", async () => {
     const result = await searchOne("82c13e8f-ae96-4c60-a872-c0ddf9eb0781");
+    // Both assertions below are toBeUndefined() checks, which would also
+    // pass (vacuously) if this posting were missing from `jobs` entirely
+    // (e.g. an enum-based-skip regression) -- `result.jobs[0]` would itself
+    // be `undefined`, and `undefined?.commitment` is `undefined` too. This
+    // explicit length check is what makes the test actually fail in that
+    // case, instead of silently passing for the wrong reason.
+    expect(result.jobs).toHaveLength(1);
     expect(result.jobs[0]?.commitment).toBeUndefined();
     expect(result.jobs[0]?.payType).toBeUndefined();
   });
