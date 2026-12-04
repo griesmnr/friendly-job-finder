@@ -1,29 +1,46 @@
 /**
  * Query-string redaction for anything that reaches a log.
  *
- * This exists because of one specific, easy-to-miss leak. A magic-link
- * token has to travel in a URL -- it arrives as a link someone clicks in an
- * email, so there is nowhere else to put it -- and Fastify's request
- * logging writes `req.url` verbatim, query string included. With default
- * logging, every single sign-in would therefore print a live, unspent
- * credential into stdout, which in any real deployment means a log
- * aggregator, a retained file, and anyone with read access to either. The
- * token is hashed in the database precisely so that storage reads are
- * worthless; leaving the raw value in the logs would hand back exactly what
- * the hashing was protecting.
+ * This exists because of one specific, easy-to-miss leak: a credential that
+ * has no choice but to travel in a URL, in a request Fastify logs by
+ * default. Fastify's request logging writes `req.url` verbatim, query
+ * string included, so without this every such request prints a live
+ * credential into stdout -- which in any real deployment means a log
+ * aggregator, a retained file, and anyone with read access to either.
+ *
+ * Today that credential is the OAuth AUTHORIZATION CODE on GET
+ * /auth/google/callback. It is short-lived and single-use, but while it
+ * lives it is redeemable: anyone holding it, together with this app's
+ * client id and secret, can exchange it for an access token and a
+ * long-lived refresh token for that user's mailbox. (It is also bound to a
+ * PKCE verifier that lives only in the user's cookie, so a logged code
+ * alone is not sufficient -- but "not sufficient on its own" is not a
+ * reason to print a credential.) The same reasoning previously applied to
+ * the emailed sign-in token this replaced.
  *
  * Applied as the `req` log serializer in buildApp(), so it covers request
  * logs, response logs and error logs for every route at once -- present and
  * future -- rather than relying on each new route to remember.
+ *
+ * NOTE what this does NOT cover: anything logged outside `req.url`. Keeping
+ * tokens out of error messages and log fields is a separate discipline
+ * enforced at the places that build them -- see describeOAuthError in
+ * src/integrations/google/oauth.ts, which extracts only the two standard
+ * OAuth error fields rather than echoing a request or response body.
  */
 
 /**
  * Parameter names whose values must never be logged.
  *
- * Matched case-insensitively. Kept deliberately broader than today's one
- * route: `token` is what /auth/verify uses, and the rest are the names a
- * future route is likely to reach for, so adding one of them later cannot
- * quietly reintroduce the leak.
+ * Matched case-insensitively. Kept deliberately broader than the routes
+ * that exist: `code` and `state` are what the OAuth callback carries, the
+ * rest are the names a future route is likely to reach for, so adding one
+ * of them later cannot quietly reintroduce the leak.
+ *
+ * `state` is included even though it is a CSRF nonce rather than a bearer
+ * credential. It is compared against an HttpOnly cookie, so knowing it
+ * grants nothing on its own -- but it is also of no diagnostic value in a
+ * log line, and redacting it costs nothing.
  */
 export const SENSITIVE_QUERY_PARAMS: readonly string[] = [
   "token",
@@ -31,7 +48,10 @@ export const SENSITIVE_QUERY_PARAMS: readonly string[] = [
   "refresh_token",
   "id_token",
   "code",
+  "code_verifier",
+  "state",
   "secret",
+  "client_secret",
   "password",
   "api_key",
   "apikey",

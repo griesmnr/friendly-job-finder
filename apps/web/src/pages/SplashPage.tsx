@@ -3,8 +3,7 @@ import { type ChangeEvent, type DragEvent, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { uploadResume } from "@/lib/api";
-import { Link } from "@/lib/router";
+import { googleSignInUrl, uploadResume } from "@/lib/api";
 
 type UploadState = "idle" | "uploading" | "success" | "error" | "too-large";
 
@@ -20,15 +19,76 @@ const cardVariants = {
 const MAX_RESUME_SIZE_BYTES = 10 * 1024 * 1024;
 
 /**
- * The logged-out splash/onboarding screen -- the first thing any visitor
- * sees. Two steps, matching the product vision: upload a resume, then
- * connect an email account (email connection is how application status --
- * rejections, interview requests, offers -- gets tracked later on).
+ * Messages for the `?error=` reason apps/api redirects back with when a
+ * sign-in does not finish. The keys are the SignInErrorReason union in
+ * apps/api/src/auth/config.ts -- a contract between the two apps.
+ *
+ * Only known reasons are rendered. An unrecognised value falls through to
+ * the generic message rather than being echoed onto the page: this value
+ * comes from the URL, so printing it would be putting caller-controlled
+ * text in front of the user (and the next person to add
+ * `dangerouslySetInnerHTML` nearby would make that an XSS).
+ */
+const SIGN_IN_ERROR_MESSAGES: Record<string, string> = {
+  sign_in_cancelled: "No problem — sign in with Google whenever you're ready.",
+  sign_in_expired: "That sign-in took too long and expired. Give it another go.",
+  email_unverified:
+    "Google hasn't verified that email address yet, so it can't be used to sign in. Verify it with Google, then try again.",
+  sign_in_failed: "Something went wrong signing you in. Mind trying again?",
+};
+
+const GENERIC_SIGN_IN_ERROR = SIGN_IN_ERROR_MESSAGES.sign_in_failed;
+
+/**
+ * Reads the sign-in error reason out of the current URL, once, at mount.
+ *
+ * Deliberately not reactive: this parameter only ever arrives via a
+ * full-page redirect from apps/api's OAuth callback, so there is no
+ * in-app navigation that could change it while the page is mounted.
+ */
+function readSignInError(): string | null {
+  const reason = new URLSearchParams(window.location.search).get("error");
+  if (reason === null || reason === "") {
+    return null;
+  }
+  return SIGN_IN_ERROR_MESSAGES[reason] ?? GENERIC_SIGN_IN_ERROR;
+}
+
+/**
+ * The logged-out splash screen -- the first thing any visitor sees, and now
+ * the ONLY way into the app.
+ *
+ * It used to offer two steps, "upload your resume" then "connect your
+ * email", the second of which pointed at a placeholder page. Both of those
+ * are gone as a pair of equal CTAs: signing in with Google IS connecting
+ * the email account (one consent screen covers identity and Gmail read
+ * access), so there is exactly one primary action here.
+ *
+ * WHY THE RESUME UPLOAD STAYS, AND STAYS PRE-AUTH. The ticket left this as
+ * a judgment call, so: it stays, demoted from "Step 1 of 2" to an
+ * explicitly optional extra, because
+ *
+ *  * moving it behind sign-in would mean building new post-auth UI for it,
+ *    and the only post-auth page is the dashboard, which this ticket is
+ *    explicitly not allowed to change;
+ *  * it would not become any more useful there either -- POST
+ *    /onboarding/resume is still a stub that persists nothing, so there is
+ *    nothing yet to attach to a user account;
+ *  * and a low-commitment thing a visitor can do before handing over
+ *    mailbox access is worth keeping on a page whose job is to earn that
+ *    trust.
+ *
+ * It is no longer presented as a step on the way in, though, so the page
+ * does not read as "do these two things" when only one of them signs you
+ * in. The follow-up that belongs in a future ticket: once sign-in is real,
+ * move the upload to just after it and actually store the file against the
+ * user.
  */
 export default function SplashPage() {
   const [uploadState, setUploadState] = useState<UploadState>("idle");
   const [fileName, setFileName] = useState<string | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
+  const [signInError] = useState<string | null>(readSignInError);
 
   // Shared by both the click-to-browse path (handleFileChange, via the
   // hidden <input>) and the drag-and-drop path (handleDrop) so the
@@ -112,10 +172,26 @@ export default function SplashPage() {
           Hi — I'm here to help you find a job.
         </h1>
         <p className="mt-4 text-lg text-muted-foreground">
-          Tell me a bit about what you're looking for and I'll help you keep track of every
-          application, from first click to final offer. Just two quick things to get started.
+          I'll keep track of every application for you, from first click to final offer — reading
+          the replies as they land so you never have to log anything by hand.
         </p>
       </motion.div>
+
+      {/*
+        An <output>, not a <p role="status">: output's implicit ARIA role
+        IS "status", so assistive tech announces it politely without the
+        explicit role attribute (and Biome's a11y/useSemanticElements rule
+        asks for exactly this). Rendered only when there is something to
+        say, so it is never an empty announced region.
+      */}
+      {signInError !== null && (
+        <output
+          data-testid="sign-in-error"
+          className="block max-w-md rounded-md border border-border bg-muted px-4 py-3 text-center text-sm"
+        >
+          {signInError}
+        </output>
+      )}
 
       <motion.div
         initial="hidden"
@@ -124,16 +200,50 @@ export default function SplashPage() {
           hidden: {},
           visible: { transition: { staggerChildren: 0.15, delayChildren: 0.35 } },
         }}
-        className="grid w-full max-w-3xl gap-6 sm:grid-cols-2"
+        className="flex w-full max-w-xl flex-col gap-6"
       >
         <motion.div variants={cardVariants} transition={{ duration: 0.4 }}>
           <Card className="flex h-full flex-col">
             <CardHeader>
-              <span className="text-sm font-semibold text-primary">Step 1</span>
+              <CardTitle>Sign in with Google</CardTitle>
+              <CardDescription>
+                One step: signing in with your Google account is also what lets me watch for
+                rejections, interview requests and offers in your Gmail. I only ever read — never
+                send, never delete — and you can disconnect whenever you like.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="mt-auto">
+              <motion.div
+                whileHover={{ scale: 1.03 }}
+                whileTap={{ scale: 0.97 }}
+                className="inline-block"
+              >
+                {/*
+                  A plain <a>, NOT the client-side <Link>: this has to be a
+                  real top-level navigation that leaves this origin for
+                  accounts.google.com, via apps/api's redirect. Link would
+                  intercept the click and try to route it inside the SPA,
+                  which would do nothing at all.
+                */}
+                <Button asChild size="lg" data-testid="google-sign-in-cta">
+                  <a href={googleSignInUrl()}>Sign in with Google</a>
+                </Button>
+              </motion.div>
+              <p className="mt-3 text-xs text-muted-foreground">
+                Read-only Gmail access. No posting, no sending, no deleting.
+              </p>
+            </CardContent>
+          </Card>
+        </motion.div>
+
+        <motion.div variants={cardVariants} transition={{ duration: 0.4 }}>
+          <Card className="flex h-full flex-col">
+            <CardHeader>
+              <span className="text-sm font-semibold text-muted-foreground">Optional</span>
               <CardTitle>Upload your resume</CardTitle>
               <CardDescription>
-                Drop in your resume so I know your background and can start matching you with roles
-                worth your time.
+                Want me to know your background before you sign in? Drop your resume here and I'll
+                use it to match you with roles worth your time.
               </CardDescription>
             </CardHeader>
             <CardContent className="mt-auto">
@@ -172,30 +282,6 @@ export default function SplashPage() {
                 {uploadState === "too-large" &&
                   `${fileName} is over 10MB — try a smaller file, or a plain-text export of it.`}
               </p>
-            </CardContent>
-          </Card>
-        </motion.div>
-
-        <motion.div variants={cardVariants} transition={{ duration: 0.4 }}>
-          <Card className="flex h-full flex-col">
-            <CardHeader>
-              <span className="text-sm font-semibold text-primary">Step 2</span>
-              <CardTitle>Connect your email</CardTitle>
-              <CardDescription>
-                This is how I follow your applications after you hit submit — rejections, interview
-                requests, and offers all show up here automatically, no manual logging.
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="mt-auto">
-              <motion.div
-                whileHover={{ scale: 1.03 }}
-                whileTap={{ scale: 0.97 }}
-                className="inline-block"
-              >
-                <Button asChild size="lg" data-testid="connect-email-cta">
-                  <Link to="/connect-email">Connect your email</Link>
-                </Button>
-              </motion.div>
             </CardContent>
           </Card>
         </motion.div>

@@ -1,10 +1,25 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { randomBytes } from "node:crypto";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildApp } from "../src/app.js";
-import { MAGIC_LINK_RATE_LIMIT_MAX, SESSION_COOKIE_NAME } from "../src/auth/config.js";
+import {
+  OAUTH_STATE_COOKIE_NAME,
+  OAUTH_VERIFIER_COOKIE_NAME,
+  SESSION_COOKIE_NAME,
+} from "../src/auth/config.js";
 import { hashToken } from "../src/auth/tokens.js";
+import { SECRET_ENCRYPTION_KEY_ENV, openSecret } from "../src/crypto/secrets.js";
 import { closePool, getPool } from "../src/db/client.js";
-import { createMagicLinkToken, createSession, findUserByEmail } from "../src/db/queries.js";
-import type { EmailMessage, EmailSender } from "../src/email/sender.js";
+import { createSession, createUser, findUserByEmail } from "../src/db/queries.js";
+import { GMAIL_READONLY_SCOPE, GOOGLE_AUTH_ENDPOINT } from "../src/integrations/google/config.js";
+import {
+  ALL_SCOPES_GRANTED,
+  TEST_CLIENT_ID,
+  TEST_CLIENT_SECRET,
+  makeIdToken,
+  oauthErrorResponse,
+  stubGoogle,
+  tokenResponseBody,
+} from "./helpers/google.js";
 
 // --------------------------------------------------------------------------
 // Runs against a REAL Postgres, migrated with apps/api's migrate:up -- same
@@ -12,11 +27,17 @@ import type { EmailMessage, EmailSender } from "../src/email/sender.js";
 // worth testing is that the schema, the queries and the routes agree with
 // each other). See that file for the setup steps if these fail to connect.
 //
-// Email is NEVER sent for real here: every test either injects a fake
-// EmailSender or deliberately leaves the provider environment empty to
-// exercise the not-configured path. The global fetch is never reached, and
-// test/email-sender.test.ts covers the provider HTTP calls themselves with
-// fetch stubbed.
+// NOTHING here talks to Google. Every test either stubs the global fetch
+// (see ./helpers/google.ts, which answers only Google's token and revoke
+// endpoints and records what was sent) or deliberately leaves the Google
+// environment empty to exercise the not-configured path.
+//
+// WHAT THIS SUITE CANNOT PROVE, stated up front: there is no Google Cloud
+// OAuth client for this app yet, so no test here exercises a real consent
+// screen, a real authorization code, or the redirect-URI match in the
+// console. These tests pin this app's behaviour against the documented
+// protocol (RFC 6749/7636, OpenID Connect Core 1.0); the end-to-end
+// sign-in is blocked on the credential.
 // --------------------------------------------------------------------------
 
 // Lazily-built pool (src/db/client.ts), asked for once here. Same note as
@@ -26,49 +47,27 @@ const pool = getPool();
 
 /**
  * Environment variables these tests own. Each test starts with all of them
- * UNSET: that is both the honest default for a fresh dev machine and what
- * makes the "email is not configured" test meaningful.
+ * UNSET: that is both the honest default for a machine on which Nicole has
+ * not yet created the Google Cloud client, and what makes the
+ * "not configured" tests meaningful.
  */
 const OWNED_ENV_KEYS = [
-  "SENDGRID_API_KEY",
-  "RESEND_API_KEY",
-  "MAGIC_LINK_FROM_EMAIL",
+  "GOOGLE_CLIENT_ID",
+  "GOOGLE_CLIENT_SECRET",
+  "GOOGLE_OAUTH_REDIRECT_URI",
+  SECRET_ENCRYPTION_KEY_ENV,
   "WEB_APP_BASE_URL",
 ] as const;
 
 let savedEnv: Partial<Record<(typeof OWNED_ENV_KEYS)[number], string | undefined>> = {};
 
-interface FakeSender extends EmailSender {
-  sent: EmailMessage[];
-}
+const TEST_ENCRYPTION_KEY = randomBytes(32).toString("base64");
 
-function fakeSender(): FakeSender {
-  const sent: EmailMessage[] = [];
-  return {
-    provider: "resend",
-    sent,
-    async send(message: EmailMessage): Promise<void> {
-      sent.push(message);
-    },
-  };
-}
-
-function failingSender(): EmailSender {
-  return {
-    provider: "sendgrid",
-    async send(): Promise<void> {
-      throw new Error("provider exploded");
-    },
-  };
-}
-
-/** Pulls the token back out of the link the user would have clicked. */
-function tokenFromEmail(message: EmailMessage): string {
-  const match = message.text.match(/[?&]token=([^\s&]+)/);
-  if (match === null) {
-    throw new Error(`no token in the sign-in email:\n${message.text}`);
-  }
-  return decodeURIComponent(match[1]);
+/** Sets everything the sign-in routes need. Tests that want a failure skip it. */
+function configureGoogle(): void {
+  process.env.GOOGLE_CLIENT_ID = TEST_CLIENT_ID;
+  process.env.GOOGLE_CLIENT_SECRET = TEST_CLIENT_SECRET;
+  process.env[SECRET_ENCRYPTION_KEY_ENV] = TEST_ENCRYPTION_KEY;
 }
 
 function setCookieHeader(headers: Record<string, unknown>): string | undefined {
@@ -77,67 +76,105 @@ function setCookieHeader(headers: Record<string, unknown>): string | undefined {
   return Array.isArray(raw) ? raw.join("\n") : String(raw);
 }
 
-/** Reads the session token out of a Set-Cookie header. */
-function sessionTokenFromHeaders(headers: Record<string, unknown>): string {
+/** Reads one cookie's value out of a Set-Cookie header. */
+function cookieValue(headers: Record<string, unknown>, name: string): string | undefined {
   const header = setCookieHeader(headers);
-  if (header === undefined) {
-    throw new Error("no Set-Cookie header on the response");
-  }
-  const match = header.match(new RegExp(`${SESSION_COOKIE_NAME}=([^;\\s]+)`));
-  if (match === null) {
-    throw new Error(`no ${SESSION_COOKIE_NAME} cookie in: ${header}`);
-  }
-  return decodeURIComponent(match[1]);
+  if (header === undefined) return undefined;
+  const match = header.match(new RegExp(`${name}=([^;\\s]*)`));
+  return match === null ? undefined : decodeURIComponent(match[1]);
 }
 
-/** Requests a link and returns the raw token that was emailed. */
-async function requestMagicLink(
+function sessionTokenFromHeaders(headers: Record<string, unknown>): string {
+  const token = cookieValue(headers, SESSION_COOKIE_NAME);
+  if (token === undefined || token === "") {
+    throw new Error(`no ${SESSION_COOKIE_NAME} cookie in: ${setCookieHeader(headers)}`);
+  }
+  return token;
+}
+
+interface SignInAttempt {
+  state: string;
+  verifier: string;
+  cookies: Record<string, string>;
+  authorizationUrl: string;
+}
+
+/** Runs GET /auth/google and captures what the browser would now be holding. */
+async function startSignIn(app: ReturnType<typeof buildApp>): Promise<SignInAttempt> {
+  const response = await app.inject({ method: "GET", url: "/auth/google" });
+  expect(response.statusCode, response.body).toBe(302);
+
+  const state = cookieValue(response.headers, OAUTH_STATE_COOKIE_NAME);
+  const verifier = cookieValue(response.headers, OAUTH_VERIFIER_COOKIE_NAME);
+  if (state === undefined || verifier === undefined) {
+    throw new Error(`sign-in did not set both cookies: ${setCookieHeader(response.headers)}`);
+  }
+
+  return {
+    state,
+    verifier,
+    cookies: {
+      [OAUTH_STATE_COOKIE_NAME]: state,
+      [OAUTH_VERIFIER_COOKIE_NAME]: verifier,
+    },
+    authorizationUrl: String(response.headers.location),
+  };
+}
+
+/** Plays Google's redirect back to the callback. */
+async function completeCallback(
   app: ReturnType<typeof buildApp>,
-  sender: FakeSender,
-  email: string,
-): Promise<string> {
-  const response = await app.inject({
-    method: "POST",
-    url: "/auth/magic-link",
-    payload: { email },
-  });
-  expect(response.statusCode).toBe(202);
-  return tokenFromEmail(sender.sent[sender.sent.length - 1]);
-}
+  attempt: SignInAttempt,
+  overrides: { code?: string; state?: string; error?: string } = {},
+) {
+  const query = new URLSearchParams();
+  if (overrides.error !== undefined) {
+    query.set("error", overrides.error);
+  } else {
+    query.set("code", overrides.code ?? "4/test-authorization-code");
+  }
+  query.set("state", overrides.state ?? attempt.state);
 
-/**
- * Submits the confirmation form the way a browser would: an
- * application/x-www-form-urlencoded POST with the token in a hidden field.
- * This -- not the GET -- is what actually spends the token.
- */
-async function confirmSignIn(app: ReturnType<typeof buildApp>, token: string) {
   return app.inject({
-    method: "POST",
-    url: "/auth/verify",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
-    payload: `token=${encodeURIComponent(token)}`,
+    method: "GET",
+    url: `/auth/google/callback?${query.toString()}`,
+    cookies: attempt.cookies,
   });
 }
 
-/** Whether the token is still unspent, read straight from the table. */
-async function tokenIsUnspent(token: string): Promise<boolean> {
-  const rows = await pool.query<{ consumed_at: Date | null }>(
-    "SELECT consumed_at FROM magic_link_tokens WHERE token_hash = $1",
-    [hashToken(token)],
-  );
-  return rows.rows.length === 1 && rows.rows[0].consumed_at === null;
+/** The whole flow: returns the session cookie value a browser would now hold. */
+async function signInWithGoogle(app: ReturnType<typeof buildApp>): Promise<string> {
+  const attempt = await startSignIn(app);
+  const response = await completeCallback(app, attempt);
+  expect(response.statusCode, response.body).toBe(302);
+  expect(response.headers.location).toBe("http://localhost:5173/dashboard");
+  return sessionTokenFromHeaders(response.headers);
+}
+
+interface TokenRow {
+  user_id: string;
+  google_subject: string;
+  access_token_encrypted: string;
+  refresh_token_encrypted: string | null;
+  access_token_expires_at: Date | null;
+  scope: string;
+}
+
+async function tokenRows(): Promise<TokenRow[]> {
+  const result = await pool.query<TokenRow>("SELECT * FROM google_oauth_tokens");
+  return result.rows;
 }
 
 beforeAll(async () => {
   try {
-    await pool.query("SELECT 1 FROM magic_link_tokens LIMIT 0");
+    await pool.query("SELECT 1 FROM google_oauth_tokens LIMIT 0");
     await pool.query("SELECT 1 FROM sessions LIMIT 0");
   } catch (err) {
     const host = process.env.POSTGRES_HOST ?? "localhost";
     const port = process.env.POSTGRES_PORT ?? "5432";
     const db = process.env.POSTGRES_DB ?? "(POSTGRES_DB unset)";
     throw new Error(
-      `auth.test.ts needs a real, migrated Postgres (magic_link_tokens and sessions tables). Checked ${host}:${port}/${db} and got: ${(err as Error).message}. Fix: run "pnpm --filter @friendly-job-finder/api migrate:up" against it -- see test/db.test.ts's header.`,
+      `auth.test.ts needs a real, migrated Postgres (google_oauth_tokens and sessions tables). Checked ${host}:${port}/${db} and got: ${(err as Error).message}. Fix: run "pnpm --filter @friendly-job-finder/api migrate:up" against it -- see test/db.test.ts's header.`,
     );
   }
 });
@@ -149,11 +186,12 @@ beforeEach(async () => {
     delete process.env[key];
   }
   await pool.query(
-    "TRUNCATE users, applications, status_events, magic_link_tokens, sessions RESTART IDENTITY CASCADE",
+    "TRUNCATE users, applications, status_events, google_oauth_tokens, sessions RESTART IDENTITY CASCADE",
   );
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   for (const key of OWNED_ENV_KEYS) {
     const value = savedEnv[key];
     if (value === undefined) {
@@ -168,694 +206,680 @@ afterAll(async () => {
   await closePool();
 });
 
-describe("POST /auth/magic-link", () => {
-  it("creates the user, stores only a hash of the token, and emails a link built from WEB_APP_BASE_URL", async () => {
-    const sender = fakeSender();
-    const app = buildApp({ logger: false, emailSender: sender });
-
-    const response = await app.inject({
-      method: "POST",
-      url: "/auth/magic-link",
-      payload: { email: "nicole@example.com" },
-    });
-
-    expect(response.statusCode).toBe(202);
-    expect(response.json()).toEqual({ status: "sent" });
-
-    const user = await findUserByEmail("nicole@example.com");
-    expect(user).not.toBeNull();
-
-    // Exactly one email, to that address, pointing at the WEB app's origin
-    // (.env.example's documented default when WEB_APP_BASE_URL is unset)
-    // through the /api proxy prefix -- not at the API's own origin.
-    expect(sender.sent).toHaveLength(1);
-    expect(sender.sent[0].to).toBe("nicole@example.com");
-    const rawToken = tokenFromEmail(sender.sent[0]);
-    expect(sender.sent[0].text).toContain(
-      `http://localhost:5173/api/auth/verify?token=${rawToken}`,
-    );
-    expect(sender.sent[0].html).toContain("http://localhost:5173/api/auth/verify?token=");
-
-    // One token row, holding the SHA-256 digest and not the token.
-    const rows = await pool.query("SELECT * FROM magic_link_tokens");
-    expect(rows.rows).toHaveLength(1);
-    const row = rows.rows[0] as {
-      user_id: string;
-      token_hash: string;
-      expires_at: Date;
-      consumed_at: Date | null;
-    };
-    expect(row.user_id).toBe(user?.id);
-    expect(row.token_hash).toBe(hashToken(rawToken));
-    expect(row.token_hash).toMatch(/^[0-9a-f]{64}$/);
-    expect(row.token_hash).not.toBe(rawToken);
-    expect(row.consumed_at).toBeNull();
-
-    // Nothing anywhere in the row contains the raw token -- not just the
-    // hash column. This is the acceptance criterion stated directly.
-    expect(JSON.stringify(rows.rows)).not.toContain(rawToken);
-
-    // Expiry is in the future and inside the documented 20-minute window.
-    const ttlMs = row.expires_at.getTime() - Date.now();
-    expect(ttlMs).toBeGreaterThan(18 * 60 * 1000);
-    expect(ttlMs).toBeLessThanOrEqual(20 * 60 * 1000);
-  });
-
-  it("treats the address case-insensitively instead of creating a second account", async () => {
-    const sender = fakeSender();
-    const app = buildApp({ logger: false, emailSender: sender });
-
-    const first = await app.inject({
-      method: "POST",
-      url: "/auth/magic-link",
-      payload: { email: "Nicole@Example.com" },
-    });
-    const second = await app.inject({
-      method: "POST",
-      url: "/auth/magic-link",
-      payload: { email: "nicole@example.com" },
-    });
-
-    // The second request must not blow up on users.email's unique
-    // constraint -- the sign-in path is the second insert path into users,
-    // so it has to normalise the way createUser does.
-    expect(first.statusCode).toBe(202);
-    expect(second.statusCode).toBe(202);
-
-    const users = await pool.query("SELECT id, email FROM users");
-    expect(users.rows).toHaveLength(1);
-    expect((users.rows[0] as { email: string }).email).toBe("nicole@example.com");
-    // Mail goes to the normalised address.
-    expect(sender.sent.map((message) => message.to)).toEqual([
-      "nicole@example.com",
-      "nicole@example.com",
-    ]);
-  });
-
-  it("rejects a malformed address with 400 and creates no user", async () => {
-    const sender = fakeSender();
-    const app = buildApp({ logger: false, emailSender: sender });
-
-    for (const email of ["not-an-email", "two@@at.com", "no@domain", "spaced out@example.com"]) {
-      const response = await app.inject({
-        method: "POST",
-        url: "/auth/magic-link",
-        payload: { email },
-      });
-      expect(response.statusCode, email).toBe(400);
-    }
-
-    expect(sender.sent).toHaveLength(0);
-    const users = await pool.query("SELECT id FROM users");
-    expect(users.rows).toHaveLength(0);
-  });
-
-  it("rejects a body with no email, or the wrong type of email, with 400", async () => {
-    const app = buildApp({ logger: false, emailSender: fakeSender() });
-
-    for (const payload of [
-      {},
-      { email: null },
-      { email: 42 },
-      { email: {} },
-      { email: ["a@b.com", "c@d.com"] },
-    ]) {
-      const response = await app.inject({
-        method: "POST",
-        url: "/auth/magic-link",
-        payload,
-      });
-      expect(response.statusCode, JSON.stringify(payload)).toBe(400);
-    }
-
-    expect((await pool.query("SELECT id FROM users")).rows).toHaveLength(0);
-  });
-
-  it("accepts a one-element array as the address it coerces to, and nothing stranger", async () => {
-    // Documenting a real framework behaviour rather than pretending it
-    // isn't there: Fastify's Ajv defaults to coerceTypes: 'array', so
-    // {"email": ["a@b.com"]} arrives at the handler as the string
-    // "a@b.com". That is harmless -- it still has to pass the address check
-    // and the link still goes to that address -- but it is worth a test so
-    // the behaviour is noticed if the default ever changes.
-    const sender = fakeSender();
-    const app = buildApp({ logger: false, emailSender: sender });
-
-    const response = await app.inject({
-      method: "POST",
-      url: "/auth/magic-link",
-      payload: { email: ["nicole@example.com"] },
-    });
-
-    expect(response.statusCode).toBe(202);
-    expect(sender.sent[0].to).toBe("nicole@example.com");
-  });
-
-  it("drops an unexpected body field instead of letting it reach the handler", async () => {
-    // additionalProperties: false plus Fastify's default removeAdditional
-    // STRIPS unknown fields rather than 400ing on them (see the schema's
-    // comment in src/auth/routes.ts). The guarantee being pinned here is
-    // that the extra field cannot influence anything -- in particular that
-    // a client cannot smuggle in a user id and have a link minted for
-    // someone else's account.
-    const sender = fakeSender();
-    const app = buildApp({ logger: false, emailSender: sender });
-    const other = await pool.query<{ id: string }>(
-      "INSERT INTO users (email) VALUES ('victim@example.com') RETURNING id",
-    );
-
-    const response = await app.inject({
-      method: "POST",
-      url: "/auth/magic-link",
-      payload: { email: "attacker@example.com", userId: other.rows[0].id },
-    });
-
-    expect(response.statusCode).toBe(202);
-    expect(sender.sent).toHaveLength(1);
-    expect(sender.sent[0].to).toBe("attacker@example.com");
-    const attacker = await findUserByEmail("attacker@example.com");
-    const tokens = await pool.query<{ user_id: string }>("SELECT user_id FROM magic_link_tokens");
-    expect(tokens.rows).toHaveLength(1);
-    expect(tokens.rows[0].user_id).toBe(attacker?.id);
-    expect(tokens.rows[0].user_id).not.toBe(other.rows[0].id);
-  });
-
-  it("invalidates an earlier outstanding link when a new one is requested", async () => {
-    const sender = fakeSender();
-    const app = buildApp({ logger: false, emailSender: sender });
-
-    const firstToken = await requestMagicLink(app, sender, "nicole@example.com");
-    const secondToken = await requestMagicLink(app, sender, "nicole@example.com");
-    expect(secondToken).not.toBe(firstToken);
-
-    // The stale link fails at both steps: its confirmation page is not even
-    // offered, and submitting it anyway is refused.
-    const stalePage = await app.inject({
-      method: "GET",
-      url: `/auth/verify?token=${encodeURIComponent(firstToken)}`,
-    });
-    expect(stalePage.statusCode).toBe(302);
-    expect(stalePage.headers.location).toBe("http://localhost:5173/?error=invalid_link");
-    expect(setCookieHeader(stalePage.headers)).toBeUndefined();
-
-    const staleConfirm = await confirmSignIn(app, firstToken);
-    expect(staleConfirm.statusCode).toBe(303);
-    expect(staleConfirm.headers.location).toBe("http://localhost:5173/?error=invalid_link");
-    expect(setCookieHeader(staleConfirm.headers)).toBeUndefined();
-
-    const fresh = await confirmSignIn(app, secondToken);
-    expect(fresh.statusCode).toBe(303);
-    expect(fresh.headers.location).toBe("http://localhost:5173/dashboard");
-  });
-
-  it("fails lazily and clearly when neither SENDGRID_API_KEY nor RESEND_API_KEY is set, without taking the server down", async () => {
-    // No emailSender injected, so the route goes through the real, lazy
-    // resolveEmailSender(). Both provider keys are unset (see beforeEach).
+describe("GET /auth/google", () => {
+  it("redirects to Google's consent screen asking for identity and Gmail together", async () => {
+    configureGoogle();
     const app = buildApp({ logger: false });
 
-    // buildApp() itself must not have thrown, and unrelated routes must
-    // still work -- the whole point of the lazy contract.
-    const healthBefore = await app.inject({ method: "GET", url: "/health" });
-    expect(healthBefore.statusCode).toBe(200);
+    const response = await app.inject({ method: "GET", url: "/auth/google" });
 
-    const response = await app.inject({
-      method: "POST",
-      url: "/auth/magic-link",
-      payload: { email: "nicole@example.com" },
-    });
-
-    expect(response.statusCode).toBe(500);
-    const body = response.json() as { error: string; message: string };
-    expect(body.error).toBe("email_not_configured");
-    // The message has to actually say what to set, naming both keys.
-    expect(body.message).toContain("SENDGRID_API_KEY");
-    expect(body.message).toContain("RESEND_API_KEY");
-
-    // The server is still up and serving afterwards.
-    const healthAfter = await app.inject({ method: "GET", url: "/health" });
-    expect(healthAfter.statusCode).toBe(200);
-
-    // Nothing was written: no user row for an address we cannot mail, and
-    // no token row either.
-    expect((await pool.query("SELECT id FROM users")).rows).toHaveLength(0);
-    expect((await pool.query("SELECT id FROM magic_link_tokens")).rows).toHaveLength(0);
-  });
-
-  it("fails lazily and clearly when a provider key is set but MAGIC_LINK_FROM_EMAIL is not", async () => {
-    process.env.RESEND_API_KEY = "re_test_key";
-    const app = buildApp({ logger: false });
-
-    const response = await app.inject({
-      method: "POST",
-      url: "/auth/magic-link",
-      payload: { email: "nicole@example.com" },
-    });
-
-    expect(response.statusCode).toBe(500);
-    const body = response.json() as { error: string; message: string };
-    expect(body.error).toBe("email_not_configured");
-    expect(body.message).toContain("MAGIC_LINK_FROM_EMAIL");
-    expect((await pool.query("SELECT id FROM users")).rows).toHaveLength(0);
-  });
-
-  it("answers 502 when the provider rejects the send", async () => {
-    const app = buildApp({ logger: false, emailSender: failingSender() });
-
-    const response = await app.inject({
-      method: "POST",
-      url: "/auth/magic-link",
-      payload: { email: "nicole@example.com" },
-    });
-
-    expect(response.statusCode).toBe(502);
-    expect((response.json() as { error: string }).error).toBe("email_send_failed");
-  });
-});
-
-describe("POST /auth/magic-link rate limiting", () => {
-  /**
-   * Fires one request too many from a single simulated source IP and
-   * returns both the responses and the sender's log, so each test below
-   * can assert on whichever part it cares about.
-   */
-  async function hammer(
-    app: ReturnType<typeof buildApp>,
-    sender: FakeSender,
-    remoteAddress: string,
-    count: number,
-  ) {
-    const responses = [];
-    for (let i = 0; i < count; i++) {
-      responses.push(
-        await app.inject({
-          method: "POST",
-          url: "/auth/magic-link",
-          remoteAddress,
-          payload: { email: "nicole@example.com" },
-        }),
-      );
-    }
-    return { responses, sentCount: sender.sent.length };
-  }
-
-  it("rate-limits rapid repeated requests from the same source instead of emailing every one of them", async () => {
-    const sender = fakeSender();
-    const app = buildApp({ logger: false, emailSender: sender });
-
-    // One more than the configured max, all from the same simulated IP and
-    // in quick succession -- exactly the "automated client hammering the
-    // route" scenario the limiter exists for.
-    const { responses, sentCount } = await hammer(
-      app,
-      sender,
-      "203.0.113.5",
-      MAGIC_LINK_RATE_LIMIT_MAX + 1,
+    expect(response.statusCode).toBe(302);
+    const location = new URL(String(response.headers.location));
+    expect(`${location.origin}${location.pathname}`).toBe(GOOGLE_AUTH_ENDPOINT);
+    expect(location.searchParams.get("scope")).toBe(ALL_SCOPES_GRANTED);
+    expect(location.searchParams.get("client_id")).toBe(TEST_CLIENT_ID);
+    expect(location.searchParams.get("redirect_uri")).toBe(
+      "http://localhost:5173/api/auth/google/callback",
     );
-
-    const allowed = responses.filter((response) => response.statusCode === 202);
-    const limited = responses.filter((response) => response.statusCode === 429);
-    expect(allowed).toHaveLength(MAGIC_LINK_RATE_LIMIT_MAX);
-    expect(limited).toHaveLength(1);
-
-    // The request that got a 429 never reached the handler: no corresponding
-    // (mocked) email went out for it. A real, unmocked send would have cost
-    // real provider quota -- this is the property the ticket exists for.
-    expect(sentCount).toBe(MAGIC_LINK_RATE_LIMIT_MAX);
-
-    // The 429 body says only "too many requests" -- nothing about IP,
-    // email, or whether an account exists, and no more than the normal 202
-    // already reveals (which is nothing).
-    const limitedBody = limited[0].json() as { error: string; message: string };
-    expect(limitedBody.error).toBe("rate_limited");
-    expect(limitedBody.message).not.toMatch(/exist|account|registered|ip address/i);
-    expect(JSON.stringify(limitedBody)).not.toContain("nicole@example.com");
-    expect(JSON.stringify(limitedBody)).not.toContain("203.0.113.5");
-  });
-
-  it("leaves normal usage -- a few requests under the limit -- unaffected", async () => {
-    const sender = fakeSender();
-    const app = buildApp({ logger: false, emailSender: sender });
-
-    // Comfortably below the limit: one deliberate request plus a couple of
-    // spaced-out retries, the way a real user actually behaves.
-    const under = Math.min(3, MAGIC_LINK_RATE_LIMIT_MAX - 1);
-    const { responses, sentCount } = await hammer(app, sender, "198.51.100.9", under);
-
-    expect(responses.every((response) => response.statusCode === 202)).toBe(true);
-    expect(sentCount).toBe(under);
-  });
-
-  it("tracks the limit per source IP, so one exhausted client does not block another", async () => {
-    const sender = fakeSender();
-    const app = buildApp({ logger: false, emailSender: sender });
-
-    const attacker = await hammer(app, sender, "203.0.113.77", MAGIC_LINK_RATE_LIMIT_MAX + 1);
-    expect(attacker.responses.at(-1)?.statusCode).toBe(429);
-
-    // A different source, right after, is unaffected by the first one's
-    // exhausted bucket.
-    const legitimate = await app.inject({
-      method: "POST",
-      url: "/auth/magic-link",
-      remoteAddress: "198.51.100.42",
-      payload: { email: "someoneelse@example.com" },
-    });
-    expect(legitimate.statusCode).toBe(202);
-  });
-
-  it("leaves other routes alone -- the limiter is scoped to this route, not global", async () => {
-    // @fastify/rate-limit is registered app-wide with `global: false` (see
-    // src/app.ts) so that it does nothing unless a route opts in via
-    // `config.rateLimit`, which only POST /auth/magic-link does today.
-    // Nothing protects that scoping from regressing -- a future change to
-    // `global: true`, or a global `max`/`timeWindow` added to the plugin's
-    // own registration options, would silently start throttling every
-    // OTHER route registered inside the same app.register(async (instance)
-    // => {...}) wrapper as /auth/magic-link (see app.ts) -- i.e. the rest
-    // of this file's routes: /auth/session, /auth/sign-out, /auth/verify.
-    // It would NOT reach /health, /applications, or /onboarding/resume,
-    // which sit directly on the root app, registered before that wrapper
-    // ever boots, and so are structurally unreachable by the plugin's
-    // onRoute hook regardless of its config (the exact avvio-ordering trap
-    // documented at the registerApplicationRoutes(app) call site).
-    //
-    // GET /auth/session is picked deliberately: it IS inside that wrapper
-    // (so this test actually exercises the plugin's global reach, unlike
-    // asserting on a root route, which would pass unconditionally) and it
-    // needs no setup to call repeatedly -- an unauthenticated request just
-    // answers 401 every time.
-    const app = buildApp({ logger: false, emailSender: fakeSender() });
-
-    const responses = [];
-    for (let i = 0; i < MAGIC_LINK_RATE_LIMIT_MAX + 5; i++) {
-      responses.push(
-        await app.inject({
-          method: "GET",
-          url: "/auth/session",
-          remoteAddress: "203.0.113.200",
-        }),
-      );
-    }
-
-    expect(responses.every((response) => response.statusCode === 401)).toBe(true);
-    expect(responses.some((response) => response.statusCode === 429)).toBe(false);
-  });
-});
-
-describe("GET /auth/verify (confirmation page)", () => {
-  it("does NOT consume the token -- an automated prefetch of the link leaves it usable", async () => {
-    // The scenario this exists for: Microsoft Defender Safe Links, Google's
-    // link scanner and most mail security gateways fetch every URL in a
-    // message before the recipient touches it. If that GET spent the token,
-    // sign-in would be broken for everyone on a managed mail tenant.
-    const sender = fakeSender();
-    const app = buildApp({ logger: false, emailSender: sender });
-    const token = await requestMagicLink(app, sender, "nicole@example.com");
-
-    // Several GETs, as a scanner and then the user's own browser would do.
-    for (let i = 0; i < 3; i++) {
-      const page = await app.inject({
-        method: "GET",
-        url: `/auth/verify?token=${encodeURIComponent(token)}`,
-      });
-      expect(page.statusCode).toBe(200);
-      // No session is established by a GET, at all.
-      expect(setCookieHeader(page.headers)).toBeUndefined();
-    }
-
-    expect(await tokenIsUnspent(token)).toBe(true);
-    expect((await pool.query("SELECT id FROM sessions")).rows).toHaveLength(0);
-
-    // Only the form submission signs in -- and only then is it spent.
-    const confirmed = await confirmSignIn(app, token);
-    expect(confirmed.statusCode).toBe(303);
-    expect(confirmed.headers.location).toBe("http://localhost:5173/dashboard");
-    expect(await tokenIsUnspent(token)).toBe(false);
-    expect((await pool.query("SELECT id FROM sessions")).rows).toHaveLength(1);
-  });
-
-  it("renders a no-JavaScript form that POSTs the token back, with the token HTML-escaped", async () => {
-    const sender = fakeSender();
-    const app = buildApp({ logger: false, emailSender: sender });
-    const token = await requestMagicLink(app, sender, "nicole@example.com");
-
-    const response = await app.inject({
-      method: "GET",
-      url: `/auth/verify?token=${encodeURIComponent(token)}`,
-    });
-
-    expect(response.statusCode).toBe(200);
-    expect(response.headers["content-type"]).toContain("text/html");
-    // A page carrying a live token must not be cached anywhere.
+    // A response carrying two single-use secrets in Set-Cookie headers must
+    // not be cached anywhere.
     expect(response.headers["cache-control"]).toBe("no-store");
-    expect(response.headers["referrer-policy"]).toBe("no-referrer");
-
-    const html = response.body;
-    expect(html).toContain('method="post"');
-    expect(html).toContain('action="http://localhost:5173/api/auth/verify"');
-    expect(html).toContain(`name="token" value="${token}"`);
-    expect(html).toContain('type="submit"');
-    // A scanner will not press a button; it also must find nothing that
-    // runs or fetches on its own.
-    expect(html).not.toContain("<script");
-    expect(html).not.toContain("javascript:");
   });
 
-  it("escapes a hostile token instead of reflecting it into the page", async () => {
-    // Unreachable today (the page only renders for a token that is
-    // currently valid, and valid tokens are base64url) -- escaped anyway,
-    // because "currently unreachable" is not a security property.
-    const app = buildApp({ logger: false, emailSender: fakeSender() });
-    const user = await pool.query<{ id: string }>(
-      "INSERT INTO users (email) VALUES ('xss@example.com') RETURNING id",
+  it("sets HttpOnly, SameSite=Lax state and verifier cookies the callback will check", async () => {
+    configureGoogle();
+    const app = buildApp({ logger: false });
+
+    const response = await app.inject({ method: "GET", url: "/auth/google" });
+
+    const header = setCookieHeader(response.headers) ?? "";
+    for (const name of [OAUTH_STATE_COOKIE_NAME, OAUTH_VERIFIER_COOKIE_NAME]) {
+      expect(header).toContain(`${name}=`);
+    }
+    expect(header).toContain("HttpOnly");
+    // Lax, NOT Strict: the callback is a cross-site top-level navigation
+    // from accounts.google.com, and Strict would withhold these cookies on
+    // exactly that request -- every sign-in would fail its own state check.
+    expect(header).toContain("SameSite=Lax");
+    expect(header).toContain("Path=/");
+    expect(header).toContain("Max-Age=900");
+    // Plain http here (the dev default), so Secure must be off or the
+    // browser would refuse to store the cookies at all.
+    expect(header).not.toContain("Secure");
+
+    // The state in the URL is the state in the cookie.
+    const attempt = await startSignIn(app);
+    expect(new URL(attempt.authorizationUrl).searchParams.get("state")).toBe(attempt.state);
+  });
+
+  it("marks the cookies Secure when the web app is served over https", async () => {
+    configureGoogle();
+    process.env.WEB_APP_BASE_URL = "https://jobs.example.com";
+    const app = buildApp({ logger: false });
+
+    const response = await app.inject({ method: "GET", url: "/auth/google" });
+
+    expect(setCookieHeader(response.headers) ?? "").toContain("Secure");
+    expect(new URL(String(response.headers.location)).searchParams.get("redirect_uri")).toBe(
+      "https://jobs.example.com/api/auth/google/callback",
     );
-    const token = '"><script>alert(1)</script>';
-    await createMagicLinkToken({
-      userId: user.rows[0].id,
-      tokenHash: hashToken(token),
+  });
+
+  it("never sends a predictable state or verifier", async () => {
+    configureGoogle();
+    const app = buildApp({ logger: false });
+
+    const first = await startSignIn(app);
+    const second = await startSignIn(app);
+
+    expect(first.state).not.toBe(second.state);
+    expect(first.verifier).not.toBe(second.verifier);
+    expect(first.state.length).toBeGreaterThanOrEqual(43);
+  });
+
+  it("fails lazily and clearly when GOOGLE_CLIENT_ID/SECRET are unset, without taking the server down", async () => {
+    // Nothing configured (see beforeEach) -- the normal state of every
+    // machine until Nicole creates the Google Cloud client.
+    const app = buildApp({ logger: false });
+
+    const response = await app.inject({ method: "GET", url: "/auth/google" });
+
+    expect(response.statusCode).toBe(500);
+    const body = response.json() as { error: string; message: string };
+    expect(body.error).toBe("google_not_configured");
+    expect(body.message).toContain("GOOGLE_CLIENT_ID");
+    expect(body.message).toContain("GOOGLE_CLIENT_SECRET");
+    // Nothing was written and nobody was sent anywhere.
+    expect(response.headers.location).toBeUndefined();
+    expect(setCookieHeader(response.headers)).toBeUndefined();
+    expect((await pool.query("SELECT id FROM users")).rows).toHaveLength(0);
+  });
+
+  it("refuses BEFORE redirecting to Google when the encryption key is missing", async () => {
+    // The ordering is the point: checking the key only in the callback
+    // would mean a user grants permanent mailbox access and THEN gets an
+    // error, leaving a live grant they never benefited from.
+    process.env.GOOGLE_CLIENT_ID = TEST_CLIENT_ID;
+    process.env.GOOGLE_CLIENT_SECRET = TEST_CLIENT_SECRET;
+    const app = buildApp({ logger: false });
+
+    const response = await app.inject({ method: "GET", url: "/auth/google" });
+
+    expect(response.statusCode).toBe(500);
+    expect((response.json() as { error: string }).error).toBe("google_not_configured");
+    expect((response.json() as { message: string }).message).toContain(SECRET_ENCRYPTION_KEY_ENV);
+    expect(response.headers.location).toBeUndefined();
+  });
+
+  it("leaves every other route working with the whole Google configuration unset", async () => {
+    // The lazy-configuration contract, stated as a test: an apps/api with
+    // no Google credentials still boots and still serves everything else.
+    const app = buildApp({ logger: false });
+    const user = await createUser("nicole@example.com");
+    const sessionToken = randomBytes(32).toString("base64url");
+    await createSession({
+      userId: user.id,
+      tokenHash: hashToken(sessionToken),
       expiresAt: new Date(Date.now() + 60_000),
     });
 
-    const response = await app.inject({
-      method: "GET",
-      url: `/auth/verify?token=${encodeURIComponent(token)}`,
-    });
-
-    expect(response.statusCode).toBe(200);
-    expect(response.body).not.toContain("<script>alert(1)</script>");
-    expect(response.body).toContain("&quot;&gt;&lt;script&gt;");
-  });
-
-  it("redirects an unknown, expired or already-spent token away without rendering a form", async () => {
-    const sender = fakeSender();
-    const app = buildApp({ logger: false, emailSender: sender });
-    const token = await requestMagicLink(app, sender, "nicole@example.com");
-    await confirmSignIn(app, token);
-
-    const spent = await app.inject({
-      method: "GET",
-      url: `/auth/verify?token=${encodeURIComponent(token)}`,
-    });
-    const unknown = await app.inject({ method: "GET", url: "/auth/verify?token=nope" });
-    const missing = await app.inject({ method: "GET", url: "/auth/verify" });
-    const empty = await app.inject({ method: "GET", url: "/auth/verify?token=" });
-
-    for (const response of [spent, unknown, missing, empty]) {
-      expect(response.statusCode).toBe(302);
-      expect(response.headers.location).toBe("http://localhost:5173/?error=invalid_link");
-      expect(response.body).not.toContain("Confirm sign-in");
-    }
+    expect((await app.inject({ method: "GET", url: "/health" })).statusCode).toBe(200);
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: "/onboarding/resume",
+          headers: { "content-type": "multipart/form-data; boundary=x" },
+          payload: "--x--",
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect(
+      (
+        await app.inject({
+          method: "GET",
+          url: "/applications",
+          cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect(
+      (
+        await app.inject({
+          method: "GET",
+          url: "/auth/session",
+          cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect((await app.inject({ method: "POST", url: "/auth/sign-out" })).statusCode).toBe(204);
+    // And the server is still up after the one route that does fail.
+    await app.inject({ method: "GET", url: "/auth/google" });
+    expect((await app.inject({ method: "GET", url: "/health" })).statusCode).toBe(200);
   });
 });
 
-describe("POST /auth/verify", () => {
-  it("signs the user in: redirects to the dashboard and sets an HttpOnly, SameSite=Lax session cookie", async () => {
-    const sender = fakeSender();
-    const app = buildApp({ logger: false, emailSender: sender });
-    const token = await requestMagicLink(app, sender, "nicole@example.com");
+describe("GET /auth/google/callback", () => {
+  it("creates a brand-new user from Google's verified email and signs them in", async () => {
+    configureGoogle();
+    const stub = stubGoogle();
+    const app = buildApp({ logger: false });
 
-    const response = await confirmSignIn(app, token);
+    const attempt = await startSignIn(app);
+    const response = await completeCallback(app, attempt, { code: "4/the-real-code" });
 
-    expect(response.statusCode).toBe(303);
+    expect(response.statusCode).toBe(302);
     expect(response.headers.location).toBe("http://localhost:5173/dashboard");
 
+    // The code was redeemed with the PKCE verifier from the cookie.
+    expect(stub.tokenCalls).toHaveLength(1);
+    expect(stub.tokenCalls[0].get("code")).toBe("4/the-real-code");
+    expect(stub.tokenCalls[0].get("code_verifier")).toBe(attempt.verifier);
+    expect(stub.otherCalls).toEqual([]);
+
+    // The account exists, keyed on the verified address.
+    const user = await findUserByEmail("nicole@example.com");
+    expect(user).not.toBeNull();
+    expect((await pool.query("SELECT id FROM users")).rows).toHaveLength(1);
+
+    // The session was established through the unchanged session path.
     const header = setCookieHeader(response.headers) ?? "";
     expect(header).toContain(`${SESSION_COOKIE_NAME}=`);
     expect(header).toContain("HttpOnly");
     expect(header).toContain("SameSite=Lax");
-    expect(header).toContain("Path=/");
-    expect(header).toContain(`Max-Age=${30 * 24 * 60 * 60}`);
-    // WEB_APP_BASE_URL is plain http here (the dev default), so Secure must
-    // be off or the browser would refuse to store the cookie at all.
-    expect(header).not.toContain("Secure");
-  });
-
-  it("marks the cookie Secure when the web app is served over https", async () => {
-    process.env.WEB_APP_BASE_URL = "https://jobs.example.com";
-    const sender = fakeSender();
-    const app = buildApp({ logger: false, emailSender: sender });
-    const token = await requestMagicLink(app, sender, "nicole@example.com");
-
-    const response = await confirmSignIn(app, token);
-
-    expect(response.headers.location).toBe("https://jobs.example.com/dashboard");
-    expect(setCookieHeader(response.headers) ?? "").toContain("Secure");
-    expect(sender.sent[0].text).toContain("https://jobs.example.com/api/auth/verify?token=");
-  });
-
-  it("stores only a hash of the session token", async () => {
-    const sender = fakeSender();
-    const app = buildApp({ logger: false, emailSender: sender });
-    const token = await requestMagicLink(app, sender, "nicole@example.com");
-
-    const response = await confirmSignIn(app, token);
     const sessionToken = sessionTokenFromHeaders(response.headers);
+    const sessions = await pool.query<{ token_hash: string }>("SELECT token_hash FROM sessions");
+    expect(sessions.rows).toHaveLength(1);
+    expect(sessions.rows[0].token_hash).toBe(hashToken(sessionToken));
 
-    const rows = await pool.query("SELECT * FROM sessions");
-    expect(rows.rows).toHaveLength(1);
-    expect((rows.rows[0] as { token_hash: string }).token_hash).toBe(hashToken(sessionToken));
-    expect(JSON.stringify(rows.rows)).not.toContain(sessionToken);
-  });
-
-  it("verifies exactly once: a second use of the same token fails and issues no second session", async () => {
-    const sender = fakeSender();
-    const app = buildApp({ logger: false, emailSender: sender });
-    const token = await requestMagicLink(app, sender, "nicole@example.com");
-
-    const first = await confirmSignIn(app, token);
-    expect(first.statusCode).toBe(303);
-    expect(first.headers.location).toBe("http://localhost:5173/dashboard");
-    const sessionToken = sessionTokenFromHeaders(first.headers);
-
-    const second = await confirmSignIn(app, token);
-    expect(second.statusCode).toBe(303);
-    expect(second.headers.location).toBe("http://localhost:5173/?error=invalid_link");
-    expect(setCookieHeader(second.headers)).toBeUndefined();
-
-    expect((await pool.query("SELECT id FROM sessions")).rows).toHaveLength(1);
-
-    // And the session the first (legitimate) use established is untouched.
-    const session = await app.inject({
+    const whoami = await app.inject({
       method: "GET",
       url: "/auth/session",
       cookies: { [SESSION_COOKIE_NAME]: sessionToken },
     });
-    expect(session.statusCode).toBe(200);
+    expect(whoami.statusCode).toBe(200);
+    expect(whoami.json()).toEqual({
+      user: { id: user?.id, email: "nicole@example.com" },
+      gmail: { connected: true, readonlyGranted: true },
+    });
   });
 
-  it("refuses two concurrent uses of the same token -- only one wins", async () => {
-    // The single-use guarantee has to hold when the check and the spend
-    // interleave, not just when they are sequential: a read-then-write
-    // implementation passes the test above and fails this one.
-    const sender = fakeSender();
-    const app = buildApp({ logger: false, emailSender: sender });
-    const token = await requestMagicLink(app, sender, "nicole@example.com");
+  it("finds the existing user instead of creating a second one, matching the address case-insensitively", async () => {
+    configureGoogle();
+    const existing = await createUser("nicole@example.com");
+    // Google returns the address in whatever case the account carries.
+    stubGoogle({
+      token: () =>
+        new Response(tokenResponseBody({ id_token: makeIdToken({ email: "Nicole@Example.COM" }) })),
+    });
+    const app = buildApp({ logger: false });
 
-    const results = await Promise.all(Array.from({ length: 5 }, () => confirmSignIn(app, token)));
+    const sessionToken = await signInWithGoogle(app);
 
-    const signedIn = results.filter(
-      (result) => result.headers.location === "http://localhost:5173/dashboard",
-    );
-    expect(signedIn).toHaveLength(1);
-    expect((await pool.query("SELECT id FROM sessions")).rows).toHaveLength(1);
+    const users = await pool.query<{ id: string; email: string }>("SELECT id, email FROM users");
+    expect(users.rows).toHaveLength(1);
+    expect(users.rows[0].id).toBe(existing.id);
+    expect(users.rows[0].email).toBe("nicole@example.com");
+
+    // The grant is attached to that same existing user.
+    const rows = await tokenRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].user_id).toBe(existing.id);
+
+    const whoami = await app.inject({
+      method: "GET",
+      url: "/auth/session",
+      cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+    });
+    expect((whoami.json() as { user: { id: string } }).user.id).toBe(existing.id);
   });
 
-  it("rejects an expired token", async () => {
-    const app = buildApp({ logger: false, emailSender: fakeSender() });
-    const user = await pool.query<{ id: string }>(
-      "INSERT INTO users (email) VALUES ('expired@example.com') RETURNING id",
-    );
+  it("stores the Gmail tokens ENCRYPTED, never raw", async () => {
+    configureGoogle();
+    stubGoogle();
+    const app = buildApp({ logger: false });
 
-    // Written directly so the row is already past its expiry -- the point
-    // is the expiry check, not how the clock got there.
-    const token = "a-known-raw-token-for-the-expiry-test";
-    await createMagicLinkToken({
-      userId: user.rows[0].id,
-      tokenHash: hashToken(token),
-      expiresAt: new Date(Date.now() - 1000),
+    await signInWithGoogle(app);
+
+    const rows = await tokenRows();
+    expect(rows).toHaveLength(1);
+    const row = rows[0];
+
+    // Neither token appears anywhere in the table, in any column.
+    const dump = JSON.stringify(rows);
+    expect(dump).not.toContain("ya29.test-access-token-value");
+    expect(dump).not.toContain("1//test-refresh-token-value");
+
+    // What IS stored is a v1 AES-256-GCM envelope...
+    expect(row.access_token_encrypted).toMatch(/^v1\.[\w-]+\.[\w-]+\.[\w-]+$/);
+    expect(row.refresh_token_encrypted).toMatch(/^v1\.[\w-]+\.[\w-]+\.[\w-]+$/);
+    // ...which opens, with the right key and the right per-row context,
+    // back to the tokens Google sent.
+    expect(
+      openSecret(
+        row.access_token_encrypted,
+        `google_oauth_tokens:access_token:${row.user_id}`,
+        process.env,
+      ),
+    ).toBe("ya29.test-access-token-value");
+    expect(
+      openSecret(
+        row.refresh_token_encrypted as string,
+        `google_oauth_tokens:refresh_token:${row.user_id}`,
+        process.env,
+      ),
+    ).toBe("1//test-refresh-token-value");
+
+    // The metadata around them is the metadata Google reported.
+    expect(row.google_subject).toBe("100000000000000000001");
+    expect(row.scope).toBe(ALL_SCOPES_GRANTED);
+    const ttlMs = (row.access_token_expires_at as Date).getTime() - Date.now();
+    expect(ttlMs).toBeGreaterThan(3500 * 1000);
+    expect(ttlMs).toBeLessThanOrEqual(3599 * 1000);
+  });
+
+  it("keeps the stored refresh token when a later sign-in does not come with a new one", async () => {
+    // Google only reissues a refresh token on a fresh grant or a
+    // re-prompted consent. Overwriting unconditionally would silently
+    // destroy the long-lived credential, and the symptom (sync dies an hour
+    // later) appears nowhere near the cause.
+    configureGoogle();
+    stubGoogle();
+    const app = buildApp({ logger: false });
+    await signInWithGoogle(app);
+    const firstEnvelope = (await tokenRows())[0].refresh_token_encrypted;
+
+    vi.unstubAllGlobals();
+    stubGoogle({
+      token: () =>
+        new Response(
+          tokenResponseBody({
+            refresh_token: undefined,
+            access_token: "ya29.second-access-token",
+          }),
+        ),
+    });
+    await signInWithGoogle(app);
+
+    const rows = await tokenRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].refresh_token_encrypted).toBe(firstEnvelope);
+    expect(
+      openSecret(
+        rows[0].access_token_encrypted,
+        `google_oauth_tokens:access_token:${rows[0].user_id}`,
+        process.env,
+      ),
+    ).toBe("ya29.second-access-token");
+  });
+
+  it("signs the user in but records the narrower grant when they withhold Gmail access", async () => {
+    // Google's consent screen lets a user untick individual permissions, so
+    // "signed in, cannot read mail" is a real state. Refusing to sign them
+    // in would be worse: they could not even reach a page that explains
+    // what is missing.
+    configureGoogle();
+    stubGoogle({
+      token: () => new Response(tokenResponseBody({ scope: "openid email profile" })),
+    });
+    const app = buildApp({ logger: false });
+
+    const sessionToken = await signInWithGoogle(app);
+
+    const rows = await tokenRows();
+    expect(rows[0].scope).toBe("openid email profile");
+    expect(rows[0].scope).not.toContain(GMAIL_READONLY_SCOPE);
+
+    const whoami = await app.inject({
+      method: "GET",
+      url: "/auth/session",
+      cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+    });
+    expect((whoami.json() as { gmail: unknown }).gmail).toEqual({
+      connected: true,
+      readonlyGranted: false,
+    });
+  });
+
+  it("rejects a callback with no sign-in attempt cookie, without calling Google at all", async () => {
+    // What a forged callback from a third-party page looks like, and what
+    // an expired attempt looks like. Rejected before any outbound request,
+    // which is also why these routes need no rate limiter.
+    configureGoogle();
+    const stub = stubGoogle();
+    const app = buildApp({ logger: false });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/auth/google/callback?code=4/attacker-code&state=attacker-state",
     });
 
-    const response = await confirmSignIn(app, token);
-
-    expect(response.statusCode).toBe(303);
-    expect(response.headers.location).toBe("http://localhost:5173/?error=invalid_link");
-    expect(setCookieHeader(response.headers)).toBeUndefined();
+    expect(response.statusCode).toBe(302);
+    expect(response.headers.location).toBe("http://localhost:5173/?error=sign_in_expired");
+    expect(stub.tokenCalls).toHaveLength(0);
+    expect((await pool.query("SELECT id FROM users")).rows).toHaveLength(0);
     expect((await pool.query("SELECT id FROM sessions")).rows).toHaveLength(0);
   });
 
-  it("rejects an unknown, missing or empty token with the same response as every other failure", async () => {
-    const app = buildApp({ logger: false, emailSender: fakeSender() });
+  it("rejects a callback whose state does not match the cookie (login CSRF), without calling Google", async () => {
+    // Without this check an attacker could complete their OWN authorization
+    // at Google and then get a victim's browser to load the resulting
+    // callback URL, signing the victim into the ATTACKER's account -- after
+    // which everything the victim does is visible to the attacker.
+    configureGoogle();
+    const stub = stubGoogle();
+    const app = buildApp({ logger: false });
+    const attempt = await startSignIn(app);
 
-    const unknown = await confirmSignIn(app, "nope");
-    const empty = await confirmSignIn(app, "");
-    const noField = await app.inject({
-      method: "POST",
-      url: "/auth/verify",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-      payload: "",
+    const response = await completeCallback(app, attempt, {
+      state: "a-state-this-browser-never-saw",
     });
 
-    for (const response of [unknown, empty, noField]) {
-      expect(response.statusCode).toBe(303);
-      expect(response.headers.location).toBe("http://localhost:5173/?error=invalid_link");
-      expect(setCookieHeader(response.headers)).toBeUndefined();
+    expect(response.statusCode).toBe(302);
+    expect(response.headers.location).toBe("http://localhost:5173/?error=sign_in_expired");
+    expect(stub.tokenCalls).toHaveLength(0);
+    expect((await pool.query("SELECT id FROM sessions")).rows).toHaveLength(0);
+  });
+
+  it("rejects a callback with a missing or empty state parameter", async () => {
+    configureGoogle();
+    const stub = stubGoogle();
+    const app = buildApp({ logger: false });
+    const attempt = await startSignIn(app);
+
+    for (const url of [
+      "/auth/google/callback?code=4/code",
+      "/auth/google/callback?code=4/code&state=",
+    ]) {
+      const response = await app.inject({ method: "GET", url, cookies: attempt.cookies });
+      expect(response.statusCode, url).toBe(302);
+      expect(response.headers.location, url).toBe("http://localhost:5173/?error=sign_in_expired");
     }
+    expect(stub.tokenCalls).toHaveLength(0);
   });
 
-  it("accepts a JSON body too, so the web app can confirm without a form post", async () => {
-    const sender = fakeSender();
-    const app = buildApp({ logger: false, emailSender: sender });
-    const token = await requestMagicLink(app, sender, "nicole@example.com");
+  it("clears the attempt cookies, so a replay of the same callback cannot work", async () => {
+    configureGoogle();
+    stubGoogle();
+    const app = buildApp({ logger: false });
+    const attempt = await startSignIn(app);
+
+    const response = await completeCallback(app, attempt);
+
+    const header = setCookieHeader(response.headers) ?? "";
+    // Both cleared, by name, with the same Path they were set with -- a
+    // mismatched path would leave the originals in place.
+    expect(header).toMatch(new RegExp(`${OAUTH_STATE_COOKIE_NAME}=;`));
+    expect(header).toMatch(new RegExp(`${OAUTH_VERIFIER_COOKIE_NAME}=;`));
+    expect(response.headers["cache-control"]).toBe("no-store");
+
+    // A browser that honoured those clears now has no attempt cookie, so
+    // replaying the callback URL lands on "start again" rather than
+    // signing anyone in a second time.
+    const replay = await app.inject({
+      method: "GET",
+      url: `/auth/google/callback?code=4/test-authorization-code&state=${encodeURIComponent(attempt.state)}`,
+    });
+    expect(replay.headers.location).toBe("http://localhost:5173/?error=sign_in_expired");
+  });
+
+  it("treats Google's access_denied as a cancellation, not a failure", async () => {
+    configureGoogle();
+    const stub = stubGoogle();
+    const app = buildApp({ logger: false });
+    const attempt = await startSignIn(app);
+
+    const response = await completeCallback(app, attempt, { error: "access_denied" });
+
+    expect(response.headers.location).toBe("http://localhost:5173/?error=sign_in_cancelled");
+    expect(stub.tokenCalls).toHaveLength(0);
+    expect((await pool.query("SELECT id FROM users")).rows).toHaveLength(0);
+  });
+
+  it("reports any other Google-side error as a generic failure", async () => {
+    configureGoogle();
+    stubGoogle();
+    const app = buildApp({ logger: false });
+    const attempt = await startSignIn(app);
+
+    const response = await completeCallback(app, attempt, { error: "invalid_scope" });
+
+    expect(response.headers.location).toBe("http://localhost:5173/?error=sign_in_failed");
+  });
+
+  it("rejects a callback carrying neither a code nor an error", async () => {
+    configureGoogle();
+    const stub = stubGoogle();
+    const app = buildApp({ logger: false });
+    const attempt = await startSignIn(app);
 
     const response = await app.inject({
-      method: "POST",
-      url: "/auth/verify",
-      payload: { token },
+      method: "GET",
+      url: `/auth/google/callback?state=${encodeURIComponent(attempt.state)}`,
+      cookies: attempt.cookies,
     });
 
-    expect(response.statusCode).toBe(303);
-    expect(response.headers.location).toBe("http://localhost:5173/dashboard");
+    expect(response.headers.location).toBe("http://localhost:5173/?error=sign_in_failed");
+    expect(stub.tokenCalls).toHaveLength(0);
   });
 
-  it("refuses a cross-site form submission (login CSRF) without consuming the token", async () => {
-    const sender = fakeSender();
-    const app = buildApp({ logger: false, emailSender: sender });
-    const token = await requestMagicLink(app, sender, "nicole@example.com");
+  it("creates nothing when Google refuses the code exchange", async () => {
+    configureGoogle();
+    const stub = stubGoogle({
+      token: oauthErrorResponse(400, "invalid_grant", "Bad Request"),
+    });
+    const app = buildApp({ logger: false });
+    const attempt = await startSignIn(app);
+
+    const response = await completeCallback(app, attempt);
+
+    expect(response.headers.location).toBe("http://localhost:5173/?error=sign_in_failed");
+    expect(setCookieHeader(response.headers) ?? "").not.toContain(`${SESSION_COOKIE_NAME}=`);
+    expect((await pool.query("SELECT id FROM users")).rows).toHaveLength(0);
+    expect(await tokenRows()).toHaveLength(0);
+    // The failure was at the token endpoint; no revoke to attempt, since
+    // there is nothing granted to hand back.
+    expect(stub.revokeCalls).toHaveLength(0);
+  });
+
+  it("refuses an unverified email address, creates no account, and hands the grant back", async () => {
+    // This app keys accounts on the email address, so an unverified claim
+    // would let anyone who can type an address into a Google account sign
+    // in as its owner.
+    configureGoogle();
+    const stub = stubGoogle({
+      token: () =>
+        new Response(tokenResponseBody({ id_token: makeIdToken({ email_verified: false }) })),
+    });
+    const app = buildApp({ logger: false });
+    const attempt = await startSignIn(app);
+
+    const response = await completeCallback(app, attempt);
+
+    expect(response.headers.location).toBe("http://localhost:5173/?error=email_unverified");
+    expect((await pool.query("SELECT id FROM users")).rows).toHaveLength(0);
+    expect(await tokenRows()).toHaveLength(0);
+    // The user DID consent, and we are not keeping it: the grant is
+    // revoked rather than left live and unusable.
+    expect(stub.revokeCalls).toHaveLength(1);
+    expect(stub.revokeCalls[0].get("token")).toBe("1//test-refresh-token-value");
+  });
+
+  it("refuses an ID token minted for a different OAuth client", async () => {
+    configureGoogle();
+    stubGoogle({
+      token: () =>
+        new Response(
+          tokenResponseBody({
+            id_token: makeIdToken({ aud: "999-someone-else.apps.googleusercontent.com" }),
+          }),
+        ),
+    });
+    const app = buildApp({ logger: false });
+    const attempt = await startSignIn(app);
+
+    const response = await completeCallback(app, attempt);
+
+    expect(response.headers.location).toBe("http://localhost:5173/?error=sign_in_failed");
+    expect((await pool.query("SELECT id FROM users")).rows).toHaveLength(0);
+  });
+
+  it("survives a best-effort revoke that itself fails, still refusing the sign-in", async () => {
+    configureGoogle();
+    stubGoogle({
+      token: () =>
+        new Response(tokenResponseBody({ id_token: makeIdToken({ email_verified: false }) })),
+      revoke: oauthErrorResponse(500, "backend_error"),
+    });
+    const app = buildApp({ logger: false });
+    const attempt = await startSignIn(app);
+
+    const response = await completeCallback(app, attempt);
+
+    expect(response.headers.location).toBe("http://localhost:5173/?error=email_unverified");
+    expect((await pool.query("SELECT id FROM sessions")).rows).toHaveLength(0);
+  });
+});
+
+describe("POST /auth/google/disconnect", () => {
+  it("revokes the grant at Google, forgets the tokens, and leaves the user signed in", async () => {
+    // The product decision recorded in the route's comment: the user's
+    // applications live here, not in Google, so throwing them out of a page
+    // full of their own data to prove a point about a permission would be
+    // gratuitous. Tracking stops until they reconnect; nothing else changes.
+    configureGoogle();
+    const stub = stubGoogle();
+    const app = buildApp({ logger: false });
+    const sessionToken = await signInWithGoogle(app);
 
     const response = await app.inject({
       method: "POST",
-      url: "/auth/verify",
-      headers: {
-        "content-type": "application/x-www-form-urlencoded",
-        "sec-fetch-site": "cross-site",
-      },
-      payload: `token=${encodeURIComponent(token)}`,
+      url: "/auth/google/disconnect",
+      cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ status: "disconnected", revokedAtGoogle: true });
+
+    // Google was told, with the REFRESH token -- revoking that revokes the
+    // whole grant; revoking only the access token would leave the
+    // long-lived credential alive.
+    expect(stub.revokeCalls).toHaveLength(1);
+    expect(stub.revokeCalls[0].get("token")).toBe("1//test-refresh-token-value");
+
+    expect(await tokenRows()).toHaveLength(0);
+
+    // Still signed in, and honest about Gmail now being gone.
+    const whoami = await app.inject({
+      method: "GET",
+      url: "/auth/session",
+      cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+    });
+    expect(whoami.statusCode).toBe(200);
+    expect((whoami.json() as { gmail: unknown }).gmail).toEqual({
+      connected: false,
+      readonlyGranted: false,
+    });
+  });
+
+  it("drops the tokens even when Google will not confirm the revocation, and says so", async () => {
+    // Holding a mailbox credential the user has explicitly asked us to drop
+    // is the worse of the two failures, so the row goes either way -- and
+    // the response says truthfully that Google was not told.
+    configureGoogle();
+    stubGoogle({ revoke: oauthErrorResponse(503, "backend_error") });
+    const app = buildApp({ logger: false });
+    const sessionToken = await signInWithGoogle(app);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/auth/google/disconnect",
+      cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as { revokedAtGoogle: boolean; message: string };
+    expect(body.revokedAtGoogle).toBe(false);
+    expect(body.message).toContain("myaccount.google.com/permissions");
+    expect(await tokenRows()).toHaveLength(0);
+  });
+
+  it("is idempotent: disconnecting when nothing is connected succeeds", async () => {
+    configureGoogle();
+    const stub = stubGoogle();
+    const app = buildApp({ logger: false });
+    const user = await createUser("nicole@example.com");
+    const sessionToken = randomBytes(32).toString("base64url");
+    await createSession({
+      userId: user.id,
+      tokenHash: hashToken(sessionToken),
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/auth/google/disconnect",
+      cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ status: "not_connected", revokedAtGoogle: false });
+    expect(stub.revokeCalls).toHaveLength(0);
+  });
+
+  it("drops a grant it can no longer decrypt, reporting that Google was not told", async () => {
+    // A rotated or wrong SECRET_ENCRYPTION_KEY. We cannot revoke what we
+    // cannot read, but the user asked us to stop holding it.
+    configureGoogle();
+    stubGoogle();
+    const app = buildApp({ logger: false });
+    const sessionToken = await signInWithGoogle(app);
+
+    process.env[SECRET_ENCRYPTION_KEY_ENV] = randomBytes(32).toString("base64");
+    const response = await app.inject({
+      method: "POST",
+      url: "/auth/google/disconnect",
+      cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect((response.json() as { revokedAtGoogle: boolean }).revokedAtGoogle).toBe(false);
+    expect(await tokenRows()).toHaveLength(0);
+  });
+
+  it("requires a session", async () => {
+    configureGoogle();
+    stubGoogle();
+    const app = buildApp({ logger: false });
+
+    const response = await app.inject({ method: "POST", url: "/auth/google/disconnect" });
+
+    expect(response.statusCode).toBe(401);
+    expect((response.json() as { error: string }).error).toBe("unauthenticated");
+  });
+
+  it("refuses a cross-site submission without touching the grant", async () => {
+    configureGoogle();
+    const stub = stubGoogle();
+    const app = buildApp({ logger: false });
+    const sessionToken = await signInWithGoogle(app);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/auth/google/disconnect",
+      headers: { "sec-fetch-site": "cross-site" },
+      cookies: { [SESSION_COOKIE_NAME]: sessionToken },
     });
 
     expect(response.statusCode).toBe(403);
-    expect(setCookieHeader(response.headers)).toBeUndefined();
-    // Refused before the consume, so a blocked attempt does not burn the
-    // user's link.
-    expect(await tokenIsUnspent(token)).toBe(true);
-
-    // Same-origin submission still works.
-    const sameOrigin = await app.inject({
-      method: "POST",
-      url: "/auth/verify",
-      headers: {
-        "content-type": "application/x-www-form-urlencoded",
-        "sec-fetch-site": "same-origin",
-      },
-      payload: `token=${encodeURIComponent(token)}`,
-    });
-    expect(sameOrigin.statusCode).toBe(303);
-    expect(sameOrigin.headers.location).toBe("http://localhost:5173/dashboard");
+    expect(stub.revokeCalls).toHaveLength(0);
+    expect(await tokenRows()).toHaveLength(1);
   });
 });
 
 describe("requireSession", () => {
   it("rejects a request with no session cookie", async () => {
-    const app = buildApp({ logger: false, emailSender: fakeSender() });
+    const app = buildApp({ logger: false });
 
     const response = await app.inject({ method: "GET", url: "/auth/session" });
 
@@ -863,8 +887,8 @@ describe("requireSession", () => {
     expect((response.json() as { error: string }).error).toBe("unauthenticated");
   });
 
-  it("rejects a request with a bogus session cookie, indistinguishably from having none", async () => {
-    const app = buildApp({ logger: false, emailSender: fakeSender() });
+  it("rejects a bogus or blank session cookie, indistinguishably from having none", async () => {
+    const app = buildApp({ logger: false });
 
     const none = await app.inject({ method: "GET", url: "/auth/session" });
     const bogus = await app.inject({
@@ -885,32 +909,12 @@ describe("requireSession", () => {
     expect(blank.json()).toEqual(none.json());
   });
 
-  it("accepts an authenticated request and exposes the signed-in user", async () => {
-    const sender = fakeSender();
-    const app = buildApp({ logger: false, emailSender: sender });
-    const token = await requestMagicLink(app, sender, "nicole@example.com");
-    const verify = await confirmSignIn(app, token);
-    const sessionToken = sessionTokenFromHeaders(verify.headers);
-
-    const response = await app.inject({
-      method: "GET",
-      url: "/auth/session",
-      cookies: { [SESSION_COOKIE_NAME]: sessionToken },
-    });
-
-    expect(response.statusCode).toBe(200);
-    const user = await findUserByEmail("nicole@example.com");
-    expect(response.json()).toEqual({ user: { id: user?.id, email: "nicole@example.com" } });
-  });
-
   it("rejects an expired session", async () => {
-    const app = buildApp({ logger: false, emailSender: fakeSender() });
-    const user = await pool.query<{ id: string }>(
-      "INSERT INTO users (email) VALUES ('stale@example.com') RETURNING id",
-    );
+    const app = buildApp({ logger: false });
+    const user = await createUser("stale@example.com");
     const sessionToken = "a-known-raw-session-token-for-the-expiry-test";
     await createSession({
-      userId: user.rows[0].id,
+      userId: user.id,
       tokenHash: hashToken(sessionToken),
       expiresAt: new Date(Date.now() - 1000),
     });
@@ -926,12 +930,14 @@ describe("requireSession", () => {
 });
 
 describe("POST /auth/sign-out", () => {
-  it("revokes the session server-side and clears the cookie", async () => {
-    const sender = fakeSender();
-    const app = buildApp({ logger: false, emailSender: sender });
-    const token = await requestMagicLink(app, sender, "nicole@example.com");
-    const verify = await confirmSignIn(app, token);
-    const sessionToken = sessionTokenFromHeaders(verify.headers);
+  it("revokes the session server-side and clears the cookie, without dropping the Google grant", async () => {
+    // Signing out is not disconnecting: the stored tokens stay, so signing
+    // back in does not have to re-ask for mailbox access and the tracker
+    // keeps working while the user is away.
+    configureGoogle();
+    const stub = stubGoogle();
+    const app = buildApp({ logger: false });
+    const sessionToken = await signInWithGoogle(app);
 
     const signOut = await app.inject({
       method: "POST",
@@ -953,10 +959,14 @@ describe("POST /auth/sign-out", () => {
       cookies: { [SESSION_COOKIE_NAME]: sessionToken },
     });
     expect(after.statusCode).toBe(401);
+
+    // The grant is untouched, and nothing was revoked at Google.
+    expect(await tokenRows()).toHaveLength(1);
+    expect(stub.revokeCalls).toHaveLength(0);
   });
 
   it("succeeds when there is no session to sign out of", async () => {
-    const app = buildApp({ logger: false, emailSender: fakeSender() });
+    const app = buildApp({ logger: false });
 
     const response = await app.inject({ method: "POST", url: "/auth/sign-out" });
 
@@ -965,33 +975,67 @@ describe("POST /auth/sign-out", () => {
 });
 
 describe("logging", () => {
-  it("never writes a raw magic-link token to a log line", async () => {
-    // A magic-link token has to travel in a URL, and Fastify logs req.url
-    // verbatim by default -- so without the redacting serializer in
-    // buildApp(), every sign-in would print a live credential to stdout.
+  it("never writes a raw OAuth credential to a log line", async () => {
+    // The authorization code has to travel in the callback's query string,
+    // and Fastify logs req.url verbatim by default -- so without the
+    // redacting serializer in buildApp(), every sign-in would print a
+    // redeemable credential to stdout. The tokens must not appear either:
+    // they are never in a URL, and nothing may log them from the handler.
+    configureGoogle();
+    stubGoogle();
     const lines: string[] = [];
-    const sender = fakeSender();
     const app = buildApp({
       logDestination: {
         write(message: string): void {
           lines.push(message);
         },
       },
-      emailSender: sender,
     });
 
-    const token = await requestMagicLink(app, sender, "nicole@example.com");
-    // Both steps of the flow: the GET carries the token in its URL (the
-    // leak this guards), the POST carries it in a body (never logged).
-    await app.inject({ method: "GET", url: `/auth/verify?token=${encodeURIComponent(token)}` });
-    const confirmed = await confirmSignIn(app, token);
-    expect(confirmed.statusCode).toBe(303);
+    const attempt = await startSignIn(app);
+    const code = "4/VERY-SECRET-AUTHORIZATION-CODE";
+    const response = await completeCallback(app, attempt, { code });
+    expect(response.statusCode).toBe(302);
+    const sessionToken = sessionTokenFromHeaders(response.headers);
+
+    // And the disconnect path, which handles decrypted tokens.
+    await app.inject({
+      method: "POST",
+      url: "/auth/google/disconnect",
+      cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+    });
 
     const logOutput = lines.join("\n");
     // Sanity check that logging actually happened -- otherwise this test
     // would pass trivially on an app that logs nothing.
-    expect(logOutput).toContain("/auth/verify");
-    expect(logOutput).toContain("token=REDACTED");
-    expect(logOutput).not.toContain(token);
+    expect(logOutput).toContain("/auth/google/callback");
+    expect(logOutput).toContain("code=REDACTED");
+    expect(logOutput).toContain("state=REDACTED");
+
+    expect(logOutput).not.toContain(code);
+    expect(logOutput).not.toContain("VERY-SECRET");
+    expect(logOutput).not.toContain("ya29.test-access-token-value");
+    expect(logOutput).not.toContain("1//test-refresh-token-value");
+    expect(logOutput).not.toContain(attempt.verifier);
+    expect(logOutput).not.toContain(attempt.state);
+    expect(logOutput).not.toContain(sessionToken);
+    expect(logOutput).not.toContain(TEST_CLIENT_SECRET);
+    expect(logOutput).not.toContain(TEST_ENCRYPTION_KEY);
+  });
+
+  it("does not leak Google's rejection detail into the redirect it sends the browser", async () => {
+    configureGoogle();
+    stubGoogle({
+      token: oauthErrorResponse(400, "invalid_grant", "Token has been expired or revoked."),
+    });
+    const app = buildApp({ logger: false });
+    const attempt = await startSignIn(app);
+
+    const response = await completeCallback(app, attempt);
+
+    // The reason code is coarse on purpose: the detail belongs in the
+    // server log, not in a URL that lands in browser history.
+    expect(response.headers.location).toBe("http://localhost:5173/?error=sign_in_failed");
+    expect(String(response.headers.location)).not.toContain("invalid_grant");
   });
 });

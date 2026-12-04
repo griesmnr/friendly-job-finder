@@ -22,22 +22,42 @@ export interface Application {
 }
 
 /**
- * A single-use, time-limited magic-link token record.
+ * A user's Google grant, WITHOUT the tokens themselves.
  *
- * Deliberately has NO token/token_hash field even though the column exists:
- * callers never need the digest back (they either supply a token to consume
- * or they supplied the digest to create the row), and the less the hash
- * travels through application code, request bodies and log lines, the
- * smaller the chance of it ending up somewhere it shouldn't. The raw token
- * is of course never anywhere near this type.
+ * This is the type everything that merely wants to know "is Gmail
+ * connected, and with what permissions" gets back. It deliberately carries
+ * no token material at all -- `hasRefreshToken` is a boolean, not the
+ * token -- following the same rule the old magic-link row type followed:
+ * the less a credential travels through application code, response bodies
+ * and log lines, the smaller the chance of it ending up somewhere it
+ * shouldn't. The one caller that genuinely needs plaintext tokens (revoking
+ * a grant) asks for them explicitly through readGoogleTokens().
  */
-export interface MagicLinkToken {
-  id: string;
+export interface GoogleConnection {
   userId: string;
-  expiresAt: Date;
-  /** null until the token is spent or invalidated by a newer link request. */
-  consumedAt: Date | null;
+  /** Google's stable `sub` claim for the account that granted access. */
+  googleSubject: string;
+  /** Whether a refresh token is stored, i.e. whether access can outlive the hour. */
+  hasRefreshToken: boolean;
+  /** null when Google did not say; treat as "may already be expired". */
+  accessTokenExpiresAt: Date | null;
+  /** Space-delimited list of what Google actually granted. */
+  scope: string;
   createdAt: Date;
+  updatedAt: Date;
+}
+
+/**
+ * The decrypted tokens for one user's Google grant.
+ *
+ * Returned only by readGoogleTokens(), which exists for the one operation
+ * that cannot be done without the real credential: telling Google to revoke
+ * the grant. Nothing may log, serialise into a response, or persist a value
+ * of this type.
+ */
+export interface GoogleTokens {
+  accessToken: string;
+  refreshToken: string | null;
 }
 
 /** A server-side session, keyed in the DB by the hash of the cookie's token. */

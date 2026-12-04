@@ -5,10 +5,12 @@ import SplashPage from "./SplashPage.tsx";
 describe("SplashPage", () => {
   beforeEach(() => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 200 })));
+    window.history.replaceState({}, "", "/");
   });
 
   afterEach(() => {
     vi.unstubAllGlobals();
+    window.history.replaceState({}, "", "/");
   });
 
   it("renders the warm onboarding copy, not generic placeholder text", () => {
@@ -16,8 +18,68 @@ describe("SplashPage", () => {
 
     expect(screen.getByText(/here to help you find a job/i)).toBeInTheDocument();
     expect(screen.getByText(/upload your resume/i)).toBeInTheDocument();
-    expect(screen.getAllByText(/connect your email/i).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/sign in with google/i).length).toBeGreaterThan(0);
     expect(screen.queryByText(/lorem ipsum/i)).not.toBeInTheDocument();
+  });
+
+  it("offers Google sign-in as the one entry point, with no competing connect-your-email CTA", () => {
+    // The page used to present two equal "Step 1 / Step 2" CTAs, the second
+    // of which pointed at a placeholder page. Sign-in with Google IS the
+    // email connection now, so a second one would contradict it.
+    render(<SplashPage />);
+
+    expect(screen.queryByText(/connect your email/i)).not.toBeInTheDocument();
+    expect(screen.queryByTestId("connect-email-cta")).not.toBeInTheDocument();
+    expect(document.querySelectorAll('a[href="/connect-email"]')).toHaveLength(0);
+
+    const cta = screen.getByTestId("google-sign-in-cta");
+    // A real <a> doing a top-level navigation to the API route, which is
+    // what leaves this origin for accounts.google.com. Relative, so the
+    // cookies apps/api sets are first-party.
+    expect(cta.tagName).toBe("A");
+    expect(cta).toHaveAttribute("href", "/api/auth/google");
+    expect(cta).toHaveTextContent(/sign in with google/i);
+  });
+
+  it("says plainly that Gmail access is read-only, since that is what the consent screen grants", () => {
+    render(<SplashPage />);
+
+    expect(screen.getByText(/read-only gmail access/i)).toBeInTheDocument();
+  });
+
+  it("shows no sign-in error banner on a plain visit", () => {
+    render(<SplashPage />);
+
+    expect(screen.queryByTestId("sign-in-error")).not.toBeInTheDocument();
+  });
+
+  it("explains a sign-in that did not finish, using the reason apps/api redirected back with", () => {
+    for (const [reason, pattern] of [
+      ["sign_in_cancelled", /whenever you're ready/i],
+      ["sign_in_expired", /expired/i],
+      ["email_unverified", /hasn't verified/i],
+      ["sign_in_failed", /something went wrong signing you in/i],
+    ] as const) {
+      window.history.replaceState({}, "", `/?error=${reason}`);
+      const view = render(<SplashPage />);
+
+      expect(screen.getByTestId("sign-in-error").textContent, reason).toMatch(pattern);
+
+      view.unmount();
+    }
+  });
+
+  it("never echoes an unrecognised error value onto the page", () => {
+    // The value comes from the URL, so it is caller-controlled text. It
+    // must be mapped to a known message, never rendered.
+    window.history.replaceState({}, "", "/?error=%3Cimg+src%3Dx+onerror%3Dalert(1)%3E");
+
+    render(<SplashPage />);
+
+    const banner = screen.getByTestId("sign-in-error");
+    expect(banner.textContent).toMatch(/something went wrong signing you in/i);
+    expect(banner.textContent).not.toMatch(/onerror/i);
+    expect(document.querySelector("img")).toBeNull();
   });
 
   it("uploads the selected resume file to the stub endpoint via the same-origin /api proxy path", async () => {
@@ -245,11 +307,16 @@ describe("SplashPage", () => {
     });
   });
 
-  it("has a prominent connect-email CTA that links to the placeholder route", () => {
+  it("keeps the resume upload available without turning it into a second way in", () => {
+    // Judgment recorded by the ticket that made sign-in Google-only: the
+    // upload stays, pre-auth, but demoted from "Step 1 of 2" to an
+    // explicitly optional extra, so the page does not read as "do these
+    // two things" when only one of them signs you in.
     render(<SplashPage />);
 
-    const cta = screen.getByTestId("connect-email-cta");
-    expect(cta).toHaveAttribute("href", "/connect-email");
-    expect(cta).toHaveTextContent(/connect your email/i);
+    expect(screen.getByTestId("resume-upload-dropzone")).toBeInTheDocument();
+    expect(screen.getByText(/^optional$/i)).toBeInTheDocument();
+    expect(screen.queryByText(/step 1/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/step 2/i)).not.toBeInTheDocument();
   });
 });

@@ -2,8 +2,9 @@ import { type AnchorHTMLAttributes, useEffect, useState } from "react";
 
 /**
  * Deliberately not react-router (or any routing library): this app has
- * exactly two logged-out routes right now ("/" and "/connect-email"), both
- * static. A dependency that diffs route trees and manages nested layouts
+ * exactly two routes right now -- "/" (the splash page, logged out) and
+ * "/dashboard" (auth-gated). A dependency that diffs route trees and
+ * manages nested layouts
  * would be solving a problem we don't have yet. This is ~20 lines built on
  * nothing but the History API; it's revisited the moment routes grow
  * nested params, guards, or code-splitting needs.
