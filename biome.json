@@ -4,7 +4,13 @@
     "enabled": true
   },
   "files": {
-    "ignore": ["**/dist/**", "**/node_modules/**", "**/.worktrees/**", "**/coverage/**", "**/.reference/**"]
+    "ignore": [
+      "**/dist/**",
+      "**/node_modules/**",
+      "**/.worktrees/**",
+      "**/coverage/**",
+      "**/.reference/**"
+    ]
   },
   "formatter": {
     "enabled": true,
