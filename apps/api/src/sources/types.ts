@@ -15,14 +15,20 @@
  */
 
 /** The job sources this app has an adapter for. Widen this union as later
- * tickets port more adapters (ashby, smartrecruiters, workable, usajobs --
- * see this ticket's epic). Widened by ticket 3d1b356 (wave 3) to add
- * "rippling" and "recruitee" -- adding a dataSource literal here is
- * necessary, not optional, for a new adapter: `JobSource.dataSource` is
- * typed as `NormalizedJob["dataSource"]`, so a class whose `dataSource`
- * isn't a member of this union fails to satisfy `JobSource` at compile
- * time. */
-export type JobDataSource = "greenhouse" | "lever" | "rippling" | "recruitee";
+ * tickets port more adapters (workable, usajobs remain -- see this
+ * ticket's epic). Added by wave 1 (fdb379a: greenhouse, lever), wave 2
+ * (aa5723b: ashby, smartrecruiters), and wave 3 (3d1b356: rippling,
+ * recruitee) -- adding a dataSource literal here is necessary, not
+ * optional, for a new adapter: `JobSource.dataSource` is typed as
+ * `NormalizedJob["dataSource"]`, so a class whose `dataSource` isn't a
+ * member of this union fails to satisfy `JobSource` at compile time. */
+export type JobDataSource =
+  | "greenhouse"
+  | "lever"
+  | "ashby"
+  | "smartrecruiters"
+  | "rippling"
+  | "recruitee";
 
 /**
  * Everything a source adapter can say about one posting. No `id` field --

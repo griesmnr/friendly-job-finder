@@ -1,0 +1,146 @@
+{
+  "id": "744000144772856",
+  "name": "Project Coordinator - Safety & Security Solutions",
+  "uuid": "e2a88eaf-43f7-49ec-b025-ac5851abaa96",
+  "jobId": "a5223b85-c81b-4777-9cd2-2391082c8d79",
+  "jobAdId": "dd4b0496-aeb1-4cbb-8be6-a8e741369f61",
+  "defaultJobAd": true,
+  "refNumber": "REF294697B",
+  "company": { "name": "Bosch Group", "identifier": "BoschGroup" },
+  "location": {
+    "city": "Berkel en Rodenrijs",
+    "region": "ZH",
+    "country": "nl",
+    "address": "Industrieweg 87",
+    "postalCode": "2651 BC",
+    "remote": false,
+    "hybrid": false,
+    "latitude": "51.9827758",
+    "longitude": "4.4537745",
+    "fullLocation": "Berkel en Rodenrijs, ZH, Netherlands"
+  },
+  "customField": [
+    {
+      "fieldId": "5abe2a4ab60a5e486a2d9b1d",
+      "fieldLabel": "Contract type",
+      "valueId": "98487475-2a49-44f5-a615-408b525b3821",
+      "valueLabel": "Limited"
+    },
+    {
+      "fieldId": "5abe28e96d8bc56863dd9746",
+      "fieldLabel": "Tariff Area",
+      "valueId": "1eb092c9-1716-4683-b6bc-d9ac691709f9",
+      "valueLabel": "Netherlands Local Grades"
+    },
+    {
+      "fieldId": "586a997ee4b05fd937b86098",
+      "fieldLabel": "Legal Entity(acronym)",
+      "valueId": "1df47c31-685c-43e9-805e-4d6e6cf005a6",
+      "valueLabel": "BTHN"
+    },
+    {
+      "fieldId": "586a99b5e4b0daa006ae1079",
+      "fieldLabel": "Working Location",
+      "valueId": "2e821165-2c20-43f9-abc7-d0a793fe0e05",
+      "valueLabel": "Berkel en Rodenrijs"
+    },
+    {
+      "fieldId": "5abe295a6d8bc56863dd9747",
+      "fieldLabel": "Global Salary Level",
+      "valueId": "427b1359-5057-4375-a2ae-6c649782296d",
+      "valueLabel": "Experienced/ Middle Tariff"
+    },
+    {
+      "fieldId": "69ca83a2489188782a1e9f87",
+      "fieldLabel": "Direct Or Indirect",
+      "valueId": "0d8b2ae9-fc67-447b-9165-201f59f71e90",
+      "valueLabel": "Direct"
+    },
+    {
+      "fieldId": "5abe29f9b60a5e486a2d9b1c",
+      "fieldLabel": "Working hours",
+      "valueId": "ff7c69f3-f89c-498c-9a0e-25f4dad301d4",
+      "valueLabel": "Full-time and/or part-time"
+    },
+    {
+      "fieldId": "586a9995e4b0daa006ae1078",
+      "fieldLabel": "Legal Entity",
+      "valueId": "2cc66cb0-d0a6-41f5-8324-2df937226541",
+      "valueLabel": "Bosch Energy and Building Solutions B.V."
+    },
+    {
+      "fieldId": "691cf1c93001c782b9560ab7",
+      "fieldLabel": "Division full name",
+      "valueId": "9129badf-927e-44a3-a58b-fcfd9c21f2a1",
+      "valueLabel": "Building Technologies"
+    },
+    {
+      "fieldId": "5abe27936d8bc56863dd9745",
+      "fieldLabel": "Position type",
+      "valueId": "c7b4da31-6f38-405a-b2e8-08a76e3c3f2c",
+      "valueLabel": "Professional"
+    },
+    {
+      "fieldId": "COUNTRY",
+      "fieldLabel": "Country/Region",
+      "valueId": "nl",
+      "valueLabel": "Netherlands"
+    },
+    {
+      "fieldId": "586a971ee4b0daa006ae1077",
+      "fieldLabel": "Brands",
+      "valueId": "default",
+      "valueLabel": "Bosch Group"
+    },
+    {
+      "fieldId": "586a996ce4b05fd937b86097",
+      "fieldLabel": "Working Country",
+      "valueId": "bb6cfa09-ac14-4f15-9283-e10e3ed27043",
+      "valueLabel": "Netherlands"
+    },
+    {
+      "fieldId": "586a9b22e4b05fd937b8609a",
+      "fieldLabel": "Local Grade",
+      "valueId": "353ad917-67e6-4867-ae48-4b43b7eeac97",
+      "valueLabel": "NL_Tariff_Experienced"
+    },
+    {
+      "fieldId": "586a99a5e4b05fd937b86099",
+      "fieldLabel": "Division",
+      "valueId": "d7b54d05-61b3-4242-bd3d-cde1ec339e50",
+      "valueLabel": "BT"
+    }
+  ],
+  "releasedDate": "2026-08-21T14:07:25.304Z",
+  "creator": { "name": "Jaap van den Broek Humphrey", "avatarUrl": "" },
+  "postingUrl": "https://jobs.smartrecruiters.com/BoschGroup/744000144772856-project-coordinator-safety-security-solutions",
+  "applyUrl": "https://jobs.smartrecruiters.com/BoschGroup/744000144772856-project-coordinator-safety-security-solutions?oga=true",
+  "referralUrl": "https://jobs.smartrecruiters.com/external-referrals/company/BoschGroup/publication/e2a88eaf-43f7-49ec-b025-ac5851abaa96?dcr_ci=BoschGroup",
+  "jobAd": {
+    "sections": {
+      "companyDescription": {
+        "title": "Bedrijfsomschrijving",
+        "text": "<p><strong>Project Coordinator – Safety &amp; Security Solutions&#xa0;</strong></p><p><em>Werk aan veiligheid die dagelijks het verschil maakt.&#xa0;</em></p><p>Stel je voor: een ziekenhuis waar brandveiligheid altijd gegarandeerd moet zijn. Een gemeentehuis waar bezoekers veilig en gecontroleerd toegang krijgen. Een voetbalstadion waar duizenden mensen vertrouwen op beveiligings- en veiligheidsinstallaties. Of een distributiecentrum waar continuïteit cruciaal is.&#xa0;</p><p>Binnen de Business Line Safety &amp; Security Solutions realiseert Bosch oplossingen die gebouwen veilig, beheersbaar en betrouwbaar maken.&#xa0;</p><p>Denk aan:&#xa0;</p><p>Safety&#xa0;</p><ul><li>Brandmeldinstallaties (BMI)&#xa0;</li><li>Ontruimingsinstallaties (OAI)&#xa0;</li><li>Monitoring- en beheersystemen&#xa0;</li><li>Gebouwgebonden veiligheidsoplossingen&#xa0;</li></ul><p>Security&#xa0;</p><ul><li>CCTV en videomanagement&#xa0;</li><li>Toegangscontrole&#xa0;</li><li>Intercomsystemen&#xa0;</li><li>Perimeterbeveiliging&#xa0;</li><li>Geïntegreerde securityplatformen&#xa0;</li></ul><p>Wat deze oplossingen gemeen hebben? Ze moeten werken wanneer het erop aankomt.&#xa0;En achter ieder succesvol project staat iemand die overzicht houdt, prioriteiten stelt en zorgt dat alle betrokkenen verder kunnen.&#xa0;</p><p>Daar kom jij in beeld.&#xa0;&#xa0;</p><p><strong>Waarom werken bij Bosch anders voelt.&#xa0;</strong></p><p>Bosch wordt niet geleid door aandeelhouders of kwartaaldoelstellingen.&#xa0;Bosch is een stabiele stichting met focus op:&#xa0;</p><ul><li>kwaliteit boven snelheid&#xa0;</li><li>duurzame klantrelaties&#xa0;</li><li>ontwikkeling van medewerkers&#xa0;</li><li>lange termijn samenwerking&#xa0;</li><li>technologie die ertoe doet&#xa0;</li></ul><p>Dat merk je in de praktijk.&#xa0;</p><p><em>Je krijgt verantwoordelijkheid, vertrouwen en ruimte om jezelf te ontwikkelen.&#xa0;</em></p><p>Ook het eerste jaarcontract zien wij als een zorgvuldige start van een samenwerking voor de lange termijn.&#xa0;Hier hoef je niet direct alle antwoorden te hebben.&#xa0;</p><p><em>We investeren juist graag in mensen die willen leren.&#xa0;</em></p>"
+      },
+      "jobDescription": {
+        "title": "Vacatureomschrijving",
+        "text": "<p><strong>Jouw rol: de spil tussen klant, techniek en uitvoering.&#xa0;</strong></p><p><em>Als Project Coordinator Safety &amp; Security Solutions ondersteun je een portefeuille van ongeveer 40 klanten.&#xa0;</em></p><p>De opdrachten lopen uiteen van:&#xa0;</p><ul><li>kleinere werkzaamheden vanaf ongeveer € 2.500&#xa0;</li><li>service- en onderhoudswerkzaamheden&#xa0;</li><li>technische modificaties&#xa0;</li><li>grotere projecten van € 100.000 en meer&#xa0;</li></ul><p>Dat klinkt als veel.&#xa0;Maar die werkzaamheden komen niet allemaal tegelijk.&#xa0;</p><p>De portefeuille is juist opgebouwd uit opdrachten met verschillende doorlooptijden, complexiteit en urgentie.&#xa0;</p><p>Sommige werkzaamheden zijn binnen enkele dagen afgerond.&#xa0;Andere lopen weken of maanden door.&#xa0;</p><p><em>De kracht van deze functie zit in het behouden van overzicht binnen die verschillende stromen.&#xa0;Jij zorgt dat niets tussen wal en schip raakt.&#xa0;</em></p><p><strong>Waarom deze functie interessant is.</strong></p><p>Je hoeft vooraf niet alles van Safety én Security te weten.&#xa0;</p><p>Sterker nog:&#xa0;</p><p>Veel collega's starten met kennis van één van beide vakgebieden.&#xa0;</p><p>Misschien heb jij ervaring met:&#xa0;</p><p>brandmeld- en ontruimingsinstallaties&#xa0;</p><p>óf juist met:&#xa0;</p><p>camera-, toegangscontrole- of beveiligingssystemen&#xa0;</p><p>Bosch vindt het belangrijk dat je jezelf ook buiten jouw eerste specialisme kunt ontwikkelen.&#xa0;Heb je een achtergrond in Safety? Dan kun je Security leren.&#xa0;Heb je ervaring in Security? Dan kun je kennismaken met Safety.&#xa0;</p><p>In gesprek kijken we samen waar jouw kracht ligt én waar jouw ontwikkelmogelijkheden liggen.&#xa0;</p><p><strong>Jouw impact&#xa0;</strong></p><p>Projectcoördinatie &amp; planning&#xa0;</p><ul><li>Je zorgt dat projecten voorspelbaar en beheersbaar blijven.&#xa0;</li><li>Je bewaakt planning, voortgang en afspraken&#xa0;</li><li>Je ondersteunt bij capaciteit- en resourceplanning&#xa0;</li><li>Je houdt overzicht over meerdere projecten en werkzaamheden tegelijk&#xa0;</li><li>Je zorgt dat wijzigingen tijdig worden opgepakt en verwerkt&#xa0;</li><li>Je signaleert risico's voordat ze impact krijgen op het project&#xa0;</li></ul><p><em>Jij zorgt dat projecten vooruit blijven bewegen.&#xa0;</em></p><p>Communicatie &amp; afstemming&#xa0;</p><ul><li>Je bent de schakel tussen klant, techniek en uitvoering.&#xa0;</li><li>Je organiseert afstemming tussen klanten, engineers en servicetechnici&#xa0;</li><li>Je zorgt dat alle betrokken partijen beschikken over actuele informatie&#xa0;</li><li>Je bewaakt verwachtingen en gemaakte afspraken&#xa0;</li><li>Je verzorgt correcte documentatie, overdrachten en opvolging&#xa0;</li></ul><p><em>Dankzij jouw overzicht kunnen collega's efficiënt samenwerken.&#xa0;</em></p><p>Commerciële ondersteuning&#xa0;</p><ul><li>Je helpt projecten niet alleen technisch, maar ook organisatorisch succesvol te maken.&#xa0;</li><li>Je ondersteunt bij offertes en werkvoorbereiding&#xa0;</li><li>Je houdt overzicht over klantverzoeken en wijzigingen&#xa0;</li><li>Je draagt bij aan een professionele klantbeleving&#xa0;</li><li>Je helpt kansen en verbeteringen zichtbaar te maken&#xa0;</li></ul><p><em>Jij zorgt dat klanten ervaren waarom ze voor Bosch kiezen.&#xa0;</em></p><p>De omgeving: technisch, afwisselend en leerzaam&#xa0;</p><p>Je werkt dagelijks samen met:&#xa0;</p><ul><li>klanten&#xa0;</li><li>engineers&#xa0;</li><li>servicetechnici&#xa0;</li><li>projectleiders&#xa0;</li><li>leveranciers&#xa0;</li><li>interne specialisten&#xa0;</li></ul><p>Geen dag is hetzelfde.&#xa0;</p><p>De ene ochtend organiseer je een wijziging aan een brandmeldinstallatie voor een ziekenhuis.&#xa0;Dezelfde middag stem je een uitbreiding van een camerasysteem af voor een gemeentelijke klant.&#xa0;</p><p><em>Juist die combinatie van techniek, klantcontact en coördinatie maakt deze functie zo afwisselend.&#xa0;</em></p>"
+      },
+      "qualifications": {
+        "title": "Functie-eisen",
+        "text": "<p><strong>Wat jij meebrengt&#xa0;</strong></p><p>Must-haves&#xa0;</p><ul><li>MBO+ of HBO werk- en denkniveau&#xa0;</li><li>Elektrotechnische achtergrond of technische opleiding&#xa0;</li><li>Affiniteit met ICT en netwerkgedreven systemen&#xa0;</li><li>Aantoonbare affiniteit met Safety óf Security&#xa0;</li><li>Goede organisatorische vaardigheden&#xa0;</li><li>Sterke communicatieve vaardigheden&#xa0;</li><li>Gestructureerde werkhouding&#xa0;</li></ul><p>Mooi meegenomen&#xa0;</p><ul><li>Ervaring met brandmeld- of ontruimingsinstallaties&#xa0;</li><li>Ervaring met CCTV, toegangscontrole of intercomsystemen&#xa0;</li><li>Ervaring binnen projectondersteuning, werkvoorbereiding of coördinatie&#xa0;</li><li>Kennis van gebouwgebonden installaties&#xa0;</li></ul><p><strong>Wie jij bent&#xa0;</strong></p><ul><li>Je houdt overzicht, ook als er meerdere kleine modificaties en grotere projecten tegelijkertijd lopen.&#xa0;</li><li>Je blijft rustig wanneer een klant belt, een engineer wacht op informatie en een planning aangepast moet worden.&#xa0;</li><li>Je denkt vooruit en ziet vaak al wat er nodig is voordat anderen daarom vragen.&#xa0;</li><li>Je communiceert makkelijk met zowel technische specialisten als klanten zonder technische achtergrond.&#xa0;</li><li>Je vindt het leuk om dingen te organiseren en krijgt energie van een project dat dankzij jouw inzet soepel verloopt.&#xa0;</li><li>Je bent nieuwsgierig en wilt begrijpen hoe Safety- en Securitysystemen daadwerkelijk functioneren.&#xa0;</li></ul><p><strong>Jouw groeipad bepaal je grotendeels zelf&#xa0;</strong></p><p>Veel collega's starten met kennis van één vakgebied.&#xa0;Een kandidaat uit brandveiligheid leert later ook securityoplossingen kennen.&#xa0;Een kandidaat uit de beveiliging ontdekt later de wereld van brand- en ontruimingsinstallaties.&#xa0;Anderen groeien door richting projectmanagement of servicecoördinatie.&#xa0;</p><p><em>Bosch zoekt niet de perfecte specialist van vandaag.&#xa0;Bosch zoekt mensen die zich willen ontwikkelen tot de specialist van morgen.&#xa0;Belangrijker is dat je technische affiniteit hebt, overzicht houdt en graag wilt leren.&#xa0;</em></p><p><strong>Groeien binnen Bosch&#xa0;</strong></p><p>Deze functie biedt veel meer dan alleen coördineren.&#xa0;</p><p>Je leert:&#xa0;</p><ul><li>de wereld van Safety&#xa0;</li><li>de wereld van Security&#xa0;</li><li>projectorganisatie&#xa0;</li><li>serviceprocessen&#xa0;</li><li>klantmanagement&#xa0;</li><li>technische systemen&#xa0;</li></ul><p><em>Bosch investeert graag in mensen die zich willen ontwikkelen, doorgroeien naar een andere positie is dus heel goed mogelijk.&#xa0;</em></p>"
+      },
+      "additionalInformation": {
+        "title": "Aanvullende informatie",
+        "text": "<p><strong>Wat Bosch jou biedt:&#xa0;</strong></p><ul><li>Marktconform salaris passend bij jouw ervaring&#xa0;</li><li>38 verlofdagen (25 vakantiedagen + 13 ADV)&#xa0;</li><li>Sterke pensioenregeling (PMT)&#xa0;</li><li>Jaarcontract met intentie tot langdurige samenwerking&#xa0;</li><li>Laptop en iPhone&#xa0;</li><li>Hybride werken en flexibele werktijden&#xa0;</li><li>Werken vanuit Berkel en Rodenrijs&#xa0;</li><li>Veel ruimte voor opleiding, training en certificering&#xa0;</li><li>Mogelijkheid om je binnen meerdere veiligheidsdomeinen te ontwikkelen&#xa0;</li><li>Professionele collega's met veel technische kennis&#xa0;</li><li>Een stabiele internationale organisatie met een lange termijn visie&#xa0;</li></ul><p><strong>Waarom jij dit wilt.&#xa0;</strong></p><p>Omdat je:&#xa0;</p><ul><li>techniek interessant vindt&#xa0;</li><li>graag overzicht creëert&#xa0;</li><li>energie krijgt van organiseren en samenwerken&#xa0;</li><li>wilt werken met klanten én techniek&#xa0;</li><li>jezelf wilt ontwikkelen binnen Safety én Security&#xa0;</li><li>verantwoordelijkheid wilt nemen&#xa0;</li><li>wilt doorgroeien binnen een professionele organisatie&#xa0;</li></ul><p>Dit is de rol voor mensen die begrijpen dat succesvolle projecten niet ontstaan door toeval.&#xa0;Ze ontstaan doordat iemand overzicht houdt, vooruitdenkt en zorgt dat alles samenkomt.&#xa0;</p><p><strong>Klaar om impact te maken binnen Safety &amp; Security?</strong>&#xa0;</p><p>Wil jij werken aan projecten die bijdragen aan de veiligheid van mensen, gebouwen en organisaties?&#xa0;</p><p>👉 Solliciteer vandaag nog en werk <strong>#LikeABosch</strong>.&#xa0;<br>\n&#xa0;</p><p><em><strong>-- Dear International talent, we can’t hire or train non-Dutch speakers (C2 level) for this position. Commanding the Dutch language is inherent to the job. We appreciate your understanding and wish you the very best in your search. --&#xa0;</strong></em></p>"
+      }
+    }
+  },
+  "active": true,
+  "visibility": "PUBLIC",
+  "industry": { "id": "security_systems_services", "label": "Security Systems Services" },
+  "function": { "id": "project_management", "label": "Project Management" },
+  "experienceLevel": { "id": "mid_senior_level", "label": "Mid-Senior Level" },
+  "typeOfEmployment": { "id": "contract", "label": "Contract" },
+  "language": { "code": "nl", "label": "Dutch", "labelNative": "Nederlands" }
+}

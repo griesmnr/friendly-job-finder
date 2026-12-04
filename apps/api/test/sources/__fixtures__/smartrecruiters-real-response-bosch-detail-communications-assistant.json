@@ -1,0 +1,150 @@
+{
+  "id": "744000144806059",
+  "name": "SENIOR IT COMMUNICATIONS ASSISTANT (35589)",
+  "uuid": "d2c7435a-e29f-4483-a116-796eb868c98a",
+  "jobId": "a1b96ed8-d579-4627-a8f0-8b7f7d269817",
+  "jobAdId": "a2181558-ecfa-4151-aafc-a6d0998b119d",
+  "defaultJobAd": true,
+  "refNumber": "REF294553D",
+  "company": { "name": "Bosch Group", "identifier": "BoschGroup" },
+  "location": {
+    "city": "Curitiba",
+    "region": "PR",
+    "country": "br",
+    "address": "Avenida Juscelino Kubitschek de Oliveira - Ld 11800",
+    "postalCode": "81450-902",
+    "remote": false,
+    "hybrid": false,
+    "latitude": "-25.5349041",
+    "longitude": "-49.31845089999999",
+    "fullLocation": "Curitiba, PR, Brazil"
+  },
+  "customField": [
+    {
+      "fieldId": "5abe2a4ab60a5e486a2d9b1d",
+      "fieldLabel": "Contract type",
+      "valueId": "1e46492b-d24f-460c-b095-38cf08a778d8",
+      "valueLabel": "Unlimited"
+    },
+    {
+      "fieldId": "5abe28e96d8bc56863dd9746",
+      "fieldLabel": "Tariff Area",
+      "valueId": "89e3308f-77ac-4db2-9957-49b221a76b0f",
+      "valueLabel": "Brazil Local Grades"
+    },
+    {
+      "fieldId": "586a997ee4b05fd937b86098",
+      "fieldLabel": "Legal Entity(acronym)",
+      "valueId": "8adcb306-e0ec-4495-965f-97ad717c3c61",
+      "valueLabel": "RBLA"
+    },
+    {
+      "fieldId": "586a99b5e4b0daa006ae1079",
+      "fieldLabel": "Working Location",
+      "valueId": "a6b67848-288a-4d59-8926-9d432da283f6",
+      "valueLabel": "Curitiba"
+    },
+    {
+      "fieldId": "5abe295a6d8bc56863dd9747",
+      "fieldLabel": "Global Salary Level",
+      "valueId": "427b1359-5057-4375-a2ae-6c649782296d",
+      "valueLabel": "Experienced/ Middle Tariff"
+    },
+    {
+      "fieldId": "69ca83a2489188782a1e9f87",
+      "fieldLabel": "Direct Or Indirect",
+      "valueId": "1aefbf4c-c10a-422e-a975-a504a7117792",
+      "valueLabel": "Indirect"
+    },
+    {
+      "fieldId": "5abe29f9b60a5e486a2d9b1c",
+      "fieldLabel": "Working hours",
+      "valueId": "60756b3e-dbab-4353-ac3a-0064d2bb27d8",
+      "valueLabel": "Full-time"
+    },
+    {
+      "fieldId": "586a9995e4b0daa006ae1078",
+      "fieldLabel": "Legal Entity",
+      "valueId": "ac40ae51-3cf3-4683-9bdd-9e334dd485be",
+      "valueLabel": "Robert Bosch Ltda."
+    },
+    {
+      "fieldId": "691cf1c93001c782b9560ab7",
+      "fieldLabel": "Division full name",
+      "valueId": "010db496-f6ec-4416-90a5-6f15534b537e",
+      "valueLabel": "Bosch Global Service Solutions"
+    },
+    {
+      "fieldId": "5abe27936d8bc56863dd9745",
+      "fieldLabel": "Position type",
+      "valueId": "c7b4da31-6f38-405a-b2e8-08a76e3c3f2c",
+      "valueLabel": "Professional"
+    },
+    {
+      "fieldId": "COUNTRY",
+      "fieldLabel": "Country/Region",
+      "valueId": "br",
+      "valueLabel": "Brazil"
+    },
+    {
+      "fieldId": "586a971ee4b0daa006ae1077",
+      "fieldLabel": "Brands",
+      "valueId": "default",
+      "valueLabel": "Bosch Group"
+    },
+    {
+      "fieldId": "586a996ce4b05fd937b86097",
+      "fieldLabel": "Working Country",
+      "valueId": "38ffb1d7-cfdc-48e1-a641-1e66623f5afb",
+      "valueLabel": "Brazil"
+    },
+    {
+      "fieldId": "586a9b22e4b05fd937b8609a",
+      "fieldLabel": "Local Grade",
+      "valueId": "346fb6b3-0c79-4432-a690-bc1af0bf16a2",
+      "valueLabel": "BR_MN"
+    },
+    {
+      "fieldId": "586a99a5e4b05fd937b86099",
+      "fieldLabel": "Division",
+      "valueId": "SO",
+      "valueLabel": "SO"
+    }
+  ],
+  "releasedDate": "2026-08-21T16:24:37.799Z",
+  "creator": { "name": "", "avatarUrl": "" },
+  "postingUrl": "https://jobs.smartrecruiters.com/BoschGroup/744000144806059-senior-it-communications-assistant-35589-",
+  "applyUrl": "https://jobs.smartrecruiters.com/BoschGroup/744000144806059-senior-it-communications-assistant-35589-?oga=true",
+  "referralUrl": "https://jobs.smartrecruiters.com/external-referrals/company/BoschGroup/publication/d2c7435a-e29f-4483-a116-796eb868c98a?dcr_ci=BoschGroup",
+  "jobAd": {
+    "sections": {
+      "companyDescription": {
+        "title": "Descrição da empresa",
+        "text": "<p><em>Na Bosch, moldamos o futuro por meio das inovações tecnológicas de alta qualidade e de serviços que despertam entusiasmo e melhoram a vida das pessoas. Temos uma promessa sólida para nossos colaboradores: crescemos juntos, gostamos do nosso trabalho e inspiramos uns aos outros. Junte-se a nós e sinta a diferença.</em></p>"
+      },
+      "jobDescription": {
+        "title": "Descrição da vaga",
+        "text": "<p><strong>Main Responsibilities:</strong></p><p>We are looking for an Internal Communication Assistant to support the development and execution of<br>\ncommunication strategies that foster employee engagement and ensure effective communication across<br>\nthe organization.</p><ul><li>Develop, plan, and execute internal communication strategies and campaigns that support business objectives and employee engagement.</li><li>Create compelling content for multiple communication channels, including newsletters, announcements, presentations, intranet pages, and multimedia materials.</li><li>Manage and continuously improve internal communication channels, ensuring content is relevant, accurate, and engaging.</li><li>Maintain communication channels and distribution lists to enable effective, timely, and targeted communication.</li><li>Plan and coordinate internal events, campaigns, and employee engagement initiatives from concept to execution.</li><li>Partner with local and international stakeholders to align communication initiatives and support organizational change and business priorities.</li><li>Monitor communication effectiveness and identify opportunities to improve processes, channels, and employee reach.</li><li>Ensure consistency in messaging, branding, and tone of voice across all internal</li></ul>"
+      },
+      "qualifications": {
+        "title": "Qualificações",
+        "text": "<p><strong><em>Minimum Qualifications </em></strong><br>\n&#xa0;</p><ul><li>Bachelor's degree in&#xa0;Communications, Marketing, Public Relations, Design, or a related field.</li><li><em>English (fluent is mandatory)</em><br>\n&#xa0;</li></ul><p><em>IT (which software/tools are required to perform the activity and level of knowledge):</em></p><ul><li><em>Proficient in Microsoft Office (Excel, PowerPoint, Outlook, Word)</em></li><li><em>Experience with Microsoft AzureDevOps, Microsoft SharePoint, Microsoft Teams, Atlassian Confluence, MIRO&#xa0; nd AI Tools (e.g. Microsoft Co-pilot).</em></li><li><em>Experience in internal communications, corporate communications, employee engagement, or a related area.</em></li><li><em>Strong organizational and project management skills, with the ability to manage multiple priorities in a dynamic environment.</em></li><li><em>Experience creating engaging communication materials across multiple formats and channels.</em></li><li><em>Strong collaboration and stakeholder management skills, particularly in an international environment.</em></li><li><em>Experience with Adobe Creative Cloud applications (such as InDesign, Photoshop, Illustrator, or Premiere Pro) is considered a plus.</em></li><li><em>Familiarity with intranet platforms, content management systems, or email communication tools is an advantage.</em></li></ul>"
+      },
+      "additionalInformation": {
+        "title": "Informações adicionais",
+        "text": "<p><strong><em>Benefícios da Bosch</em></strong></p><ul><li><em>Programas de Bem-Estar e Saúde: avaliação preventiva anual, ambulatório dentro da localidade para atendimento durante o horário de trabalho, programa antitabagismo, programa de saúde mental, fisioterapia e curso de gestante</em></li><li><em>Assistência médica e odontológica</em></li><li><em>Política de reembolso para algumas condições especiais de saúde</em></li><li><em>Subsídio para medicamentos através da Funcional Health</em></li><li><em>Jornadas de trabalho flexível com política de home office (não aplicado para horistas)</em></li><li><em>Jornada de 40 horas/semanal </em></li><li><em>Participação nos lucros e resultados (PLR) </em></li><li><em>Política de expatriação internacional e de transferências nacionais&#xa0; </em></li><li><em>Plano de previdência privada e empréstimos com taxas diferenciadas</em></li><li><em>Seguro de vida&#xa0;&#xa0; </em></li><li><em>Associação opcional ao Clube da Bosch dentro da planta com academia, churrasqueiras, campos de futebol e society, espaço para eventos, ginásio de esportes, quadras de areia, quadra de tênis, lanchonete e calendário anual de eventos</em></li><li><em>Auxílio para mamães com creche na planta (verificar vagas e condições)</em></li><li><em>Licença maternidade e adoção estendida de 180 dias&#xa0; </em></li><li><em>Licença paternidade e adoção de 20 dias </em></li><li><em>Alimentação no local de trabalho e Vale Alimentação </em></li><li><em>Ônibus fretado (ou Vale Transporte)</em></li><li><em>Estacionamento gratuito (para quem vem presencial)&#xa0; </em></li><li><em>Benefícios de fim de ano com Cesta de Natal e ave congelada</em></li><li><em>Brinquedo para filhos menores de 12 anos</em></li><li><em>Material escolar para colaboradores (até nível universitário) e filhos (até final do ensino médio)</em></li><li><em>Política de subsídios para cursos técnicos, pós-graduação, MBA, especializações e idiomas</em></li><li><em>Treinamentos e capacitações através da nossa universidade corporativa</em></li><li><em>Premiação por tempo de casa (a partir de 10 anos e a cada 5 anos)&#xa0; </em></li><li><em>Participação opcional em várias ações de voluntariado via Instituto Robert Bosch&#xa0; </em></li><li><em>Descontos com parceiros do clube: locação de veículos, mensalidade em universidades, cursos de idioma, lojas e outros</em><br>\n<br>\n<em>Leia nossos artigos no Medium e saiba como é trabalhar na área de Tecnologia da Bosch Brasil: </em><a href=\"https://medium.com/@boschtechbr\" rel=\"noopener noreferrer\"><em>Bosch Tech Brasil – Medium</em></a><em>&#xa0; </em><a href=\"https://medium.com/@boschtechbr\" rel=\"noopener noreferrer\"><em>https://medium.com/@boschtechbr</em></a></li></ul><p><strong><em>Informações adicionais</em></strong><em>&#xa0; </em></p><p><em>- Vaga elegível para pessoas com deficiência ou reabilitadas </em></p><p><em>- Não contratamos menores de 16 anos e somos contra o trabalho infantil </em></p><p><em>- Modelo de trabalho: <strong>Híbrido (2x por semana)</strong></em></p><p><em>- Se esta vaga for elegível ao modelo Home Office, a avaliação do posto de trabalho será uma das etapas do processo seletivo </em></p><p><em>- Área contratante: <strong>SO/BDO-A-AM51</strong></em></p><p><strong><em>Para colaboradores Bosch </em></strong><em>&#xa0;</em></p><p><em>- Prazo: <strong>26/07/2026</strong></em></p><p><em>- Sua candidatura pode ser feita internamente pelo site SmartHub </em></p><p><em>- Após se candidatar, recomendamos informar a sua liderança </em></p><p><em>- Verifique a elegibilidade desta vaga em nosso Programa de Indicações “Indica Ai” (conforme RCD 12030-000) </em></p><p><em>Na Bosch, acreditamos que a diversidade é o motor da inovação, por isso, todas as vagas são elegíveis para pessoas com deficiência, em situação vulnerável e grupos minoritários. </em></p><p><em>Junte-se a nós e sinta a diferença. </em><em>Work#LikeABosch.&#xa0; </em></p><p><a href=\"http://bosch.com.br/carreiras%C2%A0\" rel=\"noopener noreferrer\"><em>bosch.com.br/carreiras</em></a></p>"
+      }
+    }
+  },
+  "active": true,
+  "visibility": "PUBLIC",
+  "industry": { "id": "mechanical_engineering", "label": "Mechanical Or Industrial Engineering" },
+  "function": { "id": "information_technology", "label": "Information Technology" },
+  "experienceLevel": { "id": "executive", "label": "Executive" },
+  "typeOfEmployment": { "id": "permanent", "label": "Full-time" },
+  "language": {
+    "code": "pt-BR",
+    "label": "Portuguese (Brazil)",
+    "labelNative": "português (Brasil)"
+  }
+}
