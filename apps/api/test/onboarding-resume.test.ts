@@ -2,6 +2,12 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
 import { hashToken } from "../src/auth/tokens.js";
 import { closePool, getPool } from "../src/db/client.js";
+import {
+  createAnonymousResumeUpload,
+  createUser,
+  findPendingResumeByCorrelationTokenHash,
+  linkResumeToUser,
+} from "../src/db/queries.js";
 import { RESUME_TOKEN_COOKIE_NAME } from "../src/resumes/config.js";
 
 // --------------------------------------------------------------------------
@@ -255,5 +261,107 @@ describe("POST /onboarding/resume", () => {
       "SELECT file_name FROM resumes ORDER BY created_at",
     );
     expect(rows.rows.map((row) => row.file_name)).toEqual(["v1.pdf", "v2.pdf"]);
+  });
+});
+
+/**
+ * findPendingResumeByCorrelationTokenHash (ticket 95e99a7 adversarial
+ * review, round 1): it has to filter on user_id IS NULL, not just match on
+ * the hash, since it's the query GET /auth/google trusts to mean "this
+ * browser has a resume on file that hasn't been used yet". Covered at the
+ * query level directly, in addition to the HTTP-level regression test in
+ * test/auth.test.ts (which proves the whole route behaves correctly for
+ * this scenario) -- this one pins the specific function's contract.
+ */
+describe("findPendingResumeByCorrelationTokenHash", () => {
+  it("stops matching a hash once that resume has been linked to a user", async () => {
+    const hash = "pending-query-test-hash";
+    await createAnonymousResumeUpload({
+      correlationTokenHash: hash,
+      fileName: "resume.pdf",
+      contentType: "application/pdf",
+      fileBytes: Buffer.from("test"),
+    });
+
+    expect(await findPendingResumeByCorrelationTokenHash(hash)).not.toBeNull();
+
+    const user = await createUser("pending-query-test@example.com");
+    const linked = await linkResumeToUser(hash, user.id);
+    expect(linked).toBe(true);
+
+    // Same hash, now linked -- must no longer read as "pending".
+    expect(await findPendingResumeByCorrelationTokenHash(hash)).toBeNull();
+  });
+
+  it("returns null for a hash matching no row at all", async () => {
+    expect(await findPendingResumeByCorrelationTokenHash("no-such-hash-exists")).toBeNull();
+  });
+});
+
+/**
+ * linkResumeToUser's `AND user_id IS NULL` guard (ticket 95e99a7
+ * adversarial review, round 1): the reviewer's mutation test removed this
+ * clause entirely and the existing suite didn't notice, so the guarantee
+ * needed a test that fails specifically when the clause is gone -- i.e.
+ * one that proves a SECOND link attempt against an already-linked row is
+ * rejected, not merely that the FIRST (normal) link attempt succeeds.
+ */
+describe("linkResumeToUser", () => {
+  it("links an unlinked resume to a user", async () => {
+    const hash = "link-once-test-hash";
+    await createAnonymousResumeUpload({
+      correlationTokenHash: hash,
+      fileName: "resume.pdf",
+      contentType: "application/pdf",
+      fileBytes: Buffer.from("test"),
+    });
+    const user = await createUser("link-once-test@example.com");
+
+    const linked = await linkResumeToUser(hash, user.id);
+
+    expect(linked).toBe(true);
+    const row = await pool.query<{ user_id: string }>(
+      "SELECT user_id FROM resumes WHERE correlation_token_hash = $1",
+      [hash],
+    );
+    expect(row.rows[0].user_id).toBe(user.id);
+  });
+
+  it("refuses to re-link an already-linked resume to a DIFFERENT user, and leaves the original link untouched", async () => {
+    const hash = "no-reassignment-test-hash";
+    await createAnonymousResumeUpload({
+      correlationTokenHash: hash,
+      fileName: "resume.pdf",
+      contentType: "application/pdf",
+      fileBytes: Buffer.from("test"),
+    });
+    const userA = await createUser("user-a@example.com");
+    const userB = await createUser("user-b@example.com");
+
+    const firstLink = await linkResumeToUser(hash, userA.id);
+    expect(firstLink).toBe(true);
+
+    // Simulates a retained/reused correlation cookie being presented again
+    // -- whether via a replayed request, a second browser tab, or any
+    // other route that still has the hash -- being used to try to claim
+    // user A's already-linked resume for user B instead.
+    const secondLink = await linkResumeToUser(hash, userB.id);
+    expect(secondLink).toBe(false);
+
+    const row = await pool.query<{ user_id: string }>(
+      "SELECT user_id FROM resumes WHERE correlation_token_hash = $1",
+      [hash],
+    );
+    // Still user A's -- NOT reassigned to user B, and not nulled out either.
+    expect(row.rows[0].user_id).toBe(userA.id);
+    expect(row.rows[0].user_id).not.toBe(userB.id);
+  });
+
+  it("is a no-op (returns false) when the hash matches no row at all", async () => {
+    const user = await createUser("no-row-test@example.com");
+
+    const linked = await linkResumeToUser("no-such-hash-exists", user.id);
+
+    expect(linked).toBe(false);
   });
 });

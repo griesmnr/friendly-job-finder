@@ -754,10 +754,23 @@ export async function createAnonymousResumeUpload(
 }
 
 /**
- * Whether a pending (unlinked) anonymous upload exists for this correlation
+ * Whether a PENDING (unlinked) anonymous upload exists for this correlation
  * token hash -- the gate GET /auth/google checks before starting a Google
  * sign-in at all (see src/auth/routes.ts): no resume on file for this
  * browser, no sign-in.
+ *
+ * `AND user_id IS NULL` is load-bearing, not decorative -- this function's
+ * name promises "pending", and before this fix (adversarial review on
+ * ticket 95e99a7, round 1) it didn't check that at all: it matched a
+ * resume row regardless of whether it had already been linked to someone.
+ * That meant the resume cookie from a sign-in that already completed could
+ * be presented to GET /auth/google AGAIN and still pass -- letting someone
+ * start a second sign-in off a resume that was never (re-)uploaded for it.
+ * Once a resume is linked, its cookie must count as spent for THIS check:
+ * a returning user with a stale (or otherwise still-held) resume cookie is
+ * expected to upload again, same as any other visitor with no resume on
+ * file -- see SplashPage.tsx / auth/routes.ts for why that's an accepted
+ * product decision, not a gap to route around here.
  */
 export async function findPendingResumeByCorrelationTokenHash(
   correlationTokenHash: string,
@@ -765,7 +778,7 @@ export async function findPendingResumeByCorrelationTokenHash(
   const result = await getPool().query<ResumeRow>(
     `SELECT id, user_id, file_name, content_type, file_size, created_at
      FROM resumes
-     WHERE correlation_token_hash = $1`,
+     WHERE correlation_token_hash = $1 AND user_id IS NULL`,
     [correlationTokenHash],
   );
   return result.rows.length > 0 ? mapResumeRow(result.rows[0]) : null;
