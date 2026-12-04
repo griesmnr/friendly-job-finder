@@ -40,6 +40,48 @@ services:
       interval: 2s
       timeout: 5s
       retries: 15
+  # A SECOND, wholly separate Postgres instance -- own container, own
+  # volume, own published port -- used ONLY by the test suite. Added by
+  # ticket dc5fe83 after `pnpm -r test` TRUNCATEd `postgres` above (the
+  # service holding Nicole's real, imported job-application data) because
+  # nothing distinguished "disposable test target" from "real data" at the
+  # env-var level. See apps/api/test/helpers/test-db-guard.ts for the other
+  # half of the fix (a fail-closed check at TRUNCATE time, which still
+  # applies even if this container is somehow pointed at by mistake).
+  #
+  # Deliberately NOT just a second database inside the SAME `postgres`
+  # container: that would still mean a single misconfigured POSTGRES_PORT
+  # reaches the real data, whereas a separate container+volume physically
+  # cannot, regardless of what else goes wrong. Started by a plain
+  # `docker compose up -d`, same as `postgres` -- no profile gate, since the
+  # whole point is that it's always there to point tests at.
+  #
+  # Credentials are hardcoded below, not sourced from .env: this database
+  # never holds anything but throwaway test fixtures, so there is nothing
+  # here worth the indirection .env gives real secrets. Overriding these
+  # would just make it look less obviously disposable.
+  postgres-test:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: jobsearch_test
+      POSTGRES_PASSWORD: jobsearch_test
+      POSTGRES_DB: jobsearch_test
+    ports:
+      # Loopback only, same reasoning as `postgres` above. POSTGRES_TEST_PORT
+      # (.env.example) defaults to 5433 -- deliberately NOT 5432, so this
+      # can run alongside `postgres` without a collision, and so a stray
+      # `psql -p 5432` typed out of habit lands on the real database (where
+      # the guard in test-db-guard.ts would still save you) rather than
+      # quietly "succeeding" against this one.
+      - "127.0.0.1:${POSTGRES_TEST_PORT:-5433}:5432"
+    volumes:
+      - postgres-test-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U jobsearch_test"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
   dev:
     # Not started by a plain `docker compose up -d` -- only postgres and
     # rabbitmq are (the profiles list on THIS service, not on the others).
@@ -86,3 +128,4 @@ services:
 
 volumes:
   postgres-data:
+  postgres-test-data:

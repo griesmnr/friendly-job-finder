@@ -7,6 +7,7 @@ import {
   createUser,
   getApplicationStatusHistory,
 } from "../src/db/queries.js";
+import { truncateTestTables } from "./helpers/test-db-guard.js";
 
 // --------------------------------------------------------------------------
 // These tests run against a REAL Postgres, migrated with apps/api's
@@ -46,9 +47,12 @@ beforeAll(async () => {
 });
 
 // RESTART IDENTITY CASCADE also resets status_events' bigserial id, which
-// the ordering tests below rely on starting from a known point.
+// the ordering tests below rely on starting from a known point. Goes
+// through truncateTestTables (test/helpers/test-db-guard.ts), which refuses
+// to run unless this is unambiguously a disposable test database -- see
+// that file for why (ticket dc5fe83).
 beforeEach(async () => {
-  await pool.query("TRUNCATE users, applications, status_events RESTART IDENTITY CASCADE");
+  await truncateTestTables(pool, ["users", "applications", "status_events"]);
 });
 
 afterAll(async () => {
