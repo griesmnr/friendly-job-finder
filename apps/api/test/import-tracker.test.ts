@@ -457,6 +457,60 @@ describe("importTrackerData", () => {
     }
   });
 
+  it("review fix #1 (round 4, mixC): a job_url-backfill candidate is NOT silently claimed " +
+    "when ANOTHER entry in the same batch also contends for that (company, role) -- the " +
+    "takeover is skipped+reported instead, and stays stable (no flip-flop, no permanent " +
+    "silent skip) across repeated runs", async () => {
+    await createUser(OWNER_EMAIL);
+
+    // An earlier export already created a no-URL application (e.g. a
+    // "heard from a referral" record with no link).
+    const earlierExport = exportOf([
+      entry({ co: "ZillowC", role: "Eng", status: "heard", job_url: "NO_URL" }),
+    ]);
+    const earlier = await importTrackerData(earlierExport, OWNER_EMAIL);
+    expect(earlier.created).toBe(1);
+    expect(await countRows("applications")).toBe(1);
+
+    // A LATER export re-states that same no-URL entry AND, in the SAME
+    // batch, adds a brand-new job_url entry for the identical
+    // company+role. The job_url entry's direct lookup misses (it's a
+    // new URL), so it would otherwise fall back to backfilling the
+    // existing no-URL application -- exactly the ambiguous collision
+    // the field guide's Zillow warning describes, just surfacing a
+    // batch later than it would for two brand-new entries.
+    const laterExport = exportOf([
+      entry({ co: "ZillowC", role: "Eng", status: "heard", job_url: "NO_URL" }),
+      entry({ co: "ZillowC", role: "Eng", status: "sent", job_url: "https://zillowc.example/1" }),
+    ]);
+
+    for (let i = 0; i < 3; i++) {
+      const result = await importTrackerData(laterExport, OWNER_EMAIL);
+
+      // Neither entry is allowed to touch the existing application: no
+      // creation, no update/takeover, no silent "unchanged" either --
+      // both are reported as ambiguous every single time.
+      expect(result.created).toBe(0);
+      expect(result.updated).toEqual([]);
+      expect(result.unchanged).toBe(0);
+      expect(result.skippedAmbiguous).toHaveLength(2);
+      for (const skipped of result.skippedAmbiguous) {
+        expect(skipped).toMatchObject({ company: "ZillowC", role: "Eng" });
+      }
+
+      // The pre-existing no-URL application's history is untouched:
+      // still exactly one application, still at its original status,
+      // still with no job_url -- never silently taken over.
+      expect(await countRows("applications")).toBe(1);
+      const rows = await pool.query<{ job_url: string | null }>("SELECT job_url FROM applications");
+      expect(rows.rows).toEqual([{ job_url: null }]);
+      const history = await getApplicationStatusHistory(
+        (await pool.query<{ id: string }>("SELECT id FROM applications")).rows[0].id,
+      );
+      expect(history.map((e) => e.status)).toEqual(["heard_back"]);
+    }
+  });
+
   it("review fix #2: a status-change import preserves pre-existing notes (e.g. a manual " +
     "edit) instead of erasing them", async () => {
     const user = await createUser(OWNER_EMAIL);

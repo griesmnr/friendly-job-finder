@@ -324,6 +324,28 @@ export async function importTrackerData(
           continue;
         }
         if (noUrlCandidates.length === 1) {
+          // Round 4: a single no-URL candidate to backfill is only safe to
+          // CLAIM if nothing ELSE in this batch is also contending for the
+          // same (company, role) identity. Without this check, a batch
+          // that re-states an existing no-URL application's own entry
+          // (e.g. a "heard" record) ALONGSIDE a brand-new job_url entry
+          // for the same company+role would let the job_url entry quietly
+          // take over that no-URL application's history -- the exact
+          // Zillow-collision shape the field guide warned about, just
+          // triggered a batch later than the mixA/mixB bugs: the takeover
+          // was never reported, and the no-URL entry would be silently
+          // and permanently skipped on every future run instead of ever
+          // being flagged as the collision it is.
+          const key = normalizeCompanyRoleKey(entry.co, entry.role);
+          const withinBatchCount = batchKeyCounts.get(key) ?? 0;
+          if (withinBatchCount > 1) {
+            summary.skippedAmbiguous.push({
+              company: entry.co,
+              role: entry.role,
+              reason: `${withinBatchCount} entries in THIS export share company+role "${entry.co} / ${entry.role}" -- refusing to let this job_url entry silently claim an existing no-URL application's history, skipped rather than guessed.`,
+            });
+            continue;
+          }
           existing = noUrlCandidates[0];
           backfillJobUrl = true;
         }
