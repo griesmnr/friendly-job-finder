@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { disconnectGmail, getSession, googleSignInUrl, listApplications } from "./api.ts";
+import {
+  disconnectGmail,
+  getPreferences,
+  getSession,
+  googleSignInUrl,
+  listApplications,
+  savePreferences,
+} from "./api.ts";
 
 describe("googleSignInUrl", () => {
   it("is a relative /api path, so apps/api's cookies are first-party", () => {
@@ -141,6 +148,110 @@ describe("getSession", () => {
     );
 
     const result = await getSession();
+
+    expect(result.ok).toBe(false);
+  });
+});
+
+describe("getPreferences", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("returns the saved preferences on success", async () => {
+    const data = {
+      titleInclude: ["Engineer"],
+      nearLocations: ["Seattle, WA"],
+      remoteOk: true,
+      dataSources: ["greenhouse"],
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify(data), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      ),
+    );
+
+    const result = await getPreferences();
+
+    expect(result).toEqual({ ok: true, data });
+    const [url] = vi.mocked(fetch).mock.calls[0] as [string];
+    expect(url).toBe("/api/preferences");
+  });
+
+  it("returns a failure result (not a throw) on a 401", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 401 })));
+
+    const result = await getPreferences();
+
+    expect(result).toEqual({ ok: false, status: 401 });
+  });
+
+  it("returns a failure result instead of throwing when fetch itself rejects", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+
+    const result = await getPreferences();
+
+    expect(result.ok).toBe(false);
+  });
+});
+
+describe("savePreferences", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("PUTs the complete desired state and returns the saved result", async () => {
+    const input = {
+      titleInclude: ["Engineer"],
+      nearLocations: ["Austin, TX"],
+      remoteOk: false,
+      dataSources: ["lever" as const],
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify(input), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      ),
+    );
+
+    const result = await savePreferences(input);
+
+    expect(result).toEqual({ ok: true, data: input });
+    const [url, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/preferences");
+    expect(init.method).toBe("PUT");
+    expect(JSON.parse(init.body as string)).toEqual(input);
+  });
+
+  it("returns a failure result (not a throw) on a 401", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 401 })));
+
+    const result = await savePreferences({
+      titleInclude: [],
+      nearLocations: [],
+      remoteOk: false,
+      dataSources: [],
+    });
+
+    expect(result).toEqual({ ok: false, status: 401 });
+  });
+
+  it("returns a failure result instead of throwing when fetch itself rejects", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+
+    const result = await savePreferences({
+      titleInclude: [],
+      nearLocations: [],
+      remoteOk: false,
+      dataSources: [],
+    });
 
     expect(result.ok).toBe(false);
   });

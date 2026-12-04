@@ -7,11 +7,12 @@ import { motion } from "framer-motion";
 import { useEffect, useState } from "react";
 
 import { Badge, type BadgeProps } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { getSession, listApplications } from "@/lib/api";
 import { deriveDisplayName } from "@/lib/displayName";
 import { getTimeOfDayGreeting } from "@/lib/greeting";
-import { navigate } from "@/lib/router";
+import { Link, navigate } from "@/lib/router";
 
 type LoadState = "loading" | "redirecting" | "error" | "loaded";
 
@@ -246,17 +247,30 @@ function ApplicationCard({ application }: { application: ApplicationResponse }) 
  * A user with no applications yet. Matches the splash page's voice
  * (warm, first-person, no corporate "No data available") rather than a
  * blank page or a generic placeholder.
+ *
+ * Also carries the CTA into /preferences (ticket 6fd665c) -- exactly the
+ * reachable, non-gating link the ticket asks for: a user who hasn't
+ * configured what they're looking for is the one who most needs pointing
+ * there, and this empty state is already the place that greets them.
+ * Deliberately NOT a forced redirect to /preferences before this page
+ * renders -- the ticket's own guidance prefers the simpler linked-page
+ * approach unless a full gate were nearly free, and it isn't (it would
+ * mean a new "has this user ever saved preferences" check on every
+ * dashboard load, for a UX call the ticket explicitly leaves optional).
  */
 function EmptyState() {
   return (
     <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.4 }}>
       <Card data-testid="dashboard-empty-state">
-        <CardContent className="flex flex-col items-center gap-2 py-16 text-center">
+        <CardContent className="flex flex-col items-center gap-3 py-16 text-center">
           <CardTitle className="text-xl">Nothing to show yet</CardTitle>
           <CardDescription className="max-w-sm text-base">
             Once you start applying, I'll pick up status updates from your inbox and they'll show up
             here automatically.
           </CardDescription>
+          <Button asChild data-testid="preferences-cta">
+            <Link to="/preferences">Tell me what you're looking for</Link>
+          </Button>
         </CardContent>
       </Card>
     </motion.div>
