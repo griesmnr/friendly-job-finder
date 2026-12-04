@@ -20,8 +20,10 @@ import {
   createApplication,
   findApplicationByJobUrl,
   findApplicationsByCompanyAndRole,
+  findApplicationsWithoutJobUrlByCompanyAndRole,
   findUserByEmail,
   getCurrentApplicationStatus,
+  updateApplicationJobUrl,
   updateApplicationNotes,
 } from "../src/db/queries.js";
 import type { Application } from "../src/db/types.js";
@@ -174,6 +176,46 @@ export function buildNotes(entry: TrackerExportEntry): string | null {
 }
 
 /**
+ * Case/whitespace-insensitive (company, role) key, matching exactly what
+ * the SQL fallback queries (findApplicationsByCompanyAndRole et al., in
+ * src/db/queries.ts) compare on -- used here in-process so the import can
+ * also catch two entries WITHIN THE SAME EXPORT that collide, not just an
+ * entry colliding with something already in the database.
+ */
+function normalizeCompanyRoleKey(company: string, role: string): string {
+  return `${company.trim().toLowerCase()}\u0000${role.trim().toLowerCase()}`;
+}
+
+/**
+ * Merges freshly-built notes into whatever notes already exist on an
+ * application, rather than replacing them outright (ticket 36e2c49 review
+ * fix #2: a plain overwrite here used to silently erase a manual edit, or
+ * anything an earlier sync had written, the moment a later import's notes
+ * happened to be shorter or absent).
+ *
+ * - No new notes content this time (`incoming` is null) -> whatever was
+ *   already there is left completely untouched.
+ * - New content, nothing there yet -> that content, stamped with the
+ *   import date so it's traceable to a particular export.
+ * - New content AND something already there -> the new, stamped block is
+ *   appended after the old content; nothing is dropped.
+ */
+export function mergeTrackerNotes(
+  existingNotes: string | null,
+  incomingNotes: string | null,
+  importedAt: Date,
+): string | null {
+  if (incomingNotes === null) {
+    return existingNotes;
+  }
+  const stamped = `[Imported ${importedAt.toISOString().slice(0, 10)}]\n${incomingNotes}`;
+  if (existingNotes === null || existingNotes.trim() === "") {
+    return stamped;
+  }
+  return `${existingNotes}\n\n${stamped}`;
+}
+
+/**
  * Imports already-parsed export data for the given owner email. Split out
  * from importTrackerFile so tests can exercise it directly against
  * in-memory fixtures instead of writing temp files for every case.
@@ -203,6 +245,26 @@ export async function importTrackerData(
     );
   }
 
+  const importedAt = data.exported_at ? new Date(data.exported_at) : new Date();
+
+  // Review fix #1: scan every NO_URL entry in THIS batch up front, before
+  // any write, for ones that collide with EACH OTHER on normalized
+  // (company, role) -- not just ones that collide with a row already in
+  // the database. Without this, two colliding entries in the same export
+  // (e.g. "ReviewDupCo/Eng/need" and "reviewdupco /eng/heard") would each
+  // see zero OTHER existing-DB matches on their own, so neither looks
+  // ambiguous in isolation -- they'd silently merge into one application,
+  // and because every later re-run of the same file hits the same false
+  // merge, the two entries' differing statuses would keep flipping that
+  // one application back and forth instead of being skipped.
+  const noUrlKeyCounts = new Map<string, number>();
+  for (const entry of data.apps) {
+    if (resolveJobUrl(entry) === null) {
+      const key = normalizeCompanyRoleKey(entry.co, entry.role);
+      noUrlKeyCounts.set(key, (noUrlKeyCounts.get(key) ?? 0) + 1);
+    }
+  }
+
   const summary: ImportSummary = {
     created: 0,
     updated: [],
@@ -215,9 +277,47 @@ export async function importTrackerData(
     const jobUrl = resolveJobUrl(entry);
     const notes = buildNotes(entry);
 
+    if (jobUrl === null) {
+      const key = normalizeCompanyRoleKey(entry.co, entry.role);
+      const withinBatchCount = noUrlKeyCounts.get(key) ?? 0;
+      if (withinBatchCount > 1) {
+        summary.skippedAmbiguous.push({
+          company: entry.co,
+          role: entry.role,
+          reason: `${withinBatchCount} entries in THIS export share company+role "${entry.co} / ${entry.role}" with no job_url to disambiguate -- skipped rather than guessed.`,
+        });
+        continue;
+      }
+    }
+
     let existing: Application | null;
+    // Review fix #3: once a direct job_url match misses, check whether
+    // this is really an entry that used to be NO_URL and has just been
+    // backfilled with a real link -- rather than assuming it's brand new
+    // and creating a duplicate application for a job already tracked.
+    let backfillJobUrl = false;
+
     if (jobUrl !== null) {
       existing = await findApplicationByJobUrl(user.id, jobUrl);
+      if (existing === null) {
+        const noUrlCandidates = await findApplicationsWithoutJobUrlByCompanyAndRole(
+          user.id,
+          entry.co,
+          entry.role,
+        );
+        if (noUrlCandidates.length > 1) {
+          summary.skippedAmbiguous.push({
+            company: entry.co,
+            role: entry.role,
+            reason: `${noUrlCandidates.length} existing no-URL applications match "${entry.co} / ${entry.role}" -- can't tell which one this URL now belongs to, skipped rather than guessed.`,
+          });
+          continue;
+        }
+        if (noUrlCandidates.length === 1) {
+          existing = noUrlCandidates[0];
+          backfillJobUrl = true;
+        }
+      }
     } else {
       const candidates = await findApplicationsByCompanyAndRole(user.id, entry.co, entry.role);
       if (candidates.length > 1) {
@@ -236,7 +336,7 @@ export async function importTrackerData(
         userId: user.id,
         company: entry.co,
         role: entry.role,
-        notes,
+        notes: mergeTrackerNotes(null, notes, importedAt),
         jobUrl,
       });
       await addStatusEvent({
@@ -249,10 +349,18 @@ export async function importTrackerData(
       continue;
     }
 
+    if (backfillJobUrl && jobUrl !== null) {
+      await updateApplicationJobUrl(existing.id, jobUrl);
+    }
+
     const currentStatus = await getCurrentApplicationStatus(existing.id);
     if (currentStatus === status) {
-      // True no-op: no write at all. This is what makes re-running the
-      // same export a second time produce zero new rows/status_events.
+      // True no-op on the status/notes front: the only write that can
+      // have happened above is a one-time job_url backfill, which itself
+      // becomes a no-op on the NEXT run of the same file (by then the
+      // direct job_url lookup finds it, so this branch isn't reached
+      // again) -- so re-running the same export still converges to zero
+      // new rows/status_events.
       summary.unchanged++;
       continue;
     }
@@ -263,7 +371,10 @@ export async function importTrackerData(
       source: "manual",
       rawNote: `Imported from tracker export (status: ${entry.status})`,
     });
-    await updateApplicationNotes(existing.id, notes);
+    const mergedNotes = mergeTrackerNotes(existing.notes, notes, importedAt);
+    if (mergedNotes !== existing.notes) {
+      await updateApplicationNotes(existing.id, mergedNotes);
+    }
     summary.updated.push({
       company: entry.co,
       role: entry.role,

@@ -454,12 +454,56 @@ export async function findApplicationsByCompanyAndRole(
 }
 
 /**
- * Overwrites an application's notes column. Used by the tracker-import
- * script to refresh notes from the latest export entry (free-text fields
- * like `need` change as Nicole's tracker does) whenever it creates an
- * application or logs a status change for one -- never on a true no-op
- * (unchanged status), so re-running the same export twice still touches
- * zero rows the second time.
+ * Like findApplicationsByCompanyAndRole, but restricted to applications
+ * that have NO job_url yet. Used by the tracker-import script's "an
+ * entry that used to be NO_URL just gained a real URL" case (ticket
+ * 36e2c49's review fix #3): when a job_url lookup misses, this is how it
+ * finds the pre-existing no-URL application that should adopt the URL
+ * instead of a duplicate being created. Deliberately does NOT also match
+ * applications that already have a (different) job_url -- those are
+ * genuinely different postings, not the same job gaining a link.
+ */
+export async function findApplicationsWithoutJobUrlByCompanyAndRole(
+  userId: string,
+  company: string,
+  role: string,
+): Promise<Application[]> {
+  const result = await getPool().query<ApplicationRow>(
+    `SELECT id, user_id, company, role, notes, job_url, created_at
+     FROM applications
+     WHERE user_id = $1
+       AND job_url IS NULL
+       AND lower(btrim(company)) = lower(btrim($2))
+       AND lower(btrim(role)) = lower(btrim($3))`,
+    [userId, company, role],
+  );
+  return result.rows.map(mapApplicationRow);
+}
+
+/**
+ * Sets an application's job_url -- used by the tracker-import script to
+ * backfill a URL onto a previously NO_URL application once the tracker
+ * export gives it one (ticket 36e2c49's review fix #3), rather than
+ * creating a duplicate application for the same job.
+ */
+export async function updateApplicationJobUrl(
+  applicationId: string,
+  jobUrl: string,
+): Promise<void> {
+  await getPool().query("UPDATE applications SET job_url = $1 WHERE id = $2", [
+    jobUrl,
+    applicationId,
+  ]);
+}
+
+/**
+ * Overwrites an application's notes column outright. Exists as a thin,
+ * named primitive for the rare case that really does call for a full
+ * replace; the tracker-import script itself now goes through
+ * mergeTrackerNotes (scripts/import-tracker.ts) before calling this, so a
+ * status-change import never destroys notes someone wrote by hand or a
+ * richer note an earlier sync left behind (ticket 36e2c49's review fix
+ * #2 -- a plain overwrite here used to erase exactly that).
  */
 export async function updateApplicationNotes(
   applicationId: string,

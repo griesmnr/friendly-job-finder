@@ -379,4 +379,122 @@ describe("importTrackerData", () => {
     expect(await countRows("applications")).toBe(applicationsAfterFirst);
     expect(await countRows("status_events")).toBe(eventsAfterFirst);
   });
+
+  // Review fixes (round 2) -----------------------------------------------
+
+  it("review fix #1: two NO_URL entries WITHIN THE SAME EXPORT that share a normalized " +
+    "(company, role) are both skipped as ambiguous -- not silently merged into one " +
+    "application -- and stay skipped (not flip-flopping) on a second identical run", async () => {
+    await createUser(OWNER_EMAIL);
+    const data = exportOf([
+      // Same normalized key ("reviewdupco" + "eng") under different
+      // casing/whitespace, different statuses -- exactly the shape the
+      // reviewer reproduced: these must NOT merge into a single row.
+      entry({ co: "ReviewDupCo", role: "Eng", status: "need", job_url: "NO_URL" }),
+      entry({ co: "reviewdupco ", role: " eng", status: "heard", job_url: "NO_URL" }),
+    ]);
+
+    const first = await importTrackerData(data, OWNER_EMAIL);
+
+    expect(first.created).toBe(0);
+    expect(first.updated).toEqual([]);
+    expect(first.unchanged).toBe(0);
+    expect(first.skippedAmbiguous).toHaveLength(2);
+    for (const skipped of first.skippedAmbiguous) {
+      expect(skipped.company).toMatch(/reviewdupco/i);
+      expect(skipped.reason).toMatch(/entries in THIS export share company\+role/);
+    }
+    expect(await countRows("applications")).toBe(0);
+    expect(await countRows("status_events")).toBe(0);
+
+    // Re-running the identical export must keep skipping both -- not
+    // flip an application's status back and forth between "need" and
+    // "heard" the way a false merge would.
+    const second = await importTrackerData(data, OWNER_EMAIL);
+    expect(second.created).toBe(0);
+    expect(second.updated).toEqual([]);
+    expect(second.skippedAmbiguous).toHaveLength(2);
+    expect(await countRows("applications")).toBe(0);
+    expect(await countRows("status_events")).toBe(0);
+  });
+
+  it("review fix #2: a status-change import preserves pre-existing notes (e.g. a manual " +
+    "edit) instead of erasing them", async () => {
+    const user = await createUser(OWNER_EMAIL);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Acme",
+      role: "Eng",
+      jobUrl: "https://acme.example/job/1",
+      notes: "Original sync notes.\n\nMANUAL EDIT: called the recruiter on Dec 2.",
+    });
+    await addStatusEvent({ applicationId: application.id, status: "applied", source: "manual" });
+
+    const data = exportOf([
+      entry({
+        co: "Acme",
+        role: "Eng",
+        status: "interview",
+        job_url: "https://acme.example/job/1",
+        need: "Prep for interview",
+      }),
+    ]);
+
+    await importTrackerData(data, OWNER_EMAIL);
+
+    const row = await pool.query<{ notes: string | null }>(
+      "SELECT notes FROM applications WHERE id = $1",
+      [application.id],
+    );
+    const notes = row.rows[0].notes;
+    expect(notes).not.toBeNull();
+    // The old content survived verbatim...
+    expect(notes).toContain("MANUAL EDIT: called the recruiter on Dec 2.");
+    // ...and the new entry's content was added, not substituted in place of it.
+    expect(notes).toContain("Need: Prep for interview");
+  });
+
+  it("review fix #3: an entry that used to be NO_URL and now has a real job_url backfills " +
+    "the existing no-URL application's job_url instead of creating a duplicate", async () => {
+    const user = await createUser(OWNER_EMAIL);
+    // First export: Fictiv/Platform Engineer has no link yet.
+    const firstExport = exportOf([
+      entry({ co: "Fictiv", role: "Platform Engineer", status: "backlog", job_url: "NO_URL" }),
+    ]);
+    const first = await importTrackerData(firstExport, OWNER_EMAIL);
+    expect(first.created).toBe(1);
+    expect(await countRows("applications")).toBe(1);
+
+    // Second export (a later day): same job, now with a real URL, and the
+    // status has moved on to "sent".
+    const secondExport = exportOf([
+      entry({
+        co: "Fictiv",
+        role: "Platform Engineer",
+        status: "sent",
+        job_url: "https://fictiv.example/platform-engineer",
+      }),
+    ]);
+    const second = await importTrackerData(secondExport, OWNER_EMAIL);
+
+    // Still exactly one application -- the URL was backfilled onto the
+    // existing row, not used to justify creating a second one.
+    expect(await countRows("applications")).toBe(1);
+    expect(second.created).toBe(0);
+    expect(second.updated).toEqual([
+      { company: "Fictiv", role: "Platform Engineer", from: "backlog", to: "applied" },
+    ]);
+
+    const applications = await pool.query<{ job_url: string | null }>(
+      "SELECT job_url FROM applications WHERE user_id = $1",
+      [user.id],
+    );
+    expect(applications.rows).toEqual([{ job_url: "https://fictiv.example/platform-engineer" }]);
+
+    // A third run of the SAME (second) export must now be a true no-op:
+    // the direct job_url lookup finds it this time, so idempotency holds.
+    const third = await importTrackerData(secondExport, OWNER_EMAIL);
+    expect(third).toMatchObject({ created: 0, updated: [], unchanged: 1, skippedAmbiguous: [] });
+    expect(await countRows("applications")).toBe(1);
+  });
 });
