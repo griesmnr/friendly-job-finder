@@ -468,14 +468,13 @@ describe("GoogleTokenResponse provenance", () => {
     // endpoint" is a compile-time guarantee, not a comment asking people
     // not to misuse an exported function.
     //
-    // The real enforcement is in the type system -- a `private constructor`
-    // plus a `#idToken` private field means no object literal is assignable
-    // to GoogleTokenResponse and `new GoogleTokenResponse(...)` does not
-    // compile outside the module, so the dangerous call simply cannot be
-    // written. Neither of those is observable at runtime, so what this test
-    // pins is the runtime half of the same shape: the class exposes no way
-    // to supply an ID token, and the only route to an instance is the
-    // static exchange.
+    // At compile time, a `private constructor` plus a `#idToken` private
+    // field mean no object literal is assignable to GoogleTokenResponse and
+    // `new GoogleTokenResponse(...)` does not compile outside the module.
+    // The runtime half -- the constructor refusing to run without the
+    // module-private CONSTRUCT_KEY -- is pinned by the tests below. This one
+    // pins the shape: the class exposes no way to supply or read an ID
+    // token, and the static exchange does produce a real instance.
     const descriptors = Object.getOwnPropertyNames(GoogleTokenResponse.prototype);
     expect(descriptors).toContain("readVerifiedIdentity");
     expect(descriptors).not.toContain("idToken");
@@ -505,6 +504,56 @@ describe("GoogleTokenResponse provenance", () => {
     expect(() => (forged as GoogleTokenResponse).readVerifiedIdentity(TEST_CLIENT_ID)).toThrow(
       TypeError,
     );
+  });
+
+  describe("refuses construction outside exchangeAuthorizationCode, at runtime", () => {
+    // `private constructor` is a TypeScript-only check: before the
+    // CONSTRUCT_KEY guard, each of these produced a genuine instance whose
+    // readVerifiedIdentity() returned whatever identity the forged ID token
+    // claimed -- a silent authentication bypass. They must now throw at
+    // construction, before any ID token is stored.
+    const forgedFields = {
+      accessToken: "x",
+      refreshToken: null,
+      expiresInSeconds: null,
+      scope: "",
+      idToken: makeIdToken({ email: "victim@example.com", sub: "attacker" }),
+    };
+    const NOT_DIRECT = /cannot be constructed directly/;
+
+    it("Reflect.construct with the fields alone", () => {
+      expect(() => Reflect.construct(GoogleTokenResponse, [forgedFields])).toThrow(NOT_DIRECT);
+    });
+
+    it("a type-asserted `new`", () => {
+      // biome-ignore lint/suspicious/noExplicitAny: this IS the bypass under test
+      const Forge = GoogleTokenResponse as any;
+      expect(() => new Forge(forgedFields)).toThrow(NOT_DIRECT);
+    });
+
+    it("a look-alike key: a Symbol with the same description is a different Symbol", () => {
+      for (const key of [
+        Symbol("GoogleTokenResponse.construct"),
+        Symbol.for("GoogleTokenResponse.construct"),
+        "GoogleTokenResponse.construct",
+        undefined,
+      ]) {
+        expect(() => Reflect.construct(GoogleTokenResponse, [key, forgedFields])).toThrow(
+          NOT_DIRECT,
+        );
+      }
+    });
+
+    it("a subclass calling super()", () => {
+      // biome-ignore lint/suspicious/noExplicitAny: this IS the bypass under test
+      const Base = GoogleTokenResponse as any;
+      class Forged extends Base {
+        constructor() {
+          super(forgedFields);
+        }
+      }
+      expect(() => new Forged()).toThrow(NOT_DIRECT);
+    });
   });
 });
 

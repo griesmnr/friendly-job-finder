@@ -263,6 +263,12 @@ function decodeJwtPayload(idToken: string): IdTokenClaims {
 }
 
 /**
+ * The construction capability for GoogleTokenResponse. Module-private and
+ * NEVER exported -- see the class comment below for why that matters.
+ */
+const CONSTRUCT_KEY: unique symbol = Symbol("GoogleTokenResponse.construct");
+
+/**
  * Google's token response, and the only thing that can read an identity out
  * of it.
  *
@@ -277,25 +283,37 @@ function decodeJwtPayload(idToken: string): IdTokenClaims {
  * request body, and that call would have compiled, run, and been a complete
  * authentication bypass.
  *
- * So provenance is now structural:
+ * So provenance is now structural, and enforced at RUNTIME, not only by the
+ * type checker:
  *
- *  * The constructor is `private`, so only code inside this class body can
- *    make an instance -- which in practice means only
- *    exchangeAuthorizationCode() below, after a successful HTTPS POST to
- *    the hard-coded token endpoint.
+ *  * The constructor demands CONSTRUCT_KEY as its first argument and throws
+ *    before doing anything else if it gets anything else. CONSTRUCT_KEY is a
+ *    Symbol created in this module and never exported, so no code outside
+ *    this file can produce it -- a Symbol cannot be forged by recreating it
+ *    with the same description. This is the guard that actually holds:
+ *    `private constructor` (below) is a TypeScript compile-time check only,
+ *    and on its own a deliberate `Reflect.construct(GoogleTokenResponse,
+ *    [...])` or `new (GoogleTokenResponse as any)(...)` would call the
+ *    constructor function just fine and produce a genuine instance holding
+ *    an ID token of the caller's choosing. With the key check, both throw
+ *    before #idToken is ever assigned. The only code that passes the key is
+ *    exchangeAuthorizationCode() below, after a successful HTTPS POST to the
+ *    hard-coded token endpoint.
+ *  * The constructor is also `private`, so the mistake is caught at compile
+ *    time too, rather than first being discovered as a runtime throw.
  *  * `#idToken` is a true private field, which makes this class NOMINALLY
  *    typed: no object literal, however carefully shaped, is assignable to
- *    GoogleTokenResponse. A caller cannot fabricate one.
+ *    GoogleTokenResponse. And because it is a real JavaScript private
+ *    field, not just a TypeScript one, an object that did not come out of
+ *    this constructor -- a `{...} as GoogleTokenResponse` assertion, or
+ *    Object.create(GoogleTokenResponse.prototype) -- throws a TypeError the
+ *    moment readVerifiedIdentity touches `this.#idToken`.
  *  * The raw ID token is not readable from outside at all, so it cannot be
  *    extracted here and fed to something else later.
  *
- * The residual escape hatch, stated honestly: TypeScript still permits a
- * deliberate `{...} as GoogleTokenResponse` assertion. That does not get an
- * attacker an identity, though -- readVerifiedIdentity reads `this.#idToken`,
- * and touching a private field on an object that is not a real instance is a
- * TypeError at runtime, which the test suite pins. So the remaining bypass
- * requires writing an explicit, greppable type assertion AND still fails
- * loudly instead of silently authenticating someone.
+ * Every forging route the reviews found -- type assertion, prototype
+ * swap, Reflect.construct, an `as any` new -- is pinned by a test that it
+ * throws rather than authenticating anyone.
  *
  * Field names and types below follow RFC 6749 §5.1 and OIDC §3.1.3.3.
  */
@@ -316,13 +334,23 @@ export class GoogleTokenResponse {
    */
   readonly #idToken: string;
 
-  private constructor(fields: {
-    accessToken: string;
-    refreshToken: string | null;
-    expiresInSeconds: number | null;
-    scope: string;
-    idToken: string;
-  }) {
+  private constructor(
+    key: typeof CONSTRUCT_KEY,
+    fields: {
+      accessToken: string;
+      refreshToken: string | null;
+      expiresInSeconds: number | null;
+      scope: string;
+      idToken: string;
+    },
+  ) {
+    // Checked FIRST, before any field is touched: this is the runtime half of
+    // `private`, which TypeScript alone does not enforce.
+    if (key !== CONSTRUCT_KEY) {
+      throw new TypeError(
+        "GoogleTokenResponse cannot be constructed directly; use GoogleTokenResponse.exchangeAuthorizationCode()",
+      );
+    }
     this.accessToken = fields.accessToken;
     this.refreshToken = fields.refreshToken;
     this.expiresInSeconds = fields.expiresInSeconds;
@@ -389,7 +417,7 @@ export class GoogleTokenResponse {
       );
     }
 
-    return new GoogleTokenResponse({
+    return new GoogleTokenResponse(CONSTRUCT_KEY, {
       accessToken,
       refreshToken: typeof record.refresh_token === "string" ? record.refresh_token : null,
       expiresInSeconds:
@@ -419,9 +447,10 @@ export class GoogleTokenResponse {
    *    Node's default certificate validation on. It cannot have come from
    *    a request, a query string, a cookie or a header, because the only
    *    code that can put a value in #idToken is
-   *    exchangeAuthorizationCode above, and `private constructor` plus the
-   *    `#idToken` private field make this class impossible to fabricate
-   *    from outside the module.
+   *    exchangeAuthorizationCode above: the constructor refuses to run
+   *    without the module-private CONSTRUCT_KEY (a runtime check, not just
+   *    `private`), and the `#idToken` private field means nothing that did
+   *    not come out of that constructor can be read as an instance.
    *  * That POST is authenticated with the client secret, so the response
    *    is not something an unauthenticated party can elicit.
    *  * The code being redeemed was bound to a PKCE verifier that never
@@ -433,7 +462,7 @@ export class GoogleTokenResponse {
    * equally serve us their own JWKS. The defence-in-depth argument for
    * doing it anyway was "a future refactor might feed this function a
    * token from somewhere untrusted"; that refactor is now a compile error,
-   * which is a better answer than a signature check would have been.
+   * and forcing it past the compiler is a runtime throw -- which is a better answer than a signature check would have been.
    *
    * If an ID token ever has to be accepted from anywhere OTHER than this
    * class's own token-endpoint response -- a client-side flow, a
