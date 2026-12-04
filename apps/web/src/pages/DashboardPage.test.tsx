@@ -1,5 +1,5 @@
 import type { ApplicationResponse, ListApplicationsResponse } from "@friendly-job-finder/shared";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import DashboardPage from "./DashboardPage.tsx";
 
@@ -205,8 +205,8 @@ describe("DashboardPage", () => {
       expect(screen.getByTestId("application-list")).toBeInTheDocument();
     });
 
-    const cards = screen.getAllByTestId("application-card");
-    expect(cards).toHaveLength(9);
+    const rows = screen.getAllByTestId("application-row");
+    expect(rows).toHaveLength(9);
 
     const badges = screen.getAllByTestId("status-badge");
     expect(badges).toHaveLength(9);
@@ -294,7 +294,7 @@ describe("DashboardPage", () => {
       expect(screen.getByTestId("application-list")).toBeInTheDocument();
     });
 
-    expect(screen.getAllByTestId("application-card")).toHaveLength(20);
+    expect(screen.getAllByTestId("application-row")).toHaveLength(20);
     const subtitle = screen.getByTestId("dashboard-subtitle").textContent ?? "";
     expect(subtitle).toMatch(/showing 20 of 57/i);
     expect(subtitle).not.toMatch(/everything/i);
@@ -473,5 +473,371 @@ describe("DashboardPage", () => {
 
     expect(screen.getByText("withdrawn")).toBeInTheDocument();
     expect(screen.queryByText("No status yet")).not.toBeInTheDocument();
+  });
+
+  describe("status summary", () => {
+    it("reflects the real per-status counts of the loaded applications, not a static mock", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "backlog" }),
+          makeApplication({ id: "2", company: "Globex", role: "PM", currentStatus: "backlog" }),
+          makeApplication({
+            id: "3",
+            company: "Initech",
+            role: "Designer",
+            currentStatus: "applied",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 3 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("status-summary")).toBeInTheDocument();
+      });
+
+      expect(screen.getByTestId("status-summary-segment-backlog")).toHaveAttribute(
+        "data-count",
+        "2",
+      );
+      expect(screen.getByTestId("status-summary-segment-applied")).toHaveAttribute(
+        "data-count",
+        "1",
+      );
+      expect(screen.getByTestId("status-summary-segment-offer")).toHaveAttribute("data-count", "0");
+    });
+  });
+
+  describe("status filter pills", () => {
+    it("filters the visible list to one status when its pill is clicked, and the 'All' pill returns to the unfiltered list", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "applied" }),
+          makeApplication({
+            id: "2",
+            company: "Globex",
+            role: "Designer",
+            currentStatus: "offer",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+
+      fireEvent.click(screen.getByTestId("status-filter-offer"));
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+      expect(screen.getByText("Globex")).toBeInTheDocument();
+      expect(screen.queryByText("Acme")).not.toBeInTheDocument();
+
+      // The "All" pill is the way back to the unfiltered list.
+      fireEvent.click(screen.getByTestId("status-filter-all"));
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+      expect(screen.getByText("Acme")).toBeInTheDocument();
+      expect(screen.getByText("Globex")).toBeInTheDocument();
+    });
+
+    it("blames the status filter, not search, for an empty result when no search text was typed", async () => {
+      // Regression: clicking a status pill with zero matching applications,
+      // with the search box untouched, must not claim "No applications
+      // match your search" -- nothing was searched for. The empty result
+      // here is entirely the filter's doing.
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "applied" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+
+      // "Offer" has zero matching applications in this dataset.
+      fireEvent.click(screen.getByTestId("status-filter-offer"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-list-empty")).toBeInTheDocument();
+      });
+      const message = screen.getByTestId("application-list-empty").textContent ?? "";
+      expect(message).not.toMatch(/search/i);
+      expect(message).toMatch(/status/i);
+    });
+  });
+
+  describe("summary and pill counts reflect the full dataset, not the current filter/search", () => {
+    it("keeps the summary bar's data-count and pill counts unchanged while a status filter and a search are both active", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "backlog" }),
+          makeApplication({ id: "2", company: "Globex", role: "PM", currentStatus: "backlog" }),
+          makeApplication({
+            id: "3",
+            company: "Initech",
+            role: "Designer",
+            currentStatus: "applied",
+          }),
+          makeApplication({
+            id: "4",
+            company: "Umbrella",
+            role: "Analyst",
+            currentStatus: "offer",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 4 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(4);
+      });
+
+      // Baseline counts before touching the filter/search.
+      expect(screen.getByTestId("status-summary-segment-backlog")).toHaveAttribute(
+        "data-count",
+        "2",
+      );
+      expect(screen.getByTestId("status-summary-segment-applied")).toHaveAttribute(
+        "data-count",
+        "1",
+      );
+      expect(screen.getByTestId("status-summary-segment-offer")).toHaveAttribute("data-count", "1");
+
+      // Narrow the visible list down to a single row via both a status
+      // filter and a search term.
+      fireEvent.click(screen.getByTestId("status-filter-backlog"));
+      fireEvent.change(screen.getByTestId("application-search"), { target: { value: "Acme" } });
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+
+      // The summary bar and pill labels must still report the FULL
+      // dataset's counts -- unaffected by the now-narrowed visible list.
+      expect(screen.getByTestId("status-summary-segment-backlog")).toHaveAttribute(
+        "data-count",
+        "2",
+      );
+      expect(screen.getByTestId("status-summary-segment-applied")).toHaveAttribute(
+        "data-count",
+        "1",
+      );
+      expect(screen.getByTestId("status-summary-segment-offer")).toHaveAttribute("data-count", "1");
+      expect(screen.getByTestId("status-filter-backlog").textContent).toMatch(/\(2\)/);
+      expect(screen.getByTestId("status-filter-applied").textContent).toMatch(/\(1\)/);
+      expect(screen.getByTestId("status-filter-offer").textContent).toMatch(/\(1\)/);
+    });
+  });
+
+  describe("search", () => {
+    it("filters by company or role, case-insensitively, as the user types", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Acme Co", role: "Senior Engineer" }),
+          makeApplication({ id: "2", company: "Globex", role: "Product Designer" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+
+      // Case-insensitive substring match against company...
+      fireEvent.change(screen.getByTestId("application-search"), { target: { value: "ACME" } });
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+      expect(screen.getByText("Acme Co")).toBeInTheDocument();
+
+      // ...and against role.
+      fireEvent.change(screen.getByTestId("application-search"), {
+        target: { value: "designer" },
+      });
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+      expect(screen.getByText("Globex")).toBeInTheDocument();
+    });
+
+    it("shows a no-match empty state when the search matches nothing", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [makeApplication({ id: "1", company: "Acme Co", role: "Engineer" })],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+
+      fireEvent.change(screen.getByTestId("application-search"), {
+        target: { value: "no such company" },
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-list-empty")).toBeInTheDocument();
+      });
+      expect(screen.queryByTestId("application-row")).not.toBeInTheDocument();
+    });
+
+    it("treats a whitespace-only search as empty, showing everything rather than matching nothing", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Acme Co", role: "Engineer" }),
+          makeApplication({ id: "2", company: "Globex", role: "Designer" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+
+      fireEvent.change(screen.getByTestId("application-search"), { target: { value: "   " } });
+
+      // Still both rows -- the trimmed query is empty, so this is not "no
+      // match", it's "no search typed".
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+      expect(screen.queryByTestId("application-list-empty")).not.toBeInTheDocument();
+    });
+  });
+
+  describe("status filter and search combine with AND", () => {
+    it("shows only applications that match BOTH the active status filter and the search term, not the union of either alone", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Acme Co",
+            role: "Engineer",
+            currentStatus: "applied",
+          }),
+          makeApplication({
+            id: "2",
+            company: "Globex",
+            role: "Designer",
+            currentStatus: "applied",
+          }),
+          makeApplication({
+            id: "3",
+            company: "Acme Industries",
+            role: "PM",
+            currentStatus: "offer",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 3 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(3);
+      });
+
+      // Filter to "applied" (2 rows: Acme Co, Globex), then search "Acme"
+      // (matches Acme Co among the applied rows, AND would also match
+      // Acme Industries if the filter weren't actually applied). Only the
+      // intersection -- Acme Co -- should remain.
+      fireEvent.click(screen.getByTestId("status-filter-applied"));
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+
+      fireEvent.change(screen.getByTestId("application-search"), { target: { value: "acme" } });
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+      expect(screen.getByText("Acme Co")).toBeInTheDocument();
+      // Neither the search-only match (Acme Industries, wrong status) nor
+      // the filter-only match (Globex, doesn't match "acme") should show.
+      expect(screen.queryByText("Acme Industries")).not.toBeInTheDocument();
+      expect(screen.queryByText("Globex")).not.toBeInTheDocument();
+    });
+  });
+
+  describe("backlog prioritization", () => {
+    it("renders backlog-status applications first, ahead of every other status, regardless of load order", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Applied Co", role: "A", currentStatus: "applied" }),
+          makeApplication({
+            id: "2",
+            company: "Rejected Co",
+            role: "B",
+            currentStatus: "rejected",
+          }),
+          makeApplication({
+            id: "3",
+            company: "Backlog Co One",
+            role: "C",
+            currentStatus: "backlog",
+          }),
+          makeApplication({ id: "4", company: "Offer Co", role: "D", currentStatus: "offer" }),
+          makeApplication({
+            id: "5",
+            company: "Backlog Co Two",
+            role: "E",
+            currentStatus: "backlog",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 5 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(5);
+      });
+
+      const rows = screen.getAllByTestId("application-row");
+      const companiesInOrder = rows.map((row) => row.textContent);
+
+      // Both backlog applications come first (in their original relative
+      // order), ahead of every non-backlog application (also in their
+      // original relative order) -- not just "somewhere higher up".
+      expect(companiesInOrder[0]).toContain("Backlog Co One");
+      expect(companiesInOrder[1]).toContain("Backlog Co Two");
+      expect(companiesInOrder[2]).toContain("Applied Co");
+      expect(companiesInOrder[3]).toContain("Rejected Co");
+      expect(companiesInOrder[4]).toContain("Offer Co");
+
+      expect(rows[0]).toHaveAttribute("data-status", "backlog");
+      expect(rows[1]).toHaveAttribute("data-status", "backlog");
+    });
   });
 });

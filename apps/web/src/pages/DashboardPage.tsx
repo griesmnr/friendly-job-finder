@@ -1,18 +1,25 @@
-import type {
-  ApplicationResponse,
-  ApplicationStatus,
-  ApplicationsPagination,
+import {
+  APPLICATION_STATUSES,
+  type ApplicationResponse,
+  type ApplicationStatus,
+  type ApplicationsPagination,
 } from "@friendly-job-finder/shared";
 import { motion } from "framer-motion";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
+import {
+  StatusFilterPills,
+  type StatusFilterValue,
+} from "@/components/dashboard/StatusFilterPills";
+import { StatusSummary } from "@/components/dashboard/StatusSummary";
 import { Badge, type BadgeProps } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardTitle } from "@/components/ui/card";
 import { getSession, listApplications } from "@/lib/api";
 import { deriveDisplayName } from "@/lib/displayName";
 import { getTimeOfDayGreeting } from "@/lib/greeting";
 import { Link, navigate } from "@/lib/router";
+import { cn } from "@/lib/utils";
 
 type LoadState = "loading" | "redirecting" | "error" | "loaded";
 
@@ -62,6 +69,8 @@ export default function DashboardPage() {
   const [applications, setApplications] = useState<ApplicationResponse[]>([]);
   const [pagination, setPagination] = useState<ApplicationsPagination | null>(null);
   const [displayName, setDisplayName] = useState<string | null>(null);
+  const [statusFilter, setStatusFilter] = useState<StatusFilterValue>("all");
+  const [search, setSearch] = useState("");
 
   useEffect(() => {
     let cancelled = false;
@@ -148,6 +157,58 @@ export default function DashboardPage() {
     };
   }, []);
 
+  // Per-status counts across ALL loaded applications (not the
+  // search/filter-narrowed subset below) -- the summary bar and the pill
+  // counters must reflect what's actually loaded regardless of whatever
+  // the user currently has filtered or searched for. Only the 8 known
+  // statuses are counted; a null ("no status yet") or unrecognized status
+  // (see STATUS_META's lookup comment) simply isn't part of this funnel
+  // summary.
+  const counts = useMemo(() => {
+    const base = Object.fromEntries(APPLICATION_STATUSES.map((status) => [status, 0])) as Record<
+      ApplicationStatus,
+      number
+    >;
+    for (const application of applications) {
+      const status = application.currentStatus;
+      if (status !== null && status in base) {
+        base[status] += 1;
+      }
+    }
+    return base;
+  }, [applications]);
+
+  // The list actually rendered: status-filtered, then search-filtered,
+  // then backlog-first sorted -- in that order, though filter/search are
+  // commutative with each other so the order between those two doesn't
+  // matter, only that sorting happens last so it governs final render
+  // order.
+  const visibleApplications = useMemo(() => {
+    const query = search.trim().toLowerCase();
+    return applications
+      .filter((application) => {
+        if (statusFilter !== "all" && application.currentStatus !== statusFilter) {
+          return false;
+        }
+        if (query.length === 0) return true;
+        return (
+          application.company.toLowerCase().includes(query) ||
+          application.role.toLowerCase().includes(query)
+        );
+      })
+      .sort((a, b) => {
+        // Backlog applications represent things waiting on Nicole
+        // specifically -- surfaced first, ahead of every other status.
+        // Array.prototype.sort has been a STABLE sort since ES2019 (true
+        // in Node 22 and every evergreen browser this app targets), so
+        // this only ever reorders backlog-vs-non-backlog pairs; it never
+        // disturbs relative order within either group.
+        const aBacklog = a.currentStatus === "backlog" ? 0 : 1;
+        const bBacklog = b.currentStatus === "backlog" ? 0 : 1;
+        return aBacklog - bBacklog;
+      });
+  }, [applications, statusFilter, search]);
+
   if (state === "loading" || state === "redirecting") {
     // Deliberately bare: this is either a brief fetch-in-flight state or
     // about to be replaced by the splash page via navigate() above, so it
@@ -170,6 +231,20 @@ export default function DashboardPage() {
   }
 
   const greeting = getTimeOfDayGreeting(new Date());
+
+  // Which mechanism produced an empty `visibleApplications` -- the status
+  // filter, the search box, or both -- so the empty-state message can
+  // name the actual reason instead of always blaming "search" (a status
+  // pill with zero matches and no search text typed is not a search
+  // result at all).
+  const hasActiveStatusFilter = statusFilter !== "all";
+  const hasActiveSearch = search.trim().length > 0;
+  const emptyResultsMessage =
+    hasActiveStatusFilter && hasActiveSearch
+      ? "No applications match that status and your search."
+      : hasActiveStatusFilter
+        ? "No applications match that status."
+        : "No applications match your search.";
 
   return (
     <main className="min-h-screen bg-background px-4 py-16 text-foreground">
@@ -214,27 +289,69 @@ export default function DashboardPage() {
         {applications.length === 0 ? (
           <EmptyState />
         ) : (
-          <motion.div
-            initial="hidden"
-            animate="visible"
-            variants={{
-              hidden: {},
-              visible: { transition: { staggerChildren: 0.08 } },
-            }}
-            className="grid gap-4 sm:grid-cols-2"
-            data-testid="application-list"
-          >
-            {applications.map((application) => (
-              <ApplicationCard key={application.id} application={application} />
-            ))}
-          </motion.div>
+          <>
+            <StatusSummary counts={counts} meta={STATUS_META} />
+
+            <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <StatusFilterPills
+                meta={STATUS_META}
+                counts={counts}
+                active={statusFilter}
+                onChange={setStatusFilter}
+              />
+              <input
+                type="search"
+                value={search}
+                onChange={(event) => setSearch(event.target.value)}
+                placeholder="Search by company or role..."
+                aria-label="Search applications by company or role"
+                data-testid="application-search"
+                className="h-9 w-full rounded-md border border-border bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring sm:w-64"
+              />
+            </div>
+
+            {visibleApplications.length === 0 ? (
+              <p
+                data-testid="application-list-empty"
+                className="py-10 text-center text-sm text-muted-foreground"
+              >
+                {emptyResultsMessage}
+              </p>
+            ) : (
+              <motion.div
+                initial="hidden"
+                animate="visible"
+                variants={{
+                  hidden: {},
+                  visible: { transition: { staggerChildren: 0.04 } },
+                }}
+                className="flex flex-col gap-1"
+                data-testid="application-list"
+              >
+                {visibleApplications.map((application) => (
+                  <ApplicationRow key={application.id} application={application} />
+                ))}
+              </motion.div>
+            )}
+          </>
         )}
       </div>
     </main>
   );
 }
 
-function ApplicationCard({ application }: { application: ApplicationResponse }) {
+/**
+ * One row per application: company + role on one line, status badge
+ * inline -- no card chrome (no border/shadow/padding-heavy container).
+ * Replaces the old grid-of-cards ApplicationCard (ticket 00bd656).
+ *
+ * Backlog applications get a visible accent (a solid left border in the
+ * same lime used for the "Backlog" badge, plus a faint tinted
+ * background) in addition to being sorted first by the caller -- "stuck
+ * waiting on Nicole specifically" gets both position AND styling
+ * priority, not just one or the other.
+ */
+function ApplicationRow({ application }: { application: ApplicationResponse }) {
   const status = application.currentStatus;
   // Indexing with a value JSON actually sent, not the type-level
   // guarantee: STATUS_META is exhaustive against *this build's*
@@ -249,23 +366,26 @@ function ApplicationCard({ application }: { application: ApplicationResponse }) 
   // status yet" for it would misreport an application that does have a
   // status as having none.
   const label = status === null ? "No status yet" : (meta?.label ?? status);
+  const isBacklog = status === "backlog";
 
   return (
     <motion.div
-      variants={{ hidden: { opacity: 0, y: 10 }, visible: { opacity: 1, y: 0 } }}
-      transition={{ duration: 0.3 }}
+      variants={{ hidden: { opacity: 0, y: 6 }, visible: { opacity: 1, y: 0 } }}
+      transition={{ duration: 0.2 }}
+      data-testid="application-row"
+      data-status={status ?? "none"}
+      className={cn(
+        "flex items-center justify-between gap-3 rounded-md border-l-4 py-2 pl-3 pr-2",
+        isBacklog ? "border-l-lime-500 bg-lime-500/5" : "border-l-transparent",
+      )}
     >
-      <Card className="h-full" data-testid="application-card">
-        <CardHeader className="flex-row items-start justify-between gap-3 space-y-0">
-          <div>
-            <CardTitle className="text-xl">{application.role}</CardTitle>
-            <CardDescription>{application.company}</CardDescription>
-          </div>
-          <Badge variant={meta?.variant ?? "default"} data-testid="status-badge">
-            {label}
-          </Badge>
-        </CardHeader>
-      </Card>
+      <div className="flex min-w-0 items-baseline gap-2">
+        <span className="font-medium">{application.company}</span>
+        <span className="text-sm text-muted-foreground">{application.role}</span>
+      </div>
+      <Badge variant={meta?.variant ?? "default"} data-testid="status-badge" className="shrink-0">
+        {label}
+      </Badge>
     </motion.div>
   );
 }
