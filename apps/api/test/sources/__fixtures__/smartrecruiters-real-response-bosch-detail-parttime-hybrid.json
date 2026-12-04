@@ -1,0 +1,164 @@
+{
+  "id": "744000144784449",
+  "name": "Werkstudent Supply Chain Management & Logistik bei Bosch eBike Systems (w/m/div.) ",
+  "uuid": "e6f89d68-608b-4233-bbf6-a8c8a825f6ad",
+  "jobId": "a94bc99b-c25d-45e5-8eb4-859b005dca37",
+  "jobAdId": "91e8c49f-08e7-42eb-b947-08ac9aca4267",
+  "defaultJobAd": true,
+  "refNumber": "REF294063A",
+  "company": { "name": "Bosch Group", "identifier": "BoschGroup" },
+  "location": {
+    "city": "Reutlingen",
+    "region": "BW",
+    "country": "de",
+    "address": "Markwiesenstraße 58",
+    "postalCode": "72770",
+    "remote": false,
+    "hybrid": true,
+    "latitude": "48.4950381",
+    "longitude": "9.1376823",
+    "fullLocation": "Reutlingen, BW, Germany"
+  },
+  "customField": [
+    {
+      "fieldId": "5abe2a4ab60a5e486a2d9b1d",
+      "fieldLabel": "Contract type",
+      "valueId": "98487475-2a49-44f5-a615-408b525b3821",
+      "valueLabel": "Limited"
+    },
+    {
+      "fieldId": "5abe28e96d8bc56863dd9746",
+      "fieldLabel": "Tariff Area",
+      "valueId": "45a4fe7c-ec96-4eda-907f-4aa0356a7704",
+      "valueLabel": "Not tariff-bound / non-tariff / SLx"
+    },
+    {
+      "fieldId": "5aca30e46d8bc56863dd98d8",
+      "fieldLabel": "Tags",
+      "valueId": "f8aadd7e-9952-41c5-af48-02debb3e9010",
+      "valueLabel": "Please enter Career Site Tags"
+    },
+    {
+      "fieldId": "5aca31126d8bc56863dd98d9",
+      "fieldLabel": "Career Site Tags",
+      "valueLabel": "Logistics,planning"
+    },
+    {
+      "fieldId": "586a997ee4b05fd937b86098",
+      "fieldLabel": "Legal Entity(acronym)",
+      "valueId": "de1f1b31-787f-43b1-88fd-4eb5428a9db8",
+      "valueLabel": "RB"
+    },
+    {
+      "fieldId": "6463ee88f4ba4e3063baf201",
+      "fieldLabel": "Do you want to publish on StepStone?",
+      "valueId": "5449f11a-cf85-46db-80b7-8540bb088d65",
+      "valueLabel": "No"
+    },
+    {
+      "fieldId": "586a99b5e4b0daa006ae1079",
+      "fieldLabel": "Working Location",
+      "valueId": "b6c39aef-8930-4643-81c4-d6265f6bcbcc",
+      "valueLabel": "Reutlingen - Kusterdingen"
+    },
+    {
+      "fieldId": "5abe295a6d8bc56863dd9747",
+      "fieldLabel": "Global Salary Level",
+      "valueId": "80ae06a1-4738-48e8-8aea-4613f58ecd57",
+      "valueLabel": "Others"
+    },
+    {
+      "fieldId": "69ca83a2489188782a1e9f87",
+      "fieldLabel": "Direct Or Indirect",
+      "valueId": "1aefbf4c-c10a-422e-a975-a504a7117792",
+      "valueLabel": "Indirect"
+    },
+    {
+      "fieldId": "5abe29f9b60a5e486a2d9b1c",
+      "fieldLabel": "Working hours",
+      "valueId": "36d67fff-2442-44b6-b51d-8070aeaca6e6",
+      "valueLabel": "Part-time"
+    },
+    {
+      "fieldId": "586a9995e4b0daa006ae1078",
+      "fieldLabel": "Legal Entity",
+      "valueId": "09a12231-6c9c-4061-a114-3ac523872781",
+      "valueLabel": "Robert Bosch GmbH"
+    },
+    {
+      "fieldId": "691cf1c93001c782b9560ab7",
+      "fieldLabel": "Division full name",
+      "valueId": "422d3be6-d33d-4dda-8fee-583c0eb4c450",
+      "valueLabel": "eBike Systems"
+    },
+    {
+      "fieldId": "5abe27936d8bc56863dd9745",
+      "fieldLabel": "Position type",
+      "valueId": "e4a3c0db-920d-4356-8ce0-c0b44a54e497",
+      "valueLabel": "Working student"
+    },
+    {
+      "fieldId": "COUNTRY",
+      "fieldLabel": "Country/Region",
+      "valueId": "de",
+      "valueLabel": "Germany"
+    },
+    {
+      "fieldId": "586a971ee4b0daa006ae1077",
+      "fieldLabel": "Brands",
+      "valueId": "default",
+      "valueLabel": "Bosch Group"
+    },
+    {
+      "fieldId": "586a996ce4b05fd937b86097",
+      "fieldLabel": "Working Country",
+      "valueId": "34525254-83b2-42bc-9932-cf9f16db5281",
+      "valueLabel": "Germany"
+    },
+    {
+      "fieldId": "586a9b22e4b05fd937b8609a",
+      "fieldLabel": "Local Grade",
+      "valueId": "3830e7ee-7637-48d4-8c1a-45ff4d10910c",
+      "valueLabel": "Others"
+    },
+    {
+      "fieldId": "586a99a5e4b05fd937b86099",
+      "fieldLabel": "Division",
+      "valueId": "ab5b11d2-972b-484f-91af-e7b9d31e98c1",
+      "valueLabel": "EB"
+    }
+  ],
+  "releasedDate": "2026-08-21T14:44:20.753Z",
+  "creator": { "name": "Angelika Matzke (GS/HRS-PAC6-DE)", "avatarUrl": "" },
+  "postingUrl": "https://jobs.smartrecruiters.com/BoschGroup/744000144784449-werkstudent-supply-chain-management-logistik-bei-bosch-ebike-systems-w-m-div-",
+  "applyUrl": "https://jobs.smartrecruiters.com/BoschGroup/744000144784449-werkstudent-supply-chain-management-logistik-bei-bosch-ebike-systems-w-m-div-?oga=true",
+  "referralUrl": "https://jobs.smartrecruiters.com/external-referrals/company/BoschGroup/publication/e6f89d68-608b-4233-bbf6-a8c8a825f6ad?dcr_ci=BoschGroup",
+  "jobAd": {
+    "sections": {
+      "companyDescription": {
+        "title": "Unternehmensbeschreibung",
+        "text": "<p><strong>Bei Bosch gestalten wir Zukunft mit hochwertigen Technologien und Dienstleistungen, die Begeisterung wecken und das Leben der Menschen verbessern. Unser Versprechen an unsere Mitarbeiterinnen und Mitarbeiter steht dabei felsenfest: Wir wachsen gemeinsam, haben Freude an unserer Arbeit und inspirieren uns gegenseitig. Willkommen bei Bosch.<br>\n<br>\nIm Geschäftsbereich eBike Systems entwickeln wir innovative Produkte und Services, die das eBiken noch faszinierender machen – von hocheffizienten Antrieben über das erste serienreife ABS fürs Pedelec bis hin zu smarten Connectivity-Lösungen. Für eine nachhaltige Mobilität, die Spaß macht.</strong></p><p>Die&#xa0;Robert Bosch GmbH<em>&#xa0;</em>freut sich auf deine Bewerbung!</p>"
+      },
+      "jobDescription": {
+        "title": "Stellenbeschreibung",
+        "text": "<p>Du möchtest deine Studienkenntnisse direkt in die Praxis umsetzen und aktiv die Supply Chain eines innovativen Unternehmens mitgestalten? Bei uns hast du die Chance, in einem internationalen Umfeld wertvolle Erfahrungen zu sammeln und mit deinen Ideen echte Wirkung zu erzielen. Werde Teil eines Teams, das die Zukunft der eBike-Mobilität mitdenkt und mitgestaltet.</p><ul><li>Während deiner Werkstudententätigkeit verantwortest du das regelmäßige Update und die sorgfältige Pflege unserer Planungs-Cockpits.</li><li>Deine Expertise bringst du gezielt ein, um bestehende Tools und Prozesse innerhalb der Logistikplanung zu verbessern.</li><li>Im Rahmen unseres kontinuierlichen Verbesserungsprozesses beteiligst du dich aktiv an der Einführung neuer Standards für Kollaboration, Kommunikation und Reporting entlang unserer gesamten Supply Chain.</li><li>Mit deinen Studienkenntnissen unterstützt du uns bei der Einführung neuer Methoden und innovativer Lösungen, die unsere Prozesse zukunftsfähig machen.</li></ul>"
+      },
+      "qualifications": {
+        "title": "Qualifikationen",
+        "text": "<ul><li><strong>Ausbildung: </strong>Studium im Bereich Betriebswirtschaftslehre, Logistik, Wirtschaftsingenieurwesen, (Wirtschafts-)Informatik, Verpackungstechnik oder vergleichbar</li><li><strong>Erfahrungen und Know-how: </strong>sicherer Umgang mit MS Office (insbesondere Excel)</li><li><strong>Persönlichkeit und Arbeitsweise: </strong>dir gelingt es, kreative Ideen mit analytischem Denken zu verbinden und flexibel auf neue Anforderungen zu reagieren; du kommunizierst offen und arbeitest gerne im Team, wobei du deine Aufgaben eigenverantwortlich sowie selbstständig vorantreibst</li><li><strong>Arbeitsalltag: </strong>mögliche Arbeitsorte sind neben unserem Reutlinger Headquarter auch der zentral gelegene Co-Working Space in der Stuttgarter Kronenstraße 22 sowie das mobile Arbeiten von zuhause aus</li><li><strong>Sprachen: </strong>sehr gutes<strong> </strong>Deutsch und Englisch</li></ul>"
+      },
+      "additionalInformation": {
+        "title": "Zusätzliche Informationen",
+        "text": "<p><strong>Beginn:</strong> nach Absprache<br>\n<strong>Dauer:</strong> 6 Monate – 10h/Woche</p><p>Voraussetzung für die Werkstudententätigkeit ist die Immatrikulation an einer Hochschule. Bitte füge deiner Bewerbung deinen Lebenslauf, deinen aktuellen Notenspiegel, eine aktuelle Immatrikulationsbescheinigung sowie ggf. eine gültige Arbeits- und Aufenthaltserlaubnis bei.</p><p>Vielfalt und Inklusion sind für uns keine Trends, sondern fest verankert in unserer Unternehmenskultur. Daher freuen wir uns über alle Bewerbungen: unabhängig von Geschlecht, Alter, Behinderung, Religion, ethnischer Herkunft oder sexueller Identität.</p><p><strong>Du hast fachliche Fragen zum Job?</strong><br>\nTizian&#xa0;Schmidt (Fachabteilung)<br>\n+49 7121 35 18290&#xa0;</p><p>Work #LikeABosch beginnt hier: Jetzt bewerben!</p>"
+      },
+      "videos": { "title": "Videos To Watch", "urls": ["https://youtu.be/IfgZpuhfKFQ"] }
+    }
+  },
+  "active": true,
+  "visibility": "PUBLIC",
+  "industry": { "id": "automotive", "label": "Automotive" },
+  "function": { "id": "supply_chain", "label": "Supply Chain" },
+  "experienceLevel": { "id": "not_applicable", "label": "Not Applicable" },
+  "typeOfEmployment": { "id": "part-time", "label": "Part-time" },
+  "language": { "code": "de", "label": "German", "labelNative": "Deutsch" }
+}

@@ -15,9 +15,15 @@
  */
 
 /** The job sources this app has an adapter for. Widen this union as later
- * tickets port more adapters (ashby, smartrecruiters, rippling, recruitee,
- * workable, usajobs -- see this ticket's epic). */
-export type JobDataSource = "greenhouse" | "lever";
+ * tickets port more adapters (rippling, recruitee, workable, usajobs -- see
+ * this ticket's epic). Ashby and SmartRecruiters were added by ticket
+ * aa5723b (wave 2) -- this one-line widening was anticipated by this
+ * comment's own prior wording ("widen this union as later tickets port more
+ * adapters") and is required for AshbySource/SmartRecruitersSource to
+ * type-check as a `JobSource` at all; everything else in this file
+ * (NormalizedJob's shape, JobSource, the SourceError subclasses) is
+ * untouched. */
+export type JobDataSource = "greenhouse" | "lever" | "ashby" | "smartrecruiters";
 
 /**
  * Everything a source adapter can say about one posting. No `id` field --

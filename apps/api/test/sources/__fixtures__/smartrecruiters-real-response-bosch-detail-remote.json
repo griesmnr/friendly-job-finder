@@ -1,0 +1,155 @@
+{
+  "id": "744000144765299",
+  "name": "Customer Care Agent - Leasing company AYV-German market",
+  "uuid": "23a5a262-1724-4981-801a-8e313ec38e4d",
+  "jobId": "e122e726-f109-4b19-af09-e49f5f71fe29",
+  "jobAdId": "e1a41ea7-f1e7-4008-9062-106062260123",
+  "defaultJobAd": true,
+  "refNumber": "REF294685N",
+  "company": { "name": "Bosch Group", "identifier": "BoschGroup" },
+  "location": {
+    "city": "Barcelona",
+    "region": "CT",
+    "country": "es",
+    "address": "Carrer de Rosselló i Pòrcel 21",
+    "postalCode": "08016",
+    "remote": true,
+    "hybrid": false,
+    "latitude": "41.436685",
+    "longitude": "2.1807191",
+    "fullLocation": "Barcelona, CT, Spain"
+  },
+  "customField": [
+    {
+      "fieldId": "5abe2a4ab60a5e486a2d9b1d",
+      "fieldLabel": "Contract type",
+      "valueId": "1e46492b-d24f-460c-b095-38cf08a778d8",
+      "valueLabel": "Unlimited"
+    },
+    {
+      "fieldId": "5abe28e96d8bc56863dd9746",
+      "fieldLabel": "Tariff Area",
+      "valueId": "c27c6cd6-35d5-492c-ba81-369e0ee39e2c",
+      "valueLabel": "Spain Local Grades"
+    },
+    {
+      "fieldId": "586a997ee4b05fd937b86098",
+      "fieldLabel": "Legal Entity(acronym)",
+      "valueId": "348d8a36-c039-4510-a932-b8bea79f2a13",
+      "valueLabel": "SO"
+    },
+    {
+      "fieldId": "586a99b5e4b0daa006ae1079",
+      "fieldLabel": "Working Location",
+      "valueId": "1809a273-ac27-4207-9ad9-35ab11942ca2",
+      "valueLabel": "Barcelona"
+    },
+    {
+      "fieldId": "5abe295a6d8bc56863dd9747",
+      "fieldLabel": "Global Salary Level",
+      "valueId": "80ae06a1-4738-48e8-8aea-4613f58ecd57",
+      "valueLabel": "Others"
+    },
+    {
+      "fieldId": "69ca83a2489188782a1e9f87",
+      "fieldLabel": "Direct Or Indirect",
+      "valueId": "0d8b2ae9-fc67-447b-9165-201f59f71e90",
+      "valueLabel": "Direct"
+    },
+    {
+      "fieldId": "5abe29f9b60a5e486a2d9b1c",
+      "fieldLabel": "Working hours",
+      "valueId": "60756b3e-dbab-4353-ac3a-0064d2bb27d8",
+      "valueLabel": "Full-time"
+    },
+    {
+      "fieldId": "586a9995e4b0daa006ae1078",
+      "fieldLabel": "Legal Entity",
+      "valueId": "405b67f4-1e61-4f96-9abe-8de685a25818",
+      "valueLabel": "Bosch Service Solutions, S.A.U."
+    },
+    {
+      "fieldId": "691cf1c93001c782b9560ab7",
+      "fieldLabel": "Division full name",
+      "valueId": "010db496-f6ec-4416-90a5-6f15534b537e",
+      "valueLabel": "Bosch Global Service Solutions"
+    },
+    {
+      "fieldId": "5abe27936d8bc56863dd9745",
+      "fieldLabel": "Position type",
+      "valueId": "c7b4da31-6f38-405a-b2e8-08a76e3c3f2c",
+      "valueLabel": "Professional"
+    },
+    {
+      "fieldId": "COUNTRY",
+      "fieldLabel": "Country/Region",
+      "valueId": "es",
+      "valueLabel": "Spain"
+    },
+    {
+      "fieldId": "586a971ee4b0daa006ae1077",
+      "fieldLabel": "Brands",
+      "valueId": "default",
+      "valueLabel": "Bosch Group"
+    },
+    {
+      "fieldId": "586a996ce4b05fd937b86097",
+      "fieldLabel": "Working Country",
+      "valueId": "b203eae3-fe03-4aa4-a40f-d839c3f3c816",
+      "valueLabel": "Spain"
+    },
+    {
+      "fieldId": "586a9b22e4b05fd937b8609a",
+      "fieldLabel": "Local Grade",
+      "valueId": "ee6fd306-c4cd-46e7-b91a-e7c3f5d56e13",
+      "valueLabel": "ES_Tariff/ Dentro de Convenio"
+    },
+    {
+      "fieldId": "586a99a5e4b05fd937b86099",
+      "fieldLabel": "Division",
+      "valueId": "SO",
+      "valueLabel": "SO"
+    }
+  ],
+  "releasedDate": "2026-08-21T13:18:48.641Z",
+  "creator": { "name": "", "avatarUrl": "" },
+  "postingUrl": "https://jobs.smartrecruiters.com/BoschGroup/744000144765299-customer-care-agent-leasing-company-ayv-german-market",
+  "applyUrl": "https://jobs.smartrecruiters.com/BoschGroup/744000144765299-customer-care-agent-leasing-company-ayv-german-market?oga=true",
+  "referralUrl": "https://jobs.smartrecruiters.com/external-referrals/company/BoschGroup/publication/23a5a262-1724-4981-801a-8e313ec38e4d?dcr_ci=BoschGroup",
+  "jobAd": {
+    "sections": {
+      "companyDescription": {
+        "title": "Company Description",
+        "text": "<p>We are a Bosch company, but we do not produce tangible objects such as DIY tools or car parts. Service is our product. We provide services and complex technology driven solutions in the area Business Process Outsourcing, and this makes us unique in the Bosch world. &#xa0;<br>\n<br>\nWe work with leading companies from the automotive, travel, tourism, building and telecommunications sectors across the world as well as other Bosch units. So besides having external client, we also work for the Bosch Group itself, helping colleagues and divisions in other areas. &#xa0;<br>\n<br>\nAs part of the Bosch group, we operate in one of its four main business areas – the Building and Energy Technologies unit. There is a historical reason for it. We used to be part of Bosch Security Systems (producer of security hardware and security solutions). For them we managed for e.g. on-going product maintenance or the emergency and monitoring call center.</p>"
+      },
+      "jobDescription": {
+        "title": "Job Description",
+        "text": "<p>Are you driven by a passion for technology and the thrill of the automotive world? If you find excitement in tech, engines, motors, and the innovation behind them, we invite you to explore a rewarding opportunity with Bosch Service Solutions.</p><p>Join us in a dynamic customer service role where your enthusiasm for vehicles will shine as you assist customers who share your interests. You don’t need extensive experience, what matters most is your eagerness to learn and your commitment to providing exceptional support to our valued clients. With comprehensive training provided, you’ll gain the knowledge and skills necessary to thrive in this fast-paced environment while representing a leading global motor company.&#xa0;</p><p><strong>SCOPE</strong>:</p><p>Responsible for processing incoming customer and service-related tasks. Works efficiently across multiple systems and tools, ensuring that all data is&#xa0;entered, updated, and completed correctly and on time. Supports the Customer Service team by&#xa0;maintaining high data quality, structured workflows, and reliable case handling</p><p>&#xa0;</p><p><strong>RESPONSIBILITIES</strong>: (not limited to)&#xa0;</p><p>• Provide&#xa0;digital technical support on products, using databases, troubleshooting tools, knowledge&#xa0;articles&#xa0;and other complex resources.</p><p>• Manage renting service subscriptions (New subscription, subscription information, update&#xa0;products&#xa0;and services, etc.).&#xa0;</p><p>• Billing&#xa0;(Change of payment method, incidence of billing, billing and other matters related to billing).&#xa0;</p><p>• Update personal information and ensure the Privacy Regulations.</p><p>• Know&#xa0;customer needs by issuing outgoing follow-up calls when needed.</p><p>• Manage claims/problems, write down the update for each case, ensure follow-up and customer satisfaction, and report customer feedback on the product.</p><p>• Strive&#xa0;to continuously develop and improve processes and service&#xa0;to always&#xa0;ensure the best customer experience. Focus on a precise and polite form of communication.</p><p><em><strong>You bring the passion, and we'll give you the training. This role includes a company-paid comprehensive training in English.</strong></em><br>\n<br>\n<br>\n<strong>DESIRED COMPETENCIES:</strong></p><p>• Previous experience on customer service. Used to work on a high quality environment, following standards and procedures</p><p>• Strong multitasking skills across several tools and systems.</p><p>• Advanced user in office tools like MS Office&#xa0;.</p><p>• Reliable, structured, and solution oriented.</p><p>• Good judgement for recognizing unclear or special cases.</p><p>• Good communication&#xa0;skills, both oral and written. Able to follow phone etiquette and use of formal and polite language.</p><p>• Customer satisfaction oriented.</p><p><strong><em>If you are ready to embark on a new adventure with Bosch Service Solutions and have the language skills and customer service experience, we encourage you to apply and join our dynamic and inclusive team.</em></strong><br>\n&#xa0;</p><p>&#xa0;</p><p><strong>What we offer:</strong></p><ol><li><p><strong>Comprehensive Training:</strong> As a member of our team, you'll receive extensive training, equipping you with the skills and knowledge needed to excel in your role and contribute to the success of our project.</p></li><li><p><strong>Development Opportunities:</strong> Unlock your potential with diverse horizontal development paths, providing avenues for growth and progression within the company.</p></li><li><p><strong>Home Appliances:</strong> In addition to the exciting professional opportunities within our organization, we are pleased to share that our employees enjoy exclusive discounts on our home appliances, power tools, and JUNKERS products. Furthermore, as part of our \"<u><em>BOSCHContigoMás</em></u>\" benefit program, our team members also have access to discounts offered by various international companies, enhancing their overall employee experience with us.</p></li><li><p><strong>Contract Stability, </strong><u>long term oriented.&#xa0; </u></p></li><li><strong>Opportunity for </strong>after 6 months for work abroad within the EU authorized countries for up to 30 days per year.<br>\nWork from Monday to Friday - <strong>¡Weekends off!</strong><br>\n&#xa0;</li><li><strong>Monday to Thursday:</strong> 9:00 a 15.30 y 16.30 a 18:00h.<br>\n<strong>Friday</strong>: 9:00 a 17:00h.<br>\n&#xa0;</li><li>Remote or Hybrid work model. <strong>¡Work from anywhere in Spain!</strong></li><li><p><strong>Competitive Salary:</strong>&#xa0;The final salary offer will be determined within this range and will reflect your relevant experience, skills, and qualifications. We also offer a comprehensive and competitive benefits package.</p><p>We will be happy to share further details regarding compensation, benefits, and development opportunities as you progress through the selection process.</p></li></ol><p>&#xa0;</p>"
+      },
+      "qualifications": {
+        "title": "Qualifications",
+        "text": "<p>• <strong>Minimum 1–2 years of experience</strong> in customer service, data processing, or back-office roles.</p><p>• <strong>Language skills: </strong>GERMAN: bilingüal + ENGLISH: C1 (working proficient/Fluent)</p><p>• <strong>Strong computer skills</strong> and ability to work with multiple systems at once.</p><p>• <strong>Fast learner,</strong>&#xa0;organized. Curious and hunger to learn more.</p><p>• <strong>Customer service mindset </strong>with a focus on accuracy and timely execution.</p><p>• <strong>Ability to work efficiently</strong> in a high-volume environment</p><p><br>\n<u><em>We will receive applications until</em></u><em><strong>&#xa0;02/9/2026</strong></em></p>"
+      },
+      "additionalInformation": {
+        "title": "Additional Information",
+        "text": "<p>At BOSCH, we believe that diversity is a cornerstone of innovation and success. We are committed to creating an inclusive environment where all individuals, regardless of their background, identity, or experiences, feel valued and empowered to contribute their unique perspectives. We celebrate the differences that make us stronger and strive to foster a workplace that reflects the diverse communities we serve.</p><p>We encourage applications from individuals of all races, ethnicities, genders, sexual orientations, ages, abilities, and backgrounds. Our goal is to build a team that not only represents a variety of perspectives but also drives creativity and collaboration. We are dedicated to providing equal employment opportunities and ensuring that our hiring practices are free from bias.</p><p>Join us in our commitment to diversity and inclusion, and help us create a workplace where everyone can thrive.<br>\n&#xa0;</p>"
+      },
+      "videos": {
+        "title": "Videos To Watch",
+        "urls": [
+          "https://www.youtube.com/watch?v=X-e2v67M5wY",
+          "https://www.youtube.com/watch?v=8o9KApcieug",
+          "https://www.youtube.com/watch?v=CdRDL0jyu3Q",
+          "https://www.youtube.com/watch?v=uaeADiepfXk"
+        ]
+      }
+    }
+  },
+  "active": true,
+  "visibility": "PUBLIC",
+  "industry": { "id": "telecommunications", "label": "Telecommunications" },
+  "function": { "id": "customer_service", "label": "Customer Service" },
+  "experienceLevel": { "id": "associate", "label": "Associate" },
+  "typeOfEmployment": { "id": "permanent", "label": "Full-time" },
+  "language": { "code": "en", "label": "English", "labelNative": "English (US)" }
+}
