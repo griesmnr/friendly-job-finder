@@ -14,21 +14,19 @@
  * fetch-and-normalize only, nothing here touches the database.
  */
 
-/** The job sources this app has an adapter for. Widen this union as later
- * tickets port more adapters (workable, usajobs remain -- see this
- * ticket's epic). Added by wave 1 (fdb379a: greenhouse, lever), wave 2
- * (aa5723b: ashby, smartrecruiters), and wave 3 (3d1b356: rippling,
- * recruitee) -- adding a dataSource literal here is necessary, not
- * optional, for a new adapter: `JobSource.dataSource` is typed as
- * `NormalizedJob["dataSource"]`, so a class whose `dataSource` isn't a
- * member of this union fails to satisfy `JobSource` at compile time. */
+/** The job sources this app has an adapter for -- all 8 originally planned
+ * ones, ported across waves fdb379a/aa5723b/3d1b356/b55d61f. A new
+ * adapter's `dataSource` must be added here, since `JobSource.dataSource`
+ * is typed as `NormalizedJob["dataSource"]`. */
 export type JobDataSource =
   | "greenhouse"
   | "lever"
   | "ashby"
   | "smartrecruiters"
   | "rippling"
-  | "recruitee";
+  | "recruitee"
+  | "workable"
+  | "usajobs";
 
 /**
  * Everything a source adapter can say about one posting. No `id` field --

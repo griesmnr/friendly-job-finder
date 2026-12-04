@@ -1,0 +1,681 @@
+import {
+  AuthFailedError,
+  ForbiddenError,
+  type JobSource,
+  MalformedResponseError,
+  type NormalizedJob,
+  RateLimitedError,
+  type SearchCriteria,
+  type SkippedRecord,
+  type SourceSearchResult,
+  TransientSourceError,
+  UnexpectedStatusError,
+} from "./types.js";
+
+// ---------------------------------------------------------------------------
+// Adapter for the USAJOBS public Search API
+// (https://developer.usajobs.gov/api-reference/get-search). Ported from a
+// sibling project (llm-job-search-orchestrator), where this is explicitly
+// called out as the reference `JobSource` shape to copy for a new adapter:
+// credentials + overrides live in the constructor's config object (never
+// read from `process.env` inside the class itself — that's
+// `createUsajobsSourceFromEnv`'s job, which keeps the class testable
+// without env mutation); `search()` fully paginates and returns one
+// combined result; per-record mapping failures are collected into
+// `skipped` rather than aborting the whole page; HTTP status is classified
+// into typed errors before the body is even parsed.
+//
+// UNLIKE the other seven adapters ported into this app (Greenhouse, Lever,
+// Ashby, SmartRecruiters, Rippling, Recruitee, Workable), USAJOBS requires
+// real credentials (`USAJOBS_API_KEY`, `USAJOBS_USER_AGENT`) — see
+// `createUsajobsSourceFromEnv` below for the lazy-fail contract this
+// follows, the same pattern as this app's
+// apps/api/src/integrations/google/config.ts.
+//
+// NOT PORTED, DELIBERATELY: the reference file's multi-phrase
+// `criteria.keywords` fan-out (one independent, fully-paginated search per
+// title chip against USAJOBS' `PositionTitle` parameter, with bounded
+// concurrency, per-phrase failure isolation, a relevance-aware early stop,
+// and the token-dropping normalization `PositionTitle`'s OR-of-words
+// tokenizer requires). That entire mechanism exists only to serve
+// `SearchCriteria.keywords: string[]` ("any of these phrases"), and this
+// app's own `SearchCriteria` (types.ts) does not have that field — this
+// ticket's scope keeps types.ts changes confined to widening the
+// `JobDataSource` union, not adding fields nothing here reads yet. Porting
+// the fan-out anyway would mean either reaching into `criteria` for a field
+// TypeScript doesn't know exists, or quietly inventing the field here,
+// neither of which is the union-only change this ticket calls for. What
+// IS ported below is the full single-query path (`criteria.keyword` against
+// USAJOBS' general-purpose `Keyword` full-text parameter) plus every
+// field-mapping finding, which are independent of which query parameter
+// filled the page. If a later ticket adds `SearchCriteria.keywords`, the
+// `PositionTitle` fan-out is real, measured prior art — see this adapter's
+// origin repo — not something to redesign from scratch. Worth knowing
+// before reaching for it, though: the origin project's own measurements
+// found the single-query `Keyword` path this file DOES port is low
+// precision on its own — a real 10-chip run fetched roughly 3,400 distinct
+// postings for 6 real matches (~570 fetched per match) before the
+// `PositionTitle` fan-out existed, and no caller in that project used the
+// plain `Keyword` path directly once the fan-out was built. That's useful
+// context for whoever eventually wires real search execution to this
+// adapter, not a reason to avoid using what's ported here now.
+//
+// Real field-mapping findings preserved from the original adapter:
+//
+//  - `MatchedObjectId` (not `PositionID`, the agency's human-readable
+//    announcement number) is the stable `(dataSource, externalId)` key —
+//    agencies reuse announcement numbers across reposted/amended vacancies,
+//    which would violate this app's uniqueness assumption. See
+//    `normalizeItem`.
+//  - `PositionRemuneration[0].RateIntervalCode` ("PA"/"PH") maps cleanly
+//    onto `payType`; every other rate interval (Per Day, Biweekly, Piece
+//    Work, Without Compensation, ...) is genuinely ambiguous between
+//    hourly/salary and is left `undefined` rather than guessed. See
+//    `mapPayType`.
+//  - `PositionSchedule[0].Name` is unreliable in practice (empty on some
+//    real records, inconsistently cased/spaced on others in the same
+//    response) — `Code` ("1" full-time, "2" part-time) is matched first;
+//    `Name` is only a loose fallback. USAJOBS postings are federal
+//    *employment*, never a contractor engagement, so "contract" is never
+//    produced here. See `mapCommitment`.
+//  - USAJOBS has no single tri-state remote/onsite/hybrid field; combining
+//    the two booleans it does have (`RemoteIndicator`, `TeleworkEligible`)
+//    is the closest honest signal. See `mapLocationType`.
+//  - A connection dropped mid-body-read (undici raises this as a
+//    `TypeError` with message `"terminated"`, `.cause.code ===
+//    "UND_ERR_SOCKET"` — observed for real during the origin project's own
+//    live verification runs) is a transient network condition, not the
+//    source's own permanent bug, and must be classified as
+//    `TransientSourceError`, not `MalformedResponseError` — see
+//    `isConnectionTerminatedError` and its call site in `parseResponse`.
+//    Misclassifying it would make a caller's retry logic treat a flaky
+//    connection as a permanent, non-retryable failure.
+// ---------------------------------------------------------------------------
+
+const DEFAULT_BASE_URL = "https://data.usajobs.gov/api/search";
+const DEFAULT_RESULTS_PER_PAGE = 25;
+// Safety valve against an infinite loop if USAJOBS ever returns a
+// SearchResultCountAll that we can never catch up to (e.g. it changes
+// between pages because new postings land mid-fetch). Comfortably above
+// any single realistic search's result count at the default page size.
+const DEFAULT_MAX_PAGES = 200;
+const DEFAULT_TIMEOUT_MS = 15_000;
+
+/** Thrown by `createUsajobsSourceFromEnv` when USAJOBS_API_KEY and/or
+ * USAJOBS_USER_AGENT are unset. Named (not a plain `Error`) for the same
+ * reason apps/api/src/integrations/google/config.ts's
+ * `GoogleOAuthNotConfiguredError` is: a caller that wants to distinguish
+ * "USAJOBS isn't configured" from any other startup/config failure can
+ * `instanceof` it rather than pattern-match a message string. */
+export class UsajobsNotConfiguredError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UsajobsNotConfiguredError";
+  }
+}
+
+export type UsajobsConfig = {
+  /** From `USAJOBS_API_KEY`. Sent as the `Authorization-Key` header. */
+  apiKey: string;
+  /** From `USAJOBS_USER_AGENT` — must be the email address registered with
+   * USAJOBS. Sent as the `User-Agent` header. */
+  userAgent: string;
+  /** Override for testing; defaults to the real USAJOBS Search API. */
+  baseUrl?: string;
+  /** Override for testing; defaults to the global `fetch`. */
+  fetchImpl?: typeof fetch;
+  resultsPerPage?: number;
+  maxPages?: number;
+  requestTimeoutMs?: number;
+};
+
+/**
+ * Reads USAJOBS credentials from the environment. Throws synchronously
+ * naming exactly which variable(s) are actually missing — not both,
+ * regardless of which one is actually unset — this is a startup
+ * misconfiguration, not something a caller should retry. This is called
+ * LAZILY: nothing at module load time reads `process.env` or constructs a
+ * `UsajobsSource` — only an actual call to this factory function (at
+ * request/use time, same contract as this app's
+ * apps/api/src/integrations/google/config.ts `readGoogleOAuthConfig`) can
+ * throw, so importing this file, or every other adapter in this app, never
+ * fails just because USAJOBS_API_KEY/USAJOBS_USER_AGENT happen to be unset
+ * — which is the normal state of every machine this runs on today, since
+ * getting a real USAJOBS key (https://developer.usajobs.gov/apirequest/)
+ * is a separate, later step for whoever wires search execution together,
+ * not something this ticket obtains or requires.
+ *
+ * Builds the list of ACTUALLY missing variables and reports only those —
+ * same pattern as `readGoogleOAuthConfig` (apps/api/src/integrations/
+ * google/config.ts), which builds a `missing` array rather than a single
+ * combined `||` check. A combined check (`!apiKey || !userAgent`) is a trap
+ * here specifically: it makes the thrown message identical no matter which
+ * one is actually missing, and that is a real bug class, not merely
+ * imprecise wording — a developer who set USAJOBS_API_KEY but mistyped
+ * USAJOBS_USER_AGENT gets told "set both", which sends them to double-check
+ * the one variable that was already correct. See usajobs.test.ts's
+ * "lazy-fail contract" tests for the regression this guards: asserting the
+ * message both contains the one missing name AND omits the other missing
+ * name is the only way to actually prove this, since a message naming both
+ * unconditionally would pass a test that only checks "the name appears".
+ *
+ * Never logs `env`; only the two keys we need are read out of it.
+ */
+export function createUsajobsSourceFromEnv(env: NodeJS.ProcessEnv = process.env): UsajobsSource {
+  const apiKey = env.USAJOBS_API_KEY;
+  const userAgent = env.USAJOBS_USER_AGENT;
+
+  const missing = [
+    apiKey ? undefined : "USAJOBS_API_KEY",
+    userAgent ? undefined : "USAJOBS_USER_AGENT",
+  ].filter((name): name is string => name !== undefined);
+
+  if (missing.length > 0) {
+    // The USAJOBS_USER_AGENT-specific hint is appended ONLY when that
+    // variable is itself one of the actually-missing ones -- naming it
+    // unconditionally (even in the USAJOBS_API_KEY-only-missing case) would
+    // reintroduce the exact bug this function exists to avoid: a message
+    // that mentions a variable's name regardless of whether IT is the one
+    // that's actually wrong. See usajobs.test.ts's "lazy-fail contract"
+    // tests, which assert the OTHER variable's name is absent entirely,
+    // not just that the missing one is present.
+    const userAgentHint = missing.includes("USAJOBS_USER_AGENT")
+      ? " USAJOBS_USER_AGENT must be the email address registered with USAJOBS."
+      : "";
+    throw new UsajobsNotConfiguredError(
+      `${missing.join(" and ")} must ${missing.length === 1 ? "be" : "both be"} set.${userAgentHint} Request credentials at https://developer.usajobs.gov/apirequest/ (see .env.example).`,
+    );
+  }
+
+  return new UsajobsSource({
+    // Non-null assertions are sound: `missing` is empty here, which is
+    // exactly the condition that both are non-empty strings.
+    apiKey: apiKey as string,
+    userAgent: userAgent as string,
+  });
+}
+
+export class UsajobsSource implements JobSource {
+  readonly dataSource = "usajobs" as const;
+
+  // Real private fields (not TS `private`) so credentials can't leak via
+  // `console.log(source)`, `JSON.stringify(source)`, or a `for...in` loop —
+  // all of which would still see a TS-`private` field.
+  readonly #apiKey: string;
+  readonly #userAgent: string;
+  readonly #baseUrl: string;
+  readonly #fetchImpl: typeof fetch;
+  readonly #resultsPerPage: number;
+  readonly #maxPages: number;
+  readonly #requestTimeoutMs: number;
+
+  constructor(config: UsajobsConfig) {
+    this.#apiKey = config.apiKey;
+    this.#userAgent = config.userAgent;
+    this.#baseUrl = config.baseUrl ?? DEFAULT_BASE_URL;
+    this.#fetchImpl = config.fetchImpl ?? fetch;
+    this.#resultsPerPage = config.resultsPerPage ?? DEFAULT_RESULTS_PER_PAGE;
+    this.#maxPages = config.maxPages ?? DEFAULT_MAX_PAGES;
+    this.#requestTimeoutMs = config.requestTimeoutMs ?? DEFAULT_TIMEOUT_MS;
+  }
+
+  /**
+   * Fully paginates `criteria.keyword`/`criteria.location` against
+   * USAJOBS' general-purpose `Keyword` full-text parameter and returns one
+   * combined result. See this file's top-of-file comment for why the
+   * reference adapter's separate multi-phrase `PositionTitle` fan-out
+   * (`criteria.keywords`) is not ported here.
+   */
+  async search(criteria: SearchCriteria): Promise<SourceSearchResult> {
+    const jobs: NormalizedJob[] = [];
+    const skipped: SkippedRecord[] = [];
+
+    let page = 1;
+    let seen = 0;
+
+    // KNOWN LIMITATION (tracked as a follow-up, not fixed here, inherited
+    // from the origin adapter): if `#fetchPage` throws on page N, everything
+    // normalized from pages 1..N-1 is discarded along with it, since
+    // nothing is returned until the loop exits normally. A
+    // `RateLimitedError` on a late page therefore re-fetches from page 1 on
+    // the caller's retry, which both wastes work and worsens the exact
+    // throttling that triggered the error. Fixing this means either
+    // returning partial results alongside the error or making the caller
+    // resumable from a page number — deferred so as not to change this
+    // adapter's return-type contract underneath whatever later ticket
+    // actually wires search execution together.
+    for (;;) {
+      const data = await this.#fetchPage(criteria, page);
+      const items = data.SearchResult.SearchResultItems;
+      const totalCount = data.SearchResult.SearchResultCountAll;
+
+      for (const item of items) {
+        const result = normalizeItem(item);
+        if (result.ok) {
+          jobs.push(result.job);
+        } else {
+          skipped.push({ externalId: result.externalId, reason: result.reason });
+        }
+      }
+
+      seen += items.length;
+      const hasMore = items.length > 0 && seen < totalCount;
+
+      if (!hasMore || page >= this.#maxPages) break;
+      page += 1;
+    }
+
+    const total = jobs.length + skipped.length;
+    const skipRate = total === 0 ? 0 : skipped.length / total;
+
+    return { jobs, skipped, skipRate };
+  }
+
+  async #fetchPage(criteria: SearchCriteria, page: number): Promise<UsajobsSearchResponse> {
+    const url = new URL(this.#baseUrl);
+    if (criteria.keyword) url.searchParams.set("Keyword", criteria.keyword);
+    if (criteria.location) url.searchParams.set("LocationName", criteria.location);
+    url.searchParams.set("ResultsPerPage", String(this.#resultsPerPage));
+    url.searchParams.set("Page", String(page));
+    // Min (the default) omits UserArea.Details entirely, which is where
+    // JobSummary/TeleworkEligible/RemoteIndicator live — without this,
+    // every record fails normalization and search() returns zero jobs no
+    // matter how the mapping functions below are written.
+    url.searchParams.set("Fields", "Full");
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), this.#requestTimeoutMs);
+
+    let response: Response;
+    try {
+      response = await this.#fetchImpl(url, {
+        headers: {
+          "Authorization-Key": this.#apiKey,
+          "User-Agent": this.#userAgent,
+          Accept: "application/json",
+        },
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") {
+        throw new TransientSourceError(
+          `USAJOBS request timed out after ${this.#requestTimeoutMs}ms`,
+          { cause: err },
+        );
+      }
+      throw new TransientSourceError("USAJOBS request failed (network error)", { cause: err });
+    } finally {
+      clearTimeout(timeout);
+    }
+
+    return parseResponse(response);
+  }
+}
+
+async function parseResponse(response: Response): Promise<UsajobsSearchResponse> {
+  if (response.status === 401) {
+    throw new AuthFailedError(
+      "USAJOBS rejected our credentials (HTTP 401). Check USAJOBS_API_KEY and USAJOBS_USER_AGENT.",
+    );
+  }
+  if (response.status === 403) {
+    // USAJOBS sits behind Akamai. A 403 here is typically Akamai blocking
+    // the request (e.g. on an unrecognized User-Agent) before it ever
+    // reaches the USAJOBS API, not the API itself rejecting our key — that
+    // comes back as a 401 with a JSON body. See ForbiddenError's doc comment.
+    throw new ForbiddenError(
+      "Request was blocked with HTTP 403 (likely Akamai/WAF, not a USAJOBS auth rejection — check USAJOBS_USER_AGENT is a plausible User-Agent string).",
+    );
+  }
+  if (response.status === 429) {
+    const retryAfterMs = parseRetryAfter(response.headers.get("Retry-After"));
+    throw new RateLimitedError("USAJOBS rate limit exceeded (HTTP 429)", retryAfterMs);
+  }
+  if (response.status >= 500) {
+    throw new TransientSourceError(`USAJOBS server error (HTTP ${response.status})`);
+  }
+  if (!response.ok) {
+    throw new UnexpectedStatusError(
+      `USAJOBS returned unexpected HTTP status ${response.status}`,
+      response.status,
+    );
+  }
+
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch (err) {
+    // A socket drop mid-parse (the connection is terminated while the body
+    // is still streaming in) throws from `response.json()` exactly the
+    // same way a genuinely malformed JSON payload does — both are just
+    // "the promise rejected here" from this catch block's point of view.
+    // But they are not the same failure: a socket drop is a transient
+    // network condition (the same request, retried, has every reason to
+    // succeed) where malformed JSON is the source's own, permanent bug
+    // (the identical request would produce the identical broken body
+    // again). Observed for real, repeatedly, in the origin project's own
+    // live verification runs: undici raises this as a `TypeError` with
+    // message `"terminated"`, `.cause.code === "UND_ERR_SOCKET"` — see
+    // `isConnectionTerminatedError`. Misclassifying it matters concretely:
+    // `TransientSourceError` is retryable; `MalformedResponseError` is not
+    // — a caller's retry logic would treat a flaky connection as a
+    // permanent, non-retryable failure if this were left as the default
+    // `MalformedResponseError` branch below.
+    if (isConnectionTerminatedError(err)) {
+      throw new TransientSourceError(
+        "USAJOBS connection was terminated while reading the response body (socket drop) — retryable",
+        { cause: err },
+      );
+    }
+    throw new MalformedResponseError("USAJOBS response was not valid JSON", { cause: err });
+  }
+
+  return parseSearchResponseShape(body);
+}
+
+/**
+ * Detects the undici "connection terminated mid-body" failure — see
+ * `parseResponse`'s catch block for the full reasoning. Checked two ways,
+ * either sufficient on its own, since either individual signal has been
+ * observed live: the exact message undici raises (`"terminated"`) and the
+ * underlying socket error code it wraps as `.cause` (`UND_ERR_SOCKET`).
+ * Deliberately narrow — this must only catch a genuine connection drop,
+ * never a real malformed-JSON bug, or a source data problem would start
+ * being silently retried forever instead of surfaced.
+ */
+function isConnectionTerminatedError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if (err.message === "terminated") return true;
+  const cause = (err as { cause?: unknown }).cause;
+  if (cause !== null && typeof cause === "object" && "code" in cause) {
+    return (cause as { code?: unknown }).code === "UND_ERR_SOCKET";
+  }
+  return false;
+}
+
+function parseRetryAfter(header: string | null): number | undefined {
+  if (!header) return undefined;
+  const seconds = Number(header);
+  if (!Number.isNaN(seconds)) return seconds * 1000;
+  const asDate = Date.parse(header);
+  if (!Number.isNaN(asDate)) return Math.max(0, asDate - Date.now());
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// USAJOBS response shape — only the fields this adapter reads. USAJOBS'
+// actual payload has many more fields (UserArea.Details alone has ~30); we
+// deliberately type only what we consume.
+// ---------------------------------------------------------------------------
+
+type UsajobsSearchResponse = {
+  SearchResult: {
+    SearchResultCountAll: number;
+    SearchResultItems: UsajobsSearchResultItem[];
+  };
+};
+
+type UsajobsRemuneration = {
+  /**
+   * The machine-readable pay basis code, e.g. `"PA"` (Per Annum/Year),
+   * `"PH"` (Per Hour). `Description` is the human-readable sibling (e.g.
+   * `"Per Year"`) — verified against a live captured response
+   * (test/sources/__fixtures__/usajobs-real-response.json). Note `"PW"` is
+   * Piece Work, not Per Week — do not add it as an hourly/salary alias.
+   */
+  RateIntervalCode?: string;
+  Description?: string;
+};
+
+type UsajobsSchedule = {
+  /**
+   * Unreliable in practice: observed as `""` on some real records and
+   * `"Full Time"` (space, capital T) on others in the same response, so it
+   * cannot be matched as a fixed literal. `Code` is the reliable field
+   * (`"1"` = Full-time, `"2"` = Part-time per USAJOBS' schedule code list)
+   * — match on `Code` first and treat `Name` only as a loose fallback.
+   */
+  Name?: string;
+  Code?: string;
+};
+
+type UsajobsDetails = {
+  JobSummary?: string;
+  QualificationSummary?: string;
+  /** Boolean in USAJOBS' actual payload (verified against a live captured
+   * response — an earlier assumption of "Yes"/"No" strings was wrong and
+   * silently made every record unmappable). */
+  TeleworkEligible?: boolean;
+  RemoteIndicator?: boolean;
+};
+
+type UsajobsSearchResultItem = {
+  MatchedObjectId?: string;
+  MatchedObjectDescriptor?: {
+    PositionTitle?: string;
+    PositionURI?: string;
+    ApplyURI?: string[];
+    OrganizationName?: string;
+    DepartmentName?: string;
+    PositionLocationDisplay?: string;
+    PositionRemuneration?: UsajobsRemuneration[];
+    PositionSchedule?: UsajobsSchedule[];
+    PublicationStartDate?: string;
+    PositionStartDate?: string;
+    UserArea?: {
+      Details?: UsajobsDetails;
+    };
+  };
+};
+
+function parseSearchResponseShape(body: unknown): UsajobsSearchResponse {
+  if (
+    typeof body !== "object" ||
+    body === null ||
+    !("SearchResult" in body) ||
+    typeof (body as Record<string, unknown>).SearchResult !== "object" ||
+    (body as Record<string, unknown>).SearchResult === null
+  ) {
+    throw new MalformedResponseError(
+      "USAJOBS response did not match the expected shape (missing SearchResult)",
+    );
+  }
+
+  const searchResult = (body as { SearchResult: Record<string, unknown> }).SearchResult;
+  if (!Array.isArray(searchResult.SearchResultItems)) {
+    throw new MalformedResponseError(
+      "USAJOBS response did not match the expected shape (SearchResult.SearchResultItems is not an array)",
+    );
+  }
+  if (typeof searchResult.SearchResultCountAll !== "number") {
+    throw new MalformedResponseError(
+      "USAJOBS response did not match the expected shape (SearchResult.SearchResultCountAll is not a number)",
+    );
+  }
+
+  return body as UsajobsSearchResponse;
+}
+
+// ---------------------------------------------------------------------------
+// Per-record normalization
+// ---------------------------------------------------------------------------
+
+type NormalizeResult =
+  | { ok: true; job: NormalizedJob }
+  | { ok: false; externalId: string | undefined; reason: string };
+
+function normalizeItem(item: UsajobsSearchResultItem): NormalizeResult {
+  // USAJOBS' own permalink for a posting is
+  // https://www.usajobs.gov/job/{MatchedObjectId} — this is the durable
+  // identifier USAJOBS itself uses to address a specific announcement, so
+  // it is what we key on for (dataSource, externalId) stability. It is
+  // *not* PositionID (the agency's human-readable announcement number,
+  // e.g. "ST-12345-25-AB"): agencies reuse announcement numbers across
+  // reposted or amended vacancies, which would violate our uniqueness
+  // assumption. MatchedObjectId is unique per announcement instance and
+  // does not change on repeated fetches of the same still-open posting.
+  const externalId = item.MatchedObjectId;
+  if (!externalId) {
+    return { ok: false, externalId: undefined, reason: "missing MatchedObjectId" };
+  }
+
+  const d = item.MatchedObjectDescriptor;
+  if (!d) {
+    return { ok: false, externalId, reason: "missing MatchedObjectDescriptor" };
+  }
+
+  const title = d.PositionTitle;
+  if (!title) {
+    return { ok: false, externalId, reason: "missing PositionTitle" };
+  }
+
+  const company = d.OrganizationName ?? d.DepartmentName;
+  if (!company) {
+    return { ok: false, externalId, reason: "missing OrganizationName and DepartmentName" };
+  }
+
+  const description = d.UserArea?.Details?.JobSummary || d.UserArea?.Details?.QualificationSummary;
+  if (!description) {
+    return {
+      ok: false,
+      externalId,
+      reason: "no description text available (UserArea.Details.JobSummary/QualificationSummary)",
+    };
+  }
+
+  const jobUrl = d.ApplyURI?.[0] || d.PositionURI;
+  if (!jobUrl) {
+    return { ok: false, externalId, reason: "missing ApplyURI and PositionURI" };
+  }
+
+  const postedAtRaw = d.PublicationStartDate ?? d.PositionStartDate;
+  if (!postedAtRaw) {
+    return { ok: false, externalId, reason: "missing PublicationStartDate and PositionStartDate" };
+  }
+  const postedAt = new Date(postedAtRaw);
+  if (Number.isNaN(postedAt.getTime())) {
+    return { ok: false, externalId, reason: `unparseable posted date "${postedAtRaw}"` };
+  }
+
+  const payType = mapPayType(d.PositionRemuneration);
+  if (!payType) {
+    const entry = d.PositionRemuneration?.[0];
+    return {
+      ok: false,
+      externalId,
+      reason: `cannot determine payType from RateIntervalCode "${entry?.RateIntervalCode ?? "(none)"}" (Description "${entry?.Description ?? "(none)"}")`,
+    };
+  }
+
+  const commitment = mapCommitment(d.PositionSchedule);
+  if (!commitment) {
+    const entry = d.PositionSchedule?.[0];
+    return {
+      ok: false,
+      externalId,
+      reason: `cannot determine commitment from PositionSchedule Code "${entry?.Code ?? "(none)"}" (Name "${entry?.Name ?? "(none)"}")`,
+    };
+  }
+
+  const locationType = mapLocationType(d.UserArea?.Details);
+  if (!locationType) {
+    return {
+      ok: false,
+      externalId,
+      reason:
+        "cannot determine locationType (UserArea.Details.RemoteIndicator/TeleworkEligible absent or ambiguous)",
+    };
+  }
+
+  return {
+    ok: true,
+    job: {
+      externalId,
+      dataSource: "usajobs",
+      title,
+      description,
+      company,
+      payType,
+      commitment,
+      locationType,
+      location: d.PositionLocationDisplay,
+      jobUrl,
+      postedAt,
+    },
+  };
+}
+
+/**
+ * Only USAJOBS' two unambiguous annual/hourly codes map. Everything else
+ * (Per Day, Biweekly, Piece Work, Without Compensation, ...) genuinely could
+ * be either "hourly" or "salary" depending on the position, and
+ * `NormalizedJob["payType"]` has no third option — so we surface it as
+ * unmappable instead of guessing.
+ *
+ * Matches on `RateIntervalCode` (machine-readable, e.g. `"PA"`) first, and
+ * falls back to the human-readable `Description` sibling (e.g. `"Per
+ * Year"`) only if the code isn't one we recognize — some records may use a
+ * code we haven't seen but still spell out an unambiguous description.
+ */
+function mapPayType(
+  remuneration: UsajobsRemuneration[] | undefined,
+): NormalizedJob["payType"] | undefined {
+  const entry = remuneration?.[0];
+  if (!entry) return undefined;
+
+  if (entry.RateIntervalCode === "PA") return "salary";
+  if (entry.RateIntervalCode === "PH") return "hourly";
+
+  if (entry.Description === "Per Year") return "salary";
+  if (entry.Description === "Per Hour") return "hourly";
+
+  return undefined;
+}
+
+/**
+ * `PositionSchedule.Name` is unreliable in practice — observed empty on
+ * some real records and inconsistently cased/spaced on others in the same
+ * response — so it cannot be matched as a fixed literal. `Code` is the
+ * reliable field (`"1"` = Full-time, `"2"` = Part-time); `Name` is only
+ * used as a loose fallback when `Code` is absent or unrecognized. Codes
+ * beyond full/part-time (e.g. "4" Intermittent, "6" Multiple Schedules)
+ * are left unmapped rather than guessed. USAJOBS postings are federal
+ * *employment*, never a contractor engagement, so "contract" is never
+ * produced by this adapter.
+ */
+function mapCommitment(
+  schedule: UsajobsSchedule[] | undefined,
+): NormalizedJob["commitment"] | undefined {
+  const entry = schedule?.[0];
+  if (!entry) return undefined;
+
+  if (entry.Code === "1") return "full-time";
+  if (entry.Code === "2") return "part-time";
+
+  const name = entry.Name?.trim().toLowerCase();
+  if (name === "full-time" || name === "full time") return "full-time";
+  if (name === "part-time" || name === "part time") return "part-time";
+
+  return undefined;
+}
+
+/**
+ * USAJOBS has no single clean tri-state remote/onsite/hybrid field. We
+ * combine the two closest signals, both booleans: `RemoteIndicator` (flags
+ * fully remote postings) and `TeleworkEligible` (whether the position
+ * allows some telework). Presence is checked explicitly first — a missing
+ * signal must fall out through one clearly-named branch, not by silently
+ * failing to match three separate strict-equality checks.
+ */
+function mapLocationType(
+  details: UsajobsDetails | undefined,
+): NormalizedJob["locationType"] | undefined {
+  if (details === undefined) return undefined;
+
+  const { RemoteIndicator, TeleworkEligible } = details;
+  if (RemoteIndicator === undefined || TeleworkEligible === undefined) return undefined;
+
+  if (RemoteIndicator) return "remote";
+  if (TeleworkEligible) return "hybrid";
+  return "onsite";
+}
