@@ -309,13 +309,20 @@ describe("SplashPage", () => {
 
   it("keeps the resume upload available without turning it into a second way in", () => {
     // Judgment recorded by the ticket that made sign-in Google-only: the
-    // upload stays, pre-auth, but demoted from "Step 1 of 2" to an
-    // explicitly optional extra, so the page does not read as "do these
-    // two things" when only one of them signs you in.
+    // upload stays, pre-auth, not presented as a numbered step, so the page
+    // does not read as "do these two things" when only one of them signs
+    // you in. Originally labeled "Optional" -- corrected after Nicole
+    // flagged that this undersold the resume's real importance to the
+    // product and sent the wrong message for an app whose whole trust
+    // model is "ask before acting." Replaced with an explicit consent
+    // statement instead, which doubles as the general promise this app
+    // makes about any future action on the user's behalf (drafting/
+    // sending emails, applying to jobs), not just this upload.
     render(<SplashPage />);
 
     expect(screen.getByTestId("resume-upload-dropzone")).toBeInTheDocument();
-    expect(screen.getByText(/^optional$/i)).toBeInTheDocument();
+    expect(screen.queryByText(/^optional$/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/without you saying so first/i)).toBeInTheDocument();
     expect(screen.queryByText(/step 1/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/step 2/i)).not.toBeInTheDocument();
   });

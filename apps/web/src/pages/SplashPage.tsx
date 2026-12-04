@@ -239,11 +239,11 @@ export default function SplashPage() {
         <motion.div variants={cardVariants} transition={{ duration: 0.4 }}>
           <Card className="flex h-full flex-col">
             <CardHeader>
-              <span className="text-sm font-semibold text-muted-foreground">Optional</span>
               <CardTitle>Upload your resume</CardTitle>
               <CardDescription>
-                Want me to know your background before you sign in? Drop your resume here and I'll
-                use it to match you with roles worth your time.
+                Drop your resume here so I know your background and can match you with roles worth
+                your time. Nothing gets sent, applied to, or written on your behalf without you
+                saying so first.
               </CardDescription>
             </CardHeader>
             <CardContent className="mt-auto">
