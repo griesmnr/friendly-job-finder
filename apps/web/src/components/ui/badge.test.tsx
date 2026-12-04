@@ -1,46 +1,30 @@
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { APPLICATION_STATUSES, type ApplicationStatus } from "@friendly-job-finder/shared";
 import colors from "tailwindcss/colors.js";
 import { describe, expect, it } from "vitest";
+
+import { badgeVariants } from "./badge.tsx";
 
 // --------------------------------------------------------------------------
 // badgeVariants' per-status colors are plain Tailwind utility classes
 // (bg-lime-100, dark:bg-lime-500/20, ...), not CSS custom properties -- so
 // there is nothing to inspect at runtime via getComputedStyle in jsdom
 // (which doesn't load Tailwind's generated stylesheet anyway). These tests
-// instead resolve each variant's declared Tailwind color to its actual hex
-// value (via the `tailwindcss` package's own color table, the same data
-// Tailwind itself generates utilities from) and compare REAL COLORS, not
-// class name strings.
-//
-// This exists specifically because a className-uniqueness check (see
-// DashboardPage.test.tsx's "visually distinct status indicators" test)
-// cannot catch two variants resolving to the same rendered color under
-// different class names -- which is exactly what happened before this
-// test existed: `backlog` used `bg-slate-100`/`text-slate-800`, and this
-// theme's `default` variant (`bg-secondary text-secondary-foreground`,
-// used for "no status yet") resolves to those exact same hex values,
-// because `--secondary` IS slate at this shade. Different class name,
-// identical rendered color, invisible to a string-uniqueness test.
+// call the REAL `badgeVariants({ variant })` -- the exact function
+// badge.tsx's <Badge> renders through -- and regex-parse the hue out of
+// its ACTUAL returned class string, then resolve that hue to a real hex
+// value via the `tailwindcss` package's own color table. They do NOT
+// maintain a separate, hand-copied variant->hue table: an earlier version
+// of this file did, and it caught nothing, because it checked its own
+// data, not badge.tsx's. Proven by reverting badge.tsx's `backlog` variant
+// back to slate and confirming these tests now fail (see the PR/commit
+// history) -- a hand-copied table would have stayed "lime" and kept
+// passing against a component that had quietly changed back to slate.
 // --------------------------------------------------------------------------
 
-// Mirrors badgeVariants' variant -> Tailwind color family mapping in
-// badge.tsx. Deliberately duplicated rather than imported: badge.tsx
-// exports class-name strings (e.g. "bg-lime-100 text-lime-800 ..."), not a
-// variant->hue lookup table, so there is nothing structured to import
-// without inventing one just for this test. Keep this in sync with
-// badge.tsx's `variant` map by hand if either changes.
-const VARIANT_HUES: Record<string, string> = {
-  backlog: "lime",
-  needs_action: "orange",
-  applied: "sky",
-  heard_back: "violet",
-  interviewing: "amber",
-  offer: "emerald",
-  rejected: "rose",
-  closed: "indigo",
-};
+type ShadeWeight = "100" | "300" | "500" | "800";
 
 function hexToRgb(hex: string): [number, number, number] {
   const normalized = hex.replace("#", "");
@@ -77,6 +61,39 @@ function alphaComposite(fgHex: string, alpha: number, bgHex: string): string {
   const blended = fg.map((channel, i) => Math.round(channel * alpha + bg[i] * (1 - alpha)));
   return `#${blended.map((channel) => channel.toString(16).padStart(2, "0")).join("")}`;
 }
+
+/**
+ * Perceptual color distance ("redmean", https://www.compuphase.com/cmetric.htm)
+ * -- a cheap, well-known approximation of how different two colors LOOK,
+ * without a full Lab color-space conversion. Used instead of exact hex
+ * equality for the distinctness checks below: two colors that are merely
+ * very close (not byte-for-byte identical) would still pass an
+ * exact-equality check despite reading as "basically the same badge" to a
+ * real user.
+ */
+function colorDistance(hexA: string, hexB: string): number {
+  const [r1, g1, b1] = hexToRgb(hexA);
+  const [r2, g2, b2] = hexToRgb(hexB);
+  const rMean = (r1 + r2) / 2;
+  const dR = r1 - r2;
+  const dG = g1 - g2;
+  const dB = b1 - b2;
+  const weightR = 2 + rMean / 256;
+  const weightG = 4;
+  const weightB = 2 + (255 - rMean) / 256;
+  return Math.sqrt(weightR * dR * dR + weightG * dG * dG + weightB * dB * dB);
+}
+
+// Comfortably below this palette's own smallest LEGITIMATE pairwise
+// distance between two different statuses (~12.4, between heard_back's
+// and closed's dark-mode fills -- the closest pair in the current
+// palette, per a one-off measurement) so this threshold doesn't force a
+// palette redesign, while still being well above what an accidental
+// near-duplicate (a typo'd shade, or two colors that only differ by a
+// couple of RGB units) would score. 0 -- an EXACT match, like the
+// slate/secondary collision this file was originally written to catch --
+// is always caught regardless of where this is set.
+const MIN_DISTINCT_COLOR_DISTANCE = 10;
 
 /** Converts an `h s% l%` HSL triple (this theme's CSS variable format) to hex. */
 function hslToHex(h: number, s: number, l: number): string {
@@ -132,18 +149,58 @@ function readCssVar(block: ":root" | ".dark", token: string): [number, number, n
 const DARK_CARD_BG = hslToHex(...readCssVar(".dark", "card"));
 
 // `tailwindcss`'s own color table is typed as a closed set of known color
-// family keys, so indexing it with a plain `string` (VARIANT_HUES' values)
-// doesn't type-check directly. The actual values are plain hex strings at
-// runtime regardless -- this just gives TypeScript a shape it accepts for
-// a genuinely dynamic lookup.
+// family keys, so indexing it with a plain `string` (a hue parsed out of a
+// class name at runtime) doesn't type-check directly. The actual values
+// are plain hex strings at runtime regardless -- this just gives
+// TypeScript a shape it accepts for a genuinely dynamic lookup.
 const colorShades = colors as unknown as Record<string, Record<string, string>>;
-function shade(hue: string, weight: "100" | "300" | "500" | "800"): string {
-  return colorShades[hue][weight];
+function shade(hue: string, weight: ShadeWeight): string {
+  const family = colorShades[hue];
+  if (!family || !family[weight]) {
+    throw new Error(`"${hue}-${weight}" is not a known Tailwind color -- check the parsed hue.`);
+  }
+  return family[weight];
+}
+
+/**
+ * Calls the REAL `badgeVariants({ variant: status })` and regex-parses the
+ * hue family (e.g. "lime") out of its actual returned class string,
+ * requiring the light bg, light text, dark bg and dark text classes to all
+ * name the SAME hue -- badge.tsx's convention for every status variant.
+ * Throws (failing whichever test calls this) if badge.tsx's classes for
+ * this status don't match that convention, including if the variant were
+ * ever changed to the token-based `default` style instead of a Tailwind
+ * color.
+ */
+function getVariantHue(status: ApplicationStatus): string {
+  const className = badgeVariants({ variant: status });
+
+  const lightBg = className.match(/\bbg-([a-z]+)-100\b/);
+  const lightText = className.match(/\btext-([a-z]+)-800\b/);
+  const darkBg = className.match(/dark:bg-([a-z]+)-500\/20\b/);
+  const darkText = className.match(/dark:text-([a-z]+)-300\b/);
+
+  if (!lightBg || !lightText || !darkBg || !darkText) {
+    throw new Error(
+      `badgeVariants({ variant: "${status}" }) => "${className}" doesn't match the expected bg-{hue}-100 / text-{hue}-800 / dark:bg-{hue}-500/20 / dark:text-{hue}-300 pattern.`,
+    );
+  }
+
+  const hues = [lightBg[1], lightText[1], darkBg[1], darkText[1]];
+  const distinctHues = new Set(hues);
+  if (distinctHues.size !== 1) {
+    throw new Error(
+      `badgeVariants({ variant: "${status}" }) mixes hues across its own classes: ${hues.join(", ")} -- "${className}"`,
+    );
+  }
+
+  return hues[0];
 }
 
 describe("badgeVariants status colors", () => {
   it("every status variant clears WCAG AA (>= 4.5:1) in light mode (bg-{hue}-100 / text-{hue}-800)", () => {
-    for (const [status, hue] of Object.entries(VARIANT_HUES)) {
+    for (const status of APPLICATION_STATUSES) {
+      const hue = getVariantHue(status);
       const bg = shade(hue, "100");
       const text = shade(hue, "800");
       const ratio = contrastRatio(bg, text);
@@ -152,7 +209,8 @@ describe("badgeVariants status colors", () => {
   });
 
   it("every status variant clears WCAG AA (>= 4.5:1) in dark mode (bg-{hue}-500/20% over card / text-{hue}-300)", () => {
-    for (const [status, hue] of Object.entries(VARIANT_HUES)) {
+    for (const status of APPLICATION_STATUSES) {
+      const hue = getVariantHue(status);
       const blendedBg = alphaComposite(shade(hue, "500"), 0.2, DARK_CARD_BG);
       const text = shade(hue, "300");
       const ratio = contrastRatio(blendedBg, text);
@@ -160,25 +218,43 @@ describe("badgeVariants status colors", () => {
     }
   });
 
-  it("every status variant's background is a genuinely distinct rendered color from every other (light mode)", () => {
-    const bgHexes = Object.values(VARIANT_HUES).map((hue) => shade(hue, "100"));
-    expect(new Set(bgHexes).size).toBe(bgHexes.length);
+  it("every status variant's background is a perceptually distinct color from every other (light mode)", () => {
+    const bgHexes = APPLICATION_STATUSES.map((status) => shade(getVariantHue(status), "100"));
+    for (let i = 0; i < bgHexes.length; i++) {
+      for (let j = i + 1; j < bgHexes.length; j++) {
+        const distance = colorDistance(bgHexes[i], bgHexes[j]);
+        expect(
+          distance,
+          `${APPLICATION_STATUSES[i]} (${bgHexes[i]}) vs ${APPLICATION_STATUSES[j]} (${bgHexes[j]})`,
+        ).toBeGreaterThanOrEqual(MIN_DISTINCT_COLOR_DISTANCE);
+      }
+    }
   });
 
-  it("every status variant's background is a genuinely distinct rendered color from every other (dark mode)", () => {
-    const bgHexes = Object.values(VARIANT_HUES).map((hue) =>
-      alphaComposite(shade(hue, "500"), 0.2, DARK_CARD_BG),
+  it("every status variant's background is a perceptually distinct color from every other (dark mode)", () => {
+    const bgHexes = APPLICATION_STATUSES.map((status) =>
+      alphaComposite(shade(getVariantHue(status), "500"), 0.2, DARK_CARD_BG),
     );
-    expect(new Set(bgHexes).size).toBe(bgHexes.length);
+    for (let i = 0; i < bgHexes.length; i++) {
+      for (let j = i + 1; j < bgHexes.length; j++) {
+        const distance = colorDistance(bgHexes[i], bgHexes[j]);
+        expect(
+          distance,
+          `${APPLICATION_STATUSES[i]} (${bgHexes[i]}) vs ${APPLICATION_STATUSES[j]} (${bgHexes[j]})`,
+        ).toBeGreaterThanOrEqual(MIN_DISTINCT_COLOR_DISTANCE);
+      }
+    }
   });
 
   // The regression this file exists to catch: a status variant resolving
-  // to the SAME rendered color as the `default` variant (used for "no
-  // status yet"), even under a different class name. `backlog` used to be
-  // slate, which IS this theme's --secondary token at this shade -- caught
-  // by comparing actual hex values below, which a className string
-  // comparison (see DashboardPage.test.tsx) cannot do.
-  it("no status variant's rendered color matches the default/no-status-yet badge's rendered color, in either theme", () => {
+  // to a perceptually indistinguishable (not just non-identical) color
+  // from the `default` variant (used for "no status yet"), even under a
+  // different class name. `backlog` used to be slate, which IS this
+  // theme's --secondary token at this shade -- caught below by comparing
+  // ACTUAL rendered colors (badge.tsx's real classes vs index.css's real
+  // tokens), which a className string comparison (see
+  // DashboardPage.test.tsx) cannot do.
+  it("no status variant's rendered color is perceptually close to the default/no-status-yet badge's rendered color, in either theme", () => {
     const [lightH, lightS, lightL] = readCssVar(":root", "secondary");
     const [lightFgH, lightFgS, lightFgL] = readCssVar(":root", "secondary-foreground");
     const defaultLightBg = hslToHex(lightH, lightS, lightL);
@@ -189,16 +265,30 @@ describe("badgeVariants status colors", () => {
     const defaultDarkBg = hslToHex(darkH, darkS, darkL);
     const defaultDarkFg = hslToHex(darkFgH, darkFgS, darkFgL);
 
-    for (const [status, hue] of Object.entries(VARIANT_HUES)) {
+    for (const status of APPLICATION_STATUSES) {
+      const hue = getVariantHue(status);
+
       const lightBg = shade(hue, "100");
       const lightFg = shade(hue, "800");
-      expect(lightBg, `${status} light bg vs default light bg`).not.toBe(defaultLightBg);
-      expect(lightFg, `${status} light fg vs default light fg`).not.toBe(defaultLightFg);
+      expect(
+        colorDistance(lightBg, defaultLightBg),
+        `${status} light bg (${lightBg}) vs default light bg (${defaultLightBg})`,
+      ).toBeGreaterThanOrEqual(MIN_DISTINCT_COLOR_DISTANCE);
+      expect(
+        colorDistance(lightFg, defaultLightFg),
+        `${status} light fg (${lightFg}) vs default light fg (${defaultLightFg})`,
+      ).toBeGreaterThanOrEqual(MIN_DISTINCT_COLOR_DISTANCE);
 
       const darkBg = alphaComposite(shade(hue, "500"), 0.2, DARK_CARD_BG);
       const darkFg = shade(hue, "300");
-      expect(darkBg, `${status} dark bg vs default dark bg`).not.toBe(defaultDarkBg);
-      expect(darkFg, `${status} dark fg vs default dark fg`).not.toBe(defaultDarkFg);
+      expect(
+        colorDistance(darkBg, defaultDarkBg),
+        `${status} dark bg (${darkBg}) vs default dark bg (${defaultDarkBg})`,
+      ).toBeGreaterThanOrEqual(MIN_DISTINCT_COLOR_DISTANCE);
+      expect(
+        colorDistance(darkFg, defaultDarkFg),
+        `${status} dark fg (${darkFg}) vs default dark fg (${defaultDarkFg})`,
+      ).toBeGreaterThanOrEqual(MIN_DISTINCT_COLOR_DISTANCE);
     }
   });
 });
