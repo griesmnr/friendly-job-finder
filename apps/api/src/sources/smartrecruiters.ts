@@ -68,6 +68,23 @@ import {
 // review pass, never once observed for a real customer even when that
 // customer's own postings total is 0. See `#checkCompanyValidity`.
 //
+// CAVEAT this check does NOT close: a 200 from the careers microsite only
+// proves SOME tenant exists under that identifier, not that it's the
+// specific real employer the caller meant. SmartRecruiters issues a
+// distinct, genuinely-200 tenant page for essentially any plausible-
+// looking slug, including invented ones — verified live during this
+// ticket's own development: "Nike1", "NikeInc", and "VisaInc" each 200 as
+// their own separate tenants, distinct from the real "Nike"/"Visa"
+// accounts. So a plausible typo of a real company name (as opposed to an
+// obviously-nonsense slug, which still reliably redirects to the bare
+// marketing homepage above) can currently pass this check and get
+// reported as `{status: "valid"}` — "a real company, genuinely quiet
+// right now" — when it's actually a wrong identifier for a *different*
+// real tenant. This is a real, known gap inherited unfixed from this
+// adapter's own sibling-project origin, not something closed here; the
+// only thing this check reliably rules out is the one specific
+// known-bad-redirect pattern, not every possible wrong identifier.
+//
 // Matching is on hostname + empty path, not an exact string: an earlier
 // version of this check compared the whole redirect URL against one
 // literal string, which silently classified a tracking query string
@@ -676,8 +693,10 @@ export class SmartRecruitersSource implements JobSource {
     // A capped result MUST say so, not silently return a clean short list
     // that looks identical to a company that genuinely has only
     // `maxDetailFetches` postings — that exact failure shape (truncated
-    // indistinguishable from complete) is this file's own Finding 1,
-    // echoed at this layer — and it's the same principle as `skipRate`
+    // indistinguishable from complete) is this file's own Finding 1, echoed
+    // at this layer; the sibling project this was ported from calls this
+    // shape its own defining recurring bug, nine instances deep by the time
+    // this cap was added, and it's the same principle as `skipRate`
     // existing at all: a caller must never have to infer "did this run
     // stop early?" from a count alone. One summary `SkippedRecord` naming
     // the cap and how many candidates were left unfetched does that — not

@@ -195,7 +195,11 @@ describe("AshbySource — mapping against real captured responses", () => {
 
   it("real requirements/skills text survives into description, not just the marketing intro", async () => {
     // Must fail if a mapper only captures the opening "About <company>"
-    // paragraph and drops the requirements section further down.
+    // paragraph and drops the requirements section further down — the
+    // sibling project this was ported from has a real history with exactly
+    // this shape of bug (its own Lever adapter's round-1 review: "the one
+    // content assertion checked a marketing sentence, so it passed BECAUSE
+    // the requirements were missing").
     const fetchImpl = fetchByBoard({ ramp: () => jsonResponse(rampFixture) });
     const source = makeSource(fetchImpl, ["ramp"]);
 

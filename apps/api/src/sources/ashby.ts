@@ -563,9 +563,9 @@ function buildDescription(item: AshbyJob): string {
 // `secondaryLocations` vs `location` — see finding 2a. `location` is one
 // representative entry; `secondaryLocations` carries the rest of what a
 // multi-location posting is actually open to. Both the location *search*
-// haystack (`itemLocationSearchTerms`, below) and the stored `Job.location`
-// display string use the union of `location` display strings, not `location`
-// alone.
+// haystack (`itemLocationSearchTerms`, below) and the stored
+// `NormalizedJob.location` display string use the union of `location`
+// display strings, not `location` alone.
 // ---------------------------------------------------------------------------
 
 function itemLocations(item: AshbyJob): string[] {
@@ -607,7 +607,7 @@ function postalAddressComponents(address: AshbyAddress | undefined): string[] {
 
 /**
  * See finding 2c. Location *search* terms only — this is deliberately NOT
- * what feeds the stored `Job.location` display string (that's still plain
+ * what feeds the stored `NormalizedJob.location` display string (that's still plain
  * `itemLocations`, unchanged). Returns the union of every display-string
  * location (`itemLocations`) and every structured `address.postalAddress`
  * component, from both the primary `address` and every
@@ -654,7 +654,7 @@ function postalAddressComponents(address: AshbyAddress | undefined): string[] {
  * search haystack (a substring match against "California" still finds
  * "California " once trimmed, and dirty-but-present beats absent), but per
  * the originating project owner's explicit instruction on this finding, it
- * does NOT belong in `Job.location`, the display string a user reads —
+ * does NOT belong in `NormalizedJob.location`, the display string a user reads —
  * trimming whitespace is one thing, silently editorializing "San Fransisco"
  * into "San Francisco" for a stored, user-facing value is another, and this
  * adapter does neither: `itemLocations` (feeding `NormalizedJob.location`)
