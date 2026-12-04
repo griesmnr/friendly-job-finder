@@ -1,4 +1,8 @@
-import type { ListApplicationsResponse } from "@friendly-job-finder/shared";
+import type {
+  DataSourceId,
+  ListApplicationsResponse,
+  SearchPreferencesResponse,
+} from "@friendly-job-finder/shared";
 
 // apps/api is a separate origin in dev (see docker-compose.yml / vite.config.ts
 // -- 3000 vs 5173), and apps/api has no CORS plugin, so an absolute
@@ -193,6 +197,86 @@ export async function getSession(): Promise<GetSessionResult> {
 
   try {
     const data = (await response.json()) as { user: SessionUser; gmail?: SessionGmail };
+    return { ok: true, data };
+  } catch {
+    return { ok: false, status: 0 };
+  }
+}
+
+export type GetPreferencesResult =
+  | { ok: true; data: SearchPreferencesResponse }
+  | { ok: false; status: number };
+
+/**
+ * Fetches the signed-in user's current search preferences from
+ * GET /preferences (apps/api/src/preferences/routes.ts). Returns
+ * all-empty defaults (never a 404) for a user who has never saved any.
+ *
+ * Same never-rejects, discriminated-result contract as listApplications/
+ * getSession above, for the same two reasons (fetch itself can reject; a
+ * 200 can still carry a body that isn't valid JSON) -- see listApplications'
+ * comment for the detail. Both map to `{ ok: false, status: 0 }`.
+ */
+export async function getPreferences(): Promise<GetPreferencesResult> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}/preferences`);
+  } catch {
+    return { ok: false, status: 0 };
+  }
+
+  if (!response.ok) {
+    return { ok: false, status: response.status };
+  }
+
+  try {
+    const data = (await response.json()) as SearchPreferencesResponse;
+    return { ok: true, data };
+  } catch {
+    return { ok: false, status: 0 };
+  }
+}
+
+export interface SavePreferencesInput {
+  titleInclude: string[];
+  nearLocations: string[];
+  remoteOk: boolean;
+  dataSources: DataSourceId[];
+}
+
+export type SavePreferencesResult =
+  | { ok: true; data: SearchPreferencesResponse }
+  | { ok: false; status: number };
+
+/**
+ * Saves the signed-in user's search preferences via PUT /preferences --
+ * always sends the COMPLETE desired state (all 4 fields), matching the
+ * route's "overwrite in full" contract (see
+ * apps/api/src/db/queries.ts's upsertSearchPreferences): there is no
+ * partial-update variant of this call, and PreferencesPage must not try
+ * to invent one by omitting a field it hasn't touched.
+ *
+ * Same never-rejects, discriminated-result contract as the other calls in
+ * this module.
+ */
+export async function savePreferences(input: SavePreferencesInput): Promise<SavePreferencesResult> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}/preferences`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
+    });
+  } catch {
+    return { ok: false, status: 0 };
+  }
+
+  if (!response.ok) {
+    return { ok: false, status: response.status };
+  }
+
+  try {
+    const data = (await response.json()) as SearchPreferencesResponse;
     return { ok: true, data };
   } catch {
     return { ok: false, status: 0 };

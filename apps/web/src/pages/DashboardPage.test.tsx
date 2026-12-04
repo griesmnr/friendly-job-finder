@@ -78,6 +78,52 @@ describe("DashboardPage", () => {
     expect(screen.queryByText(/lorem ipsum/i)).not.toBeInTheDocument();
     // Must not imply the 5-event statusHistory tail is a complete record.
     expect(screen.queryByText(/full history/i)).not.toBeInTheDocument();
+
+    // The empty state's CTA into /preferences (ticket 6fd665c) -- a
+    // reachable link, not a forced redirect: this page must still render
+    // its own content rather than bouncing the user away.
+    const cta = screen.getByTestId("preferences-cta");
+    expect(cta).toBeInTheDocument();
+    // Button's `asChild` merges its props (including this test id) onto the
+    // single <a> child via Radix Slot, so `cta` IS the anchor itself here,
+    // not a wrapper to drill into.
+    expect(cta).toHaveAttribute("href", "/preferences");
+  });
+
+  it("does not show the /preferences CTA once the user has applications, but keeps the persistent header link", async () => {
+    const body: ListApplicationsResponse = {
+      applications: [makeApplication({})],
+      pagination: { limit: 20, offset: 0, total: 1 },
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+    render(<DashboardPage />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("application-list")).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId("preferences-cta")).not.toBeInTheDocument();
+
+    // Without this, a user with applications already has no way back to
+    // /preferences at all -- the empty-state CTA only ever rendered for a
+    // user with zero applications (review finding on ticket 6fd665c's
+    // first round).
+    expect(screen.getByTestId("preferences-link")).toHaveAttribute("href", "/preferences");
+  });
+
+  it("shows the persistent /preferences link even for a user with zero applications", async () => {
+    const body: ListApplicationsResponse = {
+      applications: [],
+      pagination: { limit: 20, offset: 0, total: 0 },
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+    render(<DashboardPage />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("dashboard-empty-state")).toBeInTheDocument();
+    });
+    expect(screen.getByTestId("preferences-link")).toHaveAttribute("href", "/preferences");
   });
 
   it("renders a populated list with visually distinct status indicators", async () => {

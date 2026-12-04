@@ -5,6 +5,7 @@ import type {
   Application,
   GoogleConnection,
   GoogleTokens,
+  SearchPreferences,
   Session,
   StatusEvent,
   StatusEventSource,
@@ -58,6 +59,16 @@ interface SessionRow {
   created_at: Date;
 }
 
+interface SearchPreferencesRow {
+  user_id: string;
+  title_include: string[];
+  near_locations: string[];
+  remote_ok: boolean;
+  data_sources: string[];
+  created_at: Date;
+  updated_at: Date;
+}
+
 function mapUserRow(row: UserRow): User {
   return { id: row.id, email: row.email, createdAt: row.created_at };
 }
@@ -92,6 +103,23 @@ function mapSessionRow(row: SessionRow): Session {
     userId: row.user_id,
     expiresAt: row.expires_at,
     createdAt: row.created_at,
+  };
+}
+
+function mapSearchPreferencesRow(row: SearchPreferencesRow): SearchPreferences {
+  return {
+    userId: row.user_id,
+    // pg parses a Postgres text[] column into a real JS array already (no
+    // manual `{a,b}` string parsing needed) -- but a NULL array element is
+    // technically possible if a row were ever written outside
+    // upsertSearchPreferences, so this does not assume every entry is a
+    // string beyond what TypeScript already believes from the column type.
+    titleInclude: row.title_include,
+    nearLocations: row.near_locations,
+    remoteOk: row.remote_ok,
+    dataSources: row.data_sources,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
   };
 }
 
@@ -612,4 +640,62 @@ export async function listApplicationsForUser(
     applications: rowsResult.rows.map(mapApplicationRow),
     total: Number(countResult.rows[0].count),
   };
+}
+
+export interface UpsertSearchPreferencesInput {
+  userId: string;
+  titleInclude: string[];
+  nearLocations: string[];
+  remoteOk: boolean;
+  dataSources: string[];
+}
+
+/**
+ * Saves (or replaces) a user's search preferences -- a single
+ * current-state row per user, not history. `ON CONFLICT (user_id)` works
+ * here (rather than a SELECT-then-INSERT-or-UPDATE) for the same
+ * concurrent-request reason findOrCreateUserByEmail above uses an upsert:
+ * one statement, Postgres resolves the race, every caller gets a
+ * consistent row back. Every column is overwritten unconditionally
+ * (unlike upsertGoogleOAuthToken's COALESCEd refresh_token) -- this route
+ * always sends the complete desired state (see
+ * src/preferences/routes.ts), so there is nothing here that should ever
+ * survive from the previous row instead of what was just submitted,
+ * including a deliberate "clear this back to empty" save.
+ */
+export async function upsertSearchPreferences(
+  input: UpsertSearchPreferencesInput,
+): Promise<SearchPreferences> {
+  const result = await getPool().query<SearchPreferencesRow>(
+    `INSERT INTO search_preferences (user_id, title_include, near_locations, remote_ok, data_sources)
+     VALUES ($1, $2, $3, $4, $5)
+     ON CONFLICT (user_id) DO UPDATE SET
+       title_include = EXCLUDED.title_include,
+       near_locations = EXCLUDED.near_locations,
+       remote_ok = EXCLUDED.remote_ok,
+       data_sources = EXCLUDED.data_sources,
+       updated_at = now()
+     RETURNING user_id, title_include, near_locations, remote_ok, data_sources, created_at, updated_at`,
+    [input.userId, input.titleInclude, input.nearLocations, input.remoteOk, input.dataSources],
+  );
+  return mapSearchPreferencesRow(result.rows[0]);
+}
+
+/**
+ * A user's saved search preferences, or null if they have never saved any
+ * yet. Null (not a row of empty defaults) is the right return here even
+ * though the table's own defaults ARE all-empty -- GET /preferences is the
+ * one place that decides "no row" and "a row saved with everything empty"
+ * should render the same way to a client, and that is a route-layer
+ * decision (src/preferences/routes.ts), not something this query should
+ * paper over by fabricating a row that was never written.
+ */
+export async function findSearchPreferences(userId: string): Promise<SearchPreferences | null> {
+  const result = await getPool().query<SearchPreferencesRow>(
+    `SELECT user_id, title_include, near_locations, remote_ok, data_sources, created_at, updated_at
+     FROM search_preferences
+     WHERE user_id = $1`,
+    [userId],
+  );
+  return result.rows.length > 0 ? mapSearchPreferencesRow(result.rows[0]) : null;
 }

@@ -96,3 +96,58 @@ export interface ListApplicationsResponse {
   applications: ApplicationResponse[];
   pagination: ApplicationsPagination;
 }
+
+/**
+ * The 8 job-source adapters a user's search preferences (ticket 6fd665c)
+ * can select from. Names/ids only -- no adapter code lives in this app yet;
+ * these ids match the reference repo's apps/api/src/sources/registry.ts
+ * exactly (llm-job-search-orchestrator), so whichever future ticket ports
+ * an adapter can key straight off this list instead of inventing an id.
+ *
+ * Ordered to match that registry's own listing order, not alphabetically --
+ * no behavior depends on the order, but keeping it recognizable against the
+ * source of truth makes a future diff against that repo easier to read.
+ */
+export type DataSourceId =
+  | "usajobs"
+  | "greenhouse"
+  | "lever"
+  | "ashby"
+  | "smartrecruiters"
+  | "workable"
+  | "recruitee"
+  | "rippling";
+
+export const DATA_SOURCE_IDS: readonly DataSourceId[] = [
+  "usajobs",
+  "greenhouse",
+  "lever",
+  "ashby",
+  "smartrecruiters",
+  "workable",
+  "recruitee",
+  "rippling",
+];
+
+export function isDataSourceId(value: string): value is DataSourceId {
+  return (DATA_SOURCE_IDS as readonly string[]).includes(value);
+}
+
+/**
+ * The wire contract for GET /preferences and PUT /preferences
+ * (apps/api/src/preferences/routes.ts) -- a user's current search
+ * preferences. Pure preference capture (ticket 6fd665c): no search
+ * execution, no min_salary (removed from this ticket's scope in a
+ * follow-up comment on git-bug 6fd665c -- deferred to its own later
+ * ticket, not implemented here).
+ */
+export interface SearchPreferencesResponse {
+  /** Title phrases that qualify. ANY match passes. Empty means no restriction. */
+  titleInclude: string[];
+  /** Place names that qualify. Empty means no restriction. */
+  nearLocations: string[];
+  /** Accept confirmed-remote roles anywhere. */
+  remoteOk: boolean;
+  /** Which of DATA_SOURCE_IDS are enabled. Empty is allowed -- it means none yet. */
+  dataSources: DataSourceId[];
+}

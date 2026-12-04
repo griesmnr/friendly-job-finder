@@ -3,6 +3,7 @@ import { useEffect } from "react";
 import { usePathname } from "@/lib/router";
 import { applyDarkTheme } from "@/lib/theme";
 import DashboardPage from "@/pages/DashboardPage";
+import PreferencesPage from "@/pages/PreferencesPage";
 import SplashPage from "@/pages/SplashPage";
 
 export default function App() {
@@ -19,6 +20,10 @@ export default function App() {
 
   if (pathname === "/dashboard") {
     return <DashboardPage />;
+  }
+
+  if (pathname === "/preferences") {
+    return <PreferencesPage />;
   }
 
   return <SplashPage />;
