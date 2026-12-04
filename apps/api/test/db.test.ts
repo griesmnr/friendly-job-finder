@@ -136,11 +136,29 @@ describe("status events", () => {
     await expect(
       addStatusEvent({
         applicationId: application.id,
-        // @ts-expect-error -- deliberately outside ApplicationStatus to prove the DB CHECK constraint (not just TS) enforces it
+        // @ts-expect-error -- deliberately outside ApplicationStatus (a 9th, made-up value) to prove the DB CHECK constraint -- not just TS -- enforces it
         status: "withdrawn",
         source: "manual",
       }),
     ).rejects.toThrow();
+  });
+
+  it("accepts every status in APPLICATION_STATUSES (all 8, after the backlog/needs_action/heard_back/closed widening)", async () => {
+    const user = await createUser("every-status@example.com");
+    const application = await createApplication({
+      userId: user.id,
+      company: "Omega Partners",
+      role: "Consultant",
+    });
+
+    for (const status of APPLICATION_STATUSES) {
+      const event = await addStatusEvent({
+        applicationId: application.id,
+        status,
+        source: "manual",
+      });
+      expect(event.status).toBe(status);
+    }
   });
 
   it("returns an application's status history ordered by detected_at, oldest first", async () => {

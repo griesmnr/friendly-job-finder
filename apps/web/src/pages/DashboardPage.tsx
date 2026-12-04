@@ -16,10 +16,14 @@ import { navigate } from "@/lib/router";
 type LoadState = "loading" | "redirecting" | "error" | "loaded";
 
 const STATUS_META: Record<ApplicationStatus, { label: string; variant: BadgeProps["variant"] }> = {
+  backlog: { label: "Backlog", variant: "backlog" },
+  needs_action: { label: "Needs action", variant: "needs_action" },
   applied: { label: "Applied", variant: "applied" },
+  heard_back: { label: "Heard back", variant: "heard_back" },
   interviewing: { label: "Interviewing", variant: "interviewing" },
   offer: { label: "Offer", variant: "offer" },
   rejected: { label: "Rejected", variant: "rejected" },
+  closed: { label: "Closed", variant: "closed" },
 };
 
 /**

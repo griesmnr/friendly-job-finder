@@ -83,23 +83,42 @@ describe("DashboardPage", () => {
   it("renders a populated list with visually distinct status indicators", async () => {
     const body: ListApplicationsResponse = {
       applications: [
-        makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "applied" }),
+        makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "backlog" }),
         makeApplication({
           id: "2",
           company: "Globex",
           role: "Designer",
-          currentStatus: "interviewing",
+          currentStatus: "needs_action",
         }),
-        makeApplication({ id: "3", company: "Initech", role: "PM", currentStatus: "offer" }),
+        makeApplication({
+          id: "3",
+          company: "Initech",
+          role: "PM",
+          currentStatus: "applied",
+        }),
         makeApplication({
           id: "4",
           company: "Umbrella",
           role: "Analyst",
+          currentStatus: "heard_back",
+        }),
+        makeApplication({
+          id: "5",
+          company: "Hooli",
+          role: "Intern",
+          currentStatus: "interviewing",
+        }),
+        makeApplication({ id: "6", company: "Soylent", role: "Lead", currentStatus: "offer" }),
+        makeApplication({
+          id: "7",
+          company: "Massive Dynamic",
+          role: "Architect",
           currentStatus: "rejected",
         }),
-        makeApplication({ id: "5", company: "Hooli", role: "Intern", currentStatus: null }),
+        makeApplication({ id: "8", company: "Stark", role: "Intern II", currentStatus: "closed" }),
+        makeApplication({ id: "9", company: "Wayne", role: "Clerk", currentStatus: null }),
       ],
-      pagination: { limit: 20, offset: 0, total: 5 },
+      pagination: { limit: 20, offset: 0, total: 9 },
     };
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
 
@@ -110,21 +129,26 @@ describe("DashboardPage", () => {
     });
 
     const cards = screen.getAllByTestId("application-card");
-    expect(cards).toHaveLength(5);
+    expect(cards).toHaveLength(9);
 
     const badges = screen.getAllByTestId("status-badge");
-    expect(badges).toHaveLength(5);
+    expect(badges).toHaveLength(9);
 
     // Each status (including "no status yet") gets its own class set --
-    // the "visually distinguished by status category" acceptance criterion.
+    // the "visually distinguished by status category" acceptance criterion,
+    // now covering all eight statuses plus the no-status case.
     const classNames = badges.map((badge) => badge.className);
     expect(new Set(classNames).size).toBe(classNames.length);
 
     expect(screen.getByText("Acme")).toBeInTheDocument();
+    expect(screen.getByText("Backlog")).toBeInTheDocument();
+    expect(screen.getByText("Needs action")).toBeInTheDocument();
     expect(screen.getByText("Applied")).toBeInTheDocument();
+    expect(screen.getByText("Heard back")).toBeInTheDocument();
     expect(screen.getByText("Interviewing")).toBeInTheDocument();
     expect(screen.getByText("Offer")).toBeInTheDocument();
     expect(screen.getByText("Rejected")).toBeInTheDocument();
+    expect(screen.getByText("Closed")).toBeInTheDocument();
     expect(screen.getByText("No status yet")).toBeInTheDocument();
 
     // When the fetched page already holds every application the user has,

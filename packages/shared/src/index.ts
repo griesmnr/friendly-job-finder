@@ -1,18 +1,39 @@
 /**
  * Status of a single job application, as tracked by the dashboard.
  *
+ * Ordered as a funnel -- "backlog" through "closed" -- rather than
+ * alphabetically or by when each value was added, since the
+ * dashboard/future UI may want to render stages in sequence. Preserve this
+ * order if the set ever changes again.
+ *
+ * - "backlog": found, not started yet (also absorbs "shortlisted").
+ * - "needs_action": in progress, blocked on the applicant's input/permission.
  * - "applied": submitted, no response yet.
+ * - "heard_back": got a response, not yet characterized further.
  * - "interviewing": at least one interview stage is in progress.
  * - "offer": an offer has been extended.
- * - "rejected": the application was declined or closed without an offer.
+ * - "rejected": explicitly rejected after applying.
+ * - "closed": the posting closed/expired before the applicant could apply.
  */
-export type ApplicationStatus = "applied" | "interviewing" | "offer" | "rejected";
+export type ApplicationStatus =
+  | "backlog"
+  | "needs_action"
+  | "applied"
+  | "heard_back"
+  | "interviewing"
+  | "offer"
+  | "rejected"
+  | "closed";
 
 export const APPLICATION_STATUSES: readonly ApplicationStatus[] = [
+  "backlog",
+  "needs_action",
   "applied",
+  "heard_back",
   "interviewing",
   "offer",
   "rejected",
+  "closed",
 ];
 
 export function isApplicationStatus(value: string): value is ApplicationStatus {
