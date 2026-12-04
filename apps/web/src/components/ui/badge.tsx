@@ -21,7 +21,7 @@ import { cn } from "@/lib/utils";
  * Measured ratios (all comfortably above the 4.5:1 floor):
  *
  *   variant        light(100/800)   dark(blended-500/20% / 300)
- *   backlog          13.35             11.23
+ *   backlog          6.52              10.95
  *   needs_action      6.38              9.37
  *   applied           6.59              9.18
  *   heard_back         7.57              8.92
@@ -32,9 +32,22 @@ import { cn } from "@/lib/utils";
  *
  * Hues were also chosen to be distinguishable from one another at a glance
  * (not just individually accessible): sky/amber/emerald/rose from the
- * original four statuses, plus slate (neutral gray, "not started"),
- * orange, violet and indigo for the four new ones -- spread around the
- * color wheel rather than clustered.
+ * original four statuses, plus lime, orange, violet and indigo for the
+ * four new ones -- spread around the color wheel rather than clustered.
+ *
+ * `backlog` is deliberately NOT slate/gray (an earlier version of this
+ * variant used it): this theme's `default` variant (`bg-secondary
+ * text-secondary-foreground`, used for "no status yet") resolves to
+ * literally the slate scale -- `--secondary`'s light value (hsl(210 40%
+ * 96.1%)) is `#f1f5f9`, Tailwind's own `slate-100`, and its dark value
+ * (hsl(217.2 32.6% 17.5%)) is `#1e293b`, Tailwind's own `slate-800` --
+ * confirmed by computing both as hex, not by eye. A `backlog` badge built
+ * from slate would have been visually indistinguishable from "no status
+ * yet" despite having a different CSS class name, which is exactly the
+ * bug a className-uniqueness test cannot catch (different class, same
+ * rendered color). `lime` was picked to replace it because its hue (~90
+ * degrees) sits farthest from every other variant's hue below, including
+ * the achromatic default/secondary token.
  */
 const badgeVariants = cva(
   "inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold whitespace-nowrap",
@@ -42,7 +55,7 @@ const badgeVariants = cva(
     variants: {
       variant: {
         default: "bg-secondary text-secondary-foreground",
-        backlog: "bg-slate-100 text-slate-800 dark:bg-slate-500/20 dark:text-slate-300",
+        backlog: "bg-lime-100 text-lime-800 dark:bg-lime-500/20 dark:text-lime-300",
         needs_action: "bg-orange-100 text-orange-800 dark:bg-orange-500/20 dark:text-orange-300",
         applied: "bg-sky-100 text-sky-800 dark:bg-sky-500/20 dark:text-sky-300",
         heard_back: "bg-violet-100 text-violet-800 dark:bg-violet-500/20 dark:text-violet-300",

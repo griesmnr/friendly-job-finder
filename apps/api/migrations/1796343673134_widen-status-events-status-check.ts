@@ -10,12 +10,18 @@ export const shorthands: ColumnDefinitions | undefined = undefined;
 // constraints on the same column.
 const CONSTRAINT_NAME = "status_events_status_check";
 
-// Same generation approach as create-status-events.ts, and the same caveat
-// applies: this bakes in APPLICATION_STATUSES AT THE TIME THIS FILE WAS
-// WRITTEN. Once this migration has run anywhere, editing this file again is
-// a no-op there -- a further change to the allowed set needs yet another
-// new migration. See db.test.ts's "DB CHECK constraint matches
-// APPLICATION_STATUSES" test for the drift guard.
+// Same generation approach as create-status-events.ts. To be precise about
+// WHEN this list is read: `APPLICATION_STATUSES` is evaluated when this
+// migration actually RUNS (whenever tsx imports this file and calls up()),
+// not frozen into the file's text at write-time. What makes it behave like
+// a freeze in practice is node-pg-migrate itself: it tracks applied
+// migrations by filename and never re-runs one against a database it's
+// already run on. So the FIRST time this migration runs anywhere, it
+// captures whatever APPLICATION_STATUSES says at that moment, and neither
+// editing this file afterward nor changing APPLICATION_STATUSES later
+// changes that database's constraint -- a further change to the allowed
+// set needs yet another new migration. See db.test.ts's "DB CHECK
+// constraint matches APPLICATION_STATUSES" test for the drift guard.
 const widenedCheck = `status IN (${APPLICATION_STATUSES.map((status) => `'${status}'`).join(", ")})`;
 
 // The original 4-value set this migration widens from, frozen here as a
