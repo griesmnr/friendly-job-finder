@@ -430,38 +430,30 @@ export async function findApplicationByJobUrl(
 }
 
 /**
- * Finds existing applications for this user matching (company, role) case-
- * and whitespace-insensitively -- the fallback match the tracker-import
- * script uses for "NO_URL" entries. Returns every match rather than just
- * the first: the caller treats more than one as ambiguous and skips the
- * entry (see tracker-export-README.md's Zillow-collision warning) instead
- * of guessing which one an incoming entry actually refers to.
- */
-export async function findApplicationsByCompanyAndRole(
-  userId: string,
-  company: string,
-  role: string,
-): Promise<Application[]> {
-  const result = await getPool().query<ApplicationRow>(
-    `SELECT id, user_id, company, role, notes, job_url, created_at
-     FROM applications
-     WHERE user_id = $1
-       AND lower(btrim(company)) = lower(btrim($2))
-       AND lower(btrim(role)) = lower(btrim($3))`,
-    [userId, company, role],
-  );
-  return result.rows.map(mapApplicationRow);
-}
-
-/**
- * Like findApplicationsByCompanyAndRole, but restricted to applications
- * that have NO job_url yet. Used by the tracker-import script's "an
- * entry that used to be NO_URL just gained a real URL" case (ticket
- * 36e2c49's review fix #3): when a job_url lookup misses, this is how it
- * finds the pre-existing no-URL application that should adopt the URL
- * instead of a duplicate being created. Deliberately does NOT also match
- * applications that already have a (different) job_url -- those are
- * genuinely different postings, not the same job gaining a link.
+ * Finds existing NO-JOB-URL applications for this user matching
+ * (company, role) case- and whitespace-insensitively -- the only
+ * fallback match the tracker-import script uses for an entry with no
+ * URL of its own, whether that entry is matching normally or checking
+ * whether it's really an entry that used to be NO_URL and just gained a
+ * real link (ticket 36e2c49's review fix #3). Returns every match
+ * rather than just the first: the caller treats more than one as
+ * ambiguous and skips the entry (see tracker-export-README.md's
+ * Zillow-collision warning) instead of guessing which one an incoming
+ * entry actually refers to.
+ *
+ * Deliberately restricted to `job_url IS NULL` rather than matching ANY
+ * application on (company, role) -- a URL-less entry matching an
+ * application that already has a (different) URL used to be exactly how
+ * two distinct jobs with the same company+role (one posted with a link,
+ * one tracked as a referral/"heard from" note without one -- the shape
+ * tracker-export-README.md's Zillow warning describes) could get
+ * silently merged into one row (ticket 36e2c49's second review round).
+ * Holding this as a DB-level invariant -- a URL-less entry can only ever
+ * match a URL-less existing row -- is defense in depth alongside the
+ * import script's own within-batch collision scan; it does not by
+ * itself prevent two URL-less entries in the SAME incoming batch from
+ * colliding with each other, since neither exists in the database yet
+ * when both are being matched.
  */
 export async function findApplicationsWithoutJobUrlByCompanyAndRole(
   userId: string,

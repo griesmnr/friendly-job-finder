@@ -418,6 +418,45 @@ describe("importTrackerData", () => {
     expect(await countRows("status_events")).toBe(0);
   });
 
+  it("review fix #1 (round 3): a MIXED batch -- one job_url entry and one NO_URL entry for " +
+    "the same (company, role) -- does not silently merge via the NO_URL entry's fallback " +
+    "match finding the job_url entry's row; the NO_URL entry is skipped+reported, and the " +
+    "skip stays stable (no status flip-flopping, no growing event count) across repeated runs", async () => {
+    await createUser(OWNER_EMAIL);
+    // Exactly the reviewer's repro shape: a URL'd posting entry plus a
+    // separate no-URL "heard back" record for the same role -- the
+    // scenario tracker-export-README.md's Zillow warning describes.
+    const data = exportOf([
+      entry({ co: "MixCo", role: "Eng", status: "heard", job_url: "NO_URL" }),
+      entry({ co: "MixCo", role: "Eng", status: "sent", job_url: "https://mixco.example/1" }),
+    ]);
+
+    const first = await importTrackerData(data, OWNER_EMAIL);
+
+    // Only the unambiguous job_url entry gets written; the NO_URL
+    // entry is skipped rather than guessed into the same row.
+    expect(first.created).toBe(1);
+    expect(first.updated).toEqual([]);
+    expect(first.skippedAmbiguous).toHaveLength(1);
+    expect(first.skippedAmbiguous[0]).toMatchObject({ company: "MixCo", role: "Eng" });
+    expect(await countRows("applications")).toBe(1);
+    expect(await countRows("status_events")).toBe(1);
+
+    // Re-running the identical export must be a stable no-op: the
+    // job_url entry settles into "unchanged" and the NO_URL entry keeps
+    // being skipped -- NOT a flip-flop between "applied" and
+    // "heard_back" creating new status_events every run.
+    for (let i = 0; i < 2; i++) {
+      const rerun = await importTrackerData(data, OWNER_EMAIL);
+      expect(rerun.created).toBe(0);
+      expect(rerun.updated).toEqual([]);
+      expect(rerun.unchanged).toBe(1);
+      expect(rerun.skippedAmbiguous).toHaveLength(1);
+      expect(await countRows("applications")).toBe(1);
+      expect(await countRows("status_events")).toBe(1);
+    }
+  });
+
   it("review fix #2: a status-change import preserves pre-existing notes (e.g. a manual " +
     "edit) instead of erasing them", async () => {
     const user = await createUser(OWNER_EMAIL);

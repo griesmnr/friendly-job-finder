@@ -19,7 +19,6 @@ import {
   addStatusEvent,
   createApplication,
   findApplicationByJobUrl,
-  findApplicationsByCompanyAndRole,
   findApplicationsWithoutJobUrlByCompanyAndRole,
   findUserByEmail,
   getCurrentApplicationStatus,
@@ -177,10 +176,10 @@ export function buildNotes(entry: TrackerExportEntry): string | null {
 
 /**
  * Case/whitespace-insensitive (company, role) key, matching exactly what
- * the SQL fallback queries (findApplicationsByCompanyAndRole et al., in
- * src/db/queries.ts) compare on -- used here in-process so the import can
- * also catch two entries WITHIN THE SAME EXPORT that collide, not just an
- * entry colliding with something already in the database.
+ * findApplicationsWithoutJobUrlByCompanyAndRole (src/db/queries.ts)
+ * compares on -- used here in-process so the import can also catch
+ * entries WITHIN THE SAME EXPORT that collide with each other, not just
+ * an entry colliding with something already in the database.
  */
 function normalizeCompanyRoleKey(company: string, role: string): string {
   return `${company.trim().toLowerCase()}\u0000${role.trim().toLowerCase()}`;
@@ -220,11 +219,13 @@ export function mergeTrackerNotes(
  * from importTrackerFile so tests can exercise it directly against
  * in-memory fixtures instead of writing temp files for every case.
  *
- * Every entry's status is validated BEFORE any database write happens
- * (the first loop below): an export with one unrecognized status code
- * anywhere in it aborts the entire run with nothing written, rather than
- * leaving a partially-applied import behind that's hard to reason about
- * on retry.
+ * Validation -- the export shape, every entry's status code, AND
+ * `exported_at` if present -- all happen BEFORE any database write.
+ * `exported_at` moved here deliberately (ticket 36e2c49 review round 3):
+ * it used to only get parsed into a Date partway through the per-entry
+ * loop, so a malformed timestamp would throw after some entries had
+ * already been written, leaving a partial import exactly like an
+ * unrecognized status code (which this already guarded against) would.
  */
 export async function importTrackerData(
   data: TrackerExport,
@@ -238,6 +239,13 @@ export async function importTrackerData(
     mapTrackerStatus(entry.status, entry);
   }
 
+  const importedAt = data.exported_at ? new Date(data.exported_at) : new Date();
+  if (Number.isNaN(importedAt.getTime())) {
+    throw new Error(
+      `Tracker export's exported_at ("${data.exported_at}") is not a valid date -- refusing to start the import rather than fail partway through it.`,
+    );
+  }
+
   const user = await findUserByEmail(ownerEmail);
   if (user === null) {
     throw new Error(
@@ -245,24 +253,26 @@ export async function importTrackerData(
     );
   }
 
-  const importedAt = data.exported_at ? new Date(data.exported_at) : new Date();
-
-  // Review fix #1: scan every NO_URL entry in THIS batch up front, before
-  // any write, for ones that collide with EACH OTHER on normalized
-  // (company, role) -- not just ones that collide with a row already in
-  // the database. Without this, two colliding entries in the same export
-  // (e.g. "ReviewDupCo/Eng/need" and "reviewdupco /eng/heard") would each
-  // see zero OTHER existing-DB matches on their own, so neither looks
-  // ambiguous in isolation -- they'd silently merge into one application,
-  // and because every later re-run of the same file hits the same false
-  // merge, the two entries' differing statuses would keep flipping that
-  // one application back and forth instead of being skipped.
-  const noUrlKeyCounts = new Map<string, number>();
+  // Review fix #1 (round 2, widened in round 3): scan EVERY entry in this
+  // batch up front, before any write, counting normalized (company, role)
+  // keys across BOTH job_url and NO_URL entries together -- not just
+  // NO_URL entries against each other. A NO_URL entry whose key collides
+  // with ANY other entry in the batch (job_url or not) is ambiguous: its
+  // only way to match anything is the fuzzy (company, role) fallback, and
+  // that fallback can't tell it apart from a sibling entry in the same
+  // export any better than it can tell it apart from an existing database
+  // row. Scoping the original fix to NO_URL-vs-NO_URL missed exactly the
+  // shape tracker-export-README.md's Zillow warning describes: a posting
+  // entry (has a URL) alongside a separate "heard from a referral" record
+  // for the same role (no URL) -- those would otherwise silently merge via
+  // the NO_URL entry's fallback match finding the job_url entry's newly
+  // created (or backfilled, via fix #3 below) row, and keep re-matching it
+  // on every later run, flipping its status back and forth forever instead
+  // of ever settling into "unchanged".
+  const batchKeyCounts = new Map<string, number>();
   for (const entry of data.apps) {
-    if (resolveJobUrl(entry) === null) {
-      const key = normalizeCompanyRoleKey(entry.co, entry.role);
-      noUrlKeyCounts.set(key, (noUrlKeyCounts.get(key) ?? 0) + 1);
-    }
+    const key = normalizeCompanyRoleKey(entry.co, entry.role);
+    batchKeyCounts.set(key, (batchKeyCounts.get(key) ?? 0) + 1);
   }
 
   const summary: ImportSummary = {
@@ -279,12 +289,12 @@ export async function importTrackerData(
 
     if (jobUrl === null) {
       const key = normalizeCompanyRoleKey(entry.co, entry.role);
-      const withinBatchCount = noUrlKeyCounts.get(key) ?? 0;
+      const withinBatchCount = batchKeyCounts.get(key) ?? 0;
       if (withinBatchCount > 1) {
         summary.skippedAmbiguous.push({
           company: entry.co,
           role: entry.role,
-          reason: `${withinBatchCount} entries in THIS export share company+role "${entry.co} / ${entry.role}" with no job_url to disambiguate -- skipped rather than guessed.`,
+          reason: `${withinBatchCount} entries in THIS export share company+role "${entry.co} / ${entry.role}" (with or without a job_url) -- this one has no job_url of its own to disambiguate it, skipped rather than guessed.`,
         });
         continue;
       }
@@ -319,7 +329,19 @@ export async function importTrackerData(
         }
       }
     } else {
-      const candidates = await findApplicationsByCompanyAndRole(user.id, entry.co, entry.role);
+      // Review fix #2 (round 3, defense in depth): a NO_URL entry only
+      // ever matches an existing application that ITSELF has no job_url
+      // -- the same restricted query fix #3 uses for its backfill check,
+      // reused here rather than the old unrestricted
+      // findApplicationsByCompanyAndRole. An application that already has
+      // a URL is, by the field guide's own account of why job_url is a
+      // safe key, a different posting -- not something a URL-less entry
+      // should ever be allowed to silently absorb.
+      const candidates = await findApplicationsWithoutJobUrlByCompanyAndRole(
+        user.id,
+        entry.co,
+        entry.role,
+      );
       if (candidates.length > 1) {
         summary.skippedAmbiguous.push({
           company: entry.co,
