@@ -822,8 +822,18 @@ describe("DashboardPage", () => {
 
       render(<DashboardPage />);
 
+      // Wait for /auth/session to have genuinely resolved and rendered --
+      // asserted via the greeting actually showing the signed-in user's
+      // derived name, not just the testid's presence (which is also true
+      // of the pre-resolution, no-name placeholder state). Without this,
+      // the Gmail-absence assertions below could pass for the wrong
+      // reason: racing ahead of the mocked /auth/session promise rather
+      // than genuinely checking the fully-loaded state (review finding on
+      // this ticket's first round).
       await waitFor(() => {
-        expect(screen.getByTestId("dashboard-greeting")).toBeInTheDocument();
+        expect(screen.getByTestId("dashboard-greeting").textContent).toMatch(
+          /^good (morning|afternoon|evening), Nicole\.$/i,
+        );
       });
 
       // The relocation target: a visible nav link into the new

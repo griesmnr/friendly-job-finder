@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { GmailStatus } from "@/components/dashboard/GmailStatus";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { type SessionGmail, getSession } from "@/lib/api";
-import { navigate } from "@/lib/router";
+import { Link, navigate } from "@/lib/router";
 
 type LoadState = "loading" | "redirecting" | "error" | "ready";
 
@@ -107,6 +107,13 @@ export default function SettingsPage() {
     <main className="min-h-screen bg-background px-4 py-16 text-foreground">
       <div className="mx-auto max-w-2xl">
         <div className="mb-10">
+          <Link
+            to="/"
+            data-testid="back-to-dashboard-link"
+            className="mb-1 inline-block text-sm font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+          >
+            Back to dashboard
+          </Link>
           <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">Settings</h1>
         </div>
 

@@ -23,11 +23,13 @@ type DisconnectState =
   | { phase: "failed" };
 
 /**
- * Ticket 3f76583: the dashboard's only entry point for the disconnect/
- * reconnect flow ticket 3036c3d built a backend for but never wired to any
- * UI. Placed inline near the greeting/header (see DashboardPage.tsx), not
- * in a separate settings page -- there isn't one yet, and this is the only
- * signed-in page.
+ * Ticket 3f76583: the entry point for the disconnect/reconnect flow ticket
+ * 3036c3d built a backend for but never wired to any UI. Originally placed
+ * inline near the dashboard's greeting/header, but ticket 3e9fd91 moved it
+ * to its own Settings page (see SettingsPage.tsx) -- Nicole didn't want
+ * that control so visible on the dashboard itself. It's reached from the
+ * dashboard via a "Settings" nav link (see DashboardPage.tsx) rather than
+ * rendering here directly.
  *
  * Three states, driven by `gmail` (not by anything this component fetches
  * itself):
