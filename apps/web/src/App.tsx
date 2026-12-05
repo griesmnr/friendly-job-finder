@@ -4,6 +4,7 @@ import { usePathname } from "@/lib/router";
 import { applyDarkTheme } from "@/lib/theme";
 import DashboardPage from "@/pages/DashboardPage";
 import PreferencesPage from "@/pages/PreferencesPage";
+import SettingsPage from "@/pages/SettingsPage";
 import SplashPage from "@/pages/SplashPage";
 
 export default function App() {
@@ -89,6 +90,10 @@ export default function App() {
 
   if (pathname === "/preferences") {
     return <PreferencesPage />;
+  }
+
+  if (pathname === "/settings") {
+    return <SettingsPage />;
   }
 
   return <SplashPage />;
