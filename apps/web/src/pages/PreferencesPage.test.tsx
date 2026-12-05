@@ -84,6 +84,18 @@ describe("PreferencesPage", () => {
     pushSpy.mockRestore();
   });
 
+  it("shows a working 'Back to settings' link to /settings (ticket e4a0d35)", async () => {
+    stubApi();
+
+    render(<PreferencesPage />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+    });
+
+    expect(screen.getByTestId("back-to-settings-link")).toHaveAttribute("href", "/settings");
+  });
+
   it("loads and renders a user's previously saved preferences", async () => {
     const saved: SearchPreferencesResponse = {
       titleInclude: ["Staff Engineer"],

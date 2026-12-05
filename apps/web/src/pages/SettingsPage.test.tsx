@@ -45,9 +45,39 @@ describe("SettingsPage", () => {
     expect(replaceSpy).toHaveBeenCalled();
     expect(pushSpy).not.toHaveBeenCalled();
     expect(screen.queryByTestId("gmail-connection-card")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("search-preferences-card")).not.toBeInTheDocument();
 
     replaceSpy.mockRestore();
     pushSpy.mockRestore();
+  });
+
+  // Ticket e4a0d35: Settings is the hub search preferences are reached
+  // from -- a second card alongside the existing Gmail connection one,
+  // linking out to the existing /preferences page rather than inlining its
+  // form.
+  describe("Search preferences card (ticket e4a0d35)", () => {
+    it("shows a Search preferences card linking to /preferences, alongside the unchanged Gmail connection card", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(
+          jsonResponse({
+            user: { id: "u1", email: "nicole@griesmeyer.org" },
+            gmail: { connected: true, readonlyGranted: true },
+          }),
+        ),
+      );
+
+      render(<SettingsPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("gmail-connection-card")).toBeInTheDocument();
+      });
+
+      // Both cards present -- the hub, not a replacement.
+      expect(screen.getByTestId("gmail-connection-card")).toBeInTheDocument();
+      expect(screen.getByTestId("search-preferences-card")).toBeInTheDocument();
+      expect(screen.getByTestId("search-preferences-link")).toHaveAttribute("href", "/preferences");
+    });
   });
 
   it("shows a generic error state, without redirecting, on a non-401 session failure", async () => {

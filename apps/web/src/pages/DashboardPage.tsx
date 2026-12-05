@@ -280,24 +280,17 @@ export default function DashboardPage() {
             <div className="flex shrink-0 flex-col items-end gap-3">
               <StatusFunnel counts={counts} meta={STATUS_META} />
               {/*
-                Persistent, not just the empty-state CTA: without this, a
-                user who already has applications has no way back to
-                /preferences at all once their dashboard is no longer empty
-                (review finding on ticket 6fd665c's first round).
-              */}
-              <Link
-                to="/preferences"
-                data-testid="preferences-link"
-                className="whitespace-nowrap text-sm font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
-              >
-                Edit search preferences
-              </Link>
-              {/*
                 Ticket 3e9fd91: entry point to the new Settings page, which
                 now owns the Gmail connect/disconnect control (ticket
                 3f76583) that used to render directly in this header --
                 Nicole didn't want that control so visible on the
-                dashboard itself.
+                dashboard itself. As of ticket e4a0d35, Settings is also
+                the hub for search preferences (its own second card, linking
+                to /preferences) -- the direct "Edit search preferences"
+                link that used to render right here was removed in that
+                same ticket so this is the dashboard's one and only
+                settings-area link; a user with applications already reaches
+                /preferences via Settings now, not a separate header link.
               */}
               <Link
                 to="/settings"
