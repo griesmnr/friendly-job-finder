@@ -506,14 +506,34 @@ export function sanitizeTitles(raw: unknown[], limit = MAX_SUGGESTED_TITLES): st
  * are the ones that would be cut (see the TITLE GUIDANCE comment). A
  * federal title that duplicates a current-field one (case-insensitively,
  * e.g. "Accountant" in both) is dropped instead of taking a slot.
+ *
+ * The dedup is against the current-field titles that are actually KEPT,
+ * not the whole list: a federal title that only matches a current-field
+ * title in the trimmed-off tail must stay, or it would be lost from both
+ * lists (8 current titles ending in "Nurse" plus federal "Nurse" once
+ * lost "Nurse" entirely). The kept count depends on how many federal
+ * titles survive, and that depends on the kept count, so this iterates:
+ * start by reserving every federal slot that could be used, and whenever
+ * dedup frees a slot, give it back to the current-field list and dedup
+ * again. Each step only grows the kept list (and so only shrinks the
+ * federal list), so it settles within MAX_FEDERAL_TITLES steps.
  */
 export function mergeTitleSuggestions(current: unknown[], federal: unknown[]): string[] {
   const currentTitles = sanitizeTitles(current, Number.POSITIVE_INFINITY);
-  const currentKeys = new Set(currentTitles.map((title) => title.toLowerCase()));
-  const federalTitles = sanitizeTitles(federal, Number.POSITIVE_INFINITY)
-    .filter((title) => !currentKeys.has(title.toLowerCase()))
-    .slice(0, MAX_FEDERAL_TITLES);
-  return [...currentTitles.slice(0, MAX_SUGGESTED_TITLES - federalTitles.length), ...federalTitles];
+  const federalCandidates = sanitizeTitles(federal, Number.POSITIVE_INFINITY);
+  let keptCount = MAX_SUGGESTED_TITLES - Math.min(MAX_FEDERAL_TITLES, federalCandidates.length);
+  for (;;) {
+    const keptCurrent = currentTitles.slice(0, keptCount);
+    const keptKeys = new Set(keptCurrent.map((title) => title.toLowerCase()));
+    const federalTitles = federalCandidates
+      .filter((title) => !keptKeys.has(title.toLowerCase()))
+      .slice(0, MAX_FEDERAL_TITLES);
+    const room = MAX_SUGGESTED_TITLES - federalTitles.length;
+    if (room === keptCount || keptCount >= currentTitles.length) {
+      return [...keptCurrent, ...federalTitles];
+    }
+    keptCount = room;
+  }
 }
 
 /**

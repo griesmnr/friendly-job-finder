@@ -1,11 +1,13 @@
 // --------------------------------------------------------------------------
 // LIVE evaluation of resume-analysis title suggestions (ticket 384f0d5).
 // Makes REAL, billed Anthropic API calls (roughly $0.03-0.06 each) -- never
-// run by vitest, and never run automatically.
+// run by vitest, and never run automatically. Without --live it is a DRY
+// RUN: it lists what would run and makes no API calls.
 //
 //   set -a; . ./.env; set +a     # or export ANTHROPIC_API_KEY yourself
-//   npx tsx apps/api/scripts/eval-resume-titles.ts [--runs N] [--shape NAME]...
-//   npx tsx apps/api/scripts/eval-resume-titles.ts --pdf path/to/resume.pdf
+//   npx tsx apps/api/scripts/eval-resume-titles.ts [--runs N] [--shape NAME]...          # dry run
+//   npx tsx apps/api/scripts/eval-resume-titles.ts --live [--runs N] [--shape NAME]...   # real calls
+//   npx tsx apps/api/scripts/eval-resume-titles.ts --live --pdf path/to/resume.pdf
 //
 // WHY THIS EXISTS. Whether the title prompt in src/resumes/analysis.ts
 // works is a property of the live model, not of the code: a mocked test
@@ -279,12 +281,18 @@ async function main(): Promise<void> {
   const runs = Number(flagValue("--runs") ?? 3);
   if (!Number.isInteger(runs) || runs < 1) throw new Error("--runs must be a positive integer");
   const pdfPath = flagValue("--pdf");
+  if (args.includes("--pdf") && pdfPath === undefined) throw new Error("--pdf needs a path");
   const only = args.flatMap((arg, i) => (args[i - 1] === "--shape" ? [arg] : []));
-
-  const real = createAnthropicClientFromEnv();
-  if (real === null) throw new Error("ANTHROPIC_API_KEY is not set");
-  const { client, state } = recordingClient(real);
-  const analyzer = createClaudeResumeAnalyzer(client);
+  // A misspelled --shape must not quietly select nothing and report
+  // "0 failed run(s)": that reads as a clean pass when nothing ran.
+  if (args.filter((arg) => arg === "--shape").length !== only.length) {
+    throw new Error("--shape needs a shape name");
+  }
+  const shapeNames = SHAPES.map((shape) => shape.name);
+  const unknown = only.filter((name) => !shapeNames.includes(name));
+  if (unknown.length > 0) {
+    throw new Error(`unknown --shape ${unknown.join(", ")} (known: ${shapeNames.join(", ")})`);
+  }
 
   const targets: Array<{ name: string; pdf: Buffer; check: Shape["check"] }> = pdfPath
     ? [{ name: pdfPath, pdf: readFileSync(pdfPath), check: () => [] }]
@@ -293,6 +301,23 @@ async function main(): Promise<void> {
         pdf: renderPdf(shape.lines),
         check: shape.check,
       }));
+  if (targets.length === 0) throw new Error("no targets selected, so nothing would run");
+
+  // Same inverted-safety pattern as the reference app's eval script:
+  // anything other than an exact --live stays a dry run with no API calls.
+  if (!args.includes("--live")) {
+    console.log(
+      `DRY RUN: would make ${targets.length * runs} billed Anthropic call(s), ${runs} per target:`,
+    );
+    for (const target of targets) console.log(`  ${target.name} (${target.pdf.length}-byte PDF)`);
+    console.log("Pass --live to actually call the API.");
+    return;
+  }
+
+  const real = createAnthropicClientFromEnv();
+  if (real === null) throw new Error("ANTHROPIC_API_KEY is not set");
+  const { client, state } = recordingClient(real);
+  const analyzer = createClaudeResumeAnalyzer(client);
 
   let failedRuns = 0;
   for (const target of targets) {

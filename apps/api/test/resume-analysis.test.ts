@@ -477,6 +477,18 @@ describe("mergeTitleSuggestions", () => {
     ).toEqual(["Accountant", "Staff Accountant", "Auditor"]);
   });
 
+  it("keeps a federal title whose current-field duplicate sits in the trimmed-off tail (fable review of 384f0d5)", () => {
+    const current = [...eightCurrent.slice(0, 7), "Nurse"];
+    const merged = mergeTitleSuggestions(current, ["Nurse", "Public Health Nurse"]);
+    expect(merged).toEqual([...eightCurrent.slice(0, 6), "Nurse", "Public Health Nurse"]);
+    expect(merged.filter((t) => t.toLowerCase() === "nurse")).toHaveLength(1);
+  });
+
+  it("gives a slot freed by a deduped federal title back to the current field", () => {
+    const merged = mergeTitleSuggestions(eightCurrent, ["current title 0", "Auditor"]);
+    expect(merged).toEqual([...eightCurrent.slice(0, 7), "Auditor"]);
+  });
+
   it("gives the current field every slot when there are no federal titles", () => {
     expect(mergeTitleSuggestions(eightCurrent, [])).toEqual(eightCurrent);
   });
