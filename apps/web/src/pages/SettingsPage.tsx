@@ -27,11 +27,17 @@ type LoadState = "loading" | "redirecting" | "error" | "ready";
  * here is treated as this page's own generic error state, not silently
  * swallowed.
  *
- * Structured as a single stacked list of Card sections (currently just
- * one: "Gmail connection") so a future section -- e.g. ticket 2876bb5's
- * resume management -- can be added below this one without restructuring
- * the page. Deliberately not scaffolding an empty placeholder section for
- * that now; there is nothing to show yet.
+ * Structured as a stacked list of Card sections -- "Gmail connection" plus,
+ * as of ticket e4a0d35, "Search preferences" -- so a future section --
+ * e.g. ticket 2876bb5's resume management -- can be added below these
+ * without restructuring the page.
+ *
+ * "Search preferences" is a HUB link, not an inline copy of the form:
+ * ticket e4a0d35 explicitly rejected merging /preferences' ~500-line form
+ * into this page in favor of linking out to it. /preferences
+ * itself is unchanged by that ticket; only how it's reached from here (and
+ * the fact that it now links back to this page -- see its own module
+ * comment) changed.
  */
 export default function SettingsPage() {
   const [loadState, setLoadState] = useState<LoadState>("loading");
@@ -127,6 +133,33 @@ export default function SettingsPage() {
                 gmail={gmail}
                 onDisconnected={() => setGmail({ connected: false, readonlyGranted: false })}
               />
+            </CardContent>
+          </Card>
+
+          {/*
+            Ticket e4a0d35: Settings is now the hub search preferences are
+            reached from. Unlike the Gmail card above, which shows its
+            controls inline, this card is only a nav link out to the existing
+            /preferences page -- the form is not copied here (explicitly
+            rejected). The dashboard's own former direct link to /preferences
+            was removed in the same ticket so Settings is the single
+            settings-area destination from the dashboard.
+          */}
+          <Card data-testid="search-preferences-card">
+            <CardHeader>
+              <CardTitle className="text-xl">Search preferences</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <p className="mb-3 text-sm text-muted-foreground">
+                Job titles, locations, remote preference, and which sources to search.
+              </p>
+              <Link
+                to="/preferences"
+                data-testid="search-preferences-link"
+                className="text-sm font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+              >
+                Edit search preferences
+              </Link>
             </CardContent>
           </Card>
         </div>

@@ -121,7 +121,7 @@ describe("DashboardPage", () => {
     expect(cta).toHaveAttribute("href", "/preferences");
   });
 
-  it("does not show the /preferences CTA once the user has applications, but keeps the persistent header link", async () => {
+  it("does not show the /preferences CTA once the user has applications", async () => {
     const body: ListApplicationsResponse = {
       applications: [makeApplication({})],
       pagination: { limit: 20, offset: 0, total: 1 },
@@ -135,26 +135,11 @@ describe("DashboardPage", () => {
     });
     expect(screen.queryByTestId("preferences-cta")).not.toBeInTheDocument();
 
-    // Without this, a user with applications already has no way back to
-    // /preferences at all -- the empty-state CTA only ever rendered for a
-    // user with zero applications (review finding on ticket 6fd665c's
-    // first round).
-    expect(screen.getByTestId("preferences-link")).toHaveAttribute("href", "/preferences");
-  });
-
-  it("shows the persistent /preferences link even for a user with zero applications", async () => {
-    const body: ListApplicationsResponse = {
-      applications: [],
-      pagination: { limit: 20, offset: 0, total: 0 },
-    };
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
-
-    render(<DashboardPage />);
-
-    await waitFor(() => {
-      expect(screen.getByTestId("dashboard-empty-state")).toBeInTheDocument();
-    });
-    expect(screen.getByTestId("preferences-link")).toHaveAttribute("href", "/preferences");
+    // Ticket e4a0d35: the direct "Edit search preferences" header link was
+    // removed -- Settings (via its own new "Search preferences" card) is
+    // now the only way back to /preferences once a user has applications
+    // and the empty-state CTA is gone.
+    expect(screen.queryByTestId("preferences-link")).not.toBeInTheDocument();
   });
 
   it("renders a populated list with visually distinct status indicators", async () => {
@@ -841,6 +826,12 @@ describe("DashboardPage", () => {
       // connect/disconnect control that used to render right here.
       expect(screen.getByTestId("settings-link")).toHaveAttribute("href", "/settings");
 
+      // Ticket e4a0d35: Settings is now also the hub for search
+      // preferences, so the dashboard's old direct "Edit search
+      // preferences" link is gone -- "Settings" is the only
+      // settings-area link left on the dashboard.
+      expect(screen.queryByTestId("preferences-link")).not.toBeInTheDocument();
+
       // The Gmail connect/disconnect control itself (ticket 3f76583)
       // must no longer render anywhere on the dashboard, even once
       // GET /auth/session has resolved with a fully-connected `gmail`.
@@ -862,6 +853,7 @@ describe("DashboardPage", () => {
         expect(screen.getByTestId("dashboard-empty-state")).toBeInTheDocument();
       });
       expect(screen.getByTestId("settings-link")).toHaveAttribute("href", "/settings");
+      expect(screen.queryByTestId("preferences-link")).not.toBeInTheDocument();
     });
   });
 

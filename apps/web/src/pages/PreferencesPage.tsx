@@ -6,7 +6,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { getPreferences, getSuggestedTitles, savePreferences } from "@/lib/api";
-import { navigate } from "@/lib/router";
+import { Link, navigate } from "@/lib/router";
 
 type LoadState = "loading" | "redirecting" | "error" | "ready";
 
@@ -57,6 +57,13 @@ const DATA_SOURCE_LABELS: Record<DataSourceId, string> = {
  * not a forced redirect-before-dashboard gate -- the ticket's own guidance
  * explicitly prefers the simpler linked-page approach, and DashboardPage's
  * empty state links here for a user who hasn't configured anything yet.
+ *
+ * Back-navigation (ticket e4a0d35): a "Back to settings" link, in the same
+ * place and style as SettingsPage's own "Back to dashboard" link (ticket
+ * 3e9fd91). This page is reached via Settings' "Search preferences" card
+ * (ticket e4a0d35), but also directly from SplashPage's first-time-signin
+ * redirect and DashboardPage's empty-state CTA, so it is not reached
+ * exclusively through Settings.
  */
 export default function PreferencesPage() {
   const [loadState, setLoadState] = useState<LoadState>("loading");
@@ -274,6 +281,13 @@ export default function PreferencesPage() {
     <main className="min-h-screen bg-background px-4 py-16 text-foreground">
       <div className="mx-auto max-w-2xl">
         <div className="mb-10">
+          <Link
+            to="/settings"
+            data-testid="back-to-settings-link"
+            className="mb-1 inline-block text-sm font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+          >
+            Back to settings
+          </Link>
           <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">
             What are you looking for?
           </h1>
