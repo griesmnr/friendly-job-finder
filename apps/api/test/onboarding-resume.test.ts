@@ -448,6 +448,7 @@ describe("createResumeAnalysisScheduler's own duplicate/anonymous guard (ticket 
                   text: JSON.stringify({
                     readable: true,
                     suggested_titles: ["Backend Engineer"],
+                    federal_titles: [],
                     summary: "s",
                   }),
                   citations: null,

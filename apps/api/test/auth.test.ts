@@ -1729,6 +1729,7 @@ describe("logging", () => {
 const ANALYSIS_REPLY = {
   readable: true,
   suggested_titles: ["Software Engineer", "Backend Engineer"],
+  federal_titles: ["IT Specialist"],
   summary: "Backend-heavy engineer: APIs, Postgres, queues and deploy tooling.",
 };
 
@@ -1789,7 +1790,11 @@ describe("resume analysis at sign-in (ticket c025609)", () => {
     const rows = await analysisColumns();
     expect(rows).toHaveLength(1);
     expect(rows[0].user_id).not.toBeNull();
-    expect(rows[0].suggested_titles).toEqual(ANALYSIS_REPLY.suggested_titles);
+    // Current-field titles first, then the federal one (ticket 384f0d5).
+    expect(rows[0].suggested_titles).toEqual([
+      ...ANALYSIS_REPLY.suggested_titles,
+      ...ANALYSIS_REPLY.federal_titles,
+    ]);
     expect(rows[0].parsed_summary).toBe(ANALYSIS_REPLY.summary);
   });
 

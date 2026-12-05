@@ -5,15 +5,18 @@ import {
   createAnthropicClientFromEnv,
 } from "../src/integrations/anthropic/client.js";
 import {
+  MAX_FEDERAL_TITLES,
   MAX_SUGGESTED_TITLES,
   RESUME_ANALYSIS_MODEL,
   ResumeAnalysisError,
   type ResumeAnalyzer,
   createClaudeResumeAnalyzer,
   disabledResumeAnalyzer,
+  mergeTitleSuggestions,
   parseAnalysisResponse,
   runResumeAnalysis,
   sanitizeTitles,
+  splitConjoinedTitles,
 } from "../src/resumes/analysis.js";
 
 // --------------------------------------------------------------------------
@@ -74,8 +77,23 @@ function fakeClient(reply: BetaMessage | Error) {
 const GOOD_REPLY = {
   readable: true,
   suggested_titles: ["Software Engineer", "Backend Engineer", "Platform Engineer"],
+  federal_titles: ["IT Specialist"],
   summary: "A backend-leaning software engineer with six years of distributed-systems work.",
 };
+
+/** What GOOD_REPLY is stored as: current-field titles first, then federal. */
+const GOOD_TITLES = [...GOOD_REPLY.suggested_titles, ...GOOD_REPLY.federal_titles];
+
+/** A reply whose titles are `current` + `federal`, everything else as GOOD_REPLY. */
+function titlesReply(current: unknown[], federal: unknown[] = []) {
+  return textReply({ ...GOOD_REPLY, suggested_titles: current, federal_titles: federal });
+}
+
+function storedTitles(reply: BetaMessage): string[] {
+  const outcome = parseAnalysisResponse(reply);
+  if (outcome.status !== "analyzed") throw new Error(`expected analyzed, got ${outcome.status}`);
+  return outcome.analysis.suggestedTitles;
+}
 
 describe("createClaudeResumeAnalyzer", () => {
   it("makes exactly one API call for a PDF, sending the PDF itself as a base64 document block", async () => {
@@ -107,7 +125,7 @@ describe("createClaudeResumeAnalyzer", () => {
 
     expect(outcome).toEqual({
       status: "analyzed",
-      analysis: { suggestedTitles: GOOD_REPLY.suggested_titles, summary: GOOD_REPLY.summary },
+      analysis: { suggestedTitles: GOOD_TITLES, summary: GOOD_REPLY.summary },
     });
   });
 
@@ -122,6 +140,87 @@ describe("createClaudeResumeAnalyzer", () => {
     expect(system).toContain("demonstrably done");
     expect(system).toContain("Backend Engineer");
     expect(system).toMatch(/not.*verbatim/i);
+  });
+
+  // ------------------------------------------------------------------------
+  // Ticket 384f0d5's prompt guidance, ported from the reference app. These
+  // pin that each measured fix is still IN the request; whether the model
+  // follows it can only be checked live (scripts/eval-resume-titles.ts).
+  // ------------------------------------------------------------------------
+
+  async function sentRequest() {
+    const { client, calls } = fakeClient(textReply(GOOD_REPLY));
+    await createClaudeResumeAnalyzer(client).analyze({
+      fileBytes: PDF_BYTES,
+      contentType: "application/pdf",
+    });
+    return calls[0];
+  }
+
+  it("asks for a separate federal_titles list in the response schema", async () => {
+    const params = await sentRequest();
+    const format = params.output_config?.format as { schema: Record<string, unknown> };
+    expect(format.schema).toMatchObject({
+      properties: { federal_titles: { type: "array", items: { type: "string" } } },
+      required: expect.arrayContaining([
+        "readable",
+        "suggested_titles",
+        "federal_titles",
+        "summary",
+      ]),
+    });
+  });
+
+  it("weights the most recent roles over the earliest ones (reference ticket 6487ed8)", async () => {
+    const system = String((await sentRequest()).system);
+    expect(system).toMatch(/MOST RECENT roles/);
+    expect(system).toMatch(/Read the dates/);
+    expect(system).toMatch(/EARLIEST entries are wrong/);
+    // ...without turning that into a ban on other sectors' names for the
+    // same current work, which the first draft of 6487ed8's fix did.
+    expect(system).toMatch(/era, not about sector|about era, not sector/);
+  });
+
+  it("asks for federal titles ALONGSIDE current-field ones, for the SAME current field", async () => {
+    const system = String((await sentRequest()).system);
+    expect(system).toMatch(/SAME current field/);
+    expect(system).toMatch(/in addition to suggested_titles, never a replacement/);
+    expect(system).toMatch(/1 or 2 titles/);
+  });
+
+  it("illustrates federal titles across four unrelated fields and forbids copying them (reference ticket 17a5c8f)", async () => {
+    const system = String((await sentRequest()).system);
+    // One field's examples alone were copied verbatim onto every resume.
+    for (const example of [
+      "IT Specialist",
+      "Writer-Editor",
+      "Technical Information Specialist",
+      "Public Health Nurse",
+      "Internal Revenue Agent",
+    ]) {
+      expect(system).toContain(example);
+    }
+    expect(system).toMatch(/DERIVE them from THIS resume's own current field/);
+    expect(system).toMatch(/not a menu to pick from/);
+    expect(system).toMatch(/Do NOT output "IT Specialist".*current field is not software/);
+    expect(system).toMatch(/any field not listed/);
+  });
+
+  it("asks for a generic + specific mix and the shortest real phrasing (reference ticket 976a782)", async () => {
+    const system = String((await sentRequest()).system);
+    expect(system).toMatch(/MIX of specificity/);
+    expect(system).toMatch(/GENERIC, board-common role phrase on its own/);
+    expect(system).toContain('prefer "Backend Engineer" over "Backend Software Engineer"');
+    expect(system).toMatch(
+      /never join two role or domain concepts|Never join two role or domain concepts/,
+    );
+    expect(system).toContain("Health and Safety Engineer");
+  });
+
+  it("asks for at least six current-field titles, not a thin list (reference ticket 6487ed8: three was a legal answer)", async () => {
+    const system = String((await sentRequest()).system);
+    expect(system).toMatch(/suggested_titles: 6 or 7 titles/);
+    expect(system).not.toMatch(/3 to \d/);
   });
 
   it("accepts a content type with parameters and different casing", async () => {
@@ -159,7 +258,7 @@ describe("createClaudeResumeAnalyzer", () => {
 
   it("reports an unreadable document (e.g. a blank scan) as unreadable, not as empty suggestions", async () => {
     const { client } = fakeClient(
-      textReply({ readable: false, suggested_titles: [], summary: "" }),
+      textReply({ readable: false, suggested_titles: [], federal_titles: [], summary: "" }),
     );
 
     const outcome = await createClaudeResumeAnalyzer(client).analyze({
@@ -211,9 +310,20 @@ describe("parseAnalysisResponse", () => {
 
   it.each([
     ["an array", []],
-    ["missing summary", { readable: true, suggested_titles: [] }],
-    ["titles not an array", { readable: true, suggested_titles: "Engineer", summary: "x" }],
-    ["readable not a boolean", { readable: "yes", suggested_titles: [], summary: "x" }],
+    ["missing summary", { readable: true, suggested_titles: [], federal_titles: [] }],
+    [
+      "titles not an array",
+      { readable: true, suggested_titles: "Engineer", federal_titles: [], summary: "x" },
+    ],
+    ["missing federal_titles", { readable: true, suggested_titles: [], summary: "x" }],
+    [
+      "federal_titles not an array",
+      { readable: true, suggested_titles: [], federal_titles: "IT Specialist", summary: "x" },
+    ],
+    [
+      "readable not a boolean",
+      { readable: "yes", suggested_titles: [], federal_titles: [], summary: "x" },
+    ],
   ])("throws on a wrongly shaped reply (%s)", (_label, payload) => {
     expect(() => parseAnalysisResponse(textReply(payload))).toThrowError(/invalid_shape/);
   });
@@ -227,7 +337,7 @@ describe("parseAnalysisResponse", () => {
 
     expect(parseAnalysisResponse(reply)).toEqual({
       status: "analyzed",
-      analysis: { suggestedTitles: GOOD_REPLY.suggested_titles, summary: GOOD_REPLY.summary },
+      analysis: { suggestedTitles: GOOD_TITLES, summary: GOOD_REPLY.summary },
     });
   });
 
@@ -241,8 +351,140 @@ describe("parseAnalysisResponse", () => {
 
   it("stores readable-but-nothing-to-suggest as an empty list, not null", () => {
     expect(
-      parseAnalysisResponse(textReply({ readable: true, suggested_titles: [], summary: " s " })),
+      parseAnalysisResponse(
+        textReply({ readable: true, suggested_titles: [], federal_titles: [], summary: " s " }),
+      ),
     ).toEqual({ status: "analyzed", analysis: { suggestedTitles: [], summary: "s" } });
+  });
+
+  // Ticket 384f0d5: the conjoined-chip fix is enforced in code, on the
+  // model's reply, not only asked for in the prompt.
+  it("splits a comma-joined title from the model into separate chips, dropping the one-word fragment", () => {
+    expect(
+      storedTitles(titlesReply(["Software Engineer, Microservices", "Cloud Engineer"])),
+    ).toEqual(["Software Engineer", "Cloud Engineer"]);
+  });
+
+  it("splits a semicolon-joined title from the model into separate chips", () => {
+    expect(storedTitles(titlesReply(["Backend Engineer; DevOps Engineer"]))).toEqual([
+      "Backend Engineer",
+      "DevOps Engineer",
+    ]);
+  });
+
+  it("splits conjoined federal titles too, and still stores them after the current-field ones", () => {
+    expect(
+      storedTitles(titlesReply(["Registered Nurse"], ["Nurse; Public Health Nurse, Clinical"])),
+    ).toEqual(["Registered Nurse", "Public Health Nurse"]);
+  });
+});
+
+describe("splitConjoinedTitles", () => {
+  it("splits on commas and semicolons", () => {
+    expect(
+      splitConjoinedTitles(["Software Engineer, Backend Engineer", "Data Engineer;Data Analyst"]),
+    ).toEqual(["Software Engineer", "Backend Engineer", "Data Engineer", "Data Analyst"]);
+  });
+
+  it("drops split-off fragments under two words (a bare 'Billing' chip matches unrelated postings)", () => {
+    expect(
+      splitConjoinedTitles(["Product Manager, Billing", "Software Engineer; Microservices"]),
+    ).toEqual(["Product Manager", "Software Engineer"]);
+  });
+
+  it("drops both halves when a joined entry splits into two single words", () => {
+    expect(splitConjoinedTitles(["Nurse, Veterinarian"])).toEqual([]);
+  });
+
+  it("does NOT split on 'and' or '&' -- real titles contain them", () => {
+    const titles = [
+      "Health and Safety Engineer",
+      "Learning and Development Manager",
+      "Research & Development Engineer",
+    ];
+    expect(splitConjoinedTitles(titles)).toEqual(titles);
+  });
+
+  it("keeps a one-word title the model returned whole (reference ticket 16738f4)", () => {
+    expect(splitConjoinedTitles(["Nurse", "Veterinarian"])).toEqual(["Nurse", "Veterinarian"]);
+  });
+
+  it("cleans a stray delimiter instead of deleting the only real piece", () => {
+    expect(splitConjoinedTitles(["Nurse,", ", Paralegal", "Software Engineer;"])).toEqual([
+      "Nurse",
+      "Paralegal",
+      "Software Engineer",
+    ]);
+  });
+
+  it("normalizes whitespace and dedupes case-insensitively across entries", () => {
+    expect(
+      splitConjoinedTitles([
+        "  Cloud   Engineer ",
+        "Backend Engineer, cloud engineer",
+        "BACKEND ENGINEER",
+      ]),
+    ).toEqual(["Cloud Engineer", "Backend Engineer"]);
+  });
+
+  it("ignores non-string and empty entries", () => {
+    expect(splitConjoinedTitles([42, null, "", " , ; ", "Data Engineer"])).toEqual([
+      "Data Engineer",
+    ]);
+  });
+});
+
+describe("mergeTitleSuggestions", () => {
+  const eightCurrent = Array.from({ length: 8 }, (_, i) => `Current Title ${i}`);
+
+  it("puts current-field titles first and federal titles after them", () => {
+    expect(mergeTitleSuggestions(["Software Engineer"], ["IT Specialist"])).toEqual([
+      "Software Engineer",
+      "IT Specialist",
+    ]);
+  });
+
+  it(`keeps the federal titles when the current-field list alone would fill all ${MAX_SUGGESTED_TITLES} slots`, () => {
+    const merged = mergeTitleSuggestions(eightCurrent, ["IT Specialist", "Computer Scientist"]);
+    expect(merged).toHaveLength(MAX_SUGGESTED_TITLES);
+    expect(merged.slice(-2)).toEqual(["IT Specialist", "Computer Scientist"]);
+    expect(merged.slice(0, -2)).toEqual(eightCurrent.slice(0, MAX_SUGGESTED_TITLES - 2));
+  });
+
+  it(`caps federal titles at ${MAX_FEDERAL_TITLES}, so they can never crowd out the current field (reference ticket 6487ed8)`, () => {
+    const merged = mergeTitleSuggestions(eightCurrent, [
+      "Program Analyst",
+      "IT Specialist",
+      "Computer Scientist",
+      "Computer Engineer",
+    ]);
+    expect(merged.filter((t) => !t.startsWith("Current"))).toEqual([
+      "Program Analyst",
+      "IT Specialist",
+    ]);
+    expect(merged).toHaveLength(MAX_SUGGESTED_TITLES);
+  });
+
+  it("counts the federal cap after splitting, so a conjoined federal entry can't smuggle in extra chips", () => {
+    expect(
+      mergeTitleSuggestions(eightCurrent, ["IT Specialist, Computer Scientist", "Program Analyst"]),
+    ).toEqual([...eightCurrent.slice(0, 6), "IT Specialist", "Computer Scientist"]);
+  });
+
+  it("drops a federal title that duplicates a current-field one instead of spending a slot on it", () => {
+    expect(
+      mergeTitleSuggestions(["Accountant", "Staff Accountant"], ["accountant", "Auditor"]),
+    ).toEqual(["Accountant", "Staff Accountant", "Auditor"]);
+  });
+
+  it("gives the current field every slot when there are no federal titles", () => {
+    expect(mergeTitleSuggestions(eightCurrent, [])).toEqual(eightCurrent);
+  });
+
+  it("applies the PUT /preferences rules to federal titles too", () => {
+    expect(mergeTitleSuggestions([], ["x".repeat(201), "Bad\u0000Title", "IT Specialist"])).toEqual(
+      ["IT Specialist"],
+    );
   });
 });
 
@@ -356,7 +598,7 @@ describe("runResumeAnalysis (failure paths -- no database needed)", () => {
   it("logs an unreadable document as a warning and stores nothing", async () => {
     const log = fakeLog();
     const { client } = fakeClient(
-      textReply({ readable: false, suggested_titles: [], summary: "" }),
+      textReply({ readable: false, suggested_titles: [], federal_titles: [], summary: "" }),
     );
     await runResumeAnalysis(
       "resume-id",
