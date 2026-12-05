@@ -15,6 +15,7 @@ import {
   createUser,
   findUserByEmail,
   linkResumeToUser,
+  upsertSearchPreferences,
 } from "../src/db/queries.js";
 import { GMAIL_READONLY_SCOPE, GOOGLE_AUTH_ENDPOINT } from "../src/integrations/google/config.js";
 import { RESUME_TOKEN_COOKIE_NAME } from "../src/resumes/config.js";
@@ -197,12 +198,18 @@ async function completeCallback(
   });
 }
 
-/** The whole flow: returns the session cookie value a browser would now hold. */
+/**
+ * The whole flow: returns the session cookie value a browser would now
+ * hold. Lands on "/preferences", not "/dashboard" -- none of this helper's
+ * callers save a search_preferences row first, and ticket b2c6b89 made
+ * that exact condition (signed in, resume linked, no preferences ever
+ * saved) redirect to "/preferences" instead of straight to the dashboard.
+ */
 async function signInWithGoogle(app: ReturnType<typeof buildApp>): Promise<string> {
   const attempt = await startSignIn(app);
   const response = await completeCallback(app, attempt);
   expect(response.statusCode, response.body).toBe(302);
-  expect(response.headers.location).toBe("http://localhost:5173/dashboard");
+  expect(response.headers.location).toBe("http://localhost:5173/preferences");
   return sessionTokenFromHeaders(response.headers);
 }
 
@@ -522,7 +529,11 @@ describe("GET /auth/google -- the resume gate itself (ticket 95e99a7)", () => {
     const attempt = await startSignIn(app);
     const firstSignIn = await completeCallback(app, attempt);
     expect(firstSignIn.statusCode, firstSignIn.body).toBe(302);
-    expect(firstSignIn.headers.location).toBe("http://localhost:5173/dashboard");
+    // No search_preferences row exists yet for this freshly-created user
+    // (ticket b2c6b89) -- the redirect itself isn't what this test is
+    // about, so it just has to be one of the two legitimate landing spots,
+    // not still pointed at Google.
+    expect(firstSignIn.headers.location).toBe("http://localhost:5173/preferences");
 
     // The resume is confirmed linked (belt-and-suspenders on the scenario).
     const linkedRow = await pool.query<{ user_id: string | null }>(
@@ -557,7 +568,10 @@ describe("GET /auth/google/callback", () => {
     const response = await completeCallback(app, attempt, { code: "4/the-real-code" });
 
     expect(response.statusCode).toBe(302);
-    expect(response.headers.location).toBe("http://localhost:5173/dashboard");
+    // Not "/dashboard": this brand-new user has a resume linked (startSignIn
+    // uploads one) but has never saved search_preferences -- ticket b2c6b89
+    // sends exactly that combination to "/preferences" instead.
+    expect(response.headers.location).toBe("http://localhost:5173/preferences");
 
     // The code was redeemed with the PKCE verifier from the cookie.
     expect(stub.tokenCalls).toHaveLength(1);
@@ -589,6 +603,12 @@ describe("GET /auth/google/callback", () => {
     expect(whoami.json()).toEqual({
       user: { id: user?.id, email: "nicole@example.com" },
       gmail: { connected: true, readonlyGranted: true },
+      // Resume linked (startSignIn uploaded one before signing in), but no
+      // search_preferences row has ever been saved for this brand-new user
+      // -- the same two facts the callback above just used to redirect to
+      // "/preferences" instead of "/dashboard" (ticket b2c6b89).
+      hasResume: true,
+      preferencesConfigured: false,
     });
   });
 
@@ -632,6 +652,66 @@ describe("GET /auth/google/callback", () => {
       cookies: { [SESSION_COOKIE_NAME]: sessionToken },
     });
     expect(dashboardCall.statusCode).toBe(200);
+  });
+
+  describe("landing redirect depends on saved search preferences (ticket b2c6b89)", () => {
+    it("sends a freshly-signed-in user with a resume but no saved search_preferences row to /preferences, not /dashboard", async () => {
+      configureGoogle();
+      stubGoogle();
+      const app = buildApp({ logger: false });
+
+      // startSignIn already uploads and links a resume; nothing here ever
+      // calls upsertSearchPreferences, so findSearchPreferences(userId)
+      // must still be null at the moment the callback decides where to
+      // send this user.
+      const attempt = await startSignIn(app);
+      const response = await completeCallback(app, attempt);
+
+      expect(response.statusCode, response.body).toBe(302);
+      expect(response.headers.location).toBe("http://localhost:5173/preferences");
+
+      const user = await findUserByEmail("nicole@example.com");
+      const preferences = await pool.query("SELECT 1 FROM search_preferences WHERE user_id = $1", [
+        user?.id,
+      ]);
+      expect(preferences.rows).toHaveLength(0);
+    });
+
+    it("sends a signed-in user with a resume AND a saved search_preferences row to /dashboard", async () => {
+      configureGoogle();
+      stubGoogle();
+      const app = buildApp({ logger: false });
+
+      // Pre-create the account and save preferences for it BEFORE signing
+      // in, mirroring a returning user whose previous session already did
+      // this -- findOrCreateUserByEmail (see the callback) finds this same
+      // existing user rather than creating a second one, the same pattern
+      // "finds the existing user instead of creating a second one" below
+      // relies on.
+      const existing = await createUser("nicole@example.com");
+      await upsertSearchPreferences({
+        userId: existing.id,
+        titleInclude: ["Staff Engineer"],
+        nearLocations: [],
+        remoteOk: true,
+        dataSources: [],
+      });
+
+      const attempt = await startSignIn(app);
+      const response = await completeCallback(app, attempt);
+
+      expect(response.statusCode, response.body).toBe(302);
+      expect(response.headers.location).toBe("http://localhost:5173/dashboard");
+
+      const whoami = await app.inject({
+        method: "GET",
+        url: "/auth/session",
+        cookies: { [SESSION_COOKIE_NAME]: sessionTokenFromHeaders(response.headers) },
+      });
+      expect((whoami.json() as { preferencesConfigured: boolean }).preferencesConfigured).toBe(
+        true,
+      );
+    });
   });
 
   it("finds the existing user instead of creating a second one, matching the address case-insensitively", async () => {
@@ -1104,6 +1184,89 @@ describe("POST /auth/google/disconnect", () => {
     expect(response.statusCode).toBe(403);
     expect(stub.revokeCalls).toHaveLength(0);
     expect(await tokenRows()).toHaveLength(1);
+  });
+});
+
+describe("GET /auth/session's hasResume and preferencesConfigured (ticket b2c6b89)", () => {
+  it("reports both false for a signed-in user with no resume and no saved preferences", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("blank-slate@example.com");
+    const sessionToken = randomBytes(32).toString("base64url");
+    await createSession({
+      userId: user.id,
+      tokenHash: hashToken(sessionToken),
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/auth/session",
+      cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as { hasResume: boolean; preferencesConfigured: boolean };
+    expect(body.hasResume).toBe(false);
+    expect(body.preferencesConfigured).toBe(false);
+  });
+
+  it("reports hasResume true and preferencesConfigured false for a user with a linked resume but no saved search_preferences row", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("resume-no-prefs@example.com");
+    const sessionToken = randomBytes(32).toString("base64url");
+    await createSession({
+      userId: user.id,
+      tokenHash: hashToken(sessionToken),
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    await createAnonymousResumeUpload({
+      correlationTokenHash: "test-hash-for-hasresume-check",
+      fileName: "resume.pdf",
+      contentType: "application/pdf",
+      fileBytes: Buffer.from("test"),
+    });
+    await linkResumeToUser("test-hash-for-hasresume-check", user.id);
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/auth/session",
+      cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+    });
+
+    const body = response.json() as { hasResume: boolean; preferencesConfigured: boolean };
+    expect(body.hasResume).toBe(true);
+    expect(body.preferencesConfigured).toBe(false);
+  });
+
+  it("reports preferencesConfigured true once a search_preferences row exists, even if every field in it is empty", async () => {
+    // findSearchPreferences(userId) !== null is the check, deliberately NOT
+    // a check of the row's field contents -- a user who explicitly saved
+    // "nothing selected" is still a user who has configured preferences
+    // once, which is a different state from never having saved at all.
+    const app = buildApp({ logger: false });
+    const user = await createUser("all-empty-prefs@example.com");
+    const sessionToken = randomBytes(32).toString("base64url");
+    await createSession({
+      userId: user.id,
+      tokenHash: hashToken(sessionToken),
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    await upsertSearchPreferences({
+      userId: user.id,
+      titleInclude: [],
+      nearLocations: [],
+      remoteOk: false,
+      dataSources: [],
+    });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/auth/session",
+      cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+    });
+
+    const body = response.json() as { preferencesConfigured: boolean };
+    expect(body.preferencesConfigured).toBe(true);
   });
 });
 

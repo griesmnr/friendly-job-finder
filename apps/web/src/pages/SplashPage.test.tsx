@@ -2,8 +2,38 @@ import { createEvent, fireEvent, render, screen, waitFor } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import SplashPage from "./SplashPage.tsx";
 
+/**
+ * Renders SplashPage and waits past its mount-time session check (ticket
+ * b2c6b89) until the onboarding UI actually appears, returning the render
+ * result. Every test in this file that wants the onboarding UI itself
+ * (rather than testing the redirect decision the check can make) uses this
+ * instead of a bare render(), because SplashPage now starts in a
+ * "checking" state and only shows onboarding once getSession() resolves --
+ * see SplashPage.tsx's module comment for why it can't default to showing
+ * onboarding immediately and correct itself afterward.
+ */
+async function renderSplash() {
+  const view = render(<SplashPage />);
+  await waitFor(() => {
+    expect(screen.getByTestId("resume-upload-dropzone")).toBeInTheDocument();
+  });
+  return view;
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
 describe("SplashPage", () => {
   beforeEach(() => {
+    // A 200 with an empty body: GET /auth/session's own getSession() call
+    // (fired on mount) fails to parse this as JSON and reports
+    // { ok: false, status: 0 } -- the same outcome as "not signed in" --
+    // which is the right default for every test below that isn't
+    // specifically exercising the signed-in redirect decision tree.
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 200 })));
     window.history.replaceState({}, "", "/");
   });
@@ -13,8 +43,8 @@ describe("SplashPage", () => {
     window.history.replaceState({}, "", "/");
   });
 
-  it("renders the warm onboarding copy, not generic placeholder text", () => {
-    render(<SplashPage />);
+  it("renders the warm onboarding copy, not generic placeholder text", async () => {
+    await renderSplash();
 
     expect(screen.getByText(/here to help you find a job/i)).toBeInTheDocument();
     expect(screen.getByText(/upload your resume/i)).toBeInTheDocument();
@@ -26,7 +56,7 @@ describe("SplashPage", () => {
     // The page used to present two equal "Step 1 / Step 2" CTAs, the second
     // of which pointed at a placeholder page. Sign-in with Google IS the
     // email connection now, so a second one would contradict it.
-    render(<SplashPage />);
+    await renderSplash();
 
     expect(screen.queryByText(/connect your email/i)).not.toBeInTheDocument();
     expect(screen.queryByTestId("connect-email-cta")).not.toBeInTheDocument();
@@ -51,8 +81,8 @@ describe("SplashPage", () => {
   });
 
   describe("gating sign-in on a resume upload (ticket 95e99a7)", () => {
-    it("renders Sign in with Google as a real disabled button -- not a styled link -- before any upload", () => {
-      render(<SplashPage />);
+    it("renders Sign in with Google as a real disabled button -- not a styled link -- before any upload", async () => {
+      await renderSplash();
 
       const cta = screen.getByTestId("google-sign-in-cta");
       expect(cta.tagName).toBe("BUTTON");
@@ -64,7 +94,7 @@ describe("SplashPage", () => {
     });
 
     it("enables the real Sign in with Google link only after a successful upload", async () => {
-      render(<SplashPage />);
+      await renderSplash();
 
       expect(screen.getByTestId("google-sign-in-cta")).toBeDisabled();
 
@@ -82,7 +112,7 @@ describe("SplashPage", () => {
     });
 
     it("keeps Sign in with Google disabled if the upload itself fails", async () => {
-      render(<SplashPage />);
+      await renderSplash();
       vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 500 })));
 
       const file = new File(["x"], "resume.pdf", { type: "application/pdf" });
@@ -98,7 +128,7 @@ describe("SplashPage", () => {
       expect(screen.getByTestId("google-sign-in-cta")).toBeDisabled();
     });
 
-    it("explains a server-side resume_required rejection the same way as any other sign-in error", () => {
+    it("explains a server-side resume_required rejection the same way as any other sign-in error", async () => {
       // apps/api's GET /auth/google redirects here with this reason if it
       // is ever reached without a valid resume cookie -- see
       // apps/api/src/auth/routes.ts. Reachable in practice only by
@@ -107,25 +137,25 @@ describe("SplashPage", () => {
       // the catch-all.
       window.history.replaceState({}, "", "/?error=resume_required");
 
-      render(<SplashPage />);
+      await renderSplash();
 
       expect(screen.getByTestId("sign-in-error").textContent).toMatch(/upload your resume first/i);
     });
   });
 
-  it("says plainly that Gmail access is read-only, since that is what the consent screen grants", () => {
-    render(<SplashPage />);
+  it("says plainly that Gmail access is read-only, since that is what the consent screen grants", async () => {
+    await renderSplash();
 
     expect(screen.getByText(/read-only gmail access/i)).toBeInTheDocument();
   });
 
-  it("shows no sign-in error banner on a plain visit", () => {
-    render(<SplashPage />);
+  it("shows no sign-in error banner on a plain visit", async () => {
+    await renderSplash();
 
     expect(screen.queryByTestId("sign-in-error")).not.toBeInTheDocument();
   });
 
-  it("explains a sign-in that did not finish, using the reason apps/api redirected back with", () => {
+  it("explains a sign-in that did not finish, using the reason apps/api redirected back with", async () => {
     for (const [reason, pattern] of [
       ["sign_in_cancelled", /whenever you're ready/i],
       ["sign_in_expired", /expired/i],
@@ -133,7 +163,7 @@ describe("SplashPage", () => {
       ["sign_in_failed", /something went wrong signing you in/i],
     ] as const) {
       window.history.replaceState({}, "", `/?error=${reason}`);
-      const view = render(<SplashPage />);
+      const view = await renderSplash();
 
       expect(screen.getByTestId("sign-in-error").textContent, reason).toMatch(pattern);
 
@@ -141,12 +171,12 @@ describe("SplashPage", () => {
     }
   });
 
-  it("never echoes an unrecognised error value onto the page", () => {
+  it("never echoes an unrecognised error value onto the page", async () => {
     // The value comes from the URL, so it is caller-controlled text. It
     // must be mapped to a known message, never rendered.
     window.history.replaceState({}, "", "/?error=%3Cimg+src%3Dx+onerror%3Dalert(1)%3E");
 
-    render(<SplashPage />);
+    await renderSplash();
 
     const banner = screen.getByTestId("sign-in-error");
     expect(banner.textContent).toMatch(/something went wrong signing you in/i);
@@ -155,7 +185,7 @@ describe("SplashPage", () => {
   });
 
   it("uploads the selected resume file to the stub endpoint via the same-origin /api proxy path", async () => {
-    render(<SplashPage />);
+    await renderSplash();
 
     const file = new File(["%PDF-1.4 fake resume bytes"], "resume.pdf", {
       type: "application/pdf",
@@ -165,10 +195,17 @@ describe("SplashPage", () => {
     fireEvent.change(input, { target: { files: [file] } });
 
     await waitFor(() => {
-      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(fetch).mock.calls.some(([url]) => url === "/api/onboarding/resume")).toBe(
+        true,
+      );
     });
 
-    const [url, requestInit] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
+    const [url, requestInit] = vi
+      .mocked(fetch)
+      .mock.calls.find(([callUrl]) => callUrl === "/api/onboarding/resume") as [
+      string,
+      RequestInit,
+    ];
     // Must be a relative "/api/..." URL, not an absolute cross-origin one:
     // the dev server only avoids the no-CORS-header browser block because
     // vite.config.ts proxies "/api" same-origin to apps/api. An absolute
@@ -188,7 +225,7 @@ describe("SplashPage", () => {
   });
 
   it("shows an error state if the upload request fails, and lets the same file be retried", async () => {
-    render(<SplashPage />);
+    await renderSplash();
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 500 })));
 
     const file = new File(["x"], "resume.pdf", { type: "application/pdf" });
@@ -211,15 +248,13 @@ describe("SplashPage", () => {
     fireEvent.change(input, { target: { files: [file] } });
 
     await waitFor(() => {
-      expect(fetch).toHaveBeenCalledTimes(2);
-    });
-    await waitFor(() => {
       expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it/i);
     });
   });
 
   it("rejects an oversized file client-side with a specific message, without calling the upload endpoint", async () => {
-    render(<SplashPage />);
+    await renderSplash();
+    vi.mocked(fetch).mockClear();
 
     const oversizedFile = new File([new Uint8Array(11 * 1024 * 1024)], "huge-resume.pdf", {
       type: "application/pdf",
@@ -236,7 +271,8 @@ describe("SplashPage", () => {
   });
 
   it("uploads a file dropped onto the drop zone via the same flow as click-to-browse", async () => {
-    render(<SplashPage />);
+    await renderSplash();
+    vi.mocked(fetch).mockClear();
 
     const file = new File(["%PDF-1.4 fake resume bytes"], "resume.pdf", {
       type: "application/pdf",
@@ -262,7 +298,8 @@ describe("SplashPage", () => {
   });
 
   it("rejects an oversized file dropped onto the drop zone, without calling the upload endpoint", async () => {
-    render(<SplashPage />);
+    await renderSplash();
+    vi.mocked(fetch).mockClear();
 
     const oversizedFile = new File([new Uint8Array(11 * 1024 * 1024)], "huge-resume.pdf", {
       type: "application/pdf",
@@ -277,8 +314,8 @@ describe("SplashPage", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it("shows drag-over visual feedback on dragOver and removes it on dragLeave", () => {
-    render(<SplashPage />);
+  it("shows drag-over visual feedback on dragOver and removes it on dragLeave", async () => {
+    await renderSplash();
 
     const dropzone = screen.getByTestId("resume-upload-dropzone");
 
@@ -300,8 +337,8 @@ describe("SplashPage", () => {
     expect(dropzone.className.split(" ")).not.toContain("bg-muted");
   });
 
-  it("keeps the drag-over highlight when dragLeave bubbles from an inner child but the cursor stays in the zone", () => {
-    render(<SplashPage />);
+  it("keeps the drag-over highlight when dragLeave bubbles from an inner child but the cursor stays in the zone", async () => {
+    await renderSplash();
 
     const dropzone = screen.getByTestId("resume-upload-dropzone");
     const primaryText = screen.getByText(/click to choose a file, or drag one here/i);
@@ -327,7 +364,8 @@ describe("SplashPage", () => {
   });
 
   it("calls preventDefault on dragOver and drop, the thing that stops a real browser from navigating away to the dropped file", async () => {
-    render(<SplashPage />);
+    await renderSplash();
+    vi.mocked(fetch).mockClear();
 
     const dropzone = screen.getByTestId("resume-upload-dropzone");
     const file = new File(["%PDF-1.4 fake resume bytes"], "resume.pdf", {
@@ -355,7 +393,8 @@ describe("SplashPage", () => {
   });
 
   it("uses only the first dropped file when multiple files are dropped at once, ignoring the rest", async () => {
-    render(<SplashPage />);
+    await renderSplash();
+    vi.mocked(fetch).mockClear();
 
     const first = new File(["first file"], "resume-v1.pdf", { type: "application/pdf" });
     const second = new File(["second file"], "resume-v2.pdf", { type: "application/pdf" });
@@ -379,7 +418,7 @@ describe("SplashPage", () => {
     });
   });
 
-  it("keeps the resume upload available without turning it into a second way in", () => {
+  it("keeps the resume upload available without turning it into a second way in", async () => {
     // Judgment recorded by the ticket that made sign-in Google-only: the
     // upload stays, pre-auth, not presented as a numbered step, so the page
     // does not read as "do these two things" when only one of them signs
@@ -390,12 +429,123 @@ describe("SplashPage", () => {
     // statement instead, which doubles as the general promise this app
     // makes about any future action on the user's behalf (drafting/
     // sending emails, applying to jobs), not just this upload.
-    render(<SplashPage />);
+    await renderSplash();
 
     expect(screen.getByTestId("resume-upload-dropzone")).toBeInTheDocument();
     expect(screen.queryByText(/^optional$/i)).not.toBeInTheDocument();
     expect(screen.getByText(/without you saying so first/i)).toBeInTheDocument();
     expect(screen.queryByText(/step 1/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/step 2/i)).not.toBeInTheDocument();
+  });
+
+  /**
+   * The mount-time session check itself (ticket b2c6b89) -- the decision
+   * tree SplashPage now runs via GET /auth/session, mirroring the one
+   * apps/api/src/auth/routes.ts's Google OAuth callback runs right after a
+   * fresh sign-in. These stub fetch by URL (rather than the single
+   * blanket mock the rest of this file uses) because they need
+   * /auth/session to answer something specific while leaving any other
+   * call (none expected here, since none of these land on the upload flow)
+   * alone.
+   */
+  describe("landing-page decision tree from a signed-in session (ticket b2c6b89)", () => {
+    function stubSession(sessionBody: unknown) {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/auth/session")) {
+            return Promise.resolve(jsonResponse(sessionBody));
+          }
+          return Promise.resolve(new Response(null, { status: 200 }));
+        }),
+      );
+    }
+
+    it("redirects a signed-in user with a linked resume AND saved preferences straight to /dashboard, without ever rendering the onboarding UI", async () => {
+      stubSession({
+        user: { id: "u1", email: "nicole@example.com" },
+        gmail: { connected: true, readonlyGranted: true },
+        hasResume: true,
+        preferencesConfigured: true,
+      });
+      const replaceSpy = vi.spyOn(window.history, "replaceState");
+      const pushSpy = vi.spyOn(window.history, "pushState");
+
+      render(<SplashPage />);
+
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/dashboard");
+      });
+
+      // Replace, not push -- this is a redirect the visitor didn't ask
+      // for, so "/" must not stay Back-able (same reasoning as
+      // DashboardPage's own gate).
+      expect(replaceSpy).toHaveBeenCalledWith({}, "", "/dashboard");
+      expect(pushSpy).not.toHaveBeenCalled();
+      // The onboarding UI must never have appeared at all, not even
+      // briefly.
+      expect(screen.queryByText(/here to help you find a job/i)).not.toBeInTheDocument();
+      expect(screen.queryByTestId("resume-upload-dropzone")).not.toBeInTheDocument();
+
+      replaceSpy.mockRestore();
+      pushSpy.mockRestore();
+    });
+
+    it("redirects a signed-in user with a linked resume but NO saved search_preferences row to /preferences, without ever rendering the onboarding UI", async () => {
+      stubSession({
+        user: { id: "u1", email: "nicole@example.com" },
+        hasResume: true,
+        preferencesConfigured: false,
+      });
+      const replaceSpy = vi.spyOn(window.history, "replaceState");
+
+      render(<SplashPage />);
+
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/preferences");
+      });
+
+      expect(replaceSpy).toHaveBeenCalledWith({}, "", "/preferences");
+      expect(screen.queryByText(/here to help you find a job/i)).not.toBeInTheDocument();
+      expect(screen.queryByTestId("resume-upload-dropzone")).not.toBeInTheDocument();
+
+      replaceSpy.mockRestore();
+    });
+
+    it("still shows the onboarding UI, with no redirect, for a signed-in user with no resume linked yet", async () => {
+      stubSession({
+        user: { id: "u1", email: "nicole@example.com" },
+        hasResume: false,
+        preferencesConfigured: false,
+      });
+
+      render(<SplashPage />);
+
+      await waitFor(() => {
+        expect(screen.getByText(/here to help you find a job/i)).toBeInTheDocument();
+      });
+      expect(window.location.pathname).toBe("/");
+    });
+
+    it("shows the onboarding UI, with no redirect, when GET /auth/session reports the visitor is not signed in", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/auth/session")) {
+            return Promise.resolve(new Response(null, { status: 401 }));
+          }
+          return Promise.resolve(new Response(null, { status: 200 }));
+        }),
+      );
+
+      render(<SplashPage />);
+
+      await waitFor(() => {
+        expect(screen.getByText(/here to help you find a job/i)).toBeInTheDocument();
+      });
+      expect(window.location.pathname).toBe("/");
+    });
   });
 });

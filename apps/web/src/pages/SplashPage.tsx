@@ -1,11 +1,28 @@
 import { motion } from "framer-motion";
-import { type ChangeEvent, type DragEvent, useState } from "react";
+import { type ChangeEvent, type DragEvent, useEffect, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { googleSignInUrl, uploadResume } from "@/lib/api";
+import { getSession, googleSignInUrl, uploadResume } from "@/lib/api";
+import { navigate } from "@/lib/router";
 
 type UploadState = "idle" | "uploading" | "success" | "error" | "too-large";
+
+/**
+ * Whether the onboarding UI should render at all, versus a brief loading
+ * placeholder while the mount-time session check (below) is in flight, or
+ * a redirect is already underway.
+ *
+ * Starts "checking", not "show": the acceptance criteria for ticket b2c6b89
+ * require that a fully-onboarded signed-in user who lands on "/" never sees
+ * this page's onboarding UI, not even briefly. Defaulting to "show" and
+ * correcting afterward would render it for at least one frame in a real
+ * browser. "checking" stays in effect (never flips to "show") for a visitor
+ * who gets redirected -- see checkSession's effect inside the component
+ * below -- so the onboarding UI genuinely never mounts for that case; this
+ * component just unmounts once App.tsx reacts to the navigate() call.
+ */
+type SplashGateState = "checking" | "show";
 
 const cardVariants = {
   hidden: { opacity: 0, y: 16 },
@@ -100,16 +117,106 @@ function readSignInError(): string | null {
  * src/db/queries.ts's linkResumeToUser for the mechanism. No UI exists
  * here to re-view or replace an already-uploaded resume; that's out of
  * this ticket's scope.
+ *
+ * SESSION-CHECK-ON-MOUNT (ticket b2c6b89). This page used to render its
+ * onboarding UI unconditionally, with no idea whether the visitor was
+ * already fully signed in -- so a returning user with a resume on file and
+ * search preferences already saved who navigated back to "/" (a bookmark,
+ * a stale tab, clicking a logo) just saw the onboarding pitch again instead
+ * of landing back on their own dashboard. On mount, this component now
+ * calls getSession() (apps/web/src/lib/api.ts) and runs the SAME decision
+ * tree apps/api's Google OAuth callback runs right after a fresh sign-in
+ * (apps/api/src/auth/routes.ts):
+ *
+ *   - not signed in                                  -> render this page
+ *   - signed in, no resume linked yet                -> render this page
+ *   - signed in, resume linked, no preferences saved -> navigate to
+ *     "/preferences"
+ *   - signed in, resume linked, preferences saved    -> navigate to
+ *     "/dashboard"
+ *
+ * Both navigate() calls pass { replace: true } -- same reasoning as
+ * DashboardPage's own redirect: this is a redirect the visitor did not ask
+ * for, so it must not leave "/" sitting in history for Back to bounce off
+ * of again.
  */
 export default function SplashPage() {
   const [uploadState, setUploadState] = useState<UploadState>("idle");
   const [fileName, setFileName] = useState<string | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
   const [signInError] = useState<string | null>(readSignInError);
+  const [gateState, setGateState] = useState<SplashGateState>("checking");
+
+  // Runs once, on mount, before anything below is ever shown -- see
+  // SplashGateState's comment and the module comment above for why this
+  // starts "checking" rather than defaulting to "show" and correcting
+  // itself afterward.
+  useEffect(() => {
+    let cancelled = false;
+
+    async function checkSession() {
+      // getSession() itself never rejects (see its doc comment in
+      // lib/api.ts); this try/catch is the same second line of defense
+      // DashboardPage already takes around that same guarantee, in case a
+      // future edit breaks it -- a surprise rejection here must fall back
+      // to showing onboarding, not leave the page stuck on "checking"
+      // forever.
+      try {
+        const result = await getSession();
+        if (cancelled) return;
+
+        if (!result.ok) {
+          setGateState("show");
+          return;
+        }
+
+        // Optional-chained on `.data` itself, not just its fields: a 200
+        // with a literal JSON `null` body is a real response the server
+        // can send and parses to a JS `null`, not an object (see
+        // DashboardPage's getSession() handling for the same guard).
+        const hasResume = result.data?.hasResume === true;
+        if (!hasResume) {
+          // Not signed in (result.ok was already handled above) or signed
+          // in with no resume linked yet -- either way, the existing
+          // onboarding UI is the right thing to show, unchanged.
+          setGateState("show");
+          return;
+        }
+
+        const preferencesConfigured = result.data?.preferencesConfigured === true;
+        // Deliberately does NOT call setGateState("show") on this path:
+        // staying on "checking" keeps rendering the loading placeholder
+        // below until App.tsx reacts to this navigate() call and swaps to
+        // another page, so the onboarding UI never mounts for a visitor
+        // who is being sent onward.
+        navigate(preferencesConfigured ? "/dashboard" : "/preferences", { replace: true });
+      } catch {
+        if (!cancelled) setGateState("show");
+      }
+    }
+
+    checkSession();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // The gate this page enforces visually -- see the module comment above
   // for why the real enforcement lives server-side instead.
   const canSignIn = uploadState === "success";
+
+  if (gateState === "checking") {
+    // Deliberately bare, matching DashboardPage's own initial loading
+    // state (ticket 6fd665c) -- this is either a brief fetch-in-flight
+    // moment or about to be replaced entirely by navigate() above, so it
+    // is not worth its own illustrated state.
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-background text-foreground">
+        <output className="text-sm text-muted-foreground">Loading...</output>
+      </main>
+    );
+  }
 
   // Shared by both the click-to-browse path (handleFileChange, via the
   // hidden <input>) and the drag-and-drop path (handleDrop) so the

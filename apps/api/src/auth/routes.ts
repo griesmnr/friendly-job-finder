@@ -10,9 +10,11 @@ import {
   findGoogleConnection,
   findOrCreateUserByEmail,
   findPendingResumeByCorrelationTokenHash,
+  findSearchPreferences,
   linkResumeToUser,
   readGoogleTokens,
   upsertGoogleOAuthToken,
+  userHasResume,
 } from "../db/queries.js";
 import {
   GMAIL_READONLY_SCOPE,
@@ -40,6 +42,7 @@ import {
   OAUTH_VERIFIER_COOKIE_NAME,
   type SignInErrorReason,
   buildDashboardUrl,
+  buildPreferencesUrl,
   buildSignInErrorUrl,
   oauthTransactionCookieOptions,
 } from "./config.js";
@@ -445,6 +448,21 @@ export function registerAuthRoutes(app: FastifyInstance): void {
         },
         "signed in with Google",
       );
+
+      // 9. Where to land (ticket b2c6b89). findSearchPreferences(userId)
+      // returns null specifically when no search_preferences row has ever
+      // been written for this user (see that function's own doc comment)
+      // -- a fresh sign-in with no saved preferences yet goes to
+      // /preferences instead of straight to a dashboard with nothing
+      // configured. This mirrors the same check apps/web's SplashPage runs
+      // on mount via GET /auth/session for a user who navigates to "/"
+      // after already being signed in.
+      const preferences = await findSearchPreferences(user.id);
+      // 302, not 303: the inbound request is a GET already.
+      return reply.redirect(
+        preferences === null ? buildPreferencesUrl() : buildDashboardUrl(),
+        302,
+      );
     } catch (err) {
       // A storage failure after a successful exchange: the user consented
       // and we cannot keep it. Hand the grant back rather than silently
@@ -456,9 +474,6 @@ export function registerAuthRoutes(app: FastifyInstance): void {
       await abandonGrant("storage_failed");
       return fail("sign_in_failed");
     }
-
-    // 302, not 303: the inbound request is a GET already.
-    return reply.redirect(buildDashboardUrl(), 302);
   });
 
   /**
@@ -473,12 +488,29 @@ export function registerAuthRoutes(app: FastifyInstance): void {
    * signed in": with Google-only sign-in, a session whose grant no longer
    * includes gmail.readonly is signed in but cannot do the one thing this
    * app is for.
+   *
+   * `hasResume` and `preferencesConfigured` (ticket b2c6b89) exist so
+   * apps/web's SplashPage can run the exact same landing-page decision
+   * tree as the OAuth callback (see that route above) for a signed-in user
+   * who navigates to "/" directly instead of just finishing sign-in --
+   * both places have to agree, so both are driven off the same two
+   * queries. `hasResume` reuses userHasResume, the same check
+   * requireResume runs on every gated request (src/resumes/routes.ts).
+   * `preferencesConfigured` is `findSearchPreferences(userId) !== null`,
+   * NOT a check of that row's field contents -- see that query's own doc
+   * comment for why "never saved" and "saved all-empty" are deliberately
+   * different things at this layer, unlike at GET /preferences' route
+   * layer.
    */
   app.get("/auth/session", { preHandler: requireSession }, async (request) => {
     // Non-null assertion is sound: requireSession either set authUser or
     // already replied 401, in which case this handler never runs.
     const user = request.authUser as NonNullable<typeof request.authUser>;
-    const connection = await findGoogleConnection(user.id);
+    const [connection, hasResume, preferences] = await Promise.all([
+      findGoogleConnection(user.id),
+      userHasResume(user.id),
+      findSearchPreferences(user.id),
+    ]);
 
     return {
       user: { id: user.id, email: user.email },
@@ -490,6 +522,8 @@ export function registerAuthRoutes(app: FastifyInstance): void {
         readonlyGranted:
           connection !== null && grantedScopes(connection.scope).includes(GMAIL_READONLY_SCOPE),
       },
+      hasResume,
+      preferencesConfigured: preferences !== null,
     };
   });
 
