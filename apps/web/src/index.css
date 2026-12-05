@@ -28,30 +28,31 @@
 
   .dark {
     /*
-     * background/card/popover were re-picked on 2026-12-04 from the same
-     * screenshot-sampled source as badge.tsx's status colors (Nicole's
-     * previous tracker, "Claude Duet") after she asked for its brown
-     * background too, on top of the status re-hue. Unlike the status
-     * colors, this wasn't a single flat brown: pixel-sampling the actual
-     * screenshots (clean areas, not text/anti-aliased edges) found two
-     * distinct surfaces -- the page body is a warm near-black (#171513,
-     * HSL 30 9.5% 8.2%), and only the card/detail-panel surface is a
-     * genuine brown (#362019, HSL 14.5 36.7% 15.5%). Before this change
-     * --background and --card were identical (222.2 84% 4.9%), so cards
-     * had no visible boundary against the page at all; giving them Claude
-     * Duet's real two-layer split is also what makes cards read as
-     * distinct surfaces here for the first time, not just a palette swap.
-     * --popover follows --card (same floating-surface treatment).
-     * --secondary/--muted/--accent/--border/--input were deliberately left
-     * on the original cool navy-gray rather than ported too: Claude Duet
-     * has no direct equivalent for several of them, badge.tsx's "backlog
-     * isn't slate" contrast reasoning depends on --secondary's exact
-     * value, and re-verifying the whole token set against this warm
-     * background in one pass risked exactly the kind of unscoped redesign
-     * this app has been trying to avoid tonight. If the cool-gray
-     * borders/inputs read as mismatched against the new warm
-     * background/card, that's the next thing to re-pick, not a reason to
-     * have skipped shipping this part first.
+     * Every surface token below is a literal pixel sample from Claude
+     * Duet's own screenshots (Nicole's previous tracker), not a named
+     * Tailwind color or an approximation -- re-done 2026-12-04 after two
+     * earlier passes (named-color re-hues, then a first brown-theme pass
+     * that ported --background/--card but deliberately left
+     * --secondary/--muted/--accent/--border/--input alone) both still
+     * read as "not even remotely the same" once she compared them side by
+     * side with the real thing. Three distinct real surfaces were found
+     * by sampling clean areas (not text/icon edges):
+     *
+     *   page body              #171513  HSL 30   9.5% 8.2%   --background
+     *   card / detail-panel    #362019  HSL 14.5 36.7% 15.5%  --card/--popover
+     *   pill / chip surface    #37332f  HSL 30   7.8% 20%     --secondary/
+     *                                                         --muted/--accent/
+     *                                                         --border/--input
+     *
+     * The third is new in this pass: it's the neutral background Claude
+     * Duet's own legend pills use (see badge.tsx -- a status's color is a
+     * small solid dot, not the pill's own background), sampled directly
+     * from the same legend crop as badge.tsx's dot colors. Before this it
+     * was the original cool navy-gray carried over from this app's very
+     * first theme, kept on the (now outdated) reasoning that badge.tsx's
+     * backlog/slate contrast math depended on its exact value -- that
+     * dependency is gone along with the pastel-pill-background approach
+     * it was protecting.
      */
     --background: 30 9.5% 8.2%;
     --foreground: 210 40% 98%;
@@ -61,16 +62,16 @@
     --popover-foreground: 210 40% 98%;
     --primary: 210 40% 98%;
     --primary-foreground: 222.2 47.4% 11.2%;
-    --secondary: 217.2 32.6% 17.5%;
+    --secondary: 30 7.8% 20%;
     --secondary-foreground: 210 40% 98%;
-    --muted: 217.2 32.6% 17.5%;
+    --muted: 30 7.8% 20%;
     --muted-foreground: 215 20.2% 65.1%;
-    --accent: 217.2 32.6% 17.5%;
+    --accent: 30 7.8% 20%;
     --accent-foreground: 210 40% 98%;
     --destructive: 0 62.8% 30.6%;
     --destructive-foreground: 210 40% 98%;
-    --border: 217.2 32.6% 17.5%;
-    --input: 217.2 32.6% 17.5%;
+    --border: 30 7.8% 20%;
+    --input: 30 7.8% 20%;
     --ring: 212.7 26.8% 83.9%;
   }
 }

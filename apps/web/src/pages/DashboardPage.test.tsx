@@ -211,11 +211,20 @@ describe("DashboardPage", () => {
     const badges = screen.getAllByTestId("status-badge");
     expect(badges).toHaveLength(9);
 
-    // Each status (including "no status yet") gets its own class set --
-    // the "visually distinguished by status category" acceptance criterion,
-    // now covering all eight statuses plus the no-status case.
-    const classNames = badges.map((badge) => badge.className);
-    expect(new Set(classNames).size).toBe(classNames.length);
+    // Each status (including "no status yet") is visually distinguished --
+    // the "visually distinguished by status category" acceptance criterion.
+    // As of 2026-12-04, that distinction lives in a small leading dot
+    // (badge.tsx's STATUS_DOT_CLASS), not in the pill's own className --
+    // every status badge now renders the identical neutral pill (matching
+    // Claude Duet's own legend structure), so asserting on `badge.className`
+    // here would fail for the right reason (it's deliberately the same for
+    // all nine) rather than catching a real regression. "No status yet"
+    // renders no dot at all, which is itself distinct from every real
+    // status (all of which do), hence the `?? "no-dot"` fallback.
+    const dotClasses = badges.map(
+      (badge) => badge.querySelector('[data-testid="status-dot"]')?.className ?? "no-dot",
+    );
+    expect(new Set(dotClasses).size).toBe(dotClasses.length);
 
     expect(screen.getByText("Acme")).toBeInTheDocument();
     expect(screen.getByText("Backlog")).toBeInTheDocument();

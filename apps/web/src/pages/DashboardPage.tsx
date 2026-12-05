@@ -359,9 +359,9 @@ export default function DashboardPage() {
  * Replaces the old grid-of-cards ApplicationCard (ticket 00bd656).
  *
  * Backlog applications get a visible accent (a solid left border in the
- * same lime used for the "Backlog" badge, plus a faint tinted
- * background) in addition to being sorted first by the caller -- "stuck
- * waiting on Nicole specifically" gets both position AND styling
+ * same #caa569 used for the "Backlog" dot in badge.tsx, plus a faint
+ * tinted background) in addition to being sorted first by the caller --
+ * "stuck waiting on Nicole specifically" gets both position AND styling
  * priority, not just one or the other.
  */
 function ApplicationRow({ application }: { application: ApplicationResponse }) {
@@ -389,7 +389,7 @@ function ApplicationRow({ application }: { application: ApplicationResponse }) {
       data-status={status ?? "none"}
       className={cn(
         "flex items-center justify-between gap-3 rounded-md border-l-4 py-2 pl-3 pr-2",
-        isBacklog ? "border-l-lime-500 bg-lime-500/5" : "border-l-transparent",
+        isBacklog ? "border-l-[#caa569] bg-[#caa569]/5" : "border-l-transparent",
       )}
     >
       <div className="flex min-w-0 items-baseline gap-2">
