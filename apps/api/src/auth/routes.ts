@@ -10,9 +10,11 @@ import {
   findGoogleConnection,
   findOrCreateUserByEmail,
   findPendingResumeByCorrelationTokenHash,
+  findSearchPreferences,
   linkResumeToUser,
   readGoogleTokens,
   upsertGoogleOAuthToken,
+  userHasResume,
 } from "../db/queries.js";
 import {
   GMAIL_READONLY_SCOPE,
@@ -40,6 +42,7 @@ import {
   OAUTH_VERIFIER_COOKIE_NAME,
   type SignInErrorReason,
   buildDashboardUrl,
+  buildPreferencesUrl,
   buildSignInErrorUrl,
   oauthTransactionCookieOptions,
 } from "./config.js";
@@ -381,12 +384,19 @@ export function registerAuthRoutes(app: FastifyInstance): void {
     const scopes = grantedScopes(tokens.scope);
     const gmailGranted = scopes.includes(GMAIL_READONLY_SCOPE);
 
+    // Set as the very first thing inside the try block below, so that
+    // reaching the code AFTER that try/catch (which only happens when the
+    // try did not throw) guarantees this is assigned -- see the non-null
+    // assertion on it below for why that's sound.
+    let signedInUserId: string | undefined;
+
     try {
       // 6. The account. findOrCreateUserByEmail is reused exactly as the
       // magic-link flow used it -- Google's VERIFIED email claim slots into
       // the same place the emailed address did, and normalisation lives in
       // that one function.
       const user = await findOrCreateUserByEmail(identity.email);
+      signedInUserId = user.id;
 
       // 7. The grant. Tokens are encrypted inside this call; no plaintext
       // token is ever handed to the database layer as a storable value.
@@ -457,8 +467,49 @@ export function registerAuthRoutes(app: FastifyInstance): void {
       return fail("sign_in_failed");
     }
 
+    // Non-null assertion is sound: the try block above sets this as its
+    // very first statement, and reaching this line means that try did not
+    // throw (every throwing path returns from inside the catch above).
+    const userId = signedInUserId as string;
+
+    // 9. Where to land (ticket b2c6b89). findSearchPreferences(userId)
+    // returns null specifically when no search_preferences row has ever
+    // been written for this user (see that function's own doc comment) --
+    // a fresh sign-in with no saved preferences yet goes to /preferences
+    // instead of straight to a dashboard with nothing configured. This
+    // mirrors the same check apps/web's SplashPage runs on mount via
+    // GET /auth/session for a user who navigates to "/" after already
+    // being signed in.
+    //
+    // DELIBERATELY ITS OWN try/catch, separate from the storage one above
+    // (adversarial review finding on this ticket): by this point the
+    // session cookie has already been set and the Google grant already
+    // stored successfully. Folding this lookup into the storage try would
+    // mean a transient DB hiccup on THIS query alone -- after everything
+    // that actually matters already succeeded -- triggers abandonGrant()
+    // (revoking the just-stored grant) and redirects to an error page,
+    // while the already-set session cookie still goes out on that same
+    // response. The user would land signed in, with Gmail access just
+    // revoked out from under them, and no explanation on screen (worse
+    // still with SplashPage's own mount-time redirect, ticket b2c6b89:
+    // landing on "/?error=sign_in_failed" with a valid session and a
+    // linked resume immediately bounces onward before the error banner is
+    // ever seen). A failure here is a lookup failure, not a sign-in
+    // failure, and it falls back to the dashboard -- which already runs
+    // its own access checks on every load -- rather than undoing anything.
+    let landingUrl = buildDashboardUrl();
+    try {
+      const preferences = await findSearchPreferences(userId);
+      landingUrl = preferences === null ? buildPreferencesUrl() : buildDashboardUrl();
+    } catch (err) {
+      request.log.error(
+        { err: { type: (err as Error).name, message: (err as Error).message }, userId },
+        "could not check saved search preferences after an otherwise-successful Google sign-in -- defaulting to the dashboard",
+      );
+    }
+
     // 302, not 303: the inbound request is a GET already.
-    return reply.redirect(buildDashboardUrl(), 302);
+    return reply.redirect(landingUrl, 302);
   });
 
   /**
@@ -473,12 +524,29 @@ export function registerAuthRoutes(app: FastifyInstance): void {
    * signed in": with Google-only sign-in, a session whose grant no longer
    * includes gmail.readonly is signed in but cannot do the one thing this
    * app is for.
+   *
+   * `hasResume` and `preferencesConfigured` (ticket b2c6b89) exist so
+   * apps/web's SplashPage can run the exact same landing-page decision
+   * tree as the OAuth callback (see that route above) for a signed-in user
+   * who navigates to "/" directly instead of just finishing sign-in --
+   * both places have to agree, so both are driven off the same two
+   * queries. `hasResume` reuses userHasResume, the same check
+   * requireResume runs on every gated request (src/resumes/routes.ts).
+   * `preferencesConfigured` is `findSearchPreferences(userId) !== null`,
+   * NOT a check of that row's field contents -- see that query's own doc
+   * comment for why "never saved" and "saved all-empty" are deliberately
+   * different things at this layer, unlike at GET /preferences' route
+   * layer.
    */
   app.get("/auth/session", { preHandler: requireSession }, async (request) => {
     // Non-null assertion is sound: requireSession either set authUser or
     // already replied 401, in which case this handler never runs.
     const user = request.authUser as NonNullable<typeof request.authUser>;
-    const connection = await findGoogleConnection(user.id);
+    const [connection, hasResume, preferences] = await Promise.all([
+      findGoogleConnection(user.id),
+      userHasResume(user.id),
+      findSearchPreferences(user.id),
+    ]);
 
     return {
       user: { id: user.id, email: user.email },
@@ -490,6 +558,8 @@ export function registerAuthRoutes(app: FastifyInstance): void {
         readonlyGranted:
           connection !== null && grantedScopes(connection.scope).includes(GMAIL_READONLY_SCOPE),
       },
+      hasResume,
+      preferencesConfigured: preferences !== null,
     };
   });
 

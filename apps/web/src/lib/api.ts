@@ -176,18 +176,38 @@ export interface SessionGmail {
   readonlyGranted: boolean;
 }
 
-export type GetSessionResult =
-  | { ok: true; data: { user: SessionUser; gmail?: SessionGmail } }
-  | { ok: false; status: number };
+/** The shape GET /auth/session's 200 body actually has (see apps/api/src/auth/routes.ts). */
+export interface SessionData {
+  user: SessionUser;
+  gmail?: SessionGmail;
+  /**
+   * Whether this user has any resume linked yet (apps/api's
+   * userHasResume). Added for ticket b2c6b89 so SplashPage can run the
+   * same onboarding decision tree as the Google OAuth callback for a
+   * signed-in user who lands on "/" directly.
+   */
+  hasResume?: boolean;
+  /**
+   * Whether this user has EVER saved a search_preferences row --
+   * apps/api's `findSearchPreferences(userId) !== null`, which is
+   * deliberately not the same thing as "has non-empty preferences" (see
+   * that query's own doc comment). Also added for ticket b2c6b89.
+   */
+  preferencesConfigured?: boolean;
+}
+
+export type GetSessionResult = { ok: true; data: SessionData } | { ok: false; status: number };
 
 /**
  * Fetches the signed-in user's own identity from GET /auth/session --
- * `{ user: { id, email }, gmail: { connected, readonlyGranted } }` on
- * success (see apps/api/src/auth/routes.ts).
- * Used by DashboardPage purely to derive a display name for the greeting;
- * it is NOT this app's auth gate (see the module comment on
+ * `{ user: { id, email }, gmail: { connected, readonlyGranted }, hasResume,
+ * preferencesConfigured }` on success (see apps/api/src/auth/routes.ts).
+ * Used by DashboardPage purely to derive a display name for the greeting
+ * (it is NOT this app's auth gate -- see the module comment on
  * DashboardPage.tsx for why GET /applications' own 401 already serves that
- * role, and why adding this call doesn't change that).
+ * role) and by SplashPage to decide whether a signed-in visitor should be
+ * sent on to "/dashboard" or "/preferences" instead of seeing onboarding
+ * again (ticket b2c6b89).
  *
  * Same never-rejects, discriminated-result contract as listApplications
  * above, for the same two reasons (fetch itself can reject; a 200 can still
@@ -207,7 +227,7 @@ export async function getSession(): Promise<GetSessionResult> {
   }
 
   try {
-    const data = (await response.json()) as { user: SessionUser; gmail?: SessionGmail };
+    const data = (await response.json()) as SessionData;
     return { ok: true, data };
   } catch {
     return { ok: false, status: 0 };
