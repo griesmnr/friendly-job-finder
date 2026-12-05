@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { createEvent, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App.tsx";
 
@@ -86,6 +86,63 @@ describe("App", () => {
     // of any act() wrapper and print a (harmless but noisy) React warning.
     await waitFor(() => {
       expect(screen.getByText(/here to help you find a job/i)).toBeInTheDocument();
+    });
+  });
+
+  it("prevents the browser's default navigation for a drag/drop that lands outside the resume drop zone (ticket fde660e)", async () => {
+    // 647e650 gave the resume drop zone its own real onDrop/onDragOver
+    // handling, but a drag that's released just outside that zone's
+    // bounds -- easy to do, since the zone is a modest-sized card, not
+    // the whole viewport -- used to fall through to the browser's
+    // default behavior of navigating the whole SPA away to the raw
+    // dropped file. App's page-level listener (added for this ticket)
+    // must catch that near-miss regardless of what's rendered under it.
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/here to help you find a job/i)).toBeInTheDocument();
+    });
+
+    // The page's heading: nowhere near the resume drop zone rendered
+    // further down the same page.
+    const heading = screen.getByText(/here to help you find a job/i);
+    const file = new File(["resume bytes"], "resume.pdf", { type: "application/pdf" });
+
+    const dragOverEvent = createEvent.dragOver(heading, { dataTransfer: { files: [file] } });
+    fireEvent(heading, dragOverEvent);
+    expect(dragOverEvent.defaultPrevented).toBe(true);
+
+    const dropEvent = createEvent.drop(heading, { dataTransfer: { files: [file] } });
+    fireEvent(heading, dropEvent);
+    expect(dropEvent.defaultPrevented).toBe(true);
+
+    // The resume-upload flow (SplashPage's handleFile) must never have
+    // been reached: nothing on the page reflects the dropped file or an
+    // in-progress/complete upload.
+    expect(screen.queryByText("resume.pdf")).not.toBeInTheDocument();
+    expect(screen.queryByText("Uploading...")).not.toBeInTheDocument();
+    expect(screen.queryByText(/is in\.$/)).not.toBeInTheDocument();
+
+    // Still on "/" -- no SPA-level or real navigation happened either.
+    expect(window.location.pathname).toBe("/");
+  });
+
+  it("still lets the designated resume drop zone handle its own drop, unaffected by the page-level guard", async () => {
+    // Guards against the page-level listener in App.tsx swallowing the
+    // drop before SplashPage's own zone-specific handler (from 647e650)
+    // gets to run it -- native "drop" listeners on window fire during the
+    // bubble phase, AFTER the zone's own React onDrop handler, so this
+    // should already hold; this test pins that down against regression.
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 200 })));
+    render(<App />);
+
+    const dropzone = await waitFor(() => screen.getByTestId("resume-upload-dropzone"));
+    const file = new File(["resume bytes"], "resume.pdf", { type: "application/pdf" });
+
+    fireEvent.drop(dropzone, { dataTransfer: { files: [file] } });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("resume-upload-status").textContent).not.toBe("");
     });
   });
 
