@@ -569,6 +569,230 @@ describe("GET /auth/google -- the resume gate itself (ticket 95e99a7)", () => {
   });
 });
 
+/**
+ * Ticket 8749d39: GET /auth/google is also the route 3f76583's "Reconnect
+ * Gmail" / "Grant Gmail access" links point at, for a user who disconnected
+ * or who signed in without granting the Gmail scope. Before this ticket,
+ * those links were a dead end -- the already-signed-in user they are shown
+ * to has no resume correlation cookie (it was consumed and cleared at their
+ * original sign-in), so they always failed the 95e99a7 resume gate above
+ * and bounced back to the dashboard with no way to actually reach Google.
+ */
+describe("GET /auth/google -- already-signed-in reconnect/re-grant (ticket 8749d39)", () => {
+  async function signedInSessionCookie(): Promise<string> {
+    const user = await createUser("already-signed-in@example.com");
+    const sessionToken = randomBytes(32).toString("base64url");
+    await createSession({
+      userId: user.id,
+      tokenHash: hashToken(sessionToken),
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    return sessionToken;
+  }
+
+  it("lets an already-signed-in user through with NO resume correlation cookie at all, straight to Google's authorization redirect", async () => {
+    configureGoogle();
+    const app = buildApp({ logger: false });
+    const sessionToken = await signedInSessionCookie();
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/auth/google",
+      // No RESUME_TOKEN_COOKIE_NAME cookie whatsoever -- the exact
+      // situation a real reconnect/re-grant click arrives in, since the
+      // resume cookie was already consumed at this user's original sign-in.
+      cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+    });
+
+    expect(response.statusCode, response.body).toBe(302);
+    const location = new URL(String(response.headers.location));
+    expect(`${location.origin}${location.pathname}`).toBe(GOOGLE_AUTH_ENDPOINT);
+    // Never the resume-gate's error redirect.
+    expect(String(response.headers.location)).not.toContain("error=resume_required");
+  });
+
+  it("still applies the full, unchanged resume_required gate to a genuinely new, not-yet-signed-in visitor (no session, no linked resume)", async () => {
+    configureGoogle();
+    const app = buildApp({ logger: false });
+
+    // No session cookie, no resume cookie -- a brand-new visitor who has
+    // never uploaded anything and never signed in. This must behave
+    // identically to the pre-ticket, 95e99a7-only behaviour.
+    const response = await app.inject({ method: "GET", url: "/auth/google" });
+
+    expect(response.statusCode).toBe(302);
+    expect(response.headers.location).toBe("http://localhost:5173/?error=resume_required");
+    expect(String(response.headers.location)).not.toContain(GOOGLE_AUTH_ENDPOINT);
+  });
+
+  it("does NOT treat a garbage/unknown session cookie as signed-in -- it still falls through to the resume gate", async () => {
+    configureGoogle();
+    const app = buildApp({ logger: false });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/auth/google",
+      cookies: { [SESSION_COOKIE_NAME]: "not-a-real-session-token" },
+    });
+
+    expect(response.statusCode).toBe(302);
+    expect(response.headers.location).toBe("http://localhost:5173/?error=resume_required");
+  });
+
+  it("does NOT treat a real but EXPIRED session as signed-in -- it still falls through to the resume gate", async () => {
+    // Distinct from the garbage-cookie test above: this is a genuine
+    // `sessions` row, for a real user, with a real token hash that matches
+    // -- the ONLY thing wrong with it is `expires_at` being in the past.
+    // findSessionUser's query filters on `expires_at > now()`, so this must
+    // be refused exactly like no session at all, not treated as valid just
+    // because the row and hash both exist.
+    configureGoogle();
+    const app = buildApp({ logger: false });
+    const user = await createUser("expired-session@example.com");
+    const sessionToken = randomBytes(32).toString("base64url");
+    await createSession({
+      userId: user.id,
+      tokenHash: hashToken(sessionToken),
+      expiresAt: new Date(Date.now() - 60_000),
+    });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/auth/google",
+      cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+    });
+
+    expect(response.statusCode).toBe(302);
+    expect(response.headers.location).toBe("http://localhost:5173/?error=resume_required");
+    expect(String(response.headers.location)).not.toContain(GOOGLE_AUTH_ENDPOINT);
+  });
+
+  it("re-requests prompt=consent for an already-signed-in user too, so re-granting a previously-declined scope actually re-shows Google's consent screen instead of silently skipping it", async () => {
+    configureGoogle();
+    const app = buildApp({ logger: false });
+    const sessionToken = await signedInSessionCookie();
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/auth/google",
+      cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+    });
+
+    expect(response.statusCode, response.body).toBe(302);
+    const location = new URL(String(response.headers.location));
+    // Google only re-shows the consent screen (letting a previously
+    // declined scope actually be re-granted) when prompt=consent is
+    // present; omitting it lets Google silently reuse the prior grant
+    // instead. apps/api/src/integrations/google/oauth.ts's
+    // buildAuthorizationUrl sets this unconditionally -- asserted here
+    // against the actual URL this route produces for this exact scenario,
+    // not just against buildAuthorizationUrl in isolation (see
+    // test/google-oauth.test.ts for that unit-level coverage).
+    expect(location.searchParams.get("prompt")).toBe("consent");
+    expect(location.searchParams.get("scope")).toBe(ALL_SCOPES_GRANTED);
+  });
+
+  it("an already-signed-in user's session cookie wins even when a resume cookie is ALSO present and would itself be valid", async () => {
+    // Belt-and-suspenders: proves the session check is checked first and
+    // short-circuits, rather than merely "no resume cookie happens to also
+    // work" by some other accident of the control flow.
+    configureGoogle();
+    const app = buildApp({ logger: false });
+    const sessionToken = await signedInSessionCookie();
+    const resumeToken = await uploadTestResume(app);
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/auth/google",
+      cookies: {
+        [SESSION_COOKIE_NAME]: sessionToken,
+        [RESUME_TOKEN_COOKIE_NAME]: resumeToken,
+      },
+    });
+
+    expect(response.statusCode, response.body).toBe(302);
+    const location = new URL(String(response.headers.location));
+    expect(`${location.origin}${location.pathname}`).toBe(GOOGLE_AUTH_ENDPOINT);
+  });
+
+  it("refuses to create a new, resume-less account when an already-signed-in user's callback resolves to a DIFFERENT, never-before-seen Google account (review round 1: wrong-account reconnect click)", async () => {
+    // The concrete scenario the reviewer reproduced: Alice is signed in,
+    // clicks "Reconnect Gmail", and on Google's own account-chooser screen
+    // picks a DIFFERENT Google account (not a crafted request -- an
+    // entirely ordinary click). That account has never signed into this
+    // app before and Alice's attempt carries no resume cookie (hers was
+    // consumed at her original sign-in). Before this fix, the callback's
+    // plain find-or-CREATE happily minted a brand-new, resume-less account
+    // for the other address and signed Alice into it -- breaking 95e99a7's
+    // "no account without a resume" invariant and leaving Alice's own
+    // Gmail still disconnected. This must now be refused the same way a
+    // genuinely new, no-resume visitor is refused.
+    configureGoogle();
+    const stub = stubGoogle({
+      token: () =>
+        new Response(
+          tokenResponseBody({
+            id_token: makeIdToken({
+              email: "someone-else@example.com",
+              sub: "100000000000000099999",
+            }),
+          }),
+        ),
+    });
+    const app = buildApp({ logger: false });
+    const sessionToken = await signedInSessionCookie();
+
+    // Alice starts a reconnect attempt: signed in, no resume cookie.
+    const start = await app.inject({
+      method: "GET",
+      url: "/auth/google",
+      cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+    });
+    expect(start.statusCode, start.body).toBe(302);
+    const state = cookieValue(start.headers, OAUTH_STATE_COOKIE_NAME);
+    const verifier = cookieValue(start.headers, OAUTH_VERIFIER_COOKIE_NAME);
+    if (state === undefined || verifier === undefined) {
+      throw new Error(`sign-in did not set both cookies: ${setCookieHeader(start.headers)}`);
+    }
+
+    const usersBefore = (await pool.query("SELECT id FROM users")).rows;
+    expect(usersBefore).toHaveLength(1); // just Alice
+
+    // Google sends the browser back having authenticated the OTHER
+    // account -- Alice's own session cookie rides along too, same as a
+    // real browser, but carries no resume cookie.
+    const callbackResponse = await completeCallback(
+      app,
+      {
+        state,
+        verifier,
+        cookies: {
+          [OAUTH_STATE_COOKIE_NAME]: state,
+          [OAUTH_VERIFIER_COOKIE_NAME]: verifier,
+          [SESSION_COOKIE_NAME]: sessionToken,
+        },
+        authorizationUrl: String(start.headers.location),
+      },
+      {},
+    );
+
+    expect(callbackResponse.headers.location).toBe("http://localhost:5173/?error=resume_required");
+    // No new account for the other address -- and no third account either.
+    expect(await findUserByEmail("someone-else@example.com")).toBeNull();
+    expect((await pool.query("SELECT id FROM users")).rows).toHaveLength(1);
+    expect(await tokenRows()).toHaveLength(0);
+    // Alice's own session is untouched -- NOT silently replaced with a
+    // session for the other account.
+    expect(setCookieHeader(callbackResponse.headers) ?? "").not.toContain(
+      `${SESSION_COOKIE_NAME}=`,
+    );
+    // The grant that WAS obtained for the other account is handed back,
+    // not left live and unrecorded.
+    expect(stub.revokeCalls).toHaveLength(1);
+    expect(stub.revokeCalls[0].get("token")).toBe("1//test-refresh-token-value");
+  });
+});
+
 describe("GET /auth/google/callback", () => {
   it("creates a brand-new user from Google's verified email and signs them in", async () => {
     configureGoogle();

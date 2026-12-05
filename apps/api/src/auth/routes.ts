@@ -11,6 +11,8 @@ import {
   findOrCreateUserByEmail,
   findPendingResumeByCorrelationTokenHash,
   findSearchPreferences,
+  findSessionUser,
+  findUserByEmail,
   linkPendingResumeToUser,
   readGoogleTokens,
   upsertGoogleOAuthToken,
@@ -41,6 +43,7 @@ import { RESUME_TOKEN_COOKIE_NAME } from "../resumes/config.js";
 import {
   OAUTH_STATE_COOKIE_NAME,
   OAUTH_VERIFIER_COOKIE_NAME,
+  SESSION_COOKIE_NAME,
   type SignInErrorReason,
   buildDashboardUrl,
   buildPreferencesUrl,
@@ -117,6 +120,27 @@ function resolveSignInConfig(): GoogleOAuthConfig {
 }
 
 /**
+ * Ticket 8749d39: does this request carry a session cookie for a user who
+ * is actually, currently signed in?
+ *
+ * Deliberately NOT `requireSession` (./session.ts) -- that hook answers a
+ * missing/invalid session with a 401 and stops the request, which is
+ * exactly wrong here: GET /auth/google must accept EITHER a signed-in
+ * session (this check) OR a brand-new visitor with no session at all (the
+ * resume-cookie gate below). Looked up the same way requireSession does --
+ * cookie present, hashed, matched against a live, unexpired `sessions` row
+ * -- just without the "else 401" behaviour bolted on.
+ */
+async function hasValidSession(request: FastifyRequest): Promise<boolean> {
+  const token = request.cookies[SESSION_COOKIE_NAME];
+  if (token === undefined || token === "") {
+    return false;
+  }
+  const user = await findSessionUser(hashToken(token));
+  return user !== null;
+}
+
+/**
  * Maps a configuration failure to a 500 that names the variable to set.
  *
  * 500, not 400: the request is fine, the server is not configured. The
@@ -175,6 +199,21 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
    * client calls the resume endpoint and then simply enables a link that
    * points here; whether this route accepts the resulting request is
    * decided here, every time, regardless of what the client believed.
+   *
+   * EXCEPTION (ticket 8749d39): the resume gate above only makes sense for
+   * a brand-new, not-yet-signed-in visitor going through the pre-auth
+   * resume-upload-then-link flow. An ALREADY-signed-in user hitting this
+   * same route -- via 3f76583's "Reconnect Gmail" / "Grant Gmail access"
+   * links, shown when a connection was disconnected or Gmail's scope was
+   * declined -- is doing a RE-auth of an existing account, not a sign-up:
+   * their resume was already linked at their original sign-in, so they
+   * would always fail the resume check and bounce in a loop (see that
+   * ticket for the concrete failure). A valid session cookie is checked
+   * FIRST, before the resume cookie is even looked at, and short-circuits
+   * straight to Google if present -- no resume-cookie requirement at all
+   * for this case. A missing/invalid/expired session cookie falls straight
+   * through to the unchanged resume-gate logic below, exactly as before
+   * this ticket.
    */
   app.get(GOOGLE_SIGN_IN_PATH, async (request, reply) => {
     let config: GoogleOAuthConfig;
@@ -187,19 +226,24 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
       throw err;
     }
 
-    const resumeToken = request.cookies[RESUME_TOKEN_COOKIE_NAME];
-    if (resumeToken === undefined || resumeToken === "") {
-      request.log.warn("sign-in was requested with no resume correlation cookie");
-      return reply.redirect(buildSignInErrorUrl("resume_required"), 302);
-    }
-    const pendingResume = await findPendingResumeByCorrelationTokenHash(hashToken(resumeToken));
-    if (pendingResume === null) {
-      // The cookie is present but matches no row -- garbage, forged, or a
-      // token from a resume the OAuth cookie's own TTL outlived. Same
-      // outcome as "no cookie at all": the browser has no resume this app
-      // can find.
-      request.log.warn("sign-in was requested with a resume correlation cookie matching no upload");
-      return reply.redirect(buildSignInErrorUrl("resume_required"), 302);
+    const alreadySignedIn = await hasValidSession(request);
+    if (!alreadySignedIn) {
+      const resumeToken = request.cookies[RESUME_TOKEN_COOKIE_NAME];
+      if (resumeToken === undefined || resumeToken === "") {
+        request.log.warn("sign-in was requested with no resume correlation cookie");
+        return reply.redirect(buildSignInErrorUrl("resume_required"), 302);
+      }
+      const pendingResume = await findPendingResumeByCorrelationTokenHash(hashToken(resumeToken));
+      if (pendingResume === null) {
+        // The cookie is present but matches no row -- garbage, forged, or a
+        // token from a resume the OAuth cookie's own TTL outlived. Same
+        // outcome as "no cookie at all": the browser has no resume this app
+        // can find.
+        request.log.warn(
+          "sign-in was requested with a resume correlation cookie matching no upload",
+        );
+        return reply.redirect(buildSignInErrorUrl("resume_required"), 302);
+      }
     }
 
     const state = createStateValue();
@@ -401,7 +445,48 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
       // magic-link flow used it -- Google's VERIFIED email claim slots into
       // the same place the emailed address did, and normalisation lives in
       // that one function.
-      const user = await findOrCreateUserByEmail(identity.email);
+      //
+      // Ticket 8749d39 (review round 1): find-or-CREATE is only safe to run
+      // unconditionally when the only way to reach this callback at all was
+      // GET /auth/google's resume gate (95e99a7) -- which guaranteed that
+      // ANY brand-new account created here had a pending resume waiting to
+      // be linked a few lines down. That stopped being true the moment this
+      // ticket let an already-signed-in session skip that gate: a signed-in
+      // user who picks a DIFFERENT Google account on the consent screen
+      // (an ordinary misclick, not a crafted request) now reaches this
+      // exact line with a verified identity for an email this app has never
+      // seen and no resume cookie to go with it. find-or-create would
+      // happily create a fresh, resume-less account for that other address
+      // and sign the original user into it instead of themselves -- the
+      // very "no account without a resume" invariant 95e99a7 exists to
+      // guarantee, defeated through a normal UI click.
+      //
+      // So: look up by email first, WITHOUT creating. An existing account
+      // (the ordinary returning-user and reconnect/re-grant cases, exactly
+      // what this ticket is for) is used as-is, no resume involved. Only
+      // when no account exists yet is a resume checked for -- the same
+      // "matches a pending, unlinked upload" check GET /auth/google itself
+      // runs -- and a new account is created ONLY if that check passes.
+      // Anything else (no account, no resume) is refused here exactly like
+      // a genuinely new, no-resume visitor already is, rather than handed a
+      // new account.
+      const existingUser = await findUserByEmail(identity.email);
+      if (existingUser === null) {
+        const resumeToken = request.cookies[RESUME_TOKEN_COOKIE_NAME];
+        const pendingResume =
+          resumeToken !== undefined && resumeToken !== ""
+            ? await findPendingResumeByCorrelationTokenHash(hashToken(resumeToken))
+            : null;
+        if (pendingResume === null) {
+          request.log.warn(
+            { email: identity.email },
+            "Google callback resolved to an email with no existing account and no resume linked for this attempt -- refusing to create a new account",
+          );
+          await abandonGrant("no_account_no_resume");
+          return fail("resume_required");
+        }
+      }
+      const user = existingUser ?? (await findOrCreateUserByEmail(identity.email));
       signedInUserId = user.id;
 
       // 7. The grant. Tokens are encrypted inside this call; no plaintext

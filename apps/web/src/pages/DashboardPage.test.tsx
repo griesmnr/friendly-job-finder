@@ -798,6 +798,221 @@ describe("DashboardPage", () => {
     });
   });
 
+  describe("Gmail connection status and disconnect (ticket 3f76583)", () => {
+    function stubFetchWithGmail(gmail: { connected: boolean; readonlyGranted: boolean }) {
+      const applicationsBody: ListApplicationsResponse = {
+        applications: [],
+        pagination: { limit: 20, offset: 0, total: 0 },
+      };
+      return vi.fn().mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/auth/session")) {
+          return Promise.resolve(
+            jsonResponse({ user: { id: "u1", email: "nicole@griesmeyer.org" }, gmail }),
+          );
+        }
+        if (url.includes("/auth/google/disconnect") && init?.method === "POST") {
+          return Promise.resolve(jsonResponse({ status: "disconnected", revokedAtGoogle: true }));
+        }
+        return Promise.resolve(jsonResponse(applicationsBody));
+      });
+    }
+
+    it("shows a connected state with a working Disconnect control when Gmail is fully connected", async () => {
+      vi.stubGlobal("fetch", stubFetchWithGmail({ connected: true, readonlyGranted: true }));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("gmail-connected")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("gmail-disconnect-button")).toBeInTheDocument();
+    });
+
+    it("invites a user who withheld Gmail access during consent (readonlyGranted: false) to grant it, not nothing", async () => {
+      vi.stubGlobal("fetch", stubFetchWithGmail({ connected: true, readonlyGranted: false }));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("gmail-readonly-missing")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("gmail-grant-link")).toHaveAttribute("href", "/api/auth/google");
+      // Must not claim tracking is active when read access was withheld.
+      expect(screen.queryByTestId("gmail-connected")).not.toBeInTheDocument();
+    });
+
+    it("invites reconnect when Gmail is not connected at all", async () => {
+      vi.stubGlobal("fetch", stubFetchWithGmail({ connected: false, readonlyGranted: false }));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("gmail-disconnected")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("gmail-reconnect-link")).toHaveAttribute(
+        "href",
+        "/api/auth/google",
+      );
+    });
+
+    it("clicking Disconnect calls POST /auth/google/disconnect and updates the dashboard to no longer claim tracking is active", async () => {
+      const fetchMock = stubFetchWithGmail({ connected: true, readonlyGranted: true });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("gmail-disconnect-button")).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByTestId("gmail-disconnect-button"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("gmail-disconnected")).toBeInTheDocument();
+      });
+
+      // The endpoint was actually called.
+      expect(
+        fetchMock.mock.calls.some((call) => {
+          const [input, init] = call as [RequestInfo | URL, RequestInit?];
+          const url = typeof input === "string" ? input : input.toString();
+          return url.includes("/auth/google/disconnect") && init?.method === "POST";
+        }),
+      ).toBe(true);
+
+      // No longer claims tracking is active.
+      expect(screen.queryByTestId("gmail-connected")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("gmail-disconnect-button")).not.toBeInTheDocument();
+    });
+
+    it("shows the honest revokedAtGoogle: false message after disconnecting, instead of a false clean-disconnect claim", async () => {
+      const applicationsBody: ListApplicationsResponse = {
+        applications: [],
+        pagination: { limit: 20, offset: 0, total: 0 },
+      };
+      const fetchMock = vi
+        .fn()
+        .mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/auth/session")) {
+            return Promise.resolve(
+              jsonResponse({
+                user: { id: "u1", email: "nicole@griesmeyer.org" },
+                gmail: { connected: true, readonlyGranted: true },
+              }),
+            );
+          }
+          if (url.includes("/auth/google/disconnect") && init?.method === "POST") {
+            // The honest partial-disconnect case: apps/api could not confirm
+            // Google revoked the grant.
+            return Promise.resolve(
+              jsonResponse({
+                status: "disconnected",
+                revokedAtGoogle: false,
+                message:
+                  "Gmail is disconnected here, but Google did not confirm the revocation. Remove this app's access at https://myaccount.google.com/permissions.",
+              }),
+            );
+          }
+          return Promise.resolve(jsonResponse(applicationsBody));
+        });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("gmail-disconnect-button")).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByTestId("gmail-disconnect-button"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("gmail-disconnect-incomplete")).toBeInTheDocument();
+      });
+
+      // Must not show the plain "disconnected cleanly" message or claim
+      // tracking is still active -- the honest message takes its place.
+      expect(screen.queryByTestId("gmail-disconnected")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("gmail-connected")).not.toBeInTheDocument();
+      const message = screen.getByTestId("gmail-disconnect-incomplete").textContent ?? "";
+      expect(message).toMatch(/myaccount\.google\.com\/permissions/);
+
+      // Still offers a way to finish the job themselves and to reconnect.
+      expect(screen.getByTestId("gmail-reconnect-link")).toHaveAttribute(
+        "href",
+        "/api/auth/google",
+      );
+    });
+
+    it("shows an error and does not falsely claim disconnection when the disconnect call fails", async () => {
+      const applicationsBody: ListApplicationsResponse = {
+        applications: [],
+        pagination: { limit: 20, offset: 0, total: 0 },
+      };
+      const fetchMock = vi
+        .fn()
+        .mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/auth/session")) {
+            return Promise.resolve(
+              jsonResponse({
+                user: { id: "u1", email: "nicole@griesmeyer.org" },
+                gmail: { connected: true, readonlyGranted: true },
+              }),
+            );
+          }
+          if (url.includes("/auth/google/disconnect") && init?.method === "POST") {
+            return Promise.resolve(new Response(null, { status: 500 }));
+          }
+          return Promise.resolve(jsonResponse(applicationsBody));
+        });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("gmail-disconnect-button")).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByTestId("gmail-disconnect-button"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("gmail-disconnect-error")).toBeInTheDocument();
+      });
+
+      // Still claims connected -- the call failed, nothing actually changed.
+      expect(screen.getByTestId("gmail-connected")).toBeInTheDocument();
+      expect(screen.queryByTestId("gmail-disconnected")).not.toBeInTheDocument();
+    });
+
+    it("renders nothing for Gmail status when GET /auth/session fails, without erroring the page", async () => {
+      const applicationsBody: ListApplicationsResponse = {
+        applications: [],
+        pagination: { limit: 20, offset: 0, total: 0 },
+      };
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/auth/session")) {
+            return Promise.resolve(new Response(null, { status: 401 }));
+          }
+          return Promise.resolve(jsonResponse(applicationsBody));
+        }),
+      );
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("dashboard-greeting")).toBeInTheDocument();
+      });
+
+      expect(screen.queryByTestId("gmail-status")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("dashboard-error")).not.toBeInTheDocument();
+    });
+  });
+
   describe("backlog prioritization", () => {
     it("renders backlog-status applications first, ahead of every other status, regardless of load order", async () => {
       const body: ListApplicationsResponse = {
