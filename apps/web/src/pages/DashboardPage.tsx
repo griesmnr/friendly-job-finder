@@ -7,6 +7,7 @@ import {
 import { motion } from "framer-motion";
 import { useEffect, useMemo, useState } from "react";
 
+import { GmailStatus } from "@/components/dashboard/GmailStatus";
 import {
   StatusFilterPills,
   type StatusFilterValue,
@@ -16,7 +17,7 @@ import { StatusSummary } from "@/components/dashboard/StatusSummary";
 import { Badge, type BadgeProps } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardTitle } from "@/components/ui/card";
-import { getSession, listApplications } from "@/lib/api";
+import { type SessionGmail, getSession, listApplications } from "@/lib/api";
 import { deriveDisplayName } from "@/lib/displayName";
 import { getTimeOfDayGreeting } from "@/lib/greeting";
 import { Link, navigate } from "@/lib/router";
@@ -53,23 +54,30 @@ const STATUS_META: Record<ApplicationStatus, { label: string; variant: BadgeProp
  * redirects.
  *
  * GET /auth/session is also fetched now, to read the signed-in user's email
- * for the greeting below, but deliberately in a SEPARATE effect rather than
- * alongside /applications in one Promise.all. Those are not the same
- * thing: Promise.all would keep its gating logic correct (still only
- * /applications' 401 redirects) but would still make /applications'
+ * for the greeting below (and, since ticket 3f76583, their `gmail` status
+ * for the GmailStatus control), but deliberately in a SEPARATE effect
+ * rather than alongside /applications in one Promise.all. Those are not
+ * the same thing: Promise.all would keep its gating logic correct (still
+ * only /applications' 401 redirects) but would still make /applications'
  * already-successful result wait on /auth/session before anything renders
  * -- a slow or hanging /auth/session would hold the whole page on
  * "Loading..." for no reason. Two independent effects mean /applications
  * drives `state` (loading/redirecting/error/loaded) entirely on its own
- * timing, and /auth/session only ever touches `displayName`, whenever it
- * happens to resolve -- even after the page has already rendered, even if
- * it never resolves at all.
+ * timing, and /auth/session only ever touches `displayName` and `gmail`,
+ * whenever it happens to resolve -- even after the page has already
+ * rendered, even if it never resolves at all (GmailStatus simply never
+ * appears in that case, same as the nameless greeting).
  */
 export default function DashboardPage() {
   const [state, setState] = useState<LoadState>("loading");
   const [applications, setApplications] = useState<ApplicationResponse[]>([]);
   const [pagination, setPagination] = useState<ApplicationsPagination | null>(null);
   const [displayName, setDisplayName] = useState<string | null>(null);
+  // Undefined until GET /auth/session resolves (or forever, if it never
+  // does -- see loadSessionDerivedState below) -- GmailStatus is only
+  // rendered once this is defined, same "absence just means don't show
+  // it yet" treatment as displayName.
+  const [gmail, setGmail] = useState<SessionGmail | undefined>(undefined);
   const [statusFilter, setStatusFilter] = useState<StatusFilterValue>("all");
   const [search, setSearch] = useState("");
 
@@ -122,14 +130,16 @@ export default function DashboardPage() {
   useEffect(() => {
     let cancelled = false;
 
-    async function loadDisplayName() {
+    async function loadSessionDerivedState() {
       // getSession() itself never rejects (see api.ts); guarded the same
       // way as loadApplications() above for the same reason. Any failure
       // here -- a rejection, a non-ok status, a malformed/unexpected body,
       // even a literal `null` -- must only ever mean "no name in the
-      // greeting." It must never set `state` to "error": this effect has
-      // nothing to do with whether the page loaded, only with how it
-      // greets whoever is looking at it.
+      // greeting, and no Gmail status control yet." It must never set
+      // `state` to "error": this effect has nothing to do with whether the
+      // page loaded, only with how it greets whoever is looking at it and
+      // whether it has anything to say about their Gmail connection
+      // (ticket 3f76583).
       try {
         const result = await getSession();
         if (cancelled) return;
@@ -145,13 +155,18 @@ export default function DashboardPage() {
         if (typeof email === "string" && email.length > 0) {
           setDisplayName(deriveDisplayName(email));
         }
+
+        const sessionGmail = result.ok ? result.data?.gmail : undefined;
+        if (sessionGmail) {
+          setGmail(sessionGmail);
+        }
       } catch {
         // Swallow: see the comment above this function -- this effect
         // never reports failure as a page-level error.
       }
     }
 
-    loadDisplayName();
+    loadSessionDerivedState();
 
     return () => {
       cancelled = true;
@@ -287,6 +302,21 @@ export default function DashboardPage() {
               >
                 Edit search preferences
               </Link>
+              {/*
+                Ticket 3f76583: the only UI entry point for disconnecting
+                Gmail (backend from ticket 3036c3d) and for inviting a
+                reconnect when disconnected or only partially consented.
+                Rendered only once GET /auth/session has actually reported
+                a `gmail` field -- before that (still loading, or that
+                fetch failed) there's nothing honest to say, same
+                treatment as the nameless greeting above.
+              */}
+              {gmail && (
+                <GmailStatus
+                  gmail={gmail}
+                  onDisconnected={() => setGmail({ connected: false, readonlyGranted: false })}
+                />
+              )}
             </div>
           </div>
           <p className="mt-2 text-lg text-muted-foreground" data-testid="dashboard-subtitle">
