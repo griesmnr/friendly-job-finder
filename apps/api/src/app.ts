@@ -164,7 +164,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   // trap documented on registerAuthRoutes's wrapper above.
   registerApplicationRoutes(app);
   // Same reasoning, same lack of per-route plugin config today.
-  registerPreferencesRoutes(app);
+  registerPreferencesRoutes(app, { resumeAnalysis });
   // Same reasoning again. registerApplicationRoutes above already uses
   // requireResume (src/resumes/routes.ts) even though it's registered
   // AFTER this call -- that's fine, since requireResume is a plain

@@ -1,7 +1,7 @@
 import type { SearchPreferencesResponse } from "@friendly-job-finder/shared";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import PreferencesPage from "./PreferencesPage.tsx";
+import PreferencesPage, { SUGGESTION_RETRY_DELAYS_MS } from "./PreferencesPage.tsx";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -512,6 +512,199 @@ describe("PreferencesPage", () => {
       expect(titleCard.nextElementSibling).toContainElement(
         screen.getByTestId("save-preferences-button"),
       );
+    });
+  });
+
+  describe("re-fetching suggestions while analysis is pending (ticket c025609)", () => {
+    const BOUND_MS = SUGGESTION_RETRY_DELAYS_MS.reduce((total, ms) => total + ms, 0);
+
+    beforeEach(() => {
+      // Fake timers that still advance with real time, so Testing
+      // Library's waitFor keeps working; the backoff is skipped through
+      // explicitly with advance().
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    async function advance(ms: number) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    }
+
+    /**
+     * Stubs fetch so successive suggestion requests answer the given
+     * responses in order (the last one repeats), and counts them.
+     */
+    function stubPendingApi(
+      sequence: { suggestedTitles: string[]; pending: boolean }[],
+      preferences: SearchPreferencesResponse = EMPTY_PREFERENCES,
+    ) {
+      let suggestionCalls = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((url: string) => {
+          if (url === SUGGESTIONS_URL) {
+            const body = sequence[Math.min(suggestionCalls, sequence.length - 1)];
+            suggestionCalls += 1;
+            return Promise.resolve(jsonResponse(body));
+          }
+          return Promise.resolve(jsonResponse(preferences));
+        }),
+      );
+      return { suggestionCalls: () => suggestionCalls };
+    }
+
+    async function renderReady() {
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+    }
+
+    function chipTexts(): string[] {
+      return screen
+        .queryAllByTestId("title-chip")
+        .map((chip) => chip.firstChild?.textContent ?? "");
+    }
+
+    it("the first-time scenario: keeps asking while pending, pre-fills when titles arrive, then stops asking", async () => {
+      const api = stubPendingApi([
+        { suggestedTitles: [], pending: true },
+        { suggestedTitles: [], pending: true },
+        { suggestedTitles: ["Backend Engineer", "Platform Engineer"], pending: false },
+      ]);
+
+      await renderReady();
+      expect(api.suggestionCalls()).toBe(1);
+      // Still waiting: the field shows the loading state, not blank-and-done.
+      expect(screen.getByTestId("title-suggestions-loading")).toBeInTheDocument();
+      expect(chipTexts()).toEqual([]);
+
+      await advance(SUGGESTION_RETRY_DELAYS_MS[0]);
+      expect(api.suggestionCalls()).toBe(2);
+      await advance(SUGGESTION_RETRY_DELAYS_MS[1]);
+      expect(api.suggestionCalls()).toBe(3);
+
+      await waitFor(() => {
+        expect(chipTexts()).toEqual(["Backend Engineer", "Platform Engineer"]);
+      });
+      expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
+
+      await advance(BOUND_MS * 2);
+      expect(api.suggestionCalls()).toBe(3);
+    });
+
+    it("stops at the bound when analysis never finishes: blank chips, no loading state, no more requests", async () => {
+      const api = stubPendingApi([{ suggestedTitles: [], pending: true }]);
+
+      await renderReady();
+      await advance(BOUND_MS);
+
+      // The first request plus one per scheduled retry -- and no more.
+      expect(api.suggestionCalls()).toBe(1 + SUGGESTION_RETRY_DELAYS_MS.length);
+      await waitFor(() => {
+        expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
+      });
+      expect(chipTexts()).toEqual([]);
+
+      await advance(BOUND_MS * 2);
+      expect(api.suggestionCalls()).toBe(1 + SUGGESTION_RETRY_DELAYS_MS.length);
+    });
+
+    it("stops asking the moment the user starts typing a title, and never pre-fills over them", async () => {
+      const api = stubPendingApi([
+        { suggestedTitles: [], pending: true },
+        { suggestedTitles: ["Backend Engineer"], pending: false },
+      ]);
+
+      await renderReady();
+      expect(api.suggestionCalls()).toBe(1);
+
+      fireEvent.change(screen.getByTestId("title-chip-input"), { target: { value: "My Own" } });
+      // The loading state goes away immediately, not at the next retry.
+      expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
+
+      await advance(BOUND_MS);
+      expect(api.suggestionCalls()).toBe(1);
+      expect(chipTexts()).toEqual([]);
+      expect((screen.getByTestId("title-chip-input") as HTMLInputElement).value).toBe("My Own");
+    });
+
+    it("stops asking once the user adds a chip themselves", async () => {
+      const api = stubPendingApi([
+        { suggestedTitles: [], pending: true },
+        { suggestedTitles: ["Backend Engineer"], pending: false },
+      ]);
+
+      await renderReady();
+      const titleInput = screen.getByTestId("title-chip-input");
+      fireEvent.change(titleInput, { target: { value: "My Own" } });
+      fireEvent.keyDown(titleInput, { key: "Enter" });
+
+      await advance(BOUND_MS);
+      expect(api.suggestionCalls()).toBe(1);
+      expect(chipTexts()).toEqual(["My Own"]);
+    });
+
+    it("does not keep asking for a user who already has saved titles", async () => {
+      const api = stubPendingApi([{ suggestedTitles: [], pending: true }], {
+        ...EMPTY_PREFERENCES,
+        titleInclude: ["Staff Engineer"],
+      });
+
+      await renderReady();
+      await advance(BOUND_MS);
+
+      expect(api.suggestionCalls()).toBe(1);
+      expect(chipTexts()).toEqual(["Staff Engineer"]);
+    });
+
+    it("asks exactly once when the server says nothing is pending", async () => {
+      const api = stubPendingApi([{ suggestedTitles: [], pending: false }]);
+
+      await renderReady();
+      await advance(BOUND_MS);
+
+      expect(api.suggestionCalls()).toBe(1);
+      expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
+    });
+
+    it("stops asking when a retry fails", async () => {
+      let calls = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((url: string) => {
+          if (url === SUGGESTIONS_URL) {
+            calls += 1;
+            return Promise.resolve(
+              calls === 1
+                ? jsonResponse({ suggestedTitles: [], pending: true })
+                : new Response(null, { status: 500 }),
+            );
+          }
+          return Promise.resolve(jsonResponse(EMPTY_PREFERENCES));
+        }),
+      );
+
+      await renderReady();
+      await advance(BOUND_MS);
+
+      expect(calls).toBe(2);
+      expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("preferences-error")).not.toBeInTheDocument();
+    });
+
+    it("stops asking when the page unmounts", async () => {
+      const api = stubPendingApi([{ suggestedTitles: [], pending: true }]);
+
+      render(<PreferencesPage />).unmount();
+      await advance(BOUND_MS);
+
+      expect(api.suggestionCalls()).toBeLessThanOrEqual(1);
     });
   });
 });

@@ -1904,4 +1904,88 @@ describe("resume analysis at sign-in (ticket c025609)", () => {
     expect(logged).not.toContain(ANALYSIS_REPLY.summary);
     expect(logged).not.toContain("fake resume bytes");
   });
+
+  describe("GET /preferences/suggested-titles `pending` across the real first-time flow", () => {
+    async function suggestions(app: ReturnType<typeof buildApp>, sessionToken: string) {
+      const response = await app.inject({
+        method: "GET",
+        url: "/preferences/suggested-titles",
+        cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+      });
+      expect(response.statusCode).toBe(200);
+      return response.json() as { suggestedTitles: string[]; pending: boolean };
+    }
+
+    it("reports pending while the just-started analysis runs, then the titles with pending:false", async () => {
+      configureGoogle();
+      stubGoogle();
+      let release: (outcome: ResumeAnalysisOutcome) => void = () => {};
+      const slowAnalyzer: ResumeAnalyzer = {
+        analyze() {
+          return new Promise((resolve) => {
+            release = resolve;
+          });
+        },
+      };
+      const app = buildApp({ logger: false, resumeAnalyzer: slowAnalyzer });
+
+      // Exactly what a first-time user's browser does: the callback
+      // redirects to /preferences, which asks for suggestions right away.
+      const sessionToken = await signInWithGoogle(app);
+      expect(await suggestions(app, sessionToken)).toEqual({ suggestedTitles: [], pending: true });
+
+      release({
+        status: "analyzed",
+        analysis: { suggestedTitles: ["Backend Engineer"], summary: "s" },
+      });
+      await vi.waitFor(async () => {
+        expect(await suggestions(app, sessionToken)).toEqual({
+          suggestedTitles: ["Backend Engineer"],
+          pending: false,
+        });
+      });
+      await app.close();
+    });
+
+    it("stops reporting pending once a failed analysis settles (answers [] with pending:false)", async () => {
+      configureGoogle();
+      stubGoogle();
+      let fail: (err: Error) => void = () => {};
+      const failingAnalyzer: ResumeAnalyzer = {
+        analyze() {
+          return new Promise((_resolve, reject) => {
+            fail = reject;
+          });
+        },
+      };
+      const app = buildApp({ logger: false, resumeAnalyzer: failingAnalyzer });
+
+      const sessionToken = await signInWithGoogle(app);
+      expect((await suggestions(app, sessionToken)).pending).toBe(true);
+
+      fail(new Error("simulated API outage"));
+      await vi.waitFor(async () => {
+        expect(await suggestions(app, sessionToken)).toEqual({
+          suggestedTitles: [],
+          pending: false,
+        });
+      });
+      await app.close();
+    });
+
+    it("reports pending:false when analysis is disabled (no key): nothing is ever coming", async () => {
+      configureGoogle();
+      stubGoogle();
+      const app = buildApp({ logger: false });
+
+      const sessionToken = await signInWithGoogle(app);
+      await vi.waitFor(async () => {
+        expect(await suggestions(app, sessionToken)).toEqual({
+          suggestedTitles: [],
+          pending: false,
+        });
+      });
+      await app.close();
+    });
+  });
 });

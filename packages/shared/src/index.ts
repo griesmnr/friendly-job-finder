@@ -158,11 +158,17 @@ export interface SearchPreferencesResponse {
  * inferred from the signed-in user's most recent resume, for the
  * preferences page to pre-fill as title chips.
  *
- * Always an array, never null: "no resume", "not analyzed yet", "analysis
- * failed" and "nothing to suggest" all answer `[]`, because the page
- * treats them identically (blank chips, exactly as before suggestions
- * existed).
+ * `suggestedTitles` is always an array, never null: "no resume", "not
+ * analyzed yet", "analysis failed" and "nothing to suggest" all answer
+ * `[]`.
  */
 export interface SuggestedTitlesResponse {
   suggestedTitles: string[];
+  /**
+   * True while the latest resume's analysis is still running, i.e.
+   * suggestions may still arrive -- the preferences page re-asks (for a
+   * bounded time) while this is true. False means `suggestedTitles` is
+   * final.
+   */
+  pending: boolean;
 }

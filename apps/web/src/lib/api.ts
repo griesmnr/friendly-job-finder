@@ -301,7 +301,10 @@ export async function getSuggestedTitles(): Promise<GetSuggestedTitlesResult> {
     if (!Array.isArray(titles) || !titles.every((title) => typeof title === "string")) {
       return { ok: false, status: 0 };
     }
-    return { ok: true, data: { suggestedTitles: titles } };
+    // Only a literal `true` keeps the page re-fetching; anything else
+    // (missing, malformed) is read as "final", which errs toward asking
+    // less, never more.
+    return { ok: true, data: { suggestedTitles: titles, pending: data?.pending === true } };
   } catch {
     return { ok: false, status: 0 };
   }

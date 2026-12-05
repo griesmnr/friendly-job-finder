@@ -345,36 +345,55 @@ function describeError(err: unknown): Record<string, unknown> {
   return { errorName: typeof err };
 }
 
-/** Starts background analysis for a just-linked resume. */
+/** Starts background analysis for a just-linked resume, and says what is running. */
 export interface ResumeAnalysisScheduler {
   /**
    * Fire-and-forget: returns immediately, never throws, never rejects.
-   * Call it only with an id linkPendingResumeToUser just returned.
+   * Call it only with an id linkPendingResumeToUser just returned. A
+   * second call for a resume that is already being analyzed in this
+   * process is a no-op.
    */
   schedule(resumeId: string): void;
+  /**
+   * Whether this resume's analysis is running in this process right now.
+   * Backs the `pending` flag of GET /preferences/suggested-titles.
+   */
+  isAnalyzing(resumeId: string): boolean;
 }
 
 /**
  * Builds the scheduler the OAuth callback uses (wired in src/app.ts).
  *
- * The background task loads the resume's bytes itself rather than taking
- * them from the caller, through findUnanalyzedLinkedResumeFile -- so the
- * sign-in callback never waits on reading up to 10MB back out of Postgres,
- * and a resume that somehow already has analysis results (or is not
- * linked) is skipped without an API call.
+ * DUPLICATE-CALL GUARDS, in order:
+ *  1. linkPendingResumeToUser hands out a given resume id at most once
+ *     (atomic UPDATE), and that is the only production caller of
+ *     schedule().
+ *  2. `inFlight` below is keyed by resume id and is checked-and-claimed
+ *     SYNCHRONOUSLY in schedule(), before any await -- so two schedule()
+ *     calls for the same resume in this process can never both reach the
+ *     analyzer, however they interleave. (The earlier version only had
+ *     guard 3, a read-then-act DB check, which two concurrent calls could
+ *     both pass -- review finding on this ticket.)
+ *  3. findUnanalyzedLinkedResumeFile only returns a resume whose analysis
+ *     columns are both still null, so scheduling an already-analyzed
+ *     resume later (sequentially) costs nothing.
+ * Scope: guard 2 is per process. Several API processes could each
+ * analyze the same resume only if each were handed its id, which guard 1
+ * rules out today; a multi-process deployment that adds another caller
+ * would want a DB-level claim instead.
  *
- * In-flight tasks are tracked only so app.close() can wait for them: a
- * graceful shutdown lets an analysis finish and store its result, and
- * tests get a deterministic "analysis is done" point. Each entry removes
- * itself when it settles.
+ * The same map is what lets the suggestions endpoint report `pending`,
+ * and what app.close() drains (onClose hook): a graceful shutdown lets an
+ * analysis finish and store its result, and tests get a deterministic
+ * "analysis is done" point. Entries remove themselves when they settle.
  */
 export function createResumeAnalysisScheduler(
   app: FastifyInstance,
   analyzer: ResumeAnalyzer,
 ): ResumeAnalysisScheduler {
-  const inFlight = new Set<Promise<void>>();
+  const inFlight = new Map<string, Promise<void>>();
   app.addHook("onClose", async () => {
-    await Promise.all(inFlight);
+    await Promise.all(inFlight.values());
   });
 
   async function loadAndAnalyze(resumeId: string): Promise<void> {
@@ -397,9 +416,15 @@ export function createResumeAnalysisScheduler(
 
   return {
     schedule(resumeId) {
-      const task = loadAndAnalyze(resumeId);
-      inFlight.add(task);
-      void task.finally(() => inFlight.delete(task));
+      if (inFlight.has(resumeId)) {
+        app.log.info({ resumeId, reason: "already_in_flight" }, "resume analysis skipped");
+        return;
+      }
+      const task = loadAndAnalyze(resumeId).finally(() => inFlight.delete(resumeId));
+      inFlight.set(resumeId, task);
+    },
+    isAnalyzing(resumeId) {
+      return inFlight.has(resumeId);
     },
   };
 }

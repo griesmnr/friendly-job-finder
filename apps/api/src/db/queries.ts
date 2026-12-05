@@ -899,25 +899,37 @@ export async function saveResumeAnalysis(
 }
 
 /**
- * The suggested titles from this user's MOST RECENT resume, or null if
- * they have no linked resume or that resume has not been (or could not
- * be) analyzed. A pure read of whatever is already stored -- it never
- * triggers or waits on analysis, which is what lets GET
+ * Analysis state of this user's MOST RECENT linked resume, or null if they
+ * have no linked resume. A pure read of whatever is already stored -- it
+ * never triggers or waits on analysis, which is what lets GET
  * /preferences/suggested-titles answer immediately.
+ *
+ *  - resumeId: so the route can ask the scheduler whether this resume's
+ *    analysis is still running (the `pending` flag).
+ *  - analyzed: whether analysis has stored a result (either column set).
+ *    False means "never ran, still running, failed, unreadable or
+ *    skipped" -- only the in-process scheduler can tell "still running"
+ *    apart from the rest.
+ *  - suggestedTitles: the stored titles, or [] when there are none.
+ *    jsonb is parsed by pg already; anything that is not an array of
+ *    strings (a row written outside saveResumeAnalysis) is treated as no
+ *    titles rather than trusted.
  *
  * Most recent by created_at, not "most recent that has suggestions": if
  * the newest resume failed analysis, falling back to an older resume's
  * titles would pre-fill chips describing a resume the user has since
  * replaced. (Today one sign-in links exactly one upload, so this mostly
  * matters once multi-resume management, ticket 2876bb5, exists.)
- *
- * jsonb is parsed by pg already; anything that is not an array of strings
- * (a row written outside saveResumeAnalysis) is treated as null rather
- * than trusted.
  */
-export async function findLatestSuggestedTitlesForUser(userId: string): Promise<string[] | null> {
-  const result = await getPool().query<{ suggested_titles: unknown }>(
-    `SELECT suggested_titles
+export async function findLatestResumeAnalysisForUser(
+  userId: string,
+): Promise<{ resumeId: string; analyzed: boolean; suggestedTitles: string[] } | null> {
+  const result = await getPool().query<{
+    id: string;
+    suggested_titles: unknown;
+    has_summary: boolean;
+  }>(
+    `SELECT id, suggested_titles, parsed_summary IS NOT NULL AS has_summary
      FROM resumes
      WHERE user_id = $1
      ORDER BY created_at DESC, id DESC
@@ -925,9 +937,12 @@ export async function findLatestSuggestedTitlesForUser(userId: string): Promise<
     [userId],
   );
   if (result.rows.length === 0) return null;
-  const titles = result.rows[0].suggested_titles;
-  if (!Array.isArray(titles) || !titles.every((title) => typeof title === "string")) {
-    return null;
-  }
-  return titles;
+  const row = result.rows[0];
+  const titles = row.suggested_titles;
+  const validTitles = Array.isArray(titles) && titles.every((title) => typeof title === "string");
+  return {
+    resumeId: row.id,
+    analyzed: titles !== null || row.has_summary,
+    suggestedTitles: validTitles ? (titles as string[]) : [],
+  };
 }

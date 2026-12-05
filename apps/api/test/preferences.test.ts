@@ -875,16 +875,16 @@ describe("GET /preferences/suggested-titles", () => {
     const response = await getSuggestedTitles(app, await signInAs(user.id));
 
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual({ suggestedTitles: [] });
+    expect(response.json()).toEqual({ suggestedTitles: [], pending: false });
   });
 
-  it("answers [] for a resume whose analysis has not completed or failed (null column)", async () => {
+  it("answers [] with pending:false for an unanalyzed resume whose analysis is NOT running (failed, skipped, or lost to a restart)", async () => {
     const app = buildApp({ logger: false });
     const user = await createUser("pending@example.com");
     await linkedResume(user.id, { createdAt: "2026-01-01T00:00:00Z" });
 
     const response = await getSuggestedTitles(app, await signInAs(user.id));
-    expect(response.json()).toEqual({ suggestedTitles: [] });
+    expect(response.json()).toEqual({ suggestedTitles: [], pending: false });
   });
 
   it("answers the stored titles for an analyzed resume, in order", async () => {
@@ -896,7 +896,10 @@ describe("GET /preferences/suggested-titles", () => {
     });
 
     const response = await getSuggestedTitles(app, await signInAs(user.id));
-    expect(response.json()).toEqual({ suggestedTitles: ["Software Engineer", "Backend Engineer"] });
+    expect(response.json()).toEqual({
+      suggestedTitles: ["Software Engineer", "Backend Engineer"],
+      pending: false,
+    });
   });
 
   it("uses the MOST RECENT resume, even when that one has no suggestions and an older one does", async () => {
@@ -909,7 +912,7 @@ describe("GET /preferences/suggested-titles", () => {
     await linkedResume(user.id, { createdAt: "2026-02-01T00:00:00Z" });
 
     const response = await getSuggestedTitles(app, await signInAs(user.id));
-    expect(response.json()).toEqual({ suggestedTitles: [] });
+    expect(response.json()).toEqual({ suggestedTitles: [], pending: false });
   });
 
   it("never returns another user's suggestions", async () => {
@@ -922,7 +925,7 @@ describe("GET /preferences/suggested-titles", () => {
     });
 
     const response = await getSuggestedTitles(app, await signInAs(other.id));
-    expect(response.json()).toEqual({ suggestedTitles: [] });
+    expect(response.json()).toEqual({ suggestedTitles: [], pending: false });
   });
 
   it("ignores an unlinked (still-anonymous) upload", async () => {
@@ -937,7 +940,7 @@ describe("GET /preferences/suggested-titles", () => {
     await saveResumeAnalysis(resume.id, { suggestedTitles: ["Anon"], summary: "s" });
 
     const response = await getSuggestedTitles(app, await signInAs(user.id));
-    expect(response.json()).toEqual({ suggestedTitles: [] });
+    expect(response.json()).toEqual({ suggestedTitles: [], pending: false });
   });
 
   it("treats a malformed stored value (not an array of strings) as no suggestions", async () => {
@@ -949,7 +952,7 @@ describe("GET /preferences/suggested-titles", () => {
     ]);
 
     const response = await getSuggestedTitles(app, await signInAs(user.id));
-    expect(response.json()).toEqual({ suggestedTitles: [] });
+    expect(response.json()).toEqual({ suggestedTitles: [], pending: false });
   });
 
   it("does not change GET /preferences' response shape", async () => {

@@ -520,8 +520,37 @@ describe("createResumeAnalysisScheduler's own duplicate/anonymous guard (ticket 
     expect(await runScheduled(["00000000-0000-0000-0000-000000000000"])).toBe(0);
   });
 
-  it("does not pay twice if the same resume is ever scheduled a second time", async () => {
+  it("does not pay twice if the same resume is scheduled again AFTER the first analysis stored its result", async () => {
     const id = await uploadedResume({ linked: true });
     expect(await runScheduled([id, id])).toBe(1);
+  });
+
+  it("never calls the analyzer twice for CONCURRENT schedule() calls on the same resume, and reports it in flight until it settles", async () => {
+    const id = await uploadedResume({ linked: true });
+    const fake = succeedingClient();
+    const instance = Fastify({ logger: false });
+    const scheduler = createResumeAnalysisScheduler(
+      instance,
+      createClaudeResumeAnalyzer(fake.client),
+    );
+
+    // All before any await: the interleaving that defeated the old
+    // read-then-act DB check (review finding).
+    for (let i = 0; i < 12; i += 1) scheduler.schedule(id);
+    expect(scheduler.isAnalyzing(id)).toBe(true);
+
+    await instance.close();
+    expect(fake.callCount()).toBe(1);
+    expect(scheduler.isAnalyzing(id)).toBe(false);
+  });
+
+  it("does not report a resume that was never scheduled as in flight", async () => {
+    const instance = Fastify({ logger: false });
+    const scheduler = createResumeAnalysisScheduler(
+      instance,
+      createClaudeResumeAnalyzer(succeedingClient().client),
+    );
+    expect(scheduler.isAnalyzing(await uploadedResume({ linked: true }))).toBe(false);
+    await instance.close();
   });
 });
