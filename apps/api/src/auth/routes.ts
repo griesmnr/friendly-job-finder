@@ -12,6 +12,7 @@ import {
   findPendingResumeByCorrelationTokenHash,
   findSearchPreferences,
   findSessionUser,
+  findUserByEmail,
   linkResumeToUser,
   readGoogleTokens,
   upsertGoogleOAuthToken,
@@ -438,7 +439,48 @@ export function registerAuthRoutes(app: FastifyInstance): void {
       // magic-link flow used it -- Google's VERIFIED email claim slots into
       // the same place the emailed address did, and normalisation lives in
       // that one function.
-      const user = await findOrCreateUserByEmail(identity.email);
+      //
+      // Ticket 8749d39 (review round 1): find-or-CREATE is only safe to run
+      // unconditionally when the only way to reach this callback at all was
+      // GET /auth/google's resume gate (95e99a7) -- which guaranteed that
+      // ANY brand-new account created here had a pending resume waiting to
+      // be linked a few lines down. That stopped being true the moment this
+      // ticket let an already-signed-in session skip that gate: a signed-in
+      // user who picks a DIFFERENT Google account on the consent screen
+      // (an ordinary misclick, not a crafted request) now reaches this
+      // exact line with a verified identity for an email this app has never
+      // seen and no resume cookie to go with it. find-or-create would
+      // happily create a fresh, resume-less account for that other address
+      // and sign the original user into it instead of themselves -- the
+      // very "no account without a resume" invariant 95e99a7 exists to
+      // guarantee, defeated through a normal UI click.
+      //
+      // So: look up by email first, WITHOUT creating. An existing account
+      // (the ordinary returning-user and reconnect/re-grant cases, exactly
+      // what this ticket is for) is used as-is, no resume involved. Only
+      // when no account exists yet is a resume checked for -- the same
+      // "matches a pending, unlinked upload" check GET /auth/google itself
+      // runs -- and a new account is created ONLY if that check passes.
+      // Anything else (no account, no resume) is refused here exactly like
+      // a genuinely new, no-resume visitor already is, rather than handed a
+      // new account.
+      const existingUser = await findUserByEmail(identity.email);
+      if (existingUser === null) {
+        const resumeToken = request.cookies[RESUME_TOKEN_COOKIE_NAME];
+        const pendingResume =
+          resumeToken !== undefined && resumeToken !== ""
+            ? await findPendingResumeByCorrelationTokenHash(hashToken(resumeToken))
+            : null;
+        if (pendingResume === null) {
+          request.log.warn(
+            { email: identity.email },
+            "Google callback resolved to an email with no existing account and no resume linked for this attempt -- refusing to create a new account",
+          );
+          await abandonGrant("no_account_no_resume");
+          return fail("resume_required");
+        }
+      }
+      const user = existingUser ?? (await findOrCreateUserByEmail(identity.email));
       signedInUserId = user.id;
 
       // 7. The grant. Tokens are encrypted inside this call; no plaintext
