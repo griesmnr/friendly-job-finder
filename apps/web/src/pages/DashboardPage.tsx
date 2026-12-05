@@ -11,6 +11,7 @@ import {
   StatusFilterPills,
   type StatusFilterValue,
 } from "@/components/dashboard/StatusFilterPills";
+import { StatusFunnel } from "@/components/dashboard/StatusFunnel";
 import { StatusSummary } from "@/components/dashboard/StatusSummary";
 import { Badge, type BadgeProps } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -266,18 +267,27 @@ export default function DashboardPage() {
               <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">Your applications</h1>
             </div>
             {/*
-              Persistent, not just the empty-state CTA: without this, a user
-              who already has applications has no way back to /preferences
-              at all once their dashboard is no longer empty (review finding
-              on ticket 6fd665c's first round).
+              Top-right, matching where Claude Duet places its own funnel
+              graphic. StatusFunnel renders nothing (returns null) when
+              every status it covers is at 0, so this is safe unconditionally
+              -- including during the empty-applications state below.
             */}
-            <Link
-              to="/preferences"
-              data-testid="preferences-link"
-              className="shrink-0 whitespace-nowrap text-sm font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
-            >
-              Edit search preferences
-            </Link>
+            <div className="flex shrink-0 flex-col items-end gap-3">
+              <StatusFunnel counts={counts} meta={STATUS_META} />
+              {/*
+                Persistent, not just the empty-state CTA: without this, a
+                user who already has applications has no way back to
+                /preferences at all once their dashboard is no longer empty
+                (review finding on ticket 6fd665c's first round).
+              */}
+              <Link
+                to="/preferences"
+                data-testid="preferences-link"
+                className="whitespace-nowrap text-sm font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+              >
+                Edit search preferences
+              </Link>
+            </div>
           </div>
           <p className="mt-2 text-lg text-muted-foreground" data-testid="dashboard-subtitle">
             {pagination && pagination.total > applications.length

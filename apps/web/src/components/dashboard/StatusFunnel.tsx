@@ -1,0 +1,81 @@
+import type { ApplicationStatus } from "@friendly-job-finder/shared";
+
+import { STATUS_DOT_CLASS } from "./statusVisuals";
+
+interface StatusFunnelProps {
+  counts: Record<ApplicationStatus, number>;
+  meta: Record<ApplicationStatus, { label: string }>;
+}
+
+/**
+ * The actual "funnel" Nicole meant (distinct from StatusSummary's square
+ * grid, which she also asked for separately and liked, but which isn't
+ * this): one horizontal bar per in-progress status, stacked vertically,
+ * each bar's width proportional to its count relative to the LARGEST
+ * count among them -- not to the total -- so the biggest bar always
+ * fills the full available width and every other bar's size directly
+ * shows how it compares. Confirmed against Claude Duet's own screenshot
+ * by pixel-measuring bar widths: needs_action (63) filled the full
+ * available width, applied (48) measured 284px against needs_action's
+ * 372px (284/372 = 0.763, matching 48/63 = 0.762 almost exactly), and
+ * heard_back (1) rendered as a 6px sliver (1/63 of that same width) --
+ * confirming "normalize to max", not "normalize to sum".
+ *
+ * Bars are CENTER-aligned, not left-aligned -- measured centers for all
+ * three bars landed on the same x-coordinate pixel-for-pixel. That
+ * symmetric shrinking from a shared center is what actually produces a
+ * funnel silhouette; left-aligned bars of decreasing width would just
+ * look like a bar chart.
+ *
+ * FUNNEL_STATUSES excludes rejected/closed on purpose: per Nicole, "the
+ * funnel is meant to show activity", and those two are dead ends, not
+ * activity. offer stays in, even though Claude Duet's own funnel has no
+ * equivalent category for it -- an offer in hand is very much still
+ * activity, arguably the funnel's own end goal, so it's included rather
+ * than following Claude Duet's exact category list. StatusFilterPills and
+ * the funnel's sibling square grid already show every status's real
+ * count elsewhere on this page, rejected/closed included.
+ */
+const FUNNEL_STATUSES: readonly ApplicationStatus[] = [
+  "backlog",
+  "needs_action",
+  "applied",
+  "heard_back",
+  "interviewing",
+  "offer",
+];
+
+export function StatusFunnel({ counts, meta }: StatusFunnelProps) {
+  const visibleStatuses = FUNNEL_STATUSES.filter((status) => counts[status] > 0);
+  if (visibleStatuses.length === 0) {
+    return null;
+  }
+
+  const maxCount = Math.max(...visibleStatuses.map((status) => counts[status]));
+
+  return (
+    <div
+      data-testid="status-funnel"
+      className="flex w-full max-w-xs flex-col items-center gap-2"
+      role="img"
+      aria-label={visibleStatuses
+        .map((status) => `${meta[status].label}: ${counts[status]}`)
+        .join(", ")}
+    >
+      {visibleStatuses.map((status) => {
+        const count = counts[status];
+        const widthPercent = (count / maxCount) * 100;
+        return (
+          <div
+            key={status}
+            data-testid={`status-funnel-bar-${status}`}
+            data-count={count}
+            title={`${meta[status].label}: ${count}`}
+            className={`h-3 min-w-[4px] rounded-full ${STATUS_DOT_CLASS[status]}`}
+            style={{ width: `${widthPercent}%` }}
+          />
+        );
+      })}
+    </div>
+  );
+}
