@@ -137,7 +137,7 @@ describe("PreferencesPage", () => {
   });
 
   it("starts from all-empty defaults for a user who has never saved any", async () => {
-    stubApi();
+    stubApi({ preferences: NEW_USER_PREFERENCES });
 
     render(<PreferencesPage />);
 
@@ -345,7 +345,7 @@ describe("PreferencesPage", () => {
       fireEvent.click(screen.getByTestId("save-preferences-button"));
 
       await waitFor(() => {
-        expect(window.location.pathname).toBe("/");
+        expect(window.location.pathname).toBe("/dashboard");
       });
 
       expect(replaceSpy).toHaveBeenCalled();
@@ -394,7 +394,7 @@ describe("PreferencesPage", () => {
       );
       fireEvent.click(screen.getByTestId("save-preferences-button"));
       await waitFor(() => {
-        expect(window.location.pathname).toBe("/");
+        expect(window.location.pathname).toBe("/dashboard");
       });
 
       // Still the same mounted page -- change a field and save again,

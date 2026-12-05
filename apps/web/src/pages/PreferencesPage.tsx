@@ -294,7 +294,7 @@ export default function PreferencesPage() {
         // and this keeps the Save button from being stuck disabled if
         // navigation doesn't unmount this component immediately.
         setSaveState("idle");
-        navigate("/", { replace: true });
+        navigate("/dashboard", { replace: true });
         return;
       }
       setSaveState("saved");
