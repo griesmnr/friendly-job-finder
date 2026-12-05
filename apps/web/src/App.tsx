@@ -52,8 +52,25 @@ export default function App() {
   // have yet, which is more than this trivial/easy ticket's acceptance
   // criteria ask for. Revisit if a future ticket adds that affordance for
   // other reasons.
+  //
+  // Only guards drags that actually carry files (dataTransfer.types
+  // includes "Files"). The ticket's bug is specifically about a dropped
+  // FILE falling through to the browser's "navigate to it" default --
+  // ordinary text drag-and-drop (e.g. dragging selected text into a
+  // search box, DashboardPage.tsx's `type="search"` input) is a
+  // legitimate, pre-existing browser behavior this guard must not touch.
+  // Checking `types` rather than acting on every drop is what keeps that
+  // working everywhere else on the page while still catching a near-miss
+  // file drop, including one that lands on a text input.
   useEffect(() => {
     function preventFallThroughNavigation(event: DragEvent) {
+      // The extra `?.` on `types` itself (not just on `dataTransfer`) is
+      // deliberate, not just defensive style: a real browser's
+      // DataTransfer always has a `types` array, but this guards against
+      // any environment/polyfill that hands back a `dataTransfer` without
+      // one, so a quirk there fails safe (no preventDefault, same as a
+      // non-file drag) instead of throwing out of an event listener.
+      if (!event.dataTransfer?.types?.includes("Files")) return;
       event.preventDefault();
     }
 

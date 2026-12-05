@@ -107,12 +107,17 @@ describe("App", () => {
     // further down the same page.
     const heading = screen.getByText(/here to help you find a job/i);
     const file = new File(["resume bytes"], "resume.pdf", { type: "application/pdf" });
+    // `types` including "Files" is how a real browser (and App.tsx's
+    // guard) distinguishes a file drag from an ordinary text drag --
+    // see the dedicated test below for the text-drag case this must NOT
+    // catch.
+    const fileDataTransfer = { files: [file], types: ["Files"] };
 
-    const dragOverEvent = createEvent.dragOver(heading, { dataTransfer: { files: [file] } });
+    const dragOverEvent = createEvent.dragOver(heading, { dataTransfer: fileDataTransfer });
     fireEvent(heading, dragOverEvent);
     expect(dragOverEvent.defaultPrevented).toBe(true);
 
-    const dropEvent = createEvent.drop(heading, { dataTransfer: { files: [file] } });
+    const dropEvent = createEvent.drop(heading, { dataTransfer: fileDataTransfer });
     fireEvent(heading, dropEvent);
     expect(dropEvent.defaultPrevented).toBe(true);
 
@@ -144,6 +149,51 @@ describe("App", () => {
     await waitFor(() => {
       expect(screen.getByTestId("resume-upload-status").textContent).not.toBe("");
     });
+  });
+
+  it("does not interfere with an ordinary text drag-and-drop into a text input, e.g. the dashboard search box", async () => {
+    // Review finding on fde660e: the first version of this guard called
+    // preventDefault() on every drop regardless of what was being
+    // dragged, which also blocked dragging selected TEXT into any text
+    // input -- a legitimate, pre-existing browser behavior that has
+    // nothing to do with the file-drop-navigates-the-SPA-away bug this
+    // ticket exists to fix. A text drag's dataTransfer.types carries
+    // "text/plain" but never "Files", which is exactly what the guard
+    // now keys off of.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            applications: [
+              {
+                id: "app-1",
+                company: "Acme Co",
+                role: "Senior Widget Engineer",
+                notes: null,
+                createdAt: "2026-01-01T00:00:00.000Z",
+                currentStatus: "applied",
+                statusHistory: [],
+              },
+            ],
+            pagination: { limit: 20, offset: 0, total: 1 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      ),
+    );
+    window.history.pushState({}, "", "/dashboard");
+
+    render(<App />);
+
+    const searchInput = await waitFor(() => screen.getByTestId("application-search"));
+
+    const textDropEvent = createEvent.drop(searchInput, {
+      dataTransfer: { types: ["text/plain"], files: [] },
+    });
+    fireEvent(searchInput, textDropEvent);
+
+    expect(textDropEvent.defaultPrevented).toBe(false);
   });
 
   it("redirects a signed-out visitor hitting /dashboard directly to the splash page", async () => {
