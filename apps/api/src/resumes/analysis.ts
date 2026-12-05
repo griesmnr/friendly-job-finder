@@ -1,6 +1,6 @@
 import type Anthropic from "@anthropic-ai/sdk";
-import type { FastifyBaseLogger } from "fastify";
-import { saveResumeAnalysis } from "../db/queries.js";
+import type { FastifyBaseLogger, FastifyInstance } from "fastify";
+import { findUnanalyzedLinkedResumeFile, saveResumeAnalysis } from "../db/queries.js";
 import type { AnthropicMessagesClient } from "../integrations/anthropic/client.js";
 import { CONTROL_CHARACTER_PATTERN, MAX_ENTRY_LENGTH } from "../preferences/routes.js";
 
@@ -14,12 +14,21 @@ import { CONTROL_CHARACTER_PATTERN, MAX_ENTRY_LENGTH } from "../preferences/rout
  *       latest literal title, and
  *   (b) a distilled summary, stored for a future job-matching feature.
  *
+ * WHEN: once per resume, at the moment it is linked to a signed-in user
+ * in the Google OAuth callback (src/auth/routes.ts) -- NOT at upload time.
+ * The upload route is unauthenticated and unrate-limited, so analyzing
+ * there would let anyone trigger paid API calls in a loop with no account
+ * (review finding on this ticket). Linking requires a completed Google
+ * sign-in and happens at most once per resume (see
+ * linkPendingResumeToUser), and abandoned anonymous uploads are never
+ * analyzed at all.
+ *
  * Both land on the resumes row (suggested_titles, parsed_summary). Every
  * failure -- no key configured, not a PDF, unreadable document, API error,
  * timeout, refusal, malformed reply -- leaves both columns null and is
- * only logged. It never fails the upload and never touches the dashboard
- * gate (requireResume only asks "does a resume row exist", which is true
- * the moment the upload's INSERT commits, before analysis even starts).
+ * only logged. It never fails or delays sign-in, and never touches the
+ * dashboard gate (requireResume only asks "is a resume linked", which is
+ * true the moment the link UPDATE commits, before analysis even starts).
  *
  * LOGGING HYGIENE. Resumes are personal data. Nothing in this module logs
  * resume bytes, extracted text, the model's reply, the suggested titles
@@ -281,8 +290,8 @@ export function sanitizeTitles(raw: unknown[]): string[] {
  * throws and never rejects: every failure is logged (without resume
  * content) and leaves the row's analysis columns null.
  *
- * Exported for tests; production calls it via the upload route's
- * background scheduling (src/resumes/routes.ts).
+ * Exported for tests; production calls it via
+ * createResumeAnalysisScheduler below.
  */
 export async function runResumeAnalysis(
   resumeId: string,
@@ -334,4 +343,63 @@ function describeError(err: unknown): Record<string, unknown> {
     };
   }
   return { errorName: typeof err };
+}
+
+/** Starts background analysis for a just-linked resume. */
+export interface ResumeAnalysisScheduler {
+  /**
+   * Fire-and-forget: returns immediately, never throws, never rejects.
+   * Call it only with an id linkPendingResumeToUser just returned.
+   */
+  schedule(resumeId: string): void;
+}
+
+/**
+ * Builds the scheduler the OAuth callback uses (wired in src/app.ts).
+ *
+ * The background task loads the resume's bytes itself rather than taking
+ * them from the caller, through findUnanalyzedLinkedResumeFile -- so the
+ * sign-in callback never waits on reading up to 10MB back out of Postgres,
+ * and a resume that somehow already has analysis results (or is not
+ * linked) is skipped without an API call.
+ *
+ * In-flight tasks are tracked only so app.close() can wait for them: a
+ * graceful shutdown lets an analysis finish and store its result, and
+ * tests get a deterministic "analysis is done" point. Each entry removes
+ * itself when it settles.
+ */
+export function createResumeAnalysisScheduler(
+  app: FastifyInstance,
+  analyzer: ResumeAnalyzer,
+): ResumeAnalysisScheduler {
+  const inFlight = new Set<Promise<void>>();
+  app.addHook("onClose", async () => {
+    await Promise.all(inFlight);
+  });
+
+  async function loadAndAnalyze(resumeId: string): Promise<void> {
+    let file: Awaited<ReturnType<typeof findUnanalyzedLinkedResumeFile>>;
+    try {
+      file = await findUnanalyzedLinkedResumeFile(resumeId);
+    } catch (err) {
+      app.log.warn(
+        { resumeId, ...describeError(err) },
+        "resume analysis failed to load the resume, leaving null",
+      );
+      return;
+    }
+    if (file === null) {
+      app.log.info({ resumeId, reason: "not_pending" }, "resume analysis skipped");
+      return;
+    }
+    await runResumeAnalysis(resumeId, file, analyzer, app.log);
+  }
+
+  return {
+    schedule(resumeId) {
+      const task = loadAndAnalyze(resumeId);
+      inFlight.add(task);
+      void task.finally(() => inFlight.delete(task));
+    },
+  };
 }

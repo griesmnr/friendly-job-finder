@@ -1,7 +1,6 @@
 import type { FastifyInstance, FastifyReply, preHandlerAsyncHookHandler } from "fastify";
 import { generateToken, hashToken } from "../auth/tokens.js";
 import { createAnonymousResumeUpload, userHasResume } from "../db/queries.js";
-import { type ResumeAnalyzer, runResumeAnalysis } from "./analysis.js";
 import { RESUME_TOKEN_COOKIE_NAME, resumeTokenCookieOptions } from "./config.js";
 
 /**
@@ -28,33 +27,7 @@ export interface OnboardingResumeResponse {
   status: "received";
 }
 
-export interface ResumeRouteOptions {
-  /** See src/resumes/analysis.ts. buildApp() supplies a disabled one unless told otherwise. */
-  analyzer: ResumeAnalyzer;
-}
-
-export function registerResumeRoutes(app: FastifyInstance, options: ResumeRouteOptions): void {
-  /**
-   * Resume analyses still running in the background. Tracked only so
-   * app.close() can wait for them (onClose hook below): a graceful
-   * shutdown lets an in-flight analysis finish and store its result
-   * instead of abandoning it, and tests get a deterministic "analysis is
-   * done" point by awaiting app.close(). Each entry removes itself when it
-   * settles, so this never grows past the number of concurrent uploads.
-   */
-  const inFlightAnalyses = new Set<Promise<void>>();
-  app.addHook("onClose", async () => {
-    await Promise.all(inFlightAnalyses);
-  });
-
-  function scheduleAnalysis(resumeId: string, fileBytes: Buffer, contentType: string): void {
-    // runResumeAnalysis never rejects (it logs and swallows every failure),
-    // so this promise is safe to leave un-awaited.
-    const task = runResumeAnalysis(resumeId, { fileBytes, contentType }, options.analyzer, app.log);
-    inFlightAnalyses.add(task);
-    void task.finally(() => inFlightAnalyses.delete(task));
-  }
-
+export function registerResumeRoutes(app: FastifyInstance): void {
   /**
    * Accepts one resume file as multipart/form-data and stores it, unlinked
    * to any user. @fastify/multipart (registered in app.ts, with
@@ -101,22 +74,20 @@ export function registerResumeRoutes(app: FastifyInstance, options: ResumeRouteO
       // accepted gap as "uploaded, never signed in" (see the resumes
       // migration's header comment), not a new one.
       const token = generateToken();
-      const resume = await createAnonymousResumeUpload({
+      await createAnonymousResumeUpload({
         correlationTokenHash: hashToken(token),
         fileName: file.filename,
         contentType: file.mimetype,
         fileBytes,
       });
 
-      // Title suggestions + summary (ticket c025609). Started only after
-      // the row is committed, and NOT awaited: one model call over a PDF
-      // takes seconds to tens of seconds, and the upload must neither wait
-      // for it nor fail because of it. The visitor spends that time going
-      // through Google sign-in, and the preferences page polls nothing --
-      // it just shows whatever has been stored by the time it asks. If the
-      // process dies mid-analysis, the row keeps its nulls: the same
-      // "no suggestions" result as any other failure.
-      scheduleAnalysis(resume.id, fileBytes, file.mimetype);
+      // Deliberately NO resume analysis here (ticket c025609, review
+      // finding): this route is unauthenticated and unrate-limited, so
+      // starting a paid Claude call from it would let anyone loop uploads
+      // and spend real money with no account at all. Analysis starts only
+      // once the upload is linked to a signed-in user, in the Google OAuth
+      // callback (src/auth/routes.ts) -- which also means uploads that never
+      // complete sign-in are never analyzed.
 
       reply.setCookie(RESUME_TOKEN_COOKIE_NAME, token, resumeTokenCookieOptions());
 

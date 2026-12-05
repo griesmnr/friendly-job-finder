@@ -11,7 +11,7 @@ import {
   findOrCreateUserByEmail,
   findPendingResumeByCorrelationTokenHash,
   findSearchPreferences,
-  linkResumeToUser,
+  linkPendingResumeToUser,
   readGoogleTokens,
   upsertGoogleOAuthToken,
   userHasResume,
@@ -36,6 +36,7 @@ import {
   grantedScopes,
   revokeGoogleToken,
 } from "../integrations/google/oauth.js";
+import type { ResumeAnalysisScheduler } from "../resumes/analysis.js";
 import { RESUME_TOKEN_COOKIE_NAME } from "../resumes/config.js";
 import {
   OAUTH_STATE_COOKIE_NAME,
@@ -148,7 +149,12 @@ function clearTransactionCookies(reply: FastifyReply): void {
   reply.clearCookie(OAUTH_VERIFIER_COOKIE_NAME, { path });
 }
 
-export function registerAuthRoutes(app: FastifyInstance): void {
+export interface AuthRouteOptions {
+  /** Starts title-suggestion analysis for a resume once it is linked (ticket c025609). */
+  resumeAnalysis: ResumeAnalysisScheduler;
+}
+
+export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptions): void {
   /**
    * Starts sign-in: redirects to Google's consent screen.
    *
@@ -427,12 +433,20 @@ export function registerAuthRoutes(app: FastifyInstance): void {
       // GET /auth/google's own check moments earlier.
       const resumeToken = request.cookies[RESUME_TOKEN_COOKIE_NAME];
       if (resumeToken !== undefined && resumeToken !== "") {
-        const linked = await linkResumeToUser(hashToken(resumeToken), user.id);
-        if (!linked) {
+        const linkedResumeId = await linkPendingResumeToUser(hashToken(resumeToken), user.id);
+        if (linkedResumeId === null) {
           request.log.warn(
             { userId: user.id },
             "signed in with no resume linked -- the resume correlation cookie matched no pending upload at callback time",
           );
+        } else {
+          // Title suggestions (ticket c025609). Started here, and only
+          // here: this is the first point the upload belongs to a real,
+          // Google-authenticated user, and linkPendingResumeToUser returns
+          // an id for a given resume at most once, so a replayed or retried
+          // callback cannot trigger a second paid call. Not awaited --
+          // sign-in neither waits for nor can fail because of it.
+          options.resumeAnalysis.schedule(linkedResumeId);
         }
         // Consumed either way: a resume cookie has no further use once this
         // sign-in attempt has resolved one way or the other.

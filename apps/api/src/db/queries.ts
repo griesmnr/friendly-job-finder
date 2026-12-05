@@ -808,11 +808,32 @@ export async function linkResumeToUser(
   correlationTokenHash: string,
   userId: string,
 ): Promise<boolean> {
-  const result = await getPool().query(
-    "UPDATE resumes SET user_id = $1 WHERE correlation_token_hash = $2 AND user_id IS NULL",
+  return (await linkPendingResumeToUser(correlationTokenHash, userId)) !== null;
+}
+
+/**
+ * linkResumeToUser, but returning the id of the resume it linked (or null
+ * if it linked nothing). Same single UPDATE, same `AND user_id IS NULL`
+ * guarantees -- see linkResumeToUser's comment.
+ *
+ * The OAuth callback uses this one, because the id is what starts resume
+ * analysis (ticket c025609). Because the UPDATE is atomic and only ever
+ * matches a still-unlinked row, a given resume yields a non-null id here
+ * AT MOST ONCE, ever: a replayed or retried callback, or two concurrent
+ * callbacks for the same cookie, get null. That is what makes "one
+ * analysis per linked resume" hold without any extra locking.
+ */
+export async function linkPendingResumeToUser(
+  correlationTokenHash: string,
+  userId: string,
+): Promise<string | null> {
+  const result = await getPool().query<{ id: string }>(
+    `UPDATE resumes SET user_id = $1
+     WHERE correlation_token_hash = $2 AND user_id IS NULL
+     RETURNING id`,
     [userId, correlationTokenHash],
   );
-  return (result.rowCount ?? 0) > 0;
+  return result.rows.length > 0 ? result.rows[0].id : null;
 }
 
 /**
@@ -833,11 +854,35 @@ export async function userHasResume(userId: string): Promise<boolean> {
 }
 
 /**
+ * The bytes resume analysis needs, for a LINKED resume that has not been
+ * analyzed yet -- or null if the resume does not exist, is still
+ * anonymous, or already has either analysis column filled in.
+ *
+ * The "still unanalyzed" condition is a second, independent guard against
+ * paying for the same resume twice (the first is linkPendingResumeToUser
+ * returning an id only once). The "linked" condition keeps analysis tied to
+ * a signed-in user: an anonymous upload is never sent to the API.
+ */
+export async function findUnanalyzedLinkedResumeFile(
+  resumeId: string,
+): Promise<{ contentType: string; fileBytes: Buffer } | null> {
+  const result = await getPool().query<{ content_type: string; file_bytes: Buffer }>(
+    `SELECT content_type, file_bytes
+     FROM resumes
+     WHERE id = $1
+       AND user_id IS NOT NULL
+       AND suggested_titles IS NULL
+       AND parsed_summary IS NULL`,
+    [resumeId],
+  );
+  if (result.rows.length === 0) return null;
+  return { contentType: result.rows[0].content_type, fileBytes: result.rows[0].file_bytes };
+}
+
+/**
  * Stores one resume's analysis result (ticket c025609; see
- * src/resumes/analysis.ts). Written by id, not by user: analysis starts at
- * upload time, before sign-in, while the row is still anonymous -- and may
- * finish before OR after linkResumeToUser runs, which is fine, since the
- * two UPDATEs touch disjoint columns.
+ * src/resumes/analysis.ts). Written by id: analysis starts in the OAuth
+ * callback, right after linkPendingResumeToUser links the row.
  *
  * suggested_titles is passed as a JSON string and cast, rather than
  * handing pg the array: pg serializes a JS array parameter as a Postgres
