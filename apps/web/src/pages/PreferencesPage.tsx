@@ -60,10 +60,10 @@ const DATA_SOURCE_LABELS: Record<DataSourceId, string> = {
  *
  * Back-navigation (ticket e4a0d35): a "Back to settings" link, in the same
  * place and style as SettingsPage's own "Back to dashboard" link (ticket
- * 3e9fd91) -- since Settings is now the hub this page is reached from (its
- * "Search preferences" card), not the dashboard directly, the way back
- * mirrors the way in: Dashboard -> Settings -> Preferences -> back to
- * Settings -> back to Dashboard, no dead ends.
+ * 3e9fd91). This page is reached via Settings' "Search preferences" card
+ * (ticket e4a0d35), but also directly from SplashPage's first-time-signin
+ * redirect and DashboardPage's empty-state CTA, so it is not reached
+ * exclusively through Settings.
  */
 export default function PreferencesPage() {
   const [loadState, setLoadState] = useState<LoadState>("loading");

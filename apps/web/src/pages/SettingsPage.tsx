@@ -34,8 +34,7 @@ type LoadState = "loading" | "redirecting" | "error" | "ready";
  *
  * "Search preferences" is a HUB link, not an inline copy of the form:
  * ticket e4a0d35 explicitly rejected merging /preferences' ~500-line form
- * into this page in favor of linking out to it, the same way this page
- * already links out to nothing else yet but is built to. /preferences
+ * into this page in favor of linking out to it. /preferences
  * itself is unchanged by that ticket; only how it's reached from here (and
  * the fact that it now links back to this page -- see its own module
  * comment) changed.
@@ -139,11 +138,12 @@ export default function SettingsPage() {
 
           {/*
             Ticket e4a0d35: Settings is now the hub search preferences are
-            reached from -- a link out to the existing /preferences page,
-            same pattern as the Gmail card above, not an inline copy of its
-            form (explicitly rejected). The dashboard's own former direct
-            link to /preferences was removed in the same ticket so Settings
-            is the single settings-area destination from the dashboard.
+            reached from. Unlike the Gmail card above, which shows its
+            controls inline, this card is only a nav link out to the existing
+            /preferences page -- the form is not copied here (explicitly
+            rejected). The dashboard's own former direct link to /preferences
+            was removed in the same ticket so Settings is the single
+            settings-area destination from the dashboard.
           */}
           <Card data-testid="search-preferences-card">
             <CardHeader>
