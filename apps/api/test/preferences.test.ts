@@ -63,6 +63,14 @@ const VALID_PAYLOAD = {
   dataSources: ["greenhouse"],
 };
 
+/**
+ * What GET /preferences answers after VALID_PAYLOAD has been saved --
+ * `configured: true`, since a save means a row now exists (ticket
+ * 910924a). VALID_PAYLOAD itself stays request-shaped (no `configured`,
+ * which PUT doesn't read) so it still works unmodified as a PUT body.
+ */
+const VALID_PAYLOAD_RESPONSE = { ...VALID_PAYLOAD, configured: true };
+
 describe("GET /preferences", () => {
   it("requires authentication: an unauthenticated request gets 401", async () => {
     const app = buildApp({ logger: false });
@@ -90,6 +98,7 @@ describe("GET /preferences", () => {
       nearLocations: [],
       remoteOk: false,
       dataSources: [],
+      configured: false,
     });
   });
 });
@@ -131,6 +140,7 @@ describe("PUT /preferences", () => {
       nearLocations: ["Seattle, WA", "Remote"],
       remoteOk: true,
       dataSources: ["greenhouse", "lever", "ashby"],
+      configured: true,
     });
 
     const getResponse = await app.inject({
@@ -144,7 +154,35 @@ describe("PUT /preferences", () => {
       nearLocations: ["Seattle, WA", "Remote"],
       remoteOk: true,
       dataSources: ["greenhouse", "lever", "ashby"],
+      configured: true,
     });
+  });
+
+  it("GET's `configured` flips from false to true the moment a user's first save succeeds (ticket 910924a)", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("first-save-flip@example.com");
+    const token = await signInAs(user.id);
+
+    const beforeSave = await app.inject({
+      method: "GET",
+      url: "/preferences",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+    expect((beforeSave.json() as { configured: boolean }).configured).toBe(false);
+
+    await app.inject({
+      method: "PUT",
+      url: "/preferences",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+      payload: VALID_PAYLOAD,
+    });
+
+    const afterSave = await app.inject({
+      method: "GET",
+      url: "/preferences",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+    expect((afterSave.json() as { configured: boolean }).configured).toBe(true);
   });
 
   it("overwrites cleanly on a second save -- a current-state row, not history", async () => {
@@ -182,6 +220,7 @@ describe("PUT /preferences", () => {
       nearLocations: ["Austin, TX"],
       remoteOk: true,
       dataSources: ["usajobs"],
+      configured: true,
     });
 
     // Confirmed against the table directly, not just the route's own
@@ -204,6 +243,7 @@ describe("PUT /preferences", () => {
       nearLocations: ["Austin, TX"],
       remoteOk: true,
       dataSources: ["usajobs"],
+      configured: true,
     });
   });
 
@@ -230,6 +270,7 @@ describe("PUT /preferences", () => {
       nearLocations: [],
       remoteOk: true,
       dataSources: [],
+      configured: true,
     });
   });
 
@@ -285,6 +326,7 @@ describe("PUT /preferences", () => {
       nearLocations: [],
       remoteOk: false,
       dataSources: [],
+      configured: false,
     });
   });
 
@@ -416,6 +458,7 @@ describe("PUT /preferences", () => {
       nearLocations: ["Seattle, WA"],
       remoteOk: false,
       dataSources: [],
+      configured: true,
     });
   });
 
@@ -442,6 +485,7 @@ describe("PUT /preferences", () => {
       nearLocations: ["Seattle"],
       remoteOk: false,
       dataSources: [],
+      configured: true,
     });
   });
 
@@ -468,6 +512,7 @@ describe("PUT /preferences", () => {
       nearLocations: [],
       remoteOk: false,
       dataSources: ["lever"],
+      configured: true,
     });
   });
 
@@ -512,7 +557,7 @@ describe("PUT /preferences", () => {
         url: "/preferences",
         cookies: { [SESSION_COOKIE_NAME]: token },
       });
-      expect(getResponse.json()).toEqual(VALID_PAYLOAD);
+      expect(getResponse.json()).toEqual(VALID_PAYLOAD_RESPONSE);
     });
 
     it("rejects a JSON array body with 400", async () => {
@@ -536,7 +581,7 @@ describe("PUT /preferences", () => {
         url: "/preferences",
         cookies: { [SESSION_COOKIE_NAME]: token },
       });
-      expect(getResponse.json()).toEqual(VALID_PAYLOAD);
+      expect(getResponse.json()).toEqual(VALID_PAYLOAD_RESPONSE);
     });
 
     it("rejects a text/plain body with 400 instead of parsing it as all-fields-omitted", async () => {
@@ -560,7 +605,7 @@ describe("PUT /preferences", () => {
         url: "/preferences",
         cookies: { [SESSION_COOKIE_NAME]: token },
       });
-      expect(getResponse.json()).toEqual(VALID_PAYLOAD);
+      expect(getResponse.json()).toEqual(VALID_PAYLOAD_RESPONSE);
     });
 
     it("rejects snake_case keys (wrong shape) with 400 instead of treating camelCase fields as omitted", async () => {
@@ -589,7 +634,7 @@ describe("PUT /preferences", () => {
         url: "/preferences",
         cookies: { [SESSION_COOKIE_NAME]: token },
       });
-      expect(getResponse.json()).toEqual(VALID_PAYLOAD);
+      expect(getResponse.json()).toEqual(VALID_PAYLOAD_RESPONSE);
     });
 
     it("rejects a body missing a required field with 400 instead of defaulting it to empty", async () => {
@@ -618,7 +663,7 @@ describe("PUT /preferences", () => {
         url: "/preferences",
         cookies: { [SESSION_COOKIE_NAME]: token },
       });
-      expect(getResponse.json()).toEqual(VALID_PAYLOAD);
+      expect(getResponse.json()).toEqual(VALID_PAYLOAD_RESPONSE);
     });
   });
 
@@ -732,6 +777,7 @@ describe("PUT /preferences", () => {
     });
 
     expect(Object.keys(response.json() as object).sort()).toEqual([
+      "configured",
       "dataSources",
       "nearLocations",
       "remoteOk",
@@ -769,6 +815,7 @@ describe("PUT /preferences", () => {
       nearLocations: [],
       remoteOk: false,
       dataSources: [],
+      configured: false,
     });
   });
 
@@ -817,6 +864,7 @@ describe("PUT /preferences", () => {
       nearLocations: ["Bob's City"],
       remoteOk: true,
       dataSources: ["usajobs"],
+      configured: true,
     });
 
     const rows = (await pool.query("SELECT COUNT(*) AS count FROM search_preferences")).rows;
@@ -973,6 +1021,7 @@ describe("GET /preferences/suggested-titles", () => {
       nearLocations: [],
       remoteOk: false,
       dataSources: [],
+      configured: false,
     });
   });
 });
