@@ -384,12 +384,19 @@ export function registerAuthRoutes(app: FastifyInstance): void {
     const scopes = grantedScopes(tokens.scope);
     const gmailGranted = scopes.includes(GMAIL_READONLY_SCOPE);
 
+    // Set as the very first thing inside the try block below, so that
+    // reaching the code AFTER that try/catch (which only happens when the
+    // try did not throw) guarantees this is assigned -- see the non-null
+    // assertion on it below for why that's sound.
+    let signedInUserId: string | undefined;
+
     try {
       // 6. The account. findOrCreateUserByEmail is reused exactly as the
       // magic-link flow used it -- Google's VERIFIED email claim slots into
       // the same place the emailed address did, and normalisation lives in
       // that one function.
       const user = await findOrCreateUserByEmail(identity.email);
+      signedInUserId = user.id;
 
       // 7. The grant. Tokens are encrypted inside this call; no plaintext
       // token is ever handed to the database layer as a storable value.
@@ -448,21 +455,6 @@ export function registerAuthRoutes(app: FastifyInstance): void {
         },
         "signed in with Google",
       );
-
-      // 9. Where to land (ticket b2c6b89). findSearchPreferences(userId)
-      // returns null specifically when no search_preferences row has ever
-      // been written for this user (see that function's own doc comment)
-      // -- a fresh sign-in with no saved preferences yet goes to
-      // /preferences instead of straight to a dashboard with nothing
-      // configured. This mirrors the same check apps/web's SplashPage runs
-      // on mount via GET /auth/session for a user who navigates to "/"
-      // after already being signed in.
-      const preferences = await findSearchPreferences(user.id);
-      // 302, not 303: the inbound request is a GET already.
-      return reply.redirect(
-        preferences === null ? buildPreferencesUrl() : buildDashboardUrl(),
-        302,
-      );
     } catch (err) {
       // A storage failure after a successful exchange: the user consented
       // and we cannot keep it. Hand the grant back rather than silently
@@ -474,6 +466,50 @@ export function registerAuthRoutes(app: FastifyInstance): void {
       await abandonGrant("storage_failed");
       return fail("sign_in_failed");
     }
+
+    // Non-null assertion is sound: the try block above sets this as its
+    // very first statement, and reaching this line means that try did not
+    // throw (every throwing path returns from inside the catch above).
+    const userId = signedInUserId as string;
+
+    // 9. Where to land (ticket b2c6b89). findSearchPreferences(userId)
+    // returns null specifically when no search_preferences row has ever
+    // been written for this user (see that function's own doc comment) --
+    // a fresh sign-in with no saved preferences yet goes to /preferences
+    // instead of straight to a dashboard with nothing configured. This
+    // mirrors the same check apps/web's SplashPage runs on mount via
+    // GET /auth/session for a user who navigates to "/" after already
+    // being signed in.
+    //
+    // DELIBERATELY ITS OWN try/catch, separate from the storage one above
+    // (adversarial review finding on this ticket): by this point the
+    // session cookie has already been set and the Google grant already
+    // stored successfully. Folding this lookup into the storage try would
+    // mean a transient DB hiccup on THIS query alone -- after everything
+    // that actually matters already succeeded -- triggers abandonGrant()
+    // (revoking the just-stored grant) and redirects to an error page,
+    // while the already-set session cookie still goes out on that same
+    // response. The user would land signed in, with Gmail access just
+    // revoked out from under them, and no explanation on screen (worse
+    // still with SplashPage's own mount-time redirect, ticket b2c6b89:
+    // landing on "/?error=sign_in_failed" with a valid session and a
+    // linked resume immediately bounces onward before the error banner is
+    // ever seen). A failure here is a lookup failure, not a sign-in
+    // failure, and it falls back to the dashboard -- which already runs
+    // its own access checks on every load -- rather than undoing anything.
+    let landingUrl = buildDashboardUrl();
+    try {
+      const preferences = await findSearchPreferences(userId);
+      landingUrl = preferences === null ? buildPreferencesUrl() : buildDashboardUrl();
+    } catch (err) {
+      request.log.error(
+        { err: { type: (err as Error).name, message: (err as Error).message }, userId },
+        "could not check saved search preferences after an otherwise-successful Google sign-in -- defaulting to the dashboard",
+      );
+    }
+
+    // 302, not 303: the inbound request is a GET already.
+    return reply.redirect(landingUrl, 302);
   });
 
   /**

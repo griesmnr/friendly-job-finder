@@ -17,6 +17,11 @@ import {
   linkResumeToUser,
   upsertSearchPreferences,
 } from "../src/db/queries.js";
+// Imported as a namespace too (alongside the named imports above), ONLY so
+// the test below can vi.spyOn findSearchPreferences specifically -- every
+// other test in this file uses the real function against the real test
+// database, same as always.
+import * as queries from "../src/db/queries.js";
 import { GMAIL_READONLY_SCOPE, GOOGLE_AUTH_ENDPOINT } from "../src/integrations/google/config.js";
 import { RESUME_TOKEN_COOKIE_NAME } from "../src/resumes/config.js";
 import {
@@ -711,6 +716,54 @@ describe("GET /auth/google/callback", () => {
       expect((whoami.json() as { preferencesConfigured: boolean }).preferencesConfigured).toBe(
         true,
       );
+    });
+
+    it("falls back to /dashboard, without revoking the grant or losing the session, when the preferences lookup itself fails (adversarial review fix)", async () => {
+      // The bug this guards against: findSearchPreferences(userId) used to
+      // run INSIDE the same try/catch as the token/session storage above
+      // it. By the time it ran, the session cookie was already set and the
+      // Google grant already stored successfully -- so a transient failure
+      // on THIS query alone (a DB hiccup, nothing to do with the sign-in
+      // itself) fell into that catch, which calls abandonGrant() (revoking
+      // the grant that had just been stored fine) and redirects to an error
+      // page, while the already-set session cookie still rides along on
+      // that same response. Net effect: signed in, Gmail access silently
+      // revoked, no explanation on screen. The fix moved this lookup into
+      // its own try/catch that falls back to the dashboard instead.
+      configureGoogle();
+      const stub = stubGoogle();
+      const app = buildApp({ logger: false });
+
+      const spy = vi
+        .spyOn(queries, "findSearchPreferences")
+        .mockRejectedValueOnce(new Error("simulated DB hiccup"));
+
+      try {
+        const attempt = await startSignIn(app);
+        const response = await completeCallback(app, attempt);
+
+        // Lands on the dashboard, NOT the error page a sign-in failure
+        // would produce -- this is a lookup failure, not a sign-in one.
+        expect(response.statusCode, response.body).toBe(302);
+        expect(response.headers.location).toBe("http://localhost:5173/dashboard");
+
+        // The session established earlier in the callback is still good.
+        const sessionToken = sessionTokenFromHeaders(response.headers);
+        const whoami = await app.inject({
+          method: "GET",
+          url: "/auth/session",
+          cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+        });
+        expect(whoami.statusCode).toBe(200);
+
+        // The Google grant stored earlier in the callback was NOT revoked
+        // -- no abandonGrant() call happened.
+        expect(stub.revokeCalls).toHaveLength(0);
+        const rows = await tokenRows();
+        expect(rows).toHaveLength(1);
+      } finally {
+        spy.mockRestore();
+      }
     });
   });
 
