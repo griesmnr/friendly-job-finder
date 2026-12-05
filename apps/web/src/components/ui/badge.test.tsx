@@ -1,11 +1,7 @@
 import { APPLICATION_STATUSES } from "@friendly-job-finder/shared";
 import { describe, expect, it } from "vitest";
 
-import {
-  STATUS_BAR_COLOR,
-  STATUS_COLOR_HEX,
-  STATUS_DOT_CLASS,
-} from "@/components/dashboard/statusVisuals";
+import { STATUS_COLOR_HEX, STATUS_DOT_CLASS } from "@/components/dashboard/statusVisuals";
 import { badgeVariants } from "./badge.tsx";
 
 // --------------------------------------------------------------------------
@@ -61,12 +57,6 @@ describe("status color source of truth", () => {
   it("STATUS_DOT_CLASS matches STATUS_COLOR_HEX exactly for every status -- the two literal maps can't drift silently", () => {
     for (const status of APPLICATION_STATUSES) {
       expect(STATUS_DOT_CLASS[status], status).toBe(`bg-[${STATUS_COLOR_HEX[status]}]`);
-    }
-  });
-
-  it("STATUS_BAR_COLOR matches STATUS_COLOR_HEX exactly for every status", () => {
-    for (const status of APPLICATION_STATUSES) {
-      expect(STATUS_BAR_COLOR[status], status).toBe(`bg-[${STATUS_COLOR_HEX[status]}]`);
     }
   });
 

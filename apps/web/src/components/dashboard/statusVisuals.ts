@@ -49,10 +49,11 @@ export const STATUS_COLOR_HEX: Record<ApplicationStatus, string> = {
 };
 
 /**
- * Tailwind arbitrary-value class per status, for the dashboard's
- * status-summary bar -- a solid, full-opacity fill with no text on top of
- * it, so it can use STATUS_COLOR_HEX directly with no contrast
- * adjustment needed.
+ * Tailwind arbitrary-value class per status -- used for Badge's leading
+ * dot (badge.tsx) and the dashboard's "funnel" square grid
+ * (StatusSummary.tsx), both small solid-color decorative fills with no
+ * text on top of them, so they can use STATUS_COLOR_HEX directly with no
+ * contrast adjustment needed.
  *
  * Written out as literal `bg-[#rrggbb]` strings, not derived from
  * STATUS_COLOR_HEX via template-string interpolation: Tailwind's JIT
@@ -63,24 +64,6 @@ export const STATUS_COLOR_HEX: Record<ApplicationStatus, string> = {
  * directly from STATUS_COLOR_HEX, just as a literal rather than a
  * reference, so the two can't drift without being obviously inconsistent
  * side by side.
- */
-export const STATUS_BAR_COLOR: Record<ApplicationStatus, string> = {
-  backlog: "bg-[#caa569]",
-  needs_action: "bg-[#de7258]",
-  applied: "bg-[#ede9e4]",
-  heard_back: "bg-[#7dcd9a]",
-  interviewing: "bg-[#47c675]",
-  offer: "bg-[#2cae5b]",
-  rejected: "bg-[#6a655e]",
-  closed: "bg-[#2d2a27]",
-};
-
-/**
- * Same values as STATUS_BAR_COLOR, as a small decorative square (Badge's
- * leading dot) instead of a bar segment -- separate literal map for the
- * same Tailwind-JIT-can't-see-dynamic-classes reason given above, kept in
- * sync with STATUS_COLOR_HEX by eye since both are three lines apart in
- * the same file.
  */
 export const STATUS_DOT_CLASS: Record<ApplicationStatus, string> = {
   backlog: "bg-[#caa569]",
