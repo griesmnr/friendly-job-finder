@@ -6,6 +6,7 @@ import { registerApplicationRoutes } from "./applications/routes.js";
 import { registerAuthRoutes } from "./auth/routes.js";
 import { redactSensitiveQuery } from "./logging/redact.js";
 import { registerPreferencesRoutes } from "./preferences/routes.js";
+import { type ResumeAnalyzer, disabledResumeAnalyzer } from "./resumes/analysis.js";
 import { MAX_RESUME_SIZE_BYTES } from "./resumes/config.js";
 import { registerResumeRoutes } from "./resumes/routes.js";
 
@@ -30,6 +31,15 @@ export interface BuildAppOptions {
    * process, and it is worth a seam this small.
    */
   logDestination?: { write(msg: string): void };
+  /**
+   * What analyzes an uploaded resume for title suggestions (ticket
+   * c025609, src/resumes/analysis.ts). Defaults to a disabled analyzer
+   * that never makes a call -- so every test that builds an app without
+   * thinking about this gets "feature off", never a live Anthropic
+   * request. src/server.ts is the one place that passes the real,
+   * ANTHROPIC_API_KEY-backed analyzer.
+   */
+  resumeAnalyzer?: ResumeAnalyzer;
 }
 
 const DEFAULT_SAMPLE_STATUS: ApplicationStatus = "applied";
@@ -148,7 +158,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   // AFTER this call -- that's fine, since requireResume is a plain
   // imported function, not something this registration has to run first
   // to make available.
-  registerResumeRoutes(app);
+  registerResumeRoutes(app, { analyzer: options.resumeAnalyzer ?? disabledResumeAnalyzer });
 
   return app;
 }

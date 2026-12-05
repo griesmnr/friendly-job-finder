@@ -1,7 +1,20 @@
 import { buildApp } from "./app.js";
+import { createAnthropicClientFromEnv } from "./integrations/anthropic/client.js";
+import { createClaudeResumeAnalyzer, disabledResumeAnalyzer } from "./resumes/analysis.js";
 
-const app = buildApp();
+// Resume analysis is on only when ANTHROPIC_API_KEY is set; otherwise
+// uploads still work and simply produce no title suggestions (see
+// src/integrations/anthropic/client.ts).
+const anthropicClient = createAnthropicClientFromEnv();
+const app = buildApp({
+  resumeAnalyzer:
+    anthropicClient === null ? disabledResumeAnalyzer : createClaudeResumeAnalyzer(anthropicClient),
+});
 const port = Number(process.env.PORT ?? 3000);
+
+if (anthropicClient === null) {
+  app.log.info("ANTHROPIC_API_KEY is not set: resume title suggestions are disabled");
+}
 
 app
   .listen({ port, host: "0.0.0.0" })

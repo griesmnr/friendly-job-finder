@@ -2,11 +2,16 @@ import {
   DATA_SOURCE_IDS,
   type DataSourceId,
   type SearchPreferencesResponse,
+  type SuggestedTitlesResponse,
   isDataSourceId,
 } from "@friendly-job-finder/shared";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { requireSession } from "../auth/session.js";
-import { findSearchPreferences, upsertSearchPreferences } from "../db/queries.js";
+import {
+  findLatestSuggestedTitlesForUser,
+  findSearchPreferences,
+  upsertSearchPreferences,
+} from "../db/queries.js";
 
 // GET/PUT /preferences: the "search helper" half of onboarding step 3
 // (ticket 6fd665c). Pure preference capture -- no search execution, no
@@ -38,7 +43,7 @@ const DEFAULT_PREFERENCES: SearchPreferencesResponse = {
  * else anyway, so this specific cap is mostly belt-and-suspenders there,
  * but it keeps one rule instead of a special case per field.
  */
-const MAX_ENTRY_LENGTH = 200;
+export const MAX_ENTRY_LENGTH = 200;
 const MAX_ENTRIES_PER_LIST = 50;
 
 /**
@@ -52,7 +57,7 @@ const MAX_ENTRIES_PER_LIST = 50;
  * instead of a leaked database error.
  */
 // biome-ignore lint/suspicious/noControlCharactersInRegex: the control characters are the point of this pattern.
-const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/;
+export const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/;
 
 type FieldResult<T> = { ok: true; value: T } | { ok: false; message: string };
 
@@ -229,6 +234,29 @@ export function registerPreferencesRoutes(app: FastifyInstance): void {
 
     const preferences = await findSearchPreferences(user.id);
     return preferences === null ? DEFAULT_PREFERENCES : toResponse(preferences);
+  });
+
+  /**
+   * Title suggestions inferred from the signed-in user's most recent
+   * resume (ticket c025609; produced at upload time by
+   * src/resumes/analysis.ts). A separate route rather than a new field on
+   * GET /preferences so that the preferences page can render the moment
+   * GET /preferences answers and fill the title chips in afterwards --
+   * this must never become something the whole page waits on.
+   *
+   * Answers immediately with whatever is already stored. It never starts,
+   * retries or waits for analysis: an upload whose analysis is still in
+   * flight, failed, or never ran just answers `[]` here.
+   *
+   * Session-only (no requireResume): an empty answer is the correct
+   * response for a user with no resume, not a 403.
+   */
+  app.get("/preferences/suggested-titles", { preHandler: requireSession }, async (request) => {
+    const user = request.authUser as NonNullable<typeof request.authUser>;
+
+    const suggestedTitles = await findLatestSuggestedTitlesForUser(user.id);
+    const response: SuggestedTitlesResponse = { suggestedTitles: suggestedTitles ?? [] };
+    return response;
   });
 
   /**

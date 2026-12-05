@@ -1,14 +1,23 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
-import { hashToken } from "../src/auth/tokens.js";
+import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
+import { generateToken, hashToken } from "../src/auth/tokens.js";
 import { closePool, getPool } from "../src/db/client.js";
 import {
   createAnonymousResumeUpload,
+  createSession,
   createUser,
   findPendingResumeByCorrelationTokenHash,
   linkResumeToUser,
 } from "../src/db/queries.js";
+import type { AnthropicMessagesClient } from "../src/integrations/anthropic/client.js";
+import {
+  type ResumeAnalysisOutcome,
+  type ResumeAnalyzer,
+  createClaudeResumeAnalyzer,
+} from "../src/resumes/analysis.js";
 import { RESUME_TOKEN_COOKIE_NAME } from "../src/resumes/config.js";
+import { truncateTestTables } from "./helpers/test-db-guard.js";
 
 // --------------------------------------------------------------------------
 // Runs against a REAL Postgres, migrated with apps/api's migrate:up -- same
@@ -32,7 +41,9 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
-  await pool.query("TRUNCATE users, resumes RESTART IDENTITY CASCADE");
+  // Through the guard like every other suite (ticket dc5fe83) -- this file
+  // used to issue its TRUNCATE directly, bypassing that check.
+  await truncateTestTables(pool, ["users", "resumes"]);
 });
 
 afterAll(async () => {
@@ -363,5 +374,204 @@ describe("linkResumeToUser", () => {
     const linked = await linkResumeToUser("no-such-hash-exists", user.id);
 
     expect(linked).toBe(false);
+  });
+});
+
+// --------------------------------------------------------------------------
+// Resume analysis at upload time (ticket c025609). The Anthropic API is
+// never called: each test injects either a fake AnthropicMessagesClient
+// (wrapped in the real createClaudeResumeAnalyzer, so the real request
+// building and reply parsing run) or a fake ResumeAnalyzer. Analysis runs
+// in the background after the upload responds; `await app.close()` is the
+// deterministic "background work finished" point (see registerResumeRoutes'
+// onClose hook).
+// --------------------------------------------------------------------------
+
+const REAL_PDF_HEADER = "%PDF-1.7\nresume bytes for analysis tests\n%%EOF";
+
+const ANALYSIS_REPLY = {
+  readable: true,
+  suggested_titles: ["Software Engineer", "Backend Engineer"],
+  summary: "Backend-heavy engineer: APIs, Postgres, queues and deploy tooling.",
+};
+
+/** Fake client answering with `reply` (or rejecting with it); records each request. */
+function fakeAnthropicClient(reply: unknown | Error) {
+  let calls = 0;
+  const client: AnthropicMessagesClient = {
+    beta: {
+      messages: {
+        async create() {
+          calls += 1;
+          if (reply instanceof Error) throw reply;
+          return {
+            id: "msg_test",
+            type: "message",
+            role: "assistant",
+            model: "claude-opus-5-5",
+            content: [{ type: "text", text: JSON.stringify(reply), citations: null }],
+            stop_reason: "end_turn",
+            stop_sequence: null,
+            stop_details: null,
+            usage: { input_tokens: 1, output_tokens: 1 },
+          } as never;
+        },
+      },
+    },
+  };
+  return { client, callCount: () => calls };
+}
+
+async function analysisColumns() {
+  const result = await pool.query<{
+    suggested_titles: unknown;
+    parsed_summary: string | null;
+  }>("SELECT suggested_titles, parsed_summary FROM resumes");
+  return result.rows;
+}
+
+describe("resume analysis at upload time", () => {
+  it("makes exactly one Anthropic call per upload and stores the suggested titles and summary on the row", async () => {
+    const fake = fakeAnthropicClient(ANALYSIS_REPLY);
+    const app = buildApp({
+      logger: false,
+      resumeAnalyzer: createClaudeResumeAnalyzer(fake.client),
+    });
+
+    const response = await uploadResume(app, { content: REAL_PDF_HEADER });
+    expect(response.statusCode).toBe(200);
+    await app.close();
+
+    expect(fake.callCount()).toBe(1);
+    expect(await analysisColumns()).toEqual([
+      {
+        suggested_titles: ANALYSIS_REPLY.suggested_titles,
+        parsed_summary: ANALYSIS_REPLY.summary,
+      },
+    ]);
+  });
+
+  it("on an API failure: the upload still succeeds, the cookie is still set, and both columns stay null", async () => {
+    const fake = fakeAnthropicClient(new Error("simulated API outage"));
+    const app = buildApp({
+      logger: false,
+      resumeAnalyzer: createClaudeResumeAnalyzer(fake.client),
+    });
+
+    const response = await uploadResume(app, { content: REAL_PDF_HEADER });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ status: "received" });
+    expect(cookieValue(response.headers, RESUME_TOKEN_COOKIE_NAME)).toBeTruthy();
+    await app.close();
+
+    expect(fake.callCount()).toBe(1);
+    expect(await analysisColumns()).toEqual([{ suggested_titles: null, parsed_summary: null }]);
+  });
+
+  it("a failed analysis does not affect the dashboard gate: once linked, the user still gets past requireResume", async () => {
+    const fake = fakeAnthropicClient(new Error("simulated API outage"));
+    const app = buildApp({
+      logger: false,
+      resumeAnalyzer: createClaudeResumeAnalyzer(fake.client),
+    });
+
+    const upload = await uploadResume(app, { content: REAL_PDF_HEADER });
+    const resumeToken = cookieValue(upload.headers, RESUME_TOKEN_COOKIE_NAME) as string;
+    const user = await createUser("gate@example.com");
+    expect(await linkResumeToUser(hashToken(resumeToken), user.id)).toBe(true);
+
+    const sessionToken = generateToken();
+    await createSession({
+      userId: user.id,
+      tokenHash: hashToken(sessionToken),
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    const dashboard = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+    });
+    await app.close();
+
+    expect(dashboard.statusCode).toBe(200);
+    expect(await analysisColumns()).toEqual([{ suggested_titles: null, parsed_summary: null }]);
+  });
+
+  it("responds to the upload without waiting for analysis to finish", async () => {
+    let release: (outcome: ResumeAnalysisOutcome) => void = () => {};
+    let started = false;
+    const slowAnalyzer: ResumeAnalyzer = {
+      analyze() {
+        started = true;
+        return new Promise((resolve) => {
+          release = resolve;
+        });
+      },
+    };
+    const app = buildApp({ logger: false, resumeAnalyzer: slowAnalyzer });
+
+    const response = await uploadResume(app, { content: REAL_PDF_HEADER });
+
+    // Answered while analysis is still pending.
+    expect(response.statusCode).toBe(200);
+    expect(started).toBe(true);
+    expect(await analysisColumns()).toEqual([{ suggested_titles: null, parsed_summary: null }]);
+
+    release({
+      status: "analyzed",
+      analysis: { suggestedTitles: ["Data Engineer"], summary: "Pipelines." },
+    });
+    await app.close();
+
+    expect(await analysisColumns()).toEqual([
+      { suggested_titles: ["Data Engineer"], parsed_summary: "Pipelines." },
+    ]);
+  });
+
+  it("makes no API call for a non-PDF upload, and leaves both columns null", async () => {
+    const fake = fakeAnthropicClient(ANALYSIS_REPLY);
+    const app = buildApp({
+      logger: false,
+      resumeAnalyzer: createClaudeResumeAnalyzer(fake.client),
+    });
+
+    const response = await uploadResume(app, {
+      fileName: "resume.docx",
+      contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      content: "PK\u0003\u0004 zip bytes",
+    });
+    expect(response.statusCode).toBe(200);
+    await app.close();
+
+    expect(fake.callCount()).toBe(0);
+    expect(await analysisColumns()).toEqual([{ suggested_titles: null, parsed_summary: null }]);
+  });
+
+  it("makes no API call by default: buildApp() without a resumeAnalyzer never analyzes", async () => {
+    const app = buildApp({ logger: false });
+    const response = await uploadResume(app, { content: REAL_PDF_HEADER });
+    expect(response.statusCode).toBe(200);
+    await app.close();
+
+    expect(await analysisColumns()).toEqual([{ suggested_titles: null, parsed_summary: null }]);
+  });
+
+  it("never logs the resume's content, the suggested titles or the summary", async () => {
+    const lines: string[] = [];
+    const fake = fakeAnthropicClient(ANALYSIS_REPLY);
+    const app = buildApp({
+      logDestination: { write: (line) => lines.push(line) },
+      resumeAnalyzer: createClaudeResumeAnalyzer(fake.client),
+    });
+
+    await uploadResume(app, { content: REAL_PDF_HEADER });
+    await app.close();
+
+    const logged = lines.join("\n");
+    expect(logged).toContain("resume analysis stored");
+    expect(logged).not.toContain("Backend Engineer");
+    expect(logged).not.toContain(ANALYSIS_REPLY.summary);
+    expect(logged).not.toContain("resume bytes for analysis tests");
+    expect(logged).not.toContain(Buffer.from(REAL_PDF_HEADER).toString("base64"));
   });
 });

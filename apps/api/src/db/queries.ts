@@ -831,3 +831,58 @@ export async function userHasResume(userId: string): Promise<boolean> {
   );
   return result.rows[0].exists;
 }
+
+/**
+ * Stores one resume's analysis result (ticket c025609; see
+ * src/resumes/analysis.ts). Written by id, not by user: analysis starts at
+ * upload time, before sign-in, while the row is still anonymous -- and may
+ * finish before OR after linkResumeToUser runs, which is fine, since the
+ * two UPDATEs touch disjoint columns.
+ *
+ * suggested_titles is passed as a JSON string and cast, rather than
+ * handing pg the array: pg serializes a JS array parameter as a Postgres
+ * ARRAY literal, which is not valid jsonb.
+ */
+export async function saveResumeAnalysis(
+  resumeId: string,
+  analysis: { suggestedTitles: string[]; summary: string },
+): Promise<void> {
+  await getPool().query(
+    "UPDATE resumes SET suggested_titles = $2::jsonb, parsed_summary = $3 WHERE id = $1",
+    [resumeId, JSON.stringify(analysis.suggestedTitles), analysis.summary],
+  );
+}
+
+/**
+ * The suggested titles from this user's MOST RECENT resume, or null if
+ * they have no linked resume or that resume has not been (or could not
+ * be) analyzed. A pure read of whatever is already stored -- it never
+ * triggers or waits on analysis, which is what lets GET
+ * /preferences/suggested-titles answer immediately.
+ *
+ * Most recent by created_at, not "most recent that has suggestions": if
+ * the newest resume failed analysis, falling back to an older resume's
+ * titles would pre-fill chips describing a resume the user has since
+ * replaced. (Today one sign-in links exactly one upload, so this mostly
+ * matters once multi-resume management, ticket 2876bb5, exists.)
+ *
+ * jsonb is parsed by pg already; anything that is not an array of strings
+ * (a row written outside saveResumeAnalysis) is treated as null rather
+ * than trusted.
+ */
+export async function findLatestSuggestedTitlesForUser(userId: string): Promise<string[] | null> {
+  const result = await getPool().query<{ suggested_titles: unknown }>(
+    `SELECT suggested_titles
+     FROM resumes
+     WHERE user_id = $1
+     ORDER BY created_at DESC, id DESC
+     LIMIT 1`,
+    [userId],
+  );
+  if (result.rows.length === 0) return null;
+  const titles = result.rows[0].suggested_titles;
+  if (!Array.isArray(titles) || !titles.every((title) => typeof title === "string")) {
+    return null;
+  }
+  return titles;
+}

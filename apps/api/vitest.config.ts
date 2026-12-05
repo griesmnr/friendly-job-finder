@@ -4,6 +4,9 @@ export default defineConfig({
   test: {
     environment: "node",
     include: ["test/**/*.test.ts", "src/**/*.test.ts"],
+    // Makes a live Anthropic API call from any test impossible (ticket
+    // c025609) -- see the file's own header.
+    setupFiles: ["test/setup/no-live-anthropic.ts"],
     // Test FILES run one after another instead of in parallel workers.
     //
     // Several suites here talk to one real Postgres (see test/db.test.ts's

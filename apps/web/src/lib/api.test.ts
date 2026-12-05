@@ -3,6 +3,7 @@ import {
   disconnectGmail,
   getPreferences,
   getSession,
+  getSuggestedTitles,
   googleSignInUrl,
   listApplications,
   savePreferences,
@@ -254,5 +255,47 @@ describe("savePreferences", () => {
     });
 
     expect(result.ok).toBe(false);
+  });
+});
+
+describe("getSuggestedTitles", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function json(body: unknown, status = 200) {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  }
+
+  it("returns the suggested titles on success, from the right URL", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json({ suggestedTitles: ["A", "B"] })));
+
+    expect(await getSuggestedTitles()).toEqual({ ok: true, data: { suggestedTitles: ["A", "B"] } });
+    const [url] = vi.mocked(fetch).mock.calls[0] as [string];
+    expect(url).toBe("/api/preferences/suggested-titles");
+  });
+
+  it("returns a failure result (not a throw) on a non-2xx", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 401 })));
+    expect(await getSuggestedTitles()).toEqual({ ok: false, status: 401 });
+  });
+
+  it("returns a failure result instead of throwing when fetch itself rejects", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+    expect(await getSuggestedTitles()).toEqual({ ok: false, status: 0 });
+  });
+
+  it.each([
+    ["non-JSON", new Response("not json", { status: 200 })],
+    ["missing field", json({})],
+    ["null body", json(null)],
+    ["non-string entries", json({ suggestedTitles: ["ok", 3] })],
+    ["not an array", json({ suggestedTitles: "Engineer" })],
+  ])("rejects a malformed 200 body (%s) rather than trusting it", async (_label, response) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
+    expect(await getSuggestedTitles()).toEqual({ ok: false, status: 0 });
   });
 });

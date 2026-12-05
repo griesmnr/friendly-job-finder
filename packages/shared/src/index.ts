@@ -151,3 +151,18 @@ export interface SearchPreferencesResponse {
   /** Which of DATA_SOURCE_IDS are enabled. Empty is allowed -- it means none yet. */
   dataSources: DataSourceId[];
 }
+
+/**
+ * The wire contract for GET /preferences/suggested-titles
+ * (apps/api/src/preferences/routes.ts, ticket c025609): job titles
+ * inferred from the signed-in user's most recent resume, for the
+ * preferences page to pre-fill as title chips.
+ *
+ * Always an array, never null: "no resume", "not analyzed yet", "analysis
+ * failed" and "nothing to suggest" all answer `[]`, because the page
+ * treats them identically (blank chips, exactly as before suggestions
+ * existed).
+ */
+export interface SuggestedTitlesResponse {
+  suggestedTitles: string[];
+}

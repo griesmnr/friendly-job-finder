@@ -1,11 +1,11 @@
 import type { DataSourceId } from "@friendly-job-finder/shared";
 import { DATA_SOURCE_IDS } from "@friendly-job-finder/shared";
-import { type KeyboardEvent, useEffect, useState } from "react";
+import { type KeyboardEvent, useEffect, useRef, useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { getPreferences, savePreferences } from "@/lib/api";
+import { getPreferences, getSuggestedTitles, savePreferences } from "@/lib/api";
 import { navigate } from "@/lib/router";
 
 type LoadState = "loading" | "redirecting" | "error" | "ready";
@@ -54,6 +54,19 @@ export default function PreferencesPage() {
   const [remoteOk, setRemoteOk] = useState(false);
   const [dataSources, setDataSources] = useState<DataSourceId[]>([]);
 
+  // Resume-based title suggestions (ticket c025609). `null` while the
+  // fetch is in flight; `[]` for "nothing to suggest", including every
+  // failure -- a failed suggestion fetch is never an error state, the
+  // chips just start blank, exactly as before suggestions existed.
+  const [suggestedTitles, setSuggestedTitles] = useState<string[] | null>(null);
+  // Whether the suggestions were actually put into the chip field.
+  const [prefilled, setPrefilled] = useState(false);
+  // Set the moment the user adds or removes a title chip themselves. Once
+  // they have, suggestions arriving later must not touch the field.
+  const titlesTouchedRef = useRef(false);
+  // The pre-fill decision is made exactly once per page visit.
+  const prefillDecidedRef = useRef(false);
+
   useEffect(() => {
     let cancelled = false;
 
@@ -92,6 +105,57 @@ export default function PreferencesPage() {
       cancelled = true;
     };
   }, []);
+
+  // Fetched independently of, and in parallel with, GET /preferences
+  // above. Nothing on the page waits for it: the form renders as soon as
+  // the preferences load, and only the title field shows a loading state
+  // while this is still out.
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadSuggestions() {
+      // getSuggestedTitles never rejects. A 401 here is ignored on
+      // purpose: GET /preferences gets the same 401 and owns the redirect.
+      const result = await getSuggestedTitles();
+      if (cancelled) return;
+      setSuggestedTitles(result.ok ? result.data.suggestedTitles : []);
+    }
+
+    loadSuggestions();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Pre-fill, once both requests have finished. Only for a user whose
+  // loaded titleInclude is EMPTY (first time through onboarding, or never
+  // set any) and who has not touched the title field yet: a user's own
+  // saved or freshly typed titles are never replaced or merged into.
+  //
+  // Whichever of the two requests finishes last triggers the decision;
+  // either order works. Suggestions become ordinary chips (removable, and
+  // saved only when the user clicks Save, like any other edit) -- there is
+  // no separate "suggested" state per chip.
+  useEffect(() => {
+    if (loadState !== "ready" || suggestedTitles === null || prefillDecidedRef.current) return;
+    prefillDecidedRef.current = true;
+
+    if (titlesTouchedRef.current || titleInclude.length > 0 || suggestedTitles.length === 0) {
+      return;
+    }
+    setTitleInclude(suggestedTitles);
+    setPrefilled(true);
+  }, [loadState, suggestedTitles, titleInclude]);
+
+  function handleTitleChange(values: string[]) {
+    titlesTouchedRef.current = true;
+    setTitleInclude(values);
+  }
+
+  // Only worth showing while a pre-fill could still happen.
+  const suggestionsLoading =
+    suggestedTitles === null && titleInclude.length === 0 && !titlesTouchedRef.current;
 
   function toggleDataSource(id: DataSourceId) {
     setDataSources((current) =>
@@ -152,23 +216,6 @@ export default function PreferencesPage() {
         <div className="flex flex-col gap-6">
           <Card>
             <CardHeader>
-              <CardTitle className="text-xl">Job titles</CardTitle>
-              <CardDescription>
-                Phrases that qualify a role, e.g. "Staff Engineer". Any match passes.
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              <ChipInput
-                values={titleInclude}
-                onChange={setTitleInclude}
-                placeholder="Type a title and press Enter"
-                testIdPrefix="title"
-              />
-            </CardContent>
-          </Card>
-
-          <Card>
-            <CardHeader>
               <CardTitle className="text-xl">Cities</CardTitle>
               <CardDescription>Places you'd consider commuting to.</CardDescription>
             </CardHeader>
@@ -223,6 +270,47 @@ export default function PreferencesPage() {
                   </label>
                 ))}
               </div>
+            </CardContent>
+          </Card>
+
+          {/*
+            Job titles is deliberately the LAST field (design e2887a7): it
+            may arrive pre-filled from the user's resume, so it should read
+            as "here's what we inferred, clean it up" after everything else
+            is set, not lead the form with an auto-filled field. Being last
+            also gives the suggestion fetch the whole rest of the form to
+            finish in.
+          */}
+          <Card data-testid="title-card">
+            <CardHeader>
+              <CardTitle className="text-xl">Job titles</CardTitle>
+              <CardDescription>
+                Phrases that qualify a role, e.g. "Staff Engineer". Any match passes.
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <ChipInput
+                values={titleInclude}
+                onChange={handleTitleChange}
+                placeholder="Type a title and press Enter"
+                testIdPrefix="title"
+              />
+              {suggestionsLoading && (
+                <output
+                  data-testid="title-suggestions-loading"
+                  className="mt-3 block text-sm text-muted-foreground"
+                >
+                  Looking at your resume for title ideas...
+                </output>
+              )}
+              {prefilled && (
+                <p
+                  data-testid="title-suggestions-note"
+                  className="mt-3 text-sm text-muted-foreground"
+                >
+                  Started from your resume. Remove anything that doesn't fit, or add your own.
+                </p>
+              )}
             </CardContent>
           </Card>
 
