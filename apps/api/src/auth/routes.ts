@@ -11,6 +11,7 @@ import {
   findOrCreateUserByEmail,
   findPendingResumeByCorrelationTokenHash,
   findSearchPreferences,
+  findSessionUser,
   linkResumeToUser,
   readGoogleTokens,
   upsertGoogleOAuthToken,
@@ -40,6 +41,7 @@ import { RESUME_TOKEN_COOKIE_NAME } from "../resumes/config.js";
 import {
   OAUTH_STATE_COOKIE_NAME,
   OAUTH_VERIFIER_COOKIE_NAME,
+  SESSION_COOKIE_NAME,
   type SignInErrorReason,
   buildDashboardUrl,
   buildPreferencesUrl,
@@ -116,6 +118,27 @@ function resolveSignInConfig(): GoogleOAuthConfig {
 }
 
 /**
+ * Ticket 8749d39: does this request carry a session cookie for a user who
+ * is actually, currently signed in?
+ *
+ * Deliberately NOT `requireSession` (./session.ts) -- that hook answers a
+ * missing/invalid session with a 401 and stops the request, which is
+ * exactly wrong here: GET /auth/google must accept EITHER a signed-in
+ * session (this check) OR a brand-new visitor with no session at all (the
+ * resume-cookie gate below). Looked up the same way requireSession does --
+ * cookie present, hashed, matched against a live, unexpired `sessions` row
+ * -- just without the "else 401" behaviour bolted on.
+ */
+async function hasValidSession(request: FastifyRequest): Promise<boolean> {
+  const token = request.cookies[SESSION_COOKIE_NAME];
+  if (token === undefined || token === "") {
+    return false;
+  }
+  const user = await findSessionUser(hashToken(token));
+  return user !== null;
+}
+
+/**
  * Maps a configuration failure to a 500 that names the variable to set.
  *
  * 500, not 400: the request is fine, the server is not configured. The
@@ -169,6 +192,21 @@ export function registerAuthRoutes(app: FastifyInstance): void {
    * client calls the resume endpoint and then simply enables a link that
    * points here; whether this route accepts the resulting request is
    * decided here, every time, regardless of what the client believed.
+   *
+   * EXCEPTION (ticket 8749d39): the resume gate above only makes sense for
+   * a brand-new, not-yet-signed-in visitor going through the pre-auth
+   * resume-upload-then-link flow. An ALREADY-signed-in user hitting this
+   * same route -- via 3f76583's "Reconnect Gmail" / "Grant Gmail access"
+   * links, shown when a connection was disconnected or Gmail's scope was
+   * declined -- is doing a RE-auth of an existing account, not a sign-up:
+   * their resume was already linked at their original sign-in, so they
+   * would always fail the resume check and bounce in a loop (see that
+   * ticket for the concrete failure). A valid session cookie is checked
+   * FIRST, before the resume cookie is even looked at, and short-circuits
+   * straight to Google if present -- no resume-cookie requirement at all
+   * for this case. A missing/invalid/expired session cookie falls straight
+   * through to the unchanged resume-gate logic below, exactly as before
+   * this ticket.
    */
   app.get(GOOGLE_SIGN_IN_PATH, async (request, reply) => {
     let config: GoogleOAuthConfig;
@@ -181,19 +219,24 @@ export function registerAuthRoutes(app: FastifyInstance): void {
       throw err;
     }
 
-    const resumeToken = request.cookies[RESUME_TOKEN_COOKIE_NAME];
-    if (resumeToken === undefined || resumeToken === "") {
-      request.log.warn("sign-in was requested with no resume correlation cookie");
-      return reply.redirect(buildSignInErrorUrl("resume_required"), 302);
-    }
-    const pendingResume = await findPendingResumeByCorrelationTokenHash(hashToken(resumeToken));
-    if (pendingResume === null) {
-      // The cookie is present but matches no row -- garbage, forged, or a
-      // token from a resume the OAuth cookie's own TTL outlived. Same
-      // outcome as "no cookie at all": the browser has no resume this app
-      // can find.
-      request.log.warn("sign-in was requested with a resume correlation cookie matching no upload");
-      return reply.redirect(buildSignInErrorUrl("resume_required"), 302);
+    const alreadySignedIn = await hasValidSession(request);
+    if (!alreadySignedIn) {
+      const resumeToken = request.cookies[RESUME_TOKEN_COOKIE_NAME];
+      if (resumeToken === undefined || resumeToken === "") {
+        request.log.warn("sign-in was requested with no resume correlation cookie");
+        return reply.redirect(buildSignInErrorUrl("resume_required"), 302);
+      }
+      const pendingResume = await findPendingResumeByCorrelationTokenHash(hashToken(resumeToken));
+      if (pendingResume === null) {
+        // The cookie is present but matches no row -- garbage, forged, or a
+        // token from a resume the OAuth cookie's own TTL outlived. Same
+        // outcome as "no cookie at all": the browser has no resume this app
+        // can find.
+        request.log.warn(
+          "sign-in was requested with a resume correlation cookie matching no upload",
+        );
+        return reply.redirect(buildSignInErrorUrl("resume_required"), 302);
+      }
     }
 
     const state = createStateValue();
