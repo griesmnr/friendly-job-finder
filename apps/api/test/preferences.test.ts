@@ -3,7 +3,13 @@ import { buildApp } from "../src/app.js";
 import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
 import { generateToken, hashToken } from "../src/auth/tokens.js";
 import { closePool, getPool } from "../src/db/client.js";
-import { createSession, createUser } from "../src/db/queries.js";
+import {
+  createAnonymousResumeUpload,
+  createSession,
+  createUser,
+  linkResumeToUser,
+  saveResumeAnalysis,
+} from "../src/db/queries.js";
 import { truncateTestTables } from "./helpers/test-db-guard.js";
 
 // --------------------------------------------------------------------------
@@ -28,7 +34,7 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
-  await truncateTestTables(pool, ["users", "search_preferences", "sessions"]);
+  await truncateTestTables(pool, ["users", "search_preferences", "sessions", "resumes"]);
 });
 
 afterAll(async () => {
@@ -815,5 +821,158 @@ describe("PUT /preferences", () => {
 
     const rows = (await pool.query("SELECT COUNT(*) AS count FROM search_preferences")).rows;
     expect(Number(rows[0].count)).toBe(2);
+  });
+});
+
+/**
+ * Uploads (directly through the query layer) and links a resume for a
+ * user, optionally with an analysis result already stored, and an explicit
+ * created_at so "most recent" is deterministic.
+ */
+async function linkedResume(
+  userId: string,
+  options: { createdAt: string; suggestedTitles?: string[] },
+): Promise<string> {
+  const correlationTokenHash = hashToken(generateToken());
+  const resume = await createAnonymousResumeUpload({
+    correlationTokenHash,
+    fileName: "resume.pdf",
+    contentType: "application/pdf",
+    fileBytes: Buffer.from("%PDF-1.7"),
+  });
+  await linkResumeToUser(correlationTokenHash, userId);
+  await pool.query("UPDATE resumes SET created_at = $2 WHERE id = $1", [
+    resume.id,
+    options.createdAt,
+  ]);
+  if (options.suggestedTitles !== undefined) {
+    await saveResumeAnalysis(resume.id, {
+      suggestedTitles: options.suggestedTitles,
+      summary: "summary",
+    });
+  }
+  return resume.id;
+}
+
+async function getSuggestedTitles(app: ReturnType<typeof buildApp>, token?: string) {
+  return app.inject({
+    method: "GET",
+    url: "/preferences/suggested-titles",
+    ...(token === undefined ? {} : { cookies: { [SESSION_COOKIE_NAME]: token } }),
+  });
+}
+
+describe("GET /preferences/suggested-titles", () => {
+  it("requires authentication: an unauthenticated request gets 401", async () => {
+    const app = buildApp({ logger: false });
+    const response = await getSuggestedTitles(app);
+    expect(response.statusCode).toBe(401);
+  });
+
+  it("answers [] (not 403/404) for a user with no resume", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("noresume@example.com");
+    const response = await getSuggestedTitles(app, await signInAs(user.id));
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ suggestedTitles: [], pending: false });
+  });
+
+  it("answers [] with pending:false for an unanalyzed resume whose analysis is NOT running (failed, skipped, or lost to a restart)", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("pending@example.com");
+    await linkedResume(user.id, { createdAt: "2026-01-01T00:00:00Z" });
+
+    const response = await getSuggestedTitles(app, await signInAs(user.id));
+    expect(response.json()).toEqual({ suggestedTitles: [], pending: false });
+  });
+
+  it("answers the stored titles for an analyzed resume, in order", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("done@example.com");
+    await linkedResume(user.id, {
+      createdAt: "2026-01-01T00:00:00Z",
+      suggestedTitles: ["Software Engineer", "Backend Engineer"],
+    });
+
+    const response = await getSuggestedTitles(app, await signInAs(user.id));
+    expect(response.json()).toEqual({
+      suggestedTitles: ["Software Engineer", "Backend Engineer"],
+      pending: false,
+    });
+  });
+
+  it("uses the MOST RECENT resume, even when that one has no suggestions and an older one does", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("two@example.com");
+    await linkedResume(user.id, {
+      createdAt: "2026-01-01T00:00:00Z",
+      suggestedTitles: ["Old Title"],
+    });
+    await linkedResume(user.id, { createdAt: "2026-02-01T00:00:00Z" });
+
+    const response = await getSuggestedTitles(app, await signInAs(user.id));
+    expect(response.json()).toEqual({ suggestedTitles: [], pending: false });
+  });
+
+  it("never returns another user's suggestions", async () => {
+    const app = buildApp({ logger: false });
+    const owner = await createUser("owner@example.com");
+    const other = await createUser("other@example.com");
+    await linkedResume(owner.id, {
+      createdAt: "2026-01-01T00:00:00Z",
+      suggestedTitles: ["Owner Title"],
+    });
+
+    const response = await getSuggestedTitles(app, await signInAs(other.id));
+    expect(response.json()).toEqual({ suggestedTitles: [], pending: false });
+  });
+
+  it("ignores an unlinked (still-anonymous) upload", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("anon@example.com");
+    const resume = await createAnonymousResumeUpload({
+      correlationTokenHash: hashToken(generateToken()),
+      fileName: "resume.pdf",
+      contentType: "application/pdf",
+      fileBytes: Buffer.from("%PDF-1.7"),
+    });
+    await saveResumeAnalysis(resume.id, { suggestedTitles: ["Anon"], summary: "s" });
+
+    const response = await getSuggestedTitles(app, await signInAs(user.id));
+    expect(response.json()).toEqual({ suggestedTitles: [], pending: false });
+  });
+
+  it("treats a malformed stored value (not an array of strings) as no suggestions", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("weird@example.com");
+    const resumeId = await linkedResume(user.id, { createdAt: "2026-01-01T00:00:00Z" });
+    await pool.query(`UPDATE resumes SET suggested_titles = '{"a": 1}'::jsonb WHERE id = $1`, [
+      resumeId,
+    ]);
+
+    const response = await getSuggestedTitles(app, await signInAs(user.id));
+    expect(response.json()).toEqual({ suggestedTitles: [], pending: false });
+  });
+
+  it("does not change GET /preferences' response shape", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("shape@example.com");
+    await linkedResume(user.id, {
+      createdAt: "2026-01-01T00:00:00Z",
+      suggestedTitles: ["Software Engineer"],
+    });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/preferences",
+      cookies: { [SESSION_COOKIE_NAME]: await signInAs(user.id) },
+    });
+    expect(response.json()).toEqual({
+      titleInclude: [],
+      nearLocations: [],
+      remoteOk: false,
+      dataSources: [],
+    });
   });
 });

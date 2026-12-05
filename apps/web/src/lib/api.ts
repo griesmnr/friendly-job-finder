@@ -2,6 +2,7 @@ import type {
   DataSourceId,
   ListApplicationsResponse,
   SearchPreferencesResponse,
+  SuggestedTitlesResponse,
 } from "@friendly-job-finder/shared";
 
 // apps/api is a separate origin in dev (see docker-compose.yml / vite.config.ts
@@ -263,6 +264,47 @@ export async function getPreferences(): Promise<GetPreferencesResult> {
   try {
     const data = (await response.json()) as SearchPreferencesResponse;
     return { ok: true, data };
+  } catch {
+    return { ok: false, status: 0 };
+  }
+}
+
+export type GetSuggestedTitlesResult =
+  | { ok: true; data: SuggestedTitlesResponse }
+  | { ok: false; status: number };
+
+/**
+ * Fetches job titles inferred from the signed-in user's resume, from GET
+ * /preferences/suggested-titles (ticket c025609). The server answers
+ * immediately with whatever analysis has stored so far -- often `[]`.
+ *
+ * Same never-rejects, discriminated-result contract as getPreferences.
+ * Additionally, a 200 whose body is not `{ suggestedTitles: string[] }`
+ * is reported as a failure rather than trusted: these values become title
+ * chips, so a malformed entry must not reach the page.
+ */
+export async function getSuggestedTitles(): Promise<GetSuggestedTitlesResult> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}/preferences/suggested-titles`);
+  } catch {
+    return { ok: false, status: 0 };
+  }
+
+  if (!response.ok) {
+    return { ok: false, status: response.status };
+  }
+
+  try {
+    const data = (await response.json()) as Partial<SuggestedTitlesResponse> | null;
+    const titles = data?.suggestedTitles;
+    if (!Array.isArray(titles) || !titles.every((title) => typeof title === "string")) {
+      return { ok: false, status: 0 };
+    }
+    // Only a literal `true` keeps the page re-fetching; anything else
+    // (missing, malformed) is read as "final", which errs toward asking
+    // less, never more.
+    return { ok: true, data: { suggestedTitles: titles, pending: data?.pending === true } };
   } catch {
     return { ok: false, status: 0 };
   }

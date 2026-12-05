@@ -6,6 +6,11 @@ import { registerApplicationRoutes } from "./applications/routes.js";
 import { registerAuthRoutes } from "./auth/routes.js";
 import { redactSensitiveQuery } from "./logging/redact.js";
 import { registerPreferencesRoutes } from "./preferences/routes.js";
+import {
+  type ResumeAnalyzer,
+  createResumeAnalysisScheduler,
+  disabledResumeAnalyzer,
+} from "./resumes/analysis.js";
 import { MAX_RESUME_SIZE_BYTES } from "./resumes/config.js";
 import { registerResumeRoutes } from "./resumes/routes.js";
 
@@ -30,6 +35,15 @@ export interface BuildAppOptions {
    * process, and it is worth a seam this small.
    */
   logDestination?: { write(msg: string): void };
+  /**
+   * What analyzes an uploaded resume for title suggestions (ticket
+   * c025609, src/resumes/analysis.ts). Defaults to a disabled analyzer
+   * that never makes a call -- so every test that builds an app without
+   * thinking about this gets "feature off", never a live Anthropic
+   * request. src/server.ts is the one place that passes the real,
+   * ANTHROPIC_API_KEY-backed analyzer.
+   */
+  resumeAnalyzer?: ResumeAnalyzer;
 }
 
 const DEFAULT_SAMPLE_STATUS: ApplicationStatus = "applied";
@@ -131,8 +145,16 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   // `config.rateLimit`) silently ignored -- a bug with no error message.
   // Registering routes inside their own register() is what sequences
   // "plugins above boot" before "these routes get defined".
+  // Resume analysis (ticket c025609) is started from the OAuth callback,
+  // when a resume is linked to a signed-in user -- never from the
+  // anonymous upload route. Created on the root instance so its onClose
+  // hook (which drains in-flight analyses) runs on app.close().
+  const resumeAnalysis = createResumeAnalysisScheduler(
+    app,
+    options.resumeAnalyzer ?? disabledResumeAnalyzer,
+  );
   app.register(async (instance) => {
-    registerAuthRoutes(instance);
+    registerAuthRoutes(instance, { resumeAnalysis });
   });
   // Called directly on `app`, NOT wrapped in its own register() the way
   // registerAuthRoutes is above -- fine today because no plugin with an
@@ -142,7 +164,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   // trap documented on registerAuthRoutes's wrapper above.
   registerApplicationRoutes(app);
   // Same reasoning, same lack of per-route plugin config today.
-  registerPreferencesRoutes(app);
+  registerPreferencesRoutes(app, { resumeAnalysis });
   // Same reasoning again. registerApplicationRoutes above already uses
   // requireResume (src/resumes/routes.ts) even though it's registered
   // AFTER this call -- that's fine, since requireResume is a plain

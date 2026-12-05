@@ -81,6 +81,14 @@ export function registerResumeRoutes(app: FastifyInstance): void {
         fileBytes,
       });
 
+      // Deliberately NO resume analysis here (ticket c025609, review
+      // finding): this route is unauthenticated and unrate-limited, so
+      // starting a paid Claude call from it would let anyone loop uploads
+      // and spend real money with no account at all. Analysis starts only
+      // once the upload is linked to a signed-in user, in the Google OAuth
+      // callback (src/auth/routes.ts) -- which also means uploads that never
+      // complete sign-in are never analyzed.
+
       reply.setCookie(RESUME_TOKEN_COOKIE_NAME, token, resumeTokenCookieOptions());
 
       return { status: "received" };

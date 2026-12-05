@@ -2,11 +2,17 @@ import {
   DATA_SOURCE_IDS,
   type DataSourceId,
   type SearchPreferencesResponse,
+  type SuggestedTitlesResponse,
   isDataSourceId,
 } from "@friendly-job-finder/shared";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { requireSession } from "../auth/session.js";
-import { findSearchPreferences, upsertSearchPreferences } from "../db/queries.js";
+import {
+  findLatestResumeAnalysisForUser,
+  findSearchPreferences,
+  upsertSearchPreferences,
+} from "../db/queries.js";
+import type { ResumeAnalysisScheduler } from "../resumes/analysis.js";
 
 // GET/PUT /preferences: the "search helper" half of onboarding step 3
 // (ticket 6fd665c). Pure preference capture -- no search execution, no
@@ -38,7 +44,7 @@ const DEFAULT_PREFERENCES: SearchPreferencesResponse = {
  * else anyway, so this specific cap is mostly belt-and-suspenders there,
  * but it keeps one rule instead of a special case per field.
  */
-const MAX_ENTRY_LENGTH = 200;
+export const MAX_ENTRY_LENGTH = 200;
 const MAX_ENTRIES_PER_LIST = 50;
 
 /**
@@ -52,7 +58,7 @@ const MAX_ENTRIES_PER_LIST = 50;
  * instead of a leaked database error.
  */
 // biome-ignore lint/suspicious/noControlCharactersInRegex: the control characters are the point of this pattern.
-const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/;
+export const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/;
 
 type FieldResult<T> = { ok: true; value: T } | { ok: false; message: string };
 
@@ -217,7 +223,15 @@ function toResponse(preferences: {
   };
 }
 
-export function registerPreferencesRoutes(app: FastifyInstance): void {
+export interface PreferencesRouteOptions {
+  /** Answers "is this resume's analysis still running?" for the `pending` flag. */
+  resumeAnalysis: Pick<ResumeAnalysisScheduler, "isAnalyzing">;
+}
+
+export function registerPreferencesRoutes(
+  app: FastifyInstance,
+  options: PreferencesRouteOptions,
+): void {
   /**
    * The signed-in user's current search preferences, or the all-empty
    * defaults if they have never saved any -- GET /preferences never 404s
@@ -229,6 +243,50 @@ export function registerPreferencesRoutes(app: FastifyInstance): void {
 
     const preferences = await findSearchPreferences(user.id);
     return preferences === null ? DEFAULT_PREFERENCES : toResponse(preferences);
+  });
+
+  /**
+   * Title suggestions inferred from the signed-in user's most recent
+   * resume (ticket c025609; produced by src/resumes/analysis.ts once the
+   * resume is linked at sign-in). A separate route rather than a new field
+   * on GET /preferences so that the preferences page can render the moment
+   * GET /preferences answers and fill the title chips in afterwards --
+   * this must never become something the whole page waits on.
+   *
+   * Answers immediately with whatever is already stored. It never starts,
+   * retries or waits for analysis.
+   *
+   * `pending` is true exactly when the latest resume has no stored result
+   * yet AND its analysis is running in this process right now
+   * (ResumeAnalysisScheduler.isAnalyzing). That is the case for a
+   * first-time user: the callback starts analysis and redirects straight
+   * here, well before one Claude call over a PDF can finish -- so without
+   * `pending` the page could not tell "not yet" from "nothing to
+   * suggest", and would show blank chips (review finding). The page
+   * re-asks, for a bounded time, while this is true.
+   *
+   * Deliberately the in-process tracker and not a time-based guess ("null
+   * and linked within the last N seconds"): with one API process it is
+   * exact, and after a restart nothing is in flight, so `false` is the
+   * correct answer -- the interrupted analysis is not coming. A
+   * multi-process deployment would need this state in the database
+   * instead.
+   *
+   * Session-only (no requireResume): an empty answer is the correct
+   * response for a user with no resume, not a 403.
+   */
+  app.get("/preferences/suggested-titles", { preHandler: requireSession }, async (request) => {
+    const user = request.authUser as NonNullable<typeof request.authUser>;
+
+    const latest = await findLatestResumeAnalysisForUser(user.id);
+    const response: SuggestedTitlesResponse =
+      latest === null
+        ? { suggestedTitles: [], pending: false }
+        : {
+            suggestedTitles: latest.suggestedTitles,
+            pending: !latest.analyzed && options.resumeAnalysis.isAnalyzing(latest.resumeId),
+          };
+    return response;
   });
 
   /**

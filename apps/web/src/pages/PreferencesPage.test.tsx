@@ -1,7 +1,7 @@
 import type { SearchPreferencesResponse } from "@friendly-job-finder/shared";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import PreferencesPage from "./PreferencesPage.tsx";
+import PreferencesPage, { SUGGESTION_RETRY_DELAYS_MS } from "./PreferencesPage.tsx";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -16,6 +16,37 @@ const EMPTY_PREFERENCES: SearchPreferencesResponse = {
   remoteOk: false,
   dataSources: [],
 };
+
+const SUGGESTIONS_URL = "/api/preferences/suggested-titles";
+
+/**
+ * Stubs fetch for the page's two on-mount requests, routed by URL:
+ * GET /preferences answers `preferences`, and GET
+ * /preferences/suggested-titles answers `suggestions` -- a title list
+ * (wrapped as the real response shape), a ready-made Response, or a
+ * Promise for one (to hold the suggestion fetch open). A fresh Response
+ * is built per call, since a body can only be read once.
+ */
+function stubApi(
+  options: {
+    preferences?: SearchPreferencesResponse;
+    suggestions?: string[] | Response | Promise<Response>;
+  } = {},
+) {
+  const preferences = options.preferences ?? EMPTY_PREFERENCES;
+  const suggestions = options.suggestions ?? [];
+  const fetchMock = vi.fn((url: string) => {
+    if (url === SUGGESTIONS_URL) {
+      if (Array.isArray(suggestions)) {
+        return Promise.resolve(jsonResponse({ suggestedTitles: suggestions }));
+      }
+      return Promise.resolve(suggestions);
+    }
+    return Promise.resolve(jsonResponse(preferences));
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  return fetchMock;
+}
 
 describe("PreferencesPage", () => {
   beforeEach(() => {
@@ -60,7 +91,7 @@ describe("PreferencesPage", () => {
       remoteOk: true,
       dataSources: ["greenhouse", "lever"],
     };
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(saved)));
+    stubApi({ preferences: saved, suggestions: ["Should Not Appear"] });
 
     render(<PreferencesPage />);
 
@@ -77,7 +108,7 @@ describe("PreferencesPage", () => {
   });
 
   it("starts from all-empty defaults for a user who has never saved any", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(EMPTY_PREFERENCES)));
+    stubApi();
 
     render(<PreferencesPage />);
 
@@ -102,7 +133,7 @@ describe("PreferencesPage", () => {
   });
 
   it("adds a title chip on Enter and removes it on click, then saves the current state", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(EMPTY_PREFERENCES)));
+    stubApi();
 
     render(<PreferencesPage />);
     await waitFor(() => {
@@ -155,7 +186,7 @@ describe("PreferencesPage", () => {
   });
 
   it("does not split a city containing a comma into two chips (e.g. 'Portland, OR')", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(EMPTY_PREFERENCES)));
+    stubApi();
 
     render(<PreferencesPage />);
     await waitFor(() => {
@@ -181,10 +212,7 @@ describe("PreferencesPage", () => {
   });
 
   it("does not add a duplicate or empty chip", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue(jsonResponse({ ...EMPTY_PREFERENCES, titleInclude: ["Engineer"] })),
-    );
+    stubApi({ preferences: { ...EMPTY_PREFERENCES, titleInclude: ["Engineer"] } });
 
     render(<PreferencesPage />);
     await waitFor(() => {
@@ -203,7 +231,7 @@ describe("PreferencesPage", () => {
   });
 
   it("toggles remoteOk and a data source checkbox, reflected in the saved PUT body", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(EMPTY_PREFERENCES)));
+    stubApi();
 
     render(<PreferencesPage />);
     await waitFor(() => {
@@ -230,12 +258,7 @@ describe("PreferencesPage", () => {
   });
 
   it("allows saving with zero data sources selected", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi
-        .fn()
-        .mockResolvedValue(jsonResponse({ ...EMPTY_PREFERENCES, dataSources: ["greenhouse"] })),
-    );
+    stubApi({ preferences: { ...EMPTY_PREFERENCES, dataSources: ["greenhouse"] } });
 
     render(<PreferencesPage />);
     await waitFor(() => {
@@ -257,7 +280,7 @@ describe("PreferencesPage", () => {
   });
 
   it("shows an error message instead of crashing when save fails", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(EMPTY_PREFERENCES)));
+    stubApi();
 
     render(<PreferencesPage />);
     await waitFor(() => {
@@ -271,6 +294,417 @@ describe("PreferencesPage", () => {
       expect(screen.getByTestId("save-preferences-status")).toHaveTextContent(
         /something went wrong/i,
       );
+    });
+  });
+
+  describe("resume title suggestions (ticket c025609)", () => {
+    /** A suggestion response the test resolves by hand, to control timing. */
+    function deferredSuggestions() {
+      let resolve: (response: Response) => void = () => {};
+      const promise = new Promise<Response>((r) => {
+        resolve = r;
+      });
+      return {
+        promise,
+        async deliver(titles: string[]) {
+          await act(async () => {
+            resolve(jsonResponse({ suggestedTitles: titles }));
+            await promise;
+          });
+        },
+      };
+    }
+
+    async function renderReady() {
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+    }
+
+    function chipTexts(): string[] {
+      return screen
+        .queryAllByTestId("title-chip")
+        .map((chip) => chip.firstChild?.textContent ?? "");
+    }
+
+    it("pre-fills suggestions as real, removable chips for a user with no saved titles, and saves what's left", async () => {
+      stubApi({ suggestions: ["Software Engineer", "Backend Engineer"] });
+
+      await renderReady();
+      await waitFor(() => {
+        expect(chipTexts()).toEqual(["Software Engineer", "Backend Engineer"]);
+      });
+      expect(screen.getByTestId("title-suggestions-note")).toBeInTheDocument();
+      expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
+
+      // Removable exactly like a typed chip.
+      fireEvent.click(screen.getByRole("button", { name: "Remove Software Engineer" }));
+      expect(chipTexts()).toEqual(["Backend Engineer"]);
+
+      const saveFetch = vi.fn().mockResolvedValue(jsonResponse(EMPTY_PREFERENCES));
+      vi.stubGlobal("fetch", saveFetch);
+      fireEvent.click(screen.getByTestId("save-preferences-button"));
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-status")).toHaveTextContent("Saved.");
+      });
+      const [, init] = saveFetch.mock.calls[0] as [string, RequestInit];
+      expect(JSON.parse(init.body as string).titleInclude).toEqual(["Backend Engineer"]);
+    });
+
+    it("never overwrites or merges into titles the user already saved", async () => {
+      const suggestions = deferredSuggestions();
+      stubApi({
+        preferences: { ...EMPTY_PREFERENCES, titleInclude: ["Staff Engineer"] },
+        suggestions: suggestions.promise,
+      });
+
+      await renderReady();
+      await suggestions.deliver(["Backend Engineer", "Platform Engineer"]);
+
+      expect(chipTexts()).toEqual(["Staff Engineer"]);
+      expect(screen.queryByText("Backend Engineer")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("title-suggestions-note")).not.toBeInTheDocument();
+    });
+
+    it("does not overwrite a chip the user typed before suggestions arrived", async () => {
+      const suggestions = deferredSuggestions();
+      stubApi({ suggestions: suggestions.promise });
+
+      await renderReady();
+      const titleInput = screen.getByTestId("title-chip-input");
+      fireEvent.change(titleInput, { target: { value: "My Own Title" } });
+      fireEvent.keyDown(titleInput, { key: "Enter" });
+
+      await suggestions.deliver(["Backend Engineer"]);
+
+      expect(chipTexts()).toEqual(["My Own Title"]);
+    });
+
+    it("does not re-fill a field the user deliberately emptied before suggestions arrived", async () => {
+      const suggestions = deferredSuggestions();
+      stubApi({ suggestions: suggestions.promise });
+
+      await renderReady();
+      const titleInput = screen.getByTestId("title-chip-input");
+      fireEvent.change(titleInput, { target: { value: "Temp" } });
+      fireEvent.keyDown(titleInput, { key: "Enter" });
+      fireEvent.click(screen.getByRole("button", { name: "Remove Temp" }));
+
+      await suggestions.deliver(["Backend Engineer"]);
+
+      expect(chipTexts()).toEqual([]);
+    });
+
+    it("renders the whole form immediately while suggestions are still loading, with the loading state only in the title field", async () => {
+      // Never resolves during this test.
+      stubApi({ suggestions: new Promise<Response>(() => {}) });
+
+      await renderReady();
+
+      expect(screen.getByTestId("city-chip-input")).toBeInTheDocument();
+      expect(screen.getByTestId("remote-ok-checkbox")).toBeInTheDocument();
+      expect(screen.getByTestId("data-source-checkbox-greenhouse")).toBeInTheDocument();
+      expect(screen.getByTestId("title-chip-input")).toBeInTheDocument();
+      expect(screen.getByTestId("save-preferences-button")).toBeEnabled();
+
+      const loading = screen.getByTestId("title-suggestions-loading");
+      expect(screen.getByTestId("title-card")).toContainElement(loading);
+      expect(screen.queryByText("Loading your preferences...")).not.toBeInTheDocument();
+    });
+
+    it("fills the chips in once a slow suggestion fetch completes", async () => {
+      const suggestions = deferredSuggestions();
+      stubApi({ suggestions: suggestions.promise });
+
+      await renderReady();
+      expect(screen.getByTestId("title-suggestions-loading")).toBeInTheDocument();
+      expect(chipTexts()).toEqual([]);
+
+      await suggestions.deliver(["Data Engineer"]);
+
+      expect(chipTexts()).toEqual(["Data Engineer"]);
+      expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
+    });
+
+    it("pre-fills correctly when suggestions arrive BEFORE the preferences load", async () => {
+      let resolvePreferences: (response: Response) => void = () => {};
+      const preferencesPromise = new Promise<Response>((r) => {
+        resolvePreferences = r;
+      });
+      const suggestionsFetched = vi.fn();
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((url: string) => {
+          if (url === SUGGESTIONS_URL) {
+            suggestionsFetched();
+            return Promise.resolve(jsonResponse({ suggestedTitles: ["Backend Engineer"] }));
+          }
+          return preferencesPromise;
+        }),
+      );
+
+      render(<PreferencesPage />);
+      await waitFor(() => expect(suggestionsFetched).toHaveBeenCalled());
+      await act(async () => {
+        resolvePreferences(jsonResponse(EMPTY_PREFERENCES));
+        await preferencesPromise;
+      });
+
+      await waitFor(() => {
+        expect(chipTexts()).toEqual(["Backend Engineer"]);
+      });
+    });
+
+    it.each([
+      ["an empty list", () => jsonResponse({ suggestedTitles: [] })],
+      ["a server error", () => new Response(null, { status: 500 })],
+      ["a 401", () => new Response(null, { status: 401 })],
+      ["a malformed body", () => jsonResponse({ suggestedTitles: [1, 2] })],
+    ])(
+      "treats %s as 'no suggestions': blank chips, no error, no loading state",
+      async (_label, make) => {
+        stubApi({ suggestions: make() });
+
+        await renderReady();
+        await waitFor(() => {
+          expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
+        });
+
+        expect(chipTexts()).toEqual([]);
+        expect(screen.queryByTestId("title-suggestions-note")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("preferences-error")).not.toBeInTheDocument();
+        expect(window.location.pathname).toBe("/preferences");
+      },
+    );
+
+    it("treats a network failure on the suggestion fetch as 'no suggestions'", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((url: string) =>
+          url === SUGGESTIONS_URL
+            ? Promise.reject(new TypeError("Failed to fetch"))
+            : Promise.resolve(jsonResponse(EMPTY_PREFERENCES)),
+        ),
+      );
+
+      await renderReady();
+      await waitFor(() => {
+        expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
+      });
+      expect(chipTexts()).toEqual([]);
+      expect(screen.queryByTestId("preferences-error")).not.toBeInTheDocument();
+    });
+
+    it("renders the job titles field at the bottom of the form, after every other field and just before Save", async () => {
+      stubApi();
+      await renderReady();
+
+      const titleCard = screen.getByTestId("title-card");
+      const follows = (earlier: HTMLElement, later: HTMLElement) =>
+        Boolean(earlier.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING);
+
+      expect(follows(screen.getByTestId("city-chip-input"), titleCard)).toBe(true);
+      expect(follows(screen.getByTestId("remote-ok-checkbox"), titleCard)).toBe(true);
+      expect(follows(screen.getByTestId("data-source-checkbox-usajobs"), titleCard)).toBe(true);
+      expect(follows(titleCard, screen.getByTestId("save-preferences-button"))).toBe(true);
+      // Nothing else between the title card and the save row.
+      expect(titleCard.nextElementSibling).toContainElement(
+        screen.getByTestId("save-preferences-button"),
+      );
+    });
+  });
+
+  describe("re-fetching suggestions while analysis is pending (ticket c025609)", () => {
+    const BOUND_MS = SUGGESTION_RETRY_DELAYS_MS.reduce((total, ms) => total + ms, 0);
+
+    beforeEach(() => {
+      // Fake timers that still advance with real time, so Testing
+      // Library's waitFor keeps working; the backoff is skipped through
+      // explicitly with advance().
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    async function advance(ms: number) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    }
+
+    /**
+     * Stubs fetch so successive suggestion requests answer the given
+     * responses in order (the last one repeats), and counts them.
+     */
+    function stubPendingApi(
+      sequence: { suggestedTitles: string[]; pending: boolean }[],
+      preferences: SearchPreferencesResponse = EMPTY_PREFERENCES,
+    ) {
+      let suggestionCalls = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((url: string) => {
+          if (url === SUGGESTIONS_URL) {
+            const body = sequence[Math.min(suggestionCalls, sequence.length - 1)];
+            suggestionCalls += 1;
+            return Promise.resolve(jsonResponse(body));
+          }
+          return Promise.resolve(jsonResponse(preferences));
+        }),
+      );
+      return { suggestionCalls: () => suggestionCalls };
+    }
+
+    async function renderReady() {
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+    }
+
+    function chipTexts(): string[] {
+      return screen
+        .queryAllByTestId("title-chip")
+        .map((chip) => chip.firstChild?.textContent ?? "");
+    }
+
+    it("the first-time scenario: keeps asking while pending, pre-fills when titles arrive, then stops asking", async () => {
+      const api = stubPendingApi([
+        { suggestedTitles: [], pending: true },
+        { suggestedTitles: [], pending: true },
+        { suggestedTitles: ["Backend Engineer", "Platform Engineer"], pending: false },
+      ]);
+
+      await renderReady();
+      expect(api.suggestionCalls()).toBe(1);
+      // Still waiting: the field shows the loading state, not blank-and-done.
+      expect(screen.getByTestId("title-suggestions-loading")).toBeInTheDocument();
+      expect(chipTexts()).toEqual([]);
+
+      await advance(SUGGESTION_RETRY_DELAYS_MS[0]);
+      expect(api.suggestionCalls()).toBe(2);
+      await advance(SUGGESTION_RETRY_DELAYS_MS[1]);
+      expect(api.suggestionCalls()).toBe(3);
+
+      await waitFor(() => {
+        expect(chipTexts()).toEqual(["Backend Engineer", "Platform Engineer"]);
+      });
+      expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
+
+      await advance(BOUND_MS * 2);
+      expect(api.suggestionCalls()).toBe(3);
+    });
+
+    it("stops at the bound when analysis never finishes: blank chips, no loading state, no more requests", async () => {
+      const api = stubPendingApi([{ suggestedTitles: [], pending: true }]);
+
+      await renderReady();
+      await advance(BOUND_MS);
+
+      // The first request plus one per scheduled retry -- and no more.
+      expect(api.suggestionCalls()).toBe(1 + SUGGESTION_RETRY_DELAYS_MS.length);
+      await waitFor(() => {
+        expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
+      });
+      expect(chipTexts()).toEqual([]);
+
+      await advance(BOUND_MS * 2);
+      expect(api.suggestionCalls()).toBe(1 + SUGGESTION_RETRY_DELAYS_MS.length);
+    });
+
+    it("stops asking the moment the user starts typing a title, and never pre-fills over them", async () => {
+      const api = stubPendingApi([
+        { suggestedTitles: [], pending: true },
+        { suggestedTitles: ["Backend Engineer"], pending: false },
+      ]);
+
+      await renderReady();
+      expect(api.suggestionCalls()).toBe(1);
+
+      fireEvent.change(screen.getByTestId("title-chip-input"), { target: { value: "My Own" } });
+      // The loading state goes away immediately, not at the next retry.
+      expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
+
+      await advance(BOUND_MS);
+      expect(api.suggestionCalls()).toBe(1);
+      expect(chipTexts()).toEqual([]);
+      expect((screen.getByTestId("title-chip-input") as HTMLInputElement).value).toBe("My Own");
+    });
+
+    it("stops asking once the user adds a chip themselves", async () => {
+      const api = stubPendingApi([
+        { suggestedTitles: [], pending: true },
+        { suggestedTitles: ["Backend Engineer"], pending: false },
+      ]);
+
+      await renderReady();
+      const titleInput = screen.getByTestId("title-chip-input");
+      fireEvent.change(titleInput, { target: { value: "My Own" } });
+      fireEvent.keyDown(titleInput, { key: "Enter" });
+
+      await advance(BOUND_MS);
+      expect(api.suggestionCalls()).toBe(1);
+      expect(chipTexts()).toEqual(["My Own"]);
+    });
+
+    it("does not keep asking for a user who already has saved titles", async () => {
+      const api = stubPendingApi([{ suggestedTitles: [], pending: true }], {
+        ...EMPTY_PREFERENCES,
+        titleInclude: ["Staff Engineer"],
+      });
+
+      await renderReady();
+      await advance(BOUND_MS);
+
+      expect(api.suggestionCalls()).toBe(1);
+      expect(chipTexts()).toEqual(["Staff Engineer"]);
+    });
+
+    it("asks exactly once when the server says nothing is pending", async () => {
+      const api = stubPendingApi([{ suggestedTitles: [], pending: false }]);
+
+      await renderReady();
+      await advance(BOUND_MS);
+
+      expect(api.suggestionCalls()).toBe(1);
+      expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
+    });
+
+    it("stops asking when a retry fails", async () => {
+      let calls = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((url: string) => {
+          if (url === SUGGESTIONS_URL) {
+            calls += 1;
+            return Promise.resolve(
+              calls === 1
+                ? jsonResponse({ suggestedTitles: [], pending: true })
+                : new Response(null, { status: 500 }),
+            );
+          }
+          return Promise.resolve(jsonResponse(EMPTY_PREFERENCES));
+        }),
+      );
+
+      await renderReady();
+      await advance(BOUND_MS);
+
+      expect(calls).toBe(2);
+      expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("preferences-error")).not.toBeInTheDocument();
+    });
+
+    it("stops asking when the page unmounts", async () => {
+      const api = stubPendingApi([{ suggestedTitles: [], pending: true }]);
+
+      render(<PreferencesPage />).unmount();
+      await advance(BOUND_MS);
+
+      expect(api.suggestionCalls()).toBeLessThanOrEqual(1);
     });
   });
 });

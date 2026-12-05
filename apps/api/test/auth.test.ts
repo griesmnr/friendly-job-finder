@@ -22,7 +22,13 @@ import {
 // other test in this file uses the real function against the real test
 // database, same as always.
 import * as queries from "../src/db/queries.js";
+import type { AnthropicMessagesClient } from "../src/integrations/anthropic/client.js";
 import { GMAIL_READONLY_SCOPE, GOOGLE_AUTH_ENDPOINT } from "../src/integrations/google/config.js";
+import {
+  type ResumeAnalysisOutcome,
+  type ResumeAnalyzer,
+  createClaudeResumeAnalyzer,
+} from "../src/resumes/analysis.js";
 import { RESUME_TOKEN_COOKIE_NAME } from "../src/resumes/config.js";
 import {
   ALL_SCOPES_GRANTED,
@@ -1707,5 +1713,279 @@ describe("logging", () => {
     // server log, not in a URL that lands in browser history.
     expect(response.headers.location).toBe("http://localhost:5173/?error=sign_in_failed");
     expect(String(response.headers.location)).not.toContain("invalid_grant");
+  });
+});
+
+// --------------------------------------------------------------------------
+// Resume analysis at sign-in (ticket c025609). Analysis starts when the
+// OAuth callback links the uploaded resume to the signed-in user -- never
+// at the anonymous upload (see test/onboarding-resume.test.ts for that
+// side). The Anthropic API is never called: a fake AnthropicMessagesClient
+// is wrapped in the real createClaudeResumeAnalyzer, so the real request
+// building and reply parsing run. `await app.close()` drains background
+// analysis (createResumeAnalysisScheduler's onClose hook).
+// --------------------------------------------------------------------------
+
+const ANALYSIS_REPLY = {
+  readable: true,
+  suggested_titles: ["Software Engineer", "Backend Engineer"],
+  summary: "Backend-heavy engineer: APIs, Postgres, queues and deploy tooling.",
+};
+
+function fakeAnthropicClient(reply: unknown | Error) {
+  let calls = 0;
+  const client: AnthropicMessagesClient = {
+    beta: {
+      messages: {
+        async create() {
+          calls += 1;
+          if (reply instanceof Error) throw reply;
+          return {
+            id: "msg_test",
+            type: "message",
+            role: "assistant",
+            model: "claude-opus-5-5",
+            content: [{ type: "text", text: JSON.stringify(reply), citations: null }],
+            stop_reason: "end_turn",
+            stop_sequence: null,
+            stop_details: null,
+            usage: { input_tokens: 1, output_tokens: 1 },
+          } as never;
+        },
+      },
+    },
+  };
+  return { client, callCount: () => calls };
+}
+
+async function analysisColumns() {
+  const result = await pool.query<{
+    user_id: string | null;
+    suggested_titles: unknown;
+    parsed_summary: string | null;
+  }>("SELECT user_id, suggested_titles, parsed_summary FROM resumes");
+  return result.rows;
+}
+
+describe("resume analysis at sign-in (ticket c025609)", () => {
+  it("makes exactly one Anthropic call when the callback links the resume, and stores titles + summary", async () => {
+    configureGoogle();
+    stubGoogle();
+    const fake = fakeAnthropicClient(ANALYSIS_REPLY);
+    const app = buildApp({
+      logger: false,
+      resumeAnalyzer: createClaudeResumeAnalyzer(fake.client),
+    });
+
+    const attempt = await startSignIn(app);
+    // The upload alone (inside startSignIn) has not triggered anything.
+    expect(fake.callCount()).toBe(0);
+
+    const response = await completeCallback(app, attempt);
+    expect(response.statusCode, response.body).toBe(302);
+    await app.close();
+
+    expect(fake.callCount()).toBe(1);
+    const rows = await analysisColumns();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].user_id).not.toBeNull();
+    expect(rows[0].suggested_titles).toEqual(ANALYSIS_REPLY.suggested_titles);
+    expect(rows[0].parsed_summary).toBe(ANALYSIS_REPLY.summary);
+  });
+
+  it("does not analyze again when the same callback is replayed (no second paid call)", async () => {
+    configureGoogle();
+    stubGoogle();
+    const fake = fakeAnthropicClient(ANALYSIS_REPLY);
+    const app = buildApp({
+      logger: false,
+      resumeAnalyzer: createClaudeResumeAnalyzer(fake.client),
+    });
+
+    const attempt = await startSignIn(app);
+    await completeCallback(app, attempt);
+    // Same cookies, same code/state, presented again -- whatever the
+    // callback answers, the already-linked resume must not be re-analyzed.
+    await completeCallback(app, attempt);
+    await app.close();
+
+    expect(fake.callCount()).toBe(1);
+  });
+
+  it("on an analysis failure: sign-in still completes normally and both columns stay null", async () => {
+    configureGoogle();
+    stubGoogle();
+    const fake = fakeAnthropicClient(new Error("simulated API outage"));
+    const app = buildApp({
+      logger: false,
+      resumeAnalyzer: createClaudeResumeAnalyzer(fake.client),
+    });
+
+    const sessionToken = await signInWithGoogle(app);
+    const dashboard = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+    });
+    await app.close();
+
+    expect(dashboard.statusCode).toBe(200);
+    expect(fake.callCount()).toBe(1);
+    const rows = await analysisColumns();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].suggested_titles).toBeNull();
+    expect(rows[0].parsed_summary).toBeNull();
+  });
+
+  it("does not make the callback wait for analysis", async () => {
+    configureGoogle();
+    stubGoogle();
+    let release: (outcome: ResumeAnalysisOutcome) => void = () => {};
+    let started = false;
+    const slowAnalyzer: ResumeAnalyzer = {
+      analyze() {
+        started = true;
+        return new Promise((resolve) => {
+          release = resolve;
+        });
+      },
+    };
+    const app = buildApp({ logger: false, resumeAnalyzer: slowAnalyzer });
+
+    // Redirects to /preferences while analysis is still pending.
+    await signInWithGoogle(app);
+    await vi.waitFor(() => expect(started).toBe(true));
+    expect((await analysisColumns())[0].suggested_titles).toBeNull();
+
+    release({
+      status: "analyzed",
+      analysis: { suggestedTitles: ["Data Engineer"], summary: "Pipelines." },
+    });
+    await app.close();
+
+    const rows = await analysisColumns();
+    expect(rows[0].suggested_titles).toEqual(["Data Engineer"]);
+    expect(rows[0].parsed_summary).toBe("Pipelines.");
+  });
+
+  it("makes no call when no resume gets linked (callback with no resume cookie)", async () => {
+    configureGoogle();
+    stubGoogle();
+    const fake = fakeAnthropicClient(ANALYSIS_REPLY);
+    const app = buildApp({
+      logger: false,
+      resumeAnalyzer: createClaudeResumeAnalyzer(fake.client),
+    });
+
+    const attempt = await startSignIn(app);
+    const { [RESUME_TOKEN_COOKIE_NAME]: _dropped, ...withoutResume } = attempt.cookies;
+    await completeCallback(app, { ...attempt, cookies: withoutResume });
+    await app.close();
+
+    expect(fake.callCount()).toBe(0);
+  });
+
+  it("never logs the resume's content, the suggested titles or the summary", async () => {
+    configureGoogle();
+    stubGoogle();
+    const lines: string[] = [];
+    const fake = fakeAnthropicClient(ANALYSIS_REPLY);
+    const app = buildApp({
+      logDestination: { write: (line) => lines.push(line) },
+      resumeAnalyzer: createClaudeResumeAnalyzer(fake.client),
+    });
+
+    await signInWithGoogle(app);
+    await app.close();
+
+    const logged = lines.join("\n");
+    expect(logged).toContain("resume analysis stored");
+    expect(logged).not.toContain("Backend Engineer");
+    expect(logged).not.toContain(ANALYSIS_REPLY.summary);
+    expect(logged).not.toContain("fake resume bytes");
+  });
+
+  describe("GET /preferences/suggested-titles `pending` across the real first-time flow", () => {
+    async function suggestions(app: ReturnType<typeof buildApp>, sessionToken: string) {
+      const response = await app.inject({
+        method: "GET",
+        url: "/preferences/suggested-titles",
+        cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+      });
+      expect(response.statusCode).toBe(200);
+      return response.json() as { suggestedTitles: string[]; pending: boolean };
+    }
+
+    it("reports pending while the just-started analysis runs, then the titles with pending:false", async () => {
+      configureGoogle();
+      stubGoogle();
+      let release: (outcome: ResumeAnalysisOutcome) => void = () => {};
+      const slowAnalyzer: ResumeAnalyzer = {
+        analyze() {
+          return new Promise((resolve) => {
+            release = resolve;
+          });
+        },
+      };
+      const app = buildApp({ logger: false, resumeAnalyzer: slowAnalyzer });
+
+      // Exactly what a first-time user's browser does: the callback
+      // redirects to /preferences, which asks for suggestions right away.
+      const sessionToken = await signInWithGoogle(app);
+      expect(await suggestions(app, sessionToken)).toEqual({ suggestedTitles: [], pending: true });
+
+      release({
+        status: "analyzed",
+        analysis: { suggestedTitles: ["Backend Engineer"], summary: "s" },
+      });
+      await vi.waitFor(async () => {
+        expect(await suggestions(app, sessionToken)).toEqual({
+          suggestedTitles: ["Backend Engineer"],
+          pending: false,
+        });
+      });
+      await app.close();
+    });
+
+    it("stops reporting pending once a failed analysis settles (answers [] with pending:false)", async () => {
+      configureGoogle();
+      stubGoogle();
+      let fail: (err: Error) => void = () => {};
+      const failingAnalyzer: ResumeAnalyzer = {
+        analyze() {
+          return new Promise((_resolve, reject) => {
+            fail = reject;
+          });
+        },
+      };
+      const app = buildApp({ logger: false, resumeAnalyzer: failingAnalyzer });
+
+      const sessionToken = await signInWithGoogle(app);
+      expect((await suggestions(app, sessionToken)).pending).toBe(true);
+
+      fail(new Error("simulated API outage"));
+      await vi.waitFor(async () => {
+        expect(await suggestions(app, sessionToken)).toEqual({
+          suggestedTitles: [],
+          pending: false,
+        });
+      });
+      await app.close();
+    });
+
+    it("reports pending:false when analysis is disabled (no key): nothing is ever coming", async () => {
+      configureGoogle();
+      stubGoogle();
+      const app = buildApp({ logger: false });
+
+      const sessionToken = await signInWithGoogle(app);
+      await vi.waitFor(async () => {
+        expect(await suggestions(app, sessionToken)).toEqual({
+          suggestedTitles: [],
+          pending: false,
+        });
+      });
+      await app.close();
+    });
   });
 });

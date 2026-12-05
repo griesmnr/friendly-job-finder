@@ -1,3 +1,4 @@
+import Fastify from "fastify";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
 import { hashToken } from "../src/auth/tokens.js";
@@ -7,8 +8,15 @@ import {
   createUser,
   findPendingResumeByCorrelationTokenHash,
   linkResumeToUser,
+  saveResumeAnalysis,
 } from "../src/db/queries.js";
+import type { AnthropicMessagesClient } from "../src/integrations/anthropic/client.js";
+import {
+  createClaudeResumeAnalyzer,
+  createResumeAnalysisScheduler,
+} from "../src/resumes/analysis.js";
 import { RESUME_TOKEN_COOKIE_NAME } from "../src/resumes/config.js";
+import { truncateTestTables } from "./helpers/test-db-guard.js";
 
 // --------------------------------------------------------------------------
 // Runs against a REAL Postgres, migrated with apps/api's migrate:up -- same
@@ -32,7 +40,9 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
-  await pool.query("TRUNCATE users, resumes RESTART IDENTITY CASCADE");
+  // Through the guard like every other suite (ticket dc5fe83) -- this file
+  // used to issue its TRUNCATE directly, bypassing that check.
+  await truncateTestTables(pool, ["users", "resumes"]);
 });
 
 afterAll(async () => {
@@ -363,5 +373,184 @@ describe("linkResumeToUser", () => {
     const linked = await linkResumeToUser("no-such-hash-exists", user.id);
 
     expect(linked).toBe(false);
+  });
+});
+
+// --------------------------------------------------------------------------
+// The anonymous upload route must NEVER start resume analysis (ticket
+// c025609, review finding): it is unauthenticated and unrate-limited, so a
+// paid Claude call here would be open to anyone looping uploads. Analysis
+// starts only when a resume is linked in the Google OAuth callback -- see
+// the "resume analysis at sign-in" tests in test/auth.test.ts.
+// --------------------------------------------------------------------------
+
+const REAL_PDF_HEADER = "%PDF-1.7\nresume bytes for analysis tests\n%%EOF";
+
+/** A fake Anthropic client that counts calls and would answer successfully. */
+function countingAnthropicClient() {
+  let calls = 0;
+  const client: AnthropicMessagesClient = {
+    beta: {
+      messages: {
+        async create() {
+          calls += 1;
+          throw new Error("the upload route must not call the Anthropic API");
+        },
+      },
+    },
+  };
+  return { client, callCount: () => calls };
+}
+
+describe("POST /onboarding/resume does not analyze (ticket c025609)", () => {
+  it("makes no Anthropic call for any number of anonymous uploads, even with a working analyzer configured", async () => {
+    const fake = countingAnthropicClient();
+    const app = buildApp({
+      logger: false,
+      resumeAnalyzer: createClaudeResumeAnalyzer(fake.client),
+    });
+
+    for (let i = 0; i < 5; i += 1) {
+      const response = await uploadResume(app, { content: REAL_PDF_HEADER });
+      expect(response.statusCode).toBe(200);
+    }
+    // Drains anything that might have been scheduled in the background.
+    await app.close();
+
+    expect(fake.callCount()).toBe(0);
+    const rows = await pool.query<{ suggested_titles: unknown; parsed_summary: string | null }>(
+      "SELECT suggested_titles, parsed_summary FROM resumes",
+    );
+    expect(rows.rows).toHaveLength(5);
+    for (const row of rows.rows) {
+      expect(row).toEqual({ suggested_titles: null, parsed_summary: null });
+    }
+  });
+});
+
+describe("createResumeAnalysisScheduler's own duplicate/anonymous guard (ticket c025609)", () => {
+  /** A fake client that answers successfully and counts calls. */
+  function succeedingClient() {
+    let calls = 0;
+    const client: AnthropicMessagesClient = {
+      beta: {
+        messages: {
+          async create() {
+            calls += 1;
+            return {
+              id: "msg_test",
+              type: "message",
+              role: "assistant",
+              model: "claude-opus-5-5",
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    readable: true,
+                    suggested_titles: ["Backend Engineer"],
+                    summary: "s",
+                  }),
+                  citations: null,
+                },
+              ],
+              stop_reason: "end_turn",
+              stop_sequence: null,
+              stop_details: null,
+              usage: { input_tokens: 1, output_tokens: 1 },
+            } as never;
+          },
+        },
+      },
+    };
+    return { client, callCount: () => calls };
+  }
+
+  async function uploadedResume(options: { linked: boolean }): Promise<string> {
+    const correlationTokenHash = hashToken(`token-${Math.random()}`);
+    const resume = await createAnonymousResumeUpload({
+      correlationTokenHash,
+      fileName: "resume.pdf",
+      contentType: "application/pdf",
+      fileBytes: Buffer.from(REAL_PDF_HEADER),
+    });
+    if (options.linked) {
+      const user = await createUser(`u-${resume.id}@example.com`);
+      await linkResumeToUser(correlationTokenHash, user.id);
+    }
+    return resume.id;
+  }
+
+  /**
+   * Schedules each id in turn -- each on its own instance, fully drained by
+   * close() before the next, like two separate link events -- and returns
+   * how many Anthropic calls were made in total.
+   */
+  async function runScheduled(resumeIds: string[]) {
+    const fake = succeedingClient();
+    for (const id of resumeIds) {
+      const instance = Fastify({ logger: false });
+      const scheduler = createResumeAnalysisScheduler(
+        instance,
+        createClaudeResumeAnalyzer(fake.client),
+      );
+      scheduler.schedule(id);
+      await instance.close();
+    }
+    return fake.callCount();
+  }
+
+  it("analyzes a linked, not-yet-analyzed resume once", async () => {
+    expect(await runScheduled([await uploadedResume({ linked: true })])).toBe(1);
+  });
+
+  it("makes no call for a resume that already has analysis results", async () => {
+    const id = await uploadedResume({ linked: true });
+    await saveResumeAnalysis(id, { suggestedTitles: ["Existing"], summary: "already done" });
+
+    expect(await runScheduled([id])).toBe(0);
+    const row = await pool.query("SELECT suggested_titles FROM resumes WHERE id = $1", [id]);
+    expect(row.rows[0].suggested_titles).toEqual(["Existing"]);
+  });
+
+  it("makes no call for a still-anonymous (unlinked) resume", async () => {
+    expect(await runScheduled([await uploadedResume({ linked: false })])).toBe(0);
+  });
+
+  it("makes no call for an id matching no resume", async () => {
+    expect(await runScheduled(["00000000-0000-0000-0000-000000000000"])).toBe(0);
+  });
+
+  it("does not pay twice if the same resume is scheduled again AFTER the first analysis stored its result", async () => {
+    const id = await uploadedResume({ linked: true });
+    expect(await runScheduled([id, id])).toBe(1);
+  });
+
+  it("never calls the analyzer twice for CONCURRENT schedule() calls on the same resume, and reports it in flight until it settles", async () => {
+    const id = await uploadedResume({ linked: true });
+    const fake = succeedingClient();
+    const instance = Fastify({ logger: false });
+    const scheduler = createResumeAnalysisScheduler(
+      instance,
+      createClaudeResumeAnalyzer(fake.client),
+    );
+
+    // All before any await: the interleaving that defeated the old
+    // read-then-act DB check (review finding).
+    for (let i = 0; i < 12; i += 1) scheduler.schedule(id);
+    expect(scheduler.isAnalyzing(id)).toBe(true);
+
+    await instance.close();
+    expect(fake.callCount()).toBe(1);
+    expect(scheduler.isAnalyzing(id)).toBe(false);
+  });
+
+  it("does not report a resume that was never scheduled as in flight", async () => {
+    const instance = Fastify({ logger: false });
+    const scheduler = createResumeAnalysisScheduler(
+      instance,
+      createClaudeResumeAnalyzer(succeedingClient().client),
+    );
+    expect(scheduler.isAnalyzing(await uploadedResume({ linked: true }))).toBe(false);
+    await instance.close();
   });
 });

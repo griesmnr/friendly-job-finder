@@ -151,3 +151,24 @@ export interface SearchPreferencesResponse {
   /** Which of DATA_SOURCE_IDS are enabled. Empty is allowed -- it means none yet. */
   dataSources: DataSourceId[];
 }
+
+/**
+ * The wire contract for GET /preferences/suggested-titles
+ * (apps/api/src/preferences/routes.ts, ticket c025609): job titles
+ * inferred from the signed-in user's most recent resume, for the
+ * preferences page to pre-fill as title chips.
+ *
+ * `suggestedTitles` is always an array, never null: "no resume", "not
+ * analyzed yet", "analysis failed" and "nothing to suggest" all answer
+ * `[]`.
+ */
+export interface SuggestedTitlesResponse {
+  suggestedTitles: string[];
+  /**
+   * True while the latest resume's analysis is still running, i.e.
+   * suggestions may still arrive -- the preferences page re-asks (for a
+   * bounded time) while this is true. False means `suggestedTitles` is
+   * final.
+   */
+  pending: boolean;
+}
