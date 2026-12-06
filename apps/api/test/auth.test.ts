@@ -579,8 +579,23 @@ describe("GET /auth/google -- the resume gate itself (ticket 95e99a7)", () => {
  * and bounced back to the dashboard with no way to actually reach Google.
  */
 describe("GET /auth/google -- already-signed-in reconnect/re-grant (ticket 8749d39)", () => {
+  /**
+   * A signed-in user who already has a linked resume -- the real
+   * precondition for a reconnect/re-grant (their resume was linked at their
+   * original sign-in). Since ticket 3d76870 the gate bypass applies ONLY to
+   * such users; a signed-in user with zero resumes is gated like a new
+   * visitor (see that ticket's tests below).
+   */
   async function signedInSessionCookie(): Promise<string> {
     const user = await createUser("already-signed-in@example.com");
+    const correlationTokenHash = hashToken(randomBytes(32).toString("base64url"));
+    await createAnonymousResumeUpload({
+      correlationTokenHash,
+      fileName: "resume.pdf",
+      contentType: "application/pdf",
+      fileBytes: Buffer.from("resume linked at original sign-in"),
+    });
+    await linkResumeToUser(correlationTokenHash, user.id);
     const sessionToken = randomBytes(32).toString("base64url");
     await createSession({
       userId: user.id,
@@ -796,12 +811,15 @@ describe("GET /auth/google -- already-signed-in reconnect/re-grant (ticket 8749d
 /**
  * Ticket 3d76870: a resume correlation cookie reaching the callback is only
  * honoured when GET /auth/google's resume gate was actually ENFORCED for that
- * same attempt (no valid session -> "gated"). When the gate was BYPASSED
- * because a session already existed ("session"), any resume cookie in the
- * browser was never validated for this attempt and is ignored. The signal is
- * "was the gate enforced", deliberately NOT "does the account already have a
- * resume" -- the first attempt at this ticket used the latter and broke the
- * returning-user re-upload path the first test below pins.
+ * same attempt ("gated": no valid session, OR a session whose user has zero
+ * resumes). When the gate was BYPASSED because the session's user already
+ * has a resume ("session"), any resume cookie in the browser was never
+ * validated for this attempt and is ignored. The callback's signal is "was
+ * the gate enforced", decided once at GET /auth/google -- the first attempt
+ * at this ticket instead checked the CALLBACK account's resume count and
+ * broke the returning-user re-upload path the first test below pins; the
+ * second attempt bypassed the gate for every session and locked out
+ * signed-in users with zero resumes (pinned by the recovery-path test).
  */
 describe("GET /auth/google/callback -- leftover resume cookies (ticket 3d76870)", () => {
   /** The address stubGoogle()'s default ID token resolves to. */
@@ -921,6 +939,8 @@ describe("GET /auth/google/callback -- leftover resume cookies (ticket 3d76870)"
     const leftover = await uploadTestResume(app);
 
     const attempt = await startSignedInAttemptWithLeftover(app, sessionToken, leftover);
+    // Has a resume -> bypass -> "session", so the leftover is never honoured.
+    expect(attempt.state.endsWith(".session")).toBe(true);
     const response = await completeCallback(app, attempt);
 
     // The reconnect itself still succeeds normally.
@@ -934,32 +954,97 @@ describe("GET /auth/google/callback -- leftover resume cookies (ticket 3d76870)"
     expect(setCookieHeader(response.headers) ?? "").not.toContain(`${RESUME_TOKEN_COOKIE_NAME}=`);
   });
 
-  it("does NOT link a leftover resume cookie on an already-signed-in attempt even when the account has ZERO resumes", async () => {
-    // Resume count is not the signal: the gate was bypassed for this
-    // attempt regardless, so the cookie is still not this attempt's.
+  it("GATES a signed-in user with ZERO resumes: the resume cookie is validated at GET /auth/google and LINKED at the callback", async () => {
+    // A session whose user has no resume does not get the bypass -- the
+    // gate runs (and the attempt is stamped "gated"), so a pending upload's
+    // cookie in the browser is checked and honoured exactly as for a new
+    // visitor. Linking it is the point: this user cannot get past
+    // requireResume any other way.
     configureGoogle();
     stubGoogle();
     const app = buildApp({ logger: false });
     const user = await createUser(STUB_EMAIL);
     const sessionToken = await sessionFor(user.id);
-    const leftover = await uploadTestResume(app);
+    const upload = await uploadTestResume(app);
     expect(await resumeCount(user.id)).toBe(0);
 
-    const attempt = await startSignedInAttemptWithLeftover(app, sessionToken, leftover);
+    const attempt = await startSignedInAttemptWithLeftover(app, sessionToken, upload);
+    expect(attempt.state.endsWith(".gated")).toBe(true);
+    const response = await completeCallback(app, attempt);
+
+    expect(response.statusCode, response.body).toBe(302);
+    expect(response.headers.location).toBe("http://localhost:5173/preferences");
+    expect(await resumeOwner(upload)).toBe(user.id);
+    expect(await resumeCount(user.id)).toBe(1);
+    expect((await pool.query("SELECT id FROM users")).rows).toHaveLength(1);
+    // The cookie was this attempt's and is consumed.
+    expect(setCookieHeader(response.headers) ?? "").toMatch(
+      new RegExp(`${RESUME_TOKEN_COOKIE_NAME}=;`),
+    );
+  });
+
+  it("GATES a signed-in user with ZERO resumes and no resume cookie: refused with resume_required, never sent to Google", async () => {
+    configureGoogle();
+    const app = buildApp({ logger: false });
+    const user = await createUser(STUB_EMAIL);
+    const sessionToken = await sessionFor(user.id);
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/auth/google",
+      cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+    });
+
+    expect(response.statusCode).toBe(302);
+    expect(response.headers.location).toBe("http://localhost:5173/?error=resume_required");
+    expect(cookieValue(response.headers, OAUTH_STATE_COOKIE_NAME)).toBeUndefined();
+  });
+
+  it("RECOVERY PATH: a signed-in user with zero resumes (403'd by the dashboard) uploads a fresh resume, signs in again, and gets through requireResume", async () => {
+    // The lockout the second attempt at this ticket introduced: a legacy /
+    // interrupted-link account has a live 30-day session but no resume, so
+    // every requireResume route 403s it and the Settings reconnect link is
+    // unreachable. Its only way back is splash -> upload -> "Sign in with
+    // Google", with the stale session cookie still in the browser.
+    configureGoogle();
+    stubGoogle();
+    const app = buildApp({ logger: false });
+    const user = await createUser(STUB_EMAIL);
+    const staleSession = await sessionFor(user.id);
+
+    const before = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: staleSession },
+    });
+    expect(before.statusCode).toBe(403);
+    expect(before.json()).toMatchObject({ error: "resume_required" });
+
+    const freshUpload = await uploadTestResume(app);
+    const attempt = await startSignedInAttemptWithLeftover(app, staleSession, freshUpload);
     const response = await completeCallback(app, attempt);
 
     expect(response.statusCode, response.body).toBe(302);
     expect(String(response.headers.location)).not.toContain("error=");
-    expect(await resumeOwner(leftover)).toBeNull();
-    expect(await resumeCount(user.id)).toBe(0);
+    expect(await resumeOwner(freshUpload)).toBe(user.id);
+    expect(await queries.userHasResume(user.id)).toBe(true);
+
+    const newSession = sessionTokenFromHeaders(response.headers);
+    const after = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: newSession },
+    });
+    expect(after.statusCode, after.body).toBe(200);
   });
 
   it("refuses the 8749d39 misclick to a brand-new Google account even when a leftover resume cookie is present, and does not link it", async () => {
-    // Alice is signed in, starts a reconnect, and picks a DIFFERENT,
-    // never-seen Google account. A leftover pending upload's cookie is in
-    // the browser. The new account has zero resumes -- but the attempt was
-    // the bypass path, so that cookie must not justify creating the account
-    // nor get linked to it.
+    // Alice is signed in (and has a resume, so she gets the reconnect
+    // bypass), starts a reconnect, and picks a DIFFERENT, never-seen Google
+    // account. A leftover pending upload's cookie is in the browser. The new
+    // account has zero resumes -- but the attempt was the bypass path, so
+    // that cookie must not justify creating the account nor get linked to
+    // it.
     configureGoogle();
     const stub = stubGoogle({
       token: () =>
@@ -974,10 +1059,12 @@ describe("GET /auth/google/callback -- leftover resume cookies (ticket 3d76870)"
     });
     const app = buildApp({ logger: false });
     const alice = await createUser("alice@example.com");
+    await giveExistingResume(alice.id);
     const sessionToken = await sessionFor(alice.id);
     const leftover = await uploadTestResume(app);
 
     const attempt = await startSignedInAttemptWithLeftover(app, sessionToken, leftover);
+    expect(attempt.state.endsWith(".session")).toBe(true);
     const response = await completeCallback(app, attempt);
 
     expect(response.headers.location).toBe("http://localhost:5173/?error=resume_required");
@@ -1012,7 +1099,9 @@ describe("GET /auth/google/callback -- leftover resume cookies (ticket 3d76870)"
     expect(gated.state.endsWith(".gated")).toBe(true);
     expect(new URL(gated.authorizationUrl).searchParams.get("state")).toBe(gated.state);
 
+    // Signed in WITH a resume: bypass, stamped "session".
     const user = await createUser("signed-in@example.com");
+    await giveExistingResume(user.id);
     const sessionToken = await sessionFor(user.id);
     const bypass = await app.inject({
       method: "GET",
@@ -1022,6 +1111,21 @@ describe("GET /auth/google/callback -- leftover resume cookies (ticket 3d76870)"
     const bypassState = cookieValue(bypass.headers, OAUTH_STATE_COOKIE_NAME) ?? "";
     expect(bypassState.endsWith(".session")).toBe(true);
     expect(new URL(String(bypass.headers.location)).searchParams.get("state")).toBe(bypassState);
+
+    // Signed in with ZERO resumes, holding a valid upload: gated.
+    const resumeless = await createUser("resumeless@example.com");
+    const resumelessSession = await sessionFor(resumeless.id);
+    const upload = await uploadTestResume(app);
+    const resumelessStart = await app.inject({
+      method: "GET",
+      url: "/auth/google",
+      cookies: {
+        [SESSION_COOKIE_NAME]: resumelessSession,
+        [RESUME_TOKEN_COOKIE_NAME]: upload,
+      },
+    });
+    const resumelessState = cookieValue(resumelessStart.headers, OAUTH_STATE_COOKIE_NAME) ?? "";
+    expect(resumelessState.endsWith(".gated")).toBe(true);
   });
 
   it("refuses, without calling Google, a callback whose (matching) state carries no recognisable mode", async () => {
