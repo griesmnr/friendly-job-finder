@@ -100,7 +100,7 @@ describe("PreferencesPage", () => {
     pushSpy.mockRestore();
   });
 
-  it("shows a working 'Back to settings' link to /settings (ticket e4a0d35)", async () => {
+  it("shows a working 'Back to dashboard' link to / (ticket 97bde9a)", async () => {
     stubApi();
 
     render(<PreferencesPage />);
@@ -109,7 +109,7 @@ describe("PreferencesPage", () => {
       expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
     });
 
-    expect(screen.getByTestId("back-to-settings-link")).toHaveAttribute("href", "/settings");
+    expect(screen.getByTestId("back-to-dashboard-link")).toHaveAttribute("href", "/");
   });
 
   it("loads and renders a user's previously saved preferences", async () => {

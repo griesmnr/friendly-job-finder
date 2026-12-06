@@ -58,21 +58,24 @@ const DATA_SOURCE_LABELS: Record<DataSourceId, string> = {
  * explicitly prefers the simpler linked-page approach, and DashboardPage's
  * empty state links here for a user who hasn't configured anything yet.
  *
- * Back-navigation (ticket e4a0d35): a "Back to settings" link, in the same
- * place and style as SettingsPage's own "Back to dashboard" link (ticket
- * 3e9fd91). This page is reached via Settings' "Search preferences" card
- * (ticket e4a0d35), but also directly from SplashPage's first-time-signin
- * redirect and DashboardPage's empty-state CTA, so it is not reached
- * exclusively through Settings.
+ * Back-navigation: a "Back to dashboard" link, in the same place and style
+ * as SettingsPage's own "Back to dashboard" link (ticket 3e9fd91). Ticket
+ * e4a0d35 briefly made this a "Back to settings" link, reached via
+ * Settings' "Search preferences" card -- ticket 97bde9a reverses that:
+ * Settings and Preferences are peer, equal, top-level links from the
+ * dashboard now (see DashboardPage.tsx), not nested, and this page is
+ * reached directly from the dashboard header, SplashPage's
+ * first-time-signin redirect, and DashboardPage's empty-state CTA, never
+ * exclusively through Settings -- so the dashboard is the one exit that
+ * always makes sense here.
  *
- * First-save auto-redirect (ticket 910924a): "Back to settings" is the
- * wrong exit for a user who reached this page via SplashPage's or
- * DashboardPage's redirect/CTA above and has never seen Settings at all.
- * For that first-time user specifically, a successful save redirects
- * straight to the dashboard instead -- see isFirstTimeRef below. A
- * returning user editing already-saved preferences keeps today's
- * behavior exactly: "Saved.", stay on the page, use the link if they want
- * to leave.
+ * First-save auto-redirect (ticket 910924a): a successful save for a
+ * first-time user (one who reached this page via SplashPage's or
+ * DashboardPage's redirect/CTA above and has never saved preferences
+ * before) redirects straight to the dashboard instead of leaving them on
+ * this page -- see isFirstTimeRef below. A returning user editing
+ * already-saved preferences keeps today's behavior exactly: "Saved.",
+ * stay on the page, use the link if they want to leave.
  */
 export default function PreferencesPage() {
   const [loadState, setLoadState] = useState<LoadState>("loading");
@@ -108,8 +111,9 @@ export default function PreferencesPage() {
   // /preferences' `configured` field: true means no saved row existed
   // when this page loaded, i.e. a first-time user who reached this page
   // via SplashPage's sign-in redirect or DashboardPage's empty-state CTA
-  // and has never seen Settings, for whom "Back to settings" is the wrong
-  // exit. Turned off the moment it's acted on in handleSave, so a second
+  // and has never saved preferences. For them the dashboard is the right
+  // place to land after saving, the same place the back link goes.
+  // Turned off the moment it's acted on in handleSave, so a second
   // save in the same visit (same mounted page) is never redirected again
   // -- it is NEVER re-derived from a later response (not the PUT
   // response, which naturally answers `configured: true` once a row
@@ -326,11 +330,11 @@ export default function PreferencesPage() {
       <div className="mx-auto max-w-2xl">
         <div className="mb-10">
           <Link
-            to="/settings"
-            data-testid="back-to-settings-link"
+            to="/"
+            data-testid="back-to-dashboard-link"
             className="mb-1 inline-block text-sm font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
           >
-            Back to settings
+            Back to dashboard
           </Link>
           <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">
             What are you looking for?
