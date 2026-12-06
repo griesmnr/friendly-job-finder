@@ -111,8 +111,9 @@ export default function PreferencesPage() {
   // /preferences' `configured` field: true means no saved row existed
   // when this page loaded, i.e. a first-time user who reached this page
   // via SplashPage's sign-in redirect or DashboardPage's empty-state CTA
-  // and has never seen Settings, for whom "Back to settings" is the wrong
-  // exit. Turned off the moment it's acted on in handleSave, so a second
+  // and has never saved preferences. For them the dashboard is the right
+  // place to land after saving, the same place the back link goes.
+  // Turned off the moment it's acted on in handleSave, so a second
   // save in the same visit (same mounted page) is never redirected again
   // -- it is NEVER re-derived from a later response (not the PUT
   // response, which naturally answers `configured: true` once a row
