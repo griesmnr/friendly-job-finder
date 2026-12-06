@@ -1,0 +1,355 @@
+// --------------------------------------------------------------------------
+// Operator tool: deletes ONE user, found by exact email, and everything that
+// belongs to them (ticket 2b61ad8). Exists so Nicole can re-run onboarding
+// on her own account as if she were a brand-new visitor.
+//
+// No HTTP endpoint, no scheduling, never imported by the app. It is run by
+// hand, only when Nicole asks for it, against whatever Postgres the
+// POSTGRES_* env vars point at (src/db/config.ts), same as migrate.ts and
+// import-tracker.ts.
+//
+//   tsx scripts/reset-user.ts <email>             # DRY RUN: preview only, no writes
+//   tsx scripts/reset-user.ts <email> --confirm   # really delete
+//
+// SAFETY SHAPE, mirroring eval-resume-titles.ts's --live:
+//
+//  - Dry run is the default. Without the exact flag --confirm, the work runs
+//    inside a READ ONLY transaction, so Postgres itself rejects any write,
+//    not just this code's good intentions. Any other unrecognised flag is a
+//    usage error rather than a silent dry run, so a typo such as --confrim
+//    is reported instead of looking like a run that did nothing.
+//  - The email must match a users.email value EXACTLY (byte-for-byte, no
+//    trimming, case folding or LIKE). The app stores emails trimmed and
+//    lowercased (normalizeEmail in src/db/queries.ts); if the given text
+//    only matches after that normalisation, the script says so and stops.
+//    It never acts on the normalised form itself.
+//  - Zero matches or more than one match is an error, with no changes.
+//    users.email is UNIQUE (migrations/1796284891589_create-users.ts), so
+//    more than one should be impossible; if it ever happens it needs a
+//    person to investigate, not a script to delete all of them.
+//
+// WHAT GETS DELETED. Only the users row is deleted explicitly. Everything
+// else goes through the schema's ON DELETE CASCADE foreign keys, checked
+// against the migrations when this was written:
+//
+//   applications.user_id        -> users  CASCADE  (..._create-applications.ts)
+//   status_events.application_id-> applications CASCADE (..._create-status-events.ts)
+//   sessions.user_id            -> users  CASCADE  (..._create-sessions.ts)
+//   google_oauth_tokens.user_id -> users  CASCADE  (..._create-google-oauth-tokens.ts)
+//   search_preferences.user_id  -> users  CASCADE  (..._create-search-preferences.ts)
+//   resumes.user_id             -> users  CASCADE  (..._create-resumes.ts)
+//
+// (magic_link_tokens also cascaded but was dropped by
+// 1796316189146_drop-magic-link-tokens.ts.) Anonymous resume uploads that
+// were never linked to a user have user_id NULL and are not touched.
+//
+// The script does not trust that list on faith at run time.
+// assertExpectedForeignKeys reads the live catalog first and refuses to run,
+// dry run included, if any foreign key into these tables differs from it.
+// For example, a new table referencing users would otherwise either be
+// deleted without appearing in the counts or block the delete. After the
+// delete, still inside the same transaction, it recounts and rolls
+// everything back if anything belonging to the user is left. The users row
+// is locked FOR UPDATE before counting, which blocks concurrent inserts of
+// rows that reference it (they need a KEY SHARE lock on it), so the counts
+// printed are exactly what the delete removed.
+// --------------------------------------------------------------------------
+
+import { pathToFileURL } from "node:url";
+import type { Pool, PoolClient } from "pg";
+import { closePool, getPool } from "../src/db/client.js";
+import { normalizeEmail } from "../src/db/queries.js";
+
+export const USAGE = "Usage: tsx scripts/reset-user.ts <email> [--confirm]";
+
+/** A problem with how the script was invoked or what it was pointed at. Nothing was changed. */
+export class ResetUserError extends Error {}
+
+export interface ResetUserArgs {
+  email: string;
+  confirm: boolean;
+}
+
+/**
+ * Parses argv (process.argv.slice(2)). Exactly one positional email is
+ * required; --confirm is the only flag. A bare "--" (which `pnpm run`
+ * forwards) is ignored.
+ */
+export function parseResetUserArgs(argv: readonly string[]): ResetUserArgs {
+  let confirm = false;
+  const positionals: string[] = [];
+  for (const arg of argv) {
+    if (arg === "--") continue;
+    if (arg === "--confirm") {
+      confirm = true;
+    } else if (arg.startsWith("-")) {
+      throw new ResetUserError(`Unknown option "${arg}". The only option is --confirm. ${USAGE}`);
+    } else {
+      positionals.push(arg);
+    }
+  }
+  if (positionals.length === 0) {
+    throw new ResetUserError(`An email address is required. ${USAGE}`);
+  }
+  if (positionals.length > 1) {
+    throw new ResetUserError(
+      `Expected exactly one email address, got ${positionals.length}: ${positionals.map((p) => JSON.stringify(p)).join(", ")}. ${USAGE}`,
+    );
+  }
+  const email = positionals[0];
+  if (email.trim() === "") {
+    throw new ResetUserError(`The email address must not be empty. ${USAGE}`);
+  }
+  return { email, confirm };
+}
+
+/** Row counts for everything that belongs to one user. Every value is an exact count. */
+export interface UserDataCounts {
+  applications: number;
+  statusEvents: number;
+  resumes: number;
+  searchPreferences: number;
+  sessions: number;
+  googleOAuthTokens: number;
+}
+
+export interface ResetUserResult {
+  mode: "dry-run" | "deleted";
+  user: { id: string; email: string };
+  /** In a dry run, what would be deleted; with --confirm, what was deleted. */
+  counts: UserDataCounts;
+}
+
+/**
+ * Every foreign key that points into the user's data, as
+ * "child_table.column -> parent_table", all ON DELETE CASCADE. See the
+ * header for which migration created each one.
+ */
+export const EXPECTED_CASCADE_FOREIGN_KEYS: readonly string[] = [
+  "applications.user_id -> users",
+  "google_oauth_tokens.user_id -> users",
+  "resumes.user_id -> users",
+  "search_preferences.user_id -> users",
+  "sessions.user_id -> users",
+  "status_events.application_id -> applications",
+];
+
+const USER_DATA_TABLES = [
+  "users",
+  "applications",
+  "status_events",
+  "resumes",
+  "search_preferences",
+  "sessions",
+  "google_oauth_tokens",
+];
+
+/**
+ * Refuses to go on unless the foreign keys into the user's data are exactly
+ * EXPECTED_CASCADE_FOREIGN_KEYS, each ON DELETE CASCADE. Without this, the
+ * printed counts could silently leave out a table added later.
+ */
+async function assertExpectedForeignKeys(client: PoolClient): Promise<void> {
+  const result = await client.query<{ fk: string; on_delete: string }>(
+    `SELECT format('%s.%s -> %s', child.relname, att.attname, parent.relname) AS fk,
+            con.confdeltype::text AS on_delete
+     FROM pg_constraint con
+     JOIN pg_class child ON child.oid = con.conrelid
+     JOIN pg_class parent ON parent.oid = con.confrelid
+     JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = ANY (con.conkey)
+     WHERE con.contype = 'f'
+       AND parent.relname = ANY ($1::text[])
+       AND pg_catalog.pg_table_is_visible(parent.oid)
+     ORDER BY 1`,
+    [USER_DATA_TABLES],
+  );
+  const found = result.rows.map((row) => row.fk);
+  const notCascading = result.rows.filter((row) => row.on_delete !== "c").map((row) => row.fk);
+  const expected = [...EXPECTED_CASCADE_FOREIGN_KEYS].sort();
+  const unexpected = found.filter((fk) => !expected.includes(fk));
+  const missing = expected.filter((fk) => !found.includes(fk));
+  if (unexpected.length > 0 || missing.length > 0 || notCascading.length > 0) {
+    throw new ResetUserError(
+      [
+        "Refusing to run: the database's foreign keys into user data are not the ones this script was written for, so its counts (or the delete itself) would not be trustworthy. Nothing was changed.",
+        unexpected.length > 0 ? `  Unexpected: ${unexpected.join("; ")}` : "",
+        missing.length > 0 ? `  Missing: ${missing.join("; ")}` : "",
+        notCascading.length > 0 ? `  Not ON DELETE CASCADE: ${notCascading.join("; ")}` : "",
+        "Update EXPECTED_CASCADE_FOREIGN_KEYS and the counts in scripts/reset-user.ts to match the migrations, then re-run.",
+      ]
+        .filter((line) => line !== "")
+        .join("\n"),
+    );
+  }
+}
+
+async function countUserData(client: PoolClient, userId: string): Promise<UserDataCounts> {
+  const result = await client.query<{
+    applications: number;
+    status_events: number;
+    resumes: number;
+    search_preferences: number;
+    sessions: number;
+    google_oauth_tokens: number;
+  }>(
+    `SELECT
+       (SELECT count(*) FROM applications WHERE user_id = $1)::int AS applications,
+       (SELECT count(*) FROM status_events se
+          JOIN applications a ON a.id = se.application_id
+          WHERE a.user_id = $1)::int AS status_events,
+       (SELECT count(*) FROM resumes WHERE user_id = $1)::int AS resumes,
+       (SELECT count(*) FROM search_preferences WHERE user_id = $1)::int AS search_preferences,
+       (SELECT count(*) FROM sessions WHERE user_id = $1)::int AS sessions,
+       (SELECT count(*) FROM google_oauth_tokens WHERE user_id = $1)::int AS google_oauth_tokens`,
+    [userId],
+  );
+  const row = result.rows[0];
+  return {
+    applications: row.applications,
+    statusEvents: row.status_events,
+    resumes: row.resumes,
+    searchPreferences: row.search_preferences,
+    sessions: row.sessions,
+    googleOAuthTokens: row.google_oauth_tokens,
+  };
+}
+
+/** Finds the single user whose email is exactly `email`, or throws. */
+async function findExactlyOneUser(
+  client: PoolClient,
+  email: string,
+  lockForDelete: boolean,
+): Promise<{ id: string; email: string }> {
+  const result = await client.query<{ id: string; email: string }>(
+    `SELECT id::text AS id, email FROM users WHERE email = $1${lockForDelete ? " FOR UPDATE" : ""}`,
+    [email],
+  );
+  if (result.rows.length === 1) {
+    return result.rows[0];
+  }
+  if (result.rows.length > 1) {
+    throw new ResetUserError(
+      `${result.rows.length} users have the email ${JSON.stringify(email)} (ids: ${result.rows.map((r) => r.id).join(", ")}). users.email is supposed to be UNIQUE, so this needs investigating by hand. Refusing to delete any of them. Nothing was changed.`,
+    );
+  }
+
+  let hint = "";
+  let normalized: string | null = null;
+  try {
+    normalized = normalizeEmail(email);
+  } catch {
+    // Empty after trimming; parseResetUserArgs already rejects that.
+  }
+  if (normalized !== null && normalized !== email) {
+    const near = await client.query("SELECT 1 FROM users WHERE email = $1", [normalized]);
+    if (near.rows.length > 0) {
+      hint = ` A user with ${JSON.stringify(normalized)} exists (the app stores emails trimmed and lowercased). This script only acts on an exact match, so re-run with that value if it is the account you mean.`;
+    }
+  }
+  throw new ResetUserError(
+    `No user has the email ${JSON.stringify(email)} (exact match).${hint} Nothing was changed.`,
+  );
+}
+
+function totalOf(counts: UserDataCounts): number {
+  return Object.values(counts).reduce((sum, n) => sum + n, 0);
+}
+
+/**
+ * Previews (confirm: false) or performs (confirm: true) the deletion of the
+ * one user whose email is exactly `email`. Takes the pool as a parameter so
+ * tests can drive it directly; the CLI passes the app's own pool.
+ */
+export async function resetUser(
+  pool: Pool,
+  email: string,
+  options: { confirm: boolean },
+): Promise<ResetUserResult> {
+  const client = await pool.connect();
+  try {
+    if (!options.confirm) {
+      // READ ONLY: Postgres rejects any write in this transaction.
+      await client.query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      try {
+        await assertExpectedForeignKeys(client);
+        const user = await findExactlyOneUser(client, email, false);
+        const counts = await countUserData(client, user.id);
+        return { mode: "dry-run", user, counts };
+      } finally {
+        await client.query("ROLLBACK");
+      }
+    }
+
+    await client.query("BEGIN");
+    try {
+      await assertExpectedForeignKeys(client);
+      const user = await findExactlyOneUser(client, email, true);
+      const counts = await countUserData(client, user.id);
+
+      const deleted = await client.query("DELETE FROM users WHERE id = $1", [user.id]);
+      if (deleted.rowCount !== 1) {
+        throw new Error(
+          `Expected to delete exactly 1 users row, deleted ${deleted.rowCount}. Rolled back.`,
+        );
+      }
+      const leftover = await countUserData(client, user.id);
+      if (totalOf(leftover) !== 0) {
+        throw new Error(
+          `Rows belonging to user ${user.id} remained after the delete (${JSON.stringify(leftover)}), so the cascade did not do what this script expects. Rolled back; nothing was changed.`,
+        );
+      }
+
+      await client.query("COMMIT");
+      return { mode: "deleted", user, counts };
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    }
+  } finally {
+    client.release();
+  }
+}
+
+export function formatResult(result: ResetUserResult): string {
+  const { counts } = result;
+  const rows = [
+    ["users", 1],
+    ["applications", counts.applications],
+    ["status_events", counts.statusEvents],
+    ["resumes", counts.resumes],
+    ["search_preferences", counts.searchPreferences],
+    ["sessions", counts.sessions],
+    ["google_oauth_tokens", counts.googleOAuthTokens],
+  ] as const;
+  const table = rows.map(([name, n]) => `  ${name.padEnd(20)} ${n}`);
+  if (result.mode === "dry-run") {
+    return [
+      "DRY RUN: nothing was changed.",
+      `User: ${result.user.email} (id ${result.user.id})`,
+      "Would delete:",
+      ...table,
+      "Re-run with --confirm to delete this user and all of the rows above.",
+    ].join("\n");
+  }
+  return [
+    `DELETED user ${result.user.email} (id ${result.user.id}).`,
+    "Rows deleted:",
+    ...table,
+  ].join("\n");
+}
+
+// Runs the CLI only when executed directly, not when tests import this file.
+const isMain =
+  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMain) {
+  try {
+    const args = parseResetUserArgs(process.argv.slice(2));
+    const result = await resetUser(getPool(), args.email, { confirm: args.confirm });
+    console.log(formatResult(result));
+  } catch (err) {
+    console.error(err instanceof ResetUserError ? err.message : err);
+    process.exitCode = 1;
+  } finally {
+    await closePool();
+  }
+}
