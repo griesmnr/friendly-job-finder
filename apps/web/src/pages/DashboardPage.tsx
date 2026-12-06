@@ -280,25 +280,36 @@ export default function DashboardPage() {
             <div className="flex shrink-0 flex-col items-end gap-3">
               <StatusFunnel counts={counts} meta={STATUS_META} />
               {/*
-                Ticket 3e9fd91: entry point to the new Settings page, which
-                now owns the Gmail connect/disconnect control (ticket
-                3f76583) that used to render directly in this header --
-                Nicole didn't want that control so visible on the
-                dashboard itself. As of ticket e4a0d35, Settings is also
-                the hub for search preferences (its own second card, linking
-                to /preferences) -- the direct "Edit search preferences"
-                link that used to render right here was removed in that
-                same ticket so this is the dashboard's one and only
-                settings-area link; a user with applications already reaches
-                /preferences via Settings now, not a separate header link.
+                Ticket 3e9fd91: entry point to the Settings page, which
+                owns the Gmail connect/disconnect control (ticket 3f76583)
+                that used to render directly in this header -- Nicole
+                didn't want that control so visible on the dashboard
+                itself.
+                Ticket e4a0d35 briefly made Settings the sole hub for
+                search preferences too, removing this direct link.
+                Ticket 97bde9a reverses that part: Nicole decided Settings
+                and Preferences should be two separate, equal, top-level
+                links from the dashboard, not nested -- a user with
+                applications (so past the empty-state CTA) still needs
+                /preferences reachable in one click, not two through
+                Settings.
               */}
-              <Link
-                to="/settings"
-                data-testid="settings-link"
-                className="whitespace-nowrap text-sm font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
-              >
-                Settings
-              </Link>
+              <div className="flex items-center gap-3">
+                <Link
+                  to="/settings"
+                  data-testid="settings-link"
+                  className="whitespace-nowrap text-sm font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+                >
+                  Settings
+                </Link>
+                <Link
+                  to="/preferences"
+                  data-testid="preferences-link"
+                  className="whitespace-nowrap text-sm font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+                >
+                  Preferences
+                </Link>
+              </div>
             </div>
           </div>
           <p className="mt-2 text-lg text-muted-foreground" data-testid="dashboard-subtitle">
