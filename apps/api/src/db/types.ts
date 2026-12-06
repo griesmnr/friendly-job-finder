@@ -119,6 +119,49 @@ export interface Resume {
   createdAt: Date;
 }
 
+/** What started a search run. Only "manual" is reachable today -- see the
+ * create-search-runs migration for why "scheduled" already exists. */
+export type SearchRunTrigger = "manual" | "scheduled";
+
+/**
+ * One data source's outcome within a search run (ticket 615f83c), stored in
+ * search_runs.source_results keyed by data source id.
+ *
+ *  - foundCount: distinct postings the adapter returned, across every
+ *    title-phrase query this run made against it (see runJobSearch).
+ *  - matchedCount: how many of those passed the deterministic filter
+ *    (src/search/filter.ts).
+ *  - newCount: how many matches became NEW applications. matchedCount minus
+ *    newCount is the matches that were skipped: already tracked (same
+ *    job_url), no job_url at all, or already created earlier in this same
+ *    run from another source.
+ *  - error: null when the source succeeded. Otherwise a short description of
+ *    why it failed (adapter threw, timed out, or no adapter is configured).
+ *    A failed source can still have non-zero counts: postings fetched
+ *    before the failure are kept and processed.
+ */
+export interface SearchRunSourceResult {
+  foundCount: number;
+  matchedCount: number;
+  newCount: number;
+  error: string | null;
+}
+
+/** A search_runs row. See the create-search-runs migration for the meaning
+ * of each column, in particular completedAt/error as the run's state. */
+export interface SearchRun {
+  id: string;
+  userId: string;
+  triggeredBy: SearchRunTrigger;
+  startedAt: Date;
+  /** null while the run is in flight. */
+  completedAt: Date | null;
+  sourceResults: Record<string, SearchRunSourceResult>;
+  newApplicationCount: number;
+  /** A run-level failure; per-source failures live in sourceResults. */
+  error: string | null;
+}
+
 export interface StatusEvent {
   // status_events.id is a bigserial, not a uuid (see the migration) so that
   // insertion order is a meaningful ORDER BY tiebreaker. pg returns int8
