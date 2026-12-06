@@ -49,13 +49,32 @@
 // For example, a new table referencing users would otherwise either be
 // deleted without appearing in the counts or block the delete. After the
 // delete, still inside the same transaction, it recounts and rolls
-// everything back if anything belonging to the user is left. The users row
-// is locked FOR UPDATE before counting, which blocks concurrent inserts of
-// rows that reference it (they need a KEY SHARE lock on it), so the counts
-// printed are exactly what the delete removed.
+// everything back if anything belonging to the user is left.
+//
+// LOCKING, so the counts printed are exactly what the delete removed.
+// Before counting, lockUserData takes FOR UPDATE on EVERY row the delete
+// will remove, parents first, so no other transaction can add or remove
+// one of them between the count and the delete:
+//
+//  - Inserting a child row (or re-pointing one at this user's data) makes
+//    Postgres's foreign-key check take FOR KEY SHARE on the referenced
+//    parent row, which conflicts with FOR UPDATE, so it waits. The users
+//    row alone is NOT enough: a status_events insert references an
+//    applications row, not the users row, so the user's applications rows
+//    are locked too. (The strength matters: FOR NO KEY UPDATE would not
+//    conflict with FOR KEY SHARE and would not block that insert.)
+//  - Deleting a child row (logout deleting a session, disconnecting Google)
+//    takes no lock on the parent at all, so locking the parent cannot stop
+//    it. Each of the user's own rows in every table is locked as well,
+//    which makes those deletes wait.
+//
+// A transaction that already holds one of those locks makes lockUserData
+// wait for it to finish; the count statements run after that, so they see
+// its result.
 // --------------------------------------------------------------------------
 
-import { pathToFileURL } from "node:url";
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import type { Pool, PoolClient } from "pg";
 import { closePool, getPool } from "../src/db/client.js";
 import { normalizeEmail } from "../src/db/queries.js";
@@ -183,6 +202,27 @@ async function assertExpectedForeignKeys(client: PoolClient): Promise<void> {
   }
 }
 
+/**
+ * Locks FOR UPDATE every row the delete of `userId` will remove (the users
+ * row must already be locked). See the header's LOCKING section for why
+ * each one is needed and why it must be FOR UPDATE.
+ */
+async function lockUserData(client: PoolClient, userId: string): Promise<void> {
+  // Applications before status_events: parents first, matching the order
+  // the cascade itself works through.
+  await client.query("SELECT 1 FROM applications WHERE user_id = $1 FOR UPDATE", [userId]);
+  await client.query(
+    `SELECT 1 FROM status_events se
+       JOIN applications a ON a.id = se.application_id
+       WHERE a.user_id = $1
+       FOR UPDATE OF se`,
+    [userId],
+  );
+  for (const table of ["resumes", "search_preferences", "sessions", "google_oauth_tokens"]) {
+    await client.query(`SELECT 1 FROM ${table} WHERE user_id = $1 FOR UPDATE`, [userId]);
+  }
+}
+
 async function countUserData(client: PoolClient, userId: string): Promise<UserDataCounts> {
   const result = await client.query<{
     applications: number;
@@ -263,7 +303,15 @@ function totalOf(counts: UserDataCounts): number {
 export async function resetUser(
   pool: Pool,
   email: string,
-  options: { confirm: boolean },
+  options: {
+    confirm: boolean;
+    /**
+     * TESTS ONLY. With --confirm, called after the rows are locked and
+     * counted and before the delete, so a test can attempt a concurrent
+     * write in that window. The CLI never sets it.
+     */
+    afterCountForTest?: () => Promise<void>;
+  },
 ): Promise<ResetUserResult> {
   const client = await pool.connect();
   try {
@@ -284,7 +332,9 @@ export async function resetUser(
     try {
       await assertExpectedForeignKeys(client);
       const user = await findExactlyOneUser(client, email, true);
+      await lockUserData(client, user.id);
       const counts = await countUserData(client, user.id);
+      await options.afterCountForTest?.();
 
       const deleted = await client.query("DELETE FROM users WHERE id = $1", [user.id]);
       if (deleted.rowCount !== 1) {
@@ -338,10 +388,27 @@ export function formatResult(result: ResetUserResult): string {
   ].join("\n");
 }
 
+/**
+ * True when this file is the program's entry point, not merely imported.
+ * Both sides are resolved with realpath before comparing: import.meta.url
+ * is this module's real path, while process.argv[1] is the path as typed,
+ * which may go through a symlink (to the file or to a directory above it).
+ * Comparing them unresolved made a symlinked invocation, --confirm
+ * included, silently do nothing and exit 0.
+ */
+function isEntryPoint(): boolean {
+  const invoked = process.argv[1];
+  if (invoked === undefined) return false;
+  try {
+    return realpathSync(invoked) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    // argv[1] does not name an existing file, so it cannot be this one.
+    return false;
+  }
+}
+
 // Runs the CLI only when executed directly, not when tests import this file.
-const isMain =
-  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
-if (isMain) {
+if (isEntryPoint()) {
   try {
     const args = parseResetUserArgs(process.argv.slice(2));
     const result = await resetUser(getPool(), args.email, { confirm: args.confirm });

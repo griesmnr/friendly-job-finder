@@ -1,5 +1,9 @@
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import pg from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   EXPECTED_CASCADE_FOREIGN_KEYS,
@@ -8,6 +12,7 @@ import {
   resetUser,
 } from "../scripts/reset-user.js";
 import { closePool, getPool } from "../src/db/client.js";
+import { readPostgresConfig } from "../src/db/config.js";
 import {
   addStatusEvent,
   createAnonymousResumeUpload,
@@ -74,8 +79,11 @@ afterAll(async () => {
   await closePool();
 });
 
-function runCli(args: string[]): { status: number | null; stdout: string; stderr: string } {
-  const result = spawnSync(TSX, [SCRIPT, ...args], {
+function runCli(
+  args: string[],
+  script: string = SCRIPT,
+): { status: number | null; stdout: string; stderr: string } {
+  const result = spawnSync(TSX, [script, ...args], {
     cwd: API_DIR,
     env: process.env,
     encoding: "utf-8",
@@ -409,6 +417,169 @@ describe("resetUser safety checks", () => {
     } finally {
       await truncateTestTables(pool, [...TABLES]);
       await pool.query("ALTER TABLE users ADD CONSTRAINT users_email_key UNIQUE (email)");
+    }
+  });
+});
+
+/**
+ * Starts `sql` on its own connection (a separate transaction from the
+ * reset's) and reports whether it is stuck waiting on a lock: polls
+ * pg_stat_activity until that backend shows wait_event_type 'Lock'
+ * ("blocked") or the statement finishes first ("not blocked"). The
+ * statement's own outcome is returned so the test can await it later.
+ */
+async function startConcurrent(
+  sql: string,
+  params: unknown[],
+): Promise<{
+  verdict: "blocked" | "not blocked";
+  outcome: Promise<{ ok: true; rowCount: number | null } | { ok: false; code: string }>;
+  close: () => Promise<void>;
+}> {
+  const other = new pg.Client(readPostgresConfig());
+  await other.connect();
+  const pid = (await other.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+  let settled = false;
+  const outcome = other.query(sql, params).then(
+    (r) => ({ ok: true as const, rowCount: r.rowCount }),
+    (e: { code?: string }) => ({ ok: false as const, code: e.code ?? String(e) }),
+  );
+  outcome.finally(() => {
+    settled = true;
+  });
+  const deadline = Date.now() + 10_000;
+  let verdict: "blocked" | "not blocked" | undefined;
+  while (verdict === undefined) {
+    if (settled) {
+      verdict = "not blocked";
+      break;
+    }
+    const waiting = await pool.query(
+      "SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND wait_event_type = 'Lock'",
+      [pid],
+    );
+    if (waiting.rows.length > 0) verdict = "blocked";
+    else if (Date.now() > deadline)
+      throw new Error("concurrent statement neither blocked nor finished");
+    else await new Promise((r) => setTimeout(r, 25));
+  }
+  return { verdict, outcome, close: () => other.end() };
+}
+
+describe("resetUser --confirm under concurrent writes: printed counts are exactly what was deleted", () => {
+  it("a concurrent status_events insert for one of the user's EXISTING applications waits until the reset commits", async () => {
+    const targetId = await seedUser(TARGET, 3);
+    const bystanderId = await seedUser(BYSTANDER, 2);
+    const app = await pool.query<{ id: string }>(
+      "SELECT id FROM applications WHERE user_id = $1 LIMIT 1",
+      [targetId],
+    );
+
+    let concurrent: Awaited<ReturnType<typeof startConcurrent>> | undefined;
+    const result = await resetUser(pool, TARGET, {
+      confirm: true,
+      afterCountForTest: async () => {
+        // The reset has counted 6 status_events and not yet deleted. Before
+        // the applications rows were locked too, this insert went straight
+        // through here, the cascade then deleted 7 rows, and 6 was printed.
+        concurrent = await startConcurrent(
+          `INSERT INTO status_events (application_id, status, source)
+           VALUES ($1, 'offer', 'manual')`,
+          [app.rows[0].id],
+        );
+        expect(concurrent.verdict).toBe("blocked");
+      },
+    });
+    try {
+      expect(result.counts.statusEvents).toBe(6);
+      expect(result.counts.applications).toBe(3);
+      // Released by the reset's COMMIT, the insert finds its application
+      // gone and fails its foreign-key check, so nothing slipped past.
+      expect(await concurrent?.outcome).toEqual({ ok: false, code: "23503" });
+    } finally {
+      await concurrent?.close();
+    }
+    const left = await pool.query<{ n: number }>("SELECT count(*)::int AS n FROM status_events");
+    expect(left.rows[0].n).toBe(4); // the bystander's 2 applications x 2 events, nothing else
+    expect((await snapshotUser(bystanderId)).status_events).toHaveLength(4);
+  });
+
+  it("a concurrent logout (DELETE of one of the user's sessions) waits until the reset commits", async () => {
+    const targetId = await seedUser(TARGET, 1);
+    const session = await pool.query<{ token_hash: string }>(
+      "SELECT token_hash FROM sessions WHERE user_id = $1 LIMIT 1",
+      [targetId],
+    );
+
+    let concurrent: Awaited<ReturnType<typeof startConcurrent>> | undefined;
+    const result = await resetUser(pool, TARGET, {
+      confirm: true,
+      afterCountForTest: async () => {
+        // Deleting a child row takes no lock on the users row, so with only
+        // that row locked this logout went through here and the reset
+        // printed 2 sessions deleted when the cascade removed only 1.
+        concurrent = await startConcurrent("DELETE FROM sessions WHERE token_hash = $1", [
+          session.rows[0].token_hash,
+        ]);
+        expect(concurrent.verdict).toBe("blocked");
+      },
+    });
+    try {
+      expect(result.counts.sessions).toBe(2);
+      // After the reset commits the row is already gone: the logout
+      // deletes nothing, so both sessions were removed by the reset.
+      expect(await concurrent?.outcome).toEqual({ ok: true, rowCount: 0 });
+    } finally {
+      await concurrent?.close();
+    }
+  });
+});
+
+describe("reset-user CLI invoked through a symlink", () => {
+  it("behaves exactly as via the real path, for a dry run and for --confirm (symlinked file and symlinked directory)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "reset-user-symlink-"));
+    try {
+      const realScript = join(API_DIR, SCRIPT);
+      symlinkSync(realScript, join(dir, "linked-file.ts"));
+      symlinkSync(join(API_DIR, "scripts"), join(dir, "linked-dir"));
+      const variants = {
+        realPath: SCRIPT,
+        symlinkedFile: join(dir, "linked-file.ts"),
+        symlinkedDirectory: join(dir, "linked-dir", "reset-user.ts"),
+      };
+
+      const outputs: Record<string, unknown> = {};
+      for (const [name, script] of Object.entries(variants)) {
+        await truncateTestTables(pool, [...TABLES]);
+        const targetId = await seedUser(TARGET, 2);
+        const before = await snapshotAll();
+        const normalize = (s: string) => s.replaceAll(targetId, "<id>");
+
+        const dry = runCli([TARGET], script);
+        expect(dry.stdout, `${name} dry run`).toContain("DRY RUN: nothing was changed.");
+        expect(await snapshotAll(), `${name} dry run changed nothing`).toEqual(before);
+
+        const confirm = runCli([TARGET, "--confirm"], script);
+        expect(confirm.stdout, `${name} --confirm`).toContain(`DELETED user ${TARGET}`);
+        const after = await snapshotUser(targetId);
+        for (const table of TABLES) {
+          expect(after[table], `${name}: target ${table} after --confirm`).toEqual([]);
+        }
+
+        outputs[name] = {
+          dry: { status: dry.status, stdout: normalize(dry.stdout), stderr: dry.stderr },
+          confirm: {
+            status: confirm.status,
+            stdout: normalize(confirm.stdout),
+            stderr: confirm.stderr,
+          },
+        };
+      }
+      expect(outputs.symlinkedFile).toEqual(outputs.realPath);
+      expect(outputs.symlinkedDirectory).toEqual(outputs.realPath);
+      expect((outputs.realPath as { confirm: { status: number } }).confirm.status).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
