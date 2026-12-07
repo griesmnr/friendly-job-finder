@@ -180,17 +180,6 @@ export interface SearchPreferencesResponse {
   remoteOk: boolean;
   /** Which of DATA_SOURCE_IDS are enabled. Empty is allowed -- it means none yet. */
   dataSources: DataSourceId[];
-  /**
-   * True iff the signed-in user has a previously-saved preferences row --
-   * same `findSearchPreferences(userId) !== null` concept as GET
-   * /auth/session's `preferencesConfigured` (apps/api/src/auth/routes.ts,
-   * ticket b2c6b89), just scoped to this response and shorter since it's
-   * already implied we're talking about preferences here. Lets
-   * apps/web's PreferencesPage tell a genuinely first-time save (no row
-   * existed when the page loaded) from a returning user re-saving
-   * already-configured preferences (ticket 910924a).
-   */
-  configured: boolean;
 }
 
 /**
