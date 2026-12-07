@@ -1,0 +1,485 @@
+import {
+  type ApplicationPreferences,
+  type ApplicationPreferencesResponse,
+  DISABILITY_STATUS_OPTIONS,
+  GENDER_OPTIONS,
+  PRONOUN_OPTIONS,
+  RACE_OPTIONS,
+  SKILL_RATING_MAX,
+  SKILL_RATING_MIN,
+  SUBMISSION_MODES,
+  VETERAN_STATUS_OPTIONS,
+  type VoluntaryDisclosures,
+  isSubmissionMode,
+} from "@friendly-job-finder/shared";
+import type { FastifyInstance, FastifyReply } from "fastify";
+import { requireSession } from "../auth/session.js";
+import {
+  deleteVoluntaryDisclosures,
+  findApplicationPreferences,
+  findVoluntaryDisclosures,
+  upsertApplicationPreferences,
+  upsertVoluntaryDisclosures,
+} from "../db/queries.js";
+import type { StoredApplicationPreferences } from "../db/types.js";
+import { CONTROL_CHARACTER_PATTERN, MAX_ENTRY_LENGTH } from "../preferences/routes.js";
+
+// --------------------------------------------------------------------------
+// Application preferences (ticket 048f161, epic c02e645): the answers a
+// future apply assistant would put on job applications. These routes only
+// store and return them. Nothing here, or anywhere else yet, applies to or
+// submits anything.
+//
+//   GET    /application-preferences
+//   PUT    /application-preferences
+//   GET    /application-preferences/voluntary-disclosures
+//   PUT    /application-preferences/voluntary-disclosures
+//   DELETE /application-preferences/voluntary-disclosures
+//
+// Same pattern as /preferences (src/preferences/routes.ts): one row per
+// user, GET never 404s (an unsaved user gets the defaults), PUT is a full
+// replace in which every key is required, and every field is validated
+// before anything is written. A PUT body with a key this API does not know
+// is REJECTED, not ignored. That turns a typo, a snake_case key, or a
+// disclosure field sent to the wrong endpoint into a 400, instead of a 200
+// that silently saved something other than what the client meant.
+//
+// VOLUNTARY DISCLOSURES (race, gender, veteran, disability, pronouns) are
+// sensitive personal data. Nicole decided on 2026-12-07 (git-bug 048f161
+// comment) that they get their own table, their own endpoints and their own
+// DELETE, and that they are not encrypted at rest for v1. The full
+// reasoning is on migrations/1796800000005_create-voluntary-disclosures.ts.
+// What that means for this file:
+//
+//  - The main GET/PUT never read or write disclosures, and the main PUT
+//    rejects a disclosure key (see above), so the two cannot get mixed up.
+//  - DELETE removes the disclosures row only. Application preferences are
+//    untouched.
+//  - Every response from these routes is sent with `Cache-Control:
+//    no-store` (as the auth routes already do), so a browser or proxy does
+//    not keep a copy of this personal data.
+//  - Request bodies never reach the logs: the app's request serializer
+//    (src/app.ts) logs only method, URL, host and IP. Validation also runs
+//    BEFORE any write. That matters because a Postgres CHECK violation's
+//    DETAIL contains the entire failing row, and that row must never end up
+//    in an error log.
+// --------------------------------------------------------------------------
+
+type FieldResult<T> = { ok: true; value: T } | { ok: false; message: string };
+type Parser<T> = (raw: unknown, field: string) => FieldResult<T>;
+
+/** Longest URL accepted (LinkedIn/GitHub profile links). */
+const MAX_URL_LENGTH = 500;
+/** Longest free-text answer accepted ("How did you hear about us?"). */
+const MAX_LONG_TEXT_LENGTH = 1000;
+/** Most skills or AI tools in one list. */
+const MAX_LIST_ENTRIES = 50;
+/** Longest skill or AI tool name. */
+const MAX_NAME_LENGTH = 100;
+
+const MAX_YEARS_OF_EXPERIENCE = 80;
+/** Generous upper bound on "never under $X". It only exists to reject garbage. */
+const MAX_ANNUAL_SALARY_USD = 10_000_000;
+
+/** Deliberately loose: something@something.tld, no spaces. */
+const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function fail(message: string): { ok: false; message: string } {
+  return { ok: false, message };
+}
+
+/**
+ * Checks a required string that has already been trimmed: non-empty,
+ * at most `maxLength` characters, no control characters.
+ */
+function checkText(value: string, field: string, maxLength: number): string | null {
+  if (value === "") return `${field} must not be empty.`;
+  if (value.length > maxLength) return `${field} must be at most ${maxLength} characters.`;
+  if (CONTROL_CHARACTER_PATTERN.test(value)) return `${field} must not contain control characters.`;
+  return null;
+}
+
+/**
+ * A nullable free-text answer. The key must be present. `null`, or a string
+ * that is empty after trimming, means "not answered" and is stored as null.
+ */
+function optionalText(maxLength: number): Parser<string | null> {
+  return (raw, field) => {
+    if (raw === undefined) return fail(`${field} is required (use null for no answer).`);
+    if (raw === null) return { ok: true, value: null };
+    if (typeof raw !== "string") return fail(`${field} must be a string or null.`);
+    const trimmed = raw.trim();
+    if (trimmed === "") return { ok: true, value: null };
+    const problem = checkText(trimmed, field, maxLength);
+    return problem === null ? { ok: true, value: trimmed } : fail(problem);
+  };
+}
+
+const optionalEmail: Parser<string | null> = (raw, field) => {
+  const result = optionalText(MAX_ENTRY_LENGTH)(raw, field);
+  if (result.ok && result.value !== null && !EMAIL_SHAPE.test(result.value)) {
+    return fail(`${field} must look like an email address.`);
+  }
+  return result;
+};
+
+/** A yes/no answer that may be unanswered: true, false or null. */
+const optionalBoolean: Parser<boolean | null> = (raw, field) => {
+  if (raw === undefined) return fail(`${field} is required (use null for no answer).`);
+  if (raw === null || typeof raw === "boolean") return { ok: true, value: raw };
+  return fail(`${field} must be true, false or null.`);
+};
+
+/** An opt-in or consent: a real boolean, never null. */
+const requiredBoolean: Parser<boolean> = (raw, field) => {
+  if (raw === undefined) return fail(`${field} is required.`);
+  if (typeof raw === "boolean") return { ok: true, value: raw };
+  return fail(`${field} must be true or false.`);
+};
+
+/** A whole number in [min, max], or null for no answer. */
+function optionalInteger(min: number, max: number): Parser<number | null> {
+  return (raw, field) => {
+    if (raw === undefined) return fail(`${field} is required (use null for no answer).`);
+    if (raw === null) return { ok: true, value: null };
+    if (typeof raw !== "number" || !Number.isInteger(raw) || raw < min || raw > max) {
+      return fail(`${field} must be a whole number from ${min} to ${max}, or null.`);
+    }
+    return { ok: true, value: raw };
+  };
+}
+
+/** A list of names (AI tools used): trimmed, de-duplicated, may be empty. */
+const nameList: Parser<string[]> = (raw, field) => {
+  if (raw === undefined) return fail(`${field} is required.`);
+  if (!Array.isArray(raw)) return fail(`${field} must be an array of strings.`);
+  if (raw.length > MAX_LIST_ENTRIES) {
+    return fail(`${field} must have at most ${MAX_LIST_ENTRIES} entries.`);
+  }
+  const values: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== "string") return fail(`${field} must be an array of strings.`);
+    const trimmed = entry.trim();
+    const problem = checkText(trimmed, `${field} entries`, MAX_NAME_LENGTH);
+    if (problem !== null) return fail(problem);
+    if (!values.includes(trimmed)) values.push(trimmed);
+  }
+  return { ok: true, value: values };
+};
+
+/**
+ * Skill name -> whole-number rating, e.g. { "Python": 7 }. Names are
+ * trimmed. Two names that are the same after trimming are REJECTED rather
+ * than merged, because there would be no right answer for which rating
+ * wins.
+ */
+const skillRatings: Parser<Record<string, number>> = (raw, field) => {
+  if (raw === undefined) return fail(`${field} is required.`);
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return fail(`${field} must be an object mapping skill names to ratings.`);
+  }
+  const entries = Object.entries(raw);
+  if (entries.length > MAX_LIST_ENTRIES) {
+    return fail(`${field} must have at most ${MAX_LIST_ENTRIES} skills.`);
+  }
+  // A null-prototype object, so a skill literally named "__proto__" is
+  // stored as an ordinary key, not treated as the object's prototype.
+  const ratings: Record<string, number> = Object.create(null);
+  for (const [name, rating] of entries) {
+    const trimmed = name.trim();
+    const problem = checkText(trimmed, `${field} skill names`, MAX_NAME_LENGTH);
+    if (problem !== null) return fail(problem);
+    if (Object.hasOwn(ratings, trimmed)) {
+      return fail(`${field} lists "${trimmed}" more than once.`);
+    }
+    if (
+      typeof rating !== "number" ||
+      !Number.isInteger(rating) ||
+      rating < SKILL_RATING_MIN ||
+      rating > SKILL_RATING_MAX
+    ) {
+      return fail(
+        `${field} ratings must be whole numbers from ${SKILL_RATING_MIN} to ${SKILL_RATING_MAX}.`,
+      );
+    }
+    ratings[trimmed] = rating;
+  }
+  return { ok: true, value: { ...ratings } };
+};
+
+const submissionMode: Parser<ApplicationPreferences["submissionMode"]> = (raw, field) => {
+  if (raw === undefined) return fail(`${field} is required.`);
+  if (isSubmissionMode(raw)) return { ok: true, value: raw };
+  return fail(`${field} must be one of: ${SUBMISSION_MODES.join(", ")}.`);
+};
+
+/**
+ * One parser per ApplicationPreferences field. The `satisfies` clause makes
+ * the compiler reject a field without a parser, so every field is always
+ * validated. This map's keys are also exactly the keys a PUT body may
+ * contain.
+ */
+const APPLICATION_PREFERENCES_PARSERS = {
+  firstName: optionalText(MAX_ENTRY_LENGTH),
+  middleName: optionalText(MAX_ENTRY_LENGTH),
+  lastName: optionalText(MAX_ENTRY_LENGTH),
+  email: optionalEmail,
+  phone: optionalText(MAX_ENTRY_LENGTH),
+  city: optionalText(MAX_ENTRY_LENGTH),
+  linkedinUrl: optionalText(MAX_URL_LENGTH),
+  githubUrl: optionalText(MAX_URL_LENGTH),
+  authorizedToWorkInUs: optionalBoolean,
+  requiresSponsorship: optionalBoolean,
+  usCitizen: optionalBoolean,
+  canStartImmediately: optionalBoolean,
+  currentLocation: optionalText(MAX_ENTRY_LENGTH),
+  targetLocation: optionalText(MAX_ENTRY_LENGTH),
+  willingToRelocate: optionalBoolean,
+  officeDaysOk: optionalBoolean,
+  maxTravelPercent: optionalInteger(0, 100),
+  acceptsPostedSalaryMidpoint: optionalBoolean,
+  minAnnualSalaryUsd: optionalInteger(0, MAX_ANNUAL_SALARY_USD),
+  optInNewsletters: requiredBoolean,
+  optInJobAlerts: requiredBoolean,
+  optInSms: requiredBoolean,
+  optInWhatsapp: requiredBoolean,
+  hasOutsideBusiness: optionalBoolean,
+  hasNonCompete: optionalBoolean,
+  hasGovernmentTiesOrConflicts: optionalBoolean,
+  backgroundCheckConsent: requiredBoolean,
+  yearsOfExperience: optionalInteger(0, MAX_YEARS_OF_EXPERIENCE),
+  skillRatings,
+  aiToolsUsed: nameList,
+  howDidYouHearAboutUs: optionalText(MAX_LONG_TEXT_LENGTH),
+  resumeUploadConsent: requiredBoolean,
+  submissionMode,
+} satisfies { [K in keyof ApplicationPreferences]: Parser<ApplicationPreferences[K]> };
+
+const APPLICATION_PREFERENCES_KEYS = Object.keys(
+  APPLICATION_PREFERENCES_PARSERS,
+) as (keyof ApplicationPreferences)[];
+
+/**
+ * What GET answers for a user who has never saved application preferences:
+ * nothing answered, every opt-in and consent off, and the cautious
+ * submission mode.
+ */
+export const DEFAULT_APPLICATION_PREFERENCES: ApplicationPreferences = {
+  firstName: null,
+  middleName: null,
+  lastName: null,
+  email: null,
+  phone: null,
+  city: null,
+  linkedinUrl: null,
+  githubUrl: null,
+  authorizedToWorkInUs: null,
+  requiresSponsorship: null,
+  usCitizen: null,
+  canStartImmediately: null,
+  currentLocation: null,
+  targetLocation: null,
+  willingToRelocate: null,
+  officeDaysOk: null,
+  maxTravelPercent: null,
+  acceptsPostedSalaryMidpoint: null,
+  minAnnualSalaryUsd: null,
+  optInNewsletters: false,
+  optInJobAlerts: false,
+  optInSms: false,
+  optInWhatsapp: false,
+  hasOutsideBusiness: null,
+  hasNonCompete: null,
+  hasGovernmentTiesOrConflicts: null,
+  backgroundCheckConsent: false,
+  yearsOfExperience: null,
+  skillRatings: {},
+  aiToolsUsed: [],
+  howDidYouHearAboutUs: null,
+  resumeUploadConsent: false,
+  submissionMode: "prep_only",
+};
+
+const VOLUNTARY_DISCLOSURE_OPTIONS = {
+  race: RACE_OPTIONS,
+  gender: GENDER_OPTIONS,
+  veteranStatus: VETERAN_STATUS_OPTIONS,
+  disabilityStatus: DISABILITY_STATUS_OPTIONS,
+  pronouns: PRONOUN_OPTIONS,
+} as const satisfies Record<keyof VoluntaryDisclosures, readonly string[]>;
+
+const VOLUNTARY_DISCLOSURE_KEYS = Object.keys(
+  VOLUNTARY_DISCLOSURE_OPTIONS,
+) as (keyof VoluntaryDisclosures)[];
+
+const NO_DISCLOSURES: VoluntaryDisclosures = {
+  race: null,
+  gender: null,
+  veteranStatus: null,
+  disabilityStatus: null,
+  pronouns: null,
+};
+
+function badRequest(reply: FastifyReply, message: string, field?: string): FastifyReply {
+  return reply
+    .code(400)
+    .send({ error: "invalid_body", message, ...(field === undefined ? {} : { field }) });
+}
+
+/**
+ * A PUT body must be a JSON object with exactly `allowed` as its keys:
+ * nothing missing (each field's parser reports that) and nothing extra
+ * (reported here).
+ */
+function checkBodyShape(
+  raw: unknown,
+  allowed: readonly string[],
+): FieldResult<Record<string, unknown>> {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return fail("Request body must be a JSON object.");
+  }
+  const unknownKeys = Object.keys(raw).filter((key) => !allowed.includes(key));
+  if (unknownKeys.length > 0) {
+    return fail(`Unknown field(s): ${unknownKeys.join(", ")}.`);
+  }
+  return { ok: true, value: raw as Record<string, unknown> };
+}
+
+function toResponse(stored: StoredApplicationPreferences | null): ApplicationPreferencesResponse {
+  if (stored === null) {
+    return { ...DEFAULT_APPLICATION_PREFERENCES, configured: false };
+  }
+  // Copies exactly the wire fields, so userId/createdAt/updatedAt never
+  // reach the response.
+  const fields: Record<string, unknown> = {};
+  for (const key of APPLICATION_PREFERENCES_KEYS) {
+    fields[key] = stored[key];
+  }
+  return { ...(fields as unknown as ApplicationPreferences), configured: true };
+}
+
+function toDisclosures(stored: VoluntaryDisclosures | null): VoluntaryDisclosures {
+  if (stored === null) return NO_DISCLOSURES;
+  return {
+    race: stored.race,
+    gender: stored.gender,
+    veteranStatus: stored.veteranStatus,
+    disabilityStatus: stored.disabilityStatus,
+    pronouns: stored.pronouns,
+  };
+}
+
+export function registerApplicationPreferencesRoutes(app: FastifyInstance): void {
+  /**
+   * The signed-in user's application preferences, or the defaults if they
+   * have never saved any. `configured` is the signal for the dashboard
+   * nudge and the "Apply for me" button (epic c02e645): true exactly when
+   * a saved row exists (findApplicationPreferences !== null). It is not the
+   * search-preferences `configured` flag that ticket 95b350a removed.
+   */
+  app.get("/application-preferences", { preHandler: requireSession }, async (request, reply) => {
+    const user = request.authUser as NonNullable<typeof request.authUser>;
+    reply.header("cache-control", "no-store");
+    return toResponse(await findApplicationPreferences(user.id));
+  });
+
+  /**
+   * Saves the signed-in user's application preferences, replacing whatever
+   * was there before. Every key of ApplicationPreferences is required and
+   * nothing else is allowed. Every field is validated before the one write.
+   * Voluntary disclosures are not accepted here; they have their own
+   * endpoint.
+   */
+  app.put<{ Body: unknown }>(
+    "/application-preferences",
+    { preHandler: requireSession },
+    async (request, reply) => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+      reply.header("cache-control", "no-store");
+
+      const shape = checkBodyShape(request.body, APPLICATION_PREFERENCES_KEYS);
+      if (!shape.ok) return badRequest(reply, shape.message);
+
+      const parsed: Record<string, unknown> = {};
+      for (const key of APPLICATION_PREFERENCES_KEYS) {
+        const parser = APPLICATION_PREFERENCES_PARSERS[key] as Parser<unknown>;
+        const result = parser(shape.value[key], key);
+        if (!result.ok) return badRequest(reply, result.message, key);
+        parsed[key] = result.value;
+      }
+
+      const saved = await upsertApplicationPreferences(
+        user.id,
+        parsed as unknown as ApplicationPreferences,
+      );
+      return toResponse(saved);
+    },
+  );
+
+  /**
+   * The signed-in user's voluntary disclosures, or all-null (nothing
+   * answered) if they have none saved.
+   */
+  app.get(
+    "/application-preferences/voluntary-disclosures",
+    { preHandler: requireSession },
+    async (request, reply) => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+      reply.header("cache-control", "no-store");
+      return toDisclosures(await findVoluntaryDisclosures(user.id));
+    },
+  );
+
+  /**
+   * Saves the signed-in user's voluntary disclosures, replacing whatever was
+   * there before. All five keys are required. Each is one of its listed
+   * options ("decline_to_answer" is one real option among them) or null for
+   * "not answered".
+   */
+  app.put<{ Body: unknown }>(
+    "/application-preferences/voluntary-disclosures",
+    { preHandler: requireSession },
+    async (request, reply) => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+      reply.header("cache-control", "no-store");
+
+      const shape = checkBodyShape(request.body, VOLUNTARY_DISCLOSURE_KEYS);
+      if (!shape.ok) return badRequest(reply, shape.message);
+
+      const parsed: Record<string, string | null> = {};
+      for (const key of VOLUNTARY_DISCLOSURE_KEYS) {
+        const raw = shape.value[key];
+        const options: readonly string[] = VOLUNTARY_DISCLOSURE_OPTIONS[key];
+        if (raw === undefined) {
+          return badRequest(reply, `${key} is required (use null for no answer).`, key);
+        }
+        if (raw !== null && (typeof raw !== "string" || !options.includes(raw))) {
+          return badRequest(reply, `${key} must be one of: ${options.join(", ")}, or null.`, key);
+        }
+        parsed[key] = raw;
+      }
+
+      const saved = await upsertVoluntaryDisclosures(
+        user.id,
+        parsed as unknown as VoluntaryDisclosures,
+      );
+      return toDisclosures(saved);
+    },
+  );
+
+  /**
+   * Permanently deletes the signed-in user's voluntary disclosures, and
+   * only those: their application preferences are untouched. Answers 204
+   * whether or not anything was saved, so the client can call it any time.
+   */
+  app.delete(
+    "/application-preferences/voluntary-disclosures",
+    { preHandler: requireSession },
+    async (request, reply) => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+      reply.header("cache-control", "no-store");
+      await deleteVoluntaryDisclosures(user.id);
+      return reply.code(204).send();
+    },
+  );
+}
