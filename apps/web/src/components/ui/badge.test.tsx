@@ -93,12 +93,14 @@ describe("status color source of truth", () => {
   // verbatim in statusVisuals.ts's source, not be built at runtime).
   //
   // "applied" is a deliberate, approved exception (review follow-up on
-  // this same ticket): its border is intentionally dimmed to `/40` opacity
+  // this same ticket): its border is intentionally dimmed to `/60` opacity
   // instead of matching STATUS_COLOR_HEX at full strength, because at full
   // strength it was the single highest-contrast (~15.07:1 against this
   // app's real #171513 background) and therefore brightest border of all
   // nine statuses -- see statusVisuals.ts's STATUS_ROW_ACCENT_CLASS
-  // comment for the full reasoning and the resulting ~3.39:1 contrast.
+  // comment for the full reasoning and the resulting ~6.03:1 contrast.
+  // `/60` (not `/40`) was chosen because `/40` collided perceptually with
+  // rejected's border color.
   it("STATUS_ROW_ACCENT_CLASS matches STATUS_COLOR_HEX exactly for every status except the approved 'applied' exception -- the two literal maps can't drift silently", () => {
     for (const status of APPLICATION_STATUSES) {
       if (status === "applied") {
@@ -112,7 +114,7 @@ describe("status color source of truth", () => {
 
   it("STATUS_ROW_ACCENT_CLASS['applied'] is the approved dimmed-border exception, not full-opacity or accidentally un-tinted", () => {
     expect(STATUS_ROW_ACCENT_CLASS.applied).toBe(
-      `border-l-[${STATUS_COLOR_HEX.applied}]/40 bg-[${STATUS_COLOR_HEX.applied}]/5`,
+      `border-l-[${STATUS_COLOR_HEX.applied}]/60 bg-[${STATUS_COLOR_HEX.applied}]/5`,
     );
   });
 

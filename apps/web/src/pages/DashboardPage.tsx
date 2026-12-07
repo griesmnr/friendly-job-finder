@@ -467,7 +467,7 @@ export default function DashboardPage() {
  * un-tonedown contrast. See statusVisuals.ts's STATUS_ROW_ACCENT_CLASS
  * comment for the full before/after reasoning -- applied in particular was
  * the actual highest-contrast (~15.07:1, the brightest border on the whole
- * dashboard, not backlog) until Nicole approved toning it down to ~3.39:1.
+ * dashboard, not backlog) until Nicole approved toning it down to ~6.03:1 (`/60`).
  * Every other status now gets its own accent too, instead of the flat
  * border-l-transparent it used to fall back to. A null or unrecognized
  * status (see the comment on `meta` below) still falls back to

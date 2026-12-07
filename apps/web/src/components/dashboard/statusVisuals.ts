@@ -128,10 +128,16 @@ export const STATUS_DOT_CLASS: Record<ApplicationStatus, string> = {
  *     applied-dominated dashboard would end up covered in bright white
  *     bars. Nicole was asked directly and approved toning it down (see
  *     STATUS_ROW_ACCENT_CLASS's `applied` entry below, which uses a
- *     dimmed `/40` border opacity instead of full opacity -- effective
- *     contrast against #171513 drops to ~3.39:1, well below backlog's
- *     ~7.89:1 and comfortably above fully-invisible (1:1), i.e. calm
- *     rather than either loud or indistinguishable from "no status").
+ *     dimmed `/60` border opacity instead of full opacity -- effective
+ *     contrast against #171513 drops to ~6.03:1, still below backlog's
+ *     ~7.89:1 (so applied doesn't outrank backlog for attention) and
+ *     comfortably above fully-invisible (1:1), i.e. calm rather than
+ *     either loud or indistinguishable from "no status". `/60` was chosen
+ *     specifically over `/40`: at `/40` the blended border color
+ *     (#6d6a67) collided perceptually with "rejected"'s border color
+ *     (#6a655e, ΔE ≈ 3.2), too close to tell apart on a thin 4px border.
+ *     `/60` (blended #979490) stays well separated from rejected (ΔE ≈ 18.6)
+ *     and not_interested (ΔE ≈ 12.6).)
  *     The background tint stays at the shared `/5` -- already subtle
  *     enough pre- and post-tonedown that it doesn't need its own change.
  */
@@ -142,10 +148,10 @@ export const STATUS_ROW_ACCENT_CLASS: Record<ApplicationStatus, string> = {
   // matches STATUS_COLOR_HEX at full strength" -- see the comment block
   // above. Still a literal string (no interpolation), still has its own
   // `/5` background tint identical in form to every other status; only the
-  // border's own opacity suffix (`/40` instead of implicit full opacity)
+  // border's own opacity suffix (`/60` instead of implicit full opacity)
   // differs, specifically to detune what would otherwise be the single
   // brightest border on the dashboard.
-  applied: "border-l-[#ede9e4]/40 bg-[#ede9e4]/5",
+  applied: "border-l-[#ede9e4]/60 bg-[#ede9e4]/5",
   heard_back: "border-l-[#7dcd9a] bg-[#7dcd9a]/5",
   interviewing: "border-l-[#47c675] bg-[#47c675]/5",
   offer: "border-l-[#2cae5b] bg-[#2cae5b]/5",
