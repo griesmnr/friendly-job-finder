@@ -192,6 +192,12 @@ describe("POST /search/run", () => {
     expect(rejected.json()).toMatchObject({ error: "search_already_running" });
 
     release();
+    // Drains the ACCEPTED request's still-in-flight background run
+    // (app.close() awaits the scheduler's onClose hook) before the test
+    // ends -- otherwise it can still be running when the NEXT test's
+    // beforeEach TRUNCATEs these same tables, or even past this file's
+    // final closePool().
+    await app.close();
   });
 
   it("does NOT block a DIFFERENT user's concurrent search -- per-user, not global, in-flight tracking", async () => {
@@ -227,6 +233,11 @@ describe("POST /search/run", () => {
     // i.e. both actually started -- before releasing them to complete.
     await waitUntil(() => Promise.resolve(calls.length >= 2));
     release();
+    // Drains BOTH users' still-in-flight background runs (app.close()
+    // awaits every entry the scheduler's onClose hook is holding) before
+    // the test ends -- otherwise either can still be running when the
+    // NEXT test's beforeEach TRUNCATEs these same tables.
+    await app.close();
   });
 });
 
@@ -346,5 +357,10 @@ describe("GET /search/status", () => {
     expect(statusB.json()).toEqual({ running: false, lastRun: null });
 
     release();
+    // Drains A's still-in-flight background run before the test ends --
+    // otherwise it can still be running when the NEXT test's beforeEach
+    // TRUNCATEs these same tables, or even past this file's final
+    // closePool().
+    await app.close();
   });
 });

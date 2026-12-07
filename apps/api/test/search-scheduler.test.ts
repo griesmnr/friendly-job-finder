@@ -87,6 +87,29 @@ async function userWithPreferences(email: string) {
   return user;
 }
 
+async function waitUntil(predicate: () => boolean, timeoutMs = 5000): Promise<void> {
+  const start = Date.now();
+  for (;;) {
+    if (predicate()) return;
+    if (Date.now() - start > timeoutMs) {
+      throw new Error(`waitUntil: condition not met within ${timeoutMs}ms`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+/** A single pino NDJSON line, parsed -- just the fields these tests check. */
+interface LogLine {
+  level: number;
+  msg: string;
+  userId?: string;
+  runId?: string;
+}
+
+function parseLogLines(raw: string[]): LogLine[] {
+  return raw.filter((line) => line.trim().length > 0).map((line) => JSON.parse(line) as LogLine);
+}
+
 describe("createSearchScheduler", () => {
   it("trigger() starts a run in the background, returns true immediately, and isRunning() flips back to false once it settles", async () => {
     const user = await userWithPreferences("single@example.com");
@@ -173,40 +196,63 @@ describe("createSearchScheduler", () => {
     expect(greenhouse.calls).toHaveLength(1);
   });
 
-  it("does NOT block a DIFFERENT user's trigger() while one user's search is running -- per-user, not global, tracking", async () => {
+  it("does NOT block a DIFFERENT user's trigger() while one user's search is running on the SAME scheduler instance -- per-user, not global, tracking", async () => {
     const userA = await userWithPreferences("alice@example.com");
     const userB = await userWithPreferences("bob@example.com");
     let releaseA: (() => void) | undefined;
     const blockedA = new Promise<void>((resolve) => {
       releaseA = resolve;
     });
-    // Each user's own FakeSource instance so their calls/results don't mix.
-    const greenhouseA = new FakeSource("greenhouse", async () => {
-      await blockedA;
+    let sourceCalls = 0;
+    // ONE shared FakeSource, used by BOTH users through ONE shared
+    // scheduler instance -- this is the part that actually exercises
+    // "per-user, not global". Two separate scheduler instances (the old
+    // version of this test) each get their own tracking state no matter
+    // how it's implemented, so a global "anything running" flag INSIDE
+    // one instance would never collide with the other instance's own
+    // global flag, and the old test would pass even against that bug (as
+    // the opus review for ticket 395fabc found). Here, if trigger() used
+    // a single global flag instead of a Map keyed by userId, A's trigger
+    // below would already have set it, and B's trigger() on this SAME
+    // instance would wrongly come back false.
+    const greenhouse = new FakeSource("greenhouse", async () => {
+      sourceCalls += 1;
+      if (sourceCalls === 1) {
+        // The first call into the adapter is A's: block it so A's run is
+        // still genuinely in flight when B triggers.
+        await blockedA;
+      }
       return result([posting("greenhouse")]);
     });
-    const greenhouseB = new FakeSource("greenhouse", () => result([posting("greenhouse")]));
-    const instanceA = Fastify({ logger: false });
-    const schedulerA = createSearchScheduler(instanceA, { sources: { greenhouse: greenhouseA } });
-    const instanceB = Fastify({ logger: false });
-    const schedulerB = createSearchScheduler(instanceB, { sources: { greenhouse: greenhouseB } });
+    const instance = Fastify({ logger: false });
+    const scheduler = createSearchScheduler(instance, { sources: { greenhouse } });
 
-    expect(schedulerA.trigger(userA.id)).toBe(true);
-    expect(schedulerA.isRunning(userA.id)).toBe(true);
+    expect(scheduler.trigger(userA.id)).toBe(true);
+    expect(scheduler.isRunning(userA.id)).toBe(true);
 
-    // User B's trigger, on a scheduler sharing nothing with A's, succeeds
-    // immediately -- and is unaffected even if it were the SAME scheduler
-    // instance, since the claim is keyed by userId.
-    expect(schedulerB.trigger(userB.id)).toBe(true);
-    await instanceB.close();
-    expect(greenhouseB.calls).toHaveLength(1);
+    // B's trigger, on the SAME scheduler instance, while A's run is still
+    // blocked inside the shared adapter.
+    expect(scheduler.trigger(userB.id)).toBe(true);
+    expect(scheduler.isRunning(userB.id)).toBe(true);
 
-    // A's run is still in flight throughout B's entire run and close.
-    expect(schedulerA.isRunning(userA.id)).toBe(true);
+    // B's call into the adapter is the SECOND call, so it resolves
+    // immediately and B's run completes on its own, concurrently with A
+    // still blocked -- genuinely concurrent on one instance, not just two
+    // isolated instances that never interacted.
+    await waitUntil(() => !scheduler.isRunning(userB.id));
+    expect(greenhouse.calls).toHaveLength(2);
+
+    // A's run is STILL in flight, unaffected by B's trigger and completion.
+    expect(scheduler.isRunning(userA.id)).toBe(true);
 
     releaseA?.();
-    await instanceA.close();
-    expect(schedulerA.isRunning(userA.id)).toBe(false);
+    await instance.close();
+    expect(scheduler.isRunning(userA.id)).toBe(false);
+
+    const appsA = await pool.query("SELECT 1 FROM applications WHERE user_id = $1", [userA.id]);
+    expect(appsA.rows).toHaveLength(1);
+    const appsB = await pool.query("SELECT 1 FROM applications WHERE user_id = $1", [userB.id]);
+    expect(appsB.rows).toHaveLength(1);
   });
 
   it("does not report a user who was never triggered as running", async () => {
@@ -216,25 +262,55 @@ describe("createSearchScheduler", () => {
     await instance.close();
   });
 
-  it("a user deleted mid-run (SearchRunUserGoneError) is swallowed as an informational outcome, not rethrown or left unhandled, and frees the slot", async () => {
+  it("a user deleted mid-run (SearchRunUserGoneError) is logged at info (never warn), never crashes the process, and frees the slot so a LATER trigger() for the SAME user id succeeds again", async () => {
     const user = await userWithPreferences("deleted-mid-run@example.com");
+    const lines: string[] = [];
+    // A REAL logger that records every line, not `logger: false`: with
+    // logging silenced, "logged at info" and "logged at warn" (the
+    // generic catch-all branch) are indistinguishable, which is exactly
+    // what let the opus review for ticket 395fabc delete the
+    // SearchRunUserGoneError-specific branch in scheduler.ts entirely
+    // without failing any of these tests.
+    const instance = Fastify({
+      logger: { level: "info", stream: { write: (msg: string) => lines.push(msg) } },
+    });
+    let sourceCalls = 0;
     const greenhouse = new FakeSource("greenhouse", async () => {
-      // Deleted while the run is fetching, as scripts/reset-user.ts would
-      // (same technique as test/search-run.test.ts's equivalent case).
-      await pool.query("DELETE FROM users WHERE id = $1", [user.id]);
+      sourceCalls += 1;
+      if (sourceCalls === 1) {
+        // Deleted while the FIRST run is fetching, as scripts/reset-user.ts
+        // would (same technique as test/search-run.test.ts's equivalent
+        // case).
+        await pool.query("DELETE FROM users WHERE id = $1", [user.id]);
+      }
       return result([posting("greenhouse")]);
     });
-    const instance = Fastify({ logger: false });
     const scheduler = createSearchScheduler(instance, { sources: { greenhouse } });
 
     expect(scheduler.trigger(user.id)).toBe(true);
-    // instance.close() awaits every in-flight task; if the scheduler ever
-    // let SearchRunUserGoneError propagate out of run() unhandled, this
-    // would reject and fail the test instead of resolving cleanly.
-    await expect(instance.close()).resolves.toBeUndefined();
+    // If the scheduler ever let SearchRunUserGoneError propagate out of
+    // run() unhandled, the FIRST run's promise would reject, and
+    // isRunning would never settle back to false (or app.close() later
+    // would reject) -- so this wait is itself part of "never crashes the
+    // process", not just a setup step.
+    await waitUntil(() => !scheduler.isRunning(user.id));
 
-    expect(scheduler.isRunning(user.id)).toBe(false);
-    // The slot is free again: a later trigger() for the (re-created, same
-    // email reused with a new id) user id is not stuck "running" forever.
+    const entries = parseLogLines(lines);
+    const goneLines = entries.filter((e) => e.msg === "search run stopped: user no longer exists");
+    expect(goneLines).toHaveLength(1);
+    // pino level 30 is "info"; 40 is "warn". The generic catch-all branch
+    // ("search run failed") logs at warn -- distinguishing the two is the
+    // entire point of this assertion.
+    expect(goneLines[0]?.level).toBe(30);
+    expect(entries.some((e) => e.msg === "search run failed")).toBe(false);
+
+    // The slot is free again: a LATER trigger() for the SAME user id is
+    // not stuck "running" forever. (This second run will itself also
+    // fail, since the user still doesn't exist -- that's not what this
+    // asserts; only that trigger() accepts a new claim for this key.)
+    expect(scheduler.trigger(user.id)).toBe(true);
+    await waitUntil(() => !scheduler.isRunning(user.id));
+
+    await expect(instance.close()).resolves.toBeUndefined();
   });
 });
