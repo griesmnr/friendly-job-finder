@@ -294,7 +294,7 @@ export default function DashboardPage() {
                 /preferences reachable in one click, not two through
                 Settings.
               */}
-              <div className="flex items-center gap-3">
+              <div className="flex flex-col items-end gap-1">
                 <Link
                   to="/settings"
                   data-testid="settings-link"
