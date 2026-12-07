@@ -1,7 +1,11 @@
 import { APPLICATION_STATUSES } from "@friendly-job-finder/shared";
 import { describe, expect, it } from "vitest";
 
-import { STATUS_COLOR_HEX, STATUS_DOT_CLASS } from "@/components/dashboard/statusVisuals";
+import {
+  STATUS_COLOR_HEX,
+  STATUS_DOT_CLASS,
+  STATUS_ROW_ACCENT_CLASS,
+} from "@/components/dashboard/statusVisuals";
 import { badgeVariants } from "./badge.tsx";
 
 // --------------------------------------------------------------------------
@@ -63,6 +67,19 @@ describe("status color source of truth", () => {
   it("every status's color is a valid 6-digit hex string", () => {
     for (const status of APPLICATION_STATUSES) {
       expect(STATUS_COLOR_HEX[status], status).toMatch(/^#[0-9a-f]{6}$/);
+    }
+  });
+
+  // Ticket ce4e2a0: ApplicationRow's per-status left-border + background
+  // tint. Same drift guard as the STATUS_DOT_CLASS test above, against the
+  // same literal-string-not-interpolated requirement (Tailwind's JIT
+  // scanner needs each `border-l-[#rrggbb] bg-[#rrggbb]/5` to appear
+  // verbatim in statusVisuals.ts's source, not be built at runtime).
+  it("STATUS_ROW_ACCENT_CLASS matches STATUS_COLOR_HEX exactly for every status -- the two literal maps can't drift silently", () => {
+    for (const status of APPLICATION_STATUSES) {
+      expect(STATUS_ROW_ACCENT_CLASS[status], status).toBe(
+        `border-l-[${STATUS_COLOR_HEX[status]}] bg-[${STATUS_COLOR_HEX[status]}]/5`,
+      );
     }
   });
 

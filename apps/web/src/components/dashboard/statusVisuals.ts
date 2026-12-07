@@ -85,3 +85,54 @@ export const STATUS_DOT_CLASS: Record<ApplicationStatus, string> = {
   closed: "bg-[#2d2a27]",
   not_interested: "bg-[#7d8694]",
 };
+
+/**
+ * Tailwind arbitrary-value classes per status -- used for ApplicationRow's
+ * (DashboardPage.tsx) per-row left-border accent + faint background tint.
+ * Ticket ce4e2a0 generalizes what was previously backlog-only styling (a
+ * solid #caa569 left border plus a 5%-opacity tint of that same color) to
+ * every status, each rendered in its own STATUS_COLOR_HEX value.
+ *
+ * Written out as literal `border-l-[#rrggbb] bg-[#rrggbb]/5` strings per
+ * status, NOT built via template-string interpolation off STATUS_COLOR_HEX
+ * -- same reasoning as STATUS_DOT_CLASS directly above: Tailwind's JIT
+ * scanner finds utility classes by searching source files for literal
+ * substrings, not by executing JS, so a dynamically-built class name (e.g.
+ * `` `border-l-[${hex}]` ``) never appears verbatim in this file's text and
+ * silently generates no CSS at all -- no error, just a missing style. Each
+ * value below is still copied directly from STATUS_COLOR_HEX, just as a
+ * literal rather than a reference, so the two can't drift without being
+ * obviously inconsistent side by side.
+ *
+ * Visual judgment call on the two deliberately-extreme colors in this
+ * palette (ticket ce4e2a0), recorded here rather than silently assumed:
+ *   - applied (#ede9e4, near-white): at 5% opacity the tint is essentially
+ *     imperceptible and the border itself reads very faint against the
+ *     page background. Judged ACCEPTABLE, not a bug -- "applied" was
+ *     already deliberately given the least-emphasized color in this
+ *     palette (see STATUS_COLOR_HEX's own comment), so an accent that's
+ *     nearly invisible is consistent with that intent.
+ *   - closed (#2d2a27, near-black): unlike the small-dot context (where
+ *     near-black was chosen specifically so closed reads as
+ *     "intentionally almost invisible"), a solid near-black 4px-wide left
+ *     border spanning the full row height is considerably more visually
+ *     prominent than a small dot ever was -- arguably the MOST
+ *     eye-catching border of all nine statuses, which is the opposite of
+ *     "closed" items' intended de-emphasis. Implemented per this ticket's
+ *     explicit instruction to apply the identical formula to every status
+ *     uniformly (and to leave STATUS_COLOR_HEX itself unchanged), but
+ *     flagged here as a likely follow-up candidate -- e.g. a lower
+ *     border opacity specifically for closed -- rather than silently
+ *     assumed fine.
+ */
+export const STATUS_ROW_ACCENT_CLASS: Record<ApplicationStatus, string> = {
+  backlog: "border-l-[#caa569] bg-[#caa569]/5",
+  needs_action: "border-l-[#de7258] bg-[#de7258]/5",
+  applied: "border-l-[#ede9e4] bg-[#ede9e4]/5",
+  heard_back: "border-l-[#7dcd9a] bg-[#7dcd9a]/5",
+  interviewing: "border-l-[#47c675] bg-[#47c675]/5",
+  offer: "border-l-[#2cae5b] bg-[#2cae5b]/5",
+  rejected: "border-l-[#6a655e] bg-[#6a655e]/5",
+  closed: "border-l-[#2d2a27] bg-[#2d2a27]/5",
+  not_interested: "border-l-[#7d8694] bg-[#7d8694]/5",
+};

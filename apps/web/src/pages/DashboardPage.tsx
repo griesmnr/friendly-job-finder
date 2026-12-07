@@ -14,6 +14,7 @@ import {
 } from "@/components/dashboard/StatusFilterPills";
 import { StatusFunnel } from "@/components/dashboard/StatusFunnel";
 import { StatusSummary } from "@/components/dashboard/StatusSummary";
+import { STATUS_ROW_ACCENT_CLASS } from "@/components/dashboard/statusVisuals";
 import { Badge, type BadgeProps } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardTitle } from "@/components/ui/card";
@@ -452,11 +453,19 @@ export default function DashboardPage() {
  * inline -- no card chrome (no border/shadow/padding-heavy container).
  * Replaces the old grid-of-cards ApplicationCard (ticket 00bd656).
  *
- * Backlog applications get a visible accent (a solid left border in the
- * same #caa569 used for the "Backlog" dot in badge.tsx, plus a faint
- * tinted background) in addition to being sorted first by the caller --
- * "stuck waiting on Nicole specifically" gets both position AND styling
- * priority, not just one or the other.
+ * Every status gets a visible accent (a solid left border in that status's
+ * own STATUS_COLOR_HEX color, via STATUS_ROW_ACCENT_CLASS, plus a faint
+ * tinted background in the same color) -- see statusVisuals.ts for why
+ * that map's values are literal strings, not built from STATUS_COLOR_HEX
+ * dynamically. Originally (pre-ticket ce4e2a0) this accent was
+ * backlog-only (#caa569): backlog is still additionally sorted first by
+ * the caller, so "stuck waiting on Nicole specifically" still gets both
+ * position AND the most attention-grabbing color in the palette, not just
+ * one or the other -- but every other status now gets its own accent too,
+ * instead of the flat border-l-transparent it used to fall back to. A
+ * null or unrecognized status (see the comment on `meta` below) still
+ * falls back to border-l-transparent -- this build has no color to use for
+ * a status it doesn't know about.
  */
 function ApplicationRow({
   application,
@@ -489,7 +498,12 @@ function ApplicationRow({
   // status yet" for it would misreport an application that does have a
   // status as having none.
   const label = status === null ? "No status yet" : (meta?.label ?? status);
-  const isBacklog = status === "backlog";
+  // Same forward-compat reasoning as `meta` just above: STATUS_ROW_ACCENT_CLASS
+  // is exhaustive against *this build's* ApplicationStatus, but a runtime
+  // status this build doesn't recognize yet (or null, "no status events
+  // yet") must not guess a color -- it falls back to border-l-transparent,
+  // same as today, via the `?? "border-l-transparent"` below.
+  const accentClass = status ? STATUS_ROW_ACCENT_CLASS[status] : undefined;
   // Ticket f1c6cc0: only offered pre-apply (backlog/needs_action) -- this
   // is "I don't want this one", not "withdraw an application I already
   // sent" (a different, harder question this ticket deliberately doesn't
@@ -537,7 +551,7 @@ function ApplicationRow({
       data-status={status ?? "none"}
       className={cn(
         "flex items-center justify-between gap-3 rounded-md border-l-4 py-2 pl-3 pr-2",
-        isBacklog ? "border-l-[#caa569] bg-[#caa569]/5" : "border-l-transparent",
+        accentClass ?? "border-l-transparent",
       )}
     >
       <div className="flex min-w-0 items-baseline gap-2">
