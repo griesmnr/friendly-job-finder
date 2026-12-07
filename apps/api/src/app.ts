@@ -130,47 +130,56 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   // U+FFFD -- U+FFFD is itself a well-formed code point.
   //
   // Fixed app-wide, once, here, rather than left as a v1-accepted
-  // limitation: Node's TextDecoder supports a `fatal` option that throws
-  // instead of substituting, so swapping the decode step for one is a
-  // small, low-risk change (same `parseAs: "buffer"`, same JSON.parse,
-  // same empty-body/invalid-JSON-syntax error codes as Fastify's own
-  // default parser -- verified against Fastify's built-in parser
-  // behavior) rather than a disproportionate one, and this is the one
-  // chokepoint every JSON route's body passes through, so fixing it here
-  // covers all of them instead of duplicating a check in each route file.
-  // Registered on the root instance, before any route is declared, so it
-  // replaces Fastify's default parser everywhere (`application/json`
-  // content-type parsers are per-content-type, not per-route, in Fastify).
+  // limitation. Node's TextDecoder supports a `fatal` option that throws
+  // instead of substituting, and this is the one chokepoint every JSON
+  // route's body passes through, so fixing it here covers all of them
+  // instead of duplicating a check in each route file. Registered on the
+  // root instance, before any route is declared, so it replaces Fastify's
+  // default parser everywhere (`application/json` content-type parsers are
+  // per-content-type, not per-route, in Fastify).
+  //
+  // This parser does ONE thing of its own: decode the raw bytes with a
+  // fatal TextDecoder and answer 400 `invalid_utf8_body` if they are not
+  // valid UTF-8. Everything after that is delegated to Fastify's OWN
+  // default JSON parser, obtained via app.getDefaultJsonParser(), with
+  // the decoded text. That delegation is load-bearing, not a convenience:
+  // Fastify's default parser uses secure-json-parse, which rejects bodies
+  // containing `__proto__` or `constructor.prototype` keys (prototype-
+  // poisoning protection), and also supplies Fastify's real
+  // FST_ERR_CTP_EMPTY_JSON_BODY / FST_ERR_CTP_INVALID_JSON_BODY errors. An
+  // earlier revision of this parser called plain JSON.parse() here instead,
+  // which silently dropped that protection for every JSON route in the
+  // app -- do not reintroduce that (test/json-body-parser.test.ts covers
+  // it). The poisoning actions are read back from the instance's own
+  // config so a future `onProtoPoisoning`/`onConstructorPoisoning` option
+  // passed to Fastify() above still takes effect; both default to "error".
+  const defaultJsonParser = app.getDefaultJsonParser(
+    app.initialConfig.onProtoPoisoning ?? "error",
+    app.initialConfig.onConstructorPoisoning ?? "error",
+  );
   app.addContentTypeParser(
     "application/json",
     { parseAs: "buffer" },
-    async (_request: FastifyRequest, body: Buffer): Promise<unknown> => {
-      if (body.length === 0) {
-        throw Object.assign(
-          new Error("Body cannot be empty when content-type is set to 'application/json'"),
-          { statusCode: 400, code: "FST_ERR_CTP_EMPTY_JSON_BODY" },
-        );
-      }
+    (request: FastifyRequest, body: Buffer, done) => {
       let text: string;
       try {
-        // `fatal: true` is the one-line difference from Fastify's own
-        // default decode: it throws on a malformed byte sequence instead
-        // of silently substituting U+FFFD for it.
+        // `fatal: true` is the difference from Fastify's own default
+        // decode (plain buffer.toString()): it throws on a malformed byte
+        // sequence instead of silently substituting U+FFFD for it.
         text = new TextDecoder("utf-8", { fatal: true }).decode(body);
       } catch {
-        throw Object.assign(new Error("Body contains a malformed UTF-8 byte sequence."), {
-          statusCode: 400,
-          code: "invalid_utf8_body",
-        });
-      }
-      try {
-        return JSON.parse(text);
-      } catch {
-        throw Object.assign(
-          new Error("Body is not valid JSON but content-type is set to 'application/json'"),
-          { statusCode: 400, code: "FST_ERR_CTP_INVALID_JSON_BODY" },
+        done(
+          Object.assign(new Error("Body contains a malformed UTF-8 byte sequence."), {
+            statusCode: 400,
+            code: "invalid_utf8_body",
+          }),
+          undefined,
         );
+        return;
       }
+      // Empty-body, JSON syntax, and prototype-poisoning handling all
+      // happen in Fastify's own parser -- see the comment above.
+      defaultJsonParser(request, text, done);
     },
   );
 

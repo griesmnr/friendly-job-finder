@@ -1,5 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
+import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
+import { generateToken, hashToken } from "../src/auth/tokens.js";
+import { closePool, getPool } from "../src/db/client.js";
+import { createSession, createUser } from "../src/db/queries.js";
+import { truncateTestTables } from "./helpers/test-db-guard.js";
 
 // --------------------------------------------------------------------------
 // Ticket d76418e: raw invalid UTF-8 BYTES on the wire (an actual malformed
@@ -9,19 +14,50 @@ import { buildApp } from "../src/app.js";
 // `application/json` content-type parser, before any route code -- or even
 // JSON.parse -- ever ran. src/app.ts now registers a custom content-type
 // parser (`fatal: true` on a TextDecoder) that rejects this with a clean
-// 400 instead.
+// 400 instead, then delegates to Fastify's own default JSON parser.
 //
-// No real Postgres is needed here (unlike preferences.test.ts/
-// application-preferences.test.ts): a malformed body is rejected by the
-// content-type parser before Fastify even runs a route's preHandler, so
-// these requests never reach auth, let alone the database -- which this
-// file's first two tests also use as the proof that the fix is at the
-// parser layer, not a route-specific check: an UNAUTHENTICATED,
-// malformed-body request gets 400, not 401, because body parsing happens
-// first; and the fix applies identically to two unrelated routes
-// (/preferences and /application-preferences), proving it is a single,
-// app-wide fix rather than something duplicated per route.
+// Most tests here never reach the database: a body the content-type parser
+// rejects is rejected before Fastify even runs a route's preHandler, so
+// those requests never reach auth. That is also the proof that each check
+// lives at the parser layer, not in a route: an UNAUTHENTICATED request
+// with a bad body gets 400, not 401, because body parsing happens first.
+// The round-trip tests at the bottom do need a real, migrated Postgres
+// (same requirements as test/preferences.test.ts).
 // --------------------------------------------------------------------------
+
+const pool = getPool();
+
+beforeAll(async () => {
+  try {
+    await pool.query("SELECT 1 FROM search_preferences LIMIT 0");
+  } catch (err) {
+    const host = process.env.POSTGRES_HOST ?? "localhost";
+    const port = process.env.POSTGRES_PORT ?? "5432";
+    const db = process.env.POSTGRES_DB ?? "(POSTGRES_DB unset)";
+    throw new Error(
+      `json-body-parser.test.ts needs a real, migrated Postgres. Checked ${host}:${port}/${db} and got: ${(err as Error).message}. Fix: run "pnpm --filter @friendly-job-finder/api migrate:up" against it -- see test/db.test.ts's header.`,
+    );
+  }
+});
+
+beforeEach(async () => {
+  await truncateTestTables(pool, ["users", "search_preferences", "sessions", "resumes"]);
+});
+
+afterAll(async () => {
+  await closePool();
+});
+
+/** Same shortcut test/preferences.test.ts uses: a session straight through the query layer. */
+async function signInAs(userId: string): Promise<string> {
+  const token = generateToken();
+  await createSession({
+    userId,
+    tokenHash: hashToken(token),
+    expiresAt: new Date(Date.now() + 60_000),
+  });
+  return token;
+}
 
 /** 0xC0 0x80 is an invalid (overlong) UTF-8 encoding -- not a valid byte sequence at all. */
 function malformedUtf8Payload(fieldName: string): Buffer {
@@ -64,26 +100,18 @@ describe("malformed UTF-8 bytes on the wire are rejected before any route runs",
     expect(response.json()).toMatchObject({ code: "invalid_utf8_body" });
   });
 
-  it("does not affect an ordinary, well-formed multi-byte UTF-8 body -- it parses and reaches the route", async () => {
+  it("is still rejected when the content-type carries a charset parameter", async () => {
     const app = buildApp({ logger: false });
 
     const response = await app.inject({
       method: "PUT",
       url: "/preferences",
-      headers: { "content-type": "application/json" },
-      payload: JSON.stringify({
-        titleInclude: ["Ingénieur 日本語 🎉"],
-        nearLocations: [],
-        remoteOk: false,
-        dataSources: [],
-      }),
+      headers: { "content-type": "application/json; charset=utf-8" },
+      payload: malformedUtf8Payload("titleInclude"),
     });
 
-    // No session cookie was sent, so this reaches requireSession and gets
-    // the normal 401 -- proving the body parsed successfully and the
-    // request got past the content-type parser to the route's preHandler,
-    // not rejected as malformed.
-    expect(response.statusCode).toBe(401);
+    expect(response.statusCode).toBe(400);
+    expect(response.json()).toMatchObject({ code: "invalid_utf8_body" });
   });
 
   it("still answers Fastify's normal empty-body and invalid-JSON-syntax errors unchanged", async () => {
@@ -107,4 +135,123 @@ describe("malformed UTF-8 bytes on the wire are rejected before any route runs",
     expect(badSyntax.statusCode).toBe(400);
     expect(badSyntax.json()).toMatchObject({ code: "FST_ERR_CTP_INVALID_JSON_BODY" });
   });
+});
+
+// --------------------------------------------------------------------------
+// Prototype-poisoning protection. Fastify's default JSON parser uses
+// secure-json-parse, which rejects `__proto__` and `constructor.prototype`
+// keys. An earlier revision of the custom parser in src/app.ts called plain
+// JSON.parse() and silently lost that protection app-wide (found by opus
+// review: these exact bodies got 200 from an authenticated PUT
+// /preferences). These bodies are written as raw strings on purpose:
+// JSON.stringify never emits an own `__proto__` key.
+// --------------------------------------------------------------------------
+
+const POISONED_BODIES: ReadonlyArray<[label: string, body: string]> = [
+  [
+    "top-level __proto__",
+    '{"__proto__":{"polluted":1},"titleInclude":[],"nearLocations":[],"remoteOk":false,"dataSources":[]}',
+  ],
+  [
+    "top-level constructor.prototype",
+    '{"constructor":{"prototype":{"polluted":1}},"titleInclude":[],"nearLocations":[],"remoteOk":false,"dataSources":[]}',
+  ],
+  ["nested __proto__", '{"titleInclude":[],"nested":{"__proto__":{"polluted":1}}}'],
+];
+
+describe("prototype-poisoning keys in a JSON body are rejected, as with Fastify's default parser", () => {
+  for (const [method, url] of [
+    ["PUT", "/preferences"],
+    ["POST", "/search/run"],
+  ] as const) {
+    for (const [label, body] of POISONED_BODIES) {
+      it(`${method} ${url} with ${label} gets 400 before auth runs`, async () => {
+        const app = buildApp({ logger: false });
+
+        const response = await app.inject({
+          method,
+          url,
+          headers: { "content-type": "application/json" },
+          payload: body,
+        });
+
+        // Unauthenticated: without parser-level protection this would be a
+        // 401 from requireSession, not a 400.
+        expect(response.statusCode).toBe(400);
+        expect(response.json()).toMatchObject({ code: "FST_ERR_CTP_INVALID_JSON_BODY" });
+        expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+      });
+    }
+
+    it(`${method} ${url} with a clean body gets past the parser (401, not 400) -- control case`, async () => {
+      const app = buildApp({ logger: false });
+
+      const response = await app.inject({
+        method,
+        url,
+        headers: { "content-type": "application/json" },
+        payload: '{"titleInclude":[],"nearLocations":[],"remoteOk":false,"dataSources":[]}',
+      });
+
+      expect(response.statusCode).toBe(401);
+    });
+  }
+
+  it("an AUTHENTICATED PUT /preferences with __proto__ gets 400 and saves nothing", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("poison@example.com");
+    const token = await signInAs(user.id);
+
+    const response = await app.inject({
+      method: "PUT",
+      url: "/preferences",
+      headers: { "content-type": "application/json" },
+      cookies: { [SESSION_COOKIE_NAME]: token },
+      payload:
+        '{"__proto__":{"polluted":1},"titleInclude":["Engineer"],"nearLocations":[],"remoteOk":true,"dataSources":["greenhouse"]}',
+    });
+
+    expect(response.statusCode).toBe(400);
+    const saved = await pool.query("SELECT 1 FROM search_preferences WHERE user_id = $1", [
+      user.id,
+    ]);
+    expect(saved.rowCount).toBe(0);
+  });
+});
+
+describe("well-formed multi-byte UTF-8 survives a real save-then-read round trip", () => {
+  const MULTIBYTE = {
+    titleInclude: ["Ingénieur 日本語 🎉", "Développeur Ünïcödé"],
+    nearLocations: ["Zürich, CH", "東京"],
+    remoteOk: true,
+    dataSources: ["greenhouse"],
+  };
+
+  for (const contentType of ["application/json", "application/json; charset=utf-8"]) {
+    it(`PUT then GET /preferences returns the exact text (content-type: ${contentType})`, async () => {
+      const app = buildApp({ logger: false });
+      const user = await createUser("unicode@example.com");
+      const token = await signInAs(user.id);
+
+      const put = await app.inject({
+        method: "PUT",
+        url: "/preferences",
+        headers: { "content-type": contentType },
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        // Sent as explicit UTF-8 bytes, so what the parser decodes is
+        // exactly what a browser would put on the wire.
+        payload: Buffer.from(JSON.stringify(MULTIBYTE), "utf8"),
+      });
+      expect(put.statusCode).toBe(200);
+
+      const get = await app.inject({
+        method: "GET",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+      });
+      expect(get.statusCode).toBe(200);
+      expect(get.json()).toEqual(MULTIBYTE);
+      expect(get.body).not.toContain("�");
+    });
+  }
 });
