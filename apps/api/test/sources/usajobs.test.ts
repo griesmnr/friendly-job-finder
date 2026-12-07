@@ -6,6 +6,7 @@ import {
   ForbiddenError,
   MalformedResponseError,
   RateLimitedError,
+  SearchAbortedError,
   TransientSourceError,
   UnexpectedStatusError,
 } from "../../src/sources/types.js";
@@ -498,6 +499,152 @@ describe("UsajobsSource — multiple keywords in one search() call (ticket e0a54
     expect(result.skipped).toHaveLength(1);
     expect(result.skipped[0]?.externalId).toBe("879434300");
     expect(result.skipRate).toBe(0.5);
+  });
+});
+
+/** A distinct, mappable posting per phrase (and page), so a test can tell
+ * exactly which phrases' results came back. */
+function itemFor(id: string) {
+  const item = cloneItem(civilEngineer);
+  item.MatchedObjectId = id;
+  item.MatchedObjectDescriptor.ApplyURI = [`https://www.usajobs.gov:443/job/${id}`];
+  return item;
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * A fetch that takes `latencyMs` per request and, like the real fetch,
+ * rejects with an AbortError the moment its `signal` aborts. Answers each
+ * Keyword with `pagesPerPhrase` pages of one posting each.
+ */
+function slowFetch(latencyMs: number, pagesPerPhrase = 1) {
+  return vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
+    const url = input as URL;
+    const keyword = url.searchParams.get("Keyword") ?? "(none)";
+    const pageNumber = Number(url.searchParams.get("Page"));
+    await new Promise<void>((resolve, reject) => {
+      const signal = init?.signal;
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(new DOMException("This operation was aborted", "AbortError"));
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, latencyMs);
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener("abort", onAbort, { once: true });
+    });
+    return jsonResponse(page([itemFor(`${keyword}#${pageNumber}`)], pagesPerPhrase));
+  });
+}
+
+describe("UsajobsSource — caller abort (review fix for ticket e0a549a)", () => {
+  const SIX = ["p1", "p2", "p3", "p4", "p5", "p6"];
+
+  it("fable's scenario: 6 phrases at 100ms each, aborted at 350ms, returns the 3 finished phrases as a partial result and makes NO request after the abort", async () => {
+    const fetchImpl = slowFetch(100);
+    const source = makeSource(fetchImpl);
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 350);
+
+    const started = Date.now();
+    const result = await source.search({ keywords: SIX }, { signal: controller.signal });
+    const elapsed = Date.now() - started;
+
+    // Kept, not discarded: the three phrases that finished before the abort.
+    expect(result.jobs.map((job) => job.externalId)).toEqual(["p1#1", "p2#1", "p3#1"]);
+    expect(result.partialFailure).toBeInstanceOf(SearchAbortedError);
+    // Returned promptly at the abort: the in-flight 4th request was cancelled,
+    // not waited out.
+    expect(elapsed).toBeLessThan(400);
+    // p4 was in flight when the abort fired (and was cancelled); p5 and p6
+    // were never requested.
+    expect(sentKeywords(fetchImpl)).toEqual(["p1", "p2", "p3", "p4"]);
+    const requestsAtReturn = fetchImpl.mock.calls.length;
+    await sleep(400); // long enough for p5..p6 if anything were still looping
+    expect(fetchImpl.mock.calls.length).toBe(requestsAtReturn);
+  });
+
+  it("aborting mid-pagination keeps the pages already fetched and requests no further page", async () => {
+    const fetchImpl = slowFetch(100, 10); // one phrase, 10 pages of 1 posting
+    const source = makeSource(fetchImpl);
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 350); // mid page 4, 50ms clear either side
+
+    const result = await source.search({ keywords: ["p1"] }, { signal: controller.signal });
+
+    expect(result.jobs.map((job) => job.externalId)).toEqual(["p1#1", "p1#2", "p1#3"]);
+    expect(result.partialFailure).toBeInstanceOf(SearchAbortedError);
+    const requestsAtReturn = fetchImpl.mock.calls.length;
+    expect(requestsAtReturn).toBe(4); // pages 1-3 done, page 4 cancelled
+    await sleep(300);
+    expect(fetchImpl.mock.calls.length).toBe(requestsAtReturn);
+  });
+
+  it("still stops at the next request boundary when the in-flight fetch ignores the signal", async () => {
+    // A fetch that cannot be cancelled: the abort lands mid-request, the
+    // request completes, and its page is kept, but nothing further is asked.
+    const fetchImpl = vi.fn(async (input: URL | RequestInfo) => {
+      await sleep(100);
+      const keyword = (input as URL).searchParams.get("Keyword");
+      return jsonResponse(page([itemFor(`${keyword}#1`)]));
+    });
+    const source = makeSource(fetchImpl);
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 150);
+
+    const result = await source.search({ keywords: SIX }, { signal: controller.signal });
+
+    expect(sentKeywords(fetchImpl)).toEqual(["p1", "p2"]);
+    expect(result.jobs.map((job) => job.externalId)).toEqual(["p1#1", "p2#1"]);
+    expect(result.partialFailure).toBeInstanceOf(SearchAbortedError);
+    await sleep(250);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("an already-aborted signal makes no request at all and throws (nothing to keep)", async () => {
+    const fetchImpl = slowFetch(10);
+    const source = makeSource(fetchImpl);
+
+    await expect(source.search({ keywords: SIX }, { signal: AbortSignal.abort() })).rejects.toThrow(
+      SearchAbortedError,
+    );
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("an unaborted signal changes nothing: every phrase is searched and there is no partialFailure", async () => {
+    const fetchImpl = slowFetch(1);
+    const source = makeSource(fetchImpl);
+
+    const result = await source.search(
+      { keywords: ["p1", "p2"] },
+      { signal: new AbortController().signal },
+    );
+
+    expect(result.jobs.map((job) => job.externalId)).toEqual(["p1#1", "p2#1"]);
+    expect(result.partialFailure).toBeUndefined();
+  });
+});
+
+describe("UsajobsSource — a failure mid-pagination keeps the pages before it", () => {
+  it("a 429 on page 3 of the FIRST phrase returns pages 1-2 with the error as partialFailure, instead of throwing them away", async () => {
+    const fetchImpl = routedFetch({
+      p1: (pageNumber) =>
+        pageNumber === 3
+          ? new Response("slow down", { status: 429 })
+          : jsonResponse(page([itemFor(`p1#${pageNumber}`)], 5)),
+      p2: () => jsonResponse(page([itemFor("p2#1")])),
+    });
+    const source = makeSource(fetchImpl);
+
+    const result = await source.search({ keywords: ["p1", "p2"] });
+
+    expect(result.jobs.map((job) => job.externalId)).toEqual(["p1#1", "p1#2"]);
+    expect(result.partialFailure).toBeInstanceOf(RateLimitedError);
+    // Stopped at the failure: no page 4, and the next phrase was not tried.
+    expect(sentKeywords(fetchImpl)).toEqual(["p1", "p1", "p1"]);
   });
 });
 

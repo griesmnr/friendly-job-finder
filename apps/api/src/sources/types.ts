@@ -171,6 +171,10 @@ export type SourceSearchResult = {
    * source's `error` AND keeps `jobs`, the same outcome the old
    * per-keyword loop produced.
    *
+   * Also set when the caller aborted the call (`SearchOptions.signal`):
+   * then it is a `SearchAbortedError` and `jobs` holds everything fetched
+   * before the abort.
+   *
    * Absent on a complete result. Adapters that fail atomically keep
    * throwing as before.
    */
@@ -251,6 +255,39 @@ export type TokenOutcome = {
 };
 
 /**
+ * How the CALLER controls a `search()` call, as opposed to what to search
+ * for (`SearchCriteria`). Kept separate so criteria stay plain data.
+ */
+export type SearchOptions = {
+  /**
+   * Aborted when the caller has given up on this call (the engine's
+   * per-source time budget is nearly spent; see fetchFromSource in
+   * src/search/run.ts). An adapter that makes many requests in one call
+   * should check it before starting each request, stop making requests once
+   * it fires, and RETURN what it already has with a `partialFailure` rather
+   * than throwing it away. It must do so promptly: the caller waits only a
+   * short grace period after aborting before it discards the call's result.
+   *
+   * Optional for adapters: one that ignores it behaves exactly as before
+   * (its result is discarded if it misses the budget). Today only USAJOBS,
+   * the one adapter that loops over phrases inside a single call, honors it.
+   */
+  signal?: AbortSignal;
+};
+
+/**
+ * Thrown (or returned as `partialFailure`) by an adapter that stopped
+ * because `SearchOptions.signal` was aborted. Not a SourceError: it says
+ * nothing about the source's health, only that the caller stopped waiting.
+ */
+export class SearchAbortedError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "SearchAbortedError";
+  }
+}
+
+/**
  * The interface every job source implements. A small config object
  * (secrets + optional overrides for testing), a `dataSource` tag matching
  * `NormalizedJob["dataSource"]`, and a `search` method that fully
@@ -259,7 +296,7 @@ export type TokenOutcome = {
  */
 export interface JobSource {
   readonly dataSource: NormalizedJob["dataSource"];
-  search(criteria: SearchCriteria): Promise<SourceSearchResult>;
+  search(criteria: SearchCriteria, options?: SearchOptions): Promise<SourceSearchResult>;
 }
 
 // ---------------------------------------------------------------------------

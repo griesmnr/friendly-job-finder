@@ -26,6 +26,7 @@ import {
   type NormalizedJob,
   RateLimitedError,
   type SearchCriteria,
+  type SearchOptions,
   type SourceSearchResult,
   TransientSourceError,
 } from "../src/sources/types.js";
@@ -1036,9 +1037,9 @@ class CountingSource implements JobSource {
   constructor(private readonly inner: JobSource) {
     this.dataSource = inner.dataSource;
   }
-  search(criteria: SearchCriteria): Promise<SourceSearchResult> {
+  search(criteria: SearchCriteria, options?: SearchOptions): Promise<SourceSearchResult> {
     this.calls.push(criteria);
-    return this.inner.search(criteria);
+    return this.inner.search(criteria, options);
   }
 }
 
@@ -1230,6 +1231,170 @@ describe("runJobSearch -- one adapter call per source per run (ticket e0a549a)",
       "Civil Engineer (Structural)",
       "ENGINEERING",
     ]);
+  });
+
+  // ------------------------------------------------------------------------
+  // Review fix (ticket e0a549a): the source's time budget is shared with the
+  // adapter through an AbortSignal, and what it fetched before the budget ran
+  // out is KEPT, not discarded.
+  // ------------------------------------------------------------------------
+
+  it("fable's scenario through the engine: REAL UsajobsSource, 6 phrases at 100ms each, a budget that runs out during the 4th -> the 3 finished phrases are kept and recorded as a partial failure, and no request is made after the run records the timeout", async () => {
+    const REQUEST_MS = 100;
+    // Fable's reproduction used a 350ms budget, where the old engine simply
+    // gave up at 350ms. The adapter is now told to stop `grace` earlier
+    // (abortGraceMs: a tenth of the budget), so 390ms puts that abort at
+    // 351ms: in the middle of the 4th request, 50ms clear of the 3rd
+    // finishing (300ms) and of the 4th finishing (400ms), so the outcome
+    // does not depend on timer jitter. Same shape as fable's: 3 of 6
+    // phrases finished, the 4th in flight, when the budget runs out.
+    const BUDGET_MS = 390;
+    const phrases = [
+      "Civil Engineer",
+      "Park Ranger",
+      "Budget Analyst",
+      "Data Scientist",
+      "Nurse",
+      "Economist",
+    ];
+    const template = sourceFixture("usajobs-real-response.json").SearchResult.SearchResultItems[0];
+    let requests = 0;
+    const fetchImpl = (async (input: URL | RequestInfo, init?: RequestInit) => {
+      requests += 1;
+      const keyword = (input as URL).searchParams.get("Keyword") ?? "";
+      // Like the real fetch: takes its time, and rejects at once on abort.
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, REQUEST_MS);
+        init?.signal?.addEventListener("abort", () => {
+          clearTimeout(timer);
+          reject(new DOMException("This operation was aborted", "AbortError"));
+        });
+      });
+      const item = structuredClone(template);
+      item.MatchedObjectId = `id-${keyword}`;
+      item.MatchedObjectDescriptor.PositionTitle = keyword;
+      item.MatchedObjectDescriptor.ApplyURI = [
+        `https://www.usajobs.gov/job/${encodeURIComponent(keyword)}`,
+      ];
+      return jsonResponse({ SearchResult: { SearchResultCountAll: 1, SearchResultItems: [item] } });
+    }) as typeof fetch;
+    const usajobs = new CountingSource(
+      new UsajobsSource({ apiKey: "k", userAgent: "ua@example.com", fetchImpl }),
+    );
+    const user = await userWithPreferences({ titleInclude: phrases, dataSources: ["usajobs"] });
+
+    const started = Date.now();
+    const outcome = await runJobSearch(user.id, {
+      sources: { usajobs },
+      sourceTimeoutMs: BUDGET_MS,
+    });
+    const elapsed = Date.now() - started;
+
+    expect(usajobs.calls).toEqual([{ keywords: phrases }]);
+    // Before the fix: foundCount 0, matchedCount 0, newCount 0.
+    expect(outcome.sources.usajobs).toEqual({
+      foundCount: 3,
+      matchedCount: 3,
+      newCount: 3,
+      failedCount: 0,
+      postingErrors: [],
+      error: `timed out after ${BUDGET_MS}ms (partial results kept)`,
+    });
+    expect((await applicationsFor(user.id)).map((app) => app.role).sort()).toEqual([
+      "Budget Analyst",
+      "Civil Engineer",
+      "Park Ranger",
+    ]);
+    // The source still did not take longer than its budget (plus DB work).
+    expect(elapsed).toBeLessThan(BUDGET_MS + 1_000);
+    // Phrases 1-3 done, phrase 4 in flight and cancelled, 5-6 never asked.
+    expect(requests).toBe(4);
+    // Before the fix the abandoned call went on requesting phrases 4-6 in
+    // the background. Wait long enough for them: nothing more arrives.
+    await sleep(3 * REQUEST_MS + 100);
+    expect(requests).toBe(4);
+  });
+
+  it("engine side, with a fake: an adapter that returns its partial result when aborted has those postings kept and the source marked as timed out", async () => {
+    const BUDGET_MS = 200;
+    const user = await userWithPreferences({ titleInclude: ["Software Engineer"] });
+    let sawSignal: AbortSignal | undefined;
+    const greenhouse: JobSource = {
+      dataSource: "greenhouse",
+      search: (_criteria, options) =>
+        new Promise((resolve) => {
+          sawSignal = options?.signal;
+          // Has fetched something, then is waiting on more when the budget runs out.
+          options?.signal?.addEventListener("abort", () =>
+            resolve({
+              ...result([
+                posting("greenhouse", {
+                  title: "Software Engineer",
+                  jobUrl: "https://gh.example/partial",
+                }),
+              ]),
+              partialFailure: new Error("stopped"),
+            }),
+          );
+        }),
+    };
+
+    const outcome = await runJobSearch(user.id, {
+      sources: { greenhouse },
+      sourceTimeoutMs: BUDGET_MS,
+    });
+
+    expect(sawSignal).toBeInstanceOf(AbortSignal);
+    expect(sawSignal?.aborted).toBe(true);
+    expect(outcome.sources.greenhouse).toEqual({
+      foundCount: 1,
+      matchedCount: 1,
+      newCount: 1,
+      failedCount: 0,
+      postingErrors: [],
+      error: `timed out after ${BUDGET_MS}ms (partial results kept)`,
+    });
+  });
+
+  it("engine side: an adapter that ignores the abort and answers after the budget is still abandoned with nothing kept (a late answer is never merged)", async () => {
+    const BUDGET_MS = 100;
+    const user = await userWithPreferences({ titleInclude: ["Software Engineer"] });
+    const greenhouse = new FakeSource("greenhouse", async () => {
+      await sleep(BUDGET_MS + 100);
+      return result([
+        posting("greenhouse", { title: "Software Engineer", jobUrl: "https://gh.example/late" }),
+      ]);
+    });
+
+    const outcome = await runJobSearch(user.id, {
+      sources: { greenhouse },
+      sourceTimeoutMs: BUDGET_MS,
+    });
+
+    expect(outcome.sources.greenhouse).toMatchObject({
+      foundCount: 0,
+      newCount: 0,
+      error: `timed out after ${BUDGET_MS}ms`,
+    });
+    await sleep(150);
+    expect(await applicationsFor(user.id)).toHaveLength(0);
+  });
+
+  it("engine side: a source's signal is not aborted when it finishes inside its budget", async () => {
+    const user = await userWithPreferences();
+    let sawSignal: AbortSignal | undefined;
+    const lever: JobSource = {
+      dataSource: "lever",
+      search: async (_criteria, options) => {
+        sawSignal = options?.signal;
+        return result([]);
+      },
+    };
+
+    const outcome = await runJobSearch(user.id, { sources: { lever }, sourceTimeoutMs: 1_000 });
+
+    expect(outcome.sources.lever.error).toBeNull();
+    expect(sawSignal?.aborted).toBe(false);
   });
 });
 

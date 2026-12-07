@@ -5,7 +5,9 @@ import {
   MalformedResponseError,
   type NormalizedJob,
   RateLimitedError,
+  SearchAbortedError,
   type SearchCriteria,
+  type SearchOptions,
   type SkippedRecord,
   type SourceSearchResult,
   TransientSourceError,
@@ -231,16 +233,28 @@ export class UsajobsSource implements JobSource {
    * stable key, see `normalizeItem`); a record skipped identically under
    * two phrases is reported once.
    *
-   * FAILURES. The first failure stops further phrases: a 401/403/429 will
-   * not improve on the next phrase, and continuing would only spend more of
-   * the rate limit. If it happens on the FIRST phrase, nothing was fetched
-   * and the error is thrown, as before. If it happens on a LATER phrase, the
-   * postings already fetched for earlier phrases are real and are returned,
-   * with the error as `partialFailure` (see `SourceSearchResult`), which
-   * the engine records as this source's error while keeping the postings.
-   * That is the outcome the engine's old one-call-per-phrase loop produced.
+   * FAILURES. The first failure stops everything: no further page and no
+   * further phrase. A 401/403/429 will not improve on the next request, and
+   * continuing would only spend more of the rate limit. Results are merged
+   * PAGE BY PAGE as they arrive, so whatever was fetched before the failure
+   * (earlier phrases AND earlier pages of the failing phrase) is real and is
+   * returned, with the error as `partialFailure` (see `SourceSearchResult`),
+   * which the engine records as this source's error while keeping the
+   * postings. Only a failure before ANY page succeeded is thrown, as a
+   * single failed request always was: there is nothing to keep.
+   *
+   * ABORT (`options.signal`, review fix for ticket e0a549a). The engine
+   * aborts this call shortly before its per-source time budget runs out.
+   * The signal is checked before every page request and is also passed to
+   * the in-flight `fetch`, so once it fires NO further request is made to
+   * USAJOBS (not the next page, not the next phrase), and the call returns
+   * at once with everything fetched so far and a `SearchAbortedError` as
+   * `partialFailure`. Without this, the engine would give up on the call
+   * while the loop kept requesting every remaining page of every remaining
+   * phrase in the background, against a rate-limited, keyed API.
    */
-  async search(criteria: SearchCriteria): Promise<SourceSearchResult> {
+  async search(criteria: SearchCriteria, options?: SearchOptions): Promise<SourceSearchResult> {
+    const signal = options?.signal;
     const phrases = distinctPhrases(criteria.keywords);
     const queries: (string | undefined)[] = phrases.length > 0 ? phrases : [undefined];
 
@@ -248,29 +262,44 @@ export class UsajobsSource implements JobSource {
     const skipped: SkippedRecord[] = [];
     const seenJobs = new Set<string>();
     const seenSkips = new Set<string>();
+    let pagesFetched = 0;
     let partialFailure: Error | undefined;
 
-    for (let i = 0; i < queries.length; i++) {
-      let one: { jobs: NormalizedJob[]; skipped: SkippedRecord[] };
-      try {
-        one = await this.#searchOne(queries[i], criteria.location);
-      } catch (err) {
-        if (i === 0) throw err;
-        partialFailure = err instanceof Error ? err : new Error(String(err));
-        break;
-      }
-      for (const job of one.jobs) {
+    const addPage = (page: { jobs: NormalizedJob[]; skipped: SkippedRecord[] }) => {
+      pagesFetched += 1;
+      for (const job of page.jobs) {
         if (seenJobs.has(job.externalId)) continue;
         seenJobs.add(job.externalId);
         jobs.push(job);
       }
-      for (const record of one.skipped) {
+      for (const record of page.skipped) {
         if (record.externalId !== undefined) {
           const key = `${record.externalId}\u0000${record.reason}`;
           if (seenSkips.has(key)) continue;
           seenSkips.add(key);
         }
         skipped.push(record);
+      }
+    };
+
+    for (let i = 0; i < queries.length; i++) {
+      try {
+        await this.#searchOne(queries[i], criteria.location, signal, addPage);
+      } catch (err) {
+        // Whatever the in-flight request failed with once the caller has
+        // aborted (an AbortError from fetch, or from reading the body), the
+        // reason it stopped is the abort.
+        const failure = signal?.aborted
+          ? new SearchAbortedError(
+              `USAJOBS search stopped by the caller after ${pagesFetched} page(s); phrase ${i + 1} of ${queries.length} was not finished`,
+              { cause: err },
+            )
+          : err instanceof Error
+            ? err
+            : new Error(String(err));
+        if (pagesFetched === 0) throw failure;
+        partialFailure = failure;
+        break;
       }
     }
 
@@ -282,33 +311,38 @@ export class UsajobsSource implements JobSource {
       : { jobs, skipped, skipRate, partialFailure };
   }
 
-  /** Fully paginates ONE `Keyword` search (or an unkeyworded one). */
+  /**
+   * Fully paginates ONE `Keyword` search (or an unkeyworded one), handing
+   * each page's normalized records to `onPage` as soon as it arrives.
+   *
+   * Pages are delivered as they come rather than returned at the end, so a
+   * failure on page N no longer discards pages 1..N-1 (the limitation the
+   * origin adapter had): they are already merged into `search()`'s result,
+   * which returns them with the failure as `partialFailure`. A caller that
+   * retries still starts again from page 1; making a search resumable from
+   * a page number is not done here.
+   */
   async #searchOne(
     keyword: string | undefined,
     location: string | undefined,
-  ): Promise<{ jobs: NormalizedJob[]; skipped: SkippedRecord[] }> {
-    const jobs: NormalizedJob[] = [];
-    const skipped: SkippedRecord[] = [];
-
+    signal: AbortSignal | undefined,
+    onPage: (page: { jobs: NormalizedJob[]; skipped: SkippedRecord[] }) => void,
+  ): Promise<void> {
     let page = 1;
     let seen = 0;
 
-    // KNOWN LIMITATION (tracked as a follow-up, not fixed here, inherited
-    // from the origin adapter): if `#fetchPage` throws on page N, everything
-    // normalized from pages 1..N-1 is discarded along with it, since
-    // nothing is returned until the loop exits normally. A
-    // `RateLimitedError` on a late page therefore re-fetches from page 1 on
-    // the caller's retry, which both wastes work and worsens the exact
-    // throttling that triggered the error. Fixing this means either
-    // returning partial results alongside the error or making the caller
-    // resumable from a page number — deferred so as not to change this
-    // adapter's return-type contract underneath whatever later ticket
-    // actually wires search execution together.
     for (;;) {
-      const data = await this.#fetchPage(keyword, location, page);
+      if (signal?.aborted) {
+        throw new SearchAbortedError("USAJOBS search stopped by the caller", {
+          cause: signal.reason,
+        });
+      }
+      const data = await this.#fetchPage(keyword, location, page, signal);
       const items = data.SearchResult.SearchResultItems;
       const totalCount = data.SearchResult.SearchResultCountAll;
 
+      const jobs: NormalizedJob[] = [];
+      const skipped: SkippedRecord[] = [];
       for (const item of items) {
         const result = normalizeItem(item);
         if (result.ok) {
@@ -317,6 +351,7 @@ export class UsajobsSource implements JobSource {
           skipped.push({ externalId: result.externalId, reason: result.reason });
         }
       }
+      onPage({ jobs, skipped });
 
       seen += items.length;
       const hasMore = items.length > 0 && seen < totalCount;
@@ -324,14 +359,13 @@ export class UsajobsSource implements JobSource {
       if (!hasMore || page >= this.#maxPages) break;
       page += 1;
     }
-
-    return { jobs, skipped };
   }
 
   async #fetchPage(
     keyword: string | undefined,
     location: string | undefined,
     page: number,
+    callerSignal: AbortSignal | undefined,
   ): Promise<UsajobsSearchResponse> {
     const url = new URL(this.#baseUrl);
     if (keyword) url.searchParams.set("Keyword", keyword);
@@ -355,9 +389,16 @@ export class UsajobsSource implements JobSource {
           "User-Agent": this.#userAgent,
           Accept: "application/json",
         },
-        signal: controller.signal,
+        // The caller's abort cancels the in-flight request too, so search()
+        // returns promptly instead of waiting out a slow response.
+        signal:
+          callerSignal === undefined
+            ? controller.signal
+            : AbortSignal.any([controller.signal, callerSignal]),
       });
     } catch (err) {
+      // A caller abort is reclassified by search(); this branch is only
+      // ever reached as such for the per-request timeout.
       if (err instanceof Error && err.name === "AbortError") {
         throw new TransientSourceError(
           `USAJOBS request timed out after ${this.#requestTimeoutMs}ms`,
