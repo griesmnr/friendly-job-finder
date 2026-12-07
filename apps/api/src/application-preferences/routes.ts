@@ -137,6 +137,22 @@ const optionalEmail: Parser<string | null> = (raw, field) => {
   return result;
 };
 
+/** Starts with http:// or https://. Case-insensitive, since URL schemes are. */
+const HTTP_URL_PREFIX = /^https?:\/\//i;
+
+/**
+ * A nullable profile link (LinkedIn, GitHub). Must start with http:// or
+ * https://, so a javascript:, data: or vbscript: value is refused instead of
+ * being stored as a "URL".
+ */
+const optionalHttpUrl: Parser<string | null> = (raw, field) => {
+  const result = optionalText(MAX_URL_LENGTH)(raw, field);
+  if (result.ok && result.value !== null && !HTTP_URL_PREFIX.test(result.value)) {
+    return fail(`${field} must be an http:// or https:// URL.`);
+  }
+  return result;
+};
+
 /** A yes/no answer that may be unanswered: true, false or null. */
 const optionalBoolean: Parser<boolean | null> = (raw, field) => {
   if (raw === undefined) return fail(`${field} is required (use null for no answer).`);
@@ -247,8 +263,8 @@ const APPLICATION_PREFERENCES_PARSERS = {
   email: optionalEmail,
   phone: optionalText(MAX_ENTRY_LENGTH),
   city: optionalText(MAX_ENTRY_LENGTH),
-  linkedinUrl: optionalText(MAX_URL_LENGTH),
-  githubUrl: optionalText(MAX_URL_LENGTH),
+  linkedinUrl: optionalHttpUrl,
+  githubUrl: optionalHttpUrl,
   authorizedToWorkInUs: optionalBoolean,
   requiresSponsorship: optionalBoolean,
   usCitizen: optionalBoolean,
