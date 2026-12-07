@@ -1,7 +1,15 @@
-import type { ApplicationResponse, ListApplicationsResponse } from "@friendly-job-finder/shared";
+import type {
+  ApplicationResponse,
+  ApplicationStatusEventResponse,
+  ListApplicationsResponse,
+} from "@friendly-job-finder/shared";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { requireSession } from "../auth/session.js";
-import { getApplicationStatusHistory, listApplicationsForUser } from "../db/queries.js";
+import {
+  getApplicationStatusHistory,
+  listApplicationsForUser,
+  markApplicationNotInterested,
+} from "../db/queries.js";
 import { requireResume } from "../resumes/routes.js";
 
 // The response types (ApplicationResponse, ApplicationStatusEventResponse,
@@ -89,6 +97,14 @@ function badRequest(reply: FastifyReply, error: string, message: string): Fastif
   return reply.code(400).send({ error, message });
 }
 
+// applications.id is a `uuid` column (see create-applications migration) --
+// checked here, before ever reaching Postgres, so a malformed id 400s with
+// a clear error instead of Postgres's own "invalid input syntax for type
+// uuid" leaking through as a raw, unhandled 500 (the same "never let a raw
+// SQLSTATE reach the client" concern parseOffset's MAX_OFFSET clamp above
+// exists for).
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export function registerApplicationRoutes(app: FastifyInstance): void {
   /**
    * The authenticated user's applications, newest-created first, each with
@@ -160,6 +176,70 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
         applications: applicationResponses,
         pagination: { limit, offset, total },
       } satisfies ListApplicationsResponse;
+    },
+  );
+
+  /**
+   * Marks one of the signed-in user's applications 'not_interested'
+   * (ticket f1c6cc0) -- the dashboard's "Not interested" button
+   * (ApplicationRow in DashboardPage.tsx) calls this for an application
+   * currently "backlog" or "needs_action", the two pre-apply stages this
+   * action is meant to cover. Any other current status 409s: this is not
+   * a withdraw-an-application-you've-already-applied-to feature (that is
+   * a distinct, harder question, explicitly out of this ticket's scope --
+   * see the ApplicationStatus doc comment in packages/shared).
+   *
+   * POST, not PATCH/PUT: this creates a new status_events row (an
+   * immutable fact -- "the user dismissed this on such-and-such date"),
+   * it does not edit an existing resource in place, which is exactly what
+   * every OTHER status change in this app already does (addStatusEvent
+   * from search/email never UPDATEs a row either) -- a dedicated,
+   * narrowly-named action route matches that append-only model more
+   * honestly than a generic PATCH /applications/:id that looks like it
+   * edits the application itself.
+   *
+   * Same preHandler chain as GET /applications above (requireSession then
+   * requireResume) for the same reason: this is still dashboard-only
+   * surface, gated the same way the rest of it is.
+   */
+  app.post<{ Params: { id: string } }>(
+    "/applications/:id/not-interested",
+    { preHandler: [requireSession, requireResume] },
+    async (request, reply) => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+
+      if (!UUID_PATTERN.test(request.params.id)) {
+        return badRequest(reply, "invalid_id", "id must be a valid application id.");
+      }
+
+      const result = await markApplicationNotInterested(user.id, request.params.id);
+
+      if (!result.ok) {
+        if (result.reason === "not_found") {
+          // Deliberately the same response whether the id simply doesn't
+          // exist or belongs to a different user -- never a signal this
+          // endpoint exists under someone else's account (same posture as
+          // every other per-user lookup in this codebase).
+          return reply.code(404).send({
+            error: "application_not_found",
+            message: "No application with that id exists for this account.",
+          });
+        }
+        const statusDescription =
+          result.currentStatus === null ? "has no status yet" : `is '${result.currentStatus}'`;
+        return reply.code(409).send({
+          error: "ineligible_status",
+          message: `This application ${statusDescription}, not 'backlog' or 'needs_action', so it can't be marked not interested.`,
+        });
+      }
+
+      return {
+        id: result.event.id,
+        status: result.event.status,
+        detectedAt: result.event.detectedAt.toISOString(),
+        source: result.event.source,
+        rawNote: result.event.rawNote,
+      } satisfies ApplicationStatusEventResponse;
     },
   );
 }

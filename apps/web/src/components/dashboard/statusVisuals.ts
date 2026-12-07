@@ -36,6 +36,14 @@ import type { ApplicationStatus } from "@friendly-job-finder/shared";
  *   heard_back    #7dcd9a  (sampled)
  *   interviewing  #47c675  (same hue, +8% saturation, -12% lightness)
  *   offer         #2cae5b  (same hue, +15% saturation, -22% lightness)
+ *
+ * "not_interested" (ticket f1c6cc0) has no Claude Duet equivalent either --
+ * that legend predates this status entirely. Picked, not sampled: a cool
+ * slate-blue, #7d8694, distinct from every other hue in this file (the
+ * warm gold/coral/taupe/near-black palette above) so it reads as its own
+ * "set aside" category rather than a shade of "rejected" or "closed" --
+ * the two closest in MEANING, which makes them the two most important to
+ * stay visually distinct from.
  */
 export const STATUS_COLOR_HEX: Record<ApplicationStatus, string> = {
   backlog: "#caa569",
@@ -46,6 +54,7 @@ export const STATUS_COLOR_HEX: Record<ApplicationStatus, string> = {
   offer: "#2cae5b",
   rejected: "#6a655e",
   closed: "#2d2a27",
+  not_interested: "#7d8694",
 };
 
 /**
@@ -74,4 +83,5 @@ export const STATUS_DOT_CLASS: Record<ApplicationStatus, string> = {
   offer: "bg-[#2cae5b]",
   rejected: "bg-[#6a655e]",
   closed: "bg-[#2d2a27]",
+  not_interested: "bg-[#7d8694]",
 };

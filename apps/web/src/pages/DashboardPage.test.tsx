@@ -1,5 +1,9 @@
-import type { ApplicationResponse, ListApplicationsResponse } from "@friendly-job-finder/shared";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type {
+  ApplicationResponse,
+  ApplicationStatusEventResponse,
+  ListApplicationsResponse,
+} from "@friendly-job-finder/shared";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import DashboardPage from "./DashboardPage.tsx";
 
@@ -903,6 +907,288 @@ describe("DashboardPage", () => {
 
       expect(rows[0]).toHaveAttribute("data-status", "backlog");
       expect(rows[1]).toHaveAttribute("data-status", "backlog");
+    });
+  });
+
+  describe("'Not interested' button (ticket f1c6cc0)", () => {
+    function makeDismissEvent(
+      overrides: Partial<ApplicationStatusEventResponse> = {},
+    ): ApplicationStatusEventResponse {
+      return {
+        id: "evt-1",
+        status: "not_interested",
+        detectedAt: "2026-01-02T00:00:00.000Z",
+        source: "manual",
+        rawNote: null,
+        ...overrides,
+      };
+    }
+
+    it("shows the button only on backlog/needs_action rows, not on any other status", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Backlog Co", role: "A", currentStatus: "backlog" }),
+          makeApplication({
+            id: "2",
+            company: "Needs Co",
+            role: "B",
+            currentStatus: "needs_action",
+          }),
+          makeApplication({ id: "3", company: "Applied Co", role: "C", currentStatus: "applied" }),
+          makeApplication({
+            id: "4",
+            company: "Rejected Co",
+            role: "D",
+            currentStatus: "rejected",
+          }),
+          makeApplication({ id: "5", company: "No Status Co", role: "E", currentStatus: null }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 5 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(5);
+      });
+
+      // Exactly the two eligible rows get the button -- not one short, not
+      // leaking onto an ineligible row.
+      expect(screen.getAllByTestId("not-interested-button")).toHaveLength(2);
+
+      const rows = screen.getAllByTestId("application-row");
+      const rowByCompany = (company: string) =>
+        rows.find((row) => row.textContent?.includes(company));
+
+      expect(
+        within(rowByCompany("Backlog Co") as HTMLElement).queryByTestId("not-interested-button"),
+      ).toBeInTheDocument();
+      expect(
+        within(rowByCompany("Needs Co") as HTMLElement).queryByTestId("not-interested-button"),
+      ).toBeInTheDocument();
+      expect(
+        within(rowByCompany("Applied Co") as HTMLElement).queryByTestId("not-interested-button"),
+      ).not.toBeInTheDocument();
+      expect(
+        within(rowByCompany("Rejected Co") as HTMLElement).queryByTestId("not-interested-button"),
+      ).not.toBeInTheDocument();
+      expect(
+        within(rowByCompany("No Status Co") as HTMLElement).queryByTestId("not-interested-button"),
+      ).not.toBeInTheDocument();
+    });
+
+    it("calls POST /applications/:id/not-interested and updates the row's badge on success, hiding the button afterward", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "app-1",
+            company: "Acme",
+            role: "Engineer",
+            currentStatus: "backlog",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/not-interested")) {
+          return Promise.resolve(jsonResponse(makeDismissEvent()));
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-row")).toBeInTheDocument();
+      });
+      expect(screen.getByText("Backlog")).toBeInTheDocument();
+
+      // Before the dismiss: funnel/summary/pills all reflect one backlog
+      // application and zero not_interested -- verified explicitly here
+      // (not just "by inspection") so the after-dismiss assertions below
+      // prove a real change, not an assumption about the starting state.
+      expect(screen.getByTestId("status-funnel-bar-backlog")).toHaveAttribute("data-count", "1");
+      expect(screen.getByTestId("status-summary-segment-backlog")).toHaveAttribute(
+        "data-count",
+        "1",
+      );
+      expect(screen.getByTestId("status-filter-backlog")).toHaveTextContent("Backlog (1)");
+      expect(screen.getByTestId("status-filter-not_interested")).toHaveTextContent(
+        "Not interested (0)",
+      );
+
+      fireEvent.click(screen.getByTestId("not-interested-button"));
+
+      await waitFor(() => {
+        expect(screen.getByText("Not interested")).toBeInTheDocument();
+      });
+      // The row itself is unambiguously updated -- badge text changed, and
+      // the button that triggered it is gone (no longer an eligible row).
+      expect(screen.queryByText("Backlog")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("not-interested-button")).not.toBeInTheDocument();
+
+      // After the dismiss: the funnel/summary/pill counts actually moved,
+      // not just the row's own badge. StatusFunnel excludes not_interested
+      // entirely (same as "closed"), and with the one application now
+      // not_interested every funnel-eligible status is back to 0, so the
+      // whole funnel renders nothing (it returns null once every status it
+      // covers is at 0) -- not merely an empty backlog bar.
+      expect(screen.queryByTestId("status-funnel")).not.toBeInTheDocument();
+      expect(screen.getByTestId("status-summary-segment-backlog")).toHaveAttribute(
+        "data-count",
+        "0",
+      );
+      expect(screen.getByTestId("status-filter-backlog")).toHaveTextContent("Backlog (0)");
+      expect(screen.getByTestId("status-filter-not_interested")).toHaveTextContent(
+        "Not interested (1)",
+      );
+
+      // The actual request really went to the new endpoint, POST, for this
+      // application's id -- not inferred purely from the UI outcome above.
+      const dismissCall = fetchMock.mock.calls.find((call) => {
+        const url = typeof call[0] === "string" ? call[0] : call[0].toString();
+        return url.includes("/not-interested");
+      });
+      expect(dismissCall).toBeDefined();
+      expect(String(dismissCall?.[0])).toContain("/applications/app-1/not-interested");
+      expect((dismissCall?.[1] as RequestInit | undefined)?.method).toBe("POST");
+    });
+
+    it("shows an inline error and leaves the row unchanged (button still there) when the endpoint call fails", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "app-1",
+            company: "Acme",
+            role: "Engineer",
+            currentStatus: "backlog",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/not-interested")) {
+            return Promise.resolve(
+              jsonResponse({ error: "ineligible_status", message: "nope" }, 409),
+            );
+          }
+          return Promise.resolve(jsonResponse(body));
+        }),
+      );
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-row")).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByTestId("not-interested-button"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("not-interested-error")).toBeInTheDocument();
+      });
+      // Must not silently look like it worked: still Backlog, button still offered.
+      expect(screen.getByText("Backlog")).toBeInTheDocument();
+      expect(screen.getByTestId("not-interested-button")).toBeInTheDocument();
+    });
+
+    it("on a 409, refetches the application list instead of leaving a dead-end retry -- the button disappears once the refetch shows the app is no longer eligible", async () => {
+      // Simulates the actual race the 409 means: by the time this click
+      // landed, the application had already moved to "applied" elsewhere
+      // (another tab, an email-derived update, ...). A plain retry of the
+      // same POST would just 409 again forever; what should actually
+      // happen is the list re-fetching and the row updating to match.
+      let applicationsCallCount = 0;
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/not-interested")) {
+          return Promise.resolve(
+            jsonResponse({ error: "ineligible_status", message: "nope" }, 409),
+          );
+        }
+        applicationsCallCount += 1;
+        const currentStatus = applicationsCallCount === 1 ? "backlog" : "applied";
+        const refetchedBody: ListApplicationsResponse = {
+          applications: [
+            makeApplication({ id: "app-1", company: "Acme", role: "Engineer", currentStatus }),
+          ],
+          pagination: { limit: 20, offset: 0, total: 1 },
+        };
+        return Promise.resolve(jsonResponse(refetchedBody));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("not-interested-button")).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByTestId("not-interested-button"));
+
+      // The refetch happened (a second GET /applications beyond the
+      // initial page load) and the row now reflects the server's current
+      // state: "Applied", no dismiss button -- no longer eligible, so
+      // nothing left inviting a retry that could only ever 409 again.
+      await waitFor(() => {
+        expect(screen.getByText("Applied")).toBeInTheDocument();
+      });
+      expect(applicationsCallCount).toBeGreaterThanOrEqual(2);
+      expect(screen.queryByTestId("not-interested-button")).not.toBeInTheDocument();
+    });
+  });
+
+  describe("not_interested exclusion from the funnel and summary grid (ticket f1c6cc0)", () => {
+    it("excludes not_interested from StatusFunnel even with a nonzero count", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "A", role: "x", currentStatus: "not_interested" }),
+          makeApplication({ id: "2", company: "B", role: "y", currentStatus: "applied" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("status-funnel")).toBeInTheDocument();
+      });
+      expect(screen.queryByTestId("status-funnel-bar-not_interested")).not.toBeInTheDocument();
+    });
+
+    it("excludes not_interested from StatusSummary's grid even with a nonzero count, same as 'closed'", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "A", role: "x", currentStatus: "not_interested" }),
+          makeApplication({ id: "2", company: "B", role: "y", currentStatus: "closed" }),
+          makeApplication({ id: "3", company: "C", role: "z", currentStatus: "applied" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 3 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("status-summary")).toBeInTheDocument();
+      });
+      expect(screen.queryByTestId("status-summary-segment-not_interested")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("status-summary-segment-closed")).not.toBeInTheDocument();
+      expect(screen.getByTestId("status-summary-segment-applied")).toHaveAttribute(
+        "data-count",
+        "1",
+      );
+
+      // Its real count isn't hidden everywhere -- same posture as "closed"
+      // -- the per-status filter pill still reports it.
+      expect(screen.getByTestId("status-filter-not_interested").textContent).toMatch(/\(1\)/);
     });
   });
 });

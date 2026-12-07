@@ -1,7 +1,7 @@
 /**
  * Status of a single job application, as tracked by the dashboard.
  *
- * Ordered as a funnel -- "backlog" through "closed" -- rather than
+ * Ordered as a funnel -- "backlog" through "not_interested" -- rather than
  * alphabetically or by when each value was added, since the
  * dashboard/future UI may want to render stages in sequence. Preserve this
  * order if the set ever changes again.
@@ -12,8 +12,20 @@
  * - "heard_back": got a response, not yet characterized further.
  * - "interviewing": at least one interview stage is in progress.
  * - "offer": an offer has been extended.
- * - "rejected": explicitly rejected after applying.
- * - "closed": the posting closed/expired before the applicant could apply.
+ * - "rejected": explicitly rejected after applying -- by the EMPLOYER, not
+ *   the applicant.
+ * - "closed": the posting itself closed/expired before the applicant could
+ *   apply.
+ * - "not_interested" (ticket f1c6cc0): the APPLICANT declined a "backlog"
+ *   or "needs_action" item before ever applying -- distinct from both
+ *   "rejected" (employer-initiated, post-application) and "closed"
+ *   (posting-initiated); this one is user-initiated and pre-application.
+ *   Like "rejected"/"closed", a dead end, not activity -- excluded from
+ *   StatusFunnel's FUNNEL_STATUSES and StatusSummary's grid for the same
+ *   reason those two are (see those components' own doc comments).
+ *   Withdrawing an application you've ALREADY applied to is a distinct,
+ *   harder question this status does not cover -- deferred, not solved
+ *   here.
  */
 export type ApplicationStatus =
   | "backlog"
@@ -23,7 +35,8 @@ export type ApplicationStatus =
   | "interviewing"
   | "offer"
   | "rejected"
-  | "closed";
+  | "closed"
+  | "not_interested";
 
 export const APPLICATION_STATUSES: readonly ApplicationStatus[] = [
   "backlog",
@@ -34,6 +47,7 @@ export const APPLICATION_STATUSES: readonly ApplicationStatus[] = [
   "offer",
   "rejected",
   "closed",
+  "not_interested",
 ];
 
 export function isApplicationStatus(value: string): value is ApplicationStatus {

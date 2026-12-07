@@ -45,6 +45,7 @@ const badgeVariants = cva(
         offer: "",
         rejected: "",
         closed: "",
+        not_interested: "",
       },
     },
     defaultVariants: {

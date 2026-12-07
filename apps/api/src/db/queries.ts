@@ -692,6 +692,149 @@ export async function addStatusEvent(input: AddStatusEventInput): Promise<Status
   return mapStatusEventRow(result.rows[0]);
 }
 
+/** Statuses a 'not_interested' status_events row is allowed to be added from. See markApplicationNotInterested. */
+const DISMISSIBLE_STATUSES: readonly ApplicationStatus[] = ["backlog", "needs_action"];
+
+export type MarkApplicationNotInterestedResult =
+  | { ok: true; event: StatusEvent }
+  | { ok: false; reason: "not_found" }
+  | { ok: false; reason: "ineligible_status"; currentStatus: ApplicationStatus | null };
+
+/**
+ * Marks one of `userId`'s own applications 'not_interested', with source
+ * 'manual' -- ticket f1c6cc0, and this app's FIRST USER-TRIGGERED (not
+ * email-inferred, not search-inferred) status change: the button click
+ * itself, not the source value, is what's new here. source='manual'
+ * is NOT a reliable "the user did this" signal in general -- every one of
+ * the 140 real status_events rows that predate this ticket also carries
+ * source='manual', because the historical tracker import (ticket 36e2c49)
+ * wrote them that way; it predates this app having any user-triggered
+ * action at all, and is indistinguishable from one by source alone. The
+ * actual distinguishing mechanism, good for THIS status value specifically
+ * (not a general fix for source='manual'): the import never wrote
+ * 'not_interested' -- that status didn't exist until this migration -- so
+ * a status_events row with status = 'not_interested' can only have been
+ * written by this function. Telling "user dismissed it" apart from
+ * "imported" for any OTHER status would need something more than source
+ * alone (e.g. a dedicated source value, or a column recording which code
+ * path wrote the row) -- out of scope here, and not something this ticket
+ * needed to add. Restricted to applications CURRENTLY in 'backlog' or
+ * 'needs_action' (pre-apply stages): anything else (already applied,
+ * rejected, closed, already dismissed, ...) is reported back as
+ * `ineligible_status` rather than written. Withdrawing an application
+ * you've ALREADY applied to is a distinct, harder question this function
+ * does not attempt -- see the ApplicationStatus doc comment in
+ * packages/shared.
+ *
+ * Scoped to `userId` the same way findApplicationByJobUrl is: a
+ * nonexistent id and another user's id both answer `not_found`, never
+ * distinguishing the two -- this must never leak whether some OTHER
+ * user's application id exists.
+ *
+ * Runs as one transaction with `SELECT ... FOR UPDATE` on the applications
+ * row, so two concurrent requests against the SAME application can't both
+ * read "eligible" and both insert a status_events row: the second blocks
+ * on the row lock until the first's transaction commits (or rolls back),
+ * then re-reads status under its own snapshot and is correctly rejected
+ * once the first has already moved it to 'not_interested'. (Postgres's
+ * MVCC means a plain, lock-free check-then-insert here could otherwise let
+ * both requests see the same pre-change status and both write a row.)
+ *
+ * The new row's detected_at is GREATEST(now(), the current latest event's
+ * detected_at), not a bare now(): getApplicationStatusHistory and
+ * getCurrentApplicationStatus both order by detected_at (then id) to find
+ * "the latest" status. If the existing latest event happens to carry a
+ * future detected_at (an email-derived event detected ahead of real time,
+ * or hand-entered test/import data), stamping this new row with a plain
+ * now() would insert it BEFORE that future row in sort order -- it would
+ * still read back 200 here, but the application's reported status would
+ * silently revert to the pre-dismiss one, either immediately (another
+ * read, same snapshot) or the moment real time catches up to that future
+ * timestamp. GREATEST() guarantees this row always sorts as the newest
+ * regardless of what the prior latest event's timestamp was -- but only
+ * because the comparison is computed entirely inside the INSERT statement
+ * below, via a correlated subquery against status_events, so Postgres
+ * compares its own full (microsecond) precision timestamp values
+ * directly. Earlier this was computed by passing historyResult's
+ * detected_at (already read back into a JS `Date`, which is
+ * millisecond-precision) into the INSERT as a parameter -- that
+ * round-trip truncated any sub-millisecond digits Postgres actually
+ * stored, so a stored timestamp like ...30.413828 came back as
+ * ...30.413000, and GREATEST() could then compare as LESS than the real
+ * stored value, letting the new row sort BEFORE it after all. Computing
+ * the subquery in SQL avoids the round-trip entirely. This is safe under
+ * the same FOR UPDATE lock discussed above: nothing can insert a newer
+ * status_events row for this application between the SELECT above and
+ * this INSERT, so the subquery's max(detected_at) is the same row
+ * historyResult already read.
+ *
+ * FORWARD POINTER for whoever designs the email-monitoring epic later
+ * (it doesn't exist yet, so there is nothing to wire up today): this does
+ * not, and currently cannot, stop an email-inferred status_events row from
+ * landing on a dismissed application afterward. Whether 'not_interested'
+ * should suppress further email-derived events -- and whether a later one
+ * should be allowed to override it -- is a question for that epic, not
+ * this one.
+ */
+export async function markApplicationNotInterested(
+  userId: string,
+  applicationId: string,
+): Promise<MarkApplicationNotInterestedResult> {
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+
+    const appResult = await client.query<{ id: string }>(
+      "SELECT id FROM applications WHERE id = $1 AND user_id = $2 FOR UPDATE",
+      [applicationId, userId],
+    );
+    if (appResult.rows.length === 0) {
+      await client.query("ROLLBACK");
+      return { ok: false, reason: "not_found" };
+    }
+
+    const historyResult = await client.query<StatusEventRow>(
+      `SELECT id, application_id, status, detected_at, source, raw_note
+       FROM status_events
+       WHERE application_id = $1
+       ORDER BY detected_at DESC, id DESC
+       LIMIT 1`,
+      [applicationId],
+    );
+    const currentStatus: ApplicationStatus | null =
+      historyResult.rows.length > 0 ? (historyResult.rows[0].status as ApplicationStatus) : null;
+
+    if (currentStatus === null || !DISMISSIBLE_STATUSES.includes(currentStatus)) {
+      await client.query("ROLLBACK");
+      return { ok: false, reason: "ineligible_status", currentStatus };
+    }
+
+    const inserted = await client.query<StatusEventRow>(
+      `INSERT INTO status_events (application_id, status, source, detected_at)
+       VALUES (
+         $1,
+         'not_interested',
+         'manual',
+         GREATEST(
+           now(),
+           (SELECT max(detected_at) FROM status_events WHERE application_id = $1)
+         )
+       )
+       RETURNING id, application_id, status, detected_at, source, raw_note`,
+      [applicationId],
+    );
+    await client.query("COMMIT");
+    return { ok: true, event: mapStatusEventRow(inserted.rows[0]) };
+  } catch (err) {
+    // A failed ROLLBACK (connection already gone) must not mask the
+    // original error, which is the one worth reporting.
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 /**
  * An application's status history, oldest first.
  *
