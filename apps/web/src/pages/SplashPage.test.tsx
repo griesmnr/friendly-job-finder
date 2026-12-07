@@ -447,8 +447,14 @@ describe("SplashPage", () => {
    * /auth/session to answer something specific while leaving any other
    * call (none expected here, since none of these land on the upload flow)
    * alone.
+   *
+   * Ticket 5c0fd31 removed the fork that used to send a resume-linked user
+   * with no saved search preferences to "/preferences" instead of
+   * "/dashboard" -- every signed-in, resume-linked visitor now lands on
+   * "/dashboard" regardless of `preferencesConfigured`, so these cases
+   * cover that field both ways landing in the same place.
    */
-  describe("landing-page decision tree from a signed-in session (ticket b2c6b89)", () => {
+  describe("landing-page decision tree from a signed-in session (ticket b2c6b89, updated by 5c0fd31)", () => {
     function stubSession(sessionBody: unknown) {
       vi.stubGlobal(
         "fetch",
@@ -492,7 +498,12 @@ describe("SplashPage", () => {
       pushSpy.mockRestore();
     });
 
-    it("redirects a signed-in user with a linked resume but NO saved search_preferences row to /preferences, without ever rendering the onboarding UI", async () => {
+    it("redirects a signed-in user with a linked resume but NO saved search_preferences row to /dashboard too (ticket 5c0fd31), without ever rendering the onboarding UI", async () => {
+      // Ticket 5c0fd31: this used to redirect to "/preferences" instead --
+      // Nicole wants a first-time, never-configured user to land on the
+      // dashboard and see DashboardPage's own EmptyState (with its "Tell
+      // me what you're looking for" CTA into /preferences) rather than be
+      // routed around the dashboard before ever seeing it.
       stubSession({
         user: { id: "u1", email: "nicole@example.com" },
         hasResume: true,
@@ -503,10 +514,10 @@ describe("SplashPage", () => {
       render(<SplashPage />);
 
       await waitFor(() => {
-        expect(window.location.pathname).toBe("/preferences");
+        expect(window.location.pathname).toBe("/dashboard");
       });
 
-      expect(replaceSpy).toHaveBeenCalledWith({}, "", "/preferences");
+      expect(replaceSpy).toHaveBeenCalledWith({}, "", "/dashboard");
       expect(screen.queryByText(/here to help you find a job/i)).not.toBeInTheDocument();
       expect(screen.queryByTestId("resume-upload-dropzone")).not.toBeInTheDocument();
 
