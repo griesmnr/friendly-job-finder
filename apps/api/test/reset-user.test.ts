@@ -1,0 +1,731 @@
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import pg from "pg";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  EXPECTED_CASCADE_FOREIGN_KEYS,
+  ResetUserError,
+  type UserDataCounts,
+  isEntryPoint,
+  parseResetUserArgs,
+  resetUser,
+} from "../scripts/reset-user.js";
+import { closePool, getPool } from "../src/db/client.js";
+import {
+  addStatusEvent,
+  createAnonymousResumeUpload,
+  createApplication,
+  createSession,
+  createUser,
+  deleteGoogleOAuthToken,
+  deleteSession,
+  linkResumeToUser,
+  saveResumeAnalysis,
+  upsertSearchPreferences,
+} from "../src/db/queries.js";
+import { assertDisposableTestDatabase, truncateTestTables } from "./helpers/test-db-guard.js";
+
+// --------------------------------------------------------------------------
+// Tests for scripts/reset-user.ts (ticket 2b61ad8), the operator tool that
+// permanently deletes one user and everything they own.
+//
+// Runs against a REAL, migrated Postgres, like test/db.test.ts. The script
+// itself has no "is this a test database" guard on purpose: its real job is
+// to delete from the real database when Nicole asks. So THIS FILE checks,
+// before anything runs, that the environment is a disposable test database
+// (the same POSTGRES_DB=*_test + ALLOW_TEST_DB_TRUNCATE=1 guard every
+// truncating suite uses). The CLI subprocesses below inherit the same env,
+// so they can only ever reach that same disposable database.
+//
+// Most cases run the real CLI as a subprocess, so exit codes and printed
+// output are what an operator would actually see. "Zero changes" is checked
+// by comparing the FULL contents of every user-data table before and after,
+// not just row counts.
+// --------------------------------------------------------------------------
+
+const API_DIR = fileURLToPath(new URL("..", import.meta.url));
+const TSX = fileURLToPath(new URL("../node_modules/.bin/tsx", import.meta.url));
+const SCRIPT = "scripts/reset-user.ts";
+
+const TABLES = [
+  "users",
+  "applications",
+  "status_events",
+  "resumes",
+  "search_preferences",
+  "sessions",
+  "google_oauth_tokens",
+] as const;
+
+const pool = getPool();
+
+beforeAll(async () => {
+  // Hard stop before any test (and so before any spawned delete) can run
+  // against anything but a disposable test database.
+  assertDisposableTestDatabase();
+  try {
+    await pool.query("SELECT 1 FROM resumes LIMIT 0");
+  } catch (err) {
+    throw new Error(
+      `reset-user.test.ts needs a real, migrated Postgres: ${(err as Error).message}. See test/db.test.ts's header.`,
+    );
+  }
+});
+
+beforeEach(async () => {
+  await truncateTestTables(pool, [...TABLES]);
+});
+
+afterAll(async () => {
+  await closePool();
+});
+
+function runCli(
+  args: string[],
+  script: string = SCRIPT,
+): { status: number | null; stdout: string; stderr: string } {
+  const result = spawnSync(TSX, [script, ...args], {
+    cwd: API_DIR,
+    env: process.env,
+    encoding: "utf-8",
+    timeout: 60_000,
+  });
+  return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+}
+
+/** Every row of every user-data table, as JSON, in a stable order. */
+async function snapshotAll(): Promise<Record<string, string[]>> {
+  const snapshot: Record<string, string[]> = {};
+  for (const table of TABLES) {
+    const result = await pool.query<{ row: string }>(
+      `SELECT to_jsonb(t)::text AS row FROM ${table} t ORDER BY 1`,
+    );
+    snapshot[table] = result.rows.map((r) => r.row);
+  }
+  return snapshot;
+}
+
+/** Every row belonging to one user, as JSON, per table. */
+async function snapshotUser(userId: string): Promise<Record<string, string[]>> {
+  const queries: Record<(typeof TABLES)[number], string> = {
+    users: "SELECT to_jsonb(t)::text AS row FROM users t WHERE id = $1 ORDER BY 1",
+    applications:
+      "SELECT to_jsonb(t)::text AS row FROM applications t WHERE user_id = $1 ORDER BY 1",
+    status_events: `SELECT to_jsonb(se)::text AS row FROM status_events se
+                    JOIN applications a ON a.id = se.application_id
+                    WHERE a.user_id = $1 ORDER BY 1`,
+    resumes: "SELECT to_jsonb(t)::text AS row FROM resumes t WHERE user_id = $1 ORDER BY 1",
+    search_preferences:
+      "SELECT to_jsonb(t)::text AS row FROM search_preferences t WHERE user_id = $1 ORDER BY 1",
+    sessions: "SELECT to_jsonb(t)::text AS row FROM sessions t WHERE user_id = $1 ORDER BY 1",
+    google_oauth_tokens:
+      "SELECT to_jsonb(t)::text AS row FROM google_oauth_tokens t WHERE user_id = $1 ORDER BY 1",
+  };
+  const snapshot: Record<string, string[]> = {};
+  for (const table of TABLES) {
+    const result = await pool.query<{ row: string }>(queries[table], [userId]);
+    snapshot[table] = result.rows.map((r) => r.row);
+  }
+  return snapshot;
+}
+
+let tokenCounter = 0;
+function uniqueHash(prefix: string): string {
+  tokenCounter++;
+  return `${prefix}-${tokenCounter}-${"0".repeat(40)}`;
+}
+
+/**
+ * A fully populated user: `applicationCount` applications with two status
+ * events each, a linked resume, search preferences, two active sessions and
+ * a Google grant.
+ */
+async function seedUser(email: string, applicationCount: number): Promise<string> {
+  const user = await createUser(email);
+  for (let i = 0; i < applicationCount; i++) {
+    const app = await createApplication({
+      userId: user.id,
+      company: `${email} Co ${i}`,
+      role: "Engineer",
+      jobUrl: `https://example.com/${encodeURIComponent(email)}/${i}`,
+    });
+    await addStatusEvent({ applicationId: app.id, status: "applied", source: "manual" });
+    await addStatusEvent({ applicationId: app.id, status: "interviewing", source: "email" });
+  }
+  const resumeHash = uniqueHash("resume");
+  await createAnonymousResumeUpload({
+    correlationTokenHash: resumeHash,
+    fileName: "resume.pdf",
+    contentType: "application/pdf",
+    fileBytes: Buffer.from(`%PDF-1.4 ${email}`),
+  });
+  expect(await linkResumeToUser(resumeHash, user.id)).toBe(true);
+  await upsertSearchPreferences({
+    userId: user.id,
+    titleInclude: ["Engineer"],
+    nearLocations: ["Portland"],
+    remoteOk: true,
+    dataSources: [],
+  });
+  for (let i = 0; i < 2; i++) {
+    await createSession({
+      userId: user.id,
+      tokenHash: uniqueHash("session"),
+      expiresAt: new Date(Date.now() + 24 * 3600 * 1000),
+    });
+  }
+  // Written directly: the encrypted columns are opaque text to the schema,
+  // and this avoids needing SECRET_ENCRYPTION_KEY just to seed a row.
+  await pool.query(
+    `INSERT INTO google_oauth_tokens (user_id, google_subject, access_token_encrypted, scope)
+     VALUES ($1, $2, 'v1.fake', 'openid email')`,
+    [user.id, `sub-${email}`],
+  );
+  return user.id;
+}
+
+const TARGET = "target@example.com";
+const BYSTANDER = "bystander@example.com";
+
+/** Target with 3 applications, a different bystander user with 2, and one unlinked anonymous resume. */
+async function seedTwoUsersAndAnonymousResume(): Promise<{
+  targetId: string;
+  bystanderId: string;
+}> {
+  const targetId = await seedUser(TARGET, 3);
+  const bystanderId = await seedUser(BYSTANDER, 2);
+  await createAnonymousResumeUpload({
+    correlationTokenHash: uniqueHash("anon"),
+    fileName: "anon.pdf",
+    contentType: "application/pdf",
+    fileBytes: Buffer.from("%PDF-1.4 anon"),
+  });
+  return { targetId, bystanderId };
+}
+
+describe("parseResetUserArgs", () => {
+  it("requires an email", () => {
+    expect(() => parseResetUserArgs([])).toThrow(ResetUserError);
+    expect(() => parseResetUserArgs(["--confirm"])).toThrow(/email address is required/);
+    expect(() => parseResetUserArgs(["--"])).toThrow(/email address is required/);
+  });
+
+  it("rejects an empty or whitespace-only email", () => {
+    expect(() => parseResetUserArgs([""])).toThrow(/must not be empty/);
+    expect(() => parseResetUserArgs(["   ", "--confirm"])).toThrow(/must not be empty/);
+  });
+
+  it("rejects more than one email instead of picking one", () => {
+    expect(() => parseResetUserArgs(["a@example.com", "b@example.com"])).toThrow(
+      /exactly one email/,
+    );
+  });
+
+  it("rejects unknown flags, including near-misses of --confirm", () => {
+    for (const flag of ["--confrim", "--Confirm", "--confirm=yes", "-y", "--all"]) {
+      expect(() => parseResetUserArgs(["a@example.com", flag])).toThrow(/Unknown option/);
+    }
+  });
+
+  it("defaults to a dry run, and only exactly --confirm turns it off", () => {
+    expect(parseResetUserArgs(["a@example.com"])).toEqual({
+      email: "a@example.com",
+      confirm: false,
+    });
+    expect(parseResetUserArgs(["--confirm", "a@example.com"])).toEqual({
+      email: "a@example.com",
+      confirm: true,
+    });
+    expect(parseResetUserArgs(["--", "a@example.com", "--confirm"])).toEqual({
+      email: "a@example.com",
+      confirm: true,
+    });
+  });
+
+  it("passes the email through untouched (no trimming or lowercasing)", () => {
+    expect(parseResetUserArgs([" A@Example.com "]).email).toBe(" A@Example.com ");
+  });
+});
+
+describe("reset-user CLI against a disposable database", () => {
+  it("dry run: prints the user and exact counts, exits 0, changes nothing", async () => {
+    const { targetId } = await seedTwoUsersAndAnonymousResume();
+    const before = await snapshotAll();
+
+    const { status, stdout, stderr } = runCli([TARGET]);
+
+    expect(stderr).toBe("");
+    expect(status).toBe(0);
+    expect(stdout).toContain("DRY RUN: nothing was changed.");
+    expect(stdout).toContain(`User: ${TARGET} (id ${targetId})`);
+    expect(stdout).toMatch(/users\s+1\n/);
+    expect(stdout).toMatch(/applications\s+3\n/);
+    expect(stdout).toMatch(/status_events\s+6\n/);
+    expect(stdout).toMatch(/resumes\s+1\n/);
+    expect(stdout).toMatch(/search_preferences\s+1\n/);
+    expect(stdout).toMatch(/sessions\s+2\n/);
+    expect(stdout).toMatch(/google_oauth_tokens\s+1\n/);
+    expect(stdout).toContain("--confirm");
+
+    expect(await snapshotAll()).toEqual(before);
+  });
+
+  it("--confirm: deletes the target and everything it owns, leaves another user and anonymous uploads untouched", async () => {
+    const { targetId, bystanderId } = await seedTwoUsersAndAnonymousResume();
+    const bystanderBefore = await snapshotUser(bystanderId);
+    const anonBefore = await pool.query(
+      "SELECT to_jsonb(t)::text FROM resumes t WHERE user_id IS NULL",
+    );
+    // Sanity: the target really is fully populated before the run.
+    const targetBefore = await snapshotUser(targetId);
+    for (const table of TABLES) {
+      expect(targetBefore[table].length, `target has ${table} rows before`).toBeGreaterThan(0);
+    }
+
+    const { status, stdout, stderr } = runCli([TARGET, "--confirm"]);
+
+    expect(stderr).toBe("");
+    expect(status).toBe(0);
+    expect(stdout).toContain(`DELETED user ${TARGET} (id ${targetId}).`);
+    expect(stdout).toMatch(/users\s+1\n/);
+    expect(stdout).toMatch(/applications\s+3\n/);
+    expect(stdout).toMatch(/status_events\s+6\n/);
+    expect(stdout).toMatch(/resumes\s+1\n/);
+    expect(stdout).toMatch(/search_preferences\s+1\n/);
+    expect(stdout).toMatch(/sessions\s+2\n/);
+    expect(stdout).toMatch(/google_oauth_tokens\s+1/);
+
+    // Target: every row in every table is gone.
+    const targetAfter = await snapshotUser(targetId);
+    for (const table of TABLES) {
+      expect(targetAfter[table], `target ${table} after`).toEqual([]);
+    }
+    // And nothing orphaned is left behind under the old id either.
+    const orphanEvents = await pool.query(
+      "SELECT 1 FROM status_events se LEFT JOIN applications a ON a.id = se.application_id WHERE a.id IS NULL",
+    );
+    expect(orphanEvents.rows).toEqual([]);
+
+    // Bystander: byte-for-byte identical.
+    expect(await snapshotUser(bystanderId)).toEqual(bystanderBefore);
+    // Unlinked anonymous upload: untouched.
+    const anonAfter = await pool.query(
+      "SELECT to_jsonb(t)::text FROM resumes t WHERE user_id IS NULL",
+    );
+    expect(anonAfter.rows).toEqual(anonBefore.rows);
+    expect(anonAfter.rows).toHaveLength(1);
+
+    // Whole-database totals match exactly "before minus the target's rows".
+    const totals = await pool.query<{ users: number; applications: number; status_events: number }>(
+      `SELECT (SELECT count(*) FROM users)::int AS users,
+              (SELECT count(*) FROM applications)::int AS applications,
+              (SELECT count(*) FROM status_events)::int AS status_events`,
+    );
+    expect(totals.rows[0]).toEqual({ users: 1, applications: 2, status_events: 4 });
+  });
+
+  it("non-existent email: exits non-zero with a clear message, with or without --confirm, changes nothing", async () => {
+    await seedTwoUsersAndAnonymousResume();
+    const before = await snapshotAll();
+
+    for (const args of [["nobody@example.com"], ["nobody@example.com", "--confirm"]]) {
+      const { status, stdout, stderr } = runCli(args);
+      expect(status).toBe(1);
+      expect(stdout).toBe("");
+      expect(stderr).toContain('No user has the email "nobody@example.com" (exact match).');
+      expect(stderr).toContain("Nothing was changed.");
+    }
+
+    expect(await snapshotAll()).toEqual(before);
+  });
+
+  it("matches exactly: a differently-cased/padded email is refused (with a hint), not normalised and deleted", async () => {
+    await seedTwoUsersAndAnonymousResume();
+    const before = await snapshotAll();
+
+    const { status, stderr } = runCli([" Target@Example.com", "--confirm"]);
+
+    expect(status).toBe(1);
+    expect(stderr).toContain('No user has the email " Target@Example.com" (exact match).');
+    expect(stderr).toContain(`A user with "${TARGET}" exists`);
+    expect(await snapshotAll()).toEqual(before);
+  });
+
+  it("missing, empty, extra, or misspelled arguments: exits non-zero, changes nothing", async () => {
+    await seedTwoUsersAndAnonymousResume();
+    const before = await snapshotAll();
+
+    for (const [args, message] of [
+      [[], /email address is required/],
+      [["--confirm"], /email address is required/],
+      [[""], /must not be empty/],
+      [["", "--confirm"], /must not be empty/],
+      [[TARGET, BYSTANDER, "--confirm"], /exactly one email/],
+      [[TARGET, "--confrim"], /Unknown option "--confrim"/],
+    ] as const) {
+      const { status, stdout, stderr } = runCli([...args]);
+      expect(status, `args ${JSON.stringify(args)}`).toBe(1);
+      expect(stdout).toBe("");
+      expect(stderr).toMatch(message);
+      expect(stderr).toContain("Usage: tsx scripts/reset-user.ts <email> [--confirm]");
+    }
+
+    expect(await snapshotAll()).toEqual(before);
+  });
+});
+
+describe("resetUser safety checks", () => {
+  it("the expected foreign-key list matches the migrated schema (a dry run passes the check)", async () => {
+    await seedUser(TARGET, 1);
+    const result = await resetUser(pool, TARGET, { confirm: false });
+    expect(result.mode).toBe("dry-run");
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(6);
+  });
+
+  it("refuses (dry run and --confirm) when another table references users, changing nothing", async () => {
+    await seedTwoUsersAndAnonymousResume();
+    await pool.query(
+      "CREATE TABLE reset_user_test_extra (user_id uuid REFERENCES users ON DELETE CASCADE)",
+    );
+    try {
+      const before = await snapshotAll();
+      for (const confirm of [false, true]) {
+        await expect(resetUser(pool, TARGET, { confirm })).rejects.toThrow(
+          /Unexpected: reset_user_test_extra\.user_id -> users/,
+        );
+      }
+      expect(await snapshotAll()).toEqual(before);
+    } finally {
+      await pool.query("DROP TABLE reset_user_test_extra");
+    }
+  });
+
+  it("refuses when more than one user has the email, deleting none of them", async () => {
+    // users.email is UNIQUE, so the duplicate can only be created with the
+    // constraint temporarily dropped -- restored in finally either way.
+    await pool.query("ALTER TABLE users DROP CONSTRAINT users_email_key");
+    try {
+      await seedUser(TARGET, 1);
+      await pool.query("INSERT INTO users (email) VALUES ($1)", [TARGET]);
+      const before = await snapshotAll();
+
+      for (const confirm of [false, true]) {
+        await expect(resetUser(pool, TARGET, { confirm })).rejects.toThrow(
+          /2 users have the email "target@example.com".*Refusing to delete any of them/s,
+        );
+      }
+      expect(await snapshotAll()).toEqual(before);
+    } finally {
+      await truncateTestTables(pool, [...TABLES]);
+      await pool.query("ALTER TABLE users ADD CONSTRAINT users_email_key UNIQUE (email)");
+    }
+  });
+});
+
+type Outcome<T> = { ok: true; value: T } | { ok: false; code: string };
+
+/**
+ * Starts `run` (normally one of the app's own query functions from
+ * src/db/queries.ts, which run on the shared pool, i.e. on a different
+ * connection and transaction from the reset's) and reports whether it gets
+ * stuck waiting on a row lock: polls pg_stat_activity until some backend in
+ * this database shows wait_event_type 'Lock' ("blocked") or `run` finishes
+ * first ("not blocked"). `run`'s own outcome is returned so the test can
+ * await it after the reset commits.
+ *
+ * "Some backend in this database" is unambiguous here: vitest runs test
+ * files one at a time (vitest.config.ts, fileParallelism: false), the
+ * reset itself is idle inside afterCountForTest rather than waiting, and
+ * the check below confirms nothing was already waiting before `run` began.
+ */
+async function startConcurrent<T>(run: () => Promise<T>): Promise<{
+  verdict: "blocked" | "not blocked";
+  outcome: Promise<Outcome<T>>;
+}> {
+  const waitingOnLock = async () =>
+    (
+      await pool.query(
+        `SELECT 1 FROM pg_stat_activity
+         WHERE datname = current_database() AND wait_event_type = 'Lock'
+           AND pid <> pg_backend_pid()`,
+      )
+    ).rows.length > 0;
+  if (await waitingOnLock()) throw new Error("a backend was already waiting on a lock");
+
+  let settled = false;
+  const outcome: Promise<Outcome<T>> = run().then(
+    (value) => ({ ok: true as const, value }),
+    (e: { code?: string }) => ({ ok: false as const, code: e.code ?? String(e) }),
+  );
+  outcome.finally(() => {
+    settled = true;
+  });
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    if (settled) return { verdict: "not blocked", outcome };
+    if (await waitingOnLock()) return { verdict: "blocked", outcome };
+    if (Date.now() > deadline) throw new Error("concurrent operation neither blocked nor finished");
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+async function oneId(sql: string, userId: string): Promise<string> {
+  const result = await pool.query<{ id: string }>(sql, [userId]);
+  expect(result.rows, sql).toHaveLength(1);
+  return result.rows[0].id;
+}
+
+describe("resetUser --confirm under concurrent writes: printed counts are exactly what was deleted", () => {
+  it("a concurrent status_events insert (addStatusEvent) for one of the user's EXISTING applications waits until the reset commits", async () => {
+    const targetId = await seedUser(TARGET, 3);
+    const bystanderId = await seedUser(BYSTANDER, 2);
+    const appId = await oneId(
+      "SELECT id FROM applications WHERE user_id = $1 ORDER BY id LIMIT 1",
+      targetId,
+    );
+
+    let concurrent: Awaited<ReturnType<typeof startConcurrent>> | undefined;
+    const result = await resetUser(pool, TARGET, {
+      confirm: true,
+      afterCountForTest: async () => {
+        // The reset has counted 6 status_events and not yet deleted. Before
+        // the applications rows were locked too, this insert went straight
+        // through here, the cascade then deleted 7 rows, and 6 was printed.
+        concurrent = await startConcurrent(() =>
+          addStatusEvent({ applicationId: appId, status: "offer", source: "manual" }),
+        );
+        expect(concurrent.verdict).toBe("blocked");
+      },
+    });
+    expect(result.counts.statusEvents).toBe(6);
+    expect(result.counts.applications).toBe(3);
+    // Released by the reset's COMMIT, the insert finds its application
+    // gone and fails its foreign-key check, so nothing slipped past.
+    expect(await concurrent?.outcome).toEqual({ ok: false, code: "23503" });
+    const left = await pool.query<{ n: number }>("SELECT count(*)::int AS n FROM status_events");
+    expect(left.rows[0].n).toBe(4); // the bystander's 2 applications x 2 events, nothing else
+    expect((await snapshotUser(bystanderId)).status_events).toHaveLength(4);
+  });
+
+  // One case per row lock lockUserData takes on the user's child tables
+  // (the applications lock is covered by the insert test above). Each is a
+  // write to one of the user's EXISTING rows in that table, started while
+  // the reset holds its locks and has printed-to-be counts in hand. Without
+  // that table's lock, nothing else the reset holds stops it: deleting or
+  // updating a child row takes no lock on its parent. A delete getting
+  // through would remove a row the reset already counted, so the printed
+  // count would be one more than the cascade actually deleted.
+  //
+  // Where the app has a real query for the write, that is what runs. The
+  // app never deletes a status event, a resume or a search_preferences row,
+  // so for those the delete is plain SQL; the row-lock conflict it hits is
+  // the same one any future delete path would hit.
+  const lockCases: {
+    name: string;
+    table: (typeof TABLES)[number];
+    count: keyof UserDataCounts;
+    /** Looks up what to touch (before the reset starts), returns the write. */
+    prepare: (targetId: string) => Promise<() => Promise<unknown>>;
+    /** What the write does once the reset has committed. */
+    after: Outcome<unknown>;
+  }[] = [
+    {
+      name: "status_events: DELETE of one of the user's status events",
+      table: "status_events",
+      count: "statusEvents",
+      prepare: async (targetId) => {
+        const id = await oneId(
+          `SELECT se.id FROM status_events se JOIN applications a ON a.id = se.application_id
+           WHERE a.user_id = $1 ORDER BY se.id LIMIT 1`,
+          targetId,
+        );
+        return async () =>
+          (await pool.query("DELETE FROM status_events WHERE id = $1", [id])).rowCount;
+      },
+      after: { ok: true, value: 0 }, // already gone: the reset deleted it
+    },
+    {
+      name: "resumes: DELETE of the user's resume",
+      table: "resumes",
+      count: "resumes",
+      prepare: async (targetId) => {
+        const id = await oneId("SELECT id FROM resumes WHERE user_id = $1", targetId);
+        return async () => (await pool.query("DELETE FROM resumes WHERE id = $1", [id])).rowCount;
+      },
+      after: { ok: true, value: 0 },
+    },
+    {
+      name: "resumes: saveResumeAnalysis on the user's resume (the app's real resume write)",
+      table: "resumes",
+      count: "resumes",
+      prepare: async (targetId) => {
+        const id = await oneId("SELECT id FROM resumes WHERE user_id = $1", targetId);
+        return () => saveResumeAnalysis(id, { suggestedTitles: ["Engineer"], summary: "late" });
+      },
+      after: { ok: true, value: undefined }, // updates 0 rows: the resume is gone
+    },
+    {
+      name: "search_preferences: DELETE of the user's preferences",
+      table: "search_preferences",
+      count: "searchPreferences",
+      prepare: async (targetId) => async () =>
+        (await pool.query("DELETE FROM search_preferences WHERE user_id = $1", [targetId]))
+          .rowCount,
+      after: { ok: true, value: 0 },
+    },
+    {
+      name: "search_preferences: upsertSearchPreferences for the user (the app's real preferences save)",
+      table: "search_preferences",
+      count: "searchPreferences",
+      prepare: async (targetId) => () =>
+        upsertSearchPreferences({
+          userId: targetId,
+          titleInclude: ["Late"],
+          nearLocations: [],
+          remoteOk: false,
+          dataSources: [],
+        }),
+      // The row it would update is gone, so it tries to insert a fresh one
+      // and that fails its foreign-key check: the user is gone too.
+      after: { ok: false, code: "23503" },
+    },
+    {
+      name: "sessions: deleteSession (logout) of one of the user's sessions",
+      table: "sessions",
+      count: "sessions",
+      prepare: async (targetId) => {
+        const session = await pool.query<{ token_hash: string }>(
+          "SELECT token_hash FROM sessions WHERE user_id = $1 ORDER BY token_hash LIMIT 1",
+          [targetId],
+        );
+        return () => deleteSession(session.rows[0].token_hash);
+      },
+      after: { ok: true, value: false },
+    },
+    {
+      name: "google_oauth_tokens: deleteGoogleOAuthToken (Google disconnect) for the user",
+      table: "google_oauth_tokens",
+      count: "googleOAuthTokens",
+      prepare: async (targetId) => () => deleteGoogleOAuthToken(targetId),
+      after: { ok: true, value: false },
+    },
+  ];
+
+  it.each(lockCases)("a concurrent $name waits until the reset commits", async (c) => {
+    const targetId = await seedUser(TARGET, 1);
+    const bystanderId = await seedUser(BYSTANDER, 1);
+    const bystanderBefore = await snapshotUser(bystanderId);
+    const seeded = (await snapshotUser(targetId))[c.table].length;
+    expect(seeded, `target has ${c.table} rows to begin with`).toBeGreaterThan(0);
+    const write = await c.prepare(targetId);
+
+    let concurrent: Awaited<ReturnType<typeof startConcurrent>> | undefined;
+    const result = await resetUser(pool, TARGET, {
+      confirm: true,
+      afterCountForTest: async () => {
+        concurrent = await startConcurrent(write);
+        expect(concurrent.verdict, `${c.table} row lock must make the write wait`).toBe("blocked");
+      },
+    });
+
+    // The printed count is every row the user had, and the late write
+    // removed none of them, so the reset's delete removed exactly that many.
+    expect(result.counts[c.count]).toBe(seeded);
+    expect(await concurrent?.outcome).toEqual(c.after);
+    expect((await snapshotUser(targetId))[c.table]).toEqual([]);
+    expect(await snapshotUser(bystanderId)).toEqual(bystanderBefore);
+  });
+});
+
+describe("isEntryPoint", () => {
+  const self = fileURLToPath(new URL("../scripts/reset-user.ts", import.meta.url));
+
+  it("trusts import.meta.main whenever Node sets it, whatever argv[1] says", () => {
+    expect(isEntryPoint(true, "/no/such/reset-user", self)).toBe(true);
+    expect(isEntryPoint(true, join(API_DIR, "scripts/reset-user.js"), self)).toBe(true);
+    expect(isEntryPoint(false, self, self)).toBe(false);
+  });
+
+  it("without import.meta.main (older Node, and vitest): compares real paths", () => {
+    expect(isEntryPoint(undefined, self, self)).toBe(true);
+    expect(isEntryPoint(undefined, TSX, self)).toBe(false);
+    expect(isEntryPoint(undefined, undefined, self)).toBe(false);
+    const dir = mkdtempSync(join(tmpdir(), "reset-user-entry-"));
+    try {
+      symlinkSync(self, join(dir, "linked.ts"));
+      expect(isEntryPoint(undefined, join(dir, "linked.ts"), self)).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("without import.meta.main, refuses loudly instead of guessing when argv[1] is not a file", () => {
+    for (const spelling of ["scripts/reset-user", "scripts/reset-user.js"]) {
+      expect(() => isEntryPoint(undefined, join(API_DIR, spelling), self)).toThrow(ResetUserError);
+      expect(() => isEntryPoint(undefined, join(API_DIR, spelling), self)).toThrow(
+        /Could not tell whether reset-user is being run as a script.*Nothing was changed/s,
+      );
+    }
+  });
+});
+
+describe("reset-user CLI invoked by any spelling tsx runs as this script", () => {
+  it("behaves exactly as via the real path, for a dry run and for --confirm (symlinks, no extension, .js extension)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "reset-user-symlink-"));
+    try {
+      const realScript = join(API_DIR, SCRIPT);
+      symlinkSync(realScript, join(dir, "linked-file.ts"));
+      symlinkSync(join(API_DIR, "scripts"), join(dir, "linked-dir"));
+      const variants = {
+        realPath: SCRIPT,
+        symlinkedFile: join(dir, "linked-file.ts"),
+        symlinkedDirectory: join(dir, "linked-dir", "reset-user.ts"),
+        // Neither of these names an existing file: only tsx's resolver
+        // maps them to reset-user.ts. Both used to exit 0 having done
+        // nothing at all.
+        noExtension: "scripts/reset-user",
+        jsExtension: "scripts/reset-user.js",
+      };
+
+      const outputs: Record<string, unknown> = {};
+      for (const [name, script] of Object.entries(variants)) {
+        await truncateTestTables(pool, [...TABLES]);
+        const targetId = await seedUser(TARGET, 2);
+        const before = await snapshotAll();
+        const normalize = (s: string) => s.replaceAll(targetId, "<id>");
+
+        const dry = runCli([TARGET], script);
+        expect(dry.stdout, `${name} dry run`).toContain("DRY RUN: nothing was changed.");
+        expect(await snapshotAll(), `${name} dry run changed nothing`).toEqual(before);
+
+        const confirm = runCli([TARGET, "--confirm"], script);
+        expect(confirm.stdout, `${name} --confirm`).toContain(`DELETED user ${TARGET}`);
+        const after = await snapshotUser(targetId);
+        for (const table of TABLES) {
+          expect(after[table], `${name}: target ${table} after --confirm`).toEqual([]);
+        }
+
+        outputs[name] = {
+          dry: { status: dry.status, stdout: normalize(dry.stdout), stderr: dry.stderr },
+          confirm: {
+            status: confirm.status,
+            stdout: normalize(confirm.stdout),
+            stderr: confirm.stderr,
+          },
+        };
+      }
+      for (const name of Object.keys(variants)) {
+        expect(outputs[name], `${name} output`).toEqual(outputs.realPath);
+      }
+      expect(outputs.realPath).toMatchObject({
+        dry: { status: 0, stderr: "" },
+        confirm: { status: 0, stderr: "" },
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

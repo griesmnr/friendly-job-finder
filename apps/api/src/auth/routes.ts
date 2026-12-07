@@ -121,7 +121,7 @@ function resolveSignInConfig(): GoogleOAuthConfig {
 
 /**
  * Ticket 8749d39: does this request carry a session cookie for a user who
- * is actually, currently signed in?
+ * is actually, currently signed in? Returns that user, or null.
  *
  * Deliberately NOT `requireSession` (./session.ts) -- that hook answers a
  * missing/invalid session with a 401 and stops the request, which is
@@ -131,13 +131,78 @@ function resolveSignInConfig(): GoogleOAuthConfig {
  * cookie present, hashed, matched against a live, unexpired `sessions` row
  * -- just without the "else 401" behaviour bolted on.
  */
-async function hasValidSession(request: FastifyRequest): Promise<boolean> {
+async function findValidSessionUser(
+  request: FastifyRequest,
+): Promise<Awaited<ReturnType<typeof findSessionUser>>> {
   const token = request.cookies[SESSION_COOKIE_NAME];
   if (token === undefined || token === "") {
-    return false;
+    return null;
   }
-  const user = await findSessionUser(hashToken(token));
-  return user !== null;
+  return findSessionUser(hashToken(token));
+}
+
+/**
+ * Ticket 3d76870: how GET /auth/google admitted this sign-in attempt, carried
+ * through Google's redirect round trip to the callback.
+ *
+ *  * "gated" -- the resume gate (95e99a7) was ENFORCED for this attempt: a
+ *    resume correlation cookie matching a pending upload was required and
+ *    checked moments before the redirect to Google. That happens when there
+ *    is no valid session, OR when there is one but its user has zero linked
+ *    resumes (a pre-95e99a7 legacy account, or one whose link missed on an
+ *    earlier attempt -- such a user is 403'd by requireResume everywhere,
+ *    so re-uploading on the splash page is their only way back in). A
+ *    resume cookie that is still present at the callback is this attempt's
+ *    own upload and is honoured -- linked, and allowed to justify creating a
+ *    new account -- however many resumes the account already has from
+ *    earlier sessions. This is the ordinary "session expired / signed out,
+ *    re-upload to sign back in" path, the brand-new-visitor path, and the
+ *    signed-in-but-resume-less recovery path.
+ *
+ *  * "session" -- a valid session already existed AND its user already has
+ *    at least one resume, so the gate was BYPASSED (8749d39's
+ *    reconnect/re-grant path) and no upload was asked for. Any resume cookie
+ *    that happens to be in the browser was never validated as belonging to
+ *    this attempt -- typically a leftover from some unrelated, abandoned
+ *    upload -- and the callback ignores it entirely: it neither links it nor
+ *    lets it justify creating an account. That holds even when a different
+ *    Google account picked on the consent screen has zero resumes: the
+ *    callback's signal is "was the gate enforced for THIS attempt", decided
+ *    once here, never re-inferred from whichever account Google returns.
+ *
+ * Why the OAuth `state` value and not a separate cookie: state already is
+ * the per-attempt record. It is set HttpOnly by this server alongside the
+ * PKCE verifier, has the same TTL, is cleared at the callback, and is
+ * compared in constant time against Google's echo -- so the mode cannot be
+ * altered without failing the CSRF check, and it cannot go missing
+ * independently of the attempt it describes (a separate cookie could, and
+ * would then need a guessed default). Revealing to Google which of two
+ * entry paths was taken discloses nothing of value.
+ */
+type SignInMode = "gated" | "session";
+
+/**
+ * "." is not in the base64url alphabet createStateValue draws from, so the
+ * split below is unambiguous.
+ */
+const STATE_MODE_SEPARATOR = ".";
+
+function encodeState(random: string, mode: SignInMode): string {
+  return `${random}${STATE_MODE_SEPARATOR}${mode}`;
+}
+
+/**
+ * Reads the mode back out of a state value. Returns null for anything that
+ * does not end in exactly one recognised mode -- the callback treats that as
+ * an unusable attempt rather than guessing which path it came from.
+ */
+function readStateMode(state: string): SignInMode | null {
+  const at = state.lastIndexOf(STATE_MODE_SEPARATOR);
+  if (at <= 0) {
+    return null;
+  }
+  const mode = state.slice(at + 1);
+  return mode === "gated" || mode === "session" ? mode : null;
 }
 
 /**
@@ -210,10 +275,11 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
    * would always fail the resume check and bounce in a loop (see that
    * ticket for the concrete failure). A valid session cookie is checked
    * FIRST, before the resume cookie is even looked at, and short-circuits
-   * straight to Google if present -- no resume-cookie requirement at all
-   * for this case. A missing/invalid/expired session cookie falls straight
-   * through to the unchanged resume-gate logic below, exactly as before
-   * this ticket.
+   * straight to Google if present AND its user already has a linked resume
+   * -- no resume-cookie requirement at all for this case. A
+   * missing/invalid/expired session cookie, or a valid one whose user has
+   * zero resumes (ticket 3d76870), falls through to the unchanged
+   * resume-gate logic below.
    */
   app.get(GOOGLE_SIGN_IN_PATH, async (request, reply) => {
     let config: GoogleOAuthConfig;
@@ -226,8 +292,14 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
       throw err;
     }
 
-    const alreadySignedIn = await hasValidSession(request);
-    if (!alreadySignedIn) {
+    // Ticket 3d76870: the bypass is for signed-in users who already HAVE a
+    // resume (the reconnect/re-grant case it exists for). A signed-in user
+    // with zero resumes is gated exactly like a new visitor: their only way
+    // past requireResume is to upload on the splash page and sign in again,
+    // and that upload must be validated here and linked at the callback.
+    const sessionUser = await findValidSessionUser(request);
+    const requiresGate = sessionUser === null || !(await userHasResume(sessionUser.id));
+    if (requiresGate) {
       const resumeToken = request.cookies[RESUME_TOKEN_COOKIE_NAME];
       if (resumeToken === undefined || resumeToken === "") {
         request.log.warn("sign-in was requested with no resume correlation cookie");
@@ -246,7 +318,10 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
       }
     }
 
-    const state = createStateValue();
+    // Ticket 3d76870: record WHETHER the gate above ran for this attempt, so
+    // the callback can tell a resume cookie this gate just validated from a
+    // leftover one it never looked at. See SignInMode.
+    const state = encodeState(createStateValue(), requiresGate ? "gated" : "session");
     const pkce = createPkcePair();
     const cookieOptions = oauthTransactionCookieOptions();
 
@@ -342,10 +417,40 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
       // loading the resulting callback URL, logging the victim into the
       // ATTACKER's account -- after which anything the victim does in
       // "their" account is visible to the attacker. Compared in constant
-      // time; both sides are fixed-length base64url, so the length
-      // comparison inside secretEquals leaks nothing useful.
+      // time. Lengths are NOT fixed: each value is a fixed-length base64url
+      // random part plus a ".gated" or ".session" suffix (ticket 3d76870),
+      // so secretEquals' up-front length check can reveal only which of
+      // those two suffixes the expected state carries -- one bit the
+      // attacker can already read off the authorization URL -- and nothing
+      // about the random part, which is what the check actually protects.
       request.log.warn("Google callback state did not match the sign-in attempt cookie");
       return fail("sign_in_expired");
+    }
+
+    // Ticket 3d76870: was the resume gate enforced for THIS attempt? Read
+    // from the cookie copy, which after the check above is identical to the
+    // presented one. A state with no recognisable mode can only be an
+    // attempt started by a build that predates this field (at most
+    // OAUTH_TRANSACTION_TTL_MS ago) -- refused as expired, before any
+    // outbound call, rather than guessed at: guessing "gated" would
+    // reintroduce the leftover-cookie bug, guessing "session" would silently
+    // drop a legitimate upload.
+    const signInMode = readStateMode(expectedState);
+    if (signInMode === null) {
+      request.log.warn("Google callback state carried no recognisable sign-in mode");
+      return fail("sign_in_expired");
+    }
+    // The resume cookie, ONLY if this attempt's gate actually validated it.
+    // On the "session" path it is treated exactly as if it were absent.
+    const rawResumeToken = request.cookies[RESUME_TOKEN_COOKIE_NAME];
+    const attemptResumeToken =
+      signInMode === "gated" && rawResumeToken !== undefined && rawResumeToken !== ""
+        ? rawResumeToken
+        : null;
+    if (signInMode === "session" && rawResumeToken !== undefined && rawResumeToken !== "") {
+      request.log.info(
+        "ignoring a resume correlation cookie on an already-signed-in sign-in attempt -- the resume gate was not enforced for it, so it is not this attempt's upload",
+      );
     }
 
     const code = request.query.code;
@@ -470,12 +575,18 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
       // Anything else (no account, no resume) is refused here exactly like
       // a genuinely new, no-resume visitor already is, rather than handed a
       // new account.
+      //
+      // Ticket 3d76870: "a resume" here means THIS attempt's resume
+      // (attemptResumeToken), never a leftover cookie on the "session"
+      // path. Otherwise the wrong-account misclick above, landing on a
+      // brand-new address while some unrelated abandoned upload's cookie
+      // sits in the browser, would mint an account for that address on the
+      // strength of an upload nobody made for it.
       const existingUser = await findUserByEmail(identity.email);
       if (existingUser === null) {
-        const resumeToken = request.cookies[RESUME_TOKEN_COOKIE_NAME];
         const pendingResume =
-          resumeToken !== undefined && resumeToken !== ""
-            ? await findPendingResumeByCorrelationTokenHash(hashToken(resumeToken))
+          attemptResumeToken !== null
+            ? await findPendingResumeByCorrelationTokenHash(hashToken(attemptResumeToken))
             : null;
         if (pendingResume === null) {
           request.log.warn(
@@ -516,9 +627,19 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
       // regardless of how a resume did or didn't get linked here, and will
       // catch it. The miss is still logged, since it should be rare given
       // GET /auth/google's own check moments earlier.
-      const resumeToken = request.cookies[RESUME_TOKEN_COOKIE_NAME];
-      if (resumeToken !== undefined && resumeToken !== "") {
-        const linkedResumeId = await linkPendingResumeToUser(hashToken(resumeToken), user.id);
+      //
+      // Ticket 3d76870: only on the "gated" path (see SignInMode). There,
+      // the cookie is linked regardless of how many resumes the account
+      // already has -- a returning user whose session lapsed had to upload
+      // again to get past the gate, and that upload is theirs. On the
+      // "session" path the gate never ran, so attemptResumeToken is null and
+      // any resume cookie in the browser is left alone: not linked, and not
+      // cleared either, since it was never this attempt's to consume.
+      if (attemptResumeToken !== null) {
+        const linkedResumeId = await linkPendingResumeToUser(
+          hashToken(attemptResumeToken),
+          user.id,
+        );
         if (linkedResumeId === null) {
           request.log.warn(
             { userId: user.id },
@@ -536,7 +657,7 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
         // Consumed either way: a resume cookie has no further use once this
         // sign-in attempt has resolved one way or the other.
         reply.clearCookie(RESUME_TOKEN_COOKIE_NAME, { path: "/" });
-      } else {
+      } else if (signInMode === "gated") {
         request.log.warn(
           { userId: user.id },
           "signed in with no resume correlation cookie present at callback time",
