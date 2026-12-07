@@ -1,10 +1,13 @@
-import type {
-  ApplicationResponse,
-  ApplicationStatusEventResponse,
-  ListApplicationsResponse,
+import {
+  APPLICATION_STATUSES,
+  type ApplicationResponse,
+  type ApplicationStatusEventResponse,
+  type ListApplicationsResponse,
 } from "@friendly-job-finder/shared";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { STATUS_ROW_ACCENT_CLASS } from "@/components/dashboard/statusVisuals";
 import DashboardPage from "./DashboardPage.tsx";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -470,6 +473,99 @@ describe("DashboardPage", () => {
 
     expect(screen.getByText("withdrawn")).toBeInTheDocument();
     expect(screen.queryByText("No status yet")).not.toBeInTheDocument();
+  });
+
+  describe("row accent (ticket ce4e2a0)", () => {
+    it("gives every status its own left-border + background tint accent, not just backlog", async () => {
+      const body: ListApplicationsResponse = {
+        applications: APPLICATION_STATUSES.map((status, index) =>
+          makeApplication({
+            id: `app-${index}`,
+            company: `Company ${index}`,
+            role: "Engineer",
+            currentStatus: status,
+          }),
+        ),
+        pagination: { limit: 20, offset: 0, total: APPLICATION_STATUSES.length },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(APPLICATION_STATUSES.length);
+      });
+
+      const rows = screen.getAllByTestId("application-row");
+      const accentsSeen = new Set<string>();
+      for (const status of APPLICATION_STATUSES) {
+        const row = rows.find((candidate) => candidate.getAttribute("data-status") === status);
+        expect(row, status).toBeDefined();
+
+        // STATUS_ROW_ACCENT_CLASS[status] is itself "border-l-[#rrggbb]
+        // bg-[#rrggbb]/5" -- both halves must actually be present on the
+        // rendered row, in that status's own color, not backlog's.
+        const [borderClass, bgClass] = STATUS_ROW_ACCENT_CLASS[status].split(" ");
+        expect(row?.className, status).toContain(borderClass);
+        expect(row?.className, status).toContain(bgClass);
+        accentsSeen.add(STATUS_ROW_ACCENT_CLASS[status]);
+      }
+
+      // Every one of the 9 statuses (including not_interested, ticket
+      // f1c6cc0's addition) got a genuinely distinct accent -- not all
+      // nine collapsing onto backlog's #caa569.
+      expect(accentsSeen.size).toBe(APPLICATION_STATUSES.length);
+    });
+
+    it("falls back to border-l-transparent, with no color tint, for a null status", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: null }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-row")).toBeInTheDocument();
+      });
+
+      const row = screen.getByTestId("application-row");
+      expect(row.className).toContain("border-l-transparent");
+      expect(row.className).not.toMatch(/border-l-\[#/);
+      expect(row.className).not.toMatch(/bg-\[#/);
+    });
+
+    it("falls back to border-l-transparent, with no color tint, for a status this build doesn't recognize", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "FutureCo",
+            role: "Engineer",
+            // Same forward-compat scenario as the existing "shows the raw
+            // status..." test above -- a status a newer apps/api might
+            // return before this build's maps know about it.
+            currentStatus: "withdrawn" as unknown as ApplicationResponse["currentStatus"],
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-row")).toBeInTheDocument();
+      });
+
+      const row = screen.getByTestId("application-row");
+      expect(row.className).toContain("border-l-transparent");
+      expect(row.className).not.toMatch(/border-l-\[#/);
+      expect(row.className).not.toMatch(/bg-\[#/);
+    });
   });
 
   describe("status summary", () => {
