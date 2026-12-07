@@ -8,18 +8,22 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   EXPECTED_CASCADE_FOREIGN_KEYS,
   ResetUserError,
+  type UserDataCounts,
+  isEntryPoint,
   parseResetUserArgs,
   resetUser,
 } from "../scripts/reset-user.js";
 import { closePool, getPool } from "../src/db/client.js";
-import { readPostgresConfig } from "../src/db/config.js";
 import {
   addStatusEvent,
   createAnonymousResumeUpload,
   createApplication,
   createSession,
   createUser,
+  deleteGoogleOAuthToken,
+  deleteSession,
   linkResumeToUser,
+  saveResumeAnalysis,
   upsertSearchPreferences,
 } from "../src/db/queries.js";
 import { assertDisposableTestDatabase, truncateTestTables } from "./helpers/test-db-guard.js";
@@ -421,58 +425,66 @@ describe("resetUser safety checks", () => {
   });
 });
 
+type Outcome<T> = { ok: true; value: T } | { ok: false; code: string };
+
 /**
- * Starts `sql` on its own connection (a separate transaction from the
- * reset's) and reports whether it is stuck waiting on a lock: polls
- * pg_stat_activity until that backend shows wait_event_type 'Lock'
- * ("blocked") or the statement finishes first ("not blocked"). The
- * statement's own outcome is returned so the test can await it later.
+ * Starts `run` (normally one of the app's own query functions from
+ * src/db/queries.ts, which run on the shared pool, i.e. on a different
+ * connection and transaction from the reset's) and reports whether it gets
+ * stuck waiting on a row lock: polls pg_stat_activity until some backend in
+ * this database shows wait_event_type 'Lock' ("blocked") or `run` finishes
+ * first ("not blocked"). `run`'s own outcome is returned so the test can
+ * await it after the reset commits.
+ *
+ * "Some backend in this database" is unambiguous here: vitest runs test
+ * files one at a time (vitest.config.ts, fileParallelism: false), the
+ * reset itself is idle inside afterCountForTest rather than waiting, and
+ * the check below confirms nothing was already waiting before `run` began.
  */
-async function startConcurrent(
-  sql: string,
-  params: unknown[],
-): Promise<{
+async function startConcurrent<T>(run: () => Promise<T>): Promise<{
   verdict: "blocked" | "not blocked";
-  outcome: Promise<{ ok: true; rowCount: number | null } | { ok: false; code: string }>;
-  close: () => Promise<void>;
+  outcome: Promise<Outcome<T>>;
 }> {
-  const other = new pg.Client(readPostgresConfig());
-  await other.connect();
-  const pid = (await other.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+  const waitingOnLock = async () =>
+    (
+      await pool.query(
+        `SELECT 1 FROM pg_stat_activity
+         WHERE datname = current_database() AND wait_event_type = 'Lock'
+           AND pid <> pg_backend_pid()`,
+      )
+    ).rows.length > 0;
+  if (await waitingOnLock()) throw new Error("a backend was already waiting on a lock");
+
   let settled = false;
-  const outcome = other.query(sql, params).then(
-    (r) => ({ ok: true as const, rowCount: r.rowCount }),
+  const outcome: Promise<Outcome<T>> = run().then(
+    (value) => ({ ok: true as const, value }),
     (e: { code?: string }) => ({ ok: false as const, code: e.code ?? String(e) }),
   );
   outcome.finally(() => {
     settled = true;
   });
   const deadline = Date.now() + 10_000;
-  let verdict: "blocked" | "not blocked" | undefined;
-  while (verdict === undefined) {
-    if (settled) {
-      verdict = "not blocked";
-      break;
-    }
-    const waiting = await pool.query(
-      "SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND wait_event_type = 'Lock'",
-      [pid],
-    );
-    if (waiting.rows.length > 0) verdict = "blocked";
-    else if (Date.now() > deadline)
-      throw new Error("concurrent statement neither blocked nor finished");
-    else await new Promise((r) => setTimeout(r, 25));
+  for (;;) {
+    if (settled) return { verdict: "not blocked", outcome };
+    if (await waitingOnLock()) return { verdict: "blocked", outcome };
+    if (Date.now() > deadline) throw new Error("concurrent operation neither blocked nor finished");
+    await new Promise((r) => setTimeout(r, 25));
   }
-  return { verdict, outcome, close: () => other.end() };
+}
+
+async function oneId(sql: string, userId: string): Promise<string> {
+  const result = await pool.query<{ id: string }>(sql, [userId]);
+  expect(result.rows, sql).toHaveLength(1);
+  return result.rows[0].id;
 }
 
 describe("resetUser --confirm under concurrent writes: printed counts are exactly what was deleted", () => {
-  it("a concurrent status_events insert for one of the user's EXISTING applications waits until the reset commits", async () => {
+  it("a concurrent status_events insert (addStatusEvent) for one of the user's EXISTING applications waits until the reset commits", async () => {
     const targetId = await seedUser(TARGET, 3);
     const bystanderId = await seedUser(BYSTANDER, 2);
-    const app = await pool.query<{ id: string }>(
-      "SELECT id FROM applications WHERE user_id = $1 LIMIT 1",
-      [targetId],
+    const appId = await oneId(
+      "SELECT id FROM applications WHERE user_id = $1 ORDER BY id LIMIT 1",
+      targetId,
     );
 
     let concurrent: Awaited<ReturnType<typeof startConcurrent>> | undefined;
@@ -482,61 +494,186 @@ describe("resetUser --confirm under concurrent writes: printed counts are exactl
         // The reset has counted 6 status_events and not yet deleted. Before
         // the applications rows were locked too, this insert went straight
         // through here, the cascade then deleted 7 rows, and 6 was printed.
-        concurrent = await startConcurrent(
-          `INSERT INTO status_events (application_id, status, source)
-           VALUES ($1, 'offer', 'manual')`,
-          [app.rows[0].id],
+        concurrent = await startConcurrent(() =>
+          addStatusEvent({ applicationId: appId, status: "offer", source: "manual" }),
         );
         expect(concurrent.verdict).toBe("blocked");
       },
     });
-    try {
-      expect(result.counts.statusEvents).toBe(6);
-      expect(result.counts.applications).toBe(3);
-      // Released by the reset's COMMIT, the insert finds its application
-      // gone and fails its foreign-key check, so nothing slipped past.
-      expect(await concurrent?.outcome).toEqual({ ok: false, code: "23503" });
-    } finally {
-      await concurrent?.close();
-    }
+    expect(result.counts.statusEvents).toBe(6);
+    expect(result.counts.applications).toBe(3);
+    // Released by the reset's COMMIT, the insert finds its application
+    // gone and fails its foreign-key check, so nothing slipped past.
+    expect(await concurrent?.outcome).toEqual({ ok: false, code: "23503" });
     const left = await pool.query<{ n: number }>("SELECT count(*)::int AS n FROM status_events");
     expect(left.rows[0].n).toBe(4); // the bystander's 2 applications x 2 events, nothing else
     expect((await snapshotUser(bystanderId)).status_events).toHaveLength(4);
   });
 
-  it("a concurrent logout (DELETE of one of the user's sessions) waits until the reset commits", async () => {
+  // One case per row lock lockUserData takes on the user's child tables
+  // (the applications lock is covered by the insert test above). Each is a
+  // write to one of the user's EXISTING rows in that table, started while
+  // the reset holds its locks and has printed-to-be counts in hand. Without
+  // that table's lock, nothing else the reset holds stops it: deleting or
+  // updating a child row takes no lock on its parent. A delete getting
+  // through would remove a row the reset already counted, so the printed
+  // count would be one more than the cascade actually deleted.
+  //
+  // Where the app has a real query for the write, that is what runs. The
+  // app never deletes a status event, a resume or a search_preferences row,
+  // so for those the delete is plain SQL; the row-lock conflict it hits is
+  // the same one any future delete path would hit.
+  const lockCases: {
+    name: string;
+    table: (typeof TABLES)[number];
+    count: keyof UserDataCounts;
+    /** Looks up what to touch (before the reset starts), returns the write. */
+    prepare: (targetId: string) => Promise<() => Promise<unknown>>;
+    /** What the write does once the reset has committed. */
+    after: Outcome<unknown>;
+  }[] = [
+    {
+      name: "status_events: DELETE of one of the user's status events",
+      table: "status_events",
+      count: "statusEvents",
+      prepare: async (targetId) => {
+        const id = await oneId(
+          `SELECT se.id FROM status_events se JOIN applications a ON a.id = se.application_id
+           WHERE a.user_id = $1 ORDER BY se.id LIMIT 1`,
+          targetId,
+        );
+        return async () =>
+          (await pool.query("DELETE FROM status_events WHERE id = $1", [id])).rowCount;
+      },
+      after: { ok: true, value: 0 }, // already gone: the reset deleted it
+    },
+    {
+      name: "resumes: DELETE of the user's resume",
+      table: "resumes",
+      count: "resumes",
+      prepare: async (targetId) => {
+        const id = await oneId("SELECT id FROM resumes WHERE user_id = $1", targetId);
+        return async () => (await pool.query("DELETE FROM resumes WHERE id = $1", [id])).rowCount;
+      },
+      after: { ok: true, value: 0 },
+    },
+    {
+      name: "resumes: saveResumeAnalysis on the user's resume (the app's real resume write)",
+      table: "resumes",
+      count: "resumes",
+      prepare: async (targetId) => {
+        const id = await oneId("SELECT id FROM resumes WHERE user_id = $1", targetId);
+        return () => saveResumeAnalysis(id, { suggestedTitles: ["Engineer"], summary: "late" });
+      },
+      after: { ok: true, value: undefined }, // updates 0 rows: the resume is gone
+    },
+    {
+      name: "search_preferences: DELETE of the user's preferences",
+      table: "search_preferences",
+      count: "searchPreferences",
+      prepare: async (targetId) => async () =>
+        (await pool.query("DELETE FROM search_preferences WHERE user_id = $1", [targetId]))
+          .rowCount,
+      after: { ok: true, value: 0 },
+    },
+    {
+      name: "search_preferences: upsertSearchPreferences for the user (the app's real preferences save)",
+      table: "search_preferences",
+      count: "searchPreferences",
+      prepare: async (targetId) => () =>
+        upsertSearchPreferences({
+          userId: targetId,
+          titleInclude: ["Late"],
+          nearLocations: [],
+          remoteOk: false,
+          dataSources: [],
+        }),
+      // The row it would update is gone, so it tries to insert a fresh one
+      // and that fails its foreign-key check: the user is gone too.
+      after: { ok: false, code: "23503" },
+    },
+    {
+      name: "sessions: deleteSession (logout) of one of the user's sessions",
+      table: "sessions",
+      count: "sessions",
+      prepare: async (targetId) => {
+        const session = await pool.query<{ token_hash: string }>(
+          "SELECT token_hash FROM sessions WHERE user_id = $1 ORDER BY token_hash LIMIT 1",
+          [targetId],
+        );
+        return () => deleteSession(session.rows[0].token_hash);
+      },
+      after: { ok: true, value: false },
+    },
+    {
+      name: "google_oauth_tokens: deleteGoogleOAuthToken (Google disconnect) for the user",
+      table: "google_oauth_tokens",
+      count: "googleOAuthTokens",
+      prepare: async (targetId) => () => deleteGoogleOAuthToken(targetId),
+      after: { ok: true, value: false },
+    },
+  ];
+
+  it.each(lockCases)("a concurrent $name waits until the reset commits", async (c) => {
     const targetId = await seedUser(TARGET, 1);
-    const session = await pool.query<{ token_hash: string }>(
-      "SELECT token_hash FROM sessions WHERE user_id = $1 LIMIT 1",
-      [targetId],
-    );
+    const bystanderId = await seedUser(BYSTANDER, 1);
+    const bystanderBefore = await snapshotUser(bystanderId);
+    const seeded = (await snapshotUser(targetId))[c.table].length;
+    expect(seeded, `target has ${c.table} rows to begin with`).toBeGreaterThan(0);
+    const write = await c.prepare(targetId);
 
     let concurrent: Awaited<ReturnType<typeof startConcurrent>> | undefined;
     const result = await resetUser(pool, TARGET, {
       confirm: true,
       afterCountForTest: async () => {
-        // Deleting a child row takes no lock on the users row, so with only
-        // that row locked this logout went through here and the reset
-        // printed 2 sessions deleted when the cascade removed only 1.
-        concurrent = await startConcurrent("DELETE FROM sessions WHERE token_hash = $1", [
-          session.rows[0].token_hash,
-        ]);
-        expect(concurrent.verdict).toBe("blocked");
+        concurrent = await startConcurrent(write);
+        expect(concurrent.verdict, `${c.table} row lock must make the write wait`).toBe("blocked");
       },
     });
+
+    // The printed count is every row the user had, and the late write
+    // removed none of them, so the reset's delete removed exactly that many.
+    expect(result.counts[c.count]).toBe(seeded);
+    expect(await concurrent?.outcome).toEqual(c.after);
+    expect((await snapshotUser(targetId))[c.table]).toEqual([]);
+    expect(await snapshotUser(bystanderId)).toEqual(bystanderBefore);
+  });
+});
+
+describe("isEntryPoint", () => {
+  const self = fileURLToPath(new URL("../scripts/reset-user.ts", import.meta.url));
+
+  it("trusts import.meta.main whenever Node sets it, whatever argv[1] says", () => {
+    expect(isEntryPoint(true, "/no/such/reset-user", self)).toBe(true);
+    expect(isEntryPoint(true, join(API_DIR, "scripts/reset-user.js"), self)).toBe(true);
+    expect(isEntryPoint(false, self, self)).toBe(false);
+  });
+
+  it("without import.meta.main (older Node, and vitest): compares real paths", () => {
+    expect(isEntryPoint(undefined, self, self)).toBe(true);
+    expect(isEntryPoint(undefined, TSX, self)).toBe(false);
+    expect(isEntryPoint(undefined, undefined, self)).toBe(false);
+    const dir = mkdtempSync(join(tmpdir(), "reset-user-entry-"));
     try {
-      expect(result.counts.sessions).toBe(2);
-      // After the reset commits the row is already gone: the logout
-      // deletes nothing, so both sessions were removed by the reset.
-      expect(await concurrent?.outcome).toEqual({ ok: true, rowCount: 0 });
+      symlinkSync(self, join(dir, "linked.ts"));
+      expect(isEntryPoint(undefined, join(dir, "linked.ts"), self)).toBe(true);
     } finally {
-      await concurrent?.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("without import.meta.main, refuses loudly instead of guessing when argv[1] is not a file", () => {
+    for (const spelling of ["scripts/reset-user", "scripts/reset-user.js"]) {
+      expect(() => isEntryPoint(undefined, join(API_DIR, spelling), self)).toThrow(ResetUserError);
+      expect(() => isEntryPoint(undefined, join(API_DIR, spelling), self)).toThrow(
+        /Could not tell whether reset-user is being run as a script.*Nothing was changed/s,
+      );
     }
   });
 });
 
-describe("reset-user CLI invoked through a symlink", () => {
-  it("behaves exactly as via the real path, for a dry run and for --confirm (symlinked file and symlinked directory)", async () => {
+describe("reset-user CLI invoked by any spelling tsx runs as this script", () => {
+  it("behaves exactly as via the real path, for a dry run and for --confirm (symlinks, no extension, .js extension)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "reset-user-symlink-"));
     try {
       const realScript = join(API_DIR, SCRIPT);
@@ -546,6 +683,11 @@ describe("reset-user CLI invoked through a symlink", () => {
         realPath: SCRIPT,
         symlinkedFile: join(dir, "linked-file.ts"),
         symlinkedDirectory: join(dir, "linked-dir", "reset-user.ts"),
+        // Neither of these names an existing file: only tsx's resolver
+        // maps them to reset-user.ts. Both used to exit 0 having done
+        // nothing at all.
+        noExtension: "scripts/reset-user",
+        jsExtension: "scripts/reset-user.js",
       };
 
       const outputs: Record<string, unknown> = {};
@@ -575,9 +717,13 @@ describe("reset-user CLI invoked through a symlink", () => {
           },
         };
       }
-      expect(outputs.symlinkedFile).toEqual(outputs.realPath);
-      expect(outputs.symlinkedDirectory).toEqual(outputs.realPath);
-      expect((outputs.realPath as { confirm: { status: number } }).confirm.status).toBe(0);
+      for (const name of Object.keys(variants)) {
+        expect(outputs[name], `${name} output`).toEqual(outputs.realPath);
+      }
+      expect(outputs.realPath).toMatchObject({
+        dry: { status: 0, stderr: "" },
+        confirm: { status: 0, stderr: "" },
+      });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

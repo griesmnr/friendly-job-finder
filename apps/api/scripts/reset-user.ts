@@ -389,26 +389,60 @@ export function formatResult(result: ResetUserResult): string {
 }
 
 /**
- * True when this file is the program's entry point, not merely imported.
- * Both sides are resolved with realpath before comparing: import.meta.url
- * is this module's real path, while process.argv[1] is the path as typed,
- * which may go through a symlink (to the file or to a directory above it).
- * Comparing them unresolved made a symlinked invocation, --confirm
- * included, silently do nothing and exit 0.
+ * Decides whether this file is the program's entry point (run as the CLI)
+ * rather than merely imported (by the tests). Takes its inputs as
+ * parameters so the tests can exercise every branch; the real call passes
+ * import.meta.main, process.argv[1] and this module's own path.
+ *
+ * Primary answer: import.meta.main (Node >= 22.18 / 24.2). Node's own ESM
+ * loader sets it to true on exactly one module, the one it actually loaded
+ * as the entry point, AFTER every resolution step has run, tsx's included.
+ * So it is right for any spelling tsx accepts and runs as this file: the
+ * real path, a symlink to the file or to a directory above it, no extension
+ * (`tsx scripts/reset-user`) or the .js spelling of the .ts file
+ * (`tsx scripts/reset-user.js`). There is no list of spellings to keep up
+ * to date, because it never looks at the spelling at all.
+ *
+ * Comparing process.argv[1] with this file's path, which is what this did
+ * before, cannot work in general: argv[1] is the path as TYPED (made
+ * absolute), and for the last two spellings above it names no file at all,
+ * because only tsx's resolver knows they mean reset-user.ts. That made
+ * `--confirm` silently do nothing and exit 0.
+ *
+ * Fallback, only for a Node too old to set import.meta.main: realpath both
+ * sides. If argv[1] is an existing file it decides the answer (a different
+ * file, such as the vitest runner, means "imported"). If argv[1] names no
+ * existing file, the answer is unknowable without re-implementing tsx's
+ * resolver, so this THROWS rather than guessing, and the caller exits
+ * non-zero: a run that does nothing must never look like a success.
  */
-function isEntryPoint(): boolean {
-  const invoked = process.argv[1];
-  if (invoked === undefined) return false;
+export function isEntryPoint(
+  importMetaMain: unknown,
+  argv1: string | undefined,
+  modulePath: string,
+): boolean {
+  if (typeof importMetaMain === "boolean") return importMetaMain;
+  if (argv1 === undefined) return false;
+  let invoked: string;
   try {
-    return realpathSync(invoked) === realpathSync(fileURLToPath(import.meta.url));
+    invoked = realpathSync(argv1);
   } catch {
-    // argv[1] does not name an existing file, so it cannot be this one.
-    return false;
+    throw new ResetUserError(
+      `Could not tell whether reset-user is being run as a script: this Node (${process.version}) does not set import.meta.main, and ${JSON.stringify(argv1)} is not an existing file to compare with. Nothing was changed. Run it as \`tsx scripts/reset-user.ts <email> [--confirm]\` (the exact .ts path), or use Node >= 22.18.`,
+    );
   }
+  return invoked === realpathSync(modulePath);
 }
 
 // Runs the CLI only when executed directly, not when tests import this file.
-if (isEntryPoint()) {
+let runAsCli = false;
+try {
+  runAsCli = isEntryPoint(import.meta.main, process.argv[1], fileURLToPath(import.meta.url));
+} catch (err) {
+  console.error(err instanceof ResetUserError ? err.message : err);
+  process.exitCode = 1;
+}
+if (runAsCli) {
   try {
     const args = parseResetUserArgs(process.argv.slice(2));
     const result = await resetUser(getPool(), args.email, { confirm: args.confirm });
