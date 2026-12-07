@@ -99,16 +99,6 @@ export function buildDashboardUrl(env: NodeJS.ProcessEnv = process.env): string 
 }
 
 /**
- * Where a successful sign-in lands instead, for a user who has a resume
- * linked but has never saved a search_preferences row (ticket b2c6b89) --
- * see src/auth/routes.ts's callback for the findSearchPreferences(userId)
- * check that picks between this and buildDashboardUrl above.
- */
-export function buildPreferencesUrl(env: NodeJS.ProcessEnv = process.env): string {
-  return `${readWebAppBaseUrl(env)}/preferences`;
-}
-
-/**
  * Why a sign-in attempt did not finish. These exact strings are what
  * apps/web's splash page matches on to show a message (see
  * apps/web/src/pages/SplashPage.tsx), so they are a contract between the

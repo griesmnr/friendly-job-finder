@@ -710,18 +710,18 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
    * includes gmail.readonly is signed in but cannot do the one thing this
    * app is for.
    *
-   * `hasResume` and `preferencesConfigured` (ticket b2c6b89) exist so
-   * apps/web's SplashPage can run the exact same landing-page decision
-   * tree as the OAuth callback (see that route above) for a signed-in user
-   * who navigates to "/" directly instead of just finishing sign-in --
-   * both places have to agree, so both are driven off the same two
-   * queries. `hasResume` reuses userHasResume, the same check
-   * requireResume runs on every gated request (src/resumes/routes.ts).
-   * `preferencesConfigured` is `findSearchPreferences(userId) !== null`,
-   * NOT a check of that row's field contents -- see that query's own doc
-   * comment for why "never saved" and "saved all-empty" are deliberately
-   * different things at this layer, unlike at GET /preferences' route
-   * layer.
+   * `hasResume` (ticket b2c6b89) is read by apps/web's SplashPage to decide
+   * whether a signed-in user who navigates to "/" directly goes to the
+   * dashboard or sees the onboarding UI. It reuses userHasResume, the same
+   * check requireResume runs on every gated request (src/resumes/routes.ts).
+   *
+   * `preferencesConfigured` is still written by this endpoint as
+   * `findSearchPreferences(userId) !== null` (NOT a check of that row's
+   * field contents), but it is currently unused as of ticket 5c0fd31: the
+   * OAuth callback and SplashPage no longer make any decision on it, since
+   * both always land on the dashboard. It is kept for now rather than
+   * removed, pending a future cleanup ticket that checks all callers
+   * before removing it.
    */
   app.get("/auth/session", { preHandler: requireSession }, async (request) => {
     // Non-null assertion is sound: requireSession either set authUser or

@@ -17,10 +17,10 @@ import {
   linkResumeToUser,
   upsertSearchPreferences,
 } from "../src/db/queries.js";
-// Imported as a namespace too (alongside the named imports above), ONLY so
-// the test below can vi.spyOn findSearchPreferences specifically -- every
-// other test in this file uses the real function against the real test
-// database, same as always.
+// Imported as a namespace too (alongside the named imports above) because
+// one assertion calls queries.userHasResume directly (around line 1031).
+// Nothing here spies on or stubs it; all calls go to the real functions
+// against the real test database.
 import * as queries from "../src/db/queries.js";
 import type { AnthropicMessagesClient } from "../src/integrations/anthropic/client.js";
 import { GMAIL_READONLY_SCOPE, GOOGLE_AUTH_ENDPOINT } from "../src/integrations/google/config.js";
