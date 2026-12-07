@@ -41,14 +41,21 @@ export function isApplicationStatus(value: string): value is ApplicationStatus {
 }
 
 /**
- * Provenance of a status event: did a person log it by hand, or did it come
- * from parsing an email. Lives here rather than local to apps/api because it
- * is part of GET /applications's public response shape (see
- * ApplicationStatusEventResponse below) -- apps/web depends only on this
- * package, not on apps/api, so a type the web app needs to consume the API's
- * response has to live where apps/web can actually import it.
+ * Provenance of a status event: did a person log it by hand ("manual"), did
+ * it come from parsing an email ("email"), or did the app's own live job
+ * search find the posting and record it ("search" -- ticket 615f83c; always
+ * a "backlog" event, the first one on an application that search created).
+ * Lives here rather than local to apps/api because it is part of GET
+ * /applications's public response shape (see ApplicationStatusEventResponse
+ * below) -- apps/web depends only on this package, not on apps/api, so a
+ * type the web app needs to consume the API's response has to live where
+ * apps/web can actually import it.
+ *
+ * Mirrors the status_events.source CHECK constraint (see apps/api's
+ * add-search-to-status-events-source migration). Adding a value here does
+ * NOT widen that constraint -- it needs its own migration, as "search" did.
  */
-export type StatusEventSource = "manual" | "email";
+export type StatusEventSource = "manual" | "email" | "search";
 
 /**
  * The wire contract for GET /applications (apps/api/src/applications/routes.ts).
@@ -142,7 +149,16 @@ export function isDataSourceId(value: string): value is DataSourceId {
  * ticket, not implemented here).
  */
 export interface SearchPreferencesResponse {
-  /** Title phrases that qualify. ANY match passes. Empty means no restriction. */
+  /**
+   * Title phrases that qualify; a posting needs ANY one of them (whole-word,
+   * case-insensitive; apps/api/src/search/filter.ts). EMPTY MEANS LIVE
+   * SEARCH MATCHES NOTHING: no job source is even queried. It does NOT mean
+   * "no restriction" (unlike nearLocations below), because every match
+   * becomes a real backlog application, and "any title" would fill the
+   * tracker with every posting on every selected board. Live search is the
+   * only consumer of this field; preferences storage and the preferences
+   * page just save and show the list as given.
+   */
   titleInclude: string[];
   /** Place names that qualify. Empty means no restriction. */
   nearLocations: string[];

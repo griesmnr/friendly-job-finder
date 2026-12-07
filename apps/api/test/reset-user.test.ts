@@ -18,10 +18,12 @@ import {
   addStatusEvent,
   createAnonymousResumeUpload,
   createApplication,
+  createSearchRun,
   createSession,
   createUser,
   deleteGoogleOAuthToken,
   deleteSession,
+  finishSearchRun,
   linkResumeToUser,
   saveResumeAnalysis,
   upsertSearchPreferences,
@@ -56,6 +58,7 @@ const TABLES = [
   "status_events",
   "resumes",
   "search_preferences",
+  "search_runs",
   "sessions",
   "google_oauth_tokens",
 ] as const;
@@ -120,6 +123,7 @@ async function snapshotUser(userId: string): Promise<Record<string, string[]>> {
     resumes: "SELECT to_jsonb(t)::text AS row FROM resumes t WHERE user_id = $1 ORDER BY 1",
     search_preferences:
       "SELECT to_jsonb(t)::text AS row FROM search_preferences t WHERE user_id = $1 ORDER BY 1",
+    search_runs: "SELECT to_jsonb(t)::text AS row FROM search_runs t WHERE user_id = $1 ORDER BY 1",
     sessions: "SELECT to_jsonb(t)::text AS row FROM sessions t WHERE user_id = $1 ORDER BY 1",
     google_oauth_tokens:
       "SELECT to_jsonb(t)::text AS row FROM google_oauth_tokens t WHERE user_id = $1 ORDER BY 1",
@@ -140,8 +144,9 @@ function uniqueHash(prefix: string): string {
 
 /**
  * A fully populated user: `applicationCount` applications with two status
- * events each, a linked resume, search preferences, two active sessions and
- * a Google grant.
+ * events each, a linked resume, search preferences, two live-search runs
+ * (one finished, one still in flight), two active sessions and a Google
+ * grant.
  */
 async function seedUser(email: string, applicationCount: number): Promise<string> {
   const user = await createUser(email);
@@ -170,6 +175,15 @@ async function seedUser(email: string, applicationCount: number): Promise<string
     remoteOk: true,
     dataSources: [],
   });
+  const finishedRun = await createSearchRun(user.id, "manual");
+  expect(
+    await finishSearchRun(finishedRun.id, {
+      sourceResults: {},
+      newApplicationCount: 0,
+      error: null,
+    }),
+  ).not.toBeNull();
+  await createSearchRun(user.id, "manual"); // left in flight (completed_at NULL)
   for (let i = 0; i < 2; i++) {
     await createSession({
       userId: user.id,
@@ -266,6 +280,7 @@ describe("reset-user CLI against a disposable database", () => {
     expect(stdout).toMatch(/status_events\s+6\n/);
     expect(stdout).toMatch(/resumes\s+1\n/);
     expect(stdout).toMatch(/search_preferences\s+1\n/);
+    expect(stdout).toMatch(/search_runs\s+2\n/);
     expect(stdout).toMatch(/sessions\s+2\n/);
     expect(stdout).toMatch(/google_oauth_tokens\s+1\n/);
     expect(stdout).toContain("--confirm");
@@ -295,6 +310,7 @@ describe("reset-user CLI against a disposable database", () => {
     expect(stdout).toMatch(/status_events\s+6\n/);
     expect(stdout).toMatch(/resumes\s+1\n/);
     expect(stdout).toMatch(/search_preferences\s+1\n/);
+    expect(stdout).toMatch(/search_runs\s+2\n/);
     expect(stdout).toMatch(/sessions\s+2\n/);
     expect(stdout).toMatch(/google_oauth_tokens\s+1/);
 
@@ -382,7 +398,23 @@ describe("resetUser safety checks", () => {
     await seedUser(TARGET, 1);
     const result = await resetUser(pool, TARGET, { confirm: false });
     expect(result.mode).toBe("dry-run");
-    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(6);
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(7);
+    // search_runs (ticket 615f83c) is known, so the guard does not refuse
+    // with "Unexpected: search_runs.user_id -> users", and its rows are
+    // counted.
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain("search_runs.user_id -> users");
+    expect(result.counts.searchRuns).toBe(2);
+  });
+
+  it("search_runs.user_id is declared ON DELETE CASCADE in the migrated schema", async () => {
+    const result = await pool.query<{ on_delete: string }>(
+      `SELECT con.confdeltype::text AS on_delete
+       FROM pg_constraint con
+       JOIN pg_class child ON child.oid = con.conrelid
+       JOIN pg_class parent ON parent.oid = con.confrelid
+       WHERE con.contype = 'f' AND child.relname = 'search_runs' AND parent.relname = 'users'`,
+    );
+    expect(result.rows).toEqual([{ on_delete: "c" }]);
   });
 
   it("refuses (dry run and --confirm) when another table references users, changing nothing", async () => {
@@ -591,6 +623,34 @@ describe("resetUser --confirm under concurrent writes: printed counts are exactl
       // The row it would update is gone, so it tries to insert a fresh one
       // and that fails its foreign-key check: the user is gone too.
       after: { ok: false, code: "23503" },
+    },
+    {
+      name: "search_runs: finishSearchRun closing the user's in-flight run (a live search finishing mid-reset)",
+      table: "search_runs",
+      count: "searchRuns",
+      prepare: async (targetId) => {
+        const id = await oneId(
+          "SELECT id FROM search_runs WHERE user_id = $1 AND completed_at IS NULL",
+          targetId,
+        );
+        return () =>
+          finishSearchRun(id, { sourceResults: {}, newApplicationCount: 0, error: null });
+      },
+      after: { ok: true, value: null }, // updates 0 rows: the run is gone
+    },
+    {
+      name: "search_runs: DELETE of the user's finished run",
+      table: "search_runs",
+      count: "searchRuns",
+      prepare: async (targetId) => {
+        const id = await oneId(
+          "SELECT id FROM search_runs WHERE user_id = $1 AND completed_at IS NOT NULL",
+          targetId,
+        );
+        return async () =>
+          (await pool.query("DELETE FROM search_runs WHERE id = $1", [id])).rowCount;
+      },
+      after: { ok: true, value: 0 },
     },
     {
       name: "sessions: deleteSession (logout) of one of the user's sessions",

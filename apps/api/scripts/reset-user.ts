@@ -38,6 +38,7 @@
 //   google_oauth_tokens.user_id -> users  CASCADE  (..._create-google-oauth-tokens.ts)
 //   search_preferences.user_id  -> users  CASCADE  (..._create-search-preferences.ts)
 //   resumes.user_id             -> users  CASCADE  (..._create-resumes.ts)
+//   search_runs.user_id         -> users  CASCADE  (..._create-search-runs.ts)
 //
 // (magic_link_tokens also cascaded but was dropped by
 // 1796316189146_drop-magic-link-tokens.ts.) Anonymous resume uploads that
@@ -65,8 +66,9 @@
 //    conflict with FOR KEY SHARE and would not block that insert.)
 //  - Deleting a child row (logout deleting a session, disconnecting Google)
 //    takes no lock on the parent at all, so locking the parent cannot stop
-//    it. Each of the user's own rows in every table is locked as well,
-//    which makes those deletes wait.
+//    it. Nor does an UPDATE that leaves the foreign key alone (a live search
+//    closing its search_runs row). Each of the user's own rows in every
+//    table is locked as well, which makes those writes wait.
 //
 // A transaction that already holds one of those locks makes lockUserData
 // wait for it to finish; the count statements run after that, so they see
@@ -128,6 +130,7 @@ export interface UserDataCounts {
   statusEvents: number;
   resumes: number;
   searchPreferences: number;
+  searchRuns: number;
   sessions: number;
   googleOAuthTokens: number;
 }
@@ -149,6 +152,7 @@ export const EXPECTED_CASCADE_FOREIGN_KEYS: readonly string[] = [
   "google_oauth_tokens.user_id -> users",
   "resumes.user_id -> users",
   "search_preferences.user_id -> users",
+  "search_runs.user_id -> users",
   "sessions.user_id -> users",
   "status_events.application_id -> applications",
 ];
@@ -159,6 +163,7 @@ const USER_DATA_TABLES = [
   "status_events",
   "resumes",
   "search_preferences",
+  "search_runs",
   "sessions",
   "google_oauth_tokens",
 ];
@@ -218,7 +223,16 @@ async function lockUserData(client: PoolClient, userId: string): Promise<void> {
        FOR UPDATE OF se`,
     [userId],
   );
-  for (const table of ["resumes", "search_preferences", "sessions", "google_oauth_tokens"]) {
+  // search_runs: an in-flight live search closes its row with an UPDATE
+  // (finishSearchRun), which takes no lock on the users row, so only this
+  // row lock makes it wait instead of racing the count.
+  for (const table of [
+    "resumes",
+    "search_preferences",
+    "search_runs",
+    "sessions",
+    "google_oauth_tokens",
+  ]) {
     await client.query(`SELECT 1 FROM ${table} WHERE user_id = $1 FOR UPDATE`, [userId]);
   }
 }
@@ -229,6 +243,7 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
     status_events: number;
     resumes: number;
     search_preferences: number;
+    search_runs: number;
     sessions: number;
     google_oauth_tokens: number;
   }>(
@@ -239,6 +254,7 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
           WHERE a.user_id = $1)::int AS status_events,
        (SELECT count(*) FROM resumes WHERE user_id = $1)::int AS resumes,
        (SELECT count(*) FROM search_preferences WHERE user_id = $1)::int AS search_preferences,
+       (SELECT count(*) FROM search_runs WHERE user_id = $1)::int AS search_runs,
        (SELECT count(*) FROM sessions WHERE user_id = $1)::int AS sessions,
        (SELECT count(*) FROM google_oauth_tokens WHERE user_id = $1)::int AS google_oauth_tokens`,
     [userId],
@@ -249,6 +265,7 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
     statusEvents: row.status_events,
     resumes: row.resumes,
     searchPreferences: row.search_preferences,
+    searchRuns: row.search_runs,
     sessions: row.sessions,
     googleOAuthTokens: row.google_oauth_tokens,
   };
@@ -368,6 +385,7 @@ export function formatResult(result: ResetUserResult): string {
     ["status_events", counts.statusEvents],
     ["resumes", counts.resumes],
     ["search_preferences", counts.searchPreferences],
+    ["search_runs", counts.searchRuns],
     ["sessions", counts.sessions],
     ["google_oauth_tokens", counts.googleOAuthTokens],
   ] as const;

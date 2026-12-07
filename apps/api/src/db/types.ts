@@ -119,6 +119,64 @@ export interface Resume {
   createdAt: Date;
 }
 
+/** What started a search run. Only "manual" is reachable today -- see the
+ * create-search-runs migration for why "scheduled" already exists. */
+export type SearchRunTrigger = "manual" | "scheduled";
+
+/**
+ * One data source's outcome within a search run (ticket 615f83c), stored in
+ * search_runs.source_results keyed by data source id.
+ *
+ *  - foundCount: distinct postings the adapter returned, across every
+ *    title-phrase query this run made against it (see runJobSearch).
+ *  - matchedCount: how many of those passed the deterministic filter
+ *    (src/search/filter.ts).
+ *  - newCount: how many matches became NEW applications. matchedCount minus
+ *    newCount is the matches that were not created: already tracked (same
+ *    job_url), no job_url at all, already created earlier in this same run
+ *    from another source, or failed (failedCount).
+ *  - failedCount: matches the database rejected as data when creating the
+ *    application (see isPostingDataError in src/search/run.ts). Each one is
+ *    that posting's problem only: the rest of the source and the rest of
+ *    the run carry on, and `error` stays null if the fetch itself worked.
+ *  - postingErrors: what went wrong for the first few of those failures
+ *    (capped; failedCount counts all of them), each with the posting's
+ *    job_url (truncated) and a short reason.
+ *  - error: null when the source's FETCH succeeded. Otherwise a short
+ *    description of why it failed (adapter threw, timed out, or no adapter
+ *    is configured). A failed source can still have non-zero counts:
+ *    postings fetched before the failure are kept and processed.
+ */
+export interface SearchRunSourceResult {
+  foundCount: number;
+  matchedCount: number;
+  newCount: number;
+  failedCount: number;
+  postingErrors: SearchRunPostingError[];
+  error: string | null;
+}
+
+/** One posting live search could not save; see SearchRunSourceResult. */
+export interface SearchRunPostingError {
+  jobUrl: string;
+  error: string;
+}
+
+/** A search_runs row. See the create-search-runs migration for the meaning
+ * of each column, in particular completedAt/error as the run's state. */
+export interface SearchRun {
+  id: string;
+  userId: string;
+  triggeredBy: SearchRunTrigger;
+  startedAt: Date;
+  /** null while the run is in flight. */
+  completedAt: Date | null;
+  sourceResults: Record<string, SearchRunSourceResult>;
+  newApplicationCount: number;
+  /** A run-level failure; per-source failures live in sourceResults. */
+  error: string | null;
+}
+
 export interface StatusEvent {
   // status_events.id is a bigserial, not a uuid (see the migration) so that
   // insertion order is a meaningful ORDER BY tiebreaker. pg returns int8

@@ -1,0 +1,472 @@
+import type { DataSourceId } from "@friendly-job-finder/shared";
+import {
+  createApplicationFromSearch,
+  createSearchRun,
+  findSearchPreferences,
+  finishSearchRun,
+} from "../db/queries.js";
+import type { SearchRunSourceResult, SearchRunTrigger } from "../db/types.js";
+import { type JobSource, type NormalizedJob, SourceError } from "../sources/types.js";
+import { compileJobMatcher } from "./filter.js";
+
+/**
+ * Live job search execution (ticket 615f83c, epic c8d2314): saved
+ * preferences -> each selected source's adapter -> deterministic filter
+ * (./filter.ts) -> dedup on job_url -> new 'backlog' applications, with one
+ * search_runs row recording the outcome.
+ *
+ * No HTTP route and no scheduler here. Ticket 395fabc wires this to an
+ * endpoint with the fire-and-forget pattern resume analysis uses, and
+ * builds the real adapter registry from configuration.
+ *
+ * TESTING DISCIPLINE, same as resume analysis (src/resumes/analysis.ts's
+ * ResumeAnalyzer): the network-facing dependency comes in through `deps`
+ * as the narrow JobSource interface, so tests pass hand-written fakes.
+ * No module mocking, no fetch stubbing. The database is real (a disposable
+ * test Postgres, like every other suite here), because whether the dedup
+ * actually holds is a property of the schema, which a fake cannot show.
+ */
+
+/** Generous on purpose: one source call can be many paginated HTTP
+ * requests (USAJOBS) or one request per configured board (Greenhouse), each
+ * with its own per-request timeout inside the adapter. This only bounds a
+ * source that hangs overall, so it cannot hold the whole run open. */
+export const DEFAULT_SOURCE_TIMEOUT_MS = 180_000;
+
+/** Stored error strings are capped: they are shown to a person, and an
+ * upstream error message can embed an arbitrarily long response body. */
+const MAX_ERROR_LENGTH = 500;
+
+/** At most this many per-posting insert failures are DESCRIBED per source
+ * (failedCount still counts all of them), so one board full of bad
+ * postings cannot bloat the search_runs row. */
+const MAX_POSTING_ERRORS = 10;
+
+/** The job URL stored with a posting error is only there to identify the
+ * posting, and an over-long URL is itself one of the ways a posting fails
+ * (see isPostingDataError). */
+const MAX_POSTING_ERROR_URL_LENGTH = 200;
+
+export interface JobSearchDeps {
+  /**
+   * The adapters to search, keyed by data source id. A source the user
+   * selected but that has no entry here (not configured on this server, or
+   * a stale id) is recorded as a failed source, not skipped silently: the
+   * user picked it, so "it was not searched" must show up in the result.
+   */
+  sources: Partial<Record<DataSourceId, JobSource>>;
+  /** Defaults to "manual", the only trigger that exists today. */
+  triggeredBy?: SearchRunTrigger;
+  /** Per-source overall time budget; see DEFAULT_SOURCE_TIMEOUT_MS. */
+  sourceTimeoutMs?: number;
+}
+
+export interface SearchRunResult {
+  runId: string;
+  triggeredBy: SearchRunTrigger;
+  startedAt: Date;
+  completedAt: Date;
+  /** Keyed by data source id, one entry per source the user selected. */
+  sources: Record<string, SearchRunSourceResult>;
+  newApplicationCount: number;
+  /** Ids of the applications this run created, in creation order. */
+  newApplicationIds: string[];
+}
+
+interface FetchOutcome {
+  jobs: NormalizedJob[];
+  error: string | null;
+}
+
+/**
+ * Runs one search for one user and records it in search_runs.
+ *
+ * Steps, in order:
+ *
+ *  1. Opens the search_runs row (completed_at NULL = in flight) BEFORE
+ *     anything else, so even a run that fails on its first query leaves a
+ *     record.
+ *  2. Reads the user's saved preferences. No preferences row, no usable
+ *     title phrase, or no selected source means there is nothing to search
+ *     for: the run completes immediately with no adapter called and an
+ *     empty per-source result. That is not an error. See filter.ts for why
+ *     empty titles match nothing rather than everything.
+ *  3. Fetches from every selected source CONCURRENTLY (different job
+ *     boards, independent rate limits). Each source is isolated: an
+ *     adapter that throws or exceeds its time budget becomes that source's
+ *     `error`, and the others carry on (epic decision: one flaky board
+ *     never blocks the run). See fetchFromSource.
+ *  4. Filters every source's postings (pure, so done for all sources up
+ *     front: even a run that later dies on the database records every
+ *     source's foundCount, matchedCount and fetch error), then creates
+ *     applications SEQUENTIALLY in the user's own source order, so a posting
+ *     two sources both return goes to the first source deterministically.
+ *     - A posting with no job_url (missing, empty or whitespace) is skipped.
+ *       KNOWN V1 LIMITATION: without a URL there is no dedup key. Creating it
+ *       anyway would add a duplicate row on every re-run. Every current
+ *       adapter already drops postings without a URL, so in practice this
+ *       guards against future or misbehaving adapters.
+ *     - NUL characters (U+0000) are stripped from company, role and job_url
+ *       before the insert. See stripNul.
+ *     - A posting whose exact job_url this user already has is skipped by the
+ *       database itself (createApplicationFromSearch's ON CONFLICT on the
+ *       unique per-user job_url index). That includes rows the user tracked
+ *       by hand or imported, and rows created earlier in this same run.
+ *       Exact URL equality only; fuzzy/cross-board dedup is deferred (epic
+ *       c8d2314).
+ *     - A posting the database REJECTS AS DATA (see isPostingDataError) is
+ *       that posting's problem only: it is counted in its source's
+ *       failedCount, described in postingErrors, and the run carries on with
+ *       the next posting and the next source. Epic c8d2314's promise is that
+ *       one bad source never blocks the rest of a run, and a single bad
+ *       posting must not do what a whole bad source cannot.
+ *  5. Closes the run row with the per-source results and the total.
+ *     finishSearchRun sanitizes every string on the way into jsonb (see
+ *     toJsonbSafeText in src/db/queries.ts), so no text an adapter or the
+ *     database handed us can make this last write fail and leave the run
+ *     "in flight" forever.
+ *
+ * A failure that is NOT one posting's or one source's problem (the
+ * database going away mid-run, a bug in our own SQL, the user being deleted
+ * mid-run: see SearchRunUserGoneError) closes the run row
+ * with a run-level `error` and is rethrown: when the database cannot take
+ * writes, carrying on would only record the same failure against every
+ * remaining posting. Applications created before it stay; each one was
+ * committed together with its status event, and a re-run will not
+ * duplicate them. If even closing the row fails, the row stays in flight
+ * (see the migration).
+ */
+export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise<SearchRunResult> {
+  const triggeredBy = deps.triggeredBy ?? "manual";
+  const timeoutMs = deps.sourceTimeoutMs ?? DEFAULT_SOURCE_TIMEOUT_MS;
+  const run = await createSearchRun(userId, triggeredBy);
+
+  const sourceResults: Record<string, SearchRunSourceResult> = {};
+  const newApplicationIds: string[] = [];
+
+  try {
+    const preferences = await findSearchPreferences(userId);
+    const titlePhrases = uniquePhrases(preferences?.titleInclude ?? []);
+    const dataSources = uniquePhrases(preferences?.dataSources ?? []);
+
+    if (preferences !== null && titlePhrases.length > 0 && dataSources.length > 0) {
+      const matches = compileJobMatcher({
+        titleInclude: titlePhrases,
+        nearLocations: preferences.nearLocations,
+        remoteOk: preferences.remoteOk,
+      });
+
+      const fetched = await Promise.all(
+        dataSources.map((id) => {
+          const source = deps.sources[id as DataSourceId];
+          if (source === undefined) {
+            return Promise.resolve<FetchOutcome>({
+              jobs: [],
+              error: `no adapter configured for data source "${id}"`,
+            });
+          }
+          return fetchFromSource(source, titlePhrases, timeoutMs);
+        }),
+      );
+
+      // Phase 1: every source's counts and fetch error, before any write.
+      const toCreate = dataSources.map((id, index) => {
+        const { jobs, error } = fetched[index];
+        const matched = jobs.filter((job) => matches(job));
+        sourceResults[id] = {
+          foundCount: jobs.length,
+          matchedCount: matched.length,
+          newCount: 0,
+          failedCount: 0,
+          postingErrors: [],
+          error,
+        };
+        return { id, matched };
+      });
+
+      // Phase 2: create applications, one source after another.
+      for (const { id, matched } of toCreate) {
+        const result = sourceResults[id];
+        for (const job of matched) {
+          const jobUrl = typeof job.jobUrl === "string" ? stripNul(job.jobUrl).trim() : "";
+          if (jobUrl === "") continue;
+
+          let created: Awaited<ReturnType<typeof createApplicationFromSearch>>;
+          try {
+            created = await createApplicationFromSearch({
+              userId,
+              company: typeof job.company === "string" ? stripNul(job.company) : job.company,
+              role: typeof job.title === "string" ? stripNul(job.title) : job.title,
+              jobUrl,
+              rawNote: `Found by live search (${id}, search run ${run.id}).`,
+            });
+          } catch (err) {
+            if (isUserGoneError(err)) throw new SearchRunUserGoneError(userId, run.id);
+            if (!isPostingDataError(err)) throw err;
+            result.failedCount += 1;
+            if (result.postingErrors.length < MAX_POSTING_ERRORS) {
+              result.postingErrors.push({
+                jobUrl: truncate(jobUrl, MAX_POSTING_ERROR_URL_LENGTH),
+                error: truncate(describeError(err)),
+              });
+            }
+            continue;
+          }
+          if (created !== null) {
+            result.newCount += 1;
+            newApplicationIds.push(created.id);
+          }
+        }
+      }
+    }
+  } catch (err) {
+    await finishSearchRun(run.id, {
+      sourceResults,
+      newApplicationCount: newApplicationIds.length,
+      error: truncate(`run failed: ${describeError(err)}`),
+    }).catch(() => {});
+    throw err;
+  }
+
+  const finished = await finishSearchRun(run.id, {
+    sourceResults,
+    newApplicationCount: newApplicationIds.length,
+    error: null,
+  });
+  if (finished === null || finished.completedAt === null) {
+    throw new Error(`search run ${run.id} was no longer open when it finished`);
+  }
+
+  return {
+    runId: run.id,
+    triggeredBy,
+    startedAt: run.startedAt,
+    completedAt: finished.completedAt,
+    // What was actually stored (sanitized), not the in-memory draft.
+    sources: finished.sourceResults,
+    newApplicationCount: newApplicationIds.length,
+    newApplicationIds,
+  };
+}
+
+/**
+ * Searches one source once per title phrase and merges the results.
+ * NEVER rejects: every failure becomes the returned `error`.
+ *
+ * ONE CALL PER PHRASE because JobSource.search takes a single `keyword`,
+ * and for some sources that keyword is what keeps the result set small at
+ * all: USAJOBS searches server-side, so a call with no keyword would page
+ * through every open federal posting. The keyword is only a narrowing
+ * hint. Adapters apply it loosely (Greenhouse/Lever match it anywhere in
+ * the title OR description), and the local filter makes the actual match
+ * decision. COST: board-per-request sources (Greenhouse, Lever) re-fetch
+ * every configured board once per phrase. The fix for that is a
+ * multi-keyword SearchCriteria in the adapters, like the reference app's
+ * `keywords`, not engine-side knowledge of which adapter is which.
+ *
+ * Phrases run SEQUENTIALLY within a source, to be gentle on its rate
+ * limit, and the FIRST failure stops further calls to it: a source that
+ * just returned 429 or 401 will not do better on the next phrase.
+ * Postings already fetched before a failure or timeout are kept (they are
+ * real postings), so a failed source can still contribute matches.
+ *
+ * Postings are deduplicated across phrases by job URL (falling back to the
+ * source's own externalId for URL-less ones), so a posting that two phrases
+ * both returned counts once in foundCount.
+ *
+ * TIMEOUT. The whole source (all phrases) gets `timeoutMs`. A timed-out
+ * adapter call cannot be cancelled through JobSource, so it keeps running
+ * in the background. `abandoned` makes sure nothing it returns afterwards is
+ * merged into this run, and its eventual rejection is swallowed rather than
+ * surfacing as an unhandled rejection.
+ */
+async function fetchFromSource(
+  source: JobSource,
+  phrases: readonly string[],
+  timeoutMs: number,
+): Promise<FetchOutcome> {
+  const collected = new Map<string, NormalizedJob>();
+  let abandoned = false;
+
+  const work = (async () => {
+    for (const phrase of phrases) {
+      const result = await source.search({ keyword: phrase });
+      if (abandoned) return;
+      if (result === null || typeof result !== "object" || !Array.isArray(result.jobs)) {
+        throw new Error("adapter returned a result with no jobs array");
+      }
+      for (const job of result.jobs) {
+        const key = dedupKey(job);
+        if (!collected.has(key)) collected.set(key, job);
+      }
+    }
+  })();
+  work.catch(() => {});
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), timeoutMs);
+  });
+
+  try {
+    const outcome = await Promise.race([work.then(() => "done" as const), timedOut]);
+    abandoned = true;
+    const jobs = [...collected.values()];
+    if (outcome === "timeout") {
+      return { jobs, error: `timed out after ${timeoutMs}ms` };
+    }
+    return { jobs, error: null };
+  } catch (err) {
+    abandoned = true;
+    return { jobs: [...collected.values()], error: truncate(describeError(err)) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function dedupKey(job: NormalizedJob): string {
+  const url = typeof job.jobUrl === "string" ? job.jobUrl.trim() : "";
+  return url !== "" ? `url:${url}` : `ext:${job.externalId}`;
+}
+
+/** Trimmed, blank entries dropped, case-sensitive duplicates removed, order kept. */
+function uniquePhrases(values: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const value of values) {
+    if (typeof value !== "string") continue;
+    const trimmed = value.trim();
+    if (trimmed === "" || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
+}
+
+/**
+ * A short, human-readable reason. SourceError subclasses carry a stable
+ * `kind` ("rate-limited", "auth-failed", ...), which goes first so a person
+ * or a later UI can tell a retryable blip from a misconfiguration at a
+ * glance. Adapter messages name the board or company and the HTTP status.
+ * They never contain credentials (USAJOBS' key travels in a header, not
+ * the URL).
+ */
+function describeError(err: unknown): string {
+  if (err instanceof SourceError) return `${err.kind}: ${err.message}`;
+  if (err instanceof Error) return err.message || err.name;
+  return String(err);
+}
+
+/**
+ * Caps `text` at `max` UTF-16 code units, ellipsis included. Never cuts a
+ * surrogate pair (an emoji or any other character outside the BMP) in
+ * half: if the cut would leave a lone high surrogate at the end, that
+ * whole character is dropped too. A lone surrogate is not valid Unicode,
+ * and Postgres jsonb rejects the "\ud83d" escape JSON.stringify writes for
+ * it ("invalid input syntax for type json"), which used to fail the run's
+ * final save (finishSearchRun also repairs any lone surrogate that arrives
+ * some other way; this keeps a truncated string from carrying a U+FFFD).
+ */
+export function truncate(text: string, max = MAX_ERROR_LENGTH): string {
+  if (text.length <= max) return text;
+  let end = max - 1;
+  const last = text.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return `${text.slice(0, end)}…`;
+}
+
+/**
+ * Strips NUL (U+0000), the one character Postgres `text` cannot store
+ * (SQLSTATE 22021, "invalid byte sequence for encoding UTF8: 0x00").
+ * Upstream JSON can carry it raw (a JSON "\u0000" escape decodes to it, and
+ * no HTML decoding step runs on titles that would drop it).
+ *
+ * WHY SANITIZE AS WELL AS ISOLATE. Isolation alone (isPostingDataError)
+ * would keep the run alive but still LOSE the posting, and the posting is
+ * real: a stray invisible byte is no reason to never show it to the user.
+ * Removing NUL changes nothing a person can see. Only NUL is stripped: every
+ * other control character is storable, and the preferences route's
+ * stricter CONTROL_CHARACTER_PATTERN rejects USER input, which is a
+ * different job from accepting someone else's postings.
+ *
+ * WHY HERE AND NOT IN EACH ADAPTER. This is the one place every adapter's
+ * output passes on its way into the database, so a future adapter cannot
+ * forget it. Applied before the job_url trim, so the stored URL and the
+ * dedup key are the same string.
+ */
+function stripNul(text: string): string {
+  return text.includes("\u0000") ? text.replaceAll("\u0000", "") : text;
+}
+
+/**
+ * The run's user was deleted while the run was in flight (e.g. by
+ * scripts/reset-user.ts). Every remaining insert would fail the same way,
+ * so this stops the run at the first one instead of recording the same
+ * failure against each posting as if each posting were at fault.
+ *
+ * NOTE: search_runs.user_id is ON DELETE CASCADE, so by the time this is
+ * thrown the run's own row is normally gone too and there is nothing left
+ * to record the error ON; runJobSearch's attempt to close the row is then a
+ * no-op. This error, thrown to the caller, is the record.
+ */
+export class SearchRunUserGoneError extends Error {
+  constructor(
+    readonly userId: string,
+    readonly runId: string,
+  ) {
+    super(
+      `user ${userId} no longer exists (deleted while search run ${runId} was in progress); run stopped`,
+    );
+    this.name = "SearchRunUserGoneError";
+  }
+}
+
+/**
+ * 23503 foreign_key_violation from createApplicationFromSearch. Posting
+ * data supplies no foreign key: the only ones that insert checks are
+ * applications.user_id (the run's user) and status_events.application_id
+ * (the row the same transaction just inserted). So a 23503 here means the
+ * user is gone, which is run-level, not this posting's fault. Checked
+ * BEFORE isPostingDataError, which would otherwise file it under class 23.
+ *
+ * (Not to be confused with the (user_id, job_url) ON CONFLICT DO NOTHING:
+ * a duplicate URL is a silent no-op and never raises at all.)
+ */
+export function isUserGoneError(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  return (err as { code?: unknown }).code === "23503";
+}
+
+/**
+ * Whether an insert failure means "the database rejected THIS POSTING'S
+ * DATA", as opposed to "the database could not do the write at all".
+ *
+ * Decided by the SQLSTATE node-postgres puts on the error's `code`. A
+ * posting-level failure is one of these classes, and only these:
+ *  - 22 data_exception: a value Postgres cannot store or parse, e.g.
+ *    22021 for a NUL byte (stripNul removes the known case; this catches
+ *    the next one nobody has thought of yet).
+ *  - 23 integrity_constraint_violation: e.g. 23502, an adapter handing over
+ *    a null company or title for a NOT NULL column. EXCEPT 23503, a foreign
+ *    key violation, which runJobSearch checks first (isUserGoneError) and
+ *    treats as run-level; it is excluded here too so this function alone
+ *    never calls it a posting's problem.
+ *  - 54 program_limit_exceeded: e.g. 54000, a job_url too long to fit in
+ *    the unique (user_id, job_url) index entry.
+ * Each of those is about the row that was sent. The same database will take
+ * the next, different row.
+ *
+ * EVERYTHING ELSE stays a run-level failure, deliberately: connection
+ * errors from the driver (ECONNREFUSED, "Connection terminated
+ * unexpectedly", pool connect timeouts, which carry no SQLSTATE at all),
+ * class 08 connection_exception, 57 operator_intervention (server
+ * shutdown, statement cancelled), 53 insufficient_resources, 58/XX system
+ * and internal errors, and 42 (a bug in our own SQL, which would fail
+ * identically for every posting). Recording those against each posting in
+ * turn would hide an outage behind a "completed" run.
+ */
+export function isPostingDataError(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  const code = (err as { code?: unknown }).code;
+  return typeof code === "string" && code !== "23503" && /^(22|23|54)[0-9A-Z]{3}$/.test(code);
+}

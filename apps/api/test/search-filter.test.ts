@@ -1,0 +1,217 @@
+import { describe, expect, it } from "vitest";
+import {
+  type MatchableJob,
+  compileJobMatcher,
+  isConfirmedRemote,
+  makePhraseMatcher,
+} from "../src/search/filter.js";
+
+// Pure tests of the deterministic live-search filter (ticket 615f83c). No
+// database, no adapters. See src/search/filter.ts for the rules being
+// pinned here, and test/search-run.test.ts for the filter wired into a
+// whole run.
+
+function job(overrides: Partial<MatchableJob> & { title: string }): MatchableJob {
+  return { location: undefined, locationType: undefined, ...overrides };
+}
+
+function phraseMatches(phrase: string, haystack: string): boolean {
+  const matcher = makePhraseMatcher(phrase);
+  if (matcher === null) throw new Error(`phrase ${JSON.stringify(phrase)} compiled to null`);
+  return matcher(haystack);
+}
+
+describe("makePhraseMatcher", () => {
+  it("matches a phrase as whole words anywhere in the title, case-insensitively", () => {
+    expect(phraseMatches("Software Engineer", "Senior Software Engineer II")).toBe(true);
+    expect(phraseMatches("software engineer", "SOFTWARE ENGINEER")).toBe(true);
+    expect(phraseMatches("Engineer", "Engineer, Payments")).toBe(true);
+    expect(phraseMatches("Product Manager", "Senior Product Manager - Billing")).toBe(true);
+  });
+
+  it("TRUE NEGATIVE: 'Engineer' does not match 'Engineering Manager' (the named substring false positive)", () => {
+    expect("Engineering Manager".toLowerCase().includes("engineer")).toBe(true); // a raw substring WOULD match
+    expect(phraseMatches("Engineer", "Engineering Manager")).toBe(false);
+    expect(phraseMatches("Engineer", "Reengineering Lead")).toBe(false);
+    expect(phraseMatches("Software Engineer", "Software Engineering Manager")).toBe(false);
+    expect(phraseMatches("Data Engineer", "Big Data Engineering Intern")).toBe(false);
+  });
+
+  it("TRUE NEGATIVE: a short phrase does not fire inside a longer word", () => {
+    expect(phraseMatches("Nurse", "Nursery Teacher")).toBe(false);
+    expect(phraseMatches("Analyst", "Psychoanalyst")).toBe(false);
+  });
+
+  it("requires the words of a multi-word phrase to be adjacent and in order", () => {
+    expect(phraseMatches("Software Engineer", "Engineer, Software Platform")).toBe(false);
+    expect(phraseMatches("Software Engineer", "Software Quality Engineer")).toBe(false);
+  });
+
+  it("treats any run of whitespace in the phrase or title as one space", () => {
+    expect(phraseMatches("  Software   Engineer ", "Software Engineer")).toBe(true);
+    expect(phraseMatches("Software Engineer", "Software  Engineer")).toBe(true);
+  });
+
+  it("handles phrases that start or end on non-word characters (C++, .NET)", () => {
+    expect(phraseMatches("C++", "Senior C++ Engineer")).toBe(true);
+    expect(phraseMatches("C++ Developer", "C++ Developer (Games)")).toBe(true);
+    expect(phraseMatches(".NET Developer", "Senior .NET Developer")).toBe(true);
+    expect(phraseMatches("C++", "Senior C Engineer")).toBe(false);
+  });
+
+  it("treats regex metacharacters in the phrase literally", () => {
+    expect(phraseMatches("Engineer (Backend)", "Engineer (Backend)")).toBe(true);
+    expect(phraseMatches("Engineer (Backend)", "Engineer Backend")).toBe(false);
+    expect(phraseMatches("A.B", "AXB")).toBe(false);
+  });
+
+  it("documented false negatives: plurals and hyphenation variants do not match", () => {
+    expect(phraseMatches("Engineer", "Engineers Wanted")).toBe(false);
+    expect(phraseMatches("Frontend Engineer", "Front-End Engineer")).toBe(false);
+  });
+
+  it("returns null for a blank phrase, rather than a matcher that matches everything", () => {
+    expect(makePhraseMatcher("")).toBeNull();
+    expect(makePhraseMatcher("   ")).toBeNull();
+  });
+});
+
+describe("isConfirmedRemote", () => {
+  it("trusts a structured locationType over the location text", () => {
+    expect(isConfirmedRemote({ locationType: "remote", location: "Seattle, WA" })).toBe(true);
+    expect(
+      isConfirmedRemote({ locationType: "hybrid", location: "Remote-friendly, Seattle" }),
+    ).toBe(false);
+    expect(isConfirmedRemote({ locationType: "onsite", location: "Remote" })).toBe(false);
+  });
+
+  it("falls back to the word 'remote' in the location text when locationType is unset", () => {
+    expect(isConfirmedRemote({ location: "Remote - US" })).toBe(true);
+    expect(isConfirmedRemote({ location: "US (Remote)" })).toBe(true);
+    expect(isConfirmedRemote({ location: "Seattle, WA" })).toBe(false);
+    expect(isConfirmedRemote({ location: "Remoteville, OH" })).toBe(false);
+    expect(isConfirmedRemote({ location: undefined })).toBe(false);
+  });
+});
+
+describe("compileJobMatcher", () => {
+  it("TRUE POSITIVES: a title matching any of several phrases passes", () => {
+    const matches = compileJobMatcher({
+      titleInclude: ["Software Engineer", "Technical Writer"],
+      nearLocations: [],
+      remoteOk: false,
+    });
+    expect(matches(job({ title: "Senior Software Engineer" }))).toBe(true);
+    expect(matches(job({ title: "Technical Writer II" }))).toBe(true);
+  });
+
+  it("TRUE NEGATIVES: near-miss titles do not pass", () => {
+    const matches = compileJobMatcher({
+      titleInclude: ["Engineer"],
+      nearLocations: [],
+      remoteOk: false,
+    });
+    expect(matches(job({ title: "Engineering Manager" }))).toBe(false);
+    expect(matches(job({ title: "Director of Engineering" }))).toBe(false);
+    expect(matches(job({ title: "Account Executive" }))).toBe(false);
+  });
+
+  it("an empty titleInclude matches nothing, even with no location restriction", () => {
+    const matches = compileJobMatcher({ titleInclude: [], nearLocations: [], remoteOk: true });
+    expect(matches(job({ title: "Software Engineer", locationType: "remote" }))).toBe(false);
+  });
+
+  it("blank title phrases are ignored rather than matching everything", () => {
+    const matches = compileJobMatcher({ titleInclude: ["  "], nearLocations: [], remoteOk: false });
+    expect(matches(job({ title: "Anything At All" }))).toBe(false);
+  });
+
+  it("with no nearLocations, location does not restrict at all (onsite anywhere passes)", () => {
+    const matches = compileJobMatcher({
+      titleInclude: ["Software Engineer"],
+      nearLocations: [],
+      remoteOk: false,
+    });
+    expect(
+      matches(job({ title: "Software Engineer", location: "Tokyo", locationType: "onsite" })),
+    ).toBe(true);
+    expect(matches(job({ title: "Software Engineer", location: undefined }))).toBe(true);
+  });
+
+  describe("location + remote combinations (nearLocations non-empty)", () => {
+    const remoteOk = compileJobMatcher({
+      titleInclude: ["Software Engineer"],
+      nearLocations: ["Seattle", "Portland, OR"],
+      remoteOk: true,
+    });
+    const remoteNotOk = compileJobMatcher({
+      titleInclude: ["Software Engineer"],
+      nearLocations: ["Seattle", "Portland, OR"],
+      remoteOk: false,
+    });
+
+    it("a posting in a listed location passes, whatever the work arrangement", () => {
+      for (const matches of [remoteOk, remoteNotOk]) {
+        expect(matches(job({ title: "Software Engineer", location: "Seattle, WA" }))).toBe(true);
+        expect(
+          matches(
+            job({ title: "Software Engineer", location: "Portland, OR", locationType: "hybrid" }),
+          ),
+        ).toBe(true);
+      }
+    });
+
+    it("TRUE NEGATIVE: a non-remote posting in an unlisted location fails despite a matching title", () => {
+      for (const matches of [remoteOk, remoteNotOk]) {
+        expect(
+          matches(
+            job({ title: "Software Engineer", location: "Austin, TX", locationType: "onsite" }),
+          ),
+        ).toBe(false);
+        expect(matches(job({ title: "Software Engineer", location: "Austin, TX" }))).toBe(false);
+        expect(matches(job({ title: "Software Engineer", location: undefined }))).toBe(false);
+      }
+    });
+
+    it("a remote posting anywhere passes when remoteOk is true, regardless of nearLocations", () => {
+      expect(
+        remoteOk(
+          job({ title: "Software Engineer", location: "Austin, TX", locationType: "remote" }),
+        ),
+      ).toBe(true);
+      expect(remoteOk(job({ title: "Software Engineer", location: "Remote - US" }))).toBe(true);
+    });
+
+    it("the same remote posting fails when remoteOk is false", () => {
+      expect(
+        remoteNotOk(
+          job({ title: "Software Engineer", location: "Austin, TX", locationType: "remote" }),
+        ),
+      ).toBe(false);
+      expect(remoteNotOk(job({ title: "Software Engineer", location: "Remote - US" }))).toBe(false);
+    });
+
+    it("TRUE NEGATIVE: a hybrid posting outside the listed locations fails even with remoteOk", () => {
+      expect(
+        remoteOk(
+          job({ title: "Software Engineer", location: "Remote / Austin", locationType: "hybrid" }),
+        ),
+      ).toBe(false);
+    });
+
+    it("TRUE NEGATIVE: a remote posting with a non-matching title still fails", () => {
+      expect(
+        remoteOk(job({ title: "Engineering Manager", location: "Remote", locationType: "remote" })),
+      ).toBe(false);
+    });
+
+    it("location phrases use the same whole-word rule (no 'Portland, OR' inside 'Portland, ORE')", () => {
+      expect(remoteNotOk(job({ title: "Software Engineer", location: "Portland, ORE" }))).toBe(
+        false,
+      );
+      expect(remoteNotOk(job({ title: "Software Engineer", location: "Portland, Maine" }))).toBe(
+        false,
+      );
+    });
+  });
+});

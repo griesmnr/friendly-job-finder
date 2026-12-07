@@ -7,6 +7,9 @@ import type {
   GoogleTokens,
   Resume,
   SearchPreferences,
+  SearchRun,
+  SearchRunSourceResult,
+  SearchRunTrigger,
   Session,
   StatusEvent,
   StatusEventSource,
@@ -79,6 +82,17 @@ interface SearchPreferencesRow {
   updated_at: Date;
 }
 
+interface SearchRunRow {
+  id: string;
+  user_id: string;
+  triggered_by: string;
+  started_at: Date;
+  completed_at: Date | null;
+  source_results: Record<string, SearchRunSourceResult>;
+  new_application_count: number;
+  error: string | null;
+}
+
 function mapUserRow(row: UserRow): User {
   return { id: row.id, email: row.email, createdAt: row.created_at };
 }
@@ -141,6 +155,21 @@ function mapSearchPreferencesRow(row: SearchPreferencesRow): SearchPreferences {
     dataSources: row.data_sources,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+  };
+}
+
+function mapSearchRunRow(row: SearchRunRow): SearchRun {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    // The CHECK constraint is the enforcement; see mapStatusEventRow.
+    triggeredBy: row.triggered_by as SearchRunTrigger,
+    startedAt: row.started_at,
+    completedAt: row.completed_at,
+    // jsonb is parsed by pg already. Only ever written by finishSearchRun.
+    sourceResults: row.source_results,
+    newApplicationCount: row.new_application_count,
+    error: row.error,
   };
 }
 
@@ -478,6 +507,78 @@ export async function findApplicationByJobUrl(
   return result.rows.length > 0 ? mapApplicationRow(result.rows[0]) : null;
 }
 
+export interface CreateApplicationFromSearchInput {
+  userId: string;
+  company: string;
+  role: string;
+  /** Required and non-empty: a URL-less posting cannot be deduplicated, so
+   * live search never creates one (see runJobSearch). */
+  jobUrl: string;
+  /** Stored on the initial status event. */
+  rawNote: string;
+}
+
+/**
+ * Creates an application found by live search (ticket 615f83c) together
+ * with its first status event, 'backlog' with source 'search' -- or does
+ * nothing and returns null when this user already has an application with
+ * this exact job_url.
+ *
+ * DEDUP IS THE INSERT ITSELF. `ON CONFLICT ... DO NOTHING` against the
+ * UNIQUE applications_user_id_job_url_idx (made unique by the
+ * make-applications-job-url-unique migration), not a findApplicationByJobUrl
+ * check first: a check-then-insert lets two overlapping runs both see "not
+ * there" and both insert. The conflict target names the index's columns
+ * AND its partial predicate, which is how Postgres infers a partial unique
+ * index. This is the "treat a unique violation as already exists" rule, in
+ * the form that does not abort the transaction: a raised unique_violation
+ * would poison the BEGIN block, ON CONFLICT simply returns zero rows.
+ *
+ * ONE TRANSACTION for both rows, so an application never exists without
+ * its backlog event. The dashboard shows an application with no events as
+ * having no status at all, and a later run would not repair that, because
+ * the URL is already taken. Any error rolls both back and is rethrown.
+ */
+export async function createApplicationFromSearch(
+  input: CreateApplicationFromSearchInput,
+): Promise<Application | null> {
+  if (input.jobUrl.trim() === "") {
+    throw new Error("createApplicationFromSearch requires a non-empty jobUrl");
+  }
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    const inserted = await client.query<ApplicationRow>(
+      `INSERT INTO applications (user_id, company, role, job_url)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (user_id, job_url) WHERE job_url IS NOT NULL DO NOTHING
+       RETURNING id, user_id, company, role, notes, job_url, created_at`,
+      [input.userId, input.company, input.role, input.jobUrl],
+    );
+    if (inserted.rows.length === 0) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+    const application = mapApplicationRow(inserted.rows[0]);
+    const status: ApplicationStatus = "backlog";
+    const source: StatusEventSource = "search";
+    await client.query(
+      `INSERT INTO status_events (application_id, status, source, raw_note)
+       VALUES ($1, $2, $3, $4)`,
+      [application.id, status, source, input.rawNote],
+    );
+    await client.query("COMMIT");
+    return application;
+  } catch (err) {
+    // A failed ROLLBACK (connection already gone) must not mask the
+    // original error, which is the one worth reporting.
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 /**
  * Finds existing NO-JOB-URL applications for this user matching
  * (company, role) case- and whitespace-insensitively -- the only
@@ -719,6 +820,108 @@ export async function findSearchPreferences(userId: string): Promise<SearchPrefe
     [userId],
   );
   return result.rows.length > 0 ? mapSearchPreferencesRow(result.rows[0]) : null;
+}
+
+const SEARCH_RUN_COLUMNS = `id, user_id, triggered_by, started_at, completed_at, source_results,
+            new_application_count, error`;
+
+/**
+ * Opens a search run (ticket 615f83c): inserts the row with completed_at
+ * NULL, which is what marks it as in flight. started_at is the database's
+ * now(), the same clock finishSearchRun's completed_at uses.
+ */
+export async function createSearchRun(
+  userId: string,
+  triggeredBy: SearchRunTrigger,
+): Promise<SearchRun> {
+  const result = await getPool().query<SearchRunRow>(
+    `INSERT INTO search_runs (user_id, triggered_by)
+     VALUES ($1, $2)
+     RETURNING ${SEARCH_RUN_COLUMNS}`,
+    [userId, triggeredBy],
+  );
+  return mapSearchRunRow(result.rows[0]);
+}
+
+export interface FinishSearchRunInput {
+  sourceResults: Record<string, SearchRunSourceResult>;
+  newApplicationCount: number;
+  /** A run-level failure, or null for a run that completed. */
+  error: string | null;
+}
+
+/**
+ * Closes a search run: records its outcome and sets completed_at. Only
+ * closes a run that is still open (`completed_at IS NULL`), so a run's
+ * recorded outcome can never be overwritten by a second call. Returns the
+ * closed row, or null if there was no open run with that id.
+ *
+ * source_results is passed as a JSON string and cast, for the same reason
+ * as saveResumeAnalysis: pg would not serialize an object parameter as
+ * jsonb on its own.
+ *
+ * SANITIZED HERE, in one pass, right before the save: every string in
+ * source_results (values AND keys, at any depth, so a field added later is
+ * covered without anyone remembering to) and the run-level error go
+ * through toJsonbSafeText. Much of that text is not ours (adapter error
+ * messages, upstream response bodies, posting URLs), and if this UPDATE
+ * failed the run would stay "in flight" forever.
+ */
+export async function finishSearchRun(
+  runId: string,
+  input: FinishSearchRunInput,
+): Promise<SearchRun | null> {
+  const result = await getPool().query<SearchRunRow>(
+    `UPDATE search_runs
+     SET completed_at = now(),
+         source_results = $2::jsonb,
+         new_application_count = $3,
+         error = $4
+     WHERE id = $1 AND completed_at IS NULL
+     RETURNING ${SEARCH_RUN_COLUMNS}`,
+    [
+      runId,
+      JSON.stringify(sanitizeForJsonb(input.sourceResults)),
+      input.newApplicationCount,
+      input.error === null ? null : toJsonbSafeText(input.error),
+    ],
+  );
+  return result.rows.length > 0 ? mapSearchRunRow(result.rows[0]) : null;
+}
+
+/** A lone UTF-16 surrogate: a high one not followed by a low one, or a low one not preceded by a high one. */
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
+/**
+ * Makes a string storable in Postgres jsonb (and text): removes NUL
+ * (U+0000), which jsonb rejects as "unsupported Unicode escape sequence"
+ * and text rejects outright, and replaces each lone surrogate with U+FFFD,
+ * since jsonb rejects the escape JSON.stringify writes for one ("invalid
+ * input syntax for type json"). Every other string is returned unchanged.
+ */
+export function toJsonbSafeText(text: string): string {
+  return text.replaceAll("\u0000", "").replace(LONE_SURROGATE, "\uFFFD");
+}
+
+/** Deep copy of a JSON-shaped value with toJsonbSafeText applied to every string, object keys included. */
+function sanitizeForJsonb(value: unknown): unknown {
+  if (typeof value === "string") return toJsonbSafeText(value);
+  if (Array.isArray(value)) return value.map(sanitizeForJsonb);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, inner]) => [toJsonbSafeText(key), sanitizeForJsonb(inner)]),
+    );
+  }
+  return value;
+}
+
+/** One search run by id, or null. */
+export async function findSearchRun(runId: string): Promise<SearchRun | null> {
+  const result = await getPool().query<SearchRunRow>(
+    `SELECT ${SEARCH_RUN_COLUMNS} FROM search_runs WHERE id = $1`,
+    [runId],
+  );
+  return result.rows.length > 0 ? mapSearchRunRow(result.rows[0]) : null;
 }
 
 export interface CreateAnonymousResumeUploadInput {
