@@ -723,6 +723,113 @@ describe("PUT /preferences", () => {
     });
   });
 
+  // ------------------------------------------------------------------------
+  // Ticket d76418e (follow-up to 048f161, which found and fixed the same
+  // gap in application-preferences/routes.ts's checkText): a lone UTF-16
+  // surrogate (not well-formed Unicode, e.g. the string a JSON "\ud800"
+  // escape produces, which JSON.parse accepts even though it isn't valid
+  // text) used to either reach Postgres and come back as a raw 500, or get
+  // silently stored as U+FFFD, depending on which column it hit. This
+  // table's title_include/near_locations columns are plain text arrays, so
+  // the risk here was silent U+FFFD corruption, not necessarily a 500 --
+  // either way, parseStringList now rejects it with a clean 400 before
+  // either can happen.
+  // ------------------------------------------------------------------------
+  describe("lone UTF-16 surrogates (malformed Unicode)", () => {
+    it("rejects a lone surrogate in a titleInclude entry with a clean 400", async () => {
+      const app = buildApp({ logger: false });
+      const user = await createUser("surrogate-title@example.com");
+      const token = await signInAs(user.id);
+
+      const response = await app.inject({
+        method: "PUT",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        payload: {
+          titleInclude: ["Nic\udc00ole Engineer"],
+          nearLocations: [],
+          remoteOk: false,
+          dataSources: [],
+        },
+      });
+
+      expect(response.statusCode).toBe(400);
+      expect((response.json() as { error: string }).error).toBe("invalid_title_include");
+
+      const getResponse = await app.inject({
+        method: "GET",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+      });
+      expect(getResponse.json()).toEqual({
+        titleInclude: [],
+        nearLocations: [],
+        remoteOk: false,
+        dataSources: [],
+      });
+    });
+
+    it("rejects a lone surrogate in a nearLocations entry with a clean 400", async () => {
+      const app = buildApp({ logger: false });
+      const user = await createUser("surrogate-location@example.com");
+      const token = await signInAs(user.id);
+
+      const response = await app.inject({
+        method: "PUT",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        payload: {
+          titleInclude: [],
+          nearLocations: ["Seattle \ud800"],
+          remoteOk: false,
+          dataSources: [],
+        },
+      });
+
+      expect(response.statusCode).toBe(400);
+      expect((response.json() as { error: string }).error).toBe("invalid_near_locations");
+    });
+
+    it("a raw JSON body with a \\ud800 escape gets a clean 400, not a 500 and not a silent U+FFFD save", async () => {
+      const app = buildApp({ logger: false });
+      const user = await createUser("surrogate-wire@example.com");
+      const token = await signInAs(user.id);
+
+      // Written by hand, so the escape is exactly what a client would
+      // send on the wire -- same approach 048f161's equivalent test uses.
+      const body = JSON.stringify({
+        titleInclude: ["Engineer"],
+        nearLocations: [],
+        remoteOk: false,
+        dataSources: [],
+      }).replace('"Engineer"', '"a\\ud800b"');
+      expect(body).toContain("\\ud800");
+
+      const response = await app.inject({
+        method: "PUT",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        headers: { "content-type": "application/json" },
+        payload: body,
+      });
+
+      expect(response.statusCode).toBe(400);
+      expect((response.json() as { error: string }).error).toBe("invalid_title_include");
+
+      const getResponse = await app.inject({
+        method: "GET",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+      });
+      expect(getResponse.json()).toEqual({
+        titleInclude: [],
+        nearLocations: [],
+        remoteOk: false,
+        dataSources: [],
+      });
+    });
+  });
+
   it("never leaks a min_salary field anywhere in the response -- that field was removed from this ticket's scope", async () => {
     const app = buildApp({ logger: false });
     const user = await createUser("no-salary@example.com");

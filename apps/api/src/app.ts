@@ -5,7 +5,7 @@ import {
   type DataSourceId,
   isApplicationStatus,
 } from "@friendly-job-finder/shared";
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import { registerApplicationPreferencesRoutes } from "./application-preferences/routes.js";
 import { registerApplicationRoutes } from "./applications/routes.js";
 import { registerAuthRoutes } from "./auth/routes.js";
@@ -109,6 +109,70 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
             ...(options.logDestination === undefined ? {} : { stream: options.logDestination }),
           },
   });
+
+  // Rejects malformed UTF-8 BYTES on the wire -- an actual invalid byte
+  // sequence in the request body, not a JSON `\u`-escaped lone surrogate
+  // inside otherwise-valid-UTF-8 text (that case is well-formed at the byte
+  // level and is instead caught at the route layer -- see checkText in
+  // src/application-preferences/routes.ts and parseStringList in
+  // src/preferences/routes.ts) -- with a clean 400, instead of silently
+  // replacing each bad byte with U+FFFD and handing every route a
+  // corrupted-but-well-formed-looking string.
+  //
+  // Found during ticket d76418e's audit (follow-up to 048f161): Fastify's
+  // default `application/json` content-type parser decodes the raw body
+  // with plain `buffer.toString()`, which is Node's non-fatal UTF-8 decode
+  // -- it substitutes U+FFFD for each bad byte and never throws, so by the
+  // time JSON.parse (and then any route's own validation, including
+  // isWellFormed() checks) sees the string, the damage already happened
+  // and looks like valid input. No route-layer check can catch this,
+  // because isWellFormed() is true for a string that already contains
+  // U+FFFD -- U+FFFD is itself a well-formed code point.
+  //
+  // Fixed app-wide, once, here, rather than left as a v1-accepted
+  // limitation: Node's TextDecoder supports a `fatal` option that throws
+  // instead of substituting, so swapping the decode step for one is a
+  // small, low-risk change (same `parseAs: "buffer"`, same JSON.parse,
+  // same empty-body/invalid-JSON-syntax error codes as Fastify's own
+  // default parser -- verified against Fastify's built-in parser
+  // behavior) rather than a disproportionate one, and this is the one
+  // chokepoint every JSON route's body passes through, so fixing it here
+  // covers all of them instead of duplicating a check in each route file.
+  // Registered on the root instance, before any route is declared, so it
+  // replaces Fastify's default parser everywhere (`application/json`
+  // content-type parsers are per-content-type, not per-route, in Fastify).
+  app.addContentTypeParser(
+    "application/json",
+    { parseAs: "buffer" },
+    async (_request: FastifyRequest, body: Buffer): Promise<unknown> => {
+      if (body.length === 0) {
+        throw Object.assign(
+          new Error("Body cannot be empty when content-type is set to 'application/json'"),
+          { statusCode: 400, code: "FST_ERR_CTP_EMPTY_JSON_BODY" },
+        );
+      }
+      let text: string;
+      try {
+        // `fatal: true` is the one-line difference from Fastify's own
+        // default decode: it throws on a malformed byte sequence instead
+        // of silently substituting U+FFFD for it.
+        text = new TextDecoder("utf-8", { fatal: true }).decode(body);
+      } catch {
+        throw Object.assign(new Error("Body contains a malformed UTF-8 byte sequence."), {
+          statusCode: 400,
+          code: "invalid_utf8_body",
+        });
+      }
+      try {
+        return JSON.parse(text);
+      } catch {
+        throw Object.assign(
+          new Error("Body is not valid JSON but content-type is set to 'application/json'"),
+          { statusCode: 400, code: "FST_ERR_CTP_INVALID_JSON_BODY" },
+        );
+      }
+    },
+  );
 
   // Session cookie reading/writing for the auth routes below, and for the
   // two short-lived cookies that carry a sign-in attempt's `state` nonce

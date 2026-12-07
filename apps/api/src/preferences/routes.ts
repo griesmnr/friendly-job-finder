@@ -137,6 +137,19 @@ function parseStringList(raw: unknown, fieldName: string): FieldResult<string[]>
       return { ok: false, message: `${fieldName} must be an array of strings.` };
     }
     const trimmed = entry.trim();
+    // Lone UTF-16 surrogates (not well-formed Unicode, e.g. the literal
+    // string produced by a JSON "\ud800" escape -- JSON.parse accepts it
+    // even though it is not valid text). Ticket d76418e: 048f161 found and
+    // fixed the identical gap in application-preferences/routes.ts's
+    // checkText -- such a string either reaches Postgres and gets rejected
+    // with a raw 500, or (for a plain text/array column, as title_include
+    // and near_locations are) gets silently stored as U+FFFD, so the saved
+    // value is not what was sent. Checked before the length cap below so a
+    // malformed entry is reported as malformed, not as "too long" by
+    // coincidence of how .length counts an unpaired surrogate.
+    if (!trimmed.isWellFormed()) {
+      return { ok: false, message: `${fieldName} entries must be valid Unicode text.` };
+    }
     if (trimmed === "") {
       return { ok: false, message: `${fieldName} entries must not be empty.` };
     }
