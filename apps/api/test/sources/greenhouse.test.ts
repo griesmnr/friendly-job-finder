@@ -357,11 +357,30 @@ describe("GreenhouseSource — merging across configured board tokens", () => {
     const fetchImpl = fetchByToken({ discord: () => jsonResponse(discordFixture) });
     const source = makeSource(fetchImpl, ["discord"]);
 
-    const { jobs, skipped } = await source.search({ keyword: "Data Engineer" });
+    const { jobs, skipped } = await source.search({ keywords: ["Data Engineer"] });
 
     expect(skipped).toHaveLength(0);
     expect(jobs).toHaveLength(1);
     expect(jobs[0]?.externalId).toBe("8614971002");
+  });
+
+  it("ticket e0a549a: several keywords in ONE search() call fetch each board once and keep postings matching ANY keyword", async () => {
+    const fetchImpl = fetchByToken({
+      discord: () => jsonResponse(discordFixture),
+      airbnb: () => jsonResponse(airbnbFixture),
+    });
+    const source = makeSource(fetchImpl, ["discord", "airbnb"]);
+
+    const { jobs, skipped } = await source.search({
+      keywords: ["Data Engineer", "acquisition manager", "Product Counsel", "zzz-no-such-xyz"],
+    });
+
+    // One request per board, not one per board per keyword.
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(skipped).toHaveLength(0);
+    expect(jobs.map((j) => j.externalId).sort()).toEqual(
+      ["7995153", "8614971002", "8625545002"].sort(),
+    );
   });
 
   it("filters client-side by location", async () => {
@@ -516,7 +535,7 @@ describe("GreenhouseSource — tokenOutcomes", () => {
     // removes every job while postingCount still reports the board's real
     // size.
     const { jobs, tokenOutcomes } = await source.search({
-      keyword: "this-keyword-matches-nothing-in-the-fixture-xyz",
+      keywords: ["this-keyword-matches-nothing-in-the-fixture-xyz"],
     });
 
     expect(jobs).toHaveLength(0);

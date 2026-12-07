@@ -1705,7 +1705,7 @@ describe("SmartRecruitersSource — criteria filtering", () => {
     // "Python" appears only in jobAd.sections.qualifications.text on this
     // real fixture, never in the title ("AI Research Scientist- World
     // Model") or any other section.
-    const { jobs } = await source.search({ keyword: "Python" });
+    const { jobs } = await source.search({ keywords: ["Python"] });
 
     expect(jobs).toHaveLength(1);
     expect(jobs[0]?.externalId).toBe("744000144627757");
@@ -1729,12 +1729,64 @@ describe("SmartRecruitersSource — criteria filtering", () => {
     const source = makeSource(fetchImpl, ["BoschGroup"]);
 
     const { jobs, skipped, skipRate } = await source.search({
-      keyword: "nuclear-submarine-pilot-xyz",
+      keywords: ["nuclear-submarine-pilot-xyz"],
     });
 
     expect(jobs).toHaveLength(0);
     expect(skipped).toHaveLength(0);
     expect(skipRate).toBe(0);
+  });
+
+  it("ticket e0a549a: several keywords in ONE search() call cost ONE list fetch and ONE detail fetch per posting, not one full fan-out per keyword, and keep postings matching ANY keyword", async () => {
+    const listFetches: number[] = [];
+    const detailFetches: string[] = [];
+    const detail = (id: string, body: unknown) => () => {
+      detailFetches.push(id);
+      return jsonResponse(body);
+    };
+    const fetchImpl = makeFetch({
+      postings: {
+        BoschGroup: (offset) => {
+          listFetches.push(offset);
+          return jsonResponse({ ...postingsPage1, totalFound: postingsPage1.content.length });
+        },
+      },
+      detail: {
+        BoschGroup: {
+          "744000144627757": detail("744000144627757", detailAiResearchScientist),
+          "744000144806059": detail("744000144806059", detailCommunicationsAssistant),
+          "744000144772856": detail("744000144772856", detailContract),
+          "744000144784449": detail("744000144784449", detailPartTimeHybrid),
+          "744000144765299": detail("744000144765299", detailRemote),
+        },
+      },
+    });
+    const source = makeSource(fetchImpl, ["BoschGroup"]);
+
+    // Four saved phrases. "Python" only matches via the qualifications text
+    // (Finding 3); the last matches nothing.
+    const { jobs, skipped } = await source.search({
+      keywords: ["Python", "Communications Assistant", "project coordinator", "zzz-no-such-xyz"],
+    });
+
+    // One list page and five detail fetches, total. The old engine called
+    // search() once per phrase: 4 list fetches and 20 detail fetches here,
+    // and at real scale 4x a fan-out already sized at ~148s of a 180s
+    // budget.
+    expect(listFetches).toEqual([0]);
+    expect([...detailFetches].sort()).toEqual([
+      "744000144627757",
+      "744000144765299",
+      "744000144772856",
+      "744000144784449",
+      "744000144806059",
+    ]);
+    expect(jobs.map((job) => job.externalId).sort()).toEqual([
+      "744000144627757",
+      "744000144772856",
+      "744000144806059",
+    ]);
+    expect(skipped).toEqual([]);
   });
 });
 

@@ -92,7 +92,9 @@ interface FetchOutcome {
  *     empty per-source result. That is not an error. See filter.ts for why
  *     empty titles match nothing rather than everything.
  *  3. Fetches from every selected source CONCURRENTLY (different job
- *     boards, independent rate limits). Each source is isolated: an
+ *     boards, independent rate limits), calling each source's adapter
+ *     exactly ONCE with all of the user's title phrases (ticket e0a549a;
+ *     see fetchFromSource). Each source is isolated: an
  *     adapter that throws or exceeds its time budget becomes that source's
  *     `error`, and the others carry on (epic decision: one flaky board
  *     never blocks the run). See fetchFromSource.
@@ -250,35 +252,38 @@ export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise
 }
 
 /**
- * Searches one source once per title phrase and merges the results.
+ * Searches one source ONCE with every title phrase, and returns what it found.
  * NEVER rejects: every failure becomes the returned `error`.
  *
- * ONE CALL PER PHRASE because JobSource.search takes a single `keyword`,
- * and for some sources that keyword is what keeps the result set small at
- * all: USAJOBS searches server-side, so a call with no keyword would page
- * through every open federal posting. The keyword is only a narrowing
- * hint. Adapters apply it loosely (Greenhouse/Lever match it anywhere in
- * the title OR description), and the local filter makes the actual match
- * decision. COST: board-per-request sources (Greenhouse, Lever) re-fetch
- * every configured board once per phrase. The fix for that is a
- * multi-keyword SearchCriteria in the adapters, like the reference app's
- * `keywords`, not engine-side knowledge of which adapter is which.
+ * ONE CALL PER SOURCE PER RUN (ticket e0a549a). All phrases go to the
+ * adapter together as `keywords` ("ANY of these"), and each adapter decides
+ * how to honor that (see SearchCriteria.keywords in sources/types.ts).
+ * Board-per-request sources (Greenhouse, Lever, Ashby, Recruitee, Workable)
+ * fetch each board once, and detail-fan-out sources (SmartRecruiters,
+ * Rippling) fetch each posting's detail once, instead of once per phrase:
+ * before this, N phrases meant N identical full fan-outs against ONE time
+ * budget, so SmartRecruiters timed out for anyone with 2+ saved titles.
+ * USAJOBS, which can only search one phrase per request, loops over the
+ * phrases inside its own call. The keywords are only a narrowing hint:
+ * adapters apply them loosely (any phrase as a substring of the title OR
+ * description), and the local filter makes the actual match decision.
  *
- * Phrases run SEQUENTIALLY within a source, to be gentle on its rate
- * limit, and the FIRST failure stops further calls to it: a source that
- * just returned 429 or 401 will not do better on the next phrase.
- * Postings already fetched before a failure or timeout are kept (they are
- * real postings), so a failed source can still contribute matches.
+ * PARTIAL RESULTS. An adapter that gets part of the way and then fails can
+ * return its postings with a `partialFailure` (USAJOBS does this when a
+ * later phrase fails). Those postings are kept, since they are real, and the
+ * failure becomes this source's `error`, so a source that did not finish
+ * still shows as failed.
  *
- * Postings are deduplicated across phrases by job URL (falling back to the
- * source's own externalId for URL-less ones), so a posting that two phrases
- * both returned counts once in foundCount.
+ * Postings are deduplicated by job URL (falling back to the source's own
+ * externalId for URL-less ones), so a posting an adapter returns twice
+ * counts once in foundCount.
  *
- * TIMEOUT. The whole source (all phrases) gets `timeoutMs`. A timed-out
- * adapter call cannot be cancelled through JobSource, so it keeps running
- * in the background. `abandoned` makes sure nothing it returns afterwards is
- * merged into this run, and its eventual rejection is swallowed rather than
- * surfacing as an unhandled rejection.
+ * TIMEOUT. The call gets `timeoutMs`. A timed-out adapter call cannot be
+ * cancelled through JobSource, so it keeps running in the background.
+ * `abandoned` makes sure nothing it returns afterwards is merged into this
+ * run, and its eventual rejection is swallowed rather than surfacing as an
+ * unhandled rejection. A timed-out call contributes no postings: it is one
+ * call now, so there are no earlier per-phrase results to keep.
  */
 async function fetchFromSource(
   source: JobSource,
@@ -286,20 +291,20 @@ async function fetchFromSource(
   timeoutMs: number,
 ): Promise<FetchOutcome> {
   const collected = new Map<string, NormalizedJob>();
+  let partialFailure: unknown;
   let abandoned = false;
 
   const work = (async () => {
-    for (const phrase of phrases) {
-      const result = await source.search({ keyword: phrase });
-      if (abandoned) return;
-      if (result === null || typeof result !== "object" || !Array.isArray(result.jobs)) {
-        throw new Error("adapter returned a result with no jobs array");
-      }
-      for (const job of result.jobs) {
-        const key = dedupKey(job);
-        if (!collected.has(key)) collected.set(key, job);
-      }
+    const result = await source.search({ keywords: [...phrases] });
+    if (abandoned) return;
+    if (result === null || typeof result !== "object" || !Array.isArray(result.jobs)) {
+      throw new Error("adapter returned a result with no jobs array");
     }
+    for (const job of result.jobs) {
+      const key = dedupKey(job);
+      if (!collected.has(key)) collected.set(key, job);
+    }
+    partialFailure = result.partialFailure;
   })();
   work.catch(() => {});
 
@@ -314,6 +319,9 @@ async function fetchFromSource(
     const jobs = [...collected.values()];
     if (outcome === "timeout") {
       return { jobs, error: `timed out after ${timeoutMs}ms` };
+    }
+    if (partialFailure !== undefined && partialFailure !== null) {
+      return { jobs, error: truncate(describeError(partialFailure)) };
     }
     return { jobs, error: null };
   } catch (err) {

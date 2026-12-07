@@ -617,7 +617,7 @@ describe("RipplingSource — criteria filtering", () => {
     const keyword = words.find((w) => !"accounting manager".includes(w.toLowerCase()));
     expect(keyword).toBeTruthy();
 
-    const result = await source.search({ keyword: keyword as string });
+    const result = await source.search({ keywords: [keyword as string] });
 
     expect(result.jobs).toHaveLength(1);
   });
@@ -626,11 +626,47 @@ describe("RipplingSource — criteria filtering", () => {
     const fetchImpl = makeFetch({ lists: { rippling: () => jsonResponse(listFixture) } });
     const source = makeSource(fetchImpl);
 
-    const result = await source.search({ keyword: "zzz-no-such-keyword-anywhere-xyz" });
+    const result = await source.search({ keywords: ["zzz-no-such-keyword-anywhere-xyz"] });
 
     expect(result.jobs).toEqual([]);
     expect(result.skipped).toEqual([]);
     expect(result.skipRate).toBe(0);
+  });
+
+  it("ticket e0a549a: several keywords in ONE search() call cost ONE list fetch and ONE detail fetch per distinct posting, not one full fan-out per keyword, and keep postings matching ANY keyword", async () => {
+    const listFetches: string[] = [];
+    const detailFetches: string[] = [];
+    const inner = makeFetch({ lists: { rippling: () => jsonResponse(listFixture) } });
+    const counting: typeof fetch = async (input, init) => {
+      const url = input instanceof URL ? input : new URL(String(input));
+      const detail = /\/jobs\/([^/?]+)$/.exec(url.pathname);
+      if (detail) detailFetches.push(detail[1] as string);
+      else listFetches.push(url.pathname);
+      return inner(input, init);
+    };
+    const source = makeSource(counting);
+
+    const result = await source.search({
+      keywords: [
+        "Accounting Manager",
+        "commercial counsel",
+        "Business Systems Developer",
+        "zzz-none",
+      ],
+    });
+
+    // One list request; each of the 8 distinct postings' detail fetched
+    // exactly once. One call per phrase (the old engine) would have been 4
+    // list requests and 32 detail fetches.
+    expect(listFetches).toHaveLength(1);
+    expect(detailFetches).toHaveLength(distinctUuidsInFixture.size);
+    expect(new Set(detailFetches)).toEqual(distinctUuidsInFixture);
+    expect(result.jobs.map((job) => job.externalId).sort()).toEqual([
+      "00dbe4a0-da1e-4696-8c15-d4724a402c42",
+      "19ae5b34-e7b7-4164-99d4-fc8f84bb37fe",
+      "b16e994c-8511-4210-8d21-d343d5a25641",
+    ]);
+    expect(result.skipped).toEqual([]);
   });
 });
 

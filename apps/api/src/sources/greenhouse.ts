@@ -1,4 +1,5 @@
 import { htmlToPlainText as sharedHtmlToPlainText } from "./html.js";
+import { activeKeywords, matchesAnyKeyword } from "./keywords.js";
 import {
   AuthFailedError,
   ForbiddenError,
@@ -141,6 +142,9 @@ export class GreenhouseSource implements JobSource {
     // happened to resolve first -- preserving the exact ordered-output
     // contract every existing caller/test already depends on.
     const tokenOutcomesByIndex: (TokenOutcome | undefined)[] = new Array(total);
+    // Once per search() call, not per item (ticket e0a549a: every saved
+    // phrase arrives in this ONE call; see keywords.ts).
+    const keywords = activeKeywords(criteria);
 
     // ---------------------------------------------------------------------
     // Per-error-kind isolation policy, run through a bounded-concurrency
@@ -265,7 +269,7 @@ export class GreenhouseSource implements JobSource {
 
         let tokenSkippedCount = 0;
         for (const item of data.jobs) {
-          if (!itemMatchesCriteria(item, criteria)) continue;
+          if (!itemMatchesCriteria(item, criteria, keywords)) continue;
           const result = normalizeItem(item);
           if (result.ok) {
             jobs.push(result.job);
@@ -476,13 +480,13 @@ function parseBoardResponseShape(body: unknown, token: string): GreenhouseBoardR
 // before normalization.
 // ---------------------------------------------------------------------------
 
-function itemMatchesCriteria(item: GreenhouseJob, criteria: SearchCriteria): boolean {
-  if (criteria.keyword) {
-    const keyword = criteria.keyword.toLowerCase();
-    const title = item.title?.toLowerCase() ?? "";
-    const content = item.content?.toLowerCase() ?? "";
-    if (!title.includes(keyword) && !content.includes(keyword)) return false;
-  }
+function itemMatchesCriteria(
+  item: GreenhouseJob,
+  criteria: SearchCriteria,
+  keywords: readonly string[],
+): boolean {
+  // ANY keyword in the title or content (see keywords.ts).
+  if (!matchesAnyKeyword(keywords, item.title ?? "", item.content ?? "")) return false;
   if (criteria.location) {
     const location = criteria.location.toLowerCase();
     const itemLocation = item.location?.name?.toLowerCase() ?? "";

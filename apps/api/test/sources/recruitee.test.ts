@@ -406,7 +406,7 @@ describe("RecruiteeSource — mapping against real captured responses", () => {
     const fetchImpl = fetchByCompany({ channable: () => jsonResponse(channableFixture) });
     const source = makeSource(fetchImpl, ["channable"]);
 
-    const { jobs, skipped } = await source.search({ keyword: "mypy" });
+    const { jobs, skipped } = await source.search({ keywords: ["mypy"] });
 
     expect(skipped).toHaveLength(0);
     expect(jobs.map((j) => j.externalId)).toEqual(["2548164"]);

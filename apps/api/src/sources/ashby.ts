@@ -1,4 +1,5 @@
 import { htmlToPlainText } from "./html.js";
+import { activeKeywords, matchesAnyKeyword } from "./keywords.js";
 import {
   AuthFailedError,
   ForbiddenError,
@@ -304,6 +305,9 @@ export class AshbySource implements JobSource {
   async search(criteria: SearchCriteria): Promise<SourceSearchResult> {
     const jobs: NormalizedJob[] = [];
     const skipped: SkippedRecord[] = [];
+    // Once per search() call (ticket e0a549a: every saved phrase arrives in
+    // this ONE call, each board is still fetched once; see keywords.ts).
+    const keywords = activeKeywords(criteria);
 
     // Sequential, not Promise.all — same reasoning as Lever/Greenhouse: a
     // shared, unauthenticated public API with no per-key rate limit to
@@ -335,7 +339,7 @@ export class AshbySource implements JobSource {
 
       for (const item of data.jobs) {
         const fullDescription = buildDescription(item);
-        if (!itemMatchesCriteria(item, criteria, fullDescription)) continue;
+        if (!itemMatchesCriteria(item, criteria, fullDescription, keywords)) continue;
         const result = normalizeItem(item, boardName, fullDescription);
         if (result.ok) {
           jobs.push(result.job);
@@ -680,13 +684,10 @@ function itemMatchesCriteria(
   item: AshbyJob,
   criteria: SearchCriteria,
   fullDescription: string,
+  keywords: readonly string[],
 ): boolean {
-  if (criteria.keyword) {
-    const keyword = criteria.keyword.toLowerCase();
-    const title = item.title?.toLowerCase() ?? "";
-    const description = fullDescription.toLowerCase();
-    if (!title.includes(keyword) && !description.includes(keyword)) return false;
-  }
+  // ANY keyword in the title or full description (see keywords.ts).
+  if (!matchesAnyKeyword(keywords, item.title ?? "", fullDescription)) return false;
   if (criteria.location) {
     const location = criteria.location.toLowerCase();
     // The full search haystack — display-string locations UNION structured

@@ -396,7 +396,7 @@ describe("AshbySource — mapping against real captured responses", () => {
     const fetchImpl = fetchByBoard({ ramp: () => jsonResponse(rampFixture) });
     const source = makeSource(fetchImpl, ["ramp"]);
 
-    const { jobs, skipped } = await source.search({ keyword: "Terraform" });
+    const { jobs, skipped } = await source.search({ keywords: ["Terraform"] });
 
     expect(skipped).toHaveLength(0);
     expect(jobs.map((j) => j.externalId)).toEqual(["34413f8d-26bf-4bbc-8ade-eb309a0e2245"]);

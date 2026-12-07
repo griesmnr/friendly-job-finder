@@ -70,13 +70,34 @@ export type NormalizedJob = {
 };
 
 /** Search inputs common to every source. Add fields here, not per-adapter,
- * so every adapter keeps taking the same shape. Deliberately just these two
- * for now -- the reference repo's `SearchCriteria` also carries a
- * USAJOBS-only `keywords: string[]` field for multi-phrase "any of these"
- * search; that adapter isn't ported by this ticket, so that field has
- * nothing to read it and is left out rather than carried over unused. */
+ * so every adapter keeps taking the same shape. */
 export type SearchCriteria = {
-  keyword?: string;
+  /**
+   * Phrases to search for, "ANY of these" semantics (ticket e0a549a). The
+   * engine passes ALL of a user's saved title phrases here in ONE call per
+   * source per run, instead of calling each adapter once per phrase.
+   *
+   * Replaces the former single `keyword?: string` field rather than sitting
+   * next to it: with both present, an adapter would have to pick a rule for
+   * combining them, and the reference app's own types.ts records that
+   * ambiguity as a latent bug (setting both would have silently
+   * AND-filtered). One field, one meaning.
+   *
+   * How each adapter honors it:
+   *  - USAJOBS searches server-side, and its `Keyword` parameter has no OR
+   *    operator (see usajobs.ts), so it runs one search per phrase INSIDE
+   *    its single `search()` call and merges them.
+   *  - Every other adapter has no server-side search: it fetches each
+   *    configured board ONCE and keeps a posting when ANY keyword appears in
+   *    its title or full description (see keywords.ts). For
+   *    SmartRecruiters/Rippling that means one detail fan-out per run, not
+   *    one per phrase.
+   *
+   * Empty/absent (or only blank entries) means NO keyword restriction, the
+   * same as an absent single `keyword` meant before. See
+   * keywords.ts's `activeKeywords`.
+   */
+  keywords?: readonly string[];
   location?: string;
 };
 
@@ -135,6 +156,25 @@ export type SourceSearchResult = {
    * strict. See `TokenOutcome`.
    */
   tokenOutcomes?: TokenOutcome[];
+  /**
+   * Set when the adapter got PART of the way through a multi-step search
+   * and then hit a failure that stopped it, but still has real postings
+   * from the steps that succeeded (ticket e0a549a). `jobs`/`skipped` hold
+   * those partial results; this is the failure that cut it short.
+   *
+   * Exists because a single `search()` call now covers every keyword: an
+   * adapter that must do one server-side search per keyword (USAJOBS) would
+   * otherwise have to choose between throwing (losing the postings already
+   * fetched for earlier keywords, which the engine used to keep when it
+   * made one call per keyword) and returning them silently (hiding that
+   * later keywords were never searched). The engine records this as the
+   * source's `error` AND keeps `jobs`, the same outcome the old
+   * per-keyword loop produced.
+   *
+   * Absent on a complete result. Adapters that fail atomically keep
+   * throwing as before.
+   */
+  partialFailure?: Error;
 };
 
 /** One employer/token's outcome within a sharded `search()` call. See
