@@ -183,6 +183,14 @@ function parseInteger(raw: string, field: IntegerField): number | null | string 
   return value;
 }
 
+const WHITESPACE = /\s/;
+
+/** Same character class as the regex `[\u0000-\u001f\u007f]`, without a regex. */
+function isControlCharacter(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return code <= 0x1f || code === 0x7f;
+}
+
 /**
  * Any run of control characters (newline, carriage return, tab, ...),
  * together with the whitespace around it, becomes one space; then the
@@ -192,10 +200,44 @@ function parseInteger(raw: string, field: IntegerField): number | null | string 
  * us?" textarea and paste tabs or line breaks into any field -- and the
  * error the user would then see does not say a line break was the
  * problem. So these never reach the API (f92db7c fable review).
+ *
+ * Implemented as a single linear pass rather than one regex: the original
+ * `\s*[ctrl]+\s*` pattern backtracks quadratically on a long run of plain
+ * whitespace with no control character (ec5d28d). Output is identical.
  */
 export function normalizeText(value: string): string {
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point.
-  return value.replace(/\s*[\u0000-\u001f\u007f]+\s*/g, " ").trim();
+  const out: string[] = [];
+  const n = value.length;
+  let i = 0;
+  while (i < n) {
+    // End of the whitespace run starting at i. Control characters such as \t
+    // and \n are whitespace too, so the run can contain control characters.
+    let j = i;
+    while (j < n && WHITESPACE.test(value[j] as string)) j += 1;
+    // The regex's leading \s* gives back characters until it sits just before
+    // the LAST control character in [i, j]; that is where the match's control
+    // run starts. No control character in [i, j] means no match here.
+    let p = -1;
+    for (let q = Math.min(j, n - 1); q >= i; q -= 1) {
+      if (isControlCharacter(value[q] as string)) {
+        p = q;
+        break;
+      }
+    }
+    if (p !== -1) {
+      let k = p;
+      while (k < n && isControlCharacter(value[k] as string)) k += 1;
+      while (k < n && WHITESPACE.test(value[k] as string)) k += 1;
+      out.push(" ");
+      i = k;
+    } else {
+      // Copy through the whitespace run, always advancing at least one character.
+      const end = Math.max(j, i + 1);
+      out.push(value.slice(i, end));
+      i = end;
+    }
+  }
+  return out.join("").trim();
 }
 
 /** Form state -> the complete PUT body, or the first problem found. */
