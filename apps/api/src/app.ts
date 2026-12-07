@@ -5,7 +5,7 @@ import {
   type DataSourceId,
   isApplicationStatus,
 } from "@friendly-job-finder/shared";
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import { registerApplicationPreferencesRoutes } from "./application-preferences/routes.js";
 import { registerApplicationRoutes } from "./applications/routes.js";
 import { registerAuthRoutes } from "./auth/routes.js";
@@ -109,6 +109,79 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
             ...(options.logDestination === undefined ? {} : { stream: options.logDestination }),
           },
   });
+
+  // Rejects malformed UTF-8 BYTES on the wire -- an actual invalid byte
+  // sequence in the request body, not a JSON `\u`-escaped lone surrogate
+  // inside otherwise-valid-UTF-8 text (that case is well-formed at the byte
+  // level and is instead caught at the route layer -- see checkText in
+  // src/application-preferences/routes.ts and parseStringList in
+  // src/preferences/routes.ts) -- with a clean 400, instead of silently
+  // replacing each bad byte with U+FFFD and handing every route a
+  // corrupted-but-well-formed-looking string.
+  //
+  // Found during ticket d76418e's audit (follow-up to 048f161): Fastify's
+  // default `application/json` content-type parser decodes the raw body
+  // with plain `buffer.toString()`, which is Node's non-fatal UTF-8 decode
+  // -- it substitutes U+FFFD for each bad byte and never throws, so by the
+  // time JSON.parse (and then any route's own validation, including
+  // isWellFormed() checks) sees the string, the damage already happened
+  // and looks like valid input. No route-layer check can catch this,
+  // because isWellFormed() is true for a string that already contains
+  // U+FFFD -- U+FFFD is itself a well-formed code point.
+  //
+  // Fixed app-wide, once, here, rather than left as a v1-accepted
+  // limitation. Node's TextDecoder supports a `fatal` option that throws
+  // instead of substituting, and this is the one chokepoint every JSON
+  // route's body passes through, so fixing it here covers all of them
+  // instead of duplicating a check in each route file. Registered on the
+  // root instance, before any route is declared, so it replaces Fastify's
+  // default parser everywhere (`application/json` content-type parsers are
+  // per-content-type, not per-route, in Fastify).
+  //
+  // This parser does ONE thing of its own: decode the raw bytes with a
+  // fatal TextDecoder and answer 400 `invalid_utf8_body` if they are not
+  // valid UTF-8. Everything after that is delegated to Fastify's OWN
+  // default JSON parser, obtained via app.getDefaultJsonParser(), with
+  // the decoded text. That delegation is load-bearing, not a convenience:
+  // Fastify's default parser uses secure-json-parse, which rejects bodies
+  // containing `__proto__` or `constructor.prototype` keys (prototype-
+  // poisoning protection), and also supplies Fastify's real
+  // FST_ERR_CTP_EMPTY_JSON_BODY / FST_ERR_CTP_INVALID_JSON_BODY errors. An
+  // earlier revision of this parser called plain JSON.parse() here instead,
+  // which silently dropped that protection for every JSON route in the
+  // app -- do not reintroduce that (test/json-body-parser.test.ts covers
+  // it). The poisoning actions are read back from the instance's own
+  // config so a future `onProtoPoisoning`/`onConstructorPoisoning` option
+  // passed to Fastify() above still takes effect; both default to "error".
+  const defaultJsonParser = app.getDefaultJsonParser(
+    app.initialConfig.onProtoPoisoning ?? "error",
+    app.initialConfig.onConstructorPoisoning ?? "error",
+  );
+  app.addContentTypeParser(
+    "application/json",
+    { parseAs: "buffer" },
+    (request: FastifyRequest, body: Buffer, done) => {
+      let text: string;
+      try {
+        // `fatal: true` is the difference from Fastify's own default
+        // decode (plain buffer.toString()): it throws on a malformed byte
+        // sequence instead of silently substituting U+FFFD for it.
+        text = new TextDecoder("utf-8", { fatal: true }).decode(body);
+      } catch {
+        done(
+          Object.assign(new Error("Body contains a malformed UTF-8 byte sequence."), {
+            statusCode: 400,
+            code: "invalid_utf8_body",
+          }),
+          undefined,
+        );
+        return;
+      }
+      // Empty-body, JSON syntax, and prototype-poisoning handling all
+      // happen in Fastify's own parser -- see the comment above.
+      defaultJsonParser(request, text, done);
+    },
+  );
 
   // Session cookie reading/writing for the auth routes below, and for the
   // two short-lived cookies that carry a sign-in attempt's `state` nonce
