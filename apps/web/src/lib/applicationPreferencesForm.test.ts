@@ -210,6 +210,64 @@ describe("fromForm normalising and validation", () => {
   });
 });
 
+/** The original implementation, kept only as the behavioural oracle for the tests below. */
+const LEGACY_NORMALIZE = (value: string): string => {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: the original pattern, as the oracle.
+  const legacyPattern = /\s*[\u0000-\u001f\u007f]+\s*/g;
+  return value.replace(legacyPattern, " ").trim();
+};
+
+describe("normalizeText performance (ec5d28d)", () => {
+  it.each([
+    ["100,000 consecutive spaces", " ".repeat(100_000), ""],
+    ["100,000 spaces then a newline", `${" ".repeat(100_000)}\n`, ""],
+    [
+      "text, 100,000 spaces, then a control character",
+      `a${" ".repeat(100_000)}b\u0001`,
+      `a${" ".repeat(100_000)}b`,
+    ],
+  ])("normalizes %s well under 100ms", (_label, input, expected) => {
+    const start = performance.now();
+    const result = normalizeText(input);
+    const elapsed = performance.now() - start;
+    expect(result).toBe(expected);
+    expect(elapsed).toBeLessThan(100);
+  });
+});
+
+describe("normalizeText matches the original regex exactly", () => {
+  it.each([
+    "a \n\t b",
+    "plain  text",
+    "\n\n",
+    "    x   y\u0001 \u0002 z\u007f  ",
+    "\u0001\u0002 \u0003",
+    "a\n   \u0001b",
+    "a\u0001 \u0002b",
+    "",
+    "   ",
+  ])("on %j", (input) => {
+    expect(normalizeText(input)).toBe(LEGACY_NORMALIZE(input));
+  });
+
+  it("agrees on 3,000 seeded random strings built from tricky characters", () => {
+    const alphabet = ["a", " ", "\t", "\n", "\r", "\u000b", "\u0001", "\u007f", " ", " ", "﻿", "b"];
+    let seed = 12345;
+    const next = (): number => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      return seed;
+    };
+    for (let run = 0; run < 3000; run += 1) {
+      const length = next() % 25;
+      let input = "";
+      for (let index = 0; index < length; index += 1) {
+        input += alphabet[next() % alphabet.length];
+      }
+      expect(normalizeText(input), JSON.stringify(input)).toBe(LEGACY_NORMALIZE(input));
+    }
+  });
+});
+
 describe("isSafeHttpUrl", () => {
   it.each(["https://github.com/x", "http://example.com", "  https://example.com  "])(
     "accepts %s",
