@@ -10,27 +10,19 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-// `configured: true` here (not the all-empty, first-time-user default) so
-// every pre-existing test below -- written before `configured` existed,
-// and asserting "Saved.", no redirect -- keeps exercising a RETURNING
-// user who happens to have saved all-empty preferences, a legitimate and
-// distinct state from "never saved anything" (ticket 910924a). Tests for
-// the first-time redirect itself use NEW_USER_PREFERENCES below instead.
+// All-empty preferences, used as the default stub response for most tests
+// below. Ticket 910924a once distinguished this from a genuinely
+// never-saved user via a `configured` field (and a separate
+// NEW_USER_PREFERENCES constant); ticket 95b350a removed that field --
+// every successful save redirects to the dashboard now regardless of
+// whether the user had saved anything before, so the distinction no
+// longer has any observable effect on this page and the two constants
+// collapsed into this one.
 const EMPTY_PREFERENCES: SearchPreferencesResponse = {
   titleInclude: [],
   nearLocations: [],
   remoteOk: false,
   dataSources: [],
-  configured: true,
-};
-
-/** What GET /preferences answers for a user who has never saved anything yet. */
-const NEW_USER_PREFERENCES: SearchPreferencesResponse = {
-  titleInclude: [],
-  nearLocations: [],
-  remoteOk: false,
-  dataSources: [],
-  configured: false,
 };
 
 const SUGGESTIONS_URL = "/api/preferences/suggested-titles";
@@ -118,7 +110,6 @@ describe("PreferencesPage", () => {
       nearLocations: ["Seattle, WA"],
       remoteOk: true,
       dataSources: ["greenhouse", "lever"],
-      configured: true,
     };
     stubApi({ preferences: saved, suggestions: ["Should Not Appear"] });
 
@@ -137,7 +128,7 @@ describe("PreferencesPage", () => {
   });
 
   it("starts from all-empty defaults for a user who has never saved any", async () => {
-    stubApi({ preferences: NEW_USER_PREFERENCES });
+    stubApi({ preferences: EMPTY_PREFERENCES });
 
     render(<PreferencesPage />);
 
@@ -200,7 +191,7 @@ describe("PreferencesPage", () => {
     fireEvent.click(screen.getByTestId("save-preferences-button"));
 
     await waitFor(() => {
-      expect(screen.getByTestId("save-preferences-status")).toHaveTextContent("Saved.");
+      expect(window.location.pathname).toBe("/dashboard");
     });
 
     const [url, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
@@ -302,33 +293,88 @@ describe("PreferencesPage", () => {
     fireEvent.click(screen.getByTestId("save-preferences-button"));
 
     await waitFor(() => {
-      expect(screen.getByTestId("save-preferences-status")).toHaveTextContent("Saved.");
+      expect(window.location.pathname).toBe("/dashboard");
     });
     const [, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
     expect(JSON.parse(init.body as string).dataSources).toEqual([]);
   });
 
-  it("shows an error message instead of crashing when save fails", async () => {
-    stubApi();
+  describe("no redirect on a FAILED save (ticket 95b350a)", () => {
+    it.each([
+      ["a 500 server error", () => new Response(null, { status: 500 })],
+      [
+        "a 400 validation failure",
+        () => jsonResponse({ error: "invalid_title_include", message: "bad" }, 400),
+      ],
+    ])(
+      "shows an error message instead of crashing, and does not redirect, on %s",
+      async (_label, make) => {
+        stubApi();
 
-    render(<PreferencesPage />);
-    await waitFor(() => {
-      expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+        render(<PreferencesPage />);
+        await waitFor(() => {
+          expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+        });
+
+        vi.stubGlobal("fetch", vi.fn().mockResolvedValue(make()));
+        fireEvent.click(screen.getByTestId("save-preferences-button"));
+
+        await waitFor(() => {
+          expect(screen.getByTestId("save-preferences-status")).toHaveTextContent(
+            /something went wrong/i,
+          );
+        });
+        expect(window.location.pathname).toBe("/preferences");
+      },
+    );
+
+    it("shows an error message instead of crashing, and does not redirect, on a network failure (fetch rejects)", async () => {
+      stubApi();
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+      fireEvent.click(screen.getByTestId("save-preferences-button"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-status")).toHaveTextContent(
+          /something went wrong/i,
+        );
+      });
+      expect(window.location.pathname).toBe("/preferences");
     });
 
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 500 })));
-    fireEvent.click(screen.getByTestId("save-preferences-button"));
+    it("redirects to the splash page, NOT the dashboard, on a 401 during save (session expired mid-edit)", async () => {
+      stubApi();
 
-    await waitFor(() => {
-      expect(screen.getByTestId("save-preferences-status")).toHaveTextContent(
-        /something went wrong/i,
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      vi.stubGlobal(
+        "fetch",
+        vi
+          .fn()
+          .mockResolvedValue(
+            jsonResponse({ error: "unauthenticated", message: "Sign in to continue." }, 401),
+          ),
       );
+      fireEvent.click(screen.getByTestId("save-preferences-button"));
+
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/");
+      });
+      expect(window.location.pathname).not.toBe("/dashboard");
     });
   });
 
-  describe("first-save auto-redirect for a first-time user (ticket 910924a)", () => {
+  describe("redirect to the dashboard on every successful save (ticket 95b350a)", () => {
     it('redirects to the dashboard (replace, not push) after a first-time user\'s first successful save, instead of showing "Saved."', async () => {
-      stubApi({ preferences: NEW_USER_PREFERENCES });
+      stubApi({ preferences: EMPTY_PREFERENCES });
 
       render(<PreferencesPage />);
       await waitFor(() => {
@@ -338,10 +384,7 @@ describe("PreferencesPage", () => {
       const replaceSpy = vi.spyOn(window.history, "replaceState");
       const pushSpy = vi.spyOn(window.history, "pushState");
 
-      vi.stubGlobal(
-        "fetch",
-        vi.fn().mockResolvedValue(jsonResponse({ ...NEW_USER_PREFERENCES, configured: true })),
-      );
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(EMPTY_PREFERENCES)));
       fireEvent.click(screen.getByTestId("save-preferences-button"));
 
       await waitFor(() => {
@@ -356,8 +399,14 @@ describe("PreferencesPage", () => {
       pushSpy.mockRestore();
     });
 
-    it('keeps today\'s behavior for a returning user who already had saved preferences: shows "Saved.", stays on the page, no redirect', async () => {
-      stubApi(); // EMPTY_PREFERENCES -- configured: true, a returning user.
+    it('also redirects to the dashboard (replace, not push) for a RETURNING user editing already-saved preferences -- ticket 910924a\'s first-time-only special case is gone, no more "Saved." no-redirect behavior', async () => {
+      const saved: SearchPreferencesResponse = {
+        titleInclude: ["Staff Engineer"],
+        nearLocations: [],
+        remoteOk: false,
+        dataSources: [],
+      };
+      stubApi({ preferences: saved });
 
       render(<PreferencesPage />);
       await waitFor(() => {
@@ -365,33 +414,32 @@ describe("PreferencesPage", () => {
       });
 
       const replaceSpy = vi.spyOn(window.history, "replaceState");
+      const pushSpy = vi.spyOn(window.history, "pushState");
 
-      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(EMPTY_PREFERENCES)));
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(saved)));
       fireEvent.click(screen.getByTestId("save-preferences-button"));
 
       await waitFor(() => {
-        expect(screen.getByTestId("save-preferences-status")).toHaveTextContent("Saved.");
+        expect(window.location.pathname).toBe("/dashboard");
       });
 
-      expect(window.location.pathname).toBe("/preferences");
-      expect(replaceSpy).not.toHaveBeenCalled();
+      expect(replaceSpy).toHaveBeenCalled();
+      expect(pushSpy).not.toHaveBeenCalled();
+      expect(screen.queryByTestId("save-preferences-status")).not.toHaveTextContent("Saved.");
 
       replaceSpy.mockRestore();
+      pushSpy.mockRestore();
     });
 
-    it("does NOT redirect on a second save in the same visit, even though the first save's own response now says configured: true (the first-time flag is fixed at load, not re-evaluated)", async () => {
-      stubApi({ preferences: NEW_USER_PREFERENCES });
+    it("redirects again on a SECOND successful save in the same visit -- there is no one-time flag left to exhaust", async () => {
+      stubApi({ preferences: EMPTY_PREFERENCES });
 
       render(<PreferencesPage />);
       await waitFor(() => {
         expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
       });
 
-      // First save: a first-time user, so this redirects.
-      vi.stubGlobal(
-        "fetch",
-        vi.fn().mockResolvedValue(jsonResponse({ ...NEW_USER_PREFERENCES, configured: true })),
-      );
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(EMPTY_PREFERENCES)));
       fireEvent.click(screen.getByTestId("save-preferences-button"));
       await waitFor(() => {
         expect(window.location.pathname).toBe("/dashboard");
@@ -412,17 +460,15 @@ describe("PreferencesPage", () => {
             nearLocations: [],
             remoteOk: false,
             dataSources: [],
-            configured: true,
           }),
         ),
       );
       fireEvent.click(screen.getByTestId("save-preferences-button"));
 
       await waitFor(() => {
-        expect(screen.getByTestId("save-preferences-status")).toHaveTextContent("Saved.");
+        expect(replaceSpy).toHaveBeenCalled();
       });
-      // The second save must not have triggered another redirect.
-      expect(replaceSpy).not.toHaveBeenCalled();
+      expect(window.location.pathname).toBe("/dashboard");
 
       replaceSpy.mockRestore();
     });
@@ -477,7 +523,7 @@ describe("PreferencesPage", () => {
       vi.stubGlobal("fetch", saveFetch);
       fireEvent.click(screen.getByTestId("save-preferences-button"));
       await waitFor(() => {
-        expect(screen.getByTestId("save-preferences-status")).toHaveTextContent("Saved.");
+        expect(window.location.pathname).toBe("/dashboard");
       });
       const [, init] = saveFetch.mock.calls[0] as [string, RequestInit];
       expect(JSON.parse(init.body as string).titleInclude).toEqual(["Backend Engineer"]);

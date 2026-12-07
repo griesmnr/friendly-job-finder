@@ -28,10 +28,6 @@ const DEFAULT_PREFERENCES: SearchPreferencesResponse = {
   nearLocations: [],
   remoteOk: false,
   dataSources: [],
-  // This constant is only ever returned for a user with no saved row (see
-  // its one call site below) -- `configured` is hardcoded false here for
-  // exactly that reason, not computed.
-  configured: false,
 };
 
 /**
@@ -224,11 +220,6 @@ function toResponse(preferences: {
     // db/types.ts for the one way this invariant could in principle be
     // violated (a row written outside this module).
     dataSources: preferences.dataSources as DataSourceId[],
-    // Both call sites below only ever call toResponse with a row that is
-    // known to exist -- GET's branch where `preferences !== null`, and PUT
-    // right after upsertSearchPreferences succeeds -- so `configured` is
-    // hardcoded true here, not computed.
-    configured: true,
   };
 }
 
@@ -247,14 +238,12 @@ export function registerPreferencesRoutes(
    * for "no row yet", since "nothing configured" is a normal, expected
    * state for a brand-new user (see DEFAULT_PREFERENCES's comment).
    *
-   * `configured` (ticket 910924a) is true iff a saved row exists -- the
-   * same `preferences !== null` check this handler already does to pick
-   * its response, just also surfaced on the wire. apps/web's
-   * PreferencesPage uses it to tell a first-time user (who reaches this
-   * page via SplashPage's or DashboardPage's redirect/CTA, never having
-   * seen Settings) from a returning one editing already-saved
-   * preferences, and auto-redirects only the former to the dashboard
-   * after a successful save.
+   * No longer carries a `configured` flag (ticket 910924a added one,
+   * ticket 95b350a removed it): it existed only so apps/web's
+   * PreferencesPage could tell a first-time save from a returning user's
+   * and auto-redirect just the former to the dashboard. Nicole reversed
+   * that distinction -- every successful save redirects now -- so nothing
+   * reads this flag anymore.
    */
   app.get("/preferences", { preHandler: requireSession }, async (request) => {
     const user = request.authUser as NonNullable<typeof request.authUser>;

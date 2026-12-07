@@ -22,7 +22,7 @@ type LoadState = "loading" | "redirecting" | "error" | "ready";
 export const SUGGESTION_RETRY_DELAYS_MS: readonly number[] = [
   1000, 2000, 3000, 5000, 5000, 8000, 8000, 10000,
 ];
-type SaveState = "idle" | "saving" | "saved" | "error";
+type SaveState = "idle" | "saving" | "error";
 
 /**
  * Display labels for the 8 known adapter ids. Names only -- no adapter
@@ -69,13 +69,15 @@ const DATA_SOURCE_LABELS: Record<DataSourceId, string> = {
  * exclusively through Settings -- so the dashboard is the one exit that
  * always makes sense here.
  *
- * First-save auto-redirect (ticket 910924a): a successful save for a
- * first-time user (one who reached this page via SplashPage's or
- * DashboardPage's redirect/CTA above and has never saved preferences
- * before) redirects straight to the dashboard instead of leaving them on
- * this page -- see isFirstTimeRef below. A returning user editing
- * already-saved preferences keeps today's behavior exactly: "Saved.",
- * stay on the page, use the link if they want to leave.
+ * Save-then-redirect (ticket 95b350a): EVERY successful save -- first-time
+ * or returning user, it makes no difference -- redirects straight to the
+ * dashboard instead of leaving the user on this page. Ticket 910924a
+ * originally special-cased this to first-time saves only (tracked via an
+ * `isFirstTimeRef`/GET `configured` flag, now removed) and left a
+ * returning user on a quiet "Saved." message; Nicole reversed that
+ * decision once all preferences settled onto this one page, reasoning
+ * there's no reason left to treat the two cases differently. A FAILED save
+ * never redirects, regardless of which kind of user hit Save.
  */
 export default function PreferencesPage() {
   const [loadState, setLoadState] = useState<LoadState>("loading");
@@ -105,23 +107,6 @@ export default function PreferencesPage() {
   const titleIncludeRef = useRef<string[]>([]);
   // The pre-fill decision is made exactly once per page visit.
   const prefillDecidedRef = useRef(false);
-
-  // Whether a successful save should auto-redirect to the dashboard
-  // (ticket 910924a). Captured ONCE in the load effect below, from GET
-  // /preferences' `configured` field: true means no saved row existed
-  // when this page loaded, i.e. a first-time user who reached this page
-  // via SplashPage's sign-in redirect or DashboardPage's empty-state CTA
-  // and has never saved preferences. For them the dashboard is the right
-  // place to land after saving, the same place the back link goes.
-  // Turned off the moment it's acted on in handleSave, so a second
-  // save in the same visit (same mounted page) is never redirected again
-  // -- it is NEVER re-derived from a later response (not the PUT
-  // response, which naturally answers `configured: true` once a row
-  // exists, and not a re-fetch), only ever set from the initial GET and
-  // cleared by handleSave, since re-deriving it from "does a row exist
-  // now" is exactly what would make the first save's own success flip it
-  // and quietly break this.
-  const isFirstTimeRef = useRef(false);
 
   useEffect(() => {
     titleIncludeRef.current = titleInclude;
@@ -153,7 +138,6 @@ export default function PreferencesPage() {
         setNearLocations(result.data.nearLocations);
         setRemoteOk(result.data.remoteOk);
         setDataSources(result.data.dataSources);
-        isFirstTimeRef.current = !result.data.configured;
         setLoadState("ready");
       } catch {
         if (!cancelled) setLoadState("error");
@@ -283,25 +267,19 @@ export default function PreferencesPage() {
         setSaveState("error");
         return;
       }
-      if (isFirstTimeRef.current) {
-        // First-time setup complete -- the natural "I'm done" moment
-        // (ticket 910924a). Cleared before navigating, so if this same
-        // mounted page saves again later in the visit, that second save
-        // falls through to ordinary "Saved." behavior below instead of
-        // redirecting again. Replace, not push -- same reasoning as the
-        // 401 redirect above: this unasked-for redirect should not leave
-        // "/preferences" as a Back-able history entry for a user who
-        // never chose to visit it directly.
-        isFirstTimeRef.current = false;
-        // Back to "idle" rather than leaving "saving": there's no
-        // "Saved." to show for a page that's being navigated away from,
-        // and this keeps the Save button from being stuck disabled if
-        // navigation doesn't unmount this component immediately.
-        setSaveState("idle");
-        navigate("/dashboard", { replace: true });
-        return;
-      }
-      setSaveState("saved");
+      // Every successful save redirects straight to the dashboard
+      // (ticket 95b350a) -- no more first-time-only special case (that was
+      // ticket 910924a's isFirstTimeRef, now removed entirely). Replace,
+      // not push -- same reasoning as the 401 redirect above: this
+      // unasked-for redirect should not leave "/preferences" as a
+      // Back-able history entry.
+      //
+      // Back to "idle" rather than leaving "saving": there's nothing to
+      // show on a page that's being navigated away from, and this keeps
+      // the Save button from being stuck disabled if navigation doesn't
+      // unmount this component immediately.
+      setSaveState("idle");
+      navigate("/dashboard", { replace: true });
     } catch {
       setSaveState("error");
     }
@@ -456,7 +434,6 @@ export default function PreferencesPage() {
               {saveState === "saving" ? "Saving..." : "Save preferences"}
             </Button>
             <output data-testid="save-preferences-status" aria-live="polite" className="text-sm">
-              {saveState === "saved" && "Saved."}
               {saveState === "error" && "Something went wrong. Mind trying again?"}
             </output>
           </div>
