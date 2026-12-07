@@ -1006,6 +1006,20 @@ describe("DashboardPage", () => {
       });
       expect(screen.getByText("Backlog")).toBeInTheDocument();
 
+      // Before the dismiss: funnel/summary/pills all reflect one backlog
+      // application and zero not_interested -- verified explicitly here
+      // (not just "by inspection") so the after-dismiss assertions below
+      // prove a real change, not an assumption about the starting state.
+      expect(screen.getByTestId("status-funnel-bar-backlog")).toHaveAttribute("data-count", "1");
+      expect(screen.getByTestId("status-summary-segment-backlog")).toHaveAttribute(
+        "data-count",
+        "1",
+      );
+      expect(screen.getByTestId("status-filter-backlog")).toHaveTextContent("Backlog (1)");
+      expect(screen.getByTestId("status-filter-not_interested")).toHaveTextContent(
+        "Not interested (0)",
+      );
+
       fireEvent.click(screen.getByTestId("not-interested-button"));
 
       await waitFor(() => {
@@ -1015,6 +1029,22 @@ describe("DashboardPage", () => {
       // the button that triggered it is gone (no longer an eligible row).
       expect(screen.queryByText("Backlog")).not.toBeInTheDocument();
       expect(screen.queryByTestId("not-interested-button")).not.toBeInTheDocument();
+
+      // After the dismiss: the funnel/summary/pill counts actually moved,
+      // not just the row's own badge. StatusFunnel excludes not_interested
+      // entirely (same as "closed"), and with the one application now
+      // not_interested every funnel-eligible status is back to 0, so the
+      // whole funnel renders nothing (it returns null once every status it
+      // covers is at 0) -- not merely an empty backlog bar.
+      expect(screen.queryByTestId("status-funnel")).not.toBeInTheDocument();
+      expect(screen.getByTestId("status-summary-segment-backlog")).toHaveAttribute(
+        "data-count",
+        "0",
+      );
+      expect(screen.getByTestId("status-filter-backlog")).toHaveTextContent("Backlog (0)");
+      expect(screen.getByTestId("status-filter-not_interested")).toHaveTextContent(
+        "Not interested (1)",
+      );
 
       // The actual request really went to the new endpoint, POST, for this
       // application's id -- not inferred purely from the UI outcome above.
@@ -1066,6 +1096,51 @@ describe("DashboardPage", () => {
       // Must not silently look like it worked: still Backlog, button still offered.
       expect(screen.getByText("Backlog")).toBeInTheDocument();
       expect(screen.getByTestId("not-interested-button")).toBeInTheDocument();
+    });
+
+    it("on a 409, refetches the application list instead of leaving a dead-end retry -- the button disappears once the refetch shows the app is no longer eligible", async () => {
+      // Simulates the actual race the 409 means: by the time this click
+      // landed, the application had already moved to "applied" elsewhere
+      // (another tab, an email-derived update, ...). A plain retry of the
+      // same POST would just 409 again forever; what should actually
+      // happen is the list re-fetching and the row updating to match.
+      let applicationsCallCount = 0;
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/not-interested")) {
+          return Promise.resolve(
+            jsonResponse({ error: "ineligible_status", message: "nope" }, 409),
+          );
+        }
+        applicationsCallCount += 1;
+        const currentStatus = applicationsCallCount === 1 ? "backlog" : "applied";
+        const refetchedBody: ListApplicationsResponse = {
+          applications: [
+            makeApplication({ id: "app-1", company: "Acme", role: "Engineer", currentStatus }),
+          ],
+          pagination: { limit: 20, offset: 0, total: 1 },
+        };
+        return Promise.resolve(jsonResponse(refetchedBody));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("not-interested-button")).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByTestId("not-interested-button"));
+
+      // The refetch happened (a second GET /applications beyond the
+      // initial page load) and the row now reflects the server's current
+      // state: "Applied", no dismiss button -- no longer eligible, so
+      // nothing left inviting a retry that could only ever 409 again.
+      await waitFor(() => {
+        expect(screen.getByText("Applied")).toBeInTheDocument();
+      });
+      expect(applicationsCallCount).toBeGreaterThanOrEqual(2);
+      expect(screen.queryByTestId("not-interested-button")).not.toBeInTheDocument();
     });
   });
 

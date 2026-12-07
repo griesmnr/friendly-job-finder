@@ -197,11 +197,35 @@ export default function DashboardPage() {
     );
   }
 
+  /**
+   * Re-fetches the full applications list and replaces local state with
+   * whatever the server currently reports. Used when a dismiss attempt
+   * 409s (ineligible_status): that means this row's assumed eligibility
+   * was already stale by the time the click fired (the application's
+   * status changed elsewhere -- another tab, an email-derived update --
+   * since this page loaded), so a plain retry of the same request would
+   * just 409 again against that same stale snapshot. Refreshing from the
+   * server instead means the row (badge, and whether the button is even
+   * still offered) reflects reality on the next render, rather than
+   * leaving a dead-end "try again" on screen that cannot actually work.
+   * Silent on failure here (keeps whatever was already loaded) -- the
+   * inline error message ApplicationRow already shows is what tells the
+   * user something didn't go as expected either way.
+   */
+  async function refetchApplications() {
+    const result = await listApplications();
+    if (result.ok) {
+      setApplications(result.data.applications);
+      setPagination(result.data.pagination);
+    }
+  }
+
   // Per-status counts across ALL loaded applications (not the
   // search/filter-narrowed subset below) -- the summary bar and the pill
   // counters must reflect what's actually loaded regardless of whatever
-  // the user currently has filtered or searched for. Only the 8 known
-  // statuses are counted; a null ("no status yet") or unrecognized status
+  // the user currently has filtered or searched for. Only the 9 known
+  // statuses (APPLICATION_STATUSES, "not_interested" included as of ticket
+  // f1c6cc0) are counted; a null ("no status yet") or unrecognized status
   // (see STATUS_META's lookup comment) simply isn't part of this funnel
   // summary.
   const counts = useMemo(() => {
@@ -411,6 +435,7 @@ export default function DashboardPage() {
                     key={application.id}
                     application={application}
                     onMarkedNotInterested={handleMarkedNotInterested}
+                    onStatusConflict={refetchApplications}
                   />
                 ))}
               </motion.div>
@@ -436,9 +461,12 @@ export default function DashboardPage() {
 function ApplicationRow({
   application,
   onMarkedNotInterested,
+  onStatusConflict,
 }: {
   application: ApplicationResponse;
   onMarkedNotInterested: (applicationId: string, event: ApplicationStatusEventResponse) => void;
+  /** Called on a 409 (ineligible_status) response -- see its definition in DashboardPage for why. */
+  onStatusConflict: () => Promise<void>;
 }) {
   const [isSubmitting, setIsSubmitting] = useState(false);
   // Shown inline rather than silently retried or swallowed -- a failed
@@ -474,6 +502,18 @@ function ApplicationRow({
     const result = await markNotInterested(application.id);
     setIsSubmitting(false);
     if (!result.ok) {
+      if (result.status === 409) {
+        // Stale assumption, not a transient failure -- this application's
+        // eligibility already changed (another tab, an email-derived
+        // update, ...) by the time this click fired. A plain "try again"
+        // would just 409 again against that same stale snapshot, so this
+        // refreshes the whole list from the server instead: the badge and
+        // button above update to match reality, and the message says so
+        // rather than inviting a retry that can't succeed.
+        setActionError("This application's status changed elsewhere -- refreshing...");
+        await onStatusConflict();
+        return;
+      }
       setActionError("Couldn't update this one -- try again?");
       return;
     }

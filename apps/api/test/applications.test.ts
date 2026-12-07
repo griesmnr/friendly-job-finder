@@ -10,6 +10,7 @@ import {
   createSession,
   createUser,
   getApplicationStatusHistory,
+  getCurrentApplicationStatus,
   linkResumeToUser,
 } from "../src/db/queries.js";
 import { truncateTestTables } from "./helpers/test-db-guard.js";
@@ -594,6 +595,50 @@ describe("POST /applications/:id/not-interested", () => {
       expect(history.at(-1)?.source).toBe("manual");
     },
   );
+
+  it("still reports not_interested -- not a revert to the prior status -- when the latest existing event is future-dated", async () => {
+    // Reproduces a real failure mode: an email-derived (or hand-seeded)
+    // status_events row can carry a detected_at ahead of real time.
+    // getCurrentApplicationStatus/getApplicationStatusHistory both order by
+    // detected_at (then id) to find "the latest" -- so if the new
+    // not_interested row were stamped with a bare now(), it would sort
+    // BEFORE this future row, and the application's reported status would
+    // revert to "backlog" (silently, on the very next read) instead of
+    // staying "not_interested". See markApplicationNotInterested's
+    // GREATEST(now(), ...) fix in src/db/queries.ts.
+    const app = buildApp({ logger: false });
+    const user = await createUser("future-dated@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Future Co",
+      role: "Engineer",
+    });
+    const farFuture = new Date(Date.now() + 1000 * 60 * 60 * 24 * 365);
+    await addStatusEvent({
+      applicationId: application.id,
+      status: "backlog",
+      source: "search",
+      detectedAt: farFuture,
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/applications/${application.id}/not-interested`,
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect((response.json() as { status: string }).status).toBe("not_interested");
+
+    // The real, durable signal: re-reading history/current-status afterward
+    // must still say not_interested, not revert to "backlog" because the
+    // new row sorted before the future-dated one.
+    const history = await getApplicationStatusHistory(application.id);
+    expect(history.at(-1)?.status).toBe("not_interested");
+    expect(history.at(-1)?.detectedAt.getTime()).toBeGreaterThanOrEqual(farFuture.getTime());
+    expect(await getCurrentApplicationStatus(application.id)).toBe("not_interested");
+  });
 
   it.each(["applied", "interviewing", "rejected", "closed"] as const)(
     "rejects marking an application not_interested when its current status is '%s', and writes no row",
