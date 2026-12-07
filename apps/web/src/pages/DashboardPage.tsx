@@ -460,12 +460,19 @@ export default function DashboardPage() {
  * dynamically. Originally (pre-ticket ce4e2a0) this accent was
  * backlog-only (#caa569): backlog is still additionally sorted first by
  * the caller, so "stuck waiting on Nicole specifically" still gets both
- * position AND the most attention-grabbing color in the palette, not just
- * one or the other -- but every other status now gets its own accent too,
- * instead of the flat border-l-transparent it used to fall back to. A
- * null or unrecognized status (see the comment on `meta` below) still
- * falls back to border-l-transparent -- this build has no color to use for
- * a status it doesn't know about.
+ * position AND a prominent color -- but NOT, contrary to what this comment
+ * previously claimed, "the most attention-grabbing color in the palette":
+ * against this app's real (always-dark, #171513) background, backlog's
+ * ~7.89:1 contrast is outranked by applied, heard_back and interviewing's
+ * un-tonedown contrast. See statusVisuals.ts's STATUS_ROW_ACCENT_CLASS
+ * comment for the full before/after reasoning -- applied in particular was
+ * the actual highest-contrast (~15.07:1, the brightest border on the whole
+ * dashboard, not backlog) until Nicole approved toning it down to ~3.39:1.
+ * Every other status now gets its own accent too, instead of the flat
+ * border-l-transparent it used to fall back to. A null or unrecognized
+ * status (see the comment on `meta` below) still falls back to
+ * border-l-transparent -- this build has no color to use for a status it
+ * doesn't know about.
  */
 function ApplicationRow({
   application,

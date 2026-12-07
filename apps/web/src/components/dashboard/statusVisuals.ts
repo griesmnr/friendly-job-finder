@@ -105,30 +105,47 @@ export const STATUS_DOT_CLASS: Record<ApplicationStatus, string> = {
  * obviously inconsistent side by side.
  *
  * Visual judgment call on the two deliberately-extreme colors in this
- * palette (ticket ce4e2a0), recorded here rather than silently assumed:
- *   - applied (#ede9e4, near-white): at 5% opacity the tint is essentially
- *     imperceptible and the border itself reads very faint against the
- *     page background. Judged ACCEPTABLE, not a bug -- "applied" was
- *     already deliberately given the least-emphasized color in this
- *     palette (see STATUS_COLOR_HEX's own comment), so an accent that's
- *     nearly invisible is consistent with that intent.
- *   - closed (#2d2a27, near-black): unlike the small-dot context (where
- *     near-black was chosen specifically so closed reads as
- *     "intentionally almost invisible"), a solid near-black 4px-wide left
- *     border spanning the full row height is considerably more visually
- *     prominent than a small dot ever was -- arguably the MOST
- *     eye-catching border of all nine statuses, which is the opposite of
- *     "closed" items' intended de-emphasis. Implemented per this ticket's
- *     explicit instruction to apply the identical formula to every status
- *     uniformly (and to leave STATUS_COLOR_HEX itself unchanged), but
- *     flagged here as a likely follow-up candidate -- e.g. a lower
- *     border opacity specifically for closed -- rather than silently
- *     assumed fine.
+ * palette (ticket ce4e2a0), corrected during review after the first
+ * implementation pass reasoned about this backwards. The first pass
+ * assumed the dashboard renders on a light page background when judging
+ * which borders would look too prominent or too faint; it doesn't --
+ * index.html hardcodes `class="dark"` (see src/lib/theme.ts) and every row
+ * sits on `--background`'s real value, #171513 (near-black). Contrast
+ * against THAT background, not an assumed light one, is what actually
+ * matters:
+ *   - closed (#2d2a27, near-black): contrast ratio against #171513 is
+ *     ~1.28:1 -- genuinely near-invisible, exactly matching this color's
+ *     documented original intent in STATUS_COLOR_HEX above ("intentionally
+ *     almost invisible against the page"). Not a problem, despite the
+ *     first pass flagging it as the likely-most-prominent border of the
+ *     nine -- that judgment assumed a light background and doesn't hold.
+ *   - applied (#ede9e4, near-white): contrast ratio against #171513 is
+ *     ~15.07:1 -- the HIGHEST of all nine statuses, making its full-opacity
+ *     border the single most eye-catching accent on the whole dashboard.
+ *     That's backwards from the design goal: backlog is meant to carry the
+ *     most attention ("stuck waiting on Nicole specifically"), and applied
+ *     is also likely the single most common status in practice, so an
+ *     applied-dominated dashboard would end up covered in bright white
+ *     bars. Nicole was asked directly and approved toning it down (see
+ *     STATUS_ROW_ACCENT_CLASS's `applied` entry below, which uses a
+ *     dimmed `/40` border opacity instead of full opacity -- effective
+ *     contrast against #171513 drops to ~3.39:1, well below backlog's
+ *     ~7.89:1 and comfortably above fully-invisible (1:1), i.e. calm
+ *     rather than either loud or indistinguishable from "no status").
+ *     The background tint stays at the shared `/5` -- already subtle
+ *     enough pre- and post-tonedown that it doesn't need its own change.
  */
 export const STATUS_ROW_ACCENT_CLASS: Record<ApplicationStatus, string> = {
   backlog: "border-l-[#caa569] bg-[#caa569]/5",
   needs_action: "border-l-[#de7258] bg-[#de7258]/5",
-  applied: "border-l-[#ede9e4] bg-[#ede9e4]/5",
+  // applied is the one deliberate exception to "border opacity always
+  // matches STATUS_COLOR_HEX at full strength" -- see the comment block
+  // above. Still a literal string (no interpolation), still has its own
+  // `/5` background tint identical in form to every other status; only the
+  // border's own opacity suffix (`/40` instead of implicit full opacity)
+  // differs, specifically to detune what would otherwise be the single
+  // brightest border on the dashboard.
+  applied: "border-l-[#ede9e4]/40 bg-[#ede9e4]/5",
   heard_back: "border-l-[#7dcd9a] bg-[#7dcd9a]/5",
   interviewing: "border-l-[#47c675] bg-[#47c675]/5",
   offer: "border-l-[#2cae5b] bg-[#2cae5b]/5",
