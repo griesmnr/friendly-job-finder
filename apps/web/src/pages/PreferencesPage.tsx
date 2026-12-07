@@ -461,7 +461,13 @@ interface ChipInputProps {
  * this is belt-and-suspenders, not the only place it happens -- a value
  * loaded straight from a GET response is never re-validated here.
  */
-function ChipInput({ values, onChange, onDraftInput, placeholder, testIdPrefix }: ChipInputProps) {
+export function ChipInput({
+  values,
+  onChange,
+  onDraftInput,
+  placeholder,
+  testIdPrefix,
+}: ChipInputProps) {
   const [draft, setDraft] = useState("");
 
   function commitDraft() {

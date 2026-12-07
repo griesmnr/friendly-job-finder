@@ -1,0 +1,238 @@
+import type { ApplicationPreferences } from "@friendly-job-finder/shared";
+import { describe, expect, it } from "vitest";
+import {
+  type ApplicationPreferencesForm,
+  NO_DISCLOSURES,
+  disclosuresEqual,
+  fromForm,
+  hasAnyDisclosure,
+  isSafeHttpUrl,
+  newSkillRow,
+  normalizeText,
+  toForm,
+} from "./applicationPreferencesForm.ts";
+
+const FULL: ApplicationPreferences = {
+  firstName: "Nicole",
+  middleName: "M",
+  lastName: "Example",
+  email: "nicole@example.com",
+  phone: "555-0100",
+  city: "Portland, OR",
+  linkedinUrl: "https://www.linkedin.com/in/example",
+  githubUrl: "https://github.com/example",
+  authorizedToWorkInUs: true,
+  requiresSponsorship: false,
+  usCitizen: true,
+  canStartImmediately: true,
+  currentLocation: "Portland, OR",
+  targetLocation: "Seattle, WA",
+  willingToRelocate: false,
+  officeDaysOk: true,
+  maxTravelPercent: 40,
+  acceptsPostedSalaryMidpoint: true,
+  minAnnualSalaryUsd: 100000,
+  optInNewsletters: false,
+  optInJobAlerts: true,
+  optInSms: false,
+  optInWhatsapp: true,
+  hasOutsideBusiness: false,
+  hasNonCompete: false,
+  hasGovernmentTiesOrConflicts: false,
+  backgroundCheckConsent: true,
+  yearsOfExperience: 12,
+  skillRatings: { Python: 7, TypeScript: 8 },
+  aiToolsUsed: ["Claude", "Copilot"],
+  howDidYouHearAboutUs: "LinkedIn",
+  resumeUploadConsent: true,
+  submissionMode: "submit_on_behalf",
+};
+
+const EMPTY: ApplicationPreferences = {
+  firstName: null,
+  middleName: null,
+  lastName: null,
+  email: null,
+  phone: null,
+  city: null,
+  linkedinUrl: null,
+  githubUrl: null,
+  authorizedToWorkInUs: null,
+  requiresSponsorship: null,
+  usCitizen: null,
+  canStartImmediately: null,
+  currentLocation: null,
+  targetLocation: null,
+  willingToRelocate: null,
+  officeDaysOk: null,
+  maxTravelPercent: null,
+  acceptsPostedSalaryMidpoint: null,
+  minAnnualSalaryUsd: null,
+  optInNewsletters: false,
+  optInJobAlerts: false,
+  optInSms: false,
+  optInWhatsapp: false,
+  hasOutsideBusiness: null,
+  hasNonCompete: null,
+  hasGovernmentTiesOrConflicts: null,
+  backgroundCheckConsent: false,
+  yearsOfExperience: null,
+  skillRatings: {},
+  aiToolsUsed: [],
+  howDidYouHearAboutUs: null,
+  resumeUploadConsent: false,
+  submissionMode: "prep_only",
+};
+
+function withForm(patch: Partial<ApplicationPreferencesForm>): ApplicationPreferencesForm {
+  return { ...toForm(EMPTY), ...patch };
+}
+
+describe("toForm / fromForm round trip", () => {
+  it("returns every field unchanged for fully-answered preferences", () => {
+    expect(fromForm(toForm(FULL))).toEqual({ ok: true, value: FULL });
+  });
+
+  it("keeps null (not answered) as null, not false or empty string, for empty preferences", () => {
+    const form = toForm(EMPTY);
+    expect(form.firstName).toBe("");
+    expect(form.maxTravelPercent).toBe("");
+    expect(form.authorizedToWorkInUs).toBeNull();
+    expect(fromForm(form)).toEqual({ ok: true, value: EMPTY });
+  });
+
+  it("produces exactly the ApplicationPreferences keys (the PUT rejects unknown keys)", () => {
+    const result = fromForm(toForm(FULL));
+    if (!result.ok) throw new Error("expected ok");
+    expect(Object.keys(result.value).sort()).toEqual(Object.keys(FULL).sort());
+  });
+
+  it("lists skills alphabetically", () => {
+    const form = toForm({ ...FULL, skillRatings: { Zig: 1, Ada: 2 } });
+    expect(form.skills.map((row) => row.name)).toEqual(["Ada", "Zig"]);
+  });
+});
+
+describe("fromForm normalising and validation", () => {
+  it("trims text and turns whitespace-only text into null", () => {
+    const result = fromForm(withForm({ firstName: "  Nicole ", city: "   " }));
+    if (!result.ok) throw new Error("expected ok");
+    expect(result.value.firstName).toBe("Nicole");
+    expect(result.value.city).toBeNull();
+  });
+
+  it("turns newlines, tabs and other control characters into single spaces (the API 400s any of them)", () => {
+    const result = fromForm(
+      withForm({
+        howDidYouHearAboutUs: "A friend\ntold me\r\n\r\n  about it\n",
+        city: "Portland,\tOR",
+        firstName: "\tNicole\u0007",
+        aiToolsUsed: ["Claude\tCode", "\n"],
+        skills: [newSkillRow("Type\nScript", "8")],
+      }),
+    );
+    if (!result.ok) throw new Error("expected ok");
+    expect(result.value.howDidYouHearAboutUs).toBe("A friend told me about it");
+    expect(result.value.city).toBe("Portland, OR");
+    expect(result.value.firstName).toBe("Nicole");
+    expect(result.value.aiToolsUsed).toEqual(["Claude Code"]);
+    expect(result.value.skillRatings).toEqual({ "Type Script": 8 });
+    // Nothing the API's CONTROL_CHARACTER_PATTERN would reject survives.
+    // (JSON escapes most control characters as \n, \t, \u00XX; DEL is left raw.)
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: the API's own pattern.
+    expect(JSON.stringify(result.value)).not.toMatch(/[\u0000-\u001f\u007f]|\\[nrtbf]|\\u00[01]/);
+  });
+
+  it("normalizeText collapses control-character runs and surrounding whitespace, and trims", () => {
+    expect(normalizeText("a \n\t b")).toBe("a b");
+    expect(normalizeText("a\u007fb")).toBe("a b");
+    expect(normalizeText("\n\n")).toBe("");
+    expect(normalizeText("  plain  text ")).toBe("plain  text");
+  });
+
+  it("accepts '$100,000' and '40%' as whole numbers", () => {
+    const result = fromForm(withForm({ minAnnualSalaryUsd: "$100,000", maxTravelPercent: "40%" }));
+    if (!result.ok) throw new Error("expected ok");
+    expect(result.value.minAnnualSalaryUsd).toBe(100000);
+    expect(result.value.maxTravelPercent).toBe(40);
+  });
+
+  it.each([
+    ["maxTravelPercent", "101"],
+    ["maxTravelPercent", "12.5"],
+    ["yearsOfExperience", "81"],
+    ["yearsOfExperience", "ten"],
+    ["minAnnualSalaryUsd", "-5"],
+  ] as const)("rejects %s = %s, naming the field", (field, raw) => {
+    const result = fromForm(withForm({ [field]: raw }));
+    expect(result).toMatchObject({ ok: false, field });
+  });
+
+  it.each([
+    "javascript:alert(1)",
+    "JavaScript:alert(1)",
+    "data:text/html,hi",
+    "linkedin.com/in/example",
+    "ftp://example.com",
+  ])("rejects a non-http(s) LinkedIn/GitHub URL: %s", (url) => {
+    expect(fromForm(withForm({ linkedinUrl: url }))).toMatchObject({
+      ok: false,
+      field: "linkedinUrl",
+    });
+    expect(fromForm(withForm({ githubUrl: url }))).toMatchObject({
+      ok: false,
+      field: "githubUrl",
+    });
+  });
+
+  it("builds the skill map from rows, ignoring an untouched blank row", () => {
+    const result = fromForm(
+      withForm({ skills: [newSkillRow(" Python ", "7"), newSkillRow("", "")] }),
+    );
+    if (!result.ok) throw new Error("expected ok");
+    expect(result.value.skillRatings).toEqual({ Python: 7 });
+  });
+
+  it("rejects a skill named __proto__ with a clear message (the API's JSON parser 400s it unnamed)", () => {
+    expect(fromForm(withForm({ skills: [newSkillRow(" __proto__ ", "3")] }))).toMatchObject({
+      ok: false,
+      field: "skillRatings",
+      message: expect.stringContaining("__proto__"),
+    });
+  });
+
+  it.each([
+    ["a named skill without a rating", [newSkillRow("Python", "")]],
+    ["a rating without a name", [newSkillRow("  ", "5")]],
+    ["the same skill twice", [newSkillRow("Python", "7"), newSkillRow("Python ", "3")]],
+  ])("rejects %s", (_label, skills) => {
+    expect(fromForm(withForm({ skills }))).toMatchObject({ ok: false, field: "skillRatings" });
+  });
+});
+
+describe("isSafeHttpUrl", () => {
+  it.each(["https://github.com/x", "http://example.com", "  https://example.com  "])(
+    "accepts %s",
+    (url) => {
+      expect(isSafeHttpUrl(url)).toBe(true);
+    },
+  );
+
+  it.each(["javascript:alert(1)", " javascript:alert(1)", "data:,x", "vbscript:x", "", "foo"])(
+    "rejects %s",
+    (url) => {
+      expect(isSafeHttpUrl(url)).toBe(false);
+    },
+  );
+});
+
+describe("disclosure helpers", () => {
+  it("compares all five fields and detects any answer", () => {
+    expect(disclosuresEqual(NO_DISCLOSURES, { ...NO_DISCLOSURES })).toBe(true);
+    expect(disclosuresEqual(NO_DISCLOSURES, { ...NO_DISCLOSURES, pronouns: "she_her" })).toBe(
+      false,
+    );
+    expect(hasAnyDisclosure(NO_DISCLOSURES)).toBe(false);
+    expect(hasAnyDisclosure({ ...NO_DISCLOSURES, race: "decline_to_answer" })).toBe(true);
+  });
+});
