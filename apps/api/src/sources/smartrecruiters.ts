@@ -7,7 +7,9 @@ import {
   MalformedResponseError,
   type NormalizedJob,
   RateLimitedError,
+  SearchAbortedError,
   type SearchCriteria,
+  type SearchOptions,
   type SkippedRecord,
   type SourceSearchResult,
   TransientSourceError,
@@ -475,9 +477,30 @@ export class SmartRecruitersSource implements JobSource {
         : DEFAULT_MAX_POSTINGS;
   }
 
-  async search(criteria: SearchCriteria): Promise<SourceSearchResult> {
+  /**
+   * ABORT (`options.signal`, ticket f62d62a; same contract as usajobs.ts).
+   * The engine aborts this call shortly before its per-source time budget
+   * runs out. The signal is checked before every request (list page,
+   * career-site check, and each per-posting detail fetch) and is passed to
+   * every in-flight `fetch`, so once it fires NO further request is made to
+   * SmartRecruiters and the requests already in flight are cancelled at the
+   * network level, not left running. The call then returns at once with
+   * every posting whose detail fetch had already COMPLETED (from earlier
+   * companies and from the interrupted company's fan-out alike) and a
+   * `SearchAbortedError` as `partialFailure`. Postings that were cancelled
+   * or never started are simply absent: they are not reported as per-record
+   * "failed to fetch" skips, since nothing is wrong with them.
+   *
+   * Unlike USAJOBS, an abort before anything was fetched still RETURNS
+   * (with `jobs: []` and the `partialFailure`) rather than throwing, so the
+   * skip records already gathered for earlier companies are not lost. The
+   * engine treats both the same way.
+   */
+  async search(criteria: SearchCriteria, options?: SearchOptions): Promise<SourceSearchResult> {
+    const signal = options?.signal;
     const jobs: NormalizedJob[] = [];
     const skipped: SkippedRecord[] = [];
+    let partialFailure: SearchAbortedError | undefined;
 
     // Per-company isolation, and broader than Greenhouse/Lever's "only a
     // 404 is isolated, everything else aborts the whole search" — a
@@ -522,18 +545,48 @@ export class SmartRecruitersSource implements JobSource {
     // phrases meant N identical fan-outs against one 180s source budget.
     const keywords = activeKeywords(criteria);
 
-    for (const company of this.#companies) {
+    const companyCount = this.#companies.length;
+    for (let i = 0; i < companyCount; i++) {
+      // biome-ignore lint/style/noNonNullAssertion: i < companyCount by the loop guard above.
+      const company = this.#companies[i]!;
+      if (signal?.aborted) {
+        partialFailure = new SearchAbortedError(
+          `SmartRecruiters search stopped by the caller before company "${company}" (${i + 1} of ${companyCount}) was started`,
+          { cause: signal.reason },
+        );
+        break;
+      }
       try {
         const result = await this.#searchCompany(
           company,
           criteria,
           keywords,
           Math.max(0, remainingBudget),
+          signal,
         );
         jobs.push(...result.jobs);
         skipped.push(...result.skipped);
         remainingBudget -= result.detailFetchesUsed;
+        if (result.detailsNotCompleted > 0) {
+          partialFailure = new SearchAbortedError(
+            `SmartRecruiters search stopped by the caller during company "${company}" (${i + 1} of ${companyCount}): ${result.detailFetchesUsed - result.detailsNotCompleted} of ${result.detailFetchesUsed} posting detail fetches had completed and are kept; the other ${result.detailsNotCompleted} were cancelled or never started`,
+            { cause: signal?.reason },
+          );
+          break;
+        }
       } catch (err) {
+        // Whatever this company's list/validity request failed with once
+        // the caller has aborted (an AbortError from fetch or from reading
+        // the body), the reason it stopped is the abort: not a failure of
+        // this company to record as a skip, and no reason to go on to the
+        // next company.
+        if (signal?.aborted) {
+          partialFailure = new SearchAbortedError(
+            `SmartRecruiters search stopped by the caller while listing company "${company}" (${i + 1} of ${companyCount}); no posting details were fetched for it`,
+            { cause: err },
+          );
+          break;
+        }
         const message = err instanceof Error ? err.message : String(err);
         skipped.push({
           externalId: undefined,
@@ -545,15 +598,29 @@ export class SmartRecruitersSource implements JobSource {
     const total = jobs.length + skipped.length;
     const skipRate = total === 0 ? 0 : skipped.length / total;
 
-    return { jobs, skipped, skipRate };
+    return partialFailure === undefined
+      ? { jobs, skipped, skipRate }
+      : { jobs, skipped, skipRate, partialFailure };
   }
 
+  /**
+   * `detailsNotCompleted` is how many of this company's `detailFetchesUsed`
+   * planned detail fetches did NOT complete because the caller aborted
+   * (cancelled in flight, or never started). Nonzero only on abort; any
+   * other per-posting failure is a skip record, as before.
+   */
   async #searchCompany(
     company: string,
     criteria: SearchCriteria,
     keywords: readonly string[],
     maxDetailFetches: number,
-  ): Promise<{ jobs: NormalizedJob[]; skipped: SkippedRecord[]; detailFetchesUsed: number }> {
+    signal: AbortSignal | undefined,
+  ): Promise<{
+    jobs: NormalizedJob[];
+    skipped: SkippedRecord[];
+    detailFetchesUsed: number;
+    detailsNotCompleted: number;
+  }> {
     // Short-circuit (adversarial review round 2, required fix 1): if the
     // whole-`search()` budget was already fully spent by an earlier company
     // before this company's turn, do NOT enumerate this company's board at
@@ -587,17 +654,22 @@ export class SmartRecruitersSource implements JobSource {
           },
         ],
         detailFetchesUsed: 0,
+        detailsNotCompleted: 0,
       };
     }
 
-    const firstPage = await this.#fetchPostingsPage(company, 0);
+    const firstPage = await this.#fetchPostingsPage(company, 0, signal);
 
     if (firstPage.totalFound === 0) {
       // The 200-with-zero-results trap (Finding 1). Only pay for the
       // disambiguating request when the postings API itself is ambiguous —
       // a non-empty result already proves the identifier is real, so this
       // branch is the ONLY place `#checkCompanyValidity` is ever called.
-      const validity = await this.#checkCompanyValidity(company);
+      const validity = await this.#checkCompanyValidity(company, signal);
+      // The check reports a cancelled request as "unknown", which would be
+      // recorded as a suspicious-identifier skip below. A caller abort says
+      // nothing about the identifier, so it is surfaced as the abort.
+      throwIfAborted(signal, `career-site check for company "${company}"`);
       if (validity.status === "invalid") {
         return {
           jobs: [],
@@ -608,6 +680,7 @@ export class SmartRecruitersSource implements JobSource {
             },
           ],
           detailFetchesUsed: 0,
+          detailsNotCompleted: 0,
         };
       }
       if (validity.status === "unknown") {
@@ -625,12 +698,13 @@ export class SmartRecruitersSource implements JobSource {
             },
           ],
           detailFetchesUsed: 0,
+          detailsNotCompleted: 0,
         };
       }
       // validity.status === "valid": a real company that currently has no
       // open postings. A legitimate empty result, same as a Greenhouse or
       // Lever board with `jobs: []` — not a skip.
-      return { jobs: [], skipped: [], detailFetchesUsed: 0 };
+      return { jobs: [], skipped: [], detailFetchesUsed: 0, detailsNotCompleted: 0 };
     }
 
     // Non-empty result: the identifier is proven real by having actual
@@ -645,7 +719,7 @@ export class SmartRecruitersSource implements JobSource {
       firstPage.content.length > 0 &&
       page < this.#maxPages
     ) {
-      const next = await this.#fetchPostingsPage(company, offset);
+      const next = await this.#fetchPostingsPage(company, offset, signal);
       if (next.content.length === 0) break;
       summaries.push(...next.content);
       offset += next.content.length;
@@ -678,6 +752,7 @@ export class SmartRecruitersSource implements JobSource {
           },
         ],
         detailFetchesUsed: 0,
+        detailsNotCompleted: 0,
       };
     }
 
@@ -722,10 +797,15 @@ export class SmartRecruitersSource implements JobSource {
     const truncated = candidates.length > maxDetailFetches;
     const boundedCandidates = truncated ? candidates.slice(0, maxDetailFetches) : candidates;
 
+    // On abort, workers stop claiming postings and in-flight fetches are
+    // cancelled (see `mapWithConcurrency` and `#request`): a posting whose
+    // detail never completed comes back as `undefined` (never started) or
+    // `{ kind: "aborted" }` (cancelled), and is counted, not kept or skipped.
     const results = await mapWithConcurrency(
       boundedCandidates,
       this.#detailConcurrency,
-      (summary) => this.#fetchAndNormalize(company, summary, keywords),
+      (summary) => this.#fetchAndNormalize(company, summary, keywords, signal),
+      signal,
     );
 
     const jobs: NormalizedJob[] = [];
@@ -741,15 +821,17 @@ export class SmartRecruitersSource implements JobSource {
         reason: `SmartRecruiters search for company "${company}" was truncated: ${candidates.length} candidate postings were found (after location filtering) but ${budgetContext} — ${omitted} posting${omitted === 1 ? " was" : "s were"} NOT fetched and ${omitted === 1 ? "is" : "are"} missing from this result. This is a partial result, not a complete board — do not treat "${company}" as having only ${boundedCandidates.length} postings, and note maxPostings is a budget SHARED across all configured companies, so other companies processed after this one may be truncated (or skipped entirely) by the same exhausted budget even if their own board is small.`,
       });
     }
+    let detailsNotCompleted = 0;
     for (const result of results) {
-      if (result.kind === "job") jobs.push(result.job);
+      if (result === undefined || result.kind === "aborted") detailsNotCompleted += 1;
+      else if (result.kind === "job") jobs.push(result.job);
       else if (result.kind === "skip") skipped.push(result.record);
       // result.kind === "filtered-out": not a skip, just didn't match
       // criteria.keywords — same semantics as Greenhouse/Lever's client-side
       // filtering, which never counts a non-match as a mapping failure.
     }
 
-    return { jobs, skipped, detailFetchesUsed: boundedCandidates.length };
+    return { jobs, skipped, detailFetchesUsed: boundedCandidates.length, detailsNotCompleted };
   }
 
   /**
@@ -800,17 +882,19 @@ export class SmartRecruitersSource implements JobSource {
     company: string,
     summary: SmartRecruitersPostingSummary,
     keywords: readonly string[],
+    signal: AbortSignal | undefined,
   ): Promise<
     | { kind: "job"; job: NormalizedJob }
     | { kind: "skip"; record: SkippedRecord }
     | { kind: "filtered-out" }
+    | { kind: "aborted" }
   > {
     let externalId: string | undefined;
 
     try {
       externalId =
         typeof summary?.id === "string" && summary.id.length > 0 ? summary.id : undefined;
-      const detail = await this.#fetchDetail(company, summary.id);
+      const detail = await this.#fetchDetail(company, summary.id, signal);
       const fullDescription = buildDescription(detail);
 
       // ANY keyword in the title or full description (see keywords.ts).
@@ -827,6 +911,9 @@ export class SmartRecruitersSource implements JobSource {
       if (result.ok) return { kind: "job", job: result.job };
       return { kind: "skip", record: { externalId: result.externalId, reason: result.reason } };
     } catch (err) {
+      // Cancelled by the caller's abort (in flight, or while reading the
+      // body): nothing is wrong with this posting, so it is not a skip.
+      if (signal?.aborted) return { kind: "aborted" };
       const message = err instanceof Error ? err.message : String(err);
       return {
         kind: "skip",
@@ -838,23 +925,35 @@ export class SmartRecruitersSource implements JobSource {
     }
   }
 
-  async #fetchPostingsPage(company: string, offset: number): Promise<SmartRecruitersPostingsPage> {
+  async #fetchPostingsPage(
+    company: string,
+    offset: number,
+    signal: AbortSignal | undefined,
+  ): Promise<SmartRecruitersPostingsPage> {
     const url = new URL(`${this.#baseUrl}/${encodeURIComponent(company)}/postings`);
     url.searchParams.set("limit", String(this.#pageSize));
     url.searchParams.set("offset", String(offset));
 
-    const response = await this.#request(url, `postings list for company "${company}"`);
+    const response = await this.#request(url, `postings list for company "${company}"`, signal);
     return parsePostingsPageShape(
       await parseJsonBody(response, `postings list for company "${company}"`),
       company,
     );
   }
 
-  async #fetchDetail(company: string, id: string): Promise<SmartRecruitersPostingDetail> {
+  async #fetchDetail(
+    company: string,
+    id: string,
+    signal: AbortSignal | undefined,
+  ): Promise<SmartRecruitersPostingDetail> {
     const url = new URL(
       `${this.#baseUrl}/${encodeURIComponent(company)}/postings/${encodeURIComponent(id)}`,
     );
-    const response = await this.#request(url, `posting detail "${id}" for company "${company}"`);
+    const response = await this.#request(
+      url,
+      `posting detail "${id}" for company "${company}"`,
+      signal,
+    );
     return parsePostingDetailShape(
       await parseJsonBody(response, `posting detail "${id}" for company "${company}"`),
       company,
@@ -862,7 +961,17 @@ export class SmartRecruitersSource implements JobSource {
     );
   }
 
-  async #request(url: URL, describe: string): Promise<Response> {
+  /**
+   * One request, cancellable two ways: by this adapter's own per-request
+   * timeout, and by the caller's `signal`. The caller's signal is checked
+   * BEFORE the request (an aborted search starts nothing new) and is also
+   * combined into the fetch's own signal, so an abort cancels a request
+   * already in flight, including the response body still being read by the
+   * caller of this method. A caller abort surfaces as `SearchAbortedError`,
+   * never as a timeout/network `TransientSourceError`.
+   */
+  async #request(url: URL, describe: string, signal: AbortSignal | undefined): Promise<Response> {
+    throwIfAborted(signal, describe);
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), this.#requestTimeoutMs);
 
@@ -870,9 +979,16 @@ export class SmartRecruitersSource implements JobSource {
     try {
       response = await this.#fetchImpl(url, {
         headers: { Accept: "application/json" },
-        signal: controller.signal,
+        signal:
+          signal === undefined ? controller.signal : AbortSignal.any([controller.signal, signal]),
       });
     } catch (err) {
+      if (signal?.aborted) {
+        throw new SearchAbortedError(
+          `SmartRecruiters request for ${describe} was cancelled: the search was stopped by the caller`,
+          { cause: err },
+        );
+      }
       if (err instanceof Error && err.name === "AbortError") {
         throw new TransientSourceError(
           `SmartRecruiters request for ${describe} timed out after ${this.#requestTimeoutMs}ms`,
@@ -903,12 +1019,26 @@ export class SmartRecruitersSource implements JobSource {
    */
   async #checkCompanyValidity(
     company: string,
+    signal: AbortSignal | undefined,
   ): Promise<{ status: "valid" } | { status: "invalid" } | { status: "unknown"; reason: string }> {
+    throwIfAborted(signal, `career-site check for company "${company}"`);
     return checkCareersSiteValidity(
       company,
       this.#careersBaseUrl,
       this.#fetchImpl,
       this.#requestTimeoutMs,
+      signal,
+    );
+  }
+}
+
+/** Throws `SearchAbortedError` if the caller's signal has already fired:
+ * called before each request so an aborted search starts nothing new. */
+function throwIfAborted(signal: AbortSignal | undefined, describe: string): void {
+  if (signal?.aborted) {
+    throw new SearchAbortedError(
+      `SmartRecruiters request for ${describe} not made: the search was stopped by the caller`,
+      { cause: signal.reason },
     );
   }
 }
@@ -929,10 +1059,16 @@ export async function checkCareersSiteValidity(
   careersBaseUrl: string = DEFAULT_CAREERS_BASE_URL,
   fetchImpl: typeof fetch = fetch,
   requestTimeoutMs: number = DEFAULT_TIMEOUT_MS,
+  /** Optional caller signal: aborting it cancels the in-flight request
+   * (reported as "unknown"; `SmartRecruitersSource` checks the signal
+   * itself afterwards and reports the abort instead). */
+  signal?: AbortSignal,
 ): Promise<{ status: "valid" } | { status: "invalid" } | { status: "unknown"; reason: string }> {
   const url = `${careersBaseUrl}/${encodeURIComponent(company)}`;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), requestTimeoutMs);
+  const fetchSignal =
+    signal === undefined ? controller.signal : AbortSignal.any([controller.signal, signal]);
 
   let response: Response;
   try {
@@ -944,7 +1080,7 @@ export async function checkCareersSiteValidity(
       // redirects are followed — the distinguishing signal is the FIRST
       // hop's status/Location header, not the final page. See Finding 1.
       redirect: "manual",
-      signal: controller.signal,
+      signal: fetchSignal,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -1076,18 +1212,26 @@ function parseRetryAfter(header: string | null): number | undefined {
 // dependency in this workspace does this already (checked apps/api's
 // package.json), so a small worker-pool helper lives here rather than
 // pulling in a new package for one function.
+//
+// `signal` (ticket f62d62a): once it fires, no worker claims another item,
+// so the fan-out stops starting requests immediately. Items never started
+// are left `undefined` in the result; items already running finish on
+// their own (`fn` is expected to pass the same signal to its fetch, so
+// they end promptly too).
 // ---------------------------------------------------------------------------
 
 async function mapWithConcurrency<T, R>(
   items: T[],
   concurrency: number,
   fn: (item: T) => Promise<R>,
-): Promise<R[]> {
-  const results: R[] = new Array(items.length);
+  signal?: AbortSignal,
+): Promise<(R | undefined)[]> {
+  const results: (R | undefined)[] = new Array(items.length);
   let nextIndex = 0;
 
   async function worker(): Promise<void> {
     for (;;) {
+      if (signal?.aborted) return;
       const index = nextIndex;
       nextIndex += 1;
       if (index >= items.length) return;

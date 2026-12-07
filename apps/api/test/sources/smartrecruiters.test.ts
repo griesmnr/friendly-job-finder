@@ -1,10 +1,17 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   SmartRecruitersSource,
   createSmartRecruitersSourceFromEnv,
 } from "../../src/sources/smartrecruiters.js";
+import { SearchAbortedError } from "../../src/sources/types.js";
+import {
+  type RecordingServer,
+  type Route,
+  countingFetch,
+  startRecordingServer,
+} from "../helpers/recording-http-server.js";
 
 // ---------------------------------------------------------------------------
 // Fixtures: real, live-captured SmartRecruiters Posting API responses
@@ -1832,5 +1839,265 @@ describe("SmartRecruitersSource — error classification", () => {
     const source = makeSource(fetchImpl, ["BoschGroup"]);
     const { skipped } = await source.search({});
     expect(skipped[0]?.reason).toMatch(/rate limit/i);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Caller abort (ticket f62d62a). Proven against a REAL HTTP server and the
+// REAL global fetch (no fetchImpl stub): the server itself counts every
+// request it receives and records whether each one was answered or
+// cancelled by the client closing the connection. "No request after the
+// abort" is therefore a count of what actually reached the network, and
+// "in-flight requests are cancelled" is observed server-side, not assumed
+// from a mock that was written to honor the signal.
+// ---------------------------------------------------------------------------
+
+describe("SmartRecruitersSource — caller abort over real HTTP (ticket f62d62a)", () => {
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const COMPANY = "AbortCo";
+  const MAPPABLE_ID = "744000144627757";
+  const summaryTemplate = [...postingsPage1.content, ...postingsPage2.content].find(
+    (s: { id: string }) => s.id === MAPPABLE_ID,
+  );
+  if (!summaryTemplate) throw new Error(`fixture summary ${MAPPABLE_ID} not found`);
+
+  /** `count` distinct postings derived from one real summary/detail pair
+   * (known to normalize to a job, see the mapping tests above), ids
+   * `sr-0`..`sr-{count-1}`. */
+  function board(count: number) {
+    const ids = Array.from({ length: count }, (_, i) => `sr-${i}`);
+    const content = ids.map((id) => ({ ...structuredClone(summaryTemplate), id }));
+    return { ids, page: { offset: 0, limit: 100, totalFound: count, content } };
+  }
+  function detailFor(id: string) {
+    return { ...structuredClone(detailAiResearchScientist), id };
+  }
+
+  let server: RecordingServer | undefined;
+  async function serve(route: Parameters<typeof startRecordingServer>[0]) {
+    server = await startRecordingServer(route);
+    return server;
+  }
+  afterEach(async () => {
+    await server?.close();
+    server = undefined;
+  });
+
+  function sourceFor(origin: string, companies = [COMPANY], fetchImpl?: typeof fetch) {
+    return new SmartRecruitersSource({
+      companies,
+      baseUrl: `${origin}/v1/companies`,
+      careersBaseUrl: `${origin}/careers`,
+      detailConcurrency: 2,
+      fetchImpl,
+    });
+  }
+
+  /** Aborts at `ms`, recording how many requests the adapter had ISSUED at
+   * that instant (client-side, see `countingFetch`). */
+  function abortAt(ms: number, issued: string[]) {
+    const controller = new AbortController();
+    const at = { issued: -1 };
+    setTimeout(() => {
+      at.issued = issued.length;
+      controller.abort(new Error("budget spent"));
+    }, ms);
+    return { signal: controller.signal, at };
+  }
+
+  /** Routes list/detail paths for the given boards; details answer after
+   * `detailDelayMs`. */
+  function boardsRoute(
+    boards: Record<string, ReturnType<typeof board>>,
+    detailDelayMs: number,
+    listDelayMs: Record<string, number> = {},
+  ) {
+    return (path: string) => {
+      const url = new URL(path, "http://x");
+      const [, , , company, , id] = url.pathname.split("/");
+      const b = company ? boards[company] : undefined;
+      if (!b) return { status: 404, body: {} };
+      if (id === undefined) return { delayMs: listDelayMs[company as string] ?? 0, body: b.page };
+      return { delayMs: detailDelayMs, body: detailFor(id) };
+    };
+  }
+
+  const isDetailPath = (path: string) => /\/postings\/[^/?]+/.test(path);
+  const detailRequests = (s: RecordingServer) => s.requests.filter((r) => isDetailPath(r.path));
+
+  /** Polls until `predicate` holds. Bounded by the test timeout, not by a
+   * guessed delay, so it cannot fail just because the machine is slow. */
+  async function until(predicate: () => boolean) {
+    while (!predicate()) await sleep(5);
+  }
+
+  /** Event-driven abort for the detail fan-out tests, with no wall clock in
+   * the trigger (fable review, f62d62a: a fixed-delay abort raced the
+   * server's per-request delay under CPU load). Wraps `route` so the server
+   * answers the detail requests for `answeredIds` at once and HOLDS every
+   * other detail request open (it never answers on its own: only a
+   * cancellation ends it). The abort fires the moment the
+   * `heldBeforeAbort`-th held request ARRIVES at the server.
+   * `mapWithConcurrency` workers only claim a new posting after their previous
+   * one fully completed, and only `answeredIds` can complete, so once every
+   * worker slot is held: those details completed client-side, the rest are
+   * in flight, and nothing else can start. Gating by id, not arrival order,
+   * keeps it exact even if two connections deliver out of order. Records how
+   * many requests the adapter had ISSUED at that instant (client-side, see
+   * `countingFetch`). */
+  function abortOnceHeld(
+    route: (path: string) => Route,
+    answeredIds: string[],
+    heldBeforeAbort: number,
+    issued: string[],
+  ) {
+    const controller = new AbortController();
+    const at = { issued: -1 };
+    let held = 0;
+    const gated = (path: string): Route => {
+      const base = route(path);
+      if (!isDetailPath(path)) return base;
+      if (answeredIds.includes(detailId(path))) return { ...base, delayMs: 0 };
+      held += 1;
+      if (held === heldBeforeAbort) {
+        // Off the server's request-handler stack, but before any timer.
+        queueMicrotask(() => {
+          at.issued = issued.length;
+          controller.abort(new Error("budget spent"));
+        });
+      }
+      return { ...base, delayMs: HELD_MS };
+    };
+    return { route: gated, signal: controller.signal, at };
+  }
+  const detailId = (path: string) => new URL(path, "http://x").pathname.split("/").pop() ?? "";
+  /** Server-side outcome per detail id, sorted by id: independent of the
+   * order in which concurrent requests happened to arrive. */
+  const detailOutcomes = (s: RecordingServer) =>
+    detailRequests(s)
+      .map((r) => [detailId(r.path), r.outcome])
+      .sort(([a], [b]) => String(a).localeCompare(String(b)));
+  /** Longer than any test timeout: a held request only ends by cancellation,
+   * so search() resolving at all proves it did not wait one out. */
+  const HELD_MS = 120_000;
+
+  it("aborted mid detail fan-out: keeps the postings whose detail completed, cancels the in-flight ones on the wire, and makes NO request after the abort", async () => {
+    // 20 postings, 2 at a time. sr-0..sr-3 are answered at once; every
+    // other detail is held open, and the abort fires when the 2nd held
+    // request (sr-4, sr-5) ARRIVES at the server: 4 completed, 2 in flight,
+    // nothing else startable — by event, not by clock.
+    const b = board(20);
+    const { fetchImpl, issued } = countingFetch();
+    const { route, signal, at } = abortOnceHeld(
+      boardsRoute({ [COMPANY]: b }, 0),
+      ["sr-0", "sr-1", "sr-2", "sr-3"],
+      2,
+      issued,
+    );
+    const s = await serve(route);
+
+    // Returns at the abort, not after waiting out the in-flight requests:
+    // they are held open until cancelled (HELD_MS), so search() resolving
+    // within the test timeout is itself the promptness check.
+    const result = await sourceFor(s.origin, [COMPANY], fetchImpl).search({}, { signal });
+
+    // Partial results survive: the 4 answered details were kept.
+    expect(result.jobs.map((j) => j.externalId).sort()).toEqual(["sr-0", "sr-1", "sr-2", "sr-3"]);
+    expect(result.partialFailure).toBeInstanceOf(SearchAbortedError);
+    expect(result.partialFailure?.message).toContain(
+      "4 of 20 posting detail fetches had completed",
+    );
+    // Cancelled/unstarted postings are not dressed up as per-record failures.
+    expect(result.skipped).toEqual([]);
+
+    // No request issued after the abort: 1 list + 6 details when it fired,
+    // and still exactly that many after a grace window (a correct adapter
+    // passes regardless of how long the window really takes under load).
+    await sleep(500);
+    expect(at.issued).toBe(7);
+    expect(issued).toHaveLength(at.issued);
+    // Server-side: those 6 detail requests are all that ever arrived; 4
+    // were answered and the 2 held ones were CANCELLED on the wire. Wait
+    // for the server to observe the cancellations rather than assume when.
+    const details = detailRequests(s);
+    await until(() => details.every((r) => r.outcome !== "pending"));
+    expect(detailOutcomes(s)).toEqual([
+      ["sr-0", "answered"],
+      ["sr-1", "answered"],
+      ["sr-2", "answered"],
+      ["sr-3", "answered"],
+      ["sr-4", "cancelled"],
+      ["sr-5", "cancelled"],
+    ]);
+  });
+
+  it("aborted while listing a LATER company: keeps the earlier company's postings, cancels the list request on the wire, does not record the abort as that company's failure, and starts no further company", async () => {
+    const a = board(2);
+    const later = board(3);
+    const s = await serve(boardsRoute({ CoA: a, CoB: later, CoC: board(1) }, 20, { CoB: 400 }));
+    const { fetchImpl, issued } = countingFetch();
+    const { signal, at } = abortAt(200, issued);
+
+    const result = await sourceFor(s.origin, ["CoA", "CoB", "CoC"], fetchImpl).search(
+      {},
+      { signal },
+    );
+
+    expect(result.jobs.map((j) => j.externalId).sort()).toEqual(["sr-0", "sr-1"]);
+    expect(result.partialFailure).toBeInstanceOf(SearchAbortedError);
+    expect(result.partialFailure?.message).toContain('while listing company "CoB"');
+    expect(result.skipped).toEqual([]);
+    await sleep(300);
+    expect(at.issued).toBe(4);
+    expect(issued).toHaveLength(at.issued);
+    expect(s.requests.map((r) => [new URL(r.path, "http://x").pathname, r.outcome])).toEqual([
+      ["/v1/companies/CoA/postings", "answered"],
+      ["/v1/companies/CoA/postings/sr-0", "answered"],
+      ["/v1/companies/CoA/postings/sr-1", "answered"],
+      ["/v1/companies/CoB/postings", "cancelled"],
+    ]);
+  });
+
+  it("aborted during the career-site validity check: cancels it on the wire and reports the abort, not a 'validity could not be confirmed' skip", async () => {
+    const s = await serve((path) =>
+      path.startsWith("/careers/")
+        ? { delayMs: 400, status: 200 }
+        : { body: { offset: 0, limit: 100, totalFound: 0, content: [] } },
+    );
+    const { fetchImpl, issued } = countingFetch();
+    const { signal, at } = abortAt(150, issued);
+
+    const result = await sourceFor(s.origin, [COMPANY], fetchImpl).search({}, { signal });
+
+    expect(result.jobs).toEqual([]);
+    expect(result.skipped).toEqual([]);
+    expect(result.partialFailure).toBeInstanceOf(SearchAbortedError);
+    await sleep(300);
+    expect(at.issued).toBe(2);
+    expect(issued).toHaveLength(at.issued);
+    expect(s.requests.map((r) => r.outcome)).toEqual(["answered", "cancelled"]);
+  });
+
+  it("an already-aborted signal makes no request at all and returns an empty result WITH partialFailure (not a silent 0-result success)", async () => {
+    const s = await serve(boardsRoute({ [COMPANY]: board(5) }, 10));
+
+    const result = await sourceFor(s.origin).search({}, { signal: AbortSignal.abort() });
+
+    expect(result.jobs).toEqual([]);
+    expect(result.partialFailure).toBeInstanceOf(SearchAbortedError);
+    await sleep(50);
+    expect(s.requests).toHaveLength(0);
+  });
+
+  it("an unaborted signal changes nothing: every posting is fetched over real HTTP and there is no partialFailure", async () => {
+    const b = board(7);
+    const s = await serve(boardsRoute({ [COMPANY]: b }, 5));
+
+    const result = await sourceFor(s.origin).search({}, { signal: new AbortController().signal });
+
+    expect(result.jobs.map((j) => j.externalId).sort()).toEqual([...b.ids].sort());
+    expect(result.skipped).toEqual([]);
+    expect(result.partialFailure).toBeUndefined();
+    expect(detailRequests(s)).toHaveLength(7);
   });
 });

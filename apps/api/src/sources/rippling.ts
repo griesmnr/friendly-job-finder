@@ -7,7 +7,9 @@ import {
   MalformedResponseError,
   type NormalizedJob,
   RateLimitedError,
+  SearchAbortedError,
   type SearchCriteria,
+  type SearchOptions,
   type SkippedRecord,
   type SourceSearchResult,
   type TokenOutcome,
@@ -330,7 +332,30 @@ export class RipplingSource implements JobSource {
         : DEFAULT_MAX_POSTINGS;
   }
 
-  async search(criteria: SearchCriteria): Promise<SourceSearchResult> {
+  /**
+   * ABORT (`options.signal`, ticket f62d62a; same contract as usajobs.ts).
+   * The engine aborts this call shortly before its per-source time budget
+   * runs out. The signal is checked before every request (each board's list
+   * and each per-posting detail fetch) and is passed to every in-flight
+   * `fetch`, so once it fires NO further request is made to Rippling and the
+   * requests already in flight are cancelled at the network level, not left
+   * running. The call then returns at once with every posting whose detail
+   * fetch had already COMPLETED and a `SearchAbortedError` as
+   * `partialFailure`. Postings that were cancelled or never started are
+   * simply absent: they are not reported as per-record "failed to fetch"
+   * skips, since nothing is wrong with them.
+   *
+   * An abort during phase A (the list requests) stops there: boards whose
+   * list was not fetched get an "error" TokenOutcome saying they were not
+   * checked (the same "not checked" meaning `TokenStatus` documents), and
+   * phase B starts no detail fetch at all. Unlike USAJOBS, an abort before
+   * any posting was fetched still RETURNS (with `jobs: []` and the
+   * `partialFailure`) rather than throwing, so the per-board TokenOutcomes
+   * already learned are not lost. The engine treats both the same way.
+   */
+  async search(criteria: SearchCriteria, options?: SearchOptions): Promise<SourceSearchResult> {
+    const signal = options?.signal;
+    let partialFailure: SearchAbortedError | undefined;
     const jobs: NormalizedJob[] = [];
     const skipped: SkippedRecord[] = [];
     const tokenOutcomesByIndex: (TokenOutcome | undefined)[] = new Array(this.#boardSlugs.length);
@@ -352,13 +377,49 @@ export class RipplingSource implements JobSource {
     type PendingBoard = { index: number; boardSlug: string; candidates: ListCandidate[] };
     const pendingBoards: PendingBoard[] = [];
 
+    // Marks board `from` and every later board as never checked, once the
+    // caller has aborted phase A.
+    const markUncheckedFrom = (from: number) => {
+      for (let j = from; j < this.#boardSlugs.length; j++) {
+        tokenOutcomesByIndex[j] = {
+          // biome-ignore lint/style/noNonNullAssertion: j < this.#boardSlugs.length by the loop guard above.
+          token: this.#boardSlugs[j]!,
+          status: "error",
+          postingCount: 0,
+          companyName: undefined,
+          message:
+            "not checked: the search was stopped by the caller before this board's job list was fetched",
+          skippedCount: 0,
+        };
+      }
+    };
+
     for (let i = 0; i < this.#boardSlugs.length; i++) {
       // biome-ignore lint/style/noNonNullAssertion: i < this.#boardSlugs.length by the loop guard above, so this index is always in range.
       const boardSlug = this.#boardSlugs[i]!;
+      if (signal?.aborted) {
+        partialFailure = new SearchAbortedError(
+          `Rippling search stopped by the caller before board "${boardSlug}" (${i + 1} of ${this.#boardSlugs.length}) was listed; no posting details were fetched`,
+          { cause: signal.reason },
+        );
+        markUncheckedFrom(i);
+        break;
+      }
       let raw: RipplingJobSummary[];
       try {
-        raw = await this.#fetchList(boardSlug);
+        raw = await this.#fetchList(boardSlug, signal);
       } catch (err) {
+        // Whatever the list request failed with once the caller has aborted
+        // (an AbortError from fetch or from reading the body), the reason it
+        // stopped is the abort, not this board's health.
+        if (signal?.aborted) {
+          partialFailure = new SearchAbortedError(
+            `Rippling search stopped by the caller while listing board "${boardSlug}" (${i + 1} of ${this.#boardSlugs.length}); no posting details were fetched`,
+            { cause: err },
+          );
+          markUncheckedFrom(i);
+          break;
+        }
         if (err instanceof UnexpectedStatusError && err.status === 404) {
           tokenOutcomesByIndex[i] = {
             token: boardSlug,
@@ -460,16 +521,29 @@ export class RipplingSource implements JobSource {
     const perBoardSkippedCount = new Map<number, number>();
     const perBoardCompanyName = new Map<number, string | undefined>();
 
-    const results = await mapWithConcurrency(bounded, this.#detailConcurrency, (entry) =>
-      this.#fetchAndNormalize(entry.boardSlug, entry.candidate, keywords),
-    );
+    // Skipped entirely if phase A was aborted. Otherwise, on abort, workers
+    // stop claiming postings and in-flight fetches are cancelled (see
+    // `mapWithConcurrency` and `#request`): a posting whose detail never
+    // completed comes back as `undefined` (never started) or
+    // `{ kind: "aborted" }` (cancelled), and is counted, not kept or skipped.
+    const results =
+      partialFailure === undefined
+        ? await mapWithConcurrency(
+            bounded,
+            this.#detailConcurrency,
+            (entry) => this.#fetchAndNormalize(entry.boardSlug, entry.candidate, keywords, signal),
+            signal,
+          )
+        : [];
 
+    let detailsNotCompleted = 0;
     for (let i = 0; i < results.length; i++) {
       // biome-ignore lint/style/noNonNullAssertion: i < results.length by the loop guard above, and results/bounded are the same length (mapWithConcurrency preserves length).
       const entry = bounded[i]!;
-      // biome-ignore lint/style/noNonNullAssertion: i < results.length by the loop guard above.
-      const result = results[i]!;
-      if (result.kind === "job") {
+      const result = results[i];
+      if (result === undefined || result.kind === "aborted") {
+        detailsNotCompleted += 1;
+      } else if (result.kind === "job") {
         jobs.push(result.job);
         if (!perBoardCompanyName.has(entry.boardIndex)) {
           perBoardCompanyName.set(entry.boardIndex, result.job.company);
@@ -484,6 +558,13 @@ export class RipplingSource implements JobSource {
       // result.kind === "filtered-out": not a skip, just didn't match
       // criteria.keywords — same semantics as every other adapter's
       // client-side keyword filtering.
+    }
+
+    if (detailsNotCompleted > 0) {
+      partialFailure = new SearchAbortedError(
+        `Rippling search stopped by the caller during the posting detail fan-out: ${bounded.length - detailsNotCompleted} of ${bounded.length} detail fetches had completed and are kept; the other ${detailsNotCompleted} were cancelled or never started`,
+        { cause: signal?.reason },
+      );
     }
 
     // -----------------------------------------------------------------
@@ -507,7 +588,9 @@ export class RipplingSource implements JobSource {
     const totalRecords = jobs.length + skipped.length;
     const skipRate = totalRecords === 0 ? 0 : skipped.length / totalRecords;
 
-    return { jobs, skipped, skipRate, tokenOutcomes };
+    return partialFailure === undefined
+      ? { jobs, skipped, skipRate, tokenOutcomes }
+      : { jobs, skipped, skipRate, tokenOutcomes, partialFailure };
   }
 
   /**
@@ -525,10 +608,12 @@ export class RipplingSource implements JobSource {
     boardSlug: string,
     candidate: ListCandidate,
     keywords: readonly string[],
+    signal: AbortSignal | undefined,
   ): Promise<
     | { kind: "job"; job: NormalizedJob }
     | { kind: "skip"; record: SkippedRecord }
     | { kind: "filtered-out" }
+    | { kind: "aborted" }
   > {
     let externalId: string | undefined;
     try {
@@ -536,7 +621,7 @@ export class RipplingSource implements JobSource {
         typeof candidate?.uuid === "string" && candidate.uuid.length > 0
           ? candidate.uuid
           : undefined;
-      const detail = await this.#fetchDetail(boardSlug, candidate.uuid);
+      const detail = await this.#fetchDetail(boardSlug, candidate.uuid, signal);
       const fullDescription = buildDescription(detail);
 
       // ANY keyword in the title or full description (see keywords.ts).
@@ -550,6 +635,9 @@ export class RipplingSource implements JobSource {
       if (result.ok) return { kind: "job", job: result.job };
       return { kind: "skip", record: { externalId: result.externalId, reason: result.reason } };
     } catch (err) {
+      // Cancelled by the caller's abort (in flight, or while reading the
+      // body): nothing is wrong with this posting, so it is not a skip.
+      if (signal?.aborted) return { kind: "aborted" };
       const message = err instanceof Error ? err.message : String(err);
       return {
         kind: "skip",
@@ -561,20 +649,31 @@ export class RipplingSource implements JobSource {
     }
   }
 
-  async #fetchList(boardSlug: string): Promise<RipplingJobSummary[]> {
+  async #fetchList(
+    boardSlug: string,
+    signal: AbortSignal | undefined,
+  ): Promise<RipplingJobSummary[]> {
     const url = new URL(`${this.#baseUrl}/${encodeURIComponent(boardSlug)}/jobs`);
-    const response = await this.#request(url, `board "${boardSlug}" job list`);
+    const response = await this.#request(url, `board "${boardSlug}" job list`, signal);
     return parseListShape(
       await parseJsonBody(response, `board "${boardSlug}" job list`),
       boardSlug,
     );
   }
 
-  async #fetchDetail(boardSlug: string, uuid: string): Promise<RipplingJobDetail> {
+  async #fetchDetail(
+    boardSlug: string,
+    uuid: string,
+    signal: AbortSignal | undefined,
+  ): Promise<RipplingJobDetail> {
     const url = new URL(
       `${this.#baseUrl}/${encodeURIComponent(boardSlug)}/jobs/${encodeURIComponent(uuid)}`,
     );
-    const response = await this.#request(url, `posting detail "${uuid}" (board "${boardSlug}")`);
+    const response = await this.#request(
+      url,
+      `posting detail "${uuid}" (board "${boardSlug}")`,
+      signal,
+    );
     return parseDetailShape(
       await parseJsonBody(response, `posting detail "${uuid}" (board "${boardSlug}")`),
       boardSlug,
@@ -582,7 +681,22 @@ export class RipplingSource implements JobSource {
     );
   }
 
-  async #request(url: URL, describe: string): Promise<Response> {
+  /**
+   * One request, cancellable two ways: by this adapter's own per-request
+   * timeout, and by the caller's `signal`. The caller's signal is checked
+   * BEFORE the request (an aborted search starts nothing new) and is also
+   * combined into the fetch's own signal, so an abort cancels a request
+   * already in flight, including the response body still being read by the
+   * caller of this method. A caller abort surfaces as `SearchAbortedError`,
+   * never as a timeout/network `TransientSourceError`.
+   */
+  async #request(url: URL, describe: string, signal: AbortSignal | undefined): Promise<Response> {
+    if (signal?.aborted) {
+      throw new SearchAbortedError(
+        `Rippling request for ${describe} not made: the search was stopped by the caller`,
+        { cause: signal.reason },
+      );
+    }
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), this.#requestTimeoutMs);
 
@@ -590,9 +704,16 @@ export class RipplingSource implements JobSource {
     try {
       response = await this.#fetchImpl(url, {
         headers: { Accept: "application/json" },
-        signal: controller.signal,
+        signal:
+          signal === undefined ? controller.signal : AbortSignal.any([controller.signal, signal]),
       });
     } catch (err) {
+      if (signal?.aborted) {
+        throw new SearchAbortedError(
+          `Rippling request for ${describe} was cancelled: the search was stopped by the caller`,
+          { cause: err },
+        );
+      }
       if (err instanceof Error && err.name === "AbortError") {
         throw new TransientSourceError(
           `Rippling request for ${describe} timed out after ${this.#requestTimeoutMs}ms`,
@@ -674,18 +795,26 @@ function parseRetryAfter(header: string | null): number | undefined {
 // local to this file rather than factored into a shared helper, matching
 // this project's convention that each adapter is self-contained apart from
 // the shared `types.ts`/`html.ts`.
+//
+// `signal` (ticket f62d62a): once it fires, no worker claims another item,
+// so the fan-out stops starting requests immediately. Items never started
+// are left `undefined` in the result; items already running finish on
+// their own (`fn` is expected to pass the same signal to its fetch, so
+// they end promptly too).
 // ---------------------------------------------------------------------------
 
 async function mapWithConcurrency<T, R>(
   items: T[],
   concurrency: number,
   fn: (item: T) => Promise<R>,
-): Promise<R[]> {
-  const results: R[] = new Array(items.length);
+  signal?: AbortSignal,
+): Promise<(R | undefined)[]> {
+  const results: (R | undefined)[] = new Array(items.length);
   let nextIndex = 0;
 
   async function worker(): Promise<void> {
     for (;;) {
+      if (signal?.aborted) return;
       const index = nextIndex;
       nextIndex += 1;
       if (index >= items.length) return;
