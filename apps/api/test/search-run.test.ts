@@ -1,4 +1,6 @@
 import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import type { DataSourceId } from "@friendly-job-finder/shared";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { closePool, getPool } from "../src/db/client.js";
@@ -18,14 +20,17 @@ import {
   runJobSearch,
   truncate,
 } from "../src/search/run.js";
+import { SmartRecruitersSource } from "../src/sources/smartrecruiters.js";
 import {
   type JobSource,
   type NormalizedJob,
   RateLimitedError,
   type SearchCriteria,
+  type SearchOptions,
   type SourceSearchResult,
   TransientSourceError,
 } from "../src/sources/types.js";
+import { UsajobsSource } from "../src/sources/usajobs.js";
 import { truncateTestTables } from "./helpers/test-db-guard.js";
 
 // --------------------------------------------------------------------------
@@ -183,12 +188,10 @@ describe("runJobSearch", () => {
       },
     });
 
-    // One adapter call per title phrase, keyword = the phrase.
-    expect(greenhouse.calls).toEqual([
-      { keyword: "Software Engineer" },
-      { keyword: "Technical Writer" },
-    ]);
-    expect(lever.calls).toHaveLength(2);
+    // ONE adapter call per source per run, carrying every title phrase
+    // (ticket e0a549a).
+    expect(greenhouse.calls).toEqual([{ keywords: ["Software Engineer", "Technical Writer"] }]);
+    expect(lever.calls).toEqual([{ keywords: ["Software Engineer", "Technical Writer"] }]);
 
     expect(await applicationsFor(user.id)).toEqual([
       expect.objectContaining({
@@ -281,23 +284,24 @@ describe("runJobSearch", () => {
     expect(run?.sourceResults).toEqual(outcome.sources);
   });
 
-  it("a source failing on a later phrase keeps what it already fetched, and is not called again", async () => {
+  it("a source that fails partway (partialFailure) keeps what it already fetched, records the failure, and is called only once", async () => {
     const user = await userWithPreferences({
       titleInclude: ["Software Engineer", "Technical Writer", "Data Analyst"],
       dataSources: ["greenhouse"],
     });
-    const greenhouse = new FakeSource("greenhouse", (criteria) => {
-      if (criteria.keyword === "Software Engineer") {
-        return result([
-          posting("greenhouse", { title: "Software Engineer", jobUrl: "https://gh.example/ok" }),
-        ]);
-      }
-      throw new TransientSourceError("Greenhouse server error (HTTP 503)");
-    });
+    // What a per-phrase adapter (USAJOBS) returns when its first phrase
+    // succeeded and a later one failed: the real postings so far, plus the
+    // failure that stopped it.
+    const greenhouse = new FakeSource("greenhouse", () => ({
+      ...result([
+        posting("greenhouse", { title: "Software Engineer", jobUrl: "https://gh.example/ok" }),
+      ]),
+      partialFailure: new TransientSourceError("Greenhouse server error (HTTP 503)"),
+    }));
 
     const outcome = await runJobSearch(user.id, { sources: { greenhouse } });
 
-    expect(greenhouse.calls).toHaveLength(2);
+    expect(greenhouse.calls).toHaveLength(1);
     expect(outcome.sources.greenhouse).toEqual({
       foundCount: 1,
       matchedCount: 1,
@@ -609,21 +613,23 @@ describe("runJobSearch", () => {
     ]);
   });
 
-  it("dedups the same posting returned for two different phrases, so foundCount counts it once", async () => {
+  it("dedups the same posting returned twice in one adapter result (e.g. under two phrases), so foundCount counts it once", async () => {
     const user = await userWithPreferences({
       titleInclude: ["Software Engineer", "Backend Engineer"],
       dataSources: ["greenhouse"],
     });
+    const both = {
+      title: "Software Engineer, Backend Engineer Track",
+      jobUrl: "https://gh.example/both-phrases",
+    };
     const greenhouse = staticSource("greenhouse", [
-      posting("greenhouse", {
-        title: "Software Engineer, Backend Engineer Track",
-        jobUrl: "https://gh.example/both-phrases",
-      }),
+      posting("greenhouse", both),
+      posting("greenhouse", both),
     ]);
 
     const outcome = await runJobSearch(user.id, { sources: { greenhouse } });
 
-    expect(greenhouse.calls).toHaveLength(2);
+    expect(greenhouse.calls).toHaveLength(1);
     expect(outcome.sources.greenhouse).toEqual({
       foundCount: 1,
       matchedCount: 1,
@@ -1001,6 +1007,394 @@ describe("runJobSearch", () => {
     // The run's row went with its user (ON DELETE CASCADE); nothing orphaned.
     expect((await pool.query("SELECT 1 FROM search_runs")).rows).toEqual([]);
     expect((await pool.query("SELECT 1 FROM applications")).rows).toEqual([]);
+  });
+});
+
+// --------------------------------------------------------------------------
+// Ticket e0a549a: each source's adapter is called exactly ONCE per run with
+// every saved title phrase, instead of once per phrase. The counts below are
+// actual invocations of search() (FakeSource.calls, or a counting wrapper
+// around a real adapter), not inferred from results.
+// --------------------------------------------------------------------------
+
+// biome-ignore lint/suspicious/noExplicitAny: fixture JSON is whatever the real captured response contains.
+function sourceFixture(name: string): any {
+  const path = fileURLToPath(new URL(`./sources/__fixtures__/${name}`, import.meta.url));
+  return JSON.parse(readFileSync(path, "utf-8"));
+}
+
+function jsonResponse(body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+/** Wraps a real adapter, counting search() calls and recording criteria. */
+class CountingSource implements JobSource {
+  readonly calls: SearchCriteria[] = [];
+  readonly dataSource: NormalizedJob["dataSource"];
+  constructor(private readonly inner: JobSource) {
+    this.dataSource = inner.dataSource;
+  }
+  search(criteria: SearchCriteria, options?: SearchOptions): Promise<SourceSearchResult> {
+    this.calls.push(criteria);
+    return this.inner.search(criteria, options);
+  }
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+describe("runJobSearch -- one adapter call per source per run (ticket e0a549a)", () => {
+  it("a user with 4 saved title phrases triggers exactly ONE search() call per selected source, carrying all 4 phrases", async () => {
+    const phrases = ["Software Engineer", "Technical Writer", "Data Analyst", "Product Designer"];
+    const user = await userWithPreferences({
+      titleInclude: phrases,
+      dataSources: ["greenhouse", "smartrecruiters", "rippling", "usajobs"],
+    });
+    const greenhouse = staticSource("greenhouse", [
+      posting("greenhouse", { title: "Software Engineer", jobUrl: "https://gh.example/p1" }),
+      posting("greenhouse", { title: "Senior Product Designer", jobUrl: "https://gh.example/p4" }),
+      posting("greenhouse", { title: "Account Executive", jobUrl: "https://gh.example/none" }),
+    ]);
+    const smartrecruiters = staticSource("smartrecruiters", [
+      posting("smartrecruiters", { title: "Data Analyst II", jobUrl: "https://sr.example/p3" }),
+    ]);
+    const rippling = staticSource("rippling", []);
+    const usajobs = staticSource("usajobs", [
+      posting("usajobs", { title: "Technical Writer", jobUrl: "https://usa.example/p2" }),
+    ]);
+
+    const outcome = await runJobSearch(user.id, {
+      sources: { greenhouse, smartrecruiters, rippling, usajobs },
+    });
+
+    for (const source of [greenhouse, smartrecruiters, rippling, usajobs]) {
+      expect(source.calls).toEqual([{ keywords: phrases }]);
+    }
+    // The local filter still decides, against every phrase, in one pass.
+    expect(outcome.sources.greenhouse).toMatchObject({ foundCount: 3, matchedCount: 2 });
+    expect(outcome.sources.smartrecruiters).toMatchObject({ foundCount: 1, matchedCount: 1 });
+    expect(outcome.sources.usajobs).toMatchObject({ foundCount: 1, matchedCount: 1 });
+    expect(outcome.newApplicationCount).toBe(4);
+  });
+
+  it("a full-fetch source whose ONE call costs a fixed time regardless of phrase count finishes inside a budget that one-call-per-phrase would have blown", async () => {
+    // A SmartRecruiters/Rippling-shaped fake: every call fetches the whole
+    // board (a fixed cost, whatever the keywords) and returns all of it.
+    const COST_MS = 150;
+    const BUDGET_MS = 400;
+    const phrases = ["Software Engineer", "Technical Writer", "Data Analyst", "Designer", "SRE"];
+    // The premise: the old engine's sequential per-phrase calls would have
+    // needed 5 x 150 = 750ms against a 400ms budget, timing out after the
+    // 2nd phrase and never searching phrases 3-5.
+    expect(COST_MS * phrases.length).toBeGreaterThan(BUDGET_MS);
+    expect(COST_MS).toBeLessThan(BUDGET_MS);
+
+    const user = await userWithPreferences({
+      titleInclude: phrases,
+      dataSources: ["smartrecruiters"],
+    });
+    const board = phrases.map((phrase, i) =>
+      posting("smartrecruiters", {
+        title: `Senior ${phrase}`,
+        jobUrl: `https://sr.example/budget/${i}`,
+      }),
+    );
+    const smartrecruiters = new FakeSource("smartrecruiters", async () => {
+      await sleep(COST_MS);
+      return result(board);
+    });
+
+    const outcome = await runJobSearch(user.id, {
+      sources: { smartrecruiters },
+      sourceTimeoutMs: BUDGET_MS,
+    });
+
+    expect(smartrecruiters.calls).toHaveLength(1);
+    expect(outcome.sources.smartrecruiters).toEqual({
+      foundCount: 5,
+      // Including the postings for phrases 3-5, which the old per-phrase
+      // loop would never have reached.
+      matchedCount: 5,
+      newCount: 5,
+      failedCount: 0,
+      postingErrors: [],
+      error: null,
+    });
+  });
+
+  it("the REAL SmartRecruitersSource does one detail fan-out for all phrases and finishes inside a budget that a fan-out per phrase would have blown", async () => {
+    const page1 = sourceFixture("smartrecruiters-real-response-bosch-postings-page1.json");
+    const details: Record<string, unknown> = {};
+    for (const name of [
+      "ai-research-scientist",
+      "communications-assistant",
+      "contract",
+      "parttime-hybrid",
+      "remote",
+    ]) {
+      const detail = sourceFixture(`smartrecruiters-real-response-bosch-detail-${name}.json`);
+      details[detail.id] = detail;
+    }
+    const DETAIL_MS = 40;
+    const BUDGET_MS = 600;
+    const postingCount = page1.content.length; // 5
+    const phrases = [
+      "Research Scientist",
+      "Communications Assistant",
+      "Project Coordinator",
+      "Customer Care Agent",
+    ];
+    // Premise: at detailConcurrency 1, one full fan-out is >= 5 x 40 = 200ms,
+    // so four (the old engine, one per phrase) is >= 800ms > 600ms.
+    expect(DETAIL_MS * postingCount * phrases.length).toBeGreaterThan(BUDGET_MS);
+
+    let listRequests = 0;
+    let detailRequests = 0;
+    const fetchImpl = (async (input: URL | RequestInfo) => {
+      const url = input instanceof URL ? input : new URL(String(input));
+      const detailMatch = /\/postings\/([^/?]+)$/.exec(url.pathname);
+      if (detailMatch) {
+        detailRequests += 1;
+        await sleep(DETAIL_MS);
+        return jsonResponse(details[detailMatch[1] as string]);
+      }
+      listRequests += 1;
+      return jsonResponse({ ...page1, totalFound: postingCount });
+    }) as typeof fetch;
+    const smartrecruiters = new CountingSource(
+      new SmartRecruitersSource({ companies: ["BoschGroup"], fetchImpl, detailConcurrency: 1 }),
+    );
+    const user = await userWithPreferences({
+      titleInclude: phrases,
+      dataSources: ["smartrecruiters"],
+    });
+
+    const outcome = await runJobSearch(user.id, {
+      sources: { smartrecruiters },
+      sourceTimeoutMs: BUDGET_MS,
+    });
+
+    expect(smartrecruiters.calls).toEqual([{ keywords: phrases }]);
+    expect(listRequests).toBe(1);
+    expect(detailRequests).toBe(postingCount);
+    expect(outcome.sources.smartrecruiters.error).toBeNull();
+    // Every phrase was searched: each of the four titled postings matched.
+    expect(outcome.sources.smartrecruiters.matchedCount).toBe(4);
+    expect(outcome.sources.smartrecruiters.newCount).toBe(4);
+  });
+
+  it("the REAL UsajobsSource returns correct results for several saved phrases: one engine call, one Keyword search per phrase inside it, merged, and filtered locally", async () => {
+    const real = sourceFixture("usajobs-real-response.json");
+    const [civilEngineer, engineering] = real.SearchResult.SearchResultItems;
+    // A posting USAJOBS' full-text Keyword search returns but whose TITLE
+    // matches no saved phrase: fetched, then rejected by the local filter.
+    const budgetAnalyst = structuredClone(engineering);
+    budgetAnalyst.MatchedObjectId = "999000001";
+    budgetAnalyst.MatchedObjectDescriptor.PositionTitle = "Budget Analyst";
+    budgetAnalyst.MatchedObjectDescriptor.ApplyURI = ["https://www.usajobs.gov:443/job/999000001"];
+    const page = (items: unknown[]) => ({
+      SearchResult: { SearchResultCountAll: items.length, SearchResultItems: items },
+    });
+    const byKeyword: Record<string, unknown[]> = {
+      "Civil Engineer": [civilEngineer],
+      // Overlaps the first phrase's result: deduplicated, counted once.
+      Engineering: [civilEngineer, engineering],
+      "Park Ranger": [budgetAnalyst],
+    };
+    const sent: (string | null)[] = [];
+    const fetchImpl = (async (input: URL | RequestInfo) => {
+      const keyword = (input as URL).searchParams.get("Keyword");
+      sent.push(keyword);
+      return jsonResponse(page(byKeyword[keyword ?? ""] ?? []));
+    }) as typeof fetch;
+    const usajobs = new CountingSource(
+      new UsajobsSource({ apiKey: "k", userAgent: "ua@example.com", fetchImpl }),
+    );
+    const phrases = ["Civil Engineer", "Engineering", "Park Ranger"];
+    const user = await userWithPreferences({ titleInclude: phrases, dataSources: ["usajobs"] });
+
+    const outcome = await runJobSearch(user.id, { sources: { usajobs } });
+
+    expect(usajobs.calls).toEqual([{ keywords: phrases }]);
+    expect(sent).toEqual(phrases);
+    expect(outcome.sources.usajobs).toEqual({
+      foundCount: 3,
+      matchedCount: 2,
+      newCount: 2,
+      failedCount: 0,
+      postingErrors: [],
+      error: null,
+    });
+    expect((await applicationsFor(user.id)).map((app) => app.role).sort()).toEqual([
+      "Civil Engineer (Structural)",
+      "ENGINEERING",
+    ]);
+  });
+
+  // ------------------------------------------------------------------------
+  // Review fix (ticket e0a549a): the source's time budget is shared with the
+  // adapter through an AbortSignal, and what it fetched before the budget ran
+  // out is KEPT, not discarded.
+  // ------------------------------------------------------------------------
+
+  it("fable's scenario through the engine: REAL UsajobsSource, 6 phrases at 100ms each, a budget that runs out during the 4th -> the 3 finished phrases are kept and recorded as a partial failure, and no request is made after the run records the timeout", async () => {
+    const REQUEST_MS = 100;
+    // Fable's reproduction used a 350ms budget, where the old engine simply
+    // gave up at 350ms. The adapter is now told to stop `grace` earlier
+    // (abortGraceMs: a tenth of the budget), so 390ms puts that abort at
+    // 351ms: in the middle of the 4th request, 50ms clear of the 3rd
+    // finishing (300ms) and of the 4th finishing (400ms), so the outcome
+    // does not depend on timer jitter. Same shape as fable's: 3 of 6
+    // phrases finished, the 4th in flight, when the budget runs out.
+    const BUDGET_MS = 390;
+    const phrases = [
+      "Civil Engineer",
+      "Park Ranger",
+      "Budget Analyst",
+      "Data Scientist",
+      "Nurse",
+      "Economist",
+    ];
+    const template = sourceFixture("usajobs-real-response.json").SearchResult.SearchResultItems[0];
+    let requests = 0;
+    const fetchImpl = (async (input: URL | RequestInfo, init?: RequestInit) => {
+      requests += 1;
+      const keyword = (input as URL).searchParams.get("Keyword") ?? "";
+      // Like the real fetch: takes its time, and rejects at once on abort.
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, REQUEST_MS);
+        init?.signal?.addEventListener("abort", () => {
+          clearTimeout(timer);
+          reject(new DOMException("This operation was aborted", "AbortError"));
+        });
+      });
+      const item = structuredClone(template);
+      item.MatchedObjectId = `id-${keyword}`;
+      item.MatchedObjectDescriptor.PositionTitle = keyword;
+      item.MatchedObjectDescriptor.ApplyURI = [
+        `https://www.usajobs.gov/job/${encodeURIComponent(keyword)}`,
+      ];
+      return jsonResponse({ SearchResult: { SearchResultCountAll: 1, SearchResultItems: [item] } });
+    }) as typeof fetch;
+    const usajobs = new CountingSource(
+      new UsajobsSource({ apiKey: "k", userAgent: "ua@example.com", fetchImpl }),
+    );
+    const user = await userWithPreferences({ titleInclude: phrases, dataSources: ["usajobs"] });
+
+    const started = Date.now();
+    const outcome = await runJobSearch(user.id, {
+      sources: { usajobs },
+      sourceTimeoutMs: BUDGET_MS,
+    });
+    const elapsed = Date.now() - started;
+
+    expect(usajobs.calls).toEqual([{ keywords: phrases }]);
+    // Before the fix: foundCount 0, matchedCount 0, newCount 0.
+    expect(outcome.sources.usajobs).toEqual({
+      foundCount: 3,
+      matchedCount: 3,
+      newCount: 3,
+      failedCount: 0,
+      postingErrors: [],
+      error: `timed out after ${BUDGET_MS}ms (partial results kept)`,
+    });
+    expect((await applicationsFor(user.id)).map((app) => app.role).sort()).toEqual([
+      "Budget Analyst",
+      "Civil Engineer",
+      "Park Ranger",
+    ]);
+    // The source still did not take longer than its budget (plus DB work).
+    expect(elapsed).toBeLessThan(BUDGET_MS + 1_000);
+    // Phrases 1-3 done, phrase 4 in flight and cancelled, 5-6 never asked.
+    expect(requests).toBe(4);
+    // Before the fix the abandoned call went on requesting phrases 4-6 in
+    // the background. Wait long enough for them: nothing more arrives.
+    await sleep(3 * REQUEST_MS + 100);
+    expect(requests).toBe(4);
+  });
+
+  it("engine side, with a fake: an adapter that returns its partial result when aborted has those postings kept and the source marked as timed out", async () => {
+    const BUDGET_MS = 200;
+    const user = await userWithPreferences({ titleInclude: ["Software Engineer"] });
+    let sawSignal: AbortSignal | undefined;
+    const greenhouse: JobSource = {
+      dataSource: "greenhouse",
+      search: (_criteria, options) =>
+        new Promise((resolve) => {
+          sawSignal = options?.signal;
+          // Has fetched something, then is waiting on more when the budget runs out.
+          options?.signal?.addEventListener("abort", () =>
+            resolve({
+              ...result([
+                posting("greenhouse", {
+                  title: "Software Engineer",
+                  jobUrl: "https://gh.example/partial",
+                }),
+              ]),
+              partialFailure: new Error("stopped"),
+            }),
+          );
+        }),
+    };
+
+    const outcome = await runJobSearch(user.id, {
+      sources: { greenhouse },
+      sourceTimeoutMs: BUDGET_MS,
+    });
+
+    expect(sawSignal).toBeInstanceOf(AbortSignal);
+    expect(sawSignal?.aborted).toBe(true);
+    expect(outcome.sources.greenhouse).toEqual({
+      foundCount: 1,
+      matchedCount: 1,
+      newCount: 1,
+      failedCount: 0,
+      postingErrors: [],
+      error: `timed out after ${BUDGET_MS}ms (partial results kept)`,
+    });
+  });
+
+  it("engine side: an adapter that ignores the abort and answers after the budget is still abandoned with nothing kept (a late answer is never merged)", async () => {
+    const BUDGET_MS = 100;
+    const user = await userWithPreferences({ titleInclude: ["Software Engineer"] });
+    const greenhouse = new FakeSource("greenhouse", async () => {
+      await sleep(BUDGET_MS + 100);
+      return result([
+        posting("greenhouse", { title: "Software Engineer", jobUrl: "https://gh.example/late" }),
+      ]);
+    });
+
+    const outcome = await runJobSearch(user.id, {
+      sources: { greenhouse },
+      sourceTimeoutMs: BUDGET_MS,
+    });
+
+    expect(outcome.sources.greenhouse).toMatchObject({
+      foundCount: 0,
+      newCount: 0,
+      error: `timed out after ${BUDGET_MS}ms`,
+    });
+    await sleep(150);
+    expect(await applicationsFor(user.id)).toHaveLength(0);
+  });
+
+  it("engine side: a source's signal is not aborted when it finishes inside its budget", async () => {
+    const user = await userWithPreferences();
+    let sawSignal: AbortSignal | undefined;
+    const lever: JobSource = {
+      dataSource: "lever",
+      search: async (_criteria, options) => {
+        sawSignal = options?.signal;
+        return result([]);
+      },
+    };
+
+    const outcome = await runJobSearch(user.id, { sources: { lever }, sourceTimeoutMs: 1_000 });
+
+    expect(outcome.sources.lever.error).toBeNull();
+    expect(sawSignal?.aborted).toBe(false);
   });
 });
 

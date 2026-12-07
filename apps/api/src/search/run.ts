@@ -92,7 +92,9 @@ interface FetchOutcome {
  *     empty per-source result. That is not an error. See filter.ts for why
  *     empty titles match nothing rather than everything.
  *  3. Fetches from every selected source CONCURRENTLY (different job
- *     boards, independent rate limits). Each source is isolated: an
+ *     boards, independent rate limits), calling each source's adapter
+ *     exactly ONCE with all of the user's title phrases (ticket e0a549a;
+ *     see fetchFromSource). Each source is isolated: an
  *     adapter that throws or exceeds its time budget becomes that source's
  *     `error`, and the others carry on (epic decision: one flaky board
  *     never blocks the run). See fetchFromSource.
@@ -250,35 +252,56 @@ export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise
 }
 
 /**
- * Searches one source once per title phrase and merges the results.
+ * Searches one source ONCE with every title phrase, and returns what it found.
  * NEVER rejects: every failure becomes the returned `error`.
  *
- * ONE CALL PER PHRASE because JobSource.search takes a single `keyword`,
- * and for some sources that keyword is what keeps the result set small at
- * all: USAJOBS searches server-side, so a call with no keyword would page
- * through every open federal posting. The keyword is only a narrowing
- * hint. Adapters apply it loosely (Greenhouse/Lever match it anywhere in
- * the title OR description), and the local filter makes the actual match
- * decision. COST: board-per-request sources (Greenhouse, Lever) re-fetch
- * every configured board once per phrase. The fix for that is a
- * multi-keyword SearchCriteria in the adapters, like the reference app's
- * `keywords`, not engine-side knowledge of which adapter is which.
+ * ONE CALL PER SOURCE PER RUN (ticket e0a549a). All phrases go to the
+ * adapter together as `keywords` ("ANY of these"), and each adapter decides
+ * how to honor that (see SearchCriteria.keywords in sources/types.ts).
+ * Board-per-request sources (Greenhouse, Lever, Ashby, Recruitee, Workable)
+ * fetch each board once, and detail-fan-out sources (SmartRecruiters,
+ * Rippling) fetch each posting's detail once, instead of once per phrase:
+ * before this, N phrases meant N identical full fan-outs against ONE time
+ * budget, so SmartRecruiters timed out for anyone with 2+ saved titles.
+ * USAJOBS, which can only search one phrase per request, loops over the
+ * phrases inside its own call. The keywords are only a narrowing hint:
+ * adapters apply them loosely (any phrase as a substring of the title OR
+ * description), and the local filter makes the actual match decision.
  *
- * Phrases run SEQUENTIALLY within a source, to be gentle on its rate
- * limit, and the FIRST failure stops further calls to it: a source that
- * just returned 429 or 401 will not do better on the next phrase.
- * Postings already fetched before a failure or timeout are kept (they are
- * real postings), so a failed source can still contribute matches.
+ * PARTIAL RESULTS. An adapter that gets part of the way and then fails can
+ * return its postings with a `partialFailure` (USAJOBS does this when a
+ * later page or phrase fails, or when it is aborted; see TIMEOUT). Those postings are kept, since they are real, and the
+ * failure becomes this source's `error`, so a source that did not finish
+ * still shows as failed.
  *
- * Postings are deduplicated across phrases by job URL (falling back to the
- * source's own externalId for URL-less ones), so a posting that two phrases
- * both returned counts once in foundCount.
+ * Postings are deduplicated by job URL (falling back to the source's own
+ * externalId for URL-less ones), so a posting an adapter returns twice
+ * counts once in foundCount.
  *
- * TIMEOUT. The whole source (all phrases) gets `timeoutMs`. A timed-out
- * adapter call cannot be cancelled through JobSource, so it keeps running
- * in the background. `abandoned` makes sure nothing it returns afterwards is
- * merged into this run, and its eventual rejection is swallowed rather than
- * surfacing as an unhandled rejection.
+ * TIMEOUT: ONE BUDGET, SHARED WITH THE ADAPTER (review fix, ticket
+ * e0a549a). The call gets `timeoutMs` in total, in two parts:
+ *
+ *  1. At `timeoutMs - grace` (grace = abortGraceMs(timeoutMs)) the call's
+ *     AbortSignal (SearchOptions.signal) fires. An adapter that honors it
+ *     (USAJOBS) stops making requests at once and returns what it already
+ *     fetched, with a `partialFailure`.
+ *  2. The engine waits for that return until `timeoutMs`. If it arrives,
+ *     its postings are KEPT and the source's error is "timed out after
+ *     {timeoutMs}ms (partial results kept)", so a source that did not
+ *     finish still shows as failed. Before this fix the whole call was
+ *     abandoned at the timeout and `collected` stayed empty, discarding
+ *     every phrase USAJOBS had already fetched (the old one-call-per-phrase
+ *     engine kept them, because each phrase was its own call).
+ *
+ * The adapter's deadline is derived from the engine's, not a second
+ * independent timeout, so the two cannot disagree, and the source still
+ * never takes longer than `timeoutMs`.
+ *
+ * An adapter that ignores the signal (or does not return by `timeoutMs`)
+ * is abandoned, as before: `abandoned` makes sure nothing it returns
+ * afterwards is merged into this run, its eventual rejection is swallowed
+ * rather than surfacing as an unhandled rejection, and it contributes no
+ * postings.
  */
 async function fetchFromSource(
   source: JobSource,
@@ -286,42 +309,86 @@ async function fetchFromSource(
   timeoutMs: number,
 ): Promise<FetchOutcome> {
   const collected = new Map<string, NormalizedJob>();
+  let partialFailure: unknown;
   let abandoned = false;
+  const controller = new AbortController();
 
   const work = (async () => {
-    for (const phrase of phrases) {
-      const result = await source.search({ keyword: phrase });
-      if (abandoned) return;
-      if (result === null || typeof result !== "object" || !Array.isArray(result.jobs)) {
-        throw new Error("adapter returned a result with no jobs array");
-      }
-      for (const job of result.jobs) {
-        const key = dedupKey(job);
-        if (!collected.has(key)) collected.set(key, job);
-      }
+    const result = await source.search({ keywords: [...phrases] }, { signal: controller.signal });
+    if (abandoned) return;
+    if (result === null || typeof result !== "object" || !Array.isArray(result.jobs)) {
+      throw new Error("adapter returned a result with no jobs array");
     }
+    for (const job of result.jobs) {
+      const key = dedupKey(job);
+      if (!collected.has(key)) collected.set(key, job);
+    }
+    partialFailure = result.partialFailure;
   })();
   work.catch(() => {});
 
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timedOut = new Promise<"timeout">((resolve) => {
-    timer = setTimeout(() => resolve("timeout"), timeoutMs);
-  });
+  const grace = abortGraceMs(timeoutMs);
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  const after = (ms: number) =>
+    new Promise<"timeout">((resolve) => {
+      timers.push(setTimeout(() => resolve("timeout"), ms));
+    });
+  // Settles when the work does, either way; never rejects.
+  const settled = work.then(
+    () => "done" as const,
+    () => "failed" as const,
+  );
 
   try {
-    const outcome = await Promise.race([work.then(() => "done" as const), timedOut]);
+    let outcome = await Promise.race([settled, after(timeoutMs - grace)]);
+    let timedOut = false;
+    if (outcome === "timeout") {
+      timedOut = true;
+      controller.abort(new Error(`source time budget of ${timeoutMs}ms is nearly spent`));
+      outcome = await Promise.race([settled, after(grace)]);
+    }
     abandoned = true;
     const jobs = [...collected.values()];
-    if (outcome === "timeout") {
-      return { jobs, error: `timed out after ${timeoutMs}ms` };
+
+    if (timedOut) {
+      if (outcome !== "done") return { jobs: [], error: `timed out after ${timeoutMs}ms` };
+      // Returned a COMPLETE result inside the grace window, i.e. within
+      // timeoutMs after all: a success like any other.
+      if (partialFailure === undefined || partialFailure === null) return { jobs, error: null };
+      // Returned what it had after the abort: keep it. Not finishing in
+      // time is still this source's error.
+      return {
+        jobs,
+        error:
+          jobs.length > 0
+            ? `timed out after ${timeoutMs}ms (partial results kept)`
+            : `timed out after ${timeoutMs}ms`,
+      };
+    }
+    if (outcome === "failed") {
+      return { jobs, error: truncate(describeError(await work.catch((err: unknown) => err))) };
+    }
+    if (partialFailure !== undefined && partialFailure !== null) {
+      return { jobs, error: truncate(describeError(partialFailure)) };
     }
     return { jobs, error: null };
-  } catch (err) {
-    abandoned = true;
-    return { jobs: [...collected.values()], error: truncate(describeError(err)) };
   } finally {
-    clearTimeout(timer);
+    for (const timer of timers) clearTimeout(timer);
   }
+}
+
+/** Longest the engine waits, after aborting a source's call, for it to
+ * return its partial results. Comes out of the source's budget, it is not
+ * added to it. */
+const MAX_ABORT_GRACE_MS = 5_000;
+
+/** The grace period for a given budget: a tenth of it, capped at
+ * MAX_ABORT_GRACE_MS (5s of the default 180s budget; 35ms of a 350ms one).
+ * Honoring the abort only means not starting the next request and
+ * returning what is in memory (the in-flight request is cancelled too), so
+ * this is generous. */
+function abortGraceMs(timeoutMs: number): number {
+  return Math.min(MAX_ABORT_GRACE_MS, Math.floor(timeoutMs / 10));
 }
 
 function dedupKey(job: NormalizedJob): string {

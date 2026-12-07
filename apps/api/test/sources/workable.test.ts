@@ -241,7 +241,7 @@ describe("WorkableSource — mapping against real captured responses", () => {
     const fetchImpl = fetchBySubdomain({ dispel: () => jsonResponse(dispelFixture) });
     const source = makeSource(fetchImpl, ["dispel"]);
 
-    const { jobs, skipped } = await source.search({ keyword: "Sigstore" });
+    const { jobs, skipped } = await source.search({ keywords: ["Sigstore"] });
 
     expect(skipped).toHaveLength(0);
     expect(jobs.map((j) => j.externalId)).toEqual(["85FC6E958E"]);

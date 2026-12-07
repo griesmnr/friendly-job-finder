@@ -493,7 +493,7 @@ describe("LeverSource — merging across configured companies", () => {
     const fetchImpl = fetchByCompany({ outreach: () => jsonResponse(outreachFixture) });
     const source = makeSource(fetchImpl, ["outreach"]);
 
-    const { jobs, skipped } = await source.search({ keyword: "Product Management" });
+    const { jobs, skipped } = await source.search({ keywords: ["Product Management"] });
 
     expect(skipped).toHaveLength(0);
     expect(jobs).toHaveLength(1);
@@ -510,7 +510,7 @@ describe("LeverSource — merging across configured companies", () => {
     const fetchImpl = fetchByCompany({ palantir: () => jsonResponse(palantirFixture) });
     const source = makeSource(fetchImpl, ["palantir"]);
 
-    const { jobs, skipped } = await source.search({ keyword: "Kafka" });
+    const { jobs, skipped } = await source.search({ keywords: ["Kafka"] });
 
     expect(skipped).toHaveLength(0);
     expect(jobs).toHaveLength(1);

@@ -6,6 +6,7 @@ import {
   ForbiddenError,
   MalformedResponseError,
   RateLimitedError,
+  SearchAbortedError,
   TransientSourceError,
   UnexpectedStatusError,
 } from "../../src/sources/types.js";
@@ -83,7 +84,7 @@ describe("UsajobsSource — mapping against a real captured response", () => {
     const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(real));
     const source = makeSource(fetchImpl);
 
-    const { jobs, skipped, skipRate } = await source.search({ keyword: "engineer" });
+    const { jobs, skipped, skipRate } = await source.search({ keywords: ["engineer"] });
 
     expect(jobs.length).toBeGreaterThan(0);
     expect(jobs).toHaveLength(2);
@@ -95,7 +96,7 @@ describe("UsajobsSource — mapping against a real captured response", () => {
     const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(real));
     const source = makeSource(fetchImpl);
 
-    const { jobs } = await source.search({ keyword: "engineer" });
+    const { jobs } = await source.search({ keywords: ["engineer"] });
     const [civil, generalist] = jobs;
 
     expect(civil).toEqual({
@@ -133,8 +134,8 @@ describe("UsajobsSource — mapping against a real captured response", () => {
     const fetchImpl = vi.fn().mockImplementation(async () => jsonResponse(real));
     const source = makeSource(fetchImpl);
 
-    const first = await source.search({ keyword: "engineer" });
-    const second = await source.search({ keyword: "engineer" });
+    const first = await source.search({ keywords: ["engineer"] });
+    const second = await source.search({ keywords: ["engineer"] });
 
     expect(first.jobs.map((j) => j.externalId)).toEqual(["879434300", "846773600"]);
     expect(first.jobs.map((j) => j.externalId)).toEqual(second.jobs.map((j) => j.externalId));
@@ -148,7 +149,7 @@ describe("UsajobsSource — mapping against a real captured response", () => {
       fetchImpl,
     });
 
-    await source.search({ keyword: "engineer" });
+    await source.search({ keywords: ["engineer"] });
 
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     const [url, init] = fetchImpl.mock.calls[0] as [URL, RequestInit];
@@ -159,11 +160,11 @@ describe("UsajobsSource — mapping against a real captured response", () => {
     expect(url.toString()).not.toContain("super-secret-key");
   });
 
-  it("sends criteria.keyword via the Keyword parameter (this adapter does not port the origin project's separate criteria.keywords/PositionTitle multi-phrase fan-out — see usajobs.ts's top-of-file comment)", async () => {
+  it("sends a keyword via the Keyword parameter, not PositionTitle (this adapter does not port the origin project's PositionTitle retargeting — see usajobs.ts's top-of-file comment)", async () => {
     const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(real));
     const source = makeSource(fetchImpl);
 
-    await source.search({ keyword: "engineer" });
+    await source.search({ keywords: ["engineer"] });
 
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     const url = fetchImpl.mock.calls[0]?.[0] as URL;
@@ -175,7 +176,7 @@ describe("UsajobsSource — mapping against a real captured response", () => {
     const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(real));
     const source = makeSource(fetchImpl);
 
-    await source.search({ keyword: "Writer-Editor" });
+    await source.search({ keywords: ["Writer-Editor"] });
 
     const url = fetchImpl.mock.calls[0]?.[0] as URL;
     expect(url.searchParams.get("Keyword")).toBe("Writer-Editor");
@@ -185,7 +186,7 @@ describe("UsajobsSource — mapping against a real captured response", () => {
     const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(real));
     const source = makeSource(fetchImpl);
 
-    await source.search({ keyword: "engineer", location: "Seattle" });
+    await source.search({ keywords: ["engineer"], location: "Seattle" });
 
     const url = fetchImpl.mock.calls[0]?.[0] as URL;
     expect(url.searchParams.get("LocationName")).toBe("Seattle");
@@ -209,7 +210,7 @@ describe("UsajobsSource — pagination", () => {
       .mockResolvedValueOnce(jsonResponse(page2));
     const source = makeSource(fetchImpl);
 
-    const { jobs, skipped } = await source.search({ keyword: "engineer" });
+    const { jobs, skipped } = await source.search({ keywords: ["engineer"] });
 
     expect(skipped).toEqual([]);
     expect(jobs.map((j) => j.externalId)).toEqual(["879434300", "846773600"]);
@@ -227,7 +228,7 @@ describe("UsajobsSource — pagination", () => {
     const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(real));
     const source = makeSource(fetchImpl);
 
-    await source.search({ keyword: "engineer" });
+    await source.search({ keywords: ["engineer"] });
 
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
@@ -243,7 +244,7 @@ describe("UsajobsSource — pagination", () => {
       .mockResolvedValueOnce(jsonResponse(emptyPage2));
     const source = makeSource(fetchImpl);
 
-    const { jobs } = await source.search({ keyword: "engineer" });
+    const { jobs } = await source.search({ keywords: ["engineer"] });
 
     expect(jobs).toHaveLength(1);
     expect(fetchImpl).toHaveBeenCalledTimes(2);
@@ -267,7 +268,7 @@ describe("UsajobsSource — pagination", () => {
       maxPages: 3,
     });
 
-    await source.search({ keyword: "engineer" });
+    await source.search({ keywords: ["engineer"] });
 
     expect(fetchImpl).toHaveBeenCalledTimes(3);
   });
@@ -300,7 +301,7 @@ describe("UsajobsSource — surfaces unmappable fields instead of guessing", () 
     const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(response));
     const source = makeSource(fetchImpl);
 
-    const { jobs, skipped, skipRate } = await source.search({ keyword: "engineer" });
+    const { jobs, skipped, skipRate } = await source.search({ keywords: ["engineer"] });
 
     expect(jobs).toHaveLength(1);
     expect(jobs[0]?.externalId).toBe("879434300");
@@ -327,7 +328,7 @@ describe("UsajobsSource — surfaces unmappable fields instead of guessing", () 
     const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(response));
     const source = makeSource(fetchImpl);
 
-    const { jobs, skipped, skipRate } = await source.search({ keyword: "engineer" });
+    const { jobs, skipped, skipRate } = await source.search({ keywords: ["engineer"] });
 
     expect(jobs).toHaveLength(0);
     expect(skipped).toHaveLength(1);
@@ -340,12 +341,310 @@ describe("UsajobsSource — surfaces unmappable fields instead of guessing", () 
     const source = makeSource(fetchImpl);
 
     const { jobs, skipped, skipRate } = await source.search({
-      keyword: "a search with no matches",
+      keywords: ["a search with no matches"],
     });
 
     expect(jobs).toHaveLength(0);
     expect(skipped).toHaveLength(0);
     expect(skipRate).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Multiple keywords (ticket e0a549a). The engine now calls search() ONCE per
+// source per run with every saved title phrase in `keywords`. USAJOBS'
+// `Keyword` parameter has no OR operator (verified live by the origin
+// project, see usajobs.ts's top-of-file comment), so the adapter runs one
+// fully-paginated Keyword search PER PHRASE inside that one call. These
+// tests route the stubbed fetch on the Keyword actually sent, so each
+// phrase gets its own answer, as it would from the real API.
+// ---------------------------------------------------------------------------
+
+function page(items: unknown[], total = items.length) {
+  return { SearchResult: { SearchResultCountAll: total, SearchResultItems: items } };
+}
+
+/** A fetch stub that answers by the request's Keyword (and Page). A
+ * function value lets a test throw, or return a non-200, for one phrase. */
+function routedFetch(routes: Record<string, (pageNumber: number) => Response | Promise<Response>>) {
+  return vi.fn(async (input: URL | RequestInfo) => {
+    const url = input as URL;
+    const keyword = url.searchParams.get("Keyword") ?? "(none)";
+    const route = routes[keyword];
+    if (route === undefined) throw new Error(`test: no route for Keyword=${keyword}`);
+    return route(Number(url.searchParams.get("Page")));
+  });
+}
+
+function sentKeywords(fetchImpl: ReturnType<typeof vi.fn>): (string | null)[] {
+  return fetchImpl.mock.calls.map((call) => (call[0] as URL).searchParams.get("Keyword"));
+}
+
+describe("UsajobsSource — multiple keywords in one search() call (ticket e0a549a)", () => {
+  it("runs one Keyword search per phrase, never a joined query, and returns the union of their postings, each once", async () => {
+    const fetchImpl = routedFetch({
+      "civil engineer": () => jsonResponse(page([cloneItem(civilEngineer)])),
+      engineering: () => jsonResponse(page([cloneItem(engineeringGeneralist)])),
+      // Overlaps both of the above: must not produce duplicates.
+      engineer: () =>
+        jsonResponse(page([cloneItem(civilEngineer), cloneItem(engineeringGeneralist)])),
+    });
+    const source = makeSource(fetchImpl);
+
+    const result = await source.search({
+      keywords: ["civil engineer", "engineering", "engineer"],
+      location: "Washington",
+    });
+
+    // One request per phrase, in the caller's order, each carrying exactly
+    // ONE phrase (a joined "a b c" Keyword would be an AND query to USAJOBS).
+    expect(sentKeywords(fetchImpl)).toEqual(["civil engineer", "engineering", "engineer"]);
+    for (const call of fetchImpl.mock.calls) {
+      const url = call[0] as URL;
+      expect(url.searchParams.getAll("Keyword")).toHaveLength(1);
+      expect(url.searchParams.get("LocationName")).toBe("Washington");
+    }
+    expect(result.jobs.map((job) => job.externalId)).toEqual(["879434300", "846773600"]);
+    expect(result.jobs.map((job) => job.title)).toEqual([
+      "Civil Engineer (Structural)",
+      "ENGINEERING",
+    ]);
+    expect(result.skipped).toEqual([]);
+    expect(result.skipRate).toBe(0);
+    expect(result.partialFailure).toBeUndefined();
+  });
+
+  it("paginates each phrase independently: every phrase starts again at Page 1", async () => {
+    const fetchImpl = routedFetch({
+      engineer: (pageNumber) =>
+        jsonResponse(
+          page([cloneItem(pageNumber === 1 ? civilEngineer : engineeringGeneralist)], 2),
+        ),
+      architect: () => jsonResponse(page([])),
+    });
+    const source = makeSource(fetchImpl);
+
+    const { jobs } = await source.search({ keywords: ["engineer", "architect"] });
+
+    expect(
+      fetchImpl.mock.calls.map((call) => {
+        const url = call[0] as URL;
+        return [url.searchParams.get("Keyword"), url.searchParams.get("Page")];
+      }),
+    ).toEqual([
+      ["engineer", "1"],
+      ["engineer", "2"],
+      ["architect", "1"],
+    ]);
+    expect(jobs.map((job) => job.externalId)).toEqual(["879434300", "846773600"]);
+  });
+
+  it("drops blank and exactly-duplicated phrases before searching; no usable phrase at all means one unkeyworded search, as before", async () => {
+    const fetchImpl = routedFetch({
+      engineer: () => jsonResponse(real),
+      "(none)": () => jsonResponse(real),
+    });
+    const source = makeSource(fetchImpl);
+
+    await source.search({ keywords: ["engineer", "  engineer  ", "", "   "] });
+    expect(sentKeywords(fetchImpl)).toEqual(["engineer"]);
+
+    fetchImpl.mockClear();
+    await source.search({ keywords: [] });
+    await source.search({});
+    expect(sentKeywords(fetchImpl)).toEqual([null, null]);
+  });
+
+  it("a failure on a LATER phrase keeps the earlier phrases' postings, reports it as partialFailure, and searches no further phrases", async () => {
+    const fetchImpl = routedFetch({
+      "civil engineer": () => jsonResponse(page([cloneItem(civilEngineer)])),
+      engineering: () => new Response("slow down", { status: 429 }),
+      engineer: () => jsonResponse(real),
+    });
+    const source = makeSource(fetchImpl);
+
+    const result = await source.search({ keywords: ["civil engineer", "engineering", "engineer"] });
+
+    expect(sentKeywords(fetchImpl)).toEqual(["civil engineer", "engineering"]);
+    expect(result.jobs.map((job) => job.externalId)).toEqual(["879434300"]);
+    expect(result.partialFailure).toBeInstanceOf(RateLimitedError);
+  });
+
+  it("a failure on the FIRST phrase throws, as a single-phrase search always did, and searches no further phrases", async () => {
+    const fetchImpl = routedFetch({
+      "civil engineer": () => new Response("{}", { status: 401 }),
+      engineering: () => jsonResponse(real),
+    });
+    const source = makeSource(fetchImpl);
+
+    await expect(source.search({ keywords: ["civil engineer", "engineering"] })).rejects.toThrow(
+      AuthFailedError,
+    );
+    expect(sentKeywords(fetchImpl)).toEqual(["civil engineer"]);
+  });
+
+  it("reports a record that two phrases both failed to map ONCE, so skipRate is not inflated by phrase count", async () => {
+    const unmappable = cloneItem(civilEngineer);
+    unmappable.MatchedObjectDescriptor.PositionRemuneration[0].RateIntervalCode = "PD";
+    unmappable.MatchedObjectDescriptor.PositionRemuneration[0].Description = "Per Day";
+    const fetchImpl = routedFetch({
+      engineer: () => jsonResponse(page([cloneItem(unmappable), cloneItem(engineeringGeneralist)])),
+      civil: () => jsonResponse(page([cloneItem(unmappable)])),
+    });
+    const source = makeSource(fetchImpl);
+
+    const result = await source.search({ keywords: ["engineer", "civil"] });
+
+    expect(result.jobs.map((job) => job.externalId)).toEqual(["846773600"]);
+    expect(result.skipped).toHaveLength(1);
+    expect(result.skipped[0]?.externalId).toBe("879434300");
+    expect(result.skipRate).toBe(0.5);
+  });
+});
+
+/** A distinct, mappable posting per phrase (and page), so a test can tell
+ * exactly which phrases' results came back. */
+function itemFor(id: string) {
+  const item = cloneItem(civilEngineer);
+  item.MatchedObjectId = id;
+  item.MatchedObjectDescriptor.ApplyURI = [`https://www.usajobs.gov:443/job/${id}`];
+  return item;
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * A fetch that takes `latencyMs` per request and, like the real fetch,
+ * rejects with an AbortError the moment its `signal` aborts. Answers each
+ * Keyword with `pagesPerPhrase` pages of one posting each.
+ */
+function slowFetch(latencyMs: number, pagesPerPhrase = 1) {
+  return vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
+    const url = input as URL;
+    const keyword = url.searchParams.get("Keyword") ?? "(none)";
+    const pageNumber = Number(url.searchParams.get("Page"));
+    await new Promise<void>((resolve, reject) => {
+      const signal = init?.signal;
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(new DOMException("This operation was aborted", "AbortError"));
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, latencyMs);
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener("abort", onAbort, { once: true });
+    });
+    return jsonResponse(page([itemFor(`${keyword}#${pageNumber}`)], pagesPerPhrase));
+  });
+}
+
+describe("UsajobsSource — caller abort (review fix for ticket e0a549a)", () => {
+  const SIX = ["p1", "p2", "p3", "p4", "p5", "p6"];
+
+  it("fable's scenario: 6 phrases at 100ms each, aborted at 350ms, returns the 3 finished phrases as a partial result and makes NO request after the abort", async () => {
+    const fetchImpl = slowFetch(100);
+    const source = makeSource(fetchImpl);
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 350);
+
+    const started = Date.now();
+    const result = await source.search({ keywords: SIX }, { signal: controller.signal });
+    const elapsed = Date.now() - started;
+
+    // Kept, not discarded: the three phrases that finished before the abort.
+    expect(result.jobs.map((job) => job.externalId)).toEqual(["p1#1", "p2#1", "p3#1"]);
+    expect(result.partialFailure).toBeInstanceOf(SearchAbortedError);
+    // Returned promptly at the abort: the in-flight 4th request was cancelled,
+    // not waited out.
+    expect(elapsed).toBeLessThan(400);
+    // p4 was in flight when the abort fired (and was cancelled); p5 and p6
+    // were never requested.
+    expect(sentKeywords(fetchImpl)).toEqual(["p1", "p2", "p3", "p4"]);
+    const requestsAtReturn = fetchImpl.mock.calls.length;
+    await sleep(400); // long enough for p5..p6 if anything were still looping
+    expect(fetchImpl.mock.calls.length).toBe(requestsAtReturn);
+  });
+
+  it("aborting mid-pagination keeps the pages already fetched and requests no further page", async () => {
+    const fetchImpl = slowFetch(100, 10); // one phrase, 10 pages of 1 posting
+    const source = makeSource(fetchImpl);
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 350); // mid page 4, 50ms clear either side
+
+    const result = await source.search({ keywords: ["p1"] }, { signal: controller.signal });
+
+    expect(result.jobs.map((job) => job.externalId)).toEqual(["p1#1", "p1#2", "p1#3"]);
+    expect(result.partialFailure).toBeInstanceOf(SearchAbortedError);
+    const requestsAtReturn = fetchImpl.mock.calls.length;
+    expect(requestsAtReturn).toBe(4); // pages 1-3 done, page 4 cancelled
+    await sleep(300);
+    expect(fetchImpl.mock.calls.length).toBe(requestsAtReturn);
+  });
+
+  it("still stops at the next request boundary when the in-flight fetch ignores the signal", async () => {
+    // A fetch that cannot be cancelled: the abort lands mid-request, the
+    // request completes, and its page is kept, but nothing further is asked.
+    const fetchImpl = vi.fn(async (input: URL | RequestInfo) => {
+      await sleep(100);
+      const keyword = (input as URL).searchParams.get("Keyword");
+      return jsonResponse(page([itemFor(`${keyword}#1`)]));
+    });
+    const source = makeSource(fetchImpl);
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 150);
+
+    const result = await source.search({ keywords: SIX }, { signal: controller.signal });
+
+    expect(sentKeywords(fetchImpl)).toEqual(["p1", "p2"]);
+    expect(result.jobs.map((job) => job.externalId)).toEqual(["p1#1", "p2#1"]);
+    expect(result.partialFailure).toBeInstanceOf(SearchAbortedError);
+    await sleep(250);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("an already-aborted signal makes no request at all and throws (nothing to keep)", async () => {
+    const fetchImpl = slowFetch(10);
+    const source = makeSource(fetchImpl);
+
+    await expect(source.search({ keywords: SIX }, { signal: AbortSignal.abort() })).rejects.toThrow(
+      SearchAbortedError,
+    );
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("an unaborted signal changes nothing: every phrase is searched and there is no partialFailure", async () => {
+    const fetchImpl = slowFetch(1);
+    const source = makeSource(fetchImpl);
+
+    const result = await source.search(
+      { keywords: ["p1", "p2"] },
+      { signal: new AbortController().signal },
+    );
+
+    expect(result.jobs.map((job) => job.externalId)).toEqual(["p1#1", "p2#1"]);
+    expect(result.partialFailure).toBeUndefined();
+  });
+});
+
+describe("UsajobsSource — a failure mid-pagination keeps the pages before it", () => {
+  it("a 429 on page 3 of the FIRST phrase returns pages 1-2 with the error as partialFailure, instead of throwing them away", async () => {
+    const fetchImpl = routedFetch({
+      p1: (pageNumber) =>
+        pageNumber === 3
+          ? new Response("slow down", { status: 429 })
+          : jsonResponse(page([itemFor(`p1#${pageNumber}`)], 5)),
+      p2: () => jsonResponse(page([itemFor("p2#1")])),
+    });
+    const source = makeSource(fetchImpl);
+
+    const result = await source.search({ keywords: ["p1", "p2"] });
+
+    expect(result.jobs.map((job) => job.externalId)).toEqual(["p1#1", "p1#2"]);
+    expect(result.partialFailure).toBeInstanceOf(RateLimitedError);
+    // Stopped at the failure: no page 4, and the next phrase was not tried.
+    expect(sentKeywords(fetchImpl)).toEqual(["p1", "p1", "p1"]);
   });
 });
 

@@ -5,7 +5,9 @@ import {
   MalformedResponseError,
   type NormalizedJob,
   RateLimitedError,
+  SearchAbortedError,
   type SearchCriteria,
+  type SearchOptions,
   type SkippedRecord,
   type SourceSearchResult,
   TransientSourceError,
@@ -32,33 +34,34 @@ import {
 // follows, the same pattern as this app's
 // apps/api/src/integrations/google/config.ts.
 //
-// NOT PORTED, DELIBERATELY: the reference file's multi-phrase
-// `criteria.keywords` fan-out (one independent, fully-paginated search per
-// title chip against USAJOBS' `PositionTitle` parameter, with bounded
-// concurrency, per-phrase failure isolation, a relevance-aware early stop,
-// and the token-dropping normalization `PositionTitle`'s OR-of-words
-// tokenizer requires). That entire mechanism exists only to serve
-// `SearchCriteria.keywords: string[]` ("any of these phrases"), and this
-// app's own `SearchCriteria` (types.ts) does not have that field — this
-// ticket's scope keeps types.ts changes confined to widening the
-// `JobDataSource` union, not adding fields nothing here reads yet. Porting
-// the fan-out anyway would mean either reaching into `criteria` for a field
-// TypeScript doesn't know exists, or quietly inventing the field here,
-// neither of which is the union-only change this ticket calls for. What
-// IS ported below is the full single-query path (`criteria.keyword` against
-// USAJOBS' general-purpose `Keyword` full-text parameter) plus every
-// field-mapping finding, which are independent of which query parameter
-// filled the page. If a later ticket adds `SearchCriteria.keywords`, the
-// `PositionTitle` fan-out is real, measured prior art — see this adapter's
-// origin repo — not something to redesign from scratch. Worth knowing
-// before reaching for it, though: the origin project's own measurements
-// found the single-query `Keyword` path this file DOES port is low
-// precision on its own — a real 10-chip run fetched roughly 3,400 distinct
-// postings for 6 real matches (~570 fetched per match) before the
-// `PositionTitle` fan-out existed, and no caller in that project used the
-// plain `Keyword` path directly once the fan-out was built. That's useful
-// context for whoever eventually wires real search execution to this
-// adapter, not a reason to avoid using what's ported here now.
+// MULTIPLE KEYWORDS (ticket e0a549a). `SearchCriteria.keywords` means "ANY
+// of these phrases", and the engine now passes every saved phrase in ONE
+// `search()` call. USAJOBS cannot answer that in one request: its `Keyword`
+// parameter has NO OR operator. Verified live by the origin project
+// (2026-09-08, recorded in its sources/types.ts `SearchCriteria.keywords`
+// doc comment): `Keyword=software engineer` returns FEWER results than
+// either "software" or "engineer" alone, i.e. an AND/phrase match, so
+// joining phrases into one `Keyword` value would ask for postings matching
+// ALL of them, not any. The origin project reached the same conclusion and
+// searches once per phrase. So does `search()` below: one fully-paginated
+// `Keyword` search per phrase, run SEQUENTIALLY (the same request count and
+// the same one-at-a-time pacing the engine produced before, when it called
+// this adapter once per phrase), merged and deduplicated on
+// `MatchedObjectId`. The difference is only WHERE the loop lives: inside
+// the adapter, so the engine makes one call per source per run for every
+// source alike.
+//
+// STILL NOT PORTED: the origin project's later switch from `Keyword` to
+// the `PositionTitle` parameter (with bounded concurrency, a relevance-aware
+// early stop, and the token-dropping normalization `PositionTitle`'s
+// OR-of-words tokenizer requires). That is a precision change to WHICH
+// parameter each per-phrase search uses, not part of the call-count fix
+// ticket e0a549a makes, and it is real, measured prior art in the origin
+// repo when someone takes it on. Worth knowing before then: the origin
+// project measured the `Keyword` path this file uses as low precision on
+// its own, roughly 3,400 distinct postings fetched for 6 real matches in a
+// 10-phrase run. The local filter (src/search/filter.ts) still makes the
+// actual match decision, so this costs requests, not correctness.
 //
 // Real field-mapping findings preserved from the original adapter:
 //
@@ -220,35 +223,126 @@ export class UsajobsSource implements JobSource {
   }
 
   /**
-   * Fully paginates `criteria.keyword`/`criteria.location` against
-   * USAJOBS' general-purpose `Keyword` full-text parameter and returns one
-   * combined result. See this file's top-of-file comment for why the
-   * reference adapter's separate multi-phrase `PositionTitle` fan-out
-   * (`criteria.keywords`) is not ported here.
+   * Searches every phrase in `criteria.keywords` ("ANY of these") and
+   * returns one merged result. See the top-of-file comment for why that is
+   * one fully-paginated `Keyword` search PER PHRASE (USAJOBS has no OR
+   * operator), run sequentially. No keywords at all means one search with
+   * no `Keyword` parameter, as an absent single keyword did before.
+   *
+   * Postings are deduplicated across phrases on `MatchedObjectId` (the
+   * stable key, see `normalizeItem`); a record skipped identically under
+   * two phrases is reported once.
+   *
+   * FAILURES. The first failure stops everything: no further page and no
+   * further phrase. A 401/403/429 will not improve on the next request, and
+   * continuing would only spend more of the rate limit. Results are merged
+   * PAGE BY PAGE as they arrive, so whatever was fetched before the failure
+   * (earlier phrases AND earlier pages of the failing phrase) is real and is
+   * returned, with the error as `partialFailure` (see `SourceSearchResult`),
+   * which the engine records as this source's error while keeping the
+   * postings. Only a failure before ANY page succeeded is thrown, as a
+   * single failed request always was: there is nothing to keep.
+   *
+   * ABORT (`options.signal`, review fix for ticket e0a549a). The engine
+   * aborts this call shortly before its per-source time budget runs out.
+   * The signal is checked before every page request and is also passed to
+   * the in-flight `fetch`, so once it fires NO further request is made to
+   * USAJOBS (not the next page, not the next phrase), and the call returns
+   * at once with everything fetched so far and a `SearchAbortedError` as
+   * `partialFailure`. Without this, the engine would give up on the call
+   * while the loop kept requesting every remaining page of every remaining
+   * phrase in the background, against a rate-limited, keyed API.
    */
-  async search(criteria: SearchCriteria): Promise<SourceSearchResult> {
+  async search(criteria: SearchCriteria, options?: SearchOptions): Promise<SourceSearchResult> {
+    const signal = options?.signal;
+    const phrases = distinctPhrases(criteria.keywords);
+    const queries: (string | undefined)[] = phrases.length > 0 ? phrases : [undefined];
+
     const jobs: NormalizedJob[] = [];
     const skipped: SkippedRecord[] = [];
+    const seenJobs = new Set<string>();
+    const seenSkips = new Set<string>();
+    let pagesFetched = 0;
+    let partialFailure: Error | undefined;
 
+    const addPage = (page: { jobs: NormalizedJob[]; skipped: SkippedRecord[] }) => {
+      pagesFetched += 1;
+      for (const job of page.jobs) {
+        if (seenJobs.has(job.externalId)) continue;
+        seenJobs.add(job.externalId);
+        jobs.push(job);
+      }
+      for (const record of page.skipped) {
+        if (record.externalId !== undefined) {
+          const key = `${record.externalId}\u0000${record.reason}`;
+          if (seenSkips.has(key)) continue;
+          seenSkips.add(key);
+        }
+        skipped.push(record);
+      }
+    };
+
+    for (let i = 0; i < queries.length; i++) {
+      try {
+        await this.#searchOne(queries[i], criteria.location, signal, addPage);
+      } catch (err) {
+        // Whatever the in-flight request failed with once the caller has
+        // aborted (an AbortError from fetch, or from reading the body), the
+        // reason it stopped is the abort.
+        const failure = signal?.aborted
+          ? new SearchAbortedError(
+              `USAJOBS search stopped by the caller after ${pagesFetched} page(s); phrase ${i + 1} of ${queries.length} was not finished`,
+              { cause: err },
+            )
+          : err instanceof Error
+            ? err
+            : new Error(String(err));
+        if (pagesFetched === 0) throw failure;
+        partialFailure = failure;
+        break;
+      }
+    }
+
+    const total = jobs.length + skipped.length;
+    const skipRate = total === 0 ? 0 : skipped.length / total;
+
+    return partialFailure === undefined
+      ? { jobs, skipped, skipRate }
+      : { jobs, skipped, skipRate, partialFailure };
+  }
+
+  /**
+   * Fully paginates ONE `Keyword` search (or an unkeyworded one), handing
+   * each page's normalized records to `onPage` as soon as it arrives.
+   *
+   * Pages are delivered as they come rather than returned at the end, so a
+   * failure on page N no longer discards pages 1..N-1 (the limitation the
+   * origin adapter had): they are already merged into `search()`'s result,
+   * which returns them with the failure as `partialFailure`. A caller that
+   * retries still starts again from page 1; making a search resumable from
+   * a page number is not done here.
+   */
+  async #searchOne(
+    keyword: string | undefined,
+    location: string | undefined,
+    signal: AbortSignal | undefined,
+    onPage: (page: { jobs: NormalizedJob[]; skipped: SkippedRecord[] }) => void,
+  ): Promise<void> {
     let page = 1;
     let seen = 0;
 
-    // KNOWN LIMITATION (tracked as a follow-up, not fixed here, inherited
-    // from the origin adapter): if `#fetchPage` throws on page N, everything
-    // normalized from pages 1..N-1 is discarded along with it, since
-    // nothing is returned until the loop exits normally. A
-    // `RateLimitedError` on a late page therefore re-fetches from page 1 on
-    // the caller's retry, which both wastes work and worsens the exact
-    // throttling that triggered the error. Fixing this means either
-    // returning partial results alongside the error or making the caller
-    // resumable from a page number — deferred so as not to change this
-    // adapter's return-type contract underneath whatever later ticket
-    // actually wires search execution together.
     for (;;) {
-      const data = await this.#fetchPage(criteria, page);
+      if (signal?.aborted) {
+        throw new SearchAbortedError("USAJOBS search stopped by the caller", {
+          cause: signal.reason,
+        });
+      }
+      const data = await this.#fetchPage(keyword, location, page, signal);
       const items = data.SearchResult.SearchResultItems;
       const totalCount = data.SearchResult.SearchResultCountAll;
 
+      const jobs: NormalizedJob[] = [];
+      const skipped: SkippedRecord[] = [];
       for (const item of items) {
         const result = normalizeItem(item);
         if (result.ok) {
@@ -257,6 +351,7 @@ export class UsajobsSource implements JobSource {
           skipped.push({ externalId: result.externalId, reason: result.reason });
         }
       }
+      onPage({ jobs, skipped });
 
       seen += items.length;
       const hasMore = items.length > 0 && seen < totalCount;
@@ -264,17 +359,17 @@ export class UsajobsSource implements JobSource {
       if (!hasMore || page >= this.#maxPages) break;
       page += 1;
     }
-
-    const total = jobs.length + skipped.length;
-    const skipRate = total === 0 ? 0 : skipped.length / total;
-
-    return { jobs, skipped, skipRate };
   }
 
-  async #fetchPage(criteria: SearchCriteria, page: number): Promise<UsajobsSearchResponse> {
+  async #fetchPage(
+    keyword: string | undefined,
+    location: string | undefined,
+    page: number,
+    callerSignal: AbortSignal | undefined,
+  ): Promise<UsajobsSearchResponse> {
     const url = new URL(this.#baseUrl);
-    if (criteria.keyword) url.searchParams.set("Keyword", criteria.keyword);
-    if (criteria.location) url.searchParams.set("LocationName", criteria.location);
+    if (keyword) url.searchParams.set("Keyword", keyword);
+    if (location) url.searchParams.set("LocationName", location);
     url.searchParams.set("ResultsPerPage", String(this.#resultsPerPage));
     url.searchParams.set("Page", String(page));
     // Min (the default) omits UserArea.Details entirely, which is where
@@ -294,9 +389,16 @@ export class UsajobsSource implements JobSource {
           "User-Agent": this.#userAgent,
           Accept: "application/json",
         },
-        signal: controller.signal,
+        // The caller's abort cancels the in-flight request too, so search()
+        // returns promptly instead of waiting out a slow response.
+        signal:
+          callerSignal === undefined
+            ? controller.signal
+            : AbortSignal.any([controller.signal, callerSignal]),
       });
     } catch (err) {
+      // A caller abort is reclassified by search(); this branch is only
+      // ever reached as such for the per-request timeout.
       if (err instanceof Error && err.name === "AbortError") {
         throw new TransientSourceError(
           `USAJOBS request timed out after ${this.#requestTimeoutMs}ms`,
@@ -310,6 +412,27 @@ export class UsajobsSource implements JobSource {
 
     return parseResponse(response);
   }
+}
+
+/**
+ * The phrases to search, in the caller's order: trimmed, blank entries
+ * dropped, exact duplicates removed. Duplicates differing only in case are
+ * KEPT (same rule as the engine's own uniquePhrases): whether USAJOBS'
+ * `Keyword` matching ignores case has not been verified against the live
+ * API, so collapsing them would be a guess.
+ */
+function distinctPhrases(keywords: readonly string[] | undefined): string[] {
+  if (!Array.isArray(keywords)) return [];
+  const seen = new Set<string>();
+  const phrases: string[] = [];
+  for (const value of keywords) {
+    if (typeof value !== "string") continue;
+    const phrase = value.trim();
+    if (phrase === "" || seen.has(phrase)) continue;
+    seen.add(phrase);
+    phrases.push(phrase);
+  }
+  return phrases;
 }
 
 async function parseResponse(response: Response): Promise<UsajobsSearchResponse> {

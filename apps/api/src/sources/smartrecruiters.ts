@@ -1,4 +1,5 @@
 import { htmlToPlainText } from "./html.js";
+import { activeKeywords, matchesAnyKeyword } from "./keywords.js";
 import {
   AuthFailedError,
   ForbiddenError,
@@ -239,7 +240,7 @@ import {
 // was ever observed at that concurrency. Extrapolated (not further
 // measured at full scale): 4,782 sequential detail fetches would take
 // roughly 50 minutes for BoschGroup alone. This adapter fetches detail
-// for every summary a company returns — filtering `criteria.keyword`
+// for every summary a company returns — filtering `criteria.keywords`
 // against only `name`/summary fields and skipping the detail fetch for
 // non-matches would be faster, but Finding 3 already proved a keyword
 // living only in `qualifications` is invisible at the summary level (a
@@ -251,7 +252,7 @@ import {
 // every summary and filters against the fully assembled text, same
 // discipline as Greenhouse/Lever, at SmartRecruiters' higher (but bounded
 // and measured, not guessed) cost. `criteria.location`, unlike
-// `criteria.keyword`, has no such hidden-field risk (Finding 5's own
+// `criteria.keywords`, has no such hidden-field risk (Finding 5's own
 // conclusion: location is never split across a second field) so it IS safe
 // to apply before the detail fetch, and doing so measurably cuts the
 // number of detail requests for a location-scoped search. See
@@ -513,9 +514,22 @@ export class SmartRecruitersSource implements JobSource {
     // generous.
     let remainingBudget = this.#maxPostings;
 
+    // Ticket e0a549a: every saved phrase arrives in this ONE call, so the
+    // list pagination and the per-posting detail fan-out below (this
+    // adapter's real cost, ~148s for a full 1,000-posting budget) happen
+    // ONCE per run, and every keyword is checked against each fetched
+    // posting. Before, the engine called search() once per phrase, so N
+    // phrases meant N identical fan-outs against one 180s source budget.
+    const keywords = activeKeywords(criteria);
+
     for (const company of this.#companies) {
       try {
-        const result = await this.#searchCompany(company, criteria, Math.max(0, remainingBudget));
+        const result = await this.#searchCompany(
+          company,
+          criteria,
+          keywords,
+          Math.max(0, remainingBudget),
+        );
         jobs.push(...result.jobs);
         skipped.push(...result.skipped);
         remainingBudget -= result.detailFetchesUsed;
@@ -537,6 +551,7 @@ export class SmartRecruitersSource implements JobSource {
   async #searchCompany(
     company: string,
     criteria: SearchCriteria,
+    keywords: readonly string[],
     maxDetailFetches: number,
   ): Promise<{ jobs: NormalizedJob[]; skipped: SkippedRecord[]; detailFetchesUsed: number }> {
     // Short-circuit (adversarial review round 2, required fix 1): if the
@@ -670,7 +685,7 @@ export class SmartRecruitersSource implements JobSource {
     // Finding 5 found no second location field anywhere on this API (no
     // Lever-style `allLocations`), so nothing is at risk of being missed by
     // filtering on the summary's own `location` now rather than after
-    // fetching full detail. criteria.keyword is NOT applied here — Finding
+    // fetching full detail. criteria.keywords is NOT applied here — Finding
     // 3 proved real requirements text (and therefore real keyword matches)
     // exists only in `qualifications`, which the summary shape never
     // carries at all.
@@ -710,7 +725,7 @@ export class SmartRecruitersSource implements JobSource {
     const results = await mapWithConcurrency(
       boundedCandidates,
       this.#detailConcurrency,
-      (summary) => this.#fetchAndNormalize(company, summary, criteria),
+      (summary) => this.#fetchAndNormalize(company, summary, keywords),
     );
 
     const jobs: NormalizedJob[] = [];
@@ -730,7 +745,7 @@ export class SmartRecruitersSource implements JobSource {
       if (result.kind === "job") jobs.push(result.job);
       else if (result.kind === "skip") skipped.push(result.record);
       // result.kind === "filtered-out": not a skip, just didn't match
-      // criteria.keyword — same semantics as Greenhouse/Lever's client-side
+      // criteria.keywords — same semantics as Greenhouse/Lever's client-side
       // filtering, which never counts a non-match as a mapping failure.
     }
 
@@ -740,7 +755,7 @@ export class SmartRecruitersSource implements JobSource {
   /**
    * Fetches full detail for one posting and either normalizes it into a
    * `NormalizedJob`, records why it was skipped, or reports it as filtered
-   * out by `criteria.keyword`. Never throws — every failure mode is caught
+   * out by `criteria.keywords`. Never throws — every failure mode is caught
    * here and turned into a per-record result, so one bad posting can never
    * take down the rest of a company's search, however many thousands of
    * postings that company has. This claim holds ONLY once
@@ -784,7 +799,7 @@ export class SmartRecruitersSource implements JobSource {
   async #fetchAndNormalize(
     company: string,
     summary: SmartRecruitersPostingSummary,
-    criteria: SearchCriteria,
+    keywords: readonly string[],
   ): Promise<
     | { kind: "job"; job: NormalizedJob }
     | { kind: "skip"; record: SkippedRecord }
@@ -798,15 +813,14 @@ export class SmartRecruitersSource implements JobSource {
       const detail = await this.#fetchDetail(company, summary.id);
       const fullDescription = buildDescription(detail);
 
-      if (criteria.keyword) {
-        const keyword = criteria.keyword.toLowerCase();
-        // typeof-guarded, not just `?.` — optional chaining alone would
-        // still throw on a non-string `name` (e.g. a malformed `name: 12345`
-        // on the real API), the exact failure mode this fix closes.
-        const title = typeof summary.name === "string" ? summary.name.toLowerCase() : "";
-        if (!title.includes(keyword) && !fullDescription.toLowerCase().includes(keyword)) {
-          return { kind: "filtered-out" };
-        }
+      // ANY keyword in the title or full description (see keywords.ts).
+      // ONE detail fetch per posting serves every keyword (ticket e0a549a).
+      // typeof-guarded, not just `?.` — optional chaining alone would
+      // still throw on a non-string `name` (e.g. a malformed `name: 12345`
+      // on the real API), the exact failure mode this fix closes.
+      const title = typeof summary.name === "string" ? summary.name : "";
+      if (!matchesAnyKeyword(keywords, title, fullDescription)) {
+        return { kind: "filtered-out" };
       }
 
       const result = normalizeItem(summary, detail, company, fullDescription);

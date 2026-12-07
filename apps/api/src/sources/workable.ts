@@ -1,4 +1,5 @@
 import { htmlToPlainText } from "./html.js";
+import { activeKeywords, matchesAnyKeyword } from "./keywords.js";
 import {
   AuthFailedError,
   ForbiddenError,
@@ -270,6 +271,9 @@ export class WorkableSource implements JobSource {
   async search(criteria: SearchCriteria): Promise<SourceSearchResult> {
     const jobs: NormalizedJob[] = [];
     const skipped: SkippedRecord[] = [];
+    // Once per search() call (ticket e0a549a: every saved phrase arrives in
+    // this ONE call, each account is still fetched once; see keywords.ts).
+    const keywords = activeKeywords(criteria);
 
     // Sequential, one request per subdomain — same reasoning as
     // Lever/Ashby: a shared, unauthenticated public API, no server-side
@@ -296,7 +300,7 @@ export class WorkableSource implements JobSource {
             skipped.push({ externalId: result.externalId, reason: result.reason });
             continue;
           }
-          if (!normalizedJobMatchesCriteria(result.job, criteria)) continue;
+          if (!normalizedJobMatchesCriteria(result.job, criteria, keywords)) continue;
           jobs.push(result.job);
         }
       } catch (err) {
@@ -712,13 +716,13 @@ function formatLocation(loc: WorkableLocation): string | undefined {
 // entries are merged — see Finding 2.
 // ---------------------------------------------------------------------------
 
-function normalizedJobMatchesCriteria(job: NormalizedJob, criteria: SearchCriteria): boolean {
-  if (criteria.keyword) {
-    const keyword = criteria.keyword.toLowerCase();
-    const title = job.title.toLowerCase();
-    const description = job.description.toLowerCase();
-    if (!title.includes(keyword) && !description.includes(keyword)) return false;
-  }
+function normalizedJobMatchesCriteria(
+  job: NormalizedJob,
+  criteria: SearchCriteria,
+  keywords: readonly string[],
+): boolean {
+  // ANY keyword in the title or description (see keywords.ts).
+  if (!matchesAnyKeyword(keywords, job.title, job.description)) return false;
   if (criteria.location) {
     const location = criteria.location.toLowerCase();
     const jobLocation = job.location?.toLowerCase() ?? "";

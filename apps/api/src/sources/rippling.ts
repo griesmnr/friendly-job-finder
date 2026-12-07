@@ -1,4 +1,5 @@
 import { htmlToPlainText } from "./html.js";
+import { activeKeywords, matchesAnyKeyword } from "./keywords.js";
 import {
   AuthFailedError,
   ForbiddenError,
@@ -123,7 +124,7 @@ import {
 // So, per this project's standing rule for query params that don't work as
 // expected ("don't use them, just fetch everything and filter client-side"):
 // `searchTerm` is real but TITLE-ONLY — using it to prefilter
-// `criteria.keyword` would silently miss a keyword that exists only in the
+// `criteria.keywords` would silently miss a keyword that exists only in the
 // description, this project's own recurring bug class. `workLocation` is
 // real but EXACT-MATCH-ONLY — unusable for a substring `criteria.location` without
 // first knowing the board's own location-label vocabulary. Neither is used
@@ -150,7 +151,7 @@ import {
 // applicant, so it's folded in rather than discarded; `role` is the
 // requisition-specific text (responsibilities, requirements, sometimes a
 // pay disclosure) and is the load-bearing half for resume matching. Because
-// `role` exists ONLY on the detail response (Finding 1), `criteria.keyword`
+// `role` exists ONLY on the detail response (Finding 1), `criteria.keywords`
 // cannot be evaluated until after the detail fetch — matching against
 // `name` alone (the only field the list/summary view has) would silently
 // miss any keyword that lives only in the requirements text, the same
@@ -333,6 +334,11 @@ export class RipplingSource implements JobSource {
     const jobs: NormalizedJob[] = [];
     const skipped: SkippedRecord[] = [];
     const tokenOutcomesByIndex: (TokenOutcome | undefined)[] = new Array(this.#boardSlugs.length);
+    // Ticket e0a549a: every saved phrase arrives in this ONE call, so each
+    // board's list request and the per-posting detail fan-out below happen
+    // ONCE per run, and every keyword is checked against each fetched
+    // posting -- not one full fan-out per phrase.
+    const keywords = activeKeywords(criteria);
 
     // -----------------------------------------------------------------
     // Phase A: fetch every configured board's list, ALWAYS — one request
@@ -400,7 +406,7 @@ export class RipplingSource implements JobSource {
       // criteria.location is safe to apply here, before the detail fetch —
       // Finding 2: the full location set for a uuid is already fully known
       // from the list response's own duplicated rows, nothing is at risk of
-      // being silently missed by filtering now. criteria.keyword is NOT
+      // being silently missed by filtering now. criteria.keywords is NOT
       // applied here — Finding 4: real requirement text (and therefore real
       // keyword matches) can live only in the detail response's `role`
       // section, invisible at the list level.
@@ -455,7 +461,7 @@ export class RipplingSource implements JobSource {
     const perBoardCompanyName = new Map<number, string | undefined>();
 
     const results = await mapWithConcurrency(bounded, this.#detailConcurrency, (entry) =>
-      this.#fetchAndNormalize(entry.boardSlug, entry.candidate, criteria),
+      this.#fetchAndNormalize(entry.boardSlug, entry.candidate, keywords),
     );
 
     for (let i = 0; i < results.length; i++) {
@@ -476,7 +482,7 @@ export class RipplingSource implements JobSource {
         );
       }
       // result.kind === "filtered-out": not a skip, just didn't match
-      // criteria.keyword — same semantics as every other adapter's
+      // criteria.keywords — same semantics as every other adapter's
       // client-side keyword filtering.
     }
 
@@ -507,7 +513,7 @@ export class RipplingSource implements JobSource {
   /**
    * Fetches full detail for one posting and either normalizes it into a
    * `NormalizedJob`, records why it was skipped, or reports it as filtered
-   * out by `criteria.keyword`. Never throws — every failure mode (network
+   * out by `criteria.keywords`. Never throws — every failure mode (network
    * error, a 404 on a posting that vanished between the list and detail
    * fetch, malformed JSON, a structurally invalid record) is caught here
    * and turned into a per-record result, so one bad posting can never take
@@ -518,7 +524,7 @@ export class RipplingSource implements JobSource {
   async #fetchAndNormalize(
     boardSlug: string,
     candidate: ListCandidate,
-    criteria: SearchCriteria,
+    keywords: readonly string[],
   ): Promise<
     | { kind: "job"; job: NormalizedJob }
     | { kind: "skip"; record: SkippedRecord }
@@ -533,16 +539,11 @@ export class RipplingSource implements JobSource {
       const detail = await this.#fetchDetail(boardSlug, candidate.uuid);
       const fullDescription = buildDescription(detail);
 
-      if (criteria.keyword) {
-        const keyword = criteria.keyword.toLowerCase();
-        const title = (
-          asTrimmedString(detail.name) ??
-          asTrimmedString(candidate.name) ??
-          ""
-        ).toLowerCase();
-        if (!title.includes(keyword) && !fullDescription.toLowerCase().includes(keyword)) {
-          return { kind: "filtered-out" };
-        }
+      // ANY keyword in the title or full description (see keywords.ts).
+      // ONE detail fetch per posting serves every keyword (ticket e0a549a).
+      const title = asTrimmedString(detail.name) ?? asTrimmedString(candidate.name) ?? "";
+      if (!matchesAnyKeyword(keywords, title, fullDescription)) {
+        return { kind: "filtered-out" };
       }
 
       const result = normalizeItem(candidate, detail, fullDescription);
