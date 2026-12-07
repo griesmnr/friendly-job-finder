@@ -12,7 +12,7 @@ import {
   type VoluntaryDisclosures,
   isSubmissionMode,
 } from "@friendly-job-finder/shared";
-import type { FastifyInstance, FastifyReply } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { requireSession } from "../auth/session.js";
 import {
   deleteVoluntaryDisclosures,
@@ -23,6 +23,7 @@ import {
 } from "../db/queries.js";
 import type { StoredApplicationPreferences } from "../db/types.js";
 import { CONTROL_CHARACTER_PATTERN, MAX_ENTRY_LENGTH } from "../preferences/routes.js";
+import { scrubDatabaseError } from "./db-errors.js";
 
 // --------------------------------------------------------------------------
 // Application preferences (ticket 048f161, epic c02e645): the answers a
@@ -63,6 +64,11 @@ import { CONTROL_CHARACTER_PATTERN, MAX_ENTRY_LENGTH } from "../preferences/rout
 //    BEFORE any write. That matters because a Postgres CHECK violation's
 //    DETAIL contains the entire failing row, and that row must never end up
 //    in an error log.
+//  - If a database error happens anyway (a bug, or schema drift between
+//    the route's checks and the table's CHECKs), every DB call here is
+//    wrapped so that only a scrubbed summary (SQLSTATE and constraint,
+//    table and column NAMES; see ./db-errors.ts) is logged or returned.
+//    The raw pg error, with its detail/where/message, never is.
 // --------------------------------------------------------------------------
 
 type FieldResult<T> = { ok: true; value: T } | { ok: false; message: string };
@@ -89,10 +95,18 @@ function fail(message: string): { ok: false; message: string } {
 }
 
 /**
- * Checks a required string that has already been trimmed: non-empty,
- * at most `maxLength` characters, no control characters.
+ * Checks a required string that has already been trimmed: well-formed
+ * Unicode, non-empty, at most `maxLength` characters, no control characters.
+ *
+ * Well-formed means no lone UTF-16 surrogate (e.g. "a\ud800", which
+ * JSON.parse accepts from a "\ud800" escape). Without this check such a
+ * string fails two different ways further down: as a skill_ratings KEY it
+ * makes Postgres reject the jsonb with a raw 500 (22P02), and in a text
+ * column pg silently stores it as U+FFFD, so the saved value is not what
+ * was sent. Every text field goes through here, so every one gets a 400.
  */
 function checkText(value: string, field: string, maxLength: number): string | null {
+  if (!value.isWellFormed()) return `${field} must be valid Unicode text.`;
   if (value === "") return `${field} must not be empty.`;
   if (value.length > maxLength) return `${field} must be at most ${maxLength} characters.`;
   if (CONTROL_CHARACTER_PATTERN.test(value)) return `${field} must not contain control characters.`;
@@ -172,6 +186,13 @@ const nameList: Parser<string[]> = (raw, field) => {
  * trimmed. Two names that are the same after trimming are REJECTED rather
  * than merged, because there would be no right answer for which rating
  * wins.
+ *
+ * Epic c02e645 says the assistant must "never claim skills not actually
+ * used". That is deliberately NOT checked here or in the database: nothing
+ * on the server can tell whether a rating reflects real use. It belongs to
+ * the form (ticket f92db7c, the application-preferences page), which can
+ * warn the user or ask them to confirm. See the migration header for
+ * 1796800000004.
  */
 const skillRatings: Parser<Record<string, number>> = (raw, field) => {
   if (raw === undefined) return fail(`${field} is required.`);
@@ -345,6 +366,26 @@ function checkBodyShape(
   return { ok: true, value: raw as Record<string, unknown> };
 }
 
+/**
+ * Answers 500 for a database error from one of these routes, logging and
+ * returning only the scrubbed summary. The raw error is deliberately not
+ * passed to the logger or to Fastify (see ./db-errors.ts).
+ */
+function databaseFailure(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  operation: string,
+  err: unknown,
+): FastifyReply {
+  const scrubbed = scrubDatabaseError(err);
+  request.log.error({ db: scrubbed, operation }, "application preferences database error");
+  return reply.code(500).send({
+    error: "database_error",
+    message: "The data could not be saved or loaded.",
+    ...(scrubbed.constraint === null ? {} : { constraint: scrubbed.constraint }),
+  });
+}
+
 function toResponse(stored: StoredApplicationPreferences | null): ApplicationPreferencesResponse {
   if (stored === null) {
     return { ...DEFAULT_APPLICATION_PREFERENCES, configured: false };
@@ -380,7 +421,11 @@ export function registerApplicationPreferencesRoutes(app: FastifyInstance): void
   app.get("/application-preferences", { preHandler: requireSession }, async (request, reply) => {
     const user = request.authUser as NonNullable<typeof request.authUser>;
     reply.header("cache-control", "no-store");
-    return toResponse(await findApplicationPreferences(user.id));
+    try {
+      return toResponse(await findApplicationPreferences(user.id));
+    } catch (err) {
+      return databaseFailure(request, reply, "load application preferences", err);
+    }
   });
 
   /**
@@ -408,11 +453,15 @@ export function registerApplicationPreferencesRoutes(app: FastifyInstance): void
         parsed[key] = result.value;
       }
 
-      const saved = await upsertApplicationPreferences(
-        user.id,
-        parsed as unknown as ApplicationPreferences,
-      );
-      return toResponse(saved);
+      try {
+        const saved = await upsertApplicationPreferences(
+          user.id,
+          parsed as unknown as ApplicationPreferences,
+        );
+        return toResponse(saved);
+      } catch (err) {
+        return databaseFailure(request, reply, "save application preferences", err);
+      }
     },
   );
 
@@ -426,7 +475,11 @@ export function registerApplicationPreferencesRoutes(app: FastifyInstance): void
     async (request, reply) => {
       const user = request.authUser as NonNullable<typeof request.authUser>;
       reply.header("cache-control", "no-store");
-      return toDisclosures(await findVoluntaryDisclosures(user.id));
+      try {
+        return toDisclosures(await findVoluntaryDisclosures(user.id));
+      } catch (err) {
+        return databaseFailure(request, reply, "load voluntary disclosures", err);
+      }
     },
   );
 
@@ -459,11 +512,15 @@ export function registerApplicationPreferencesRoutes(app: FastifyInstance): void
         parsed[key] = raw;
       }
 
-      const saved = await upsertVoluntaryDisclosures(
-        user.id,
-        parsed as unknown as VoluntaryDisclosures,
-      );
-      return toDisclosures(saved);
+      try {
+        const saved = await upsertVoluntaryDisclosures(
+          user.id,
+          parsed as unknown as VoluntaryDisclosures,
+        );
+        return toDisclosures(saved);
+      } catch (err) {
+        return databaseFailure(request, reply, "save voluntary disclosures", err);
+      }
     },
   );
 
@@ -478,7 +535,11 @@ export function registerApplicationPreferencesRoutes(app: FastifyInstance): void
     async (request, reply) => {
       const user = request.authUser as NonNullable<typeof request.authUser>;
       reply.header("cache-control", "no-store");
-      await deleteVoluntaryDisclosures(user.id);
+      try {
+        await deleteVoluntaryDisclosures(user.id);
+      } catch (err) {
+        return databaseFailure(request, reply, "delete voluntary disclosures", err);
+      }
       return reply.code(204).send();
     },
   );

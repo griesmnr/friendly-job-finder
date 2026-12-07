@@ -59,8 +59,19 @@ export const shorthands: ColumnDefinitions | undefined = undefined;
  *    under $X").
  *  - skill_ratings: jsonb object of skill name -> whole number 0-10, e.g.
  *    {"Python": 7}. A map rather than one column per skill, so a new skill
- *    is a new key and not a migration. The second CHECK uses a jsonpath
- *    filter to reject any value that is not a whole number in range.
+ *    is a new key and not a migration. The second CHECK uses a STRICT-mode
+ *    jsonpath filter to reject any value that is not a whole number in
+ *    range, including an array value such as {"Python": [7]} (see the
+ *    comment on the CHECK itself for why lax mode would let that through).
+ *
+ *    What this column does NOT enforce, on purpose: epic c02e645's
+ *    Experience group says the assistant must never claim a skill the user
+ *    has not actually used. That is a truthfulness question, and no
+ *    database constraint can check whether a rating reflects real use. It
+ *    is handled in the form instead (ticket f92db7c, the application-
+ *    preferences page), which is where the user can be warned or asked to
+ *    confirm. This is a deliberate scoping decision (recorded on git-bug
+ *    048f161), not an oversight.
  */
 const SUBMISSION_MODES = ["prep_only", "submit_on_behalf"] as const;
 
@@ -167,7 +178,15 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
       constraints: {
         check: [
           "jsonb_typeof(skill_ratings) = 'object'",
-          `NOT jsonb_path_exists(skill_ratings, '$.* ? (@.type() != "number" || @ < 0 || @ > 10 || @.floor() != @)')`,
+          // `strict` is required. In the default (lax) mode, jsonpath unwraps
+          // arrays before the filter runs, so {"a":[5]}, {"a":[5,6]} and
+          // even {"a":[]} would all pass. In strict mode an array value is
+          // tested as an array, fails `@.type() != "number"`, and the row is
+          // rejected. `silent => true` matters only when the value is not an
+          // object at all (e.g. [7]): strict `$.*` would raise a jsonpath
+          // error there, and silent turns that into NULL so that the CHECK
+          // above rejects the row with an ordinary check violation (23514).
+          `NOT jsonb_path_exists(skill_ratings, 'strict $.* ? (@.type() != "number" || @ < 0 || @ > 10 || @.floor() != @)', '{}', true)`,
         ],
       },
     },

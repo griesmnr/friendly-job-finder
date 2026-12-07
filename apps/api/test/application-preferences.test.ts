@@ -9,6 +9,7 @@ import {
 } from "@friendly-job-finder/shared";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
+import { scrubDatabaseError } from "../src/application-preferences/db-errors.js";
 import { DEFAULT_APPLICATION_PREFERENCES } from "../src/application-preferences/routes.js";
 import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
 import { generateToken, hashToken } from "../src/auth/tokens.js";
@@ -345,6 +346,12 @@ describe("GET/PUT /application-preferences", () => {
       ["skill_ratings", '{"Python": 7.5}'],
       ["skill_ratings", '{"Python": "7"}'],
       ["skill_ratings", "[7]"],
+      // Array VALUES: a lax-mode jsonpath unwraps these and lets them
+      // through, so the CHECK must be strict (fable review of 048f161).
+      ["skill_ratings", '{"Python": [7]}'],
+      ["skill_ratings", '{"Python": [5, 6]}'],
+      ["skill_ratings", '{"Python": []}'],
+      ["skill_ratings", '{"Python": {"level": 7}}'],
     ] as const) {
       await expect(
         pool.query(`INSERT INTO application_preferences (user_id, ${column}) VALUES ($1, $2)`, [
@@ -353,6 +360,14 @@ describe("GET/PUT /application-preferences", () => {
         ]),
         `${column} = ${value}`,
       ).rejects.toMatchObject({ code: "23514" });
+    }
+    // The strict CHECK still accepts real ratings, the edges, and no skills.
+    for (const ratings of ['{"Python": 7}', '{"Python": 0, "Go": 10}', "{}"]) {
+      await pool.query("DELETE FROM application_preferences WHERE user_id = $1", [user.id]);
+      await pool.query(
+        "INSERT INTO application_preferences (user_id, skill_ratings) VALUES ($1, $2)",
+        [user.id, ratings],
+      );
     }
     // And both submission modes are accepted.
     for (const mode of ["prep_only", "submit_on_behalf"]) {
@@ -434,6 +449,22 @@ describe("PUT /application-preferences validation: rejected with 400, nothing wr
     ["an over-long name", { ...NICOLE, lastName: "x".repeat(201) }, "lastName"],
     ["AI tools as a string", { ...NICOLE, aiToolsUsed: "Claude" }, "aiToolsUsed"],
     ["a blank AI tool", { ...NICOLE, aiToolsUsed: ["Claude", ""] }, "aiToolsUsed"],
+    // Lone UTF-16 surrogates (not well-formed Unicode). As a skill name this
+    // used to reach Postgres and come back as a raw 500 (22P02); in a text
+    // column it used to be stored silently as U+FFFD.
+    [
+      "a lone surrogate in a skill name",
+      { ...NICOLE, skillRatings: { "a\ud800": 5 } },
+      "skillRatings",
+    ],
+    ["a lone surrogate in a text field", { ...NICOLE, firstName: "Nic\udc00ole" }, "firstName"],
+    ["a lone surrogate in an AI tool", { ...NICOLE, aiToolsUsed: ["\ud800"] }, "aiToolsUsed"],
+    ["a lone surrogate in an email", { ...NICOLE, email: "n\ud800@example.com" }, "email"],
+    [
+      "a lone surrogate in the long text field",
+      { ...NICOLE, howDidYouHearAboutUs: "a friend \udbff" },
+      "howDidYouHearAboutUs",
+    ],
   ];
 
   it.each(invalid)("%s", async (_name, payload, field) => {
@@ -450,6 +481,141 @@ describe("PUT /application-preferences validation: rejected with 400, nothing wr
     expect(response.json()).toMatchObject({ error: "invalid_body" });
     if (field !== undefined) expect(response.json().field).toBe(field);
     expect(await rawPreferencesRow(id)).toBe(before);
+  });
+});
+
+describe("lone surrogates on the wire", () => {
+  it("a raw JSON body with a \\ud800 escape gets a 400, not a 500 and not a U+FFFD save", async () => {
+    const app = buildApp({ logger: false });
+    const { id, token } = await newSignedInUser("surrogate@example.com");
+    // Written by hand, so the escape is exactly what a client would send.
+    for (const body of [
+      JSON.stringify({ ...NICOLE, skillRatings: {} }).replace(
+        '"skillRatings":{}',
+        '"skillRatings":{"a\\ud800":5}',
+      ),
+      JSON.stringify(NICOLE).replace('"firstName":"Nicole"', '"firstName":"a\\ud800"'),
+    ]) {
+      expect(body).toContain("\\ud800");
+      const response = await app.inject({
+        method: "PUT",
+        url: PREFS_URL,
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        headers: { "content-type": "application/json" },
+        payload: body,
+      });
+      expect(response.statusCode).toBe(400);
+      expect(response.json()).toMatchObject({ error: "invalid_body" });
+    }
+    expect(await findApplicationPreferences(id)).toBeNull();
+  });
+});
+
+describe("database errors are scrubbed before they reach a response or a log", () => {
+  it("scrubDatabaseError keeps only the SQLSTATE and schema names", () => {
+    // Shaped like a real pg DatabaseError for a CHECK violation.
+    const raw = Object.assign(
+      new Error('new row for relation "voluntary_disclosures" violates check constraint "x_check"'),
+      {
+        code: "23514",
+        severity: "ERROR",
+        detail: "Failing row contains (uuid, black_or_african_american, non_binary).",
+        where: 'JSON data, line 1: {"SECRET-SKILL',
+        hint: "SECRET-HINT",
+        schema: "public",
+        table: "voluntary_disclosures",
+        column: undefined,
+        constraint: "x_check",
+        routine: "ExecConstraints",
+      },
+    );
+    const scrubbed = scrubDatabaseError(raw);
+    expect(scrubbed).toEqual({
+      code: "23514",
+      constraint: "x_check",
+      table: "voluntary_disclosures",
+      column: null,
+    });
+    const serialized = JSON.stringify(scrubbed);
+    for (const leaked of ["black_or_african_american", "non_binary", "SECRET", "Failing row"]) {
+      expect(serialized).not.toContain(leaked);
+    }
+    // A field that does not look like an identifier is dropped, not passed on.
+    expect(scrubDatabaseError({ code: "not a code", constraint: "x (Nicole)" })).toEqual({
+      code: null,
+      constraint: null,
+      table: null,
+      column: null,
+    });
+    expect(scrubDatabaseError("boom")).toEqual({
+      code: null,
+      constraint: null,
+      table: null,
+      column: null,
+    });
+  });
+
+  // Reproduces the fable review's scenario: a CHECK in the database that is
+  // narrower than the route's validation (schema drift), so a PUT the route
+  // accepts fails in Postgres. The extra constraint is added NOT VALID (so
+  // existing rows are not checked) and always dropped again.
+  it.each([
+    {
+      name: "voluntary disclosures",
+      table: "voluntary_disclosures",
+      check: "race IS DISTINCT FROM 'black_or_african_american'",
+      url: DISCLOSURES_URL,
+      payload: REAL_DISCLOSURES as unknown,
+      secrets: Object.values(REAL_DISCLOSURES) as string[],
+    },
+    {
+      name: "application preferences",
+      table: "application_preferences",
+      check: "first_name IS DISTINCT FROM 'Zebulon'",
+      url: PREFS_URL,
+      payload: {
+        ...NICOLE,
+        firstName: "Zebulon",
+        lastName: "Quixotically",
+        phone: "+1 555 0199",
+        skillRatings: { Fortran: 9 },
+      } as unknown,
+      secrets: ["Zebulon", "Quixotically", "555 0199", "Fortran", "Portland"],
+    },
+  ])("$name: a real CHECK violation answers a scrubbed 500 and logs no values", async (c) => {
+    const constraint = `drift_test_${c.table}_check`;
+    const lines: string[] = [];
+    const app = buildApp({ logDestination: { write: (line) => lines.push(line) } });
+    const { token } = await newSignedInUser("drift@example.com");
+    await pool.query(
+      `ALTER TABLE ${c.table} ADD CONSTRAINT ${constraint} CHECK (${c.check}) NOT VALID`,
+    );
+    try {
+      const response = await request(app, "PUT", c.url, token, c.payload);
+      await app.close();
+
+      expect(response.statusCode).toBe(500);
+      expect(response.json()).toEqual({
+        error: "database_error",
+        message: "The data could not be saved or loaded.",
+        constraint,
+      });
+      expect(response.headers["cache-control"]).toBe("no-store");
+
+      const logged = lines.join("\n");
+      // The failure IS logged, with the constraint name and SQLSTATE...
+      expect(logged).toContain("application preferences database error");
+      expect(logged).toContain(constraint);
+      expect(logged).toContain("23514");
+      // ...but none of the row's values, and none of pg's raw text.
+      for (const text of [response.body, logged]) {
+        for (const secret of c.secrets) expect(text).not.toContain(secret);
+        expect(text).not.toContain("Failing row");
+        expect(text).not.toContain("violates check constraint");
+      }
+    } finally {
+      await pool.query(`ALTER TABLE ${c.table} DROP CONSTRAINT IF EXISTS ${constraint}`);
+    }
   });
 });
 

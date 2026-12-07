@@ -114,10 +114,16 @@ describe("application preferences migrations (ticket 048f161)", () => {
       expect(disclosures.rows[0]).toEqual({ race: "asian", gender: null });
       await expect(
         pool.query(`UPDATE ${s}.application_preferences SET submission_mode = 'yolo'`),
-      ).rejects.toThrow();
+      ).rejects.toMatchObject({
+        code: "23514",
+        constraint: "application_preferences_submission_mode_check",
+      });
+      await expect(
+        pool.query(`UPDATE ${s}.application_preferences SET skill_ratings = '{"Python": [7]}'`),
+      ).rejects.toMatchObject({ code: "23514", constraint: "application_preferences_chck_2" });
       await expect(
         pool.query(`UPDATE ${s}.voluntary_disclosures SET gender = 'decline'`),
-      ).rejects.toThrow();
+      ).rejects.toMatchObject({ code: "23514", constraint: "voluntary_disclosures_gender_check" });
 
       // Down, one at a time, newest first; each drops only its own table.
       await migrate("down", { count: 1 });
