@@ -1,4 +1,5 @@
 import type {
+  ApplicationStatusEventResponse,
   DataSourceId,
   ListApplicationsResponse,
   SearchPreferencesResponse,
@@ -154,6 +155,50 @@ export async function listApplications(): Promise<ListApplicationsResult> {
 
   try {
     const data = (await response.json()) as ListApplicationsResponse;
+    return { ok: true, data };
+  } catch {
+    return { ok: false, status: 0 };
+  }
+}
+
+export type MarkNotInterestedResult =
+  | { ok: true; data: ApplicationStatusEventResponse }
+  | { ok: false; status: number };
+
+/**
+ * Marks one application 'not_interested' via POST
+ * /applications/:id/not-interested (ticket f1c6cc0) -- apps/api restricts
+ * this to applications currently "backlog" or "needs_action" and 409s
+ * (ineligible_status) for any other current status, 404s
+ * (application_not_found) for an id that doesn't exist or isn't this
+ * user's. DashboardPage's ApplicationRow only ever renders the "Not
+ * interested" button that calls this for a row it has already confirmed
+ * is eligible, so those 4xx branches are defense-in-depth here, not the
+ * expected path -- they still just surface as `{ ok: false, status }`
+ * like every other failure this module reports.
+ *
+ * Same never-rejects, discriminated-result contract as the other calls in
+ * this module -- see listApplications's comment for the two distinct
+ * failure modes (fetch itself rejecting; a response body that isn't valid
+ * JSON) both folded into `{ ok: false, status: 0 }`.
+ */
+export async function markNotInterested(applicationId: string): Promise<MarkNotInterestedResult> {
+  let response: Response;
+  try {
+    response = await fetch(
+      `${API_BASE_URL}/applications/${encodeURIComponent(applicationId)}/not-interested`,
+      { method: "POST" },
+    );
+  } catch {
+    return { ok: false, status: 0 };
+  }
+
+  if (!response.ok) {
+    return { ok: false, status: response.status };
+  }
+
+  try {
+    const data = (await response.json()) as ApplicationStatusEventResponse;
     return { ok: true, data };
   } catch {
     return { ok: false, status: 0 };

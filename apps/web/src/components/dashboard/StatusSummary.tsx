@@ -27,6 +27,14 @@ interface StatusSummaryProps {
  * look after seeing it didn't match what she remembered liking in Claude
  * Duet.
  *
+ * "not_interested" (ticket f1c6cc0) is excluded here too, for the same
+ * reason "closed" already is: PM's call, no reference screenshot settles
+ * it (this status didn't exist in the old app), but "dead end, not
+ * activity, don't clutter the activity grid" applies at least as strongly
+ * to a user-declined item as it does to an expired posting. Same as
+ * closed, its real count isn't hidden anywhere else -- the per-status
+ * filter pills above show it.
+ *
  * Each status's squares render inside a `display: contents` wrapper
  * (Tailwind's `contents` class): the wrapper exists in the DOM purely to
  * carry `data-testid`/`data-count` per status for tests, but is invisible
@@ -36,7 +44,9 @@ interface StatusSummaryProps {
  * of one status with the start of the next.
  */
 export function StatusSummary({ counts, meta }: StatusSummaryProps) {
-  const visibleStatuses = APPLICATION_STATUSES.filter((status) => status !== "closed");
+  const visibleStatuses = APPLICATION_STATUSES.filter(
+    (status) => status !== "closed" && status !== "not_interested",
+  );
 
   return (
     <div data-testid="status-summary" className="mb-6">

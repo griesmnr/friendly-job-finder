@@ -2,6 +2,7 @@ import {
   APPLICATION_STATUSES,
   type ApplicationResponse,
   type ApplicationStatus,
+  type ApplicationStatusEventResponse,
   type ApplicationsPagination,
 } from "@friendly-job-finder/shared";
 import { motion } from "framer-motion";
@@ -16,7 +17,7 @@ import { StatusSummary } from "@/components/dashboard/StatusSummary";
 import { Badge, type BadgeProps } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardTitle } from "@/components/ui/card";
-import { getSession, listApplications } from "@/lib/api";
+import { getSession, listApplications, markNotInterested } from "@/lib/api";
 import { deriveDisplayName } from "@/lib/displayName";
 import { getTimeOfDayGreeting } from "@/lib/greeting";
 import { Link, navigate } from "@/lib/router";
@@ -24,6 +25,13 @@ import { cn } from "@/lib/utils";
 
 type LoadState = "loading" | "redirecting" | "error" | "loaded";
 
+// Every key here is required at the TYPE level (Record<ApplicationStatus, ...>)
+// -- adding a 9th status (ApplicationStatus) that apps/api can now return
+// without adding its entry here would fail to compile, not silently render
+// wrong. That's exactly the guardrail that caught this ticket's own
+// "not_interested" addition needing an entry here (StatusFilterPills
+// indexes this map unconditionally for every APPLICATION_STATUSES value --
+// a missing key would throw at render, not just look wrong).
 const STATUS_META: Record<ApplicationStatus, { label: string; variant: BadgeProps["variant"] }> = {
   backlog: { label: "Backlog", variant: "backlog" },
   needs_action: { label: "Needs action", variant: "needs_action" },
@@ -33,7 +41,11 @@ const STATUS_META: Record<ApplicationStatus, { label: string; variant: BadgeProp
   offer: { label: "Offer", variant: "offer" },
   rejected: { label: "Rejected", variant: "rejected" },
   closed: { label: "Closed", variant: "closed" },
+  not_interested: { label: "Not interested", variant: "not_interested" },
 };
+
+/** Statuses the "Not interested" button is offered for -- mirrors apps/api's DISMISSIBLE_STATUSES (src/db/queries.ts). */
+const DISMISSIBLE_STATUSES: readonly ApplicationStatus[] = ["backlog", "needs_action"];
 
 /**
  * The signed-in dashboard: every application GET /applications reports,
@@ -162,6 +174,28 @@ export default function DashboardPage() {
       cancelled = true;
     };
   }, []);
+
+  /**
+   * Applies a successful POST /applications/:id/not-interested result to
+   * local state, so the row (and the counts/funnel/summary/pills derived
+   * from `applications` below) reflect it immediately without a full
+   * refetch. Keyed by id and otherwise a no-op if that id isn't in the
+   * currently-loaded page -- defensive only; ApplicationRow can't call
+   * this for an id that didn't come from this same `applications` list.
+   */
+  function handleMarkedNotInterested(applicationId: string, event: ApplicationStatusEventResponse) {
+    setApplications((previous) =>
+      previous.map((application) =>
+        application.id === applicationId
+          ? {
+              ...application,
+              currentStatus: event.status,
+              statusHistory: [...application.statusHistory, event],
+            }
+          : application,
+      ),
+    );
+  }
 
   // Per-status counts across ALL loaded applications (not the
   // search/filter-narrowed subset below) -- the summary bar and the pill
@@ -373,7 +407,11 @@ export default function DashboardPage() {
                 data-testid="application-list"
               >
                 {visibleApplications.map((application) => (
-                  <ApplicationRow key={application.id} application={application} />
+                  <ApplicationRow
+                    key={application.id}
+                    application={application}
+                    onMarkedNotInterested={handleMarkedNotInterested}
+                  />
                 ))}
               </motion.div>
             )}
@@ -395,7 +433,20 @@ export default function DashboardPage() {
  * "stuck waiting on Nicole specifically" gets both position AND styling
  * priority, not just one or the other.
  */
-function ApplicationRow({ application }: { application: ApplicationResponse }) {
+function ApplicationRow({
+  application,
+  onMarkedNotInterested,
+}: {
+  application: ApplicationResponse;
+  onMarkedNotInterested: (applicationId: string, event: ApplicationStatusEventResponse) => void;
+}) {
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  // Shown inline rather than silently retried or swallowed -- a failed
+  // dismiss (network blip, the application having moved to an ineligible
+  // status in another tab since this page loaded, etc.) must not look like
+  // it succeeded.
+  const [actionError, setActionError] = useState<string | null>(null);
+
   const status = application.currentStatus;
   // Indexing with a value JSON actually sent, not the type-level
   // guarantee: STATUS_META is exhaustive against *this build's*
@@ -411,6 +462,23 @@ function ApplicationRow({ application }: { application: ApplicationResponse }) {
   // status as having none.
   const label = status === null ? "No status yet" : (meta?.label ?? status);
   const isBacklog = status === "backlog";
+  // Ticket f1c6cc0: only offered pre-apply (backlog/needs_action) -- this
+  // is "I don't want this one", not "withdraw an application I already
+  // sent" (a different, harder question this ticket deliberately doesn't
+  // solve).
+  const isDismissible = status !== null && DISMISSIBLE_STATUSES.includes(status);
+
+  async function handleNotInterested() {
+    setIsSubmitting(true);
+    setActionError(null);
+    const result = await markNotInterested(application.id);
+    setIsSubmitting(false);
+    if (!result.ok) {
+      setActionError("Couldn't update this one -- try again?");
+      return;
+    }
+    onMarkedNotInterested(application.id, result.data);
+  }
 
   return (
     <motion.div
@@ -427,9 +495,28 @@ function ApplicationRow({ application }: { application: ApplicationResponse }) {
         <span className="font-medium">{application.company}</span>
         <span className="text-sm text-muted-foreground">{application.role}</span>
       </div>
-      <Badge variant={meta?.variant ?? "default"} data-testid="status-badge" className="shrink-0">
-        {label}
-      </Badge>
+      <div className="flex shrink-0 items-center gap-2">
+        {actionError ? (
+          <span className="text-xs text-destructive" data-testid="not-interested-error">
+            {actionError}
+          </span>
+        ) : null}
+        {isDismissible ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            data-testid="not-interested-button"
+            onClick={handleNotInterested}
+            disabled={isSubmitting}
+          >
+            {isSubmitting ? "Updating..." : "Not interested"}
+          </Button>
+        ) : null}
+        <Badge variant={meta?.variant ?? "default"} data-testid="status-badge" className="shrink-0">
+          {label}
+        </Badge>
+      </div>
     </motion.div>
   );
 }

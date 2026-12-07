@@ -692,6 +692,98 @@ export async function addStatusEvent(input: AddStatusEventInput): Promise<Status
   return mapStatusEventRow(result.rows[0]);
 }
 
+/** Statuses a 'not_interested' status_events row is allowed to be added from. See markApplicationNotInterested. */
+const DISMISSIBLE_STATUSES: readonly ApplicationStatus[] = ["backlog", "needs_action"];
+
+export type MarkApplicationNotInterestedResult =
+  | { ok: true; event: StatusEvent }
+  | { ok: false; reason: "not_found" }
+  | { ok: false; reason: "ineligible_status"; currentStatus: ApplicationStatus | null };
+
+/**
+ * Marks one of `userId`'s own applications 'not_interested', with source
+ * 'manual' -- ticket f1c6cc0, and this app's FIRST user-triggered (not
+ * email-inferred, not search-inferred) status change. Restricted to
+ * applications CURRENTLY in 'backlog' or 'needs_action' (pre-apply
+ * stages): anything else (already applied, rejected, closed, already
+ * dismissed, ...) is reported back as `ineligible_status` rather than
+ * written. Withdrawing an application you've ALREADY applied to is a
+ * distinct, harder question this function does not attempt -- see the
+ * ApplicationStatus doc comment in packages/shared.
+ *
+ * Scoped to `userId` the same way findApplicationByJobUrl is: a
+ * nonexistent id and another user's id both answer `not_found`, never
+ * distinguishing the two -- this must never leak whether some OTHER
+ * user's application id exists.
+ *
+ * Runs as one transaction with `SELECT ... FOR UPDATE` on the applications
+ * row, so two concurrent requests against the SAME application can't both
+ * read "eligible" and both insert a status_events row: the second blocks
+ * on the row lock until the first's transaction commits (or rolls back),
+ * then re-reads status under its own snapshot and is correctly rejected
+ * once the first has already moved it to 'not_interested'. (Postgres's
+ * MVCC means a plain, lock-free check-then-insert here could otherwise let
+ * both requests see the same pre-change status and both write a row.)
+ *
+ * FORWARD POINTER for whoever designs the email-monitoring epic later
+ * (it doesn't exist yet, so there is nothing to wire up today): this does
+ * not, and currently cannot, stop an email-inferred status_events row from
+ * landing on a dismissed application afterward. Whether 'not_interested'
+ * should suppress further email-derived events -- and whether a later one
+ * should be allowed to override it -- is a question for that epic, not
+ * this one.
+ */
+export async function markApplicationNotInterested(
+  userId: string,
+  applicationId: string,
+): Promise<MarkApplicationNotInterestedResult> {
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+
+    const appResult = await client.query<{ id: string }>(
+      "SELECT id FROM applications WHERE id = $1 AND user_id = $2 FOR UPDATE",
+      [applicationId, userId],
+    );
+    if (appResult.rows.length === 0) {
+      await client.query("ROLLBACK");
+      return { ok: false, reason: "not_found" };
+    }
+
+    const historyResult = await client.query<StatusEventRow>(
+      `SELECT id, application_id, status, detected_at, source, raw_note
+       FROM status_events
+       WHERE application_id = $1
+       ORDER BY detected_at DESC, id DESC
+       LIMIT 1`,
+      [applicationId],
+    );
+    const currentStatus: ApplicationStatus | null =
+      historyResult.rows.length > 0 ? (historyResult.rows[0].status as ApplicationStatus) : null;
+
+    if (currentStatus === null || !DISMISSIBLE_STATUSES.includes(currentStatus)) {
+      await client.query("ROLLBACK");
+      return { ok: false, reason: "ineligible_status", currentStatus };
+    }
+
+    const inserted = await client.query<StatusEventRow>(
+      `INSERT INTO status_events (application_id, status, source)
+       VALUES ($1, 'not_interested', 'manual')
+       RETURNING id, application_id, status, detected_at, source, raw_note`,
+      [applicationId],
+    );
+    await client.query("COMMIT");
+    return { ok: true, event: mapStatusEventRow(inserted.rows[0]) };
+  } catch (err) {
+    // A failed ROLLBACK (connection already gone) must not mask the
+    // original error, which is the one worth reporting.
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 /**
  * An application's status history, oldest first.
  *

@@ -35,6 +35,14 @@ interface StatusFunnelProps {
  * than following Claude Duet's exact category list. StatusFilterPills and
  * the funnel's sibling square grid already show every status's real
  * count elsewhere on this page, rejected/closed included.
+ *
+ * "not_interested" (ticket f1c6cc0) is excluded the same way, for the same
+ * reason -- it's deliberately NOT added to this list below. Since this is
+ * an explicit whitelist rather than "every status minus a blocklist",
+ * that exclusion needs no code change here, only this note recording that
+ * it's intentional, not an oversight: a user declining a backlog item
+ * before ever applying is exactly the kind of dead end rejected/closed
+ * already don't count as activity.
  */
 const FUNNEL_STATUSES: readonly ApplicationStatus[] = [
   "backlog",

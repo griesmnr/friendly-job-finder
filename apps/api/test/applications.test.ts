@@ -9,6 +9,7 @@ import {
   createApplication,
   createSession,
   createUser,
+  getApplicationStatusHistory,
   linkResumeToUser,
 } from "../src/db/queries.js";
 import { truncateTestTables } from "./helpers/test-db-guard.js";
@@ -532,5 +533,191 @@ describe("GET /applications -- the resume gate (requireResume)", () => {
       cookies: { [SESSION_COOKIE_NAME]: token },
     });
     expect(after.statusCode).toBe(200);
+  });
+});
+
+/**
+ * Ticket f1c6cc0: the app's first user-triggered (not email-inferred, not
+ * search-inferred) status change. Restricted to applications CURRENTLY
+ * "backlog" or "needs_action" -- see markApplicationNotInterested's own
+ * doc comment in src/db/queries.ts for why.
+ */
+describe("POST /applications/:id/not-interested", () => {
+  it("requires authentication: an unauthenticated request gets 401", async () => {
+    const app = buildApp({ logger: false });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/applications/00000000-0000-0000-0000-000000000000/not-interested",
+    });
+
+    expect(response.statusCode).toBe(401);
+  });
+
+  it.each(["backlog", "needs_action"] as const)(
+    "marks a '%s' application not_interested, recording a manual status_events row",
+    async (eligibleStatus) => {
+      const app = buildApp({ logger: false });
+      const user = await createUser(`eligible-${eligibleStatus}@example.com`);
+      const token = await signInAs(user.id);
+      const application = await createApplication({
+        userId: user.id,
+        company: "Acme Corp",
+        role: "Staff Engineer",
+      });
+      await addStatusEvent({
+        applicationId: application.id,
+        status: eligibleStatus,
+        source: "search",
+      });
+
+      const response = await app.inject({
+        method: "POST",
+        url: `/applications/${application.id}/not-interested`,
+        cookies: { [SESSION_COOKIE_NAME]: token },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const body = response.json() as {
+        status: string;
+        source: string;
+        rawNote: string | null;
+      };
+      expect(body.status).toBe("not_interested");
+      expect(body.source).toBe("manual");
+      expect(body.rawNote).toBeNull();
+
+      // The actual status_events history, not just the response body --
+      // proves a real row was written, not just echoed back.
+      const history = await getApplicationStatusHistory(application.id);
+      expect(history.map((event) => event.status)).toEqual([eligibleStatus, "not_interested"]);
+      expect(history.at(-1)?.source).toBe("manual");
+    },
+  );
+
+  it.each(["applied", "interviewing", "rejected", "closed"] as const)(
+    "rejects marking an application not_interested when its current status is '%s', and writes no row",
+    async (ineligibleStatus) => {
+      const app = buildApp({ logger: false });
+      const user = await createUser(`ineligible-${ineligibleStatus}@example.com`);
+      const token = await signInAs(user.id);
+      const application = await createApplication({
+        userId: user.id,
+        company: "Beta Inc",
+        role: "PM",
+      });
+      await addStatusEvent({
+        applicationId: application.id,
+        status: ineligibleStatus,
+        source: "manual",
+      });
+
+      const response = await app.inject({
+        method: "POST",
+        url: `/applications/${application.id}/not-interested`,
+        cookies: { [SESSION_COOKIE_NAME]: token },
+      });
+
+      expect(response.statusCode).toBe(409);
+      expect((response.json() as { error: string }).error).toBe("ineligible_status");
+
+      // No new status_events row -- still exactly the one event set up above.
+      const history = await getApplicationStatusHistory(application.id);
+      expect(history).toHaveLength(1);
+      expect(history[0].status).toBe(ineligibleStatus);
+    },
+  );
+
+  it("rejects an application with no status events at all (null current status), and writes no row", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("no-status-yet@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({ userId: user.id, company: "Gamma", role: "QA" });
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/applications/${application.id}/not-interested`,
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(409);
+    const history = await getApplicationStatusHistory(application.id);
+    expect(history).toHaveLength(0);
+  });
+
+  it("404s for an application id that doesn't exist", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("no-such-app@example.com");
+    const token = await signInAs(user.id);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/applications/00000000-0000-0000-0000-000000000000/not-interested",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(404);
+    expect((response.json() as { error: string }).error).toBe("application_not_found");
+  });
+
+  it("404s -- not 200, not a leak -- for an application that belongs to a different user", async () => {
+    const app = buildApp({ logger: false });
+    const owner = await createUser("owner@example.com");
+    const other = await createUser("other@example.com");
+    const otherToken = await signInAs(other.id);
+    const application = await createApplication({
+      userId: owner.id,
+      company: "Owner's Co",
+      role: "Role",
+    });
+    await addStatusEvent({ applicationId: application.id, status: "backlog", source: "search" });
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/applications/${application.id}/not-interested`,
+      cookies: { [SESSION_COOKIE_NAME]: otherToken },
+    });
+
+    expect(response.statusCode).toBe(404);
+    // Unaffected: the real owner's application is still backlog, not touched.
+    const history = await getApplicationStatusHistory(application.id);
+    expect(history).toHaveLength(1);
+    expect(history[0].status).toBe("backlog");
+  });
+
+  it("400s on a malformed (non-uuid) id instead of ever reaching Postgres with it", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("bad-id@example.com");
+    const token = await signInAs(user.id);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/applications/not-a-real-id/not-interested",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect((response.json() as { error: string }).error).toBe("invalid_id");
+  });
+
+  it("requires a linked resume, same as GET /applications (requireResume runs here too)", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("no-resume-dismiss@example.com");
+    const token = generateToken();
+    await createSession({
+      userId: user.id,
+      tokenHash: hashToken(token),
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    const application = await createApplication({ userId: user.id, company: "Delta", role: "X" });
+    await addStatusEvent({ applicationId: application.id, status: "backlog", source: "search" });
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/applications/${application.id}/not-interested`,
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(403);
   });
 });

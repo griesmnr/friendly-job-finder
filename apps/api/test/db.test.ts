@@ -147,7 +147,7 @@ describe("status events", () => {
     ).rejects.toThrow();
   });
 
-  it("accepts every status in APPLICATION_STATUSES (all 8, after the backlog/needs_action/heard_back/closed widening)", async () => {
+  it("accepts every status in APPLICATION_STATUSES (all 9, after the backlog/needs_action/heard_back/closed and not_interested widenings)", async () => {
     const user = await createUser("every-status@example.com");
     const application = await createApplication({
       userId: user.id,
@@ -303,7 +303,10 @@ describe("schema drift guards", () => {
     // not an update. If APPLICATION_STATUSES ever changes without a new
     // migration to match, this test is what catches it (instead of a
     // fresh DB passing by accident and an existing DB only finding out at
-    // runtime, via a rejected INSERT).
+    // runtime, via a rejected INSERT). Most recently widened by
+    // add-not-interested-to-status-events-status.ts (ticket f1c6cc0),
+    // the third time this exact constraint has been widened this way --
+    // see that migration and widen-status-events-status-check.ts.
     const result = await pool.query<{ definition: string }>(
       `SELECT pg_get_constraintdef(oid) AS definition
        FROM pg_constraint
