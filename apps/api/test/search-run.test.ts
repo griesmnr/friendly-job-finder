@@ -8,9 +8,16 @@ import {
   createUser,
   findSearchRun,
   getApplicationStatusHistory,
+  toJsonbSafeText,
   upsertSearchPreferences,
 } from "../src/db/queries.js";
-import { isPostingDataError, runJobSearch } from "../src/search/run.js";
+import {
+  SearchRunUserGoneError,
+  isPostingDataError,
+  isUserGoneError,
+  runJobSearch,
+  truncate,
+} from "../src/search/run.js";
 import {
   type JobSource,
   type NormalizedJob,
@@ -881,6 +888,154 @@ describe("runJobSearch", () => {
       "https://gh.example/good",
     ]);
   });
+
+  it("reviewer's repro: truncating a failed posting's job_url never splits an emoji, so the final save succeeds and the run completes", async () => {
+    const user = await userWithPreferences({ dataSources: ["greenhouse"] });
+    // 198 code units of ASCII, then an emoji (a surrogate pair at code
+    // units 198-199), then enough random hex to fail the unique index
+    // (54000). A naive slice(0, 199) of this ends on the emoji's lone high
+    // surrogate, which jsonb rejects.
+    const prefix = `https://gh.example/emoji/${"a".repeat(198 - "https://gh.example/emoji/".length)}`;
+    expect(prefix).toHaveLength(198);
+    const hugeUrl = `${prefix}\u{1F600}${randomBytes(8000).toString("hex")}`;
+    expect(hugeUrl.slice(0, 199).charCodeAt(198)).toBe(0xd83d); // the naive cut WOULD split it
+    const greenhouse = staticSource("greenhouse", [
+      posting("greenhouse", { title: "Software Engineer", jobUrl: hugeUrl }),
+      posting("greenhouse", { title: "Software Engineer", jobUrl: "https://gh.example/ok" }),
+    ]);
+
+    const outcome = await runJobSearch(user.id, { sources: { greenhouse } });
+
+    const gh = outcome.sources.greenhouse;
+    expect(gh).toMatchObject({ newCount: 1, failedCount: 1, error: null });
+    // The emoji is dropped whole, not cut in half.
+    expect(gh.postingErrors[0].jobUrl).toBe(`${prefix}…`);
+    expect(gh.postingErrors[0].jobUrl).not.toMatch(/[\uD800-\uDFFF]/);
+    const run = await findSearchRun(outcome.runId);
+    expect(run?.completedAt).toBeInstanceOf(Date);
+    expect(run).toMatchObject({
+      error: null,
+      newApplicationCount: 1,
+      sourceResults: outcome.sources,
+    });
+  });
+
+  it("reviewer's repro: a NUL (and a lone surrogate) in a source's fetch-error message is stripped before the jsonb save, and the run completes", async () => {
+    const user = await userWithPreferences({ dataSources: ["greenhouse", "lever"] });
+    const greenhouse = new FakeSource("greenhouse", () => {
+      throw new Error("upstream said \u0000bad\u0000 things");
+    });
+    const lever = new FakeSource("lever", () => {
+      throw new Error("broken \uD83D surrogate");
+    });
+
+    const outcome = await runJobSearch(user.id, { sources: { greenhouse, lever } });
+
+    const run = await findSearchRun(outcome.runId);
+    expect(run?.completedAt).toBeInstanceOf(Date);
+    expect(run?.error).toBeNull();
+    expect(run?.sourceResults.greenhouse.error).toBe("upstream said bad things");
+    expect(run?.sourceResults.lever.error).toBe("broken � surrogate");
+    // The result returned to the caller is what was stored.
+    expect(outcome.sources).toEqual(run?.sourceResults);
+  });
+
+  it("a NUL in a run-level error message does not stop the run row from being closed", async () => {
+    const user = await userWithPreferences({ dataSources: ["greenhouse"] });
+    const explodingCompany = {
+      toPostgres() {
+        throw new Error("driver\u0000failure");
+      },
+    };
+    const greenhouse = staticSource("greenhouse", [
+      posting("greenhouse", {
+        title: "Software Engineer",
+        company: explodingCompany as unknown as string,
+      }),
+    ]);
+
+    await expect(runJobSearch(user.id, { sources: { greenhouse } })).rejects.toThrow(
+      "driver\u0000failure",
+    );
+
+    const runs = await pool.query<{ id: string }>("SELECT id FROM search_runs WHERE user_id = $1", [
+      user.id,
+    ]);
+    const run = await findSearchRun(runs.rows[0].id);
+    expect(run?.completedAt).toBeInstanceOf(Date);
+    expect(run?.error).toBe("run failed: driverfailure");
+  });
+
+  it("reviewer's repro: the user deleted mid-run stops the run at the first insert with a clear run-level error, not one 'failed' posting per match", async () => {
+    const user = await userWithPreferences({ dataSources: ["greenhouse"] });
+    // Each posting's company records when the driver serializes it, i.e.
+    // when an insert for that posting is actually attempted.
+    const attempted: string[] = [];
+    const company = (label: string) =>
+      ({
+        toPostgres() {
+          attempted.push(label);
+          return label;
+        },
+      }) as unknown as string;
+    const greenhouse = new FakeSource("greenhouse", async () => {
+      // Deleted while the run is fetching, as scripts/reset-user.ts would.
+      await pool.query("DELETE FROM users WHERE id = $1", [user.id]);
+      return result([
+        posting("greenhouse", { title: "Software Engineer", company: company("first") }),
+        posting("greenhouse", { title: "Software Engineer", company: company("second") }),
+        posting("greenhouse", { title: "Software Engineer", company: company("third") }),
+      ]);
+    });
+
+    const failure = await runJobSearch(user.id, { sources: { greenhouse } }).catch((e) => e);
+
+    expect(failure).toBeInstanceOf(SearchRunUserGoneError);
+    expect(failure.message).toMatch(
+      new RegExp(
+        `^user ${user.id} no longer exists \\(deleted while search run [0-9a-f-]{36} was in progress\\); run stopped$`,
+      ),
+    );
+    // Stopped at the first posting; the other two were never attempted.
+    expect(attempted).toEqual(["first"]);
+    // The run's row went with its user (ON DELETE CASCADE); nothing orphaned.
+    expect((await pool.query("SELECT 1 FROM search_runs")).rows).toEqual([]);
+    expect((await pool.query("SELECT 1 FROM applications")).rows).toEqual([]);
+  });
+});
+
+describe("truncate", () => {
+  it("leaves short text alone and caps long text at max code units, ellipsis included", () => {
+    expect(truncate("abc", 5)).toBe("abc");
+    expect(truncate("abcdef", 5)).toBe("abcd…");
+    expect(truncate("abcdef", 5)).toHaveLength(5);
+  });
+
+  it("drops a surrogate pair whole rather than cutting it in half", () => {
+    // "ab" + emoji (2 code units) + "cd": a cut after 3 code units would split the emoji.
+    expect(truncate("ab\u{1F600}cd", 4)).toBe("ab…");
+    // A cut just after the pair keeps it.
+    expect(truncate("ab\u{1F600}cd", 5)).toBe("ab\u{1F600}…");
+  });
+});
+
+describe("toJsonbSafeText", () => {
+  it("strips NUL and replaces lone surrogates with U+FFFD, leaving valid pairs alone", () => {
+    expect(toJsonbSafeText("a\u0000b\u0000")).toBe("ab");
+    expect(toJsonbSafeText("x\uD83Dy")).toBe("x�y");
+    expect(toJsonbSafeText("x\uDE00y")).toBe("x�y");
+    expect(toJsonbSafeText("x\uD83D")).toBe("x�");
+    expect(toJsonbSafeText("ok \u{1F600}")).toBe("ok \u{1F600}");
+  });
+});
+
+describe("isUserGoneError", () => {
+  it("is 23503 (foreign key violation) only", () => {
+    expect(isUserGoneError({ code: "23503" })).toBe(true);
+    for (const err of [{ code: "23505" }, { code: "23502" }, new Error("x"), null, "23503"]) {
+      expect(isUserGoneError(err)).toBe(false);
+    }
+  });
 });
 
 describe("isPostingDataError", () => {
@@ -905,6 +1060,7 @@ describe("isPostingDataError", () => {
     ["53300 too many connections", { code: "53300" }],
     ["42P01 undefined table (our own bug)", { code: "42P01" }],
     ["XX000 internal error", { code: "XX000" }],
+    ["23503 foreign key violation (the run's user is gone)", { code: "23503" }],
     ["null", null],
     ["a string", "22021"],
   ])("treats %s as run-level", (_label, err) => {

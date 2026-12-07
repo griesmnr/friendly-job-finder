@@ -36,8 +36,13 @@ export const shorthands: ColumnDefinitions | undefined = undefined;
  *    very old NULL as abandoned rather than running.
  *
  *  - source_results: jsonb, NOT NULL, default '{}'. Keyed by data source
- *    id: `{ [dataSourceId]: { foundCount, matchedCount, newCount, error } }`
- *    (SearchRunSourceResult in src/db/types.ts documents each count).
+ *    id: `{ [dataSourceId]: { foundCount, matchedCount, newCount,
+ *    failedCount, postingErrors: [{ jobUrl, error }], error } }`
+ *    (SearchRunSourceResult in src/db/types.ts documents each field:
+ *    failedCount counts postings the database rejected as data,
+ *    postingErrors describes the first few of them, and error is the
+ *    source's fetch failure, or null). Every string in it is sanitized for
+ *    jsonb on the way in (finishSearchRun, src/db/queries.ts).
  *    jsonb rather than a child table because it is written once per run as
  *    a whole, read back as a whole for one status line, and never queried
  *    per source across runs. If that last part changes (e.g. "which source

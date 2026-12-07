@@ -859,6 +859,13 @@ export interface FinishSearchRunInput {
  * source_results is passed as a JSON string and cast, for the same reason
  * as saveResumeAnalysis: pg would not serialize an object parameter as
  * jsonb on its own.
+ *
+ * SANITIZED HERE, in one pass, right before the save: every string in
+ * source_results (values AND keys, at any depth, so a field added later is
+ * covered without anyone remembering to) and the run-level error go
+ * through toJsonbSafeText. Much of that text is not ours (adapter error
+ * messages, upstream response bodies, posting URLs), and if this UPDATE
+ * failed the run would stay "in flight" forever.
  */
 export async function finishSearchRun(
   runId: string,
@@ -872,9 +879,40 @@ export async function finishSearchRun(
          error = $4
      WHERE id = $1 AND completed_at IS NULL
      RETURNING ${SEARCH_RUN_COLUMNS}`,
-    [runId, JSON.stringify(input.sourceResults), input.newApplicationCount, input.error],
+    [
+      runId,
+      JSON.stringify(sanitizeForJsonb(input.sourceResults)),
+      input.newApplicationCount,
+      input.error === null ? null : toJsonbSafeText(input.error),
+    ],
   );
   return result.rows.length > 0 ? mapSearchRunRow(result.rows[0]) : null;
+}
+
+/** A lone UTF-16 surrogate: a high one not followed by a low one, or a low one not preceded by a high one. */
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
+/**
+ * Makes a string storable in Postgres jsonb (and text): removes NUL
+ * (U+0000), which jsonb rejects as "unsupported Unicode escape sequence"
+ * and text rejects outright, and replaces each lone surrogate with U+FFFD,
+ * since jsonb rejects the escape JSON.stringify writes for one ("invalid
+ * input syntax for type json"). Every other string is returned unchanged.
+ */
+export function toJsonbSafeText(text: string): string {
+  return text.replaceAll("\u0000", "").replace(LONE_SURROGATE, "\uFFFD");
+}
+
+/** Deep copy of a JSON-shaped value with toJsonbSafeText applied to every string, object keys included. */
+function sanitizeForJsonb(value: unknown): unknown {
+  if (typeof value === "string") return toJsonbSafeText(value);
+  if (Array.isArray(value)) return value.map(sanitizeForJsonb);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, inner]) => [toJsonbSafeText(key), sanitizeForJsonb(inner)]),
+    );
+  }
+  return value;
 }
 
 /** One search run by id, or null. */

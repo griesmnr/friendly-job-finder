@@ -121,9 +121,14 @@ interface FetchOutcome {
  *       one bad source never blocks the rest of a run, and a single bad
  *       posting must not do what a whole bad source cannot.
  *  5. Closes the run row with the per-source results and the total.
+ *     finishSearchRun sanitizes every string on the way into jsonb (see
+ *     toJsonbSafeText in src/db/queries.ts), so no text an adapter or the
+ *     database handed us can make this last write fail and leave the run
+ *     "in flight" forever.
  *
  * A failure that is NOT one posting's or one source's problem (the
- * database going away mid-run, a bug in our own SQL) closes the run row
+ * database going away mid-run, a bug in our own SQL, the user being deleted
+ * mid-run: see SearchRunUserGoneError) closes the run row
  * with a run-level `error` and is rethrown: when the database cannot take
  * writes, carrying on would only record the same failure against every
  * remaining posting. Applications created before it stay; each one was
@@ -196,6 +201,7 @@ export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise
               rawNote: `Found by live search (${id}, search run ${run.id}).`,
             });
           } catch (err) {
+            if (isUserGoneError(err)) throw new SearchRunUserGoneError(userId, run.id);
             if (!isPostingDataError(err)) throw err;
             result.failedCount += 1;
             if (result.postingErrors.length < MAX_POSTING_ERRORS) {
@@ -236,7 +242,8 @@ export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise
     triggeredBy,
     startedAt: run.startedAt,
     completedAt: finished.completedAt,
-    sources: sourceResults,
+    // What was actually stored (sanitized), not the in-memory draft.
+    sources: finished.sourceResults,
     newApplicationCount: newApplicationIds.length,
     newApplicationIds,
   };
@@ -350,8 +357,22 @@ function describeError(err: unknown): string {
   return String(err);
 }
 
-function truncate(text: string, max = MAX_ERROR_LENGTH): string {
-  return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
+/**
+ * Caps `text` at `max` UTF-16 code units, ellipsis included. Never cuts a
+ * surrogate pair (an emoji or any other character outside the BMP) in
+ * half: if the cut would leave a lone high surrogate at the end, that
+ * whole character is dropped too. A lone surrogate is not valid Unicode,
+ * and Postgres jsonb rejects the "\ud83d" escape JSON.stringify writes for
+ * it ("invalid input syntax for type json"), which used to fail the run's
+ * final save (finishSearchRun also repairs any lone surrogate that arrives
+ * some other way; this keeps a truncated string from carrying a U+FFFD).
+ */
+export function truncate(text: string, max = MAX_ERROR_LENGTH): string {
+  if (text.length <= max) return text;
+  let end = max - 1;
+  const last = text.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return `${text.slice(0, end)}…`;
 }
 
 /**
@@ -378,6 +399,45 @@ function stripNul(text: string): string {
 }
 
 /**
+ * The run's user was deleted while the run was in flight (e.g. by
+ * scripts/reset-user.ts). Every remaining insert would fail the same way,
+ * so this stops the run at the first one instead of recording the same
+ * failure against each posting as if each posting were at fault.
+ *
+ * NOTE: search_runs.user_id is ON DELETE CASCADE, so by the time this is
+ * thrown the run's own row is normally gone too and there is nothing left
+ * to record the error ON; runJobSearch's attempt to close the row is then a
+ * no-op. This error, thrown to the caller, is the record.
+ */
+export class SearchRunUserGoneError extends Error {
+  constructor(
+    readonly userId: string,
+    readonly runId: string,
+  ) {
+    super(
+      `user ${userId} no longer exists (deleted while search run ${runId} was in progress); run stopped`,
+    );
+    this.name = "SearchRunUserGoneError";
+  }
+}
+
+/**
+ * 23503 foreign_key_violation from createApplicationFromSearch. Posting
+ * data supplies no foreign key: the only ones that insert checks are
+ * applications.user_id (the run's user) and status_events.application_id
+ * (the row the same transaction just inserted). So a 23503 here means the
+ * user is gone, which is run-level, not this posting's fault. Checked
+ * BEFORE isPostingDataError, which would otherwise file it under class 23.
+ *
+ * (Not to be confused with the (user_id, job_url) ON CONFLICT DO NOTHING:
+ * a duplicate URL is a silent no-op and never raises at all.)
+ */
+export function isUserGoneError(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  return (err as { code?: unknown }).code === "23503";
+}
+
+/**
  * Whether an insert failure means "the database rejected THIS POSTING'S
  * DATA", as opposed to "the database could not do the write at all".
  *
@@ -387,7 +447,10 @@ function stripNul(text: string): string {
  *    22021 for a NUL byte (stripNul removes the known case; this catches
  *    the next one nobody has thought of yet).
  *  - 23 integrity_constraint_violation: e.g. 23502, an adapter handing over
- *    a null company or title for a NOT NULL column.
+ *    a null company or title for a NOT NULL column. EXCEPT 23503, a foreign
+ *    key violation, which runJobSearch checks first (isUserGoneError) and
+ *    treats as run-level; it is excluded here too so this function alone
+ *    never calls it a posting's problem.
  *  - 54 program_limit_exceeded: e.g. 54000, a job_url too long to fit in
  *    the unique (user_id, job_url) index entry.
  * Each of those is about the row that was sent. The same database will take
@@ -405,5 +468,5 @@ function stripNul(text: string): string {
 export function isPostingDataError(err: unknown): boolean {
   if (typeof err !== "object" || err === null) return false;
   const code = (err as { code?: unknown }).code;
-  return typeof code === "string" && /^(22|23|54)[0-9A-Z]{3}$/.test(code);
+  return typeof code === "string" && code !== "23503" && /^(22|23|54)[0-9A-Z]{3}$/.test(code);
 }
