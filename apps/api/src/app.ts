@@ -1,6 +1,10 @@
 import fastifyCookie from "@fastify/cookie";
 import fastifyMultipart from "@fastify/multipart";
-import { type ApplicationStatus, isApplicationStatus } from "@friendly-job-finder/shared";
+import {
+  type ApplicationStatus,
+  type DataSourceId,
+  isApplicationStatus,
+} from "@friendly-job-finder/shared";
 import Fastify, { type FastifyInstance } from "fastify";
 import { registerApplicationPreferencesRoutes } from "./application-preferences/routes.js";
 import { registerApplicationRoutes } from "./applications/routes.js";
@@ -14,6 +18,9 @@ import {
 } from "./resumes/analysis.js";
 import { MAX_RESUME_SIZE_BYTES } from "./resumes/config.js";
 import { registerResumeRoutes } from "./resumes/routes.js";
+import { registerSearchRoutes } from "./search/routes.js";
+import { createSearchScheduler } from "./search/scheduler.js";
+import type { JobSource } from "./sources/types.js";
 
 export interface HealthResponse {
   status: "ok";
@@ -45,6 +52,19 @@ export interface BuildAppOptions {
    * ANTHROPIC_API_KEY-backed analyzer.
    */
   resumeAnalyzer?: ResumeAnalyzer;
+  /**
+   * Job-source adapters live search runs against, keyed by data source id
+   * (ticket 395fabc; passed straight through to
+   * src/search/run.ts's runJobSearch as JobSearchDeps.sources). Defaults
+   * to `{}` -- no adapters configured -- so every test that builds an app
+   * without thinking about this gets "every selected source reports 'no
+   * adapter configured'" (see runJobSearch) rather than a real network
+   * call, the same "off by default, explicit opt-in" contract
+   * `resumeAnalyzer` above uses. src/server.ts is the one place that
+   * passes the real registry, built from env by
+   * src/search/sources.ts's createConfiguredSources().
+   */
+  searchSources?: Partial<Record<DataSourceId, JobSource>>;
 }
 
 const DEFAULT_SAMPLE_STATUS: ApplicationStatus = "applied";
@@ -174,6 +194,12 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   // imported function, not something this registration has to run first
   // to make available.
   registerResumeRoutes(app);
+  // Live search (ticket 395fabc, epic c8d2314). Created on the root
+  // instance, same reasoning as resumeAnalysis above: its onClose hook
+  // (draining any in-flight search) must run on app.close(). Same lack of
+  // per-route plugin config today as every registration above.
+  const searchScheduler = createSearchScheduler(app, { sources: options.searchSources ?? {} });
+  registerSearchRoutes(app, { searchScheduler });
 
   return app;
 }

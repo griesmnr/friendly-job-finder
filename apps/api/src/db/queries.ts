@@ -1073,6 +1073,42 @@ export async function findSearchRun(runId: string): Promise<SearchRun | null> {
   return result.rows.length > 0 ? mapSearchRunRow(result.rows[0]) : null;
 }
 
+/**
+ * This user's most recently COMPLETED search run (ticket 395fabc),
+ * or null if they have never completed one. "Completed" means
+ * `completed_at IS NOT NULL`, which finishSearchRun sets whether the run
+ * ended cleanly or with a run-level error (see its own comment) -- both
+ * are a real, reportable outcome; only a run still genuinely in flight
+ * (or one abandoned by a process crash before it could close its row,
+ * which then stays open forever -- see runJobSearch's comment) is
+ * excluded. Ordered by completed_at, not started_at, and id as a
+ * tiebreaker for two rows closing in the same instant: "most recent" for
+ * a status report means "finished most recently", and this makes no
+ * assumption that runs can't overlap even though
+ * src/search/scheduler.ts's in-process tracking means at most one is ever
+ * in flight per user today.
+ *
+ * Deliberately does NOT report whether a run is in flight right now --
+ * GET /search/status answers that from the in-process SearchScheduler
+ * (src/search/scheduler.ts), the same choice and reasoning as
+ * findLatestResumeAnalysisForUser/ResumeAnalysisScheduler above: a run
+ * abandoned mid-flight by a process restart is exactly as dead as the
+ * process that started it, and a DB-only "is completed_at still null"
+ * check would report it as eternally running instead.
+ */
+export async function findLatestCompletedSearchRunForUser(
+  userId: string,
+): Promise<SearchRun | null> {
+  const result = await getPool().query<SearchRunRow>(
+    `SELECT ${SEARCH_RUN_COLUMNS} FROM search_runs
+     WHERE user_id = $1 AND completed_at IS NOT NULL
+     ORDER BY completed_at DESC, id DESC
+     LIMIT 1`,
+    [userId],
+  );
+  return result.rows.length > 0 ? mapSearchRunRow(result.rows[0]) : null;
+}
+
 export interface CreateAnonymousResumeUploadInput {
   /** SHA-256 digest of the random correlation token. The raw token must never be passed here. */
   correlationTokenHash: string;

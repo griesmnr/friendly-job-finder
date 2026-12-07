@@ -204,6 +204,91 @@ export interface SuggestedTitlesResponse {
 }
 
 // --------------------------------------------------------------------------
+// Live search execution (ticket 395fabc, epic c8d2314): POST /search/run
+// (a fire-and-forget trigger) and GET /search/status (is a search running
+// right now, plus the most recent COMPLETED run's summary) --
+// apps/api/src/search/routes.ts. These mirror the shapes
+// apps/api/src/db/types.ts already defines for the execution engine itself
+// (ticket 615f83c): SearchRun, SearchRunSourceResult, SearchRunPostingError.
+// --------------------------------------------------------------------------
+
+/** One posting a search run could not save -- mirrors
+ * apps/api/src/db/types.ts's SearchRunPostingError. */
+export interface SearchRunPostingErrorResponse {
+  jobUrl: string;
+  error: string;
+}
+
+/** One data source's outcome within a run's summary -- mirrors
+ * apps/api/src/db/types.ts's SearchRunSourceResult. A failed source can
+ * still have non-zero counts: postings fetched before the failure are
+ * kept. */
+export interface SearchRunSourceResultResponse {
+  foundCount: number;
+  matchedCount: number;
+  newCount: number;
+  failedCount: number;
+  postingErrors: SearchRunPostingErrorResponse[];
+  /** null when this source's fetch succeeded. */
+  error: string | null;
+}
+
+/** What started a search run. 'manual' is the only value POST /search/run
+ * itself can produce today; 'scheduled' is a schema placeholder for a
+ * later automatic-runs preference (epic c8d2314) -- see
+ * apps/api/src/db/types.ts's SearchRunTrigger. */
+export type SearchRunTriggerResponse = "manual" | "scheduled";
+
+/** One completed search run's summary, as GET /search/status's `lastRun` reports it. */
+export interface SearchRunSummaryResponse {
+  id: string;
+  triggeredBy: SearchRunTriggerResponse;
+  /** ISO 8601 timestamp string. */
+  startedAt: string;
+  /** ISO 8601 timestamp string -- always set, since this run is COMPLETED. */
+  completedAt: string;
+  newApplicationCount: number;
+  /** Keyed by data source id. */
+  sources: Record<string, SearchRunSourceResultResponse>;
+  /**
+   * A run-level failure (e.g. the database went away mid-run); per-source
+   * failures live inside `sources` instead, and do not set this. null for
+   * a run that completed without a run-level failure.
+   */
+  error: string | null;
+}
+
+/**
+ * The wire contract for GET /search/status (apps/api/src/search/routes.ts,
+ * ticket 395fabc): whether a search is running right now for the
+ * signed-in user, plus their most recent COMPLETED run's summary.
+ *
+ * `running` comes from an in-process tracker
+ * (apps/api/src/search/scheduler.ts), not the database -- same choice,
+ * same reasoning, as SuggestedTitlesResponse.pending above: after a
+ * process restart, a run that was genuinely abandoned reports `false`
+ * rather than "running" forever.
+ */
+export interface SearchStatusResponse {
+  running: boolean;
+  /** null if this user has never completed a search run. */
+  lastRun: SearchRunSummaryResponse | null;
+}
+
+/**
+ * The wire contract for POST /search/run's 202 response: the search has
+ * started in the background and has NOT finished by the time this is
+ * sent. Poll GET /search/status to learn when it finishes and what it
+ * found. A 409 (search already running for this user) is returned instead
+ * when one already is; its body is `{ error: "search_already_running",
+ * message: string }`, the same `{ error, message }` shape every other 4xx
+ * in this app uses (see apps/api/src/preferences/routes.ts's badRequest).
+ */
+export interface SearchTriggerResponse {
+  started: true;
+}
+
+// --------------------------------------------------------------------------
 // Application preferences (ticket 048f161, epic c02e645): the answers a
 // future apply assistant would put on a job application. STORED ONLY:
 // nothing in this app reads these to apply, submit or fill anything yet.
