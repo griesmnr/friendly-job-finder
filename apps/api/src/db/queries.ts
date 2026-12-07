@@ -751,7 +751,22 @@ export type MarkApplicationNotInterestedResult =
  * silently revert to the pre-dismiss one, either immediately (another
  * read, same snapshot) or the moment real time catches up to that future
  * timestamp. GREATEST() guarantees this row always sorts as the newest
- * regardless of what the prior latest event's timestamp was.
+ * regardless of what the prior latest event's timestamp was -- but only
+ * because the comparison is computed entirely inside the INSERT statement
+ * below, via a correlated subquery against status_events, so Postgres
+ * compares its own full (microsecond) precision timestamp values
+ * directly. Earlier this was computed by passing historyResult's
+ * detected_at (already read back into a JS `Date`, which is
+ * millisecond-precision) into the INSERT as a parameter -- that
+ * round-trip truncated any sub-millisecond digits Postgres actually
+ * stored, so a stored timestamp like ...30.413828 came back as
+ * ...30.413000, and GREATEST() could then compare as LESS than the real
+ * stored value, letting the new row sort BEFORE it after all. Computing
+ * the subquery in SQL avoids the round-trip entirely. This is safe under
+ * the same FOR UPDATE lock discussed above: nothing can insert a newer
+ * status_events row for this application between the SELECT above and
+ * this INSERT, so the subquery's max(detected_at) is the same row
+ * historyResult already read.
  *
  * FORWARD POINTER for whoever designs the email-monitoring epic later
  * (it doesn't exist yet, so there is nothing to wire up today): this does
@@ -796,9 +811,17 @@ export async function markApplicationNotInterested(
 
     const inserted = await client.query<StatusEventRow>(
       `INSERT INTO status_events (application_id, status, source, detected_at)
-       VALUES ($1, 'not_interested', 'manual', GREATEST(now(), $2))
+       VALUES (
+         $1,
+         'not_interested',
+         'manual',
+         GREATEST(
+           now(),
+           (SELECT max(detected_at) FROM status_events WHERE application_id = $1)
+         )
+       )
        RETURNING id, application_id, status, detected_at, source, raw_note`,
-      [applicationId, historyResult.rows[0].detected_at],
+      [applicationId],
     );
     await client.query("COMMIT");
     return { ok: true, event: mapStatusEventRow(inserted.rows[0]) };

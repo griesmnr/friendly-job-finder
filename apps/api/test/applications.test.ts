@@ -640,6 +640,55 @@ describe("POST /applications/:id/not-interested", () => {
     expect(await getCurrentApplicationStatus(application.id)).toBe("not_interested");
   });
 
+  it("still reports not_interested -- not a revert -- when the latest existing event's detected_at has sub-millisecond precision that a JS Date round-trip would truncate", async () => {
+    // The previous test seeds its future row via addStatusEvent, which passes
+    // detected_at through pg's JS Date mapping -- and JS Date is only
+    // millisecond-precision, so that seed can never carry the sub-millisecond
+    // digits needed to catch the actual bug the reviewer found: the old
+    // implementation read the latest event's detected_at back out of Postgres
+    // into a JS Date (silently truncating e.g. ...30.413828 to ...30.413) and
+    // then passed that truncated value back into GREATEST(now(), $2) as a
+    // query parameter. If the real stored value's sub-millisecond digits were
+    // nonzero, the truncated value compared as LESS than it, and the new
+    // not_interested row sorted BEFORE the existing future row instead of
+    // after it -- so this test seeds the future row with raw SQL instead,
+    // keeping Postgres's full microsecond precision, matching the reviewer's
+    // exact repro: now() + 1 year + 123 microseconds.
+    const app = buildApp({ logger: false });
+    const user = await createUser("microsecond-future@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Microsecond Co",
+      role: "Engineer",
+    });
+    await pool.query(
+      `INSERT INTO status_events (application_id, status, source, detected_at)
+       VALUES ($1, 'backlog', 'search', now() + interval '1 year' + interval '123 microseconds')`,
+      [application.id],
+    );
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/applications/${application.id}/not-interested`,
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    // The function's own return value, per the reviewer's repro: the old,
+    // buggy code also returned 200/not_interested here -- the bug was only
+    // visible on a later, independent read, never in this response.
+    expect(response.statusCode).toBe(200);
+    expect((response.json() as { status: string }).status).toBe("not_interested");
+
+    // The real, durable signal: independently re-reading history and current
+    // status must still say not_interested, not revert to "backlog" because
+    // the new row's GREATEST() comparison used a millisecond-truncated value
+    // that sorted below the full-precision future row.
+    const history = await getApplicationStatusHistory(application.id);
+    expect(history.at(-1)?.status).toBe("not_interested");
+    expect(await getCurrentApplicationStatus(application.id)).toBe("not_interested");
+  });
+
   it.each(["applied", "interviewing", "rejected", "closed"] as const)(
     "rejects marking an application not_interested when its current status is '%s', and writes no row",
     async (ineligibleStatus) => {

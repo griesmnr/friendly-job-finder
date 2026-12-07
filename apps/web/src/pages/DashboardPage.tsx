@@ -511,7 +511,16 @@ function ApplicationRow({
         // button above update to match reality, and the message says so
         // rather than inviting a retry that can't succeed.
         setActionError("This application's status changed elsewhere -- refreshing...");
-        await onStatusConflict();
+        try {
+          await onStatusConflict();
+        } finally {
+          // Clear the stale message once the refetch settles -- whether it
+          // succeeded (the badge/button above now reflect reality) or
+          // failed (a plain "try again" is the more honest message at that
+          // point, not this one, which implies a refresh that already
+          // happened).
+          setActionError(null);
+        }
         return;
       }
       setActionError("Couldn't update this one -- try again?");
