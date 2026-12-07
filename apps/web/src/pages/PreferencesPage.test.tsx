@@ -587,7 +587,7 @@ describe("PreferencesPage", () => {
 
       const loading = screen.getByTestId("title-suggestions-loading");
       expect(screen.getByTestId("title-card")).toContainElement(loading);
-      expect(screen.queryByText("Loading your preferences...")).not.toBeInTheDocument();
+      expect(screen.queryByText("Loading your search preferences...")).not.toBeInTheDocument();
     });
 
     it("fills the chips in once a slow suggestion fetch completes", async () => {
