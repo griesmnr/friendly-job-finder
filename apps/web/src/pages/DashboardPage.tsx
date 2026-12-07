@@ -4,9 +4,10 @@ import {
   type ApplicationStatus,
   type ApplicationStatusEventResponse,
   type ApplicationsPagination,
+  type SearchRunSummaryResponse,
 } from "@friendly-job-finder/shared";
 import { motion } from "framer-motion";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import {
   StatusFilterPills,
@@ -18,13 +19,36 @@ import { STATUS_ROW_ACCENT_CLASS } from "@/components/dashboard/statusVisuals";
 import { Badge, type BadgeProps } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardTitle } from "@/components/ui/card";
-import { getSession, listApplications, markNotInterested } from "@/lib/api";
+import {
+  getSearchStatus,
+  getSession,
+  listApplications,
+  markNotInterested,
+  runSearchNow,
+} from "@/lib/api";
 import { deriveDisplayName } from "@/lib/displayName";
 import { getTimeOfDayGreeting } from "@/lib/greeting";
 import { Link, navigate } from "@/lib/router";
 import { cn } from "@/lib/utils";
 
 type LoadState = "loading" | "redirecting" | "error" | "loaded";
+
+/**
+ * How long to wait between each re-poll of GET /search/status while a run
+ * is in progress (ticket 8d8d3d1). Same bounded-backoff SHAPE as
+ * PreferencesPage's SUGGESTION_RETRY_DELAYS_MS (first check happens
+ * immediately, with no delay -- see pollSearchStatus below -- then each
+ * subsequent check waits this array's next entry; stops the moment the
+ * run completes, on any fetch failure, or once the schedule runs out,
+ * whichever comes first). Sums to ~97s rather than Preferences' ~42s: a
+ * live search run fans out across up to 8 external job-board adapters
+ * (DATA_SOURCE_IDS) sequentially within runJobSearch, not one Claude call
+ * over a single resume, so it's reasonable for it to take meaningfully
+ * longer. Exported for tests.
+ */
+export const SEARCH_STATUS_POLL_DELAYS_MS: readonly number[] = [
+  1000, 2000, 3000, 5000, 5000, 8000, 8000, 10000, 15000, 15000, 20000,
+];
 
 // Every key here is required at the TYPE level (Record<ApplicationStatus, ...>)
 // -- adding a 9th status (ApplicationStatus) that apps/api can now return
@@ -90,6 +114,36 @@ export default function DashboardPage() {
   const [displayName, setDisplayName] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<StatusFilterValue>("all");
   const [search, setSearch] = useState("");
+
+  // "Run search now" (ticket 8d8d3d1, epic c8d2314's final piece).
+  // `lastSearchRun` is always the most recent COMPLETED run's summary
+  // (never a run that's still going -- see SearchStatusResponse's doc
+  // comment), so it alone carries everything the status area needs:
+  // trigger type + timestamp, found-count, and per-source failures.
+  const [lastSearchRun, setLastSearchRun] = useState<SearchRunSummaryResponse | null>(null);
+  // True the instant the button is clicked, before POST /search/run's
+  // response arrives -- this is what makes the spinner appear immediately
+  // rather than waiting on the network (the ticket's explicit ask).
+  const [searchTriggering, setSearchTriggering] = useState(false);
+  // True whenever THIS tab knows a run is actually in progress server-side
+  // -- either because this tab's own click started one, or because the
+  // very first GET /search/status (on mount) already found one running,
+  // e.g. triggered from another tab/session. Both cases poll the same way.
+  const [searchPolling, setSearchPolling] = useState(false);
+  // A failed POST /search/run that ISN'T "already running" (409) -- a 409
+  // is not an error from this page's point of view, see handleRunSearchNow.
+  const [searchTriggerError, setSearchTriggerError] = useState(false);
+  // Guards every async continuation below (the poll loop's awaits, the
+  // mount-time status fetch) against running after unmount -- same
+  // "cancelled" discipline as every other effect in this file, but a ref
+  // because pollSearchStatus is a plain async function shared by two call
+  // sites (mount and the click handler), not itself a useEffect.
+  const unmountedRef = useRef(false);
+  useEffect(() => {
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -176,6 +230,128 @@ export default function DashboardPage() {
     };
   }, []);
 
+  // Independent of, and in parallel with, GET /applications above -- same
+  // "never blocks page render, never becomes a page-level error" posture
+  // as the getSession effect just above (see its own comment): a failed
+  // or slow GET /search/status must only ever mean "no status shown yet",
+  // never "Loading your dashboard..." forever and never "/dashboard" error.
+  //
+  // If a run is ALREADY in progress by the time this resolves -- most
+  // likely another tab/session for this same account triggered it, since
+  // this tab hasn't clicked anything yet -- this starts polling right
+  // away so the button renders disabled/spinning to match reality, per
+  // the ticket's explicit "handle this regardless" note.
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadSearchStatus() {
+      const result = await getSearchStatus();
+      if (cancelled || unmountedRef.current) return;
+      if (!result.ok) return;
+
+      setLastSearchRun(result.data.lastRun);
+      if (result.data.running) {
+        setSearchPolling(true);
+        void pollSearchStatus();
+      }
+    }
+
+    loadSearchStatus();
+
+    return () => {
+      cancelled = true;
+    };
+    // pollSearchStatus is intentionally omitted: it's a stable function
+    // body (no props/state it closes over ever changes identity in a way
+    // that would change its behavior -- setLastSearchRun/setSearchPolling
+    // are stable setters, and refetchApplications reads current state via
+    // its own closure the same way handleMarkedNotInterested does), and
+    // this effect must run exactly once on mount, not on every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /**
+   * Polls GET /search/status until the run it finds completes, bounded by
+   * SEARCH_STATUS_POLL_DELAYS_MS -- same backoff/stop-condition shape as
+   * PreferencesPage's loadSuggestions: an immediate check (no delay before
+   * the first request), then a wait before each subsequent check, and a
+   * hard stop once the schedule runs out rather than polling forever.
+   *
+   * Stops (clears `searchPolling`, re-enabling the button) on: the run
+   * completing (`running: false` -- also re-fetches applications, so
+   * anything the run just found shows up without a manual reload, per the
+   * ticket's requirement 5), a failed status fetch, unmount, or the bound
+   * being reached while still running. That last case deliberately does
+   * NOT mean "the run finished" -- `lastSearchRun` is left as whatever it
+   * last was, and the button simply re-enables; if the run is genuinely
+   * still going, a fresh click hits POST /search/run's 409 and this page
+   * handles that gracefully too (see handleRunSearchNow) rather than
+   * double-starting anything.
+   */
+  async function pollSearchStatus() {
+    for (let attempt = 0; ; attempt += 1) {
+      const result = await getSearchStatus();
+      if (unmountedRef.current) return;
+
+      if (!result.ok) {
+        setSearchPolling(false);
+        return;
+      }
+
+      setLastSearchRun(result.data.lastRun);
+
+      if (!result.data.running) {
+        setSearchPolling(false);
+        await refetchApplications();
+        return;
+      }
+
+      if (attempt >= SEARCH_STATUS_POLL_DELAYS_MS.length) {
+        setSearchPolling(false);
+        return;
+      }
+
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, SEARCH_STATUS_POLL_DELAYS_MS[attempt]);
+      });
+      if (unmountedRef.current) return;
+    }
+  }
+
+  /**
+   * "Run search now" (ticket 8d8d3d1). `searchTriggering` is set BEFORE
+   * the `await` below, synchronously in the same tick as the click -- so
+   * the button disables and shows its spinner immediately, exactly as the
+   * ticket asks, without waiting on POST /search/run's response. The
+   * request itself still fires right away too (runSearchNow() calls
+   * fetch() synchronously); only the *response handling* below is async.
+   *
+   * A 409 (search_already_running) is NOT treated as a trigger failure:
+   * it means a search genuinely is running for this account already (most
+   * plausibly from another tab/session, since this page already disables
+   * its own button while triggering/polling) -- so this starts polling
+   * exactly as if this click's own POST had succeeded, per the ticket's
+   * explicit "handle the response correctly regardless" note.
+   */
+  async function handleRunSearchNow() {
+    if (searchTriggering || searchPolling) return;
+
+    setSearchTriggering(true);
+    setSearchTriggerError(false);
+
+    const result = await runSearchNow();
+    if (unmountedRef.current) return;
+    setSearchTriggering(false);
+
+    if (result.ok || result.alreadyRunning) {
+      setSearchPolling(true);
+      void pollSearchStatus();
+      return;
+    }
+
+    setSearchTriggerError(true);
+  }
+
   /**
    * Applies a successful POST /applications/:id/not-interested result to
    * local state, so the row (and the counts/funnel/summary/pills derived
@@ -220,6 +396,22 @@ export default function DashboardPage() {
       setPagination(result.data.pagination);
     }
   }
+
+  // Which data sources (if any) failed during the last completed search
+  // run -- `error !== null` on a SearchRunSourceResultResponse means that
+  // source's own fetch failed (distinct from `failedCount`, which counts
+  // individual postings that failed to SAVE within an otherwise-successful
+  // fetch -- see that type's doc comment in packages/shared). Deliberately
+  // `[]`, never shown, when nothing failed: Nicole's explicit ask is to
+  // show NOTHING extra for a clean run rather than an empty "0 failures"
+  // line (ticket 8d8d3d1) -- this is the compactness she flagged as a
+  // thing to watch.
+  const failedSearchSources = useMemo(() => {
+    if (!lastSearchRun) return [];
+    return Object.entries(lastSearchRun.sources)
+      .filter(([, result]) => result.error !== null)
+      .map(([sourceId]) => sourceId);
+  }, [lastSearchRun]);
 
   // Per-status counts across ALL loaded applications (not the
   // search/filter-narrowed subset below) -- the summary bar and the pill
@@ -368,6 +560,67 @@ export default function DashboardPage() {
                 >
                   Search preferences
                 </Link>
+              </div>
+              {/*
+                "Run search now" (ticket 8d8d3d1, epic c8d2314's final
+                piece), below Settings/Search preferences per Nicole's own
+                "below settings and preferences" comment. The rest of the
+                dashboard (search box, status pills, Not interested
+                buttons, both nav links above) stays fully interactive
+                while this is in flight -- nothing here gates `state` or
+                wraps the page in an overlay, it only ever touches this
+                one button and the small status block below it.
+              */}
+              <div className="flex flex-col items-end gap-1">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid="run-search-now-button"
+                  onClick={handleRunSearchNow}
+                  disabled={searchTriggering || searchPolling}
+                >
+                  {(searchTriggering || searchPolling) && (
+                    <span
+                      aria-hidden="true"
+                      data-testid="run-search-now-spinner"
+                      className="mr-2 h-3 w-3 animate-spin rounded-full border-2 border-current border-t-transparent"
+                    />
+                  )}
+                  {searchTriggering || searchPolling ? "Searching..." : "Run search now"}
+                </Button>
+                {/*
+                  Compact by design (Nicole's explicit caveat, ticket
+                  8d8d3d1): just the two lines a completed run can add, and
+                  the failed-sources line only when there's something to
+                  say. No search-history page, no per-source breakdown of
+                  counts that succeeded -- those are each deliberately out
+                  of this ticket's scope.
+                */}
+                {lastSearchRun && (
+                  <div
+                    data-testid="search-status"
+                    className="text-right text-xs text-muted-foreground"
+                  >
+                    <p data-testid="search-status-last-run">
+                      Last search: {lastSearchRun.triggeredBy} at{" "}
+                      {new Date(lastSearchRun.startedAt).toLocaleString()}
+                    </p>
+                    <p data-testid="search-status-found">
+                      Found {lastSearchRun.newApplicationCount} new
+                    </p>
+                    {failedSearchSources.length > 0 && (
+                      <p data-testid="search-status-failed-sources">
+                        Failed: {failedSearchSources.join(", ")}
+                      </p>
+                    )}
+                  </div>
+                )}
+                {searchTriggerError && (
+                  <p data-testid="search-trigger-error" className="text-xs text-destructive">
+                    Couldn't start a search -- try again?
+                  </p>
+                )}
               </div>
             </div>
           </div>
