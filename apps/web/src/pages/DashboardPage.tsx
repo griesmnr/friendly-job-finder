@@ -366,7 +366,7 @@ export default function DashboardPage() {
                   data-testid="preferences-link"
                   className="whitespace-nowrap text-sm font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
                 >
-                  Preferences
+                  Search preferences
                 </Link>
               </div>
             </div>

@@ -926,8 +926,11 @@ describe("DashboardPage", () => {
       expect(screen.getByTestId("settings-link")).toHaveAttribute("href", "/settings");
 
       // Ticket 97bde9a: Settings and Preferences are two separate, equal,
-      // top-level links from the dashboard header, not nested.
+      // top-level links from the dashboard header, not nested. Ticket b40d691
+      // renamed the visible text to "Search preferences" (the Application
+      // preferences page is the other one).
       expect(screen.getByTestId("preferences-link")).toHaveAttribute("href", "/preferences");
+      expect(screen.getByTestId("preferences-link")).toHaveTextContent(/^Search preferences$/);
 
       // The Gmail connect/disconnect control itself (ticket 3f76583)
       // must no longer render anywhere on the dashboard, even once

@@ -288,7 +288,9 @@ export default function PreferencesPage() {
   if (loadState === "loading" || loadState === "redirecting") {
     return (
       <main className="flex min-h-screen items-center justify-center bg-background text-foreground">
-        <output className="text-sm text-muted-foreground">Loading your preferences...</output>
+        <output className="text-sm text-muted-foreground">
+          Loading your search preferences...
+        </output>
       </main>
     );
   }
@@ -297,7 +299,7 @@ export default function PreferencesPage() {
     return (
       <main className="flex min-h-screen flex-col items-center justify-center gap-2 bg-background px-4 text-center text-foreground">
         <p data-testid="preferences-error" className="text-muted-foreground">
-          Something went wrong loading your preferences. Mind trying again?
+          Something went wrong loading your search preferences. Mind trying again?
         </p>
       </main>
     );
@@ -431,7 +433,7 @@ export default function PreferencesPage() {
               onClick={handleSave}
               disabled={saveState === "saving"}
             >
-              {saveState === "saving" ? "Saving..." : "Save preferences"}
+              {saveState === "saving" ? "Saving..." : "Save search preferences"}
             </Button>
             <output data-testid="save-preferences-status" aria-live="polite" className="text-sm">
               {saveState === "error" && "Something went wrong. Mind trying again?"}
