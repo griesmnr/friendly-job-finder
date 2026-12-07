@@ -149,7 +149,16 @@ export function isDataSourceId(value: string): value is DataSourceId {
  * ticket, not implemented here).
  */
 export interface SearchPreferencesResponse {
-  /** Title phrases that qualify. ANY match passes. Empty means no restriction. */
+  /**
+   * Title phrases that qualify; a posting needs ANY one of them (whole-word,
+   * case-insensitive; apps/api/src/search/filter.ts). EMPTY MEANS LIVE
+   * SEARCH MATCHES NOTHING: no job source is even queried. It does NOT mean
+   * "no restriction" (unlike nearLocations below), because every match
+   * becomes a real backlog application, and "any title" would fill the
+   * tracker with every posting on every selected board. Live search is the
+   * only consumer of this field; preferences storage and the preferences
+   * page just save and show the list as given.
+   */
   titleInclude: string[];
   /** Place names that qualify. Empty means no restriction. */
   nearLocations: string[];

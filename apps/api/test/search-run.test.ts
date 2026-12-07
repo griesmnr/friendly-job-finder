@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import type { DataSourceId } from "@friendly-job-finder/shared";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { closePool, getPool } from "../src/db/client.js";
@@ -9,7 +10,7 @@ import {
   getApplicationStatusHistory,
   upsertSearchPreferences,
 } from "../src/db/queries.js";
-import { runJobSearch } from "../src/search/run.js";
+import { isPostingDataError, runJobSearch } from "../src/search/run.js";
 import {
   type JobSource,
   type NormalizedJob,
@@ -157,8 +158,22 @@ describe("runJobSearch", () => {
     expect(outcome.newApplicationIds).toHaveLength(3);
     expect(outcome.triggeredBy).toBe("manual");
     expect(outcome.sources).toEqual({
-      greenhouse: { foundCount: 3, matchedCount: 2, newCount: 2, error: null },
-      lever: { foundCount: 1, matchedCount: 1, newCount: 1, error: null },
+      greenhouse: {
+        foundCount: 3,
+        matchedCount: 2,
+        newCount: 2,
+        failedCount: 0,
+        postingErrors: [],
+        error: null,
+      },
+      lever: {
+        foundCount: 1,
+        matchedCount: 1,
+        newCount: 1,
+        failedCount: 0,
+        postingErrors: [],
+        error: null,
+      },
     });
 
     // One adapter call per title phrase, keyword = the phrase.
@@ -229,13 +244,24 @@ describe("runJobSearch", () => {
         foundCount: 0,
         matchedCount: 0,
         newCount: 0,
+        failedCount: 0,
+        postingErrors: [],
         error: "rate-limited: Greenhouse rate limit exceeded (HTTP 429)",
       },
-      lever: { foundCount: 1, matchedCount: 1, newCount: 1, error: null },
+      lever: {
+        foundCount: 1,
+        matchedCount: 1,
+        newCount: 1,
+        failedCount: 0,
+        postingErrors: [],
+        error: null,
+      },
       ashby: {
         foundCount: 0,
         matchedCount: 0,
         newCount: 0,
+        failedCount: 0,
+        postingErrors: [],
         error: "ashby exploded synchronously",
       },
     });
@@ -269,6 +295,8 @@ describe("runJobSearch", () => {
       foundCount: 1,
       matchedCount: 1,
       newCount: 1,
+      failedCount: 0,
+      postingErrors: [],
       error: "transient: Greenhouse server error (HTTP 503)",
     });
     expect(await applicationsFor(user.id)).toHaveLength(1);
@@ -290,6 +318,8 @@ describe("runJobSearch", () => {
       foundCount: 0,
       matchedCount: 0,
       newCount: 0,
+      failedCount: 0,
+      postingErrors: [],
       error: "timed out after 50ms",
     });
     expect(outcome.sources.lever.newCount).toBe(1);
@@ -306,6 +336,8 @@ describe("runJobSearch", () => {
       foundCount: 0,
       matchedCount: 0,
       newCount: 0,
+      failedCount: 0,
+      postingErrors: [],
       error: 'no adapter configured for data source "usajobs"',
     });
     expect(outcome.sources.lever.error).toBeNull();
@@ -346,6 +378,8 @@ describe("runJobSearch", () => {
       foundCount: 2,
       matchedCount: 2,
       newCount: 1,
+      failedCount: 0,
+      postingErrors: [],
       error: null,
     });
     expect(outcome.newApplicationCount).toBe(1);
@@ -376,6 +410,8 @@ describe("runJobSearch", () => {
       foundCount: 2,
       matchedCount: 2,
       newCount: 0,
+      failedCount: 0,
+      postingErrors: [],
       error: null,
     });
     expect(await applicationsFor(user.id)).toHaveLength(2);
@@ -418,6 +454,8 @@ describe("runJobSearch", () => {
       foundCount: 1,
       matchedCount: 1,
       newCount: 0,
+      failedCount: 0,
+      postingErrors: [],
       error: null,
     });
     expect(await applicationsFor(user.id)).toHaveLength(1);
@@ -460,6 +498,8 @@ describe("runJobSearch", () => {
       foundCount: 4,
       matchedCount: 4,
       newCount: 1,
+      failedCount: 0,
+      postingErrors: [],
       error: null,
     });
     const apps = await applicationsFor(user.id);
@@ -503,8 +543,22 @@ describe("runJobSearch", () => {
 
     expect(outcome.newApplicationCount).toBe(0);
     expect(outcome.sources).toEqual({
-      greenhouse: { foundCount: 2, matchedCount: 0, newCount: 0, error: null },
-      lever: { foundCount: 1, matchedCount: 0, newCount: 0, error: null },
+      greenhouse: {
+        foundCount: 2,
+        matchedCount: 0,
+        newCount: 0,
+        failedCount: 0,
+        postingErrors: [],
+        error: null,
+      },
+      lever: {
+        foundCount: 1,
+        matchedCount: 0,
+        newCount: 0,
+        failedCount: 0,
+        postingErrors: [],
+        error: null,
+      },
     });
     expect(await applicationsFor(user.id)).toEqual([]);
 
@@ -567,6 +621,8 @@ describe("runJobSearch", () => {
       foundCount: 1,
       matchedCount: 1,
       newCount: 1,
+      failedCount: 0,
+      postingErrors: [],
       error: null,
     });
   });
@@ -606,33 +662,140 @@ describe("runJobSearch", () => {
     expect((await findSearchRun(outcome.runId))?.triggeredBy).toBe("scheduled");
   });
 
-  it("a run-level failure (database rejects a row) closes the run with an error and rethrows; no orphan application is left", async () => {
+  // ------------------------------------------------------------------------
+  // Insert-time failures (615f83c review round 1, required fix 1). Before
+  // the fix, ANY error from createApplicationFromSearch aborted the whole
+  // run: one bad posting cost every later posting, including other sources'
+  // perfectly valid ones, which then did not even appear in source_results.
+  // ------------------------------------------------------------------------
+
+  it("reviewer's repro: a NUL byte in one source's posting title does not cost another source its valid posting", async () => {
+    const user = await userWithPreferences({ dataSources: ["greenhouse", "lever"] });
+    const greenhouse = staticSource("greenhouse", [
+      posting("greenhouse", {
+        title: "Software Engineer\u0000",
+        company: "Nul\u0000Corp",
+        jobUrl: "https://gh.example/nul\u0000-posting",
+      }),
+    ]);
+    const lever = staticSource("lever", [
+      posting("lever", { title: "Software Engineer", jobUrl: "https://lever.example/valid" }),
+    ]);
+
+    const outcome = await runJobSearch(user.id, { sources: { greenhouse, lever } });
+
+    expect(outcome.sources).toEqual({
+      greenhouse: {
+        foundCount: 1,
+        matchedCount: 1,
+        newCount: 1,
+        failedCount: 0,
+        postingErrors: [],
+        error: null,
+      },
+      lever: {
+        foundCount: 1,
+        matchedCount: 1,
+        newCount: 1,
+        failedCount: 0,
+        postingErrors: [],
+        error: null,
+      },
+    });
+    // Both created: the NUL is stripped, so the real posting is not lost.
+    expect(await applicationsFor(user.id)).toEqual([
+      expect.objectContaining({
+        company: "NulCorp",
+        role: "Software Engineer",
+        job_url: "https://gh.example/nul-posting",
+      }),
+      expect.objectContaining({ job_url: "https://lever.example/valid" }),
+    ]);
+    const run = await findSearchRun(outcome.runId);
+    expect(run).toMatchObject({ error: null, newApplicationCount: 2 });
+    expect(run?.completedAt).toBeInstanceOf(Date);
+  });
+
+  it("a posting the database rejects (job_url too long for the unique index) fails alone: rest of its source and other sources still created, run completes", async () => {
+    const user = await userWithPreferences({ dataSources: ["greenhouse", "lever"] });
+    // Random hex does not compress, so the index entry really is too large
+    // (SQLSTATE 54000). stripNul cannot fix this one: only isolation helps.
+    const hugeUrl = `https://gh.example/huge/${randomBytes(8000).toString("hex")}`;
+    const greenhouse = staticSource("greenhouse", [
+      posting("greenhouse", { title: "Software Engineer", jobUrl: "https://gh.example/before" }),
+      posting("greenhouse", { title: "Software Engineer", jobUrl: hugeUrl }),
+      posting("greenhouse", { title: "Software Engineer", jobUrl: "https://gh.example/after" }),
+    ]);
+    const lever = staticSource("lever", [
+      posting("lever", { title: "Software Engineer", jobUrl: "https://lever.example/valid" }),
+    ]);
+
+    const outcome = await runJobSearch(user.id, { sources: { greenhouse, lever } });
+
+    expect(outcome.newApplicationCount).toBe(3);
+    expect(outcome.sources.lever).toEqual({
+      foundCount: 1,
+      matchedCount: 1,
+      newCount: 1,
+      failedCount: 0,
+      postingErrors: [],
+      error: null,
+    });
+    const gh = outcome.sources.greenhouse;
+    expect(gh).toMatchObject({
+      foundCount: 3,
+      matchedCount: 3,
+      newCount: 2,
+      failedCount: 1,
+      error: null,
+    });
+    expect(gh.postingErrors).toHaveLength(1);
+    expect(gh.postingErrors[0].jobUrl.startsWith("https://gh.example/huge/")).toBe(true);
+    expect(gh.postingErrors[0].jobUrl.length).toBeLessThanOrEqual(200);
+    expect(gh.postingErrors[0].error).toMatch(/index row/);
+
+    expect((await applicationsFor(user.id)).map((app) => app.job_url)).toEqual([
+      "https://gh.example/after",
+      "https://gh.example/before",
+      "https://lever.example/valid",
+    ]);
+    const run = await findSearchRun(outcome.runId);
+    expect(run).toMatchObject({
+      error: null,
+      newApplicationCount: 3,
+      sourceResults: outcome.sources,
+    });
+    expect(run?.completedAt).toBeInstanceOf(Date);
+  });
+
+  it("a NOT NULL violation from a misbehaving adapter is that posting's failure only, and leaves no orphan application", async () => {
     const user = await userWithPreferences({ dataSources: ["greenhouse"] });
     const greenhouse = staticSource("greenhouse", [
       posting("greenhouse", { title: "Software Engineer", jobUrl: "https://gh.example/good" }),
-      // company is NOT NULL in the schema: this insert fails inside its
-      // transaction, which must roll back the application as well.
+      // company is NOT NULL in the schema (SQLSTATE 23502).
       posting("greenhouse", {
         title: "Software Engineer",
         company: null as unknown as string,
         jobUrl: "https://gh.example/bad",
       }),
+      posting("greenhouse", { title: "Software Engineer", jobUrl: "https://gh.example/good2" }),
     ]);
 
-    await expect(runJobSearch(user.id, { sources: { greenhouse } })).rejects.toThrow();
+    const outcome = await runJobSearch(user.id, { sources: { greenhouse } });
 
-    const runs = await pool.query<{ id: string }>("SELECT id FROM search_runs WHERE user_id = $1", [
-      user.id,
-    ]);
-    expect(runs.rows).toHaveLength(1);
-    const run = await findSearchRun(runs.rows[0].id);
-    expect(run?.completedAt).toBeInstanceOf(Date);
-    expect(run?.error).toMatch(/^run failed: /);
-    expect(run?.newApplicationCount).toBe(1);
-
-    // The good posting committed with its event; the bad one left nothing.
+    expect(outcome.sources.greenhouse).toEqual({
+      foundCount: 3,
+      matchedCount: 3,
+      newCount: 2,
+      failedCount: 1,
+      postingErrors: [
+        { jobUrl: "https://gh.example/bad", error: expect.stringMatching(/not-null constraint/) },
+      ],
+      error: null,
+    });
     expect((await applicationsFor(user.id)).map((app) => app.job_url)).toEqual([
       "https://gh.example/good",
+      "https://gh.example/good2",
     ]);
     const orphans = await pool.query(
       `SELECT a.id FROM applications a
@@ -640,5 +803,111 @@ describe("runJobSearch", () => {
        WHERE s.id IS NULL`,
     );
     expect(orphans.rowCount).toBe(0);
+    expect((await findSearchRun(outcome.runId))?.error).toBeNull();
+  });
+
+  it("describes at most 10 posting failures per source, but counts them all", async () => {
+    const user = await userWithPreferences({ dataSources: ["greenhouse"] });
+    const jobs = Array.from({ length: 12 }, (_, i) =>
+      posting("greenhouse", {
+        title: "Software Engineer",
+        company: null as unknown as string,
+        jobUrl: `https://gh.example/bad/${i}`,
+      }),
+    );
+    const outcome = await runJobSearch(user.id, {
+      sources: { greenhouse: staticSource("greenhouse", jobs) },
+    });
+
+    expect(outcome.sources.greenhouse.failedCount).toBe(12);
+    expect(outcome.sources.greenhouse.postingErrors).toHaveLength(10);
+    expect((await findSearchRun(outcome.runId))?.error).toBeNull();
+  });
+
+  it("a failure that is not about the posting's data is still run-level: closes the run with an error and rethrows, every source's counts recorded", async () => {
+    const user = await userWithPreferences({ dataSources: ["greenhouse", "lever"] });
+    // node-postgres calls toPostgres() while building the query, so this
+    // throws a plain Error with no SQLSTATE: the same shape as a lost
+    // connection, which must not be swallowed as one posting's problem.
+    const explodingCompany = {
+      toPostgres() {
+        throw new Error("driver-level failure");
+      },
+    };
+    const greenhouse = staticSource("greenhouse", [
+      posting("greenhouse", { title: "Software Engineer", jobUrl: "https://gh.example/good" }),
+      posting("greenhouse", {
+        title: "Software Engineer",
+        company: explodingCompany as unknown as string,
+        jobUrl: "https://gh.example/boom",
+      }),
+    ]);
+    const lever = staticSource("lever", [
+      posting("lever", { title: "Software Engineer", jobUrl: "https://lever.example/l1" }),
+    ]);
+
+    await expect(runJobSearch(user.id, { sources: { greenhouse, lever } })).rejects.toThrow(
+      "driver-level failure",
+    );
+
+    const runs = await pool.query<{ id: string }>("SELECT id FROM search_runs WHERE user_id = $1", [
+      user.id,
+    ]);
+    expect(runs.rows).toHaveLength(1);
+    const run = await findSearchRun(runs.rows[0].id);
+    expect(run?.completedAt).toBeInstanceOf(Date);
+    expect(run?.error).toBe("run failed: driver-level failure");
+    expect(run?.newApplicationCount).toBe(1);
+    // Lever was never reached, but its fetch outcome is still on record.
+    expect(run?.sourceResults).toEqual({
+      greenhouse: {
+        foundCount: 2,
+        matchedCount: 2,
+        newCount: 1,
+        failedCount: 0,
+        postingErrors: [],
+        error: null,
+      },
+      lever: {
+        foundCount: 1,
+        matchedCount: 1,
+        newCount: 0,
+        failedCount: 0,
+        postingErrors: [],
+        error: null,
+      },
+    });
+    expect((await applicationsFor(user.id)).map((app) => app.job_url)).toEqual([
+      "https://gh.example/good",
+    ]);
+  });
+});
+
+describe("isPostingDataError", () => {
+  it.each([
+    ["22021 bad encoding (NUL byte)", { code: "22021" }],
+    ["22001 string too long", { code: "22001" }],
+    ["23502 not null", { code: "23502" }],
+    ["23514 check constraint", { code: "23514" }],
+    ["54000 index row too large", { code: "54000" }],
+  ])("treats %s as one posting's problem", (_label, err) => {
+    expect(isPostingDataError(Object.assign(new Error("x"), err))).toBe(true);
+  });
+
+  it.each([
+    [
+      "no code (Connection terminated unexpectedly)",
+      new Error("Connection terminated unexpectedly"),
+    ],
+    ["ECONNREFUSED", Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" })],
+    ["08006 connection failure", { code: "08006" }],
+    ["57P01 admin shutdown", { code: "57P01" }],
+    ["53300 too many connections", { code: "53300" }],
+    ["42P01 undefined table (our own bug)", { code: "42P01" }],
+    ["XX000 internal error", { code: "XX000" }],
+    ["null", null],
+    ["a string", "22021"],
+  ])("treats %s as run-level", (_label, err) => {
+    expect(isPostingDataError(err)).toBe(false);
   });
 });

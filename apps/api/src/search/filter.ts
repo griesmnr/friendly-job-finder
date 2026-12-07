@@ -18,12 +18,12 @@ import type { NormalizedJob } from "../sources/types.js";
  *
  *  1. TITLE: its title contains at least one of the user's titleInclude
  *     phrases as a whole-word phrase (see makePhraseMatcher). An EMPTY
- *     titleInclude matches NOTHING. That deliberately departs from the
- *     preferences contract's "empty means no restriction" (shared
- *     SearchPreferencesResponse): applied here, "no restriction" would mean
- *     a backlog application for every posting on every selected board,
- *     hundreds of rows the user never asked for, in their real tracker.
- *     runJobSearch does not even call the adapters in that case.
+ *     titleInclude matches NOTHING (product-confirmed, and documented on
+ *     the shared SearchPreferencesResponse.titleInclude). "No restriction"
+ *     would mean a backlog application for every posting on every selected
+ *     board, hundreds of rows the user never asked for, in their real
+ *     tracker. runJobSearch does not even call the adapters in that case.
+ *     nearLocations is the opposite: empty there IS no restriction.
  *
  *  2. LOCATION: when nearLocations is EMPTY, no location restriction at
  *     all. When it is non-empty, the posting's location text must contain
@@ -32,8 +32,8 @@ import type { NormalizedJob } from "../sources/types.js";
  *
  *     This follows ticket 615f83c's stated rule. The reference app differed
  *     in one case: remoteOk with EMPTY nearLocations meant "remote only"
- *     there, but under the ticket's rule it is no restriction at all. Open
- *     product question for the owner, not silently decided here.
+ *     there, but under the ticket's rule it is no restriction at all. The
+ *     product owner confirmed the ticket's rule (615f83c review round 1).
  */
 
 export interface JobMatchCriteria {
