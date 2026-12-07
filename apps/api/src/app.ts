@@ -2,6 +2,7 @@ import fastifyCookie from "@fastify/cookie";
 import fastifyMultipart from "@fastify/multipart";
 import { type ApplicationStatus, isApplicationStatus } from "@friendly-job-finder/shared";
 import Fastify, { type FastifyInstance } from "fastify";
+import { registerApplicationPreferencesRoutes } from "./application-preferences/routes.js";
 import { registerApplicationRoutes } from "./applications/routes.js";
 import { registerAuthRoutes } from "./auth/routes.js";
 import { redactSensitiveQuery } from "./logging/redact.js";
@@ -165,6 +166,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   registerApplicationRoutes(app);
   // Same reasoning, same lack of per-route plugin config today.
   registerPreferencesRoutes(app, { resumeAnalysis });
+  // Same reasoning, same lack of per-route plugin config today.
+  registerApplicationPreferencesRoutes(app);
   // Same reasoning again. registerApplicationRoutes above already uses
   // requireResume (src/resumes/routes.ts) even though it's registered
   // AFTER this call -- that's fine, since requireResume is a plain

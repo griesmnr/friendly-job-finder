@@ -202,3 +202,181 @@ export interface SuggestedTitlesResponse {
    */
   pending: boolean;
 }
+
+// --------------------------------------------------------------------------
+// Application preferences (ticket 048f161, epic c02e645): the answers a
+// future apply assistant would put on a job application. STORED ONLY:
+// nothing in this app reads these to apply, submit or fill anything yet.
+// --------------------------------------------------------------------------
+
+/**
+ * "Prep the application but let me submit it myself" vs. "submit it on my
+ * behalf". Stored as a dormant preference: nothing acts on either value
+ * yet (epic c02e645).
+ */
+export type SubmissionMode = "prep_only" | "submit_on_behalf";
+
+export const SUBMISSION_MODES: readonly SubmissionMode[] = ["prep_only", "submit_on_behalf"];
+
+export function isSubmissionMode(value: unknown): value is SubmissionMode {
+  return typeof value === "string" && (SUBMISSION_MODES as readonly string[]).includes(value);
+}
+
+/** Skill ratings are whole numbers in this inclusive range (e.g. Python 7/10). */
+export const SKILL_RATING_MIN = 0;
+export const SKILL_RATING_MAX = 10;
+
+/**
+ * The wire contract for PUT /application-preferences
+ * (apps/api/src/application-preferences/routes.ts), and the body of what
+ * GET answers.
+ *
+ * PUT is a full replace: EVERY key below must be present (same rule as PUT
+ * /preferences, and for the same reason: a missing key must never be read
+ * as "clear this"). Nullable fields use `null` to mean "not answered", which
+ * is deliberately different from `false`: an unanswered "Are you authorized
+ * to work in the US?" must never be read by a future apply assistant as
+ * "No". Strings are trimmed, and a string that is empty after trimming is
+ * stored as `null`.
+ *
+ * Booleans are phrased positively ("requiresSponsorship", not
+ * "noSponsorship") so `true` always means "yes" to the question as written.
+ *
+ * Voluntary disclosures (race, gender, veteran, disability, pronouns) are
+ * NOT here: they live in their own table and their own endpoints (see
+ * VoluntaryDisclosures below).
+ */
+export interface ApplicationPreferences {
+  // Basics
+  firstName: string | null;
+  middleName: string | null;
+  lastName: string | null;
+  email: string | null;
+  phone: string | null;
+  city: string | null;
+  linkedinUrl: string | null;
+  githubUrl: string | null;
+
+  // Eligibility
+  authorizedToWorkInUs: boolean | null;
+  requiresSponsorship: boolean | null;
+  usCitizen: boolean | null;
+  canStartImmediately: boolean | null;
+
+  // Location
+  currentLocation: string | null;
+  /** Where the user is moving to, e.g. "Seattle, WA". Null when not relocating. */
+  targetLocation: string | null;
+  willingToRelocate: boolean | null;
+  officeDaysOk: boolean | null;
+  /** Most travel the user accepts, as a whole percentage 0-100 (e.g. 40). */
+  maxTravelPercent: number | null;
+
+  // Pay
+  /** Accepts the midpoint of a posted salary range. */
+  acceptsPostedSalaryMidpoint: boolean | null;
+  /** "Never under $X": annual, whole US dollars. */
+  minAnnualSalaryUsd: number | null;
+
+  // Opt-ins: always a real boolean, false unless the user turns it on.
+  optInNewsletters: boolean;
+  optInJobAlerts: boolean;
+  optInSms: boolean;
+  optInWhatsapp: boolean;
+
+  // Background
+  hasOutsideBusiness: boolean | null;
+  hasNonCompete: boolean | null;
+  hasGovernmentTiesOrConflicts: boolean | null;
+  /** Consent: false unless the user explicitly gives it. */
+  backgroundCheckConsent: boolean;
+
+  // Experience
+  /** Whole years. */
+  yearsOfExperience: number | null;
+  /**
+   * Skill name -> whole-number rating SKILL_RATING_MIN..SKILL_RATING_MAX,
+   * e.g. `{ "Python": 7 }`. A map rather than one field per skill so new
+   * skills need no schema change. Key order is not preserved.
+   */
+  skillRatings: Record<string, number>;
+  aiToolsUsed: string[];
+
+  // Misc
+  howDidYouHearAboutUs: string | null;
+  /**
+   * "I consent to you uploading my resume for me." A BLANKET grant: it
+   * covers resumes already uploaded as well as later ones, not one resume
+   * at a time (Nicole, git-bug 048f161 comment, 2026-12-07). False unless
+   * the user explicitly gives it.
+   */
+  resumeUploadConsent: boolean;
+
+  // Submission
+  submissionMode: SubmissionMode;
+}
+
+/**
+ * GET /application-preferences and PUT /application-preferences answer
+ * this. `configured` is true once the user has saved application
+ * preferences at least once (a row exists). Unsaved users get the defaults
+ * with `configured: false`. This is the application-preferences signal for
+ * the dashboard nudge and the "Apply for me" button (epic c02e645); it has
+ * nothing to do with search preferences.
+ */
+export interface ApplicationPreferencesResponse extends ApplicationPreferences {
+  configured: boolean;
+}
+
+// Voluntary disclosures. Each field is single-choice from a fixed list, and
+// "decline_to_answer" is one real choice among the others, never a forced
+// default. `null` means the user has not answered at all, which is not the
+// same as declining. The lists follow the categories US employers' EEO,
+// VEVRAA and Section 503 self-identification forms use.
+
+export const RACE_OPTIONS = [
+  "american_indian_or_alaska_native",
+  "asian",
+  "black_or_african_american",
+  "hispanic_or_latino",
+  "native_hawaiian_or_other_pacific_islander",
+  "white",
+  "two_or_more_races",
+  "decline_to_answer",
+] as const;
+export type RaceOption = (typeof RACE_OPTIONS)[number];
+
+export const GENDER_OPTIONS = ["female", "male", "non_binary", "decline_to_answer"] as const;
+export type GenderOption = (typeof GENDER_OPTIONS)[number];
+
+export const VETERAN_STATUS_OPTIONS = [
+  "protected_veteran",
+  "not_a_protected_veteran",
+  "decline_to_answer",
+] as const;
+export type VeteranStatusOption = (typeof VETERAN_STATUS_OPTIONS)[number];
+
+export const DISABILITY_STATUS_OPTIONS = [
+  "has_disability",
+  "no_disability",
+  "decline_to_answer",
+] as const;
+export type DisabilityStatusOption = (typeof DISABILITY_STATUS_OPTIONS)[number];
+
+export const PRONOUN_OPTIONS = ["she_her", "he_him", "they_them", "decline_to_answer"] as const;
+export type PronounOption = (typeof PRONOUN_OPTIONS)[number];
+
+/**
+ * The wire contract for GET/PUT /application-preferences/voluntary-disclosures,
+ * and what GET answers. Stored in its own table, separately from
+ * ApplicationPreferences, and deletable on its own with DELETE on the same
+ * path (Nicole, git-bug 048f161 comment, 2026-12-07). PUT is a full replace:
+ * all five keys required, each one of its options or null.
+ */
+export interface VoluntaryDisclosures {
+  race: RaceOption | null;
+  gender: GenderOption | null;
+  veteranStatus: VeteranStatusOption | null;
+  disabilityStatus: DisabilityStatusOption | null;
+  pronouns: PronounOption | null;
+}

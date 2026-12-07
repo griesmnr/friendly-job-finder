@@ -13,6 +13,7 @@ import {
   parseResetUserArgs,
   resetUser,
 } from "../scripts/reset-user.js";
+import { DEFAULT_APPLICATION_PREFERENCES } from "../src/application-preferences/routes.js";
 import { closePool, getPool } from "../src/db/client.js";
 import {
   addStatusEvent,
@@ -23,10 +24,13 @@ import {
   createUser,
   deleteGoogleOAuthToken,
   deleteSession,
+  deleteVoluntaryDisclosures,
   finishSearchRun,
   linkResumeToUser,
   saveResumeAnalysis,
+  upsertApplicationPreferences,
   upsertSearchPreferences,
+  upsertVoluntaryDisclosures,
 } from "../src/db/queries.js";
 import { assertDisposableTestDatabase, truncateTestTables } from "./helpers/test-db-guard.js";
 
@@ -59,6 +63,8 @@ const TABLES = [
   "resumes",
   "search_preferences",
   "search_runs",
+  "application_preferences",
+  "voluntary_disclosures",
   "sessions",
   "google_oauth_tokens",
 ] as const;
@@ -124,6 +130,10 @@ async function snapshotUser(userId: string): Promise<Record<string, string[]>> {
     search_preferences:
       "SELECT to_jsonb(t)::text AS row FROM search_preferences t WHERE user_id = $1 ORDER BY 1",
     search_runs: "SELECT to_jsonb(t)::text AS row FROM search_runs t WHERE user_id = $1 ORDER BY 1",
+    application_preferences:
+      "SELECT to_jsonb(t)::text AS row FROM application_preferences t WHERE user_id = $1 ORDER BY 1",
+    voluntary_disclosures:
+      "SELECT to_jsonb(t)::text AS row FROM voluntary_disclosures t WHERE user_id = $1 ORDER BY 1",
     sessions: "SELECT to_jsonb(t)::text AS row FROM sessions t WHERE user_id = $1 ORDER BY 1",
     google_oauth_tokens:
       "SELECT to_jsonb(t)::text AS row FROM google_oauth_tokens t WHERE user_id = $1 ORDER BY 1",
@@ -145,7 +155,8 @@ function uniqueHash(prefix: string): string {
 /**
  * A fully populated user: `applicationCount` applications with two status
  * events each, a linked resume, search preferences, two live-search runs
- * (one finished, one still in flight), two active sessions and a Google
+ * (one finished, one still in flight), application preferences, voluntary
+ * disclosures (real, non-decline answers), two active sessions and a Google
  * grant.
  */
 async function seedUser(email: string, applicationCount: number): Promise<string> {
@@ -184,6 +195,18 @@ async function seedUser(email: string, applicationCount: number): Promise<string
     }),
   ).not.toBeNull();
   await createSearchRun(user.id, "manual"); // left in flight (completed_at NULL)
+  await upsertApplicationPreferences(user.id, {
+    ...DEFAULT_APPLICATION_PREFERENCES,
+    firstName: email,
+    skillRatings: { Python: 7 },
+  });
+  await upsertVoluntaryDisclosures(user.id, {
+    race: "asian",
+    gender: "female",
+    veteranStatus: "not_a_protected_veteran",
+    disabilityStatus: "no_disability",
+    pronouns: "she_her",
+  });
   for (let i = 0; i < 2; i++) {
     await createSession({
       userId: user.id,
@@ -281,6 +304,8 @@ describe("reset-user CLI against a disposable database", () => {
     expect(stdout).toMatch(/resumes\s+1\n/);
     expect(stdout).toMatch(/search_preferences\s+1\n/);
     expect(stdout).toMatch(/search_runs\s+2\n/);
+    expect(stdout).toMatch(/application_preferences\s+1\n/);
+    expect(stdout).toMatch(/voluntary_disclosures\s+1\n/);
     expect(stdout).toMatch(/sessions\s+2\n/);
     expect(stdout).toMatch(/google_oauth_tokens\s+1\n/);
     expect(stdout).toContain("--confirm");
@@ -311,6 +336,8 @@ describe("reset-user CLI against a disposable database", () => {
     expect(stdout).toMatch(/resumes\s+1\n/);
     expect(stdout).toMatch(/search_preferences\s+1\n/);
     expect(stdout).toMatch(/search_runs\s+2\n/);
+    expect(stdout).toMatch(/application_preferences\s+1\n/);
+    expect(stdout).toMatch(/voluntary_disclosures\s+1\n/);
     expect(stdout).toMatch(/sessions\s+2\n/);
     expect(stdout).toMatch(/google_oauth_tokens\s+1/);
 
@@ -398,24 +425,34 @@ describe("resetUser safety checks", () => {
     await seedUser(TARGET, 1);
     const result = await resetUser(pool, TARGET, { confirm: false });
     expect(result.mode).toBe("dry-run");
-    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(7);
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(9);
     // search_runs (ticket 615f83c) is known, so the guard does not refuse
     // with "Unexpected: search_runs.user_id -> users", and its rows are
     // counted.
     expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain("search_runs.user_id -> users");
     expect(result.counts.searchRuns).toBe(2);
+    // Same for application_preferences and voluntary_disclosures (ticket
+    // 048f161).
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain("application_preferences.user_id -> users");
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain("voluntary_disclosures.user_id -> users");
+    expect(result.counts.applicationPreferences).toBe(1);
+    expect(result.counts.voluntaryDisclosures).toBe(1);
   });
 
-  it("search_runs.user_id is declared ON DELETE CASCADE in the migrated schema", async () => {
-    const result = await pool.query<{ on_delete: string }>(
-      `SELECT con.confdeltype::text AS on_delete
-       FROM pg_constraint con
-       JOIN pg_class child ON child.oid = con.conrelid
-       JOIN pg_class parent ON parent.oid = con.confrelid
-       WHERE con.contype = 'f' AND child.relname = 'search_runs' AND parent.relname = 'users'`,
-    );
-    expect(result.rows).toEqual([{ on_delete: "c" }]);
-  });
+  it.each(["search_runs", "application_preferences", "voluntary_disclosures"])(
+    "%s.user_id is declared ON DELETE CASCADE in the migrated schema",
+    async (table) => {
+      const result = await pool.query<{ on_delete: string }>(
+        `SELECT con.confdeltype::text AS on_delete
+         FROM pg_constraint con
+         JOIN pg_class child ON child.oid = con.conrelid
+         JOIN pg_class parent ON parent.oid = con.confrelid
+         WHERE con.contype = 'f' AND child.relname = $1 AND parent.relname = 'users'`,
+        [table],
+      );
+      expect(result.rows).toEqual([{ on_delete: "c" }]);
+    },
+  );
 
   it("refuses (dry run and --confirm) when another table references users, changing nothing", async () => {
     await seedTwoUsersAndAnonymousResume();
@@ -552,8 +589,8 @@ describe("resetUser --confirm under concurrent writes: printed counts are exactl
   // count would be one more than the cascade actually deleted.
   //
   // Where the app has a real query for the write, that is what runs. The
-  // app never deletes a status event, a resume or a search_preferences row,
-  // so for those the delete is plain SQL; the row-lock conflict it hits is
+  // app never deletes a status event, a resume, a search_preferences row or
+  // an application_preferences row, so for those the delete is plain SQL; the row-lock conflict it hits is
   // the same one any future delete path would hit.
   const lockCases: {
     name: string;
@@ -651,6 +688,46 @@ describe("resetUser --confirm under concurrent writes: printed counts are exactl
           (await pool.query("DELETE FROM search_runs WHERE id = $1", [id])).rowCount;
       },
       after: { ok: true, value: 0 },
+    },
+    {
+      name: "application_preferences: DELETE of the user's application preferences",
+      table: "application_preferences",
+      count: "applicationPreferences",
+      prepare: async (targetId) => async () =>
+        (await pool.query("DELETE FROM application_preferences WHERE user_id = $1", [targetId]))
+          .rowCount,
+      after: { ok: true, value: 0 },
+    },
+    {
+      name: "application_preferences: upsertApplicationPreferences for the user (the app's real save)",
+      table: "application_preferences",
+      count: "applicationPreferences",
+      prepare: async (targetId) => () =>
+        upsertApplicationPreferences(targetId, { ...DEFAULT_APPLICATION_PREFERENCES }),
+      // Like upsertSearchPreferences: the row is gone, the fresh insert
+      // fails its foreign-key check because the user is gone too.
+      after: { ok: false, code: "23503" },
+    },
+    {
+      name: "voluntary_disclosures: deleteVoluntaryDisclosures (the user wiping just their disclosures)",
+      table: "voluntary_disclosures",
+      count: "voluntaryDisclosures",
+      prepare: async (targetId) => () => deleteVoluntaryDisclosures(targetId),
+      after: { ok: true, value: false }, // already gone: the reset deleted it
+    },
+    {
+      name: "voluntary_disclosures: upsertVoluntaryDisclosures for the user (the app's real save)",
+      table: "voluntary_disclosures",
+      count: "voluntaryDisclosures",
+      prepare: async (targetId) => () =>
+        upsertVoluntaryDisclosures(targetId, {
+          race: "decline_to_answer",
+          gender: null,
+          veteranStatus: null,
+          disabilityStatus: null,
+          pronouns: null,
+        }),
+      after: { ok: false, code: "23503" },
     },
     {
       name: "sessions: deleteSession (logout) of one of the user's sessions",

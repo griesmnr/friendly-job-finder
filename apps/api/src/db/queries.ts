@@ -1,4 +1,8 @@
-import type { ApplicationStatus } from "@friendly-job-finder/shared";
+import type {
+  ApplicationPreferences,
+  ApplicationStatus,
+  VoluntaryDisclosures,
+} from "@friendly-job-finder/shared";
 import { openSecret, sealSecret } from "../crypto/secrets.js";
 import { getPool } from "./client.js";
 import type {
@@ -13,6 +17,8 @@ import type {
   Session,
   StatusEvent,
   StatusEventSource,
+  StoredApplicationPreferences,
+  StoredVoluntaryDisclosures,
   User,
 } from "./types.js";
 
@@ -1291,4 +1297,228 @@ export async function findLatestResumeAnalysisForUser(
     analyzed: titles !== null || row.has_summary,
     suggestedTitles: validTitles ? (titles as string[]) : [],
   };
+}
+
+// --------------------------------------------------------------------------
+// Application preferences and voluntary disclosures (ticket 048f161).
+//
+// Two tables, two separate sets of functions, and neither set touches the
+// other's table. Voluntary disclosures are sensitive personal data and are
+// kept apart on purpose: see
+// migrations/1796800000005_create-voluntary-disclosures.ts.
+// --------------------------------------------------------------------------
+
+/**
+ * Every ApplicationPreferences field and the application_preferences column
+ * that stores it. `satisfies` makes the compiler reject a field with no
+ * column (or a stray extra key), so the SQL below, which is built from this
+ * map, cannot silently drop a field. Only these constant names are ever
+ * spliced into SQL; every value goes in as a bind parameter.
+ */
+const APPLICATION_PREFERENCES_COLUMNS = {
+  firstName: "first_name",
+  middleName: "middle_name",
+  lastName: "last_name",
+  email: "email",
+  phone: "phone",
+  city: "city",
+  linkedinUrl: "linkedin_url",
+  githubUrl: "github_url",
+  authorizedToWorkInUs: "authorized_to_work_in_us",
+  requiresSponsorship: "requires_sponsorship",
+  usCitizen: "us_citizen",
+  canStartImmediately: "can_start_immediately",
+  currentLocation: "current_location",
+  targetLocation: "target_location",
+  willingToRelocate: "willing_to_relocate",
+  officeDaysOk: "office_days_ok",
+  maxTravelPercent: "max_travel_percent",
+  acceptsPostedSalaryMidpoint: "accepts_posted_salary_midpoint",
+  minAnnualSalaryUsd: "min_annual_salary_usd",
+  optInNewsletters: "opt_in_newsletters",
+  optInJobAlerts: "opt_in_job_alerts",
+  optInSms: "opt_in_sms",
+  optInWhatsapp: "opt_in_whatsapp",
+  hasOutsideBusiness: "has_outside_business",
+  hasNonCompete: "has_non_compete",
+  hasGovernmentTiesOrConflicts: "has_government_ties_or_conflicts",
+  backgroundCheckConsent: "background_check_consent",
+  yearsOfExperience: "years_of_experience",
+  skillRatings: "skill_ratings",
+  aiToolsUsed: "ai_tools_used",
+  howDidYouHearAboutUs: "how_did_you_hear_about_us",
+  resumeUploadConsent: "resume_upload_consent",
+  submissionMode: "submission_mode",
+} as const satisfies Record<keyof ApplicationPreferences, string>;
+
+const APPLICATION_PREFERENCES_KEYS = Object.keys(
+  APPLICATION_PREFERENCES_COLUMNS,
+) as (keyof ApplicationPreferences)[];
+
+const APPLICATION_PREFERENCES_SELECT = [
+  "user_id",
+  ...APPLICATION_PREFERENCES_KEYS.map((key) => APPLICATION_PREFERENCES_COLUMNS[key]),
+  "created_at",
+  "updated_at",
+].join(", ");
+
+type ApplicationPreferencesRow = Record<string, unknown> & {
+  user_id: string;
+  created_at: Date;
+  updated_at: Date;
+};
+
+function mapApplicationPreferencesRow(
+  row: ApplicationPreferencesRow,
+): StoredApplicationPreferences {
+  const fields: Record<string, unknown> = {};
+  for (const key of APPLICATION_PREFERENCES_KEYS) {
+    fields[key] = row[APPLICATION_PREFERENCES_COLUMNS[key]];
+  }
+  // pg already parses jsonb into an object and text[] into an array, and
+  // returns integer/boolean/text columns as number/boolean/string/null, so
+  // every column value is the wire type as-is. The table's CHECKs (see its
+  // migration) guarantee the ranges and the submission_mode values.
+  return {
+    ...(fields as unknown as ApplicationPreferences),
+    userId: row.user_id,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+/**
+ * Saves (or replaces) a user's application preferences: one current-state
+ * row per user, every column overwritten, same as upsertSearchPreferences
+ * and for the same reasons (one statement, so concurrent saves cannot race
+ * into a duplicate; the route always sends the complete desired state).
+ * The caller (src/application-preferences/routes.ts) must already have
+ * validated every field. Never touches voluntary_disclosures.
+ */
+export async function upsertApplicationPreferences(
+  userId: string,
+  preferences: ApplicationPreferences,
+): Promise<StoredApplicationPreferences> {
+  const columns = APPLICATION_PREFERENCES_KEYS.map((key) => APPLICATION_PREFERENCES_COLUMNS[key]);
+  const values = APPLICATION_PREFERENCES_KEYS.map((key) =>
+    // Stringified explicitly: pg would turn a JS object into JSON anyway,
+    // but being explicit keeps it from ever being sent as anything else.
+    key === "skillRatings" ? JSON.stringify(preferences.skillRatings) : preferences[key],
+  );
+  const placeholders = APPLICATION_PREFERENCES_KEYS.map(
+    (key, i) => `$${i + 2}${key === "skillRatings" ? "::jsonb" : ""}`,
+  );
+  const result = await getPool().query<ApplicationPreferencesRow>(
+    `INSERT INTO application_preferences (user_id, ${columns.join(", ")})
+     VALUES ($1, ${placeholders.join(", ")})
+     ON CONFLICT (user_id) DO UPDATE SET
+       ${columns.map((column) => `${column} = EXCLUDED.${column}`).join(",\n       ")},
+       updated_at = now()
+     RETURNING ${APPLICATION_PREFERENCES_SELECT}`,
+    [userId, ...values],
+  );
+  return mapApplicationPreferencesRow(result.rows[0]);
+}
+
+/**
+ * A user's saved application preferences, or null if they have never saved
+ * any. `!== null` IS the "configured" signal for application preferences
+ * (epic c02e645: the dashboard nudge and the "Apply for me" button key off
+ * it). It is unrelated to search preferences, and saving voluntary
+ * disclosures alone does not make it true.
+ */
+export async function findApplicationPreferences(
+  userId: string,
+): Promise<StoredApplicationPreferences | null> {
+  const result = await getPool().query<ApplicationPreferencesRow>(
+    `SELECT ${APPLICATION_PREFERENCES_SELECT} FROM application_preferences WHERE user_id = $1`,
+    [userId],
+  );
+  return result.rows.length > 0 ? mapApplicationPreferencesRow(result.rows[0]) : null;
+}
+
+interface VoluntaryDisclosuresRow {
+  user_id: string;
+  race: string | null;
+  gender: string | null;
+  veteran_status: string | null;
+  disability_status: string | null;
+  pronouns: string | null;
+  created_at: Date;
+  updated_at: Date;
+}
+
+const VOLUNTARY_DISCLOSURES_SELECT =
+  "user_id, race, gender, veteran_status, disability_status, pronouns, created_at, updated_at";
+
+function mapVoluntaryDisclosuresRow(row: VoluntaryDisclosuresRow): StoredVoluntaryDisclosures {
+  // Casts, not re-validation: the table's CHECKs only admit the listed
+  // options (see its migration).
+  return {
+    userId: row.user_id,
+    race: row.race as VoluntaryDisclosures["race"],
+    gender: row.gender as VoluntaryDisclosures["gender"],
+    veteranStatus: row.veteran_status as VoluntaryDisclosures["veteranStatus"],
+    disabilityStatus: row.disability_status as VoluntaryDisclosures["disabilityStatus"],
+    pronouns: row.pronouns as VoluntaryDisclosures["pronouns"],
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+/**
+ * Saves (or replaces) a user's voluntary disclosures. Every column is
+ * overwritten. Does not require, create or touch an application_preferences
+ * row.
+ */
+export async function upsertVoluntaryDisclosures(
+  userId: string,
+  disclosures: VoluntaryDisclosures,
+): Promise<StoredVoluntaryDisclosures> {
+  const result = await getPool().query<VoluntaryDisclosuresRow>(
+    `INSERT INTO voluntary_disclosures (user_id, race, gender, veteran_status, disability_status, pronouns)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     ON CONFLICT (user_id) DO UPDATE SET
+       race = EXCLUDED.race,
+       gender = EXCLUDED.gender,
+       veteran_status = EXCLUDED.veteran_status,
+       disability_status = EXCLUDED.disability_status,
+       pronouns = EXCLUDED.pronouns,
+       updated_at = now()
+     RETURNING ${VOLUNTARY_DISCLOSURES_SELECT}`,
+    [
+      userId,
+      disclosures.race,
+      disclosures.gender,
+      disclosures.veteranStatus,
+      disclosures.disabilityStatus,
+      disclosures.pronouns,
+    ],
+  );
+  return mapVoluntaryDisclosuresRow(result.rows[0]);
+}
+
+/** A user's saved voluntary disclosures, or null if they have none. */
+export async function findVoluntaryDisclosures(
+  userId: string,
+): Promise<StoredVoluntaryDisclosures | null> {
+  const result = await getPool().query<VoluntaryDisclosuresRow>(
+    `SELECT ${VOLUNTARY_DISCLOSURES_SELECT} FROM voluntary_disclosures WHERE user_id = $1`,
+    [userId],
+  );
+  return result.rows.length > 0 ? mapVoluntaryDisclosuresRow(result.rows[0]) : null;
+}
+
+/**
+ * Permanently deletes a user's voluntary disclosures row, and nothing else:
+ * their application_preferences row is left exactly as it was. Returns
+ * whether a row existed. A real DELETE, not a soft delete, so the answers
+ * are gone from the table (Nicole, git-bug 048f161 comment, 2026-12-07:
+ * "a user can wipe just this sub-table").
+ */
+export async function deleteVoluntaryDisclosures(userId: string): Promise<boolean> {
+  const result = await getPool().query("DELETE FROM voluntary_disclosures WHERE user_id = $1", [
+    userId,
+  ]);
+  return (result.rowCount ?? 0) > 0;
 }

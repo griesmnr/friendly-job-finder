@@ -1,4 +1,9 @@
-import type { ApplicationStatus, StatusEventSource } from "@friendly-job-finder/shared";
+import type {
+  ApplicationPreferences,
+  ApplicationStatus,
+  StatusEventSource,
+  VoluntaryDisclosures,
+} from "@friendly-job-finder/shared";
 
 // Re-exported so existing local imports (`from "./types.js"`) keep working
 // unchanged -- the definition itself now lives in packages/shared because
@@ -188,4 +193,30 @@ export interface StatusEvent {
   detectedAt: Date;
   source: StatusEventSource;
   rawNote: string | null;
+}
+
+/**
+ * A user's saved application preferences (ticket 048f161): one
+ * current-state row per user, overwritten in place on every save (see
+ * upsertApplicationPreferences in ./queries.ts). The field meanings are the
+ * wire contract's, documented on ApplicationPreferences in
+ * packages/shared/src/index.ts. Voluntary disclosures are not part of this
+ * record; see StoredVoluntaryDisclosures.
+ */
+export interface StoredApplicationPreferences extends ApplicationPreferences {
+  userId: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+/**
+ * A user's saved voluntary disclosures (ticket 048f161). Kept in their own
+ * table, read and written only through their own query functions in
+ * ./queries.ts. See migrations/1796800000005_create-voluntary-disclosures.ts
+ * for how this data is handled and why.
+ */
+export interface StoredVoluntaryDisclosures extends VoluntaryDisclosures {
+  userId: string;
+  createdAt: Date;
+  updatedAt: Date;
 }

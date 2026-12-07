@@ -39,6 +39,8 @@
 //   search_preferences.user_id  -> users  CASCADE  (..._create-search-preferences.ts)
 //   resumes.user_id             -> users  CASCADE  (..._create-resumes.ts)
 //   search_runs.user_id         -> users  CASCADE  (..._create-search-runs.ts)
+//   application_preferences.user_id -> users CASCADE (..._create-application-preferences.ts)
+//   voluntary_disclosures.user_id   -> users CASCADE (..._create-voluntary-disclosures.ts)
 //
 // (magic_link_tokens also cascaded but was dropped by
 // 1796316189146_drop-magic-link-tokens.ts.) Anonymous resume uploads that
@@ -131,6 +133,8 @@ export interface UserDataCounts {
   resumes: number;
   searchPreferences: number;
   searchRuns: number;
+  applicationPreferences: number;
+  voluntaryDisclosures: number;
   sessions: number;
   googleOAuthTokens: number;
 }
@@ -148,6 +152,7 @@ export interface ResetUserResult {
  * header for which migration created each one.
  */
 export const EXPECTED_CASCADE_FOREIGN_KEYS: readonly string[] = [
+  "application_preferences.user_id -> users",
   "applications.user_id -> users",
   "google_oauth_tokens.user_id -> users",
   "resumes.user_id -> users",
@@ -155,6 +160,7 @@ export const EXPECTED_CASCADE_FOREIGN_KEYS: readonly string[] = [
   "search_runs.user_id -> users",
   "sessions.user_id -> users",
   "status_events.application_id -> applications",
+  "voluntary_disclosures.user_id -> users",
 ];
 
 const USER_DATA_TABLES = [
@@ -164,6 +170,8 @@ const USER_DATA_TABLES = [
   "resumes",
   "search_preferences",
   "search_runs",
+  "application_preferences",
+  "voluntary_disclosures",
   "sessions",
   "google_oauth_tokens",
 ];
@@ -225,11 +233,16 @@ async function lockUserData(client: PoolClient, userId: string): Promise<void> {
   );
   // search_runs: an in-flight live search closes its row with an UPDATE
   // (finishSearchRun), which takes no lock on the users row, so only this
-  // row lock makes it wait instead of racing the count.
+  // row lock makes it wait instead of racing the count. The same goes for
+  // the user deleting just their voluntary_disclosures row
+  // (deleteVoluntaryDisclosures) or re-saving application preferences:
+  // neither takes a lock on the users row.
   for (const table of [
     "resumes",
     "search_preferences",
     "search_runs",
+    "application_preferences",
+    "voluntary_disclosures",
     "sessions",
     "google_oauth_tokens",
   ]) {
@@ -244,6 +257,8 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
     resumes: number;
     search_preferences: number;
     search_runs: number;
+    application_preferences: number;
+    voluntary_disclosures: number;
     sessions: number;
     google_oauth_tokens: number;
   }>(
@@ -255,6 +270,8 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
        (SELECT count(*) FROM resumes WHERE user_id = $1)::int AS resumes,
        (SELECT count(*) FROM search_preferences WHERE user_id = $1)::int AS search_preferences,
        (SELECT count(*) FROM search_runs WHERE user_id = $1)::int AS search_runs,
+       (SELECT count(*) FROM application_preferences WHERE user_id = $1)::int AS application_preferences,
+       (SELECT count(*) FROM voluntary_disclosures WHERE user_id = $1)::int AS voluntary_disclosures,
        (SELECT count(*) FROM sessions WHERE user_id = $1)::int AS sessions,
        (SELECT count(*) FROM google_oauth_tokens WHERE user_id = $1)::int AS google_oauth_tokens`,
     [userId],
@@ -266,6 +283,8 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
     resumes: row.resumes,
     searchPreferences: row.search_preferences,
     searchRuns: row.search_runs,
+    applicationPreferences: row.application_preferences,
+    voluntaryDisclosures: row.voluntary_disclosures,
     sessions: row.sessions,
     googleOAuthTokens: row.google_oauth_tokens,
   };
@@ -386,10 +405,12 @@ export function formatResult(result: ResetUserResult): string {
     ["resumes", counts.resumes],
     ["search_preferences", counts.searchPreferences],
     ["search_runs", counts.searchRuns],
+    ["application_preferences", counts.applicationPreferences],
+    ["voluntary_disclosures", counts.voluntaryDisclosures],
     ["sessions", counts.sessions],
     ["google_oauth_tokens", counts.googleOAuthTokens],
   ] as const;
-  const table = rows.map(([name, n]) => `  ${name.padEnd(20)} ${n}`);
+  const table = rows.map(([name, n]) => `  ${name.padEnd(24)} ${n}`);
   if (result.mode === "dry-run") {
     return [
       "DRY RUN: nothing was changed.",
