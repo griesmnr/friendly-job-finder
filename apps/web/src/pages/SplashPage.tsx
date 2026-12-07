@@ -128,14 +128,19 @@ function readSignInError(): string | null {
  * tree apps/api's Google OAuth callback runs right after a fresh sign-in
  * (apps/api/src/auth/routes.ts):
  *
- *   - not signed in                                  -> render this page
- *   - signed in, no resume linked yet                -> render this page
- *   - signed in, resume linked, no preferences saved -> navigate to
- *     "/preferences"
- *   - signed in, resume linked, preferences saved    -> navigate to
- *     "/dashboard"
+ *   - not signed in                   -> render this page
+ *   - signed in, no resume linked yet -> render this page
+ *   - signed in, resume linked        -> navigate to "/dashboard"
  *
- * Both navigate() calls pass { replace: true } -- same reasoning as
+ * Ticket 5c0fd31 removed a third branch that used to send a signed-in,
+ * resume-linked user straight to "/preferences" whenever they had never
+ * saved search preferences (ticket b2c6b89's original behavior). That
+ * fork is gone: every signed-in, resume-linked visitor lands on
+ * "/dashboard" now, whether or not they have saved preferences --
+ * DashboardPage's own EmptyState is the first-time user's entry point
+ * instead (see that page's EmptyState doc comment).
+ *
+ * The navigate() call passes { replace: true } -- same reasoning as
  * DashboardPage's own redirect: this is a redirect the visitor did not ask
  * for, so it must not leave "/" sitting in history for Back to bounce off
  * of again.
@@ -183,13 +188,24 @@ export default function SplashPage() {
           return;
         }
 
-        const preferencesConfigured = result.data?.preferencesConfigured === true;
+        // Ticket 5c0fd31: always the dashboard now, regardless of whether
+        // this user has ever saved search preferences. Used to fork on
+        // `preferencesConfigured` and send a never-configured user to
+        // "/preferences" instead (ticket b2c6b89) -- Nicole's own read of
+        // that flow was that anyone reaching here IS a first-time user from
+        // the dashboard's point of view, and should see the dashboard
+        // itself, visibly empty, rather than be routed around it.
+        // DashboardPage's EmptyState (apps/web/src/pages/DashboardPage.tsx,
+        // unchanged by this ticket) is the first-time entry point instead:
+        // it already renders for applications.length === 0 and links to
+        // "/preferences" via its own "Tell me what you're looking for" CTA.
+        //
         // Deliberately does NOT call setGateState("show") on this path:
         // staying on "checking" keeps rendering the loading placeholder
         // below until App.tsx reacts to this navigate() call and swaps to
         // another page, so the onboarding UI never mounts for a visitor
         // who is being sent onward.
-        navigate(preferencesConfigured ? "/dashboard" : "/preferences", { replace: true });
+        navigate("/dashboard", { replace: true });
       } catch {
         if (!cancelled) setGateState("show");
       }

@@ -46,7 +46,6 @@ import {
   SESSION_COOKIE_NAME,
   type SignInErrorReason,
   buildDashboardUrl,
-  buildPreferencesUrl,
   buildSignInErrorUrl,
   oauthTransactionCookieOptions,
 } from "./config.js";
@@ -539,12 +538,6 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
     const scopes = grantedScopes(tokens.scope);
     const gmailGranted = scopes.includes(GMAIL_READONLY_SCOPE);
 
-    // Set as the very first thing inside the try block below, so that
-    // reaching the code AFTER that try/catch (which only happens when the
-    // try did not throw) guarantees this is assigned -- see the non-null
-    // assertion on it below for why that's sound.
-    let signedInUserId: string | undefined;
-
     try {
       // 6. The account. findOrCreateUserByEmail is reused exactly as the
       // magic-link flow used it -- Google's VERIFIED email claim slots into
@@ -598,7 +591,6 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
         }
       }
       const user = existingUser ?? (await findOrCreateUserByEmail(identity.email));
-      signedInUserId = user.id;
 
       // 7. The grant. Tokens are encrypted inside this call; no plaintext
       // token is ever handed to the database layer as a storable value.
@@ -687,49 +679,22 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
       return fail("sign_in_failed");
     }
 
-    // Non-null assertion is sound: the try block above sets this as its
-    // very first statement, and reaching this line means that try did not
-    // throw (every throwing path returns from inside the catch above).
-    const userId = signedInUserId as string;
-
-    // 9. Where to land (ticket b2c6b89). findSearchPreferences(userId)
-    // returns null specifically when no search_preferences row has ever
-    // been written for this user (see that function's own doc comment) --
-    // a fresh sign-in with no saved preferences yet goes to /preferences
-    // instead of straight to a dashboard with nothing configured. This
-    // mirrors the same check apps/web's SplashPage runs on mount via
-    // GET /auth/session for a user who navigates to "/" after already
-    // being signed in.
-    //
-    // DELIBERATELY ITS OWN try/catch, separate from the storage one above
-    // (adversarial review finding on this ticket): by this point the
-    // session cookie has already been set and the Google grant already
-    // stored successfully. Folding this lookup into the storage try would
-    // mean a transient DB hiccup on THIS query alone -- after everything
-    // that actually matters already succeeded -- triggers abandonGrant()
-    // (revoking the just-stored grant) and redirects to an error page,
-    // while the already-set session cookie still goes out on that same
-    // response. The user would land signed in, with Gmail access just
-    // revoked out from under them, and no explanation on screen (worse
-    // still with SplashPage's own mount-time redirect, ticket b2c6b89:
-    // landing on "/?error=sign_in_failed" with a valid session and a
-    // linked resume immediately bounces onward before the error banner is
-    // ever seen). A failure here is a lookup failure, not a sign-in
-    // failure, and it falls back to the dashboard -- which already runs
-    // its own access checks on every load -- rather than undoing anything.
-    let landingUrl = buildDashboardUrl();
-    try {
-      const preferences = await findSearchPreferences(userId);
-      landingUrl = preferences === null ? buildPreferencesUrl() : buildDashboardUrl();
-    } catch (err) {
-      request.log.error(
-        { err: { type: (err as Error).name, message: (err as Error).message }, userId },
-        "could not check saved search preferences after an otherwise-successful Google sign-in -- defaulting to the dashboard",
-      );
-    }
-
-    // 302, not 303: the inbound request is a GET already.
-    return reply.redirect(landingUrl, 302);
+    // 9. Where to land (ticket 5c0fd31). Used to be a fork on whether
+    // findSearchPreferences(userId) found a saved search_preferences row
+    // (ticket b2c6b89): no row meant a fresh sign-in was sent to
+    // /preferences instead of straight to a dashboard with nothing
+    // configured. Nicole's own read of that flow: anyone landing here IS a
+    // first-time user from the dashboard's point of view, and what she
+    // actually wants is for them to land ON the dashboard and see it
+    // visibly empty, with its own prompt to go set preferences -- not be
+    // routed around the dashboard before ever seeing it. DashboardPage's
+    // EmptyState (apps/web/src/pages/DashboardPage.tsx, unchanged by this
+    // ticket) already renders exactly that for applications.length === 0,
+    // including a "Tell me what you're looking for" CTA straight to
+    // /preferences, so there is nothing left for this route to decide: it
+    // always lands on the dashboard, same as a returning user, and no
+    // longer needs to look up search preferences at all.
+    return reply.redirect(buildDashboardUrl(), 302);
   });
 
   /**
@@ -745,18 +710,18 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
    * includes gmail.readonly is signed in but cannot do the one thing this
    * app is for.
    *
-   * `hasResume` and `preferencesConfigured` (ticket b2c6b89) exist so
-   * apps/web's SplashPage can run the exact same landing-page decision
-   * tree as the OAuth callback (see that route above) for a signed-in user
-   * who navigates to "/" directly instead of just finishing sign-in --
-   * both places have to agree, so both are driven off the same two
-   * queries. `hasResume` reuses userHasResume, the same check
-   * requireResume runs on every gated request (src/resumes/routes.ts).
-   * `preferencesConfigured` is `findSearchPreferences(userId) !== null`,
-   * NOT a check of that row's field contents -- see that query's own doc
-   * comment for why "never saved" and "saved all-empty" are deliberately
-   * different things at this layer, unlike at GET /preferences' route
-   * layer.
+   * `hasResume` (ticket b2c6b89) is read by apps/web's SplashPage to decide
+   * whether a signed-in user who navigates to "/" directly goes to the
+   * dashboard or sees the onboarding UI. It reuses userHasResume, the same
+   * check requireResume runs on every gated request (src/resumes/routes.ts).
+   *
+   * `preferencesConfigured` is still written by this endpoint as
+   * `findSearchPreferences(userId) !== null` (NOT a check of that row's
+   * field contents), but it is currently unused as of ticket 5c0fd31: the
+   * OAuth callback and SplashPage no longer make any decision on it, since
+   * both always land on the dashboard. It is kept for now rather than
+   * removed, pending a future cleanup ticket that checks all callers
+   * before removing it.
    */
   app.get("/auth/session", { preHandler: requireSession }, async (request) => {
     // Non-null assertion is sound: requireSession either set authUser or

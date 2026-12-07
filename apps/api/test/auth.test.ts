@@ -17,10 +17,10 @@ import {
   linkResumeToUser,
   upsertSearchPreferences,
 } from "../src/db/queries.js";
-// Imported as a namespace too (alongside the named imports above), ONLY so
-// the test below can vi.spyOn findSearchPreferences specifically -- every
-// other test in this file uses the real function against the real test
-// database, same as always.
+// Imported as a namespace too (alongside the named imports above) because
+// one assertion calls queries.userHasResume directly (around line 1031).
+// Nothing here spies on or stubs it; all calls go to the real functions
+// against the real test database.
 import * as queries from "../src/db/queries.js";
 import type { AnthropicMessagesClient } from "../src/integrations/anthropic/client.js";
 import { GMAIL_READONLY_SCOPE, GOOGLE_AUTH_ENDPOINT } from "../src/integrations/google/config.js";
@@ -211,16 +211,17 @@ async function completeCallback(
 
 /**
  * The whole flow: returns the session cookie value a browser would now
- * hold. Lands on "/preferences", not "/dashboard" -- none of this helper's
- * callers save a search_preferences row first, and ticket b2c6b89 made
- * that exact condition (signed in, resume linked, no preferences ever
- * saved) redirect to "/preferences" instead of straight to the dashboard.
+ * hold. Lands on "/dashboard" -- ticket 5c0fd31 removed the fork that used
+ * to send a signed-in, resume-linked user with no saved search preferences
+ * to "/preferences" instead (ticket b2c6b89's original behavior); every
+ * caller of this helper now lands on the dashboard regardless of whether a
+ * search_preferences row was ever saved.
  */
 async function signInWithGoogle(app: ReturnType<typeof buildApp>): Promise<string> {
   const attempt = await startSignIn(app);
   const response = await completeCallback(app, attempt);
   expect(response.statusCode, response.body).toBe(302);
-  expect(response.headers.location).toBe("http://localhost:5173/preferences");
+  expect(response.headers.location).toBe("http://localhost:5173/dashboard");
   return sessionTokenFromHeaders(response.headers);
 }
 
@@ -540,11 +541,11 @@ describe("GET /auth/google -- the resume gate itself (ticket 95e99a7)", () => {
     const attempt = await startSignIn(app);
     const firstSignIn = await completeCallback(app, attempt);
     expect(firstSignIn.statusCode, firstSignIn.body).toBe(302);
-    // No search_preferences row exists yet for this freshly-created user
-    // (ticket b2c6b89) -- the redirect itself isn't what this test is
-    // about, so it just has to be one of the two legitimate landing spots,
-    // not still pointed at Google.
-    expect(firstSignIn.headers.location).toBe("http://localhost:5173/preferences");
+    // The redirect itself isn't what this test is about -- it just has to
+    // be the dashboard, not still pointed at Google (ticket 5c0fd31: every
+    // signed-in, resume-linked user lands here regardless of saved search
+    // preferences).
+    expect(firstSignIn.headers.location).toBe("http://localhost:5173/dashboard");
 
     // The resume is confirmed linked (belt-and-suspenders on the scenario).
     const linkedRow = await pool.query<{ user_id: string | null }>(
@@ -916,7 +917,7 @@ describe("GET /auth/google/callback -- leftover resume cookies (ticket 3d76870)"
     const response = await completeCallback(app, attempt);
 
     expect(response.statusCode, response.body).toBe(302);
-    expect(response.headers.location).toBe("http://localhost:5173/preferences");
+    expect(response.headers.location).toBe("http://localhost:5173/dashboard");
     expect(await resumeOwner(attempt.cookies[RESUME_TOKEN_COOKIE_NAME])).toBe(existing.id);
     expect(await resumeCount(existing.id)).toBe(2);
     // Still exactly one account, and the spent cookie is cleared.
@@ -945,7 +946,7 @@ describe("GET /auth/google/callback -- leftover resume cookies (ticket 3d76870)"
 
     // The reconnect itself still succeeds normally.
     expect(response.statusCode, response.body).toBe(302);
-    expect(response.headers.location).toBe("http://localhost:5173/preferences");
+    expect(response.headers.location).toBe("http://localhost:5173/dashboard");
     expect(stub.revokeCalls).toHaveLength(0);
     expect(await tokenRows()).toHaveLength(1);
     // But the leftover is untouched: unlinked, and its cookie not consumed.
@@ -973,7 +974,7 @@ describe("GET /auth/google/callback -- leftover resume cookies (ticket 3d76870)"
     const response = await completeCallback(app, attempt);
 
     expect(response.statusCode, response.body).toBe(302);
-    expect(response.headers.location).toBe("http://localhost:5173/preferences");
+    expect(response.headers.location).toBe("http://localhost:5173/dashboard");
     expect(await resumeOwner(upload)).toBe(user.id);
     expect(await resumeCount(user.id)).toBe(1);
     expect((await pool.query("SELECT id FROM users")).rows).toHaveLength(1);
@@ -1170,10 +1171,13 @@ describe("GET /auth/google/callback", () => {
     const response = await completeCallback(app, attempt, { code: "4/the-real-code" });
 
     expect(response.statusCode).toBe(302);
-    // Not "/dashboard": this brand-new user has a resume linked (startSignIn
-    // uploads one) but has never saved search_preferences -- ticket b2c6b89
-    // sends exactly that combination to "/preferences" instead.
-    expect(response.headers.location).toBe("http://localhost:5173/preferences");
+    // "/dashboard", not "/preferences" (ticket 5c0fd31): this brand-new user
+    // has a resume linked (startSignIn uploads one) but has never saved
+    // search_preferences, and the callback no longer forks on that -- every
+    // signed-in, resume-linked user lands on the dashboard now.
+    // DashboardPage's own EmptyState is this user's first-time entry point
+    // instead (apps/web/src/pages/DashboardPage.tsx).
+    expect(response.headers.location).toBe("http://localhost:5173/dashboard");
 
     // The code was redeemed with the PKCE verifier from the cookie.
     expect(stub.tokenCalls).toHaveLength(1);
@@ -1206,9 +1210,10 @@ describe("GET /auth/google/callback", () => {
       user: { id: user?.id, email: "nicole@example.com" },
       gmail: { connected: true, readonlyGranted: true },
       // Resume linked (startSignIn uploaded one before signing in), but no
-      // search_preferences row has ever been saved for this brand-new user
-      // -- the same two facts the callback above just used to redirect to
-      // "/preferences" instead of "/dashboard" (ticket b2c6b89).
+      // search_preferences row has ever been saved for this brand-new user.
+      // `preferencesConfigured` is still reported here (GET /auth/session
+      // itself is unchanged), even though the callback above no longer
+      // reads it to decide where to redirect (ticket 5c0fd31).
       hasResume: true,
       preferencesConfigured: false,
     });
@@ -1256,21 +1261,30 @@ describe("GET /auth/google/callback", () => {
     expect(dashboardCall.statusCode).toBe(200);
   });
 
-  describe("landing redirect depends on saved search preferences (ticket b2c6b89)", () => {
-    it("sends a freshly-signed-in user with a resume but no saved search_preferences row to /preferences, not /dashboard", async () => {
+  describe("landing redirect no longer depends on saved search preferences (ticket 5c0fd31)", () => {
+    // Ticket b2c6b89 originally made this fork on whether a
+    // search_preferences row existed, sending a never-configured user to
+    // "/preferences" instead of "/dashboard". Ticket 5c0fd31 removed that
+    // fork entirely -- every signed-in, resume-linked user lands on
+    // "/dashboard" now, whether or not they have ever saved preferences.
+    // DashboardPage's own EmptyState (apps/web/src/pages/DashboardPage.tsx)
+    // is the first-time user's entry point instead, via its own
+    // "Tell me what you're looking for" CTA into /preferences.
+
+    it("sends a freshly-signed-in user with a resume but no saved search_preferences row to /dashboard, not /preferences", async () => {
       configureGoogle();
       stubGoogle();
       const app = buildApp({ logger: false });
 
       // startSignIn already uploads and links a resume; nothing here ever
-      // calls upsertSearchPreferences, so findSearchPreferences(userId)
-      // must still be null at the moment the callback decides where to
-      // send this user.
+      // calls upsertSearchPreferences, so this user has no saved
+      // preferences at the moment the callback redirects -- and must still
+      // land on /dashboard regardless.
       const attempt = await startSignIn(app);
       const response = await completeCallback(app, attempt);
 
       expect(response.statusCode, response.body).toBe(302);
-      expect(response.headers.location).toBe("http://localhost:5173/preferences");
+      expect(response.headers.location).toBe("http://localhost:5173/dashboard");
 
       const user = await findUserByEmail("nicole@example.com");
       const preferences = await pool.query("SELECT 1 FROM search_preferences WHERE user_id = $1", [
@@ -1279,7 +1293,7 @@ describe("GET /auth/google/callback", () => {
       expect(preferences.rows).toHaveLength(0);
     });
 
-    it("sends a signed-in user with a resume AND a saved search_preferences row to /dashboard", async () => {
+    it("sends a signed-in user with a resume AND a saved search_preferences row to /dashboard too, unchanged", async () => {
       configureGoogle();
       stubGoogle();
       const app = buildApp({ logger: false });
@@ -1313,54 +1327,6 @@ describe("GET /auth/google/callback", () => {
       expect((whoami.json() as { preferencesConfigured: boolean }).preferencesConfigured).toBe(
         true,
       );
-    });
-
-    it("falls back to /dashboard, without revoking the grant or losing the session, when the preferences lookup itself fails (adversarial review fix)", async () => {
-      // The bug this guards against: findSearchPreferences(userId) used to
-      // run INSIDE the same try/catch as the token/session storage above
-      // it. By the time it ran, the session cookie was already set and the
-      // Google grant already stored successfully -- so a transient failure
-      // on THIS query alone (a DB hiccup, nothing to do with the sign-in
-      // itself) fell into that catch, which calls abandonGrant() (revoking
-      // the grant that had just been stored fine) and redirects to an error
-      // page, while the already-set session cookie still rides along on
-      // that same response. Net effect: signed in, Gmail access silently
-      // revoked, no explanation on screen. The fix moved this lookup into
-      // its own try/catch that falls back to the dashboard instead.
-      configureGoogle();
-      const stub = stubGoogle();
-      const app = buildApp({ logger: false });
-
-      const spy = vi
-        .spyOn(queries, "findSearchPreferences")
-        .mockRejectedValueOnce(new Error("simulated DB hiccup"));
-
-      try {
-        const attempt = await startSignIn(app);
-        const response = await completeCallback(app, attempt);
-
-        // Lands on the dashboard, NOT the error page a sign-in failure
-        // would produce -- this is a lookup failure, not a sign-in one.
-        expect(response.statusCode, response.body).toBe(302);
-        expect(response.headers.location).toBe("http://localhost:5173/dashboard");
-
-        // The session established earlier in the callback is still good.
-        const sessionToken = sessionTokenFromHeaders(response.headers);
-        const whoami = await app.inject({
-          method: "GET",
-          url: "/auth/session",
-          cookies: { [SESSION_COOKIE_NAME]: sessionToken },
-        });
-        expect(whoami.statusCode).toBe(200);
-
-        // The Google grant stored earlier in the callback was NOT revoked
-        // -- no abandonGrant() call happened.
-        expect(stub.revokeCalls).toHaveLength(0);
-        const rows = await tokenRows();
-        expect(rows).toHaveLength(1);
-      } finally {
-        spy.mockRestore();
-      }
     });
   });
 
