@@ -241,7 +241,42 @@ describe("ApplicationPreferencesPage", () => {
       await waitFor(() => {
         expect(screen.getByTestId("application-preferences-error")).toBeInTheDocument();
       });
+      expect(screen.getByTestId("application-preferences-error").textContent).toBe(
+        "Something went wrong loading your application preferences. Mind trying again?",
+      );
       expect(screen.queryByTestId("race-group")).not.toBeInTheDocument();
+    });
+
+    it("shows the exact loading text while the initial fetches are still pending", () => {
+      // Never resolves: the page stays in its loading state for the whole test.
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(() => new Promise<Response>(() => {})),
+      );
+
+      render(<ApplicationPreferencesPage />);
+
+      const loading = screen.getByText("Loading your application preferences...");
+      expect(loading.textContent).toBe("Loading your application preferences...");
+      expect(screen.queryByTestId("save-application-preferences-button")).not.toBeInTheDocument();
+    });
+
+    it("labels the save button 'Save application preferences', and 'Saving...' while a save is in flight", async () => {
+      stubApi();
+      await renderReady();
+      expect(screen.getByTestId("save-application-preferences-button").textContent).toBe(
+        "Save application preferences",
+      );
+
+      // Hold the main PUT open so the in-flight label is observable.
+      stubApi({
+        overrides: { [`PUT ${PREFS_URL}`]: () => new Promise<Response>(() => {}) },
+      });
+      clickSave();
+
+      expect(screen.getByTestId("save-application-preferences-button").textContent).toBe(
+        "Saving...",
+      );
     });
 
     it("has a 'Back to dashboard' link like PreferencesPage", async () => {

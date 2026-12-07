@@ -104,6 +104,56 @@ describe("PreferencesPage", () => {
     expect(screen.getByTestId("back-to-dashboard-link")).toHaveAttribute("href", "/");
   });
 
+  it("shows the exact loading text while the initial preferences fetch is still pending", () => {
+    // Never resolves: the page stays in its loading state for the whole test.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => new Promise<Response>(() => {})),
+    );
+
+    render(<PreferencesPage />);
+
+    const loading = screen.getByText("Loading your search preferences...");
+    expect(loading.textContent).toBe("Loading your search preferences...");
+    expect(screen.queryByTestId("save-preferences-button")).not.toBeInTheDocument();
+  });
+
+  it("shows the exact error text when the initial preferences fetch fails", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve(new Response(null, { status: 500 }))),
+    );
+
+    render(<PreferencesPage />);
+
+    const error = await screen.findByTestId("preferences-error");
+    expect(error.textContent).toBe(
+      "Something went wrong loading your search preferences. Mind trying again?",
+    );
+    expect(screen.queryByTestId("save-preferences-button")).not.toBeInTheDocument();
+  });
+
+  it("labels the save button 'Save search preferences', and 'Saving...' while a save is in flight", async () => {
+    stubApi();
+
+    render(<PreferencesPage />);
+    await waitFor(() => {
+      expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+    });
+    expect(screen.getByTestId("save-preferences-button").textContent).toBe(
+      "Save search preferences",
+    );
+
+    // Hold the save open so the in-flight label is observable.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => new Promise<Response>(() => {})),
+    );
+    fireEvent.click(screen.getByTestId("save-preferences-button"));
+
+    expect(screen.getByTestId("save-preferences-button").textContent).toBe("Saving...");
+  });
+
   it("loads and renders a user's previously saved preferences", async () => {
     const saved: SearchPreferencesResponse = {
       titleInclude: ["Staff Engineer"],
