@@ -571,6 +571,165 @@ describe("ApplicationPreferencesPage", () => {
         expect(screen.getByTestId("race-option-asian")).toBeChecked();
       });
     });
+
+    // f92db7c fable review: with the confirmation open, Save stayed enabled
+    // and "Yes, delete them" stayed enabled during a save, so a PUT and a
+    // DELETE could race -- the page said "deleted", then redirected as a
+    // successful save, and the server could end up holding either.
+    describe("never concurrently with a save", () => {
+      /**
+       * Holds every PUT/DELETE open until released, and records whether a
+       * save request (either PUT) and the DELETE were ever in flight at the
+       * same moment. (A Save's own two PUTs overlapping each other is by design.)
+       */
+      function gateWrites(api: ReturnType<typeof stubApi>) {
+        const gate = {
+          inFlight: { save: 0, delete: 0 },
+          overlapped: false,
+          release: [] as (() => void)[],
+        };
+        for (const key of [
+          `PUT ${PREFS_URL}`,
+          `PUT ${DISCLOSURES_URL}`,
+          `DELETE ${DISCLOSURES_URL}`,
+        ]) {
+          const [method] = key.split(" ");
+          const real = (init: RequestInit | undefined): Response => {
+            if (method === "DELETE") {
+              api.state.disclosures = NO_DISCLOSURES;
+              return new Response(null, { status: 204 });
+            }
+            const body = JSON.parse(init?.body as string);
+            if (key.endsWith(DISCLOSURES_URL)) {
+              api.state.disclosures = body;
+              return jsonResponse(body);
+            }
+            api.state.prefs = body;
+            api.state.configured = true;
+            return jsonResponse({ ...body, configured: true });
+          };
+          const op = method === "DELETE" ? "delete" : "save";
+          api.override(
+            key,
+            (init) =>
+              new Promise<Response>((resolve) => {
+                gate.inFlight[op] += 1;
+                if (gate.inFlight.save > 0 && gate.inFlight.delete > 0) gate.overlapped = true;
+                gate.release.push(() => {
+                  gate.inFlight[op] -= 1;
+                  resolve(real(init));
+                });
+              }),
+          );
+        }
+        return gate;
+      }
+
+      async function releaseAll(gate: { release: (() => void)[] }) {
+        while (gate.release.length > 0) gate.release.shift()?.();
+        await waitFor(() => expect(gate.release).toHaveLength(0));
+      }
+
+      it("reviewer's repro: with the delete confirmation open, Save is disabled and sends nothing; the delete then goes through alone", async () => {
+        const api = stubApi({ disclosures: { ...NO_DISCLOSURES, race: "asian" } });
+        const gate = gateWrites(api);
+        await renderReady();
+
+        fireEvent.click(screen.getByTestId("gender-option-female"));
+        fireEvent.click(screen.getByTestId("delete-disclosures-button"));
+        expect(screen.getByTestId("delete-disclosures-confirm")).toBeInTheDocument();
+
+        const save = screen.getByTestId("save-application-preferences-button");
+        expect(save).toBeDisabled();
+        clickSave();
+        expect(api.calls("PUT", PREFS_URL)).toHaveLength(0);
+        expect(api.calls("PUT", DISCLOSURES_URL)).toHaveLength(0);
+
+        fireEvent.click(screen.getByTestId("delete-disclosures-confirm-button"));
+        await waitFor(() => expect(api.calls("DELETE", DISCLOSURES_URL)).toHaveLength(1));
+        // DELETE still pending: Save stays disabled.
+        expect(screen.getByTestId("delete-disclosures-status")).toHaveTextContent(/Deleting/);
+        expect(save).toBeDisabled();
+        clickSave();
+        expect(api.calls("PUT", PREFS_URL)).toHaveLength(0);
+
+        await releaseAll(gate);
+        await waitFor(() => {
+          expect(screen.getByTestId("delete-disclosures-status")).toHaveTextContent(/were deleted/);
+        });
+        expect(save).not.toBeDisabled();
+        expect(window.location.pathname).toBe("/application-preferences");
+        expect(api.state.disclosures).toEqual(NO_DISCLOSURES);
+        expect(gate.overlapped).toBe(false);
+      });
+
+      it("Cancel on the confirmation re-enables Save", async () => {
+        stubApi({ disclosures: { ...NO_DISCLOSURES, race: "asian" } });
+        await renderReady();
+
+        fireEvent.click(screen.getByTestId("delete-disclosures-button"));
+        expect(screen.getByTestId("save-application-preferences-button")).toBeDisabled();
+        fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+        expect(screen.getByTestId("save-application-preferences-button")).not.toBeDisabled();
+      });
+
+      it("while a save is in flight, the delete control is disabled and no DELETE can be sent", async () => {
+        const api = stubApi({ disclosures: { ...NO_DISCLOSURES, race: "asian" } });
+        const gate = gateWrites(api);
+        await renderReady();
+
+        fireEvent.click(screen.getByTestId("gender-option-female"));
+        clickSave();
+        await waitFor(() => expect(api.calls("PUT", DISCLOSURES_URL)).toHaveLength(1));
+        expect(api.calls("PUT", PREFS_URL)).toHaveLength(1);
+
+        const deleteButton = screen.getByTestId("delete-disclosures-button");
+        expect(deleteButton).toBeDisabled();
+        fireEvent.click(deleteButton);
+        expect(screen.queryByTestId("delete-disclosures-confirm")).not.toBeInTheDocument();
+        expect(api.calls("DELETE", DISCLOSURES_URL)).toHaveLength(0);
+
+        await releaseAll(gate);
+        await waitFor(() => expect(window.location.pathname).toBe("/dashboard"));
+        expect(api.calls("DELETE", DISCLOSURES_URL)).toHaveLength(0);
+        expect(api.state.disclosures).toEqual({
+          ...NO_DISCLOSURES,
+          race: "asian",
+          gender: "female",
+        });
+      });
+
+      it("a save and a delete are never in flight at the same time, whatever is clicked", async () => {
+        const api = stubApi({ disclosures: { ...NO_DISCLOSURES, race: "asian" } });
+        const gate = gateWrites(api);
+        await renderReady();
+        fireEvent.click(screen.getByTestId("gender-option-female"));
+
+        const clickIfPresent = (testId: string) => {
+          const el = screen.queryByTestId(testId);
+          if (el !== null) fireEvent.click(el);
+        };
+        // Hammer every control in both orders while requests are held open.
+        for (const testId of [
+          "delete-disclosures-button",
+          "save-application-preferences-button",
+          "delete-disclosures-confirm-button",
+          "save-application-preferences-button",
+          "delete-disclosures-button",
+          "delete-disclosures-confirm-button",
+        ]) {
+          clickIfPresent(testId);
+          await Promise.resolve();
+        }
+
+        const saves = api.calls("PUT", PREFS_URL).length;
+        const deletes = api.calls("DELETE", DISCLOSURES_URL).length;
+        expect(saves === 0 || deletes === 0).toBe(true);
+        expect(saves + deletes).toBe(1);
+        await releaseAll(gate);
+        expect(gate.overlapped).toBe(false);
+      });
+    });
   });
 
   describe("LinkedIn/GitHub links (scheme checked before rendering)", () => {
@@ -814,6 +973,76 @@ describe("ApplicationPreferencesPage", () => {
         expect(status()).toHaveTextContent(/Nothing was saved/);
       });
       expect(window.location.pathname).toBe("/application-preferences");
+    });
+
+    it("both fail: still names the field a 400 rejected", async () => {
+      stubApi({
+        overrides: {
+          [`PUT ${PREFS_URL}`]: () =>
+            jsonResponse({ error: "invalid_body", message: "bad", field: "phone" }, 400),
+          [`PUT ${DISCLOSURES_URL}`]: () => new Response(null, { status: 500 }),
+        },
+      });
+      await renderReady();
+      fireEvent.click(screen.getByTestId("gender-option-female"));
+
+      clickSave();
+      await waitFor(() => {
+        expect(status()).toHaveTextContent(/Nothing was saved/);
+      });
+      expect(status()).toHaveTextContent(/didn't accept "Phone"/);
+    });
+
+    it("a 400 naming an inherited Object key (e.g. constructor) falls back to the generic message", async () => {
+      stubApi({
+        overrides: {
+          [`PUT ${PREFS_URL}`]: () =>
+            jsonResponse({ error: "invalid_body", message: "bad", field: "constructor" }, 400),
+        },
+      });
+      await renderReady();
+
+      clickSave();
+      await waitFor(() => {
+        expect(status()).toHaveTextContent(/application preferences were not saved/i);
+      });
+      expect(status()).toHaveTextContent(/Something went wrong/);
+      expect(status()).not.toHaveTextContent(/didn't accept/);
+    });
+  });
+
+  // f92db7c fable review: the API 400s any control character, and "A
+  // friend\ntold me" in the textarea (or a pasted tab anywhere) came back
+  // as an unexplained "It didn't accept ..." error.
+  describe("save: line breaks and tabs are normalised, not rejected", () => {
+    it("saves a multi-line 'how did you hear about us' and a tab-pasted city", async () => {
+      // biome-ignore lint/suspicious/noControlCharactersInRegex: the API's own CONTROL_CHARACTER_PATTERN.
+      const CONTROL = /[\u0000-\u001f\u007f]/;
+      const api = stubApi();
+      // Behave like the real API: a control character in any string is a 400.
+      api.override(`PUT ${PREFS_URL}`, (init) => {
+        const body = JSON.parse(init?.body as string) as Record<string, unknown>;
+        for (const [field, value] of Object.entries(body)) {
+          if (typeof value === "string" && CONTROL.test(value)) {
+            return jsonResponse({ error: "invalid_body", message: "control", field }, 400);
+          }
+        }
+        api.state.prefs = body as unknown as ApplicationPreferences;
+        return jsonResponse({ ...body, configured: true });
+      });
+      await renderReady();
+
+      setText("howDidYouHearAboutUs-input", "A friend\ntold me");
+      setText("city-input", "Portland,\tOR");
+      clickSave();
+
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/dashboard");
+      });
+      const [init] = api.calls("PUT", PREFS_URL);
+      const sent = JSON.parse(init.body as string) as ApplicationPreferences;
+      expect(sent.howDidYouHearAboutUs).toBe("A friend told me");
+      expect(sent.city).toBe("Portland, OR");
     });
   });
 });

@@ -122,14 +122,36 @@ const RATING_VALUES = Array.from({ length: SKILL_RATING_MAX - SKILL_RATING_MIN +
   String(SKILL_RATING_MIN + index),
 );
 
+/** While the delete confirmation is open or the DELETE is in flight, Save is unavailable. */
+function deleteBlocksSave(state: DeleteState): boolean {
+  return state === "confirming" || state === "deleting";
+}
+
 const GENERIC_RETRY = "Something went wrong. Mind trying again?";
 
-/** What to say about one failed save, naming the rejected field when the API said which. */
-function failureDetail(failure: ApiFailure, labels: Record<string, string>): string {
-  if (failure.status === 400 && failure.field !== undefined && failure.field in labels) {
-    return `It didn't accept "${labels[failure.field]}". Please check that answer and try again.`;
+/**
+ * The label of the field a 400 named, or null. Object.hasOwn, not `in`, so
+ * a field such as "constructor" never matches an inherited Object key.
+ */
+function rejectedFieldLabel(failure: ApiFailure, labels: Record<string, string>): string | null {
+  if (
+    failure.status === 400 &&
+    failure.field !== undefined &&
+    Object.hasOwn(labels, failure.field)
+  ) {
+    return labels[failure.field];
   }
-  return GENERIC_RETRY;
+  return null;
+}
+
+/** What to say about failed saves, naming every rejected field the API identified. */
+function failureDetail(...failures: [ApiFailure, Record<string, string>][]): string {
+  const named = failures
+    .map(([failure, labels]) => rejectedFieldLabel(failure, labels))
+    .filter((label): label is string => label !== null);
+  if (named.length === 0) return GENERIC_RETRY;
+  const quoted = named.map((label) => `"${label}"`).join(" or ");
+  return `It didn't accept ${quoted}. Please check ${named.length === 1 ? "that answer" : "those answers"} and try again.`;
 }
 
 /**
@@ -240,7 +262,12 @@ export default function ApplicationPreferencesPage() {
   }
 
   async function handleSave() {
-    if (form === null) return;
+    // Save and delete-disclosures must never be in flight together: their
+    // PUT and DELETE race on the server, and a DELETE that lands after the
+    // PUT would leave the page claiming one outcome while the server holds
+    // the other (f92db7c fable review). The buttons are disabled to match;
+    // this guard is the backstop.
+    if (form === null || saveState === "saving" || deleteBlocksSave(deleteState)) return;
 
     const parsed = fromForm(form);
     if (!parsed.ok) {
@@ -282,19 +309,22 @@ export default function ApplicationPreferencesPage() {
       setSaveState("error");
       if (!prefsResult.ok && discResult !== null && !discResult.ok) {
         setSaveMessage(
-          `Nothing was saved -- neither your application preferences nor your voluntary disclosures. ${GENERIC_RETRY}`,
+          `Nothing was saved -- neither your application preferences nor your voluntary disclosures. ${failureDetail(
+            [prefsResult, FIELD_LABELS],
+            [discResult, DISCLOSURE_FIELD_LABELS],
+          )}`,
         );
       } else if (!prefsResult.ok && discResult?.ok) {
         setSaveMessage(
-          `Your voluntary disclosures were saved, but your other application preferences were NOT. ${failureDetail(prefsResult, FIELD_LABELS)}`,
+          `Your voluntary disclosures were saved, but your other application preferences were NOT. ${failureDetail([prefsResult, FIELD_LABELS])}`,
         );
       } else if (!prefsResult.ok) {
         setSaveMessage(
-          `Your application preferences were not saved. ${failureDetail(prefsResult, FIELD_LABELS)}`,
+          `Your application preferences were not saved. ${failureDetail([prefsResult, FIELD_LABELS])}`,
         );
       } else if (discResult !== null && !discResult.ok) {
         setSaveMessage(
-          `Your application preferences were saved, but your voluntary disclosures were NOT. ${failureDetail(discResult, DISCLOSURE_FIELD_LABELS)}`,
+          `Your application preferences were saved, but your voluntary disclosures were NOT. ${failureDetail([discResult, DISCLOSURE_FIELD_LABELS])}`,
         );
       }
     } catch {
@@ -304,6 +334,7 @@ export default function ApplicationPreferencesPage() {
   }
 
   async function handleDeleteDisclosures() {
+    if (saveState === "saving" || deleteState === "deleting") return; // see handleSave
     setDeleteState("deleting");
     const result = await deleteVoluntaryDisclosures();
     if (!result.ok) {
@@ -343,7 +374,12 @@ export default function ApplicationPreferencesPage() {
     );
   }
 
-  const busy = saveState === "saving" || deleteState === "deleting";
+  const saving = saveState === "saving";
+  // Opening the delete confirmation (not just sending the DELETE) pauses
+  // Save, and a save in flight disables the confirmation -- so a save and a
+  // delete can never both be in flight from this page.
+  const saveDisabled = saving || deleteBlocksSave(deleteState);
+  const busy = saving || deleteState === "deleting";
 
   const textInput = (
     key: TextField,
@@ -561,13 +597,15 @@ export default function ApplicationPreferencesPage() {
               >
                 <p>
                   This permanently deletes your saved answers to these five questions, right now.
-                  Your other application preferences are not affected.
+                  Your other application preferences are not affected. Saving is paused until you
+                  delete or cancel.
                 </p>
                 <div className="flex gap-2">
                   <Button
                     type="button"
                     size="sm"
                     data-testid="delete-disclosures-confirm-button"
+                    disabled={saving}
                     onClick={handleDeleteDisclosures}
                   >
                     Yes, delete them
@@ -747,7 +785,7 @@ export default function ApplicationPreferencesPage() {
             <Button
               data-testid="save-application-preferences-button"
               onClick={handleSave}
-              disabled={busy}
+              disabled={saveDisabled}
             >
               {saveState === "saving" ? "Saving..." : "Save application preferences"}
             </Button>

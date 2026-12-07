@@ -8,6 +8,7 @@ import {
   hasAnyDisclosure,
   isSafeHttpUrl,
   newSkillRow,
+  normalizeText,
   toForm,
 } from "./applicationPreferencesForm.ts";
 
@@ -118,6 +119,35 @@ describe("fromForm normalising and validation", () => {
     if (!result.ok) throw new Error("expected ok");
     expect(result.value.firstName).toBe("Nicole");
     expect(result.value.city).toBeNull();
+  });
+
+  it("turns newlines, tabs and other control characters into single spaces (the API 400s any of them)", () => {
+    const result = fromForm(
+      withForm({
+        howDidYouHearAboutUs: "A friend\ntold me\r\n\r\n  about it\n",
+        city: "Portland,\tOR",
+        firstName: "\tNicole\u0007",
+        aiToolsUsed: ["Claude\tCode", "\n"],
+        skills: [newSkillRow("Type\nScript", "8")],
+      }),
+    );
+    if (!result.ok) throw new Error("expected ok");
+    expect(result.value.howDidYouHearAboutUs).toBe("A friend told me about it");
+    expect(result.value.city).toBe("Portland, OR");
+    expect(result.value.firstName).toBe("Nicole");
+    expect(result.value.aiToolsUsed).toEqual(["Claude Code"]);
+    expect(result.value.skillRatings).toEqual({ "Type Script": 8 });
+    // Nothing the API's CONTROL_CHARACTER_PATTERN would reject survives.
+    // (JSON escapes most control characters as \n, \t, \u00XX; DEL is left raw.)
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: the API's own pattern.
+    expect(JSON.stringify(result.value)).not.toMatch(/[\u0000-\u001f\u007f]|\\[nrtbf]|\\u00[01]/);
+  });
+
+  it("normalizeText collapses control-character runs and surrounding whitespace, and trims", () => {
+    expect(normalizeText("a \n\t b")).toBe("a b");
+    expect(normalizeText("a\u007fb")).toBe("a b");
+    expect(normalizeText("\n\n")).toBe("");
+    expect(normalizeText("  plain  text ")).toBe("plain  text");
   });
 
   it("accepts '$100,000' and '40%' as whole numbers", () => {

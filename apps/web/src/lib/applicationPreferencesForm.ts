@@ -183,12 +183,27 @@ function parseInteger(raw: string, field: IntegerField): number | null | string 
   return value;
 }
 
+/**
+ * Any run of control characters (newline, carriage return, tab, ...),
+ * together with the whitespace around it, becomes one space; then the
+ * result is trimmed. The API rejects every text field containing a control
+ * character (CONTROL_CHARACTER_PATTERN, /[\u0000-\u001f\u007f]/) with a
+ * 400, but people naturally press Enter in the "How did you hear about
+ * us?" textarea and paste tabs or line breaks into any field -- and the
+ * error the user would then see does not say a line break was the
+ * problem. So these never reach the API (f92db7c fable review).
+ */
+export function normalizeText(value: string): string {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point.
+  return value.replace(/\s*[\u0000-\u001f\u007f]+\s*/g, " ").trim();
+}
+
 /** Form state -> the complete PUT body, or the first problem found. */
 export function fromForm(form: ApplicationPreferencesForm): FromFormResult {
   const text = {} as Record<TextField, string | null>;
   for (const key of TEXT_FIELDS) {
-    const trimmed = form[key].trim();
-    text[key] = trimmed === "" ? null : trimmed;
+    const normalized = normalizeText(form[key]);
+    text[key] = normalized === "" ? null : normalized;
   }
   for (const key of ["linkedinUrl", "githubUrl"] as const) {
     const value = text[key];
@@ -212,7 +227,7 @@ export function fromForm(form: ApplicationPreferencesForm): FromFormResult {
   // result's prototype (belt and braces with the "__proto__" check below).
   const ratings = new Map<string, number>();
   for (const row of form.skills) {
-    const name = row.name.trim();
+    const name = normalizeText(row.name);
     if (name === "" && row.rating === "") continue; // an untouched blank row
     if (name === "") {
       return { ok: false, field: "skillRatings", message: "Each rated skill needs a name." };
@@ -274,7 +289,9 @@ export function fromForm(form: ApplicationPreferencesForm): FromFormResult {
       backgroundCheckConsent: form.backgroundCheckConsent,
       yearsOfExperience: integers.yearsOfExperience,
       skillRatings,
-      aiToolsUsed: [...form.aiToolsUsed],
+      // Normalized like every other text; an entry left empty is dropped
+      // (the API rejects empty entries; it de-duplicates on its own).
+      aiToolsUsed: form.aiToolsUsed.map(normalizeText).filter((tool) => tool !== ""),
       howDidYouHearAboutUs: text.howDidYouHearAboutUs,
       resumeUploadConsent: form.resumeUploadConsent,
       submissionMode: form.submissionMode,
