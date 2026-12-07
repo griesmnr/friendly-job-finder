@@ -1,12 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  deleteVoluntaryDisclosures,
   disconnectGmail,
+  getApplicationPreferences,
   getPreferences,
   getSession,
   getSuggestedTitles,
+  getVoluntaryDisclosures,
   googleSignInUrl,
   listApplications,
   savePreferences,
+  saveVoluntaryDisclosures,
 } from "./api.ts";
 
 describe("googleSignInUrl", () => {
@@ -320,5 +324,91 @@ describe("getSuggestedTitles", () => {
   ])("rejects a malformed 200 body (%s) rather than trusting it", async (_label, response) => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
     expect(await getSuggestedTitles()).toEqual({ ok: false, status: 0 });
+  });
+});
+
+describe("application preferences calls (ticket f92db7c)", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function json(body: unknown, status = 200): Response {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  }
+
+  it("GETs /application-preferences and /application-preferences/voluntary-disclosures", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(() => Promise.resolve(json({ race: null }))),
+    );
+
+    await getApplicationPreferences();
+    await getVoluntaryDisclosures();
+
+    const urls = vi.mocked(fetch).mock.calls.map(([url]) => url);
+    expect(urls).toEqual([
+      "/api/application-preferences",
+      "/api/application-preferences/voluntary-disclosures",
+    ]);
+  });
+
+  it("PUTs disclosures as JSON and surfaces the API's `field` on a 400", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValue(
+          json(
+            { error: "invalid_body", message: "gender must be one of...", field: "gender" },
+            400,
+          ),
+        ),
+    );
+    const input = {
+      race: null,
+      gender: "female" as const,
+      veteranStatus: null,
+      disabilityStatus: null,
+      pronouns: null,
+    };
+
+    expect(await saveVoluntaryDisclosures(input)).toEqual({
+      ok: false,
+      status: 400,
+      field: "gender",
+    });
+    const [url, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/application-preferences/voluntary-disclosures");
+    expect(init.method).toBe("PUT");
+    expect(new Headers(init.headers).get("content-type")).toBe("application/json");
+    expect(JSON.parse(init.body as string)).toEqual(input);
+  });
+
+  it("reports a 400 with an unreadable body as a plain 400", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("nope", { status: 400 })));
+    expect(await getApplicationPreferences()).toEqual({ ok: false, status: 400 });
+  });
+
+  it("DELETE sends no Content-Type header and no body (Fastify 400s an empty JSON body)", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 204 })));
+
+    expect(await deleteVoluntaryDisclosures()).toEqual({ ok: true });
+
+    const [url, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/application-preferences/voluntary-disclosures");
+    expect(init.method).toBe("DELETE");
+    expect(init.body).toBeUndefined();
+    expect(new Headers(init.headers).has("content-type")).toBe(false);
+  });
+
+  it("DELETE reports failures, including fetch rejecting, without throwing", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 500 })));
+    expect(await deleteVoluntaryDisclosures()).toEqual({ ok: false, status: 500 });
+
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+    expect(await deleteVoluntaryDisclosures()).toEqual({ ok: false, status: 0 });
   });
 });

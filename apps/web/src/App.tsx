@@ -2,6 +2,7 @@ import { useEffect } from "react";
 
 import { usePathname } from "@/lib/router";
 import { applyDarkTheme } from "@/lib/theme";
+import ApplicationPreferencesPage from "@/pages/ApplicationPreferencesPage";
 import DashboardPage from "@/pages/DashboardPage";
 import PreferencesPage from "@/pages/PreferencesPage";
 import SettingsPage from "@/pages/SettingsPage";
@@ -90,6 +91,15 @@ export default function App() {
 
   if (pathname === "/preferences") {
     return <PreferencesPage />;
+  }
+
+  // Ticket f92db7c. Routed but deliberately not linked from the dashboard
+  // header yet: epic c02e645 bundles the "Preferences" -> "Search
+  // preferences" rename (child 3) and the dashboard nudge that links here
+  // (child 4) into their own tickets, so two look-alike "preferences" links
+  // never sit side by side.
+  if (pathname === "/application-preferences") {
+    return <ApplicationPreferencesPage />;
   }
 
   if (pathname === "/settings") {

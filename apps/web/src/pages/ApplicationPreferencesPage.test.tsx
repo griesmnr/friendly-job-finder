@@ -1,0 +1,819 @@
+import type {
+  ApplicationPreferences,
+  ApplicationPreferencesResponse,
+  VoluntaryDisclosures,
+} from "@friendly-job-finder/shared";
+import {
+  DISABILITY_STATUS_OPTIONS,
+  GENDER_OPTIONS,
+  PRONOUN_OPTIONS,
+  RACE_OPTIONS,
+  VETERAN_STATUS_OPTIONS,
+} from "@friendly-job-finder/shared";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import ApplicationPreferencesPage from "./ApplicationPreferencesPage.tsx";
+
+const PREFS_URL = "/api/application-preferences";
+const DISCLOSURES_URL = "/api/application-preferences/voluntary-disclosures";
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+/** The API's own defaults for a user who has never saved (routes.ts DEFAULT_APPLICATION_PREFERENCES). */
+const DEFAULTS: ApplicationPreferences = {
+  firstName: null,
+  middleName: null,
+  lastName: null,
+  email: null,
+  phone: null,
+  city: null,
+  linkedinUrl: null,
+  githubUrl: null,
+  authorizedToWorkInUs: null,
+  requiresSponsorship: null,
+  usCitizen: null,
+  canStartImmediately: null,
+  currentLocation: null,
+  targetLocation: null,
+  willingToRelocate: null,
+  officeDaysOk: null,
+  maxTravelPercent: null,
+  acceptsPostedSalaryMidpoint: null,
+  minAnnualSalaryUsd: null,
+  optInNewsletters: false,
+  optInJobAlerts: false,
+  optInSms: false,
+  optInWhatsapp: false,
+  hasOutsideBusiness: null,
+  hasNonCompete: null,
+  hasGovernmentTiesOrConflicts: null,
+  backgroundCheckConsent: false,
+  yearsOfExperience: null,
+  skillRatings: {},
+  aiToolsUsed: [],
+  howDidYouHearAboutUs: null,
+  resumeUploadConsent: false,
+  submissionMode: "prep_only",
+};
+
+/** Every field answered, with values different from DEFAULTS. */
+const FULL: ApplicationPreferences = {
+  firstName: "Nicole",
+  middleName: "Q",
+  lastName: "Example",
+  email: "nicole@example.com",
+  phone: "555-0100",
+  city: "Portland, OR",
+  linkedinUrl: "https://www.linkedin.com/in/example",
+  githubUrl: "https://github.com/example",
+  authorizedToWorkInUs: true,
+  requiresSponsorship: false,
+  usCitizen: true,
+  canStartImmediately: true,
+  currentLocation: "Portland, OR",
+  targetLocation: "Seattle, WA",
+  willingToRelocate: false,
+  officeDaysOk: true,
+  maxTravelPercent: 40,
+  acceptsPostedSalaryMidpoint: true,
+  minAnnualSalaryUsd: 100000,
+  optInNewsletters: true,
+  optInJobAlerts: true,
+  optInSms: true,
+  optInWhatsapp: true,
+  hasOutsideBusiness: false,
+  hasNonCompete: false,
+  hasGovernmentTiesOrConflicts: false,
+  backgroundCheckConsent: true,
+  yearsOfExperience: 12,
+  skillRatings: { Python: 7 },
+  aiToolsUsed: ["Claude"],
+  howDidYouHearAboutUs: "A friend",
+  resumeUploadConsent: true,
+  submissionMode: "submit_on_behalf",
+};
+
+const NO_DISCLOSURES: VoluntaryDisclosures = {
+  race: null,
+  gender: null,
+  veteranStatus: null,
+  disabilityStatus: null,
+  pronouns: null,
+};
+
+type Handler = (init: RequestInit | undefined) => Response | Promise<Response>;
+
+/**
+ * A faithful stand-in for the five application-preferences routes, keyed
+ * by method + URL. By default it behaves like the real API: GETs answer
+ * the stored state, PUTs store and echo the body (with `configured: true`
+ * for the main resource), DELETE clears the disclosures and answers 204.
+ * Individual routes can be overridden to fail.
+ */
+function stubApi(
+  options: {
+    prefs?: ApplicationPreferences;
+    configured?: boolean;
+    disclosures?: VoluntaryDisclosures;
+    overrides?: Partial<Record<string, Handler>>;
+  } = {},
+) {
+  const state = {
+    prefs: options.prefs ?? DEFAULTS,
+    configured: options.configured ?? false,
+    disclosures: options.disclosures ?? NO_DISCLOSURES,
+  };
+  const routes: Record<string, Handler> = {
+    [`GET ${PREFS_URL}`]: () => jsonResponse({ ...state.prefs, configured: state.configured }),
+    [`PUT ${PREFS_URL}`]: (init) => {
+      state.prefs = JSON.parse(init?.body as string);
+      state.configured = true;
+      return jsonResponse({ ...state.prefs, configured: true });
+    },
+    [`GET ${DISCLOSURES_URL}`]: () => jsonResponse(state.disclosures),
+    [`PUT ${DISCLOSURES_URL}`]: (init) => {
+      state.disclosures = JSON.parse(init?.body as string);
+      return jsonResponse(state.disclosures);
+    },
+    [`DELETE ${DISCLOSURES_URL}`]: () => {
+      state.disclosures = NO_DISCLOSURES;
+      return new Response(null, { status: 204 });
+    },
+    ...options.overrides,
+  };
+  const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+    const handler = routes[`${init?.method ?? "GET"} ${url}`];
+    if (handler === undefined) throw new Error(`unexpected ${init?.method ?? "GET"} ${url}`);
+    return handler(init);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  return {
+    state,
+    fetchMock,
+    /** The calls made with the given method to the given URL, in order. */
+    calls(method: string, url: string): RequestInit[] {
+      return fetchMock.mock.calls
+        .filter(([u, init]) => u === url && (init?.method ?? "GET") === method)
+        .map(([, init]) => init as RequestInit);
+    },
+    /** Replace one route's behaviour mid-test. */
+    override(key: string, handler: Handler) {
+      routes[key] = handler;
+    },
+  };
+}
+
+async function renderReady() {
+  render(<ApplicationPreferencesPage />);
+  await waitFor(() => {
+    expect(screen.getByTestId("save-application-preferences-button")).toBeInTheDocument();
+  });
+}
+
+function clickSave() {
+  fireEvent.click(screen.getByTestId("save-application-preferences-button"));
+}
+
+function setText(testId: string, value: string) {
+  fireEvent.change(screen.getByTestId(testId), { target: { value } });
+}
+
+function status(): HTMLElement {
+  return screen.getByTestId("save-application-preferences-status");
+}
+
+const DISCLOSURE_GROUPS = [
+  ["race", RACE_OPTIONS],
+  ["gender", GENDER_OPTIONS],
+  ["veteranStatus", VETERAN_STATUS_OPTIONS],
+  ["disabilityStatus", DISABILITY_STATUS_OPTIONS],
+  ["pronouns", PRONOUN_OPTIONS],
+] as const;
+
+describe("ApplicationPreferencesPage", () => {
+  beforeEach(() => {
+    window.history.pushState({}, "", "/application-preferences");
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    window.history.pushState({}, "", "/");
+  });
+
+  describe("loading", () => {
+    it.each([PREFS_URL, DISCLOSURES_URL])(
+      "redirects to the splash page (replace) when %s answers 401",
+      async (url) => {
+        stubApi({
+          overrides: {
+            [`GET ${url}`]: () => jsonResponse({ error: "unauthenticated" }, 401),
+          },
+        });
+        const replaceSpy = vi.spyOn(window.history, "replaceState");
+        const pushSpy = vi.spyOn(window.history, "pushState");
+
+        render(<ApplicationPreferencesPage />);
+
+        await waitFor(() => {
+          expect(window.location.pathname).toBe("/");
+        });
+        expect(replaceSpy).toHaveBeenCalled();
+        expect(pushSpy).not.toHaveBeenCalled();
+        expect(screen.queryByTestId("save-application-preferences-button")).not.toBeInTheDocument();
+        replaceSpy.mockRestore();
+        pushSpy.mockRestore();
+      },
+    );
+
+    it("shows an error, not a blank form, when only the disclosures GET fails", async () => {
+      stubApi({
+        overrides: { [`GET ${DISCLOSURES_URL}`]: () => new Response(null, { status: 500 }) },
+      });
+
+      render(<ApplicationPreferencesPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-preferences-error")).toBeInTheDocument();
+      });
+      expect(screen.queryByTestId("race-group")).not.toBeInTheDocument();
+    });
+
+    it("has a 'Back to dashboard' link like PreferencesPage", async () => {
+      stubApi();
+      await renderReady();
+      expect(screen.getByTestId("back-to-dashboard-link")).toHaveAttribute("href", "/");
+    });
+
+    it("renders every saved field from the API", async () => {
+      stubApi({
+        prefs: FULL,
+        configured: true,
+        disclosures: { ...NO_DISCLOSURES, gender: "female", pronouns: "decline_to_answer" },
+      });
+      await renderReady();
+
+      expect(screen.getByTestId("firstName-input")).toHaveValue("Nicole");
+      expect(screen.getByTestId("middleName-input")).toHaveValue("Q");
+      expect(screen.getByTestId("lastName-input")).toHaveValue("Example");
+      expect(screen.getByTestId("email-input")).toHaveValue("nicole@example.com");
+      expect(screen.getByTestId("phone-input")).toHaveValue("555-0100");
+      expect(screen.getByTestId("city-input")).toHaveValue("Portland, OR");
+      expect(screen.getByTestId("linkedinUrl-input")).toHaveValue(FULL.linkedinUrl);
+      expect(screen.getByTestId("githubUrl-input")).toHaveValue(FULL.githubUrl);
+      expect(screen.getByTestId("authorizedToWorkInUs-option-yes")).toBeChecked();
+      expect(screen.getByTestId("requiresSponsorship-option-no")).toBeChecked();
+      expect(screen.getByTestId("currentLocation-input")).toHaveValue("Portland, OR");
+      expect(screen.getByTestId("targetLocation-input")).toHaveValue("Seattle, WA");
+      expect(screen.getByTestId("maxTravelPercent-input")).toHaveValue("40");
+      expect(screen.getByTestId("minAnnualSalaryUsd-input")).toHaveValue("100000");
+      expect(screen.getByTestId("optInSms-checkbox")).toBeChecked();
+      expect(screen.getByTestId("backgroundCheckConsent-checkbox")).toBeChecked();
+      expect(screen.getByTestId("yearsOfExperience-input")).toHaveValue("12");
+      expect(screen.getByTestId("skill-name-0")).toHaveValue("Python");
+      expect(screen.getByTestId("skill-rating-0")).toHaveValue("7");
+      expect(screen.getByText("Claude")).toBeInTheDocument();
+      expect(screen.getByTestId("howDidYouHearAboutUs-input")).toHaveValue("A friend");
+      expect(screen.getByTestId("resumeUploadConsent-checkbox")).toBeChecked();
+      expect(screen.getByTestId("submissionMode-option-submit_on_behalf")).toBeChecked();
+      expect(screen.getByTestId("gender-option-female")).toBeChecked();
+      expect(screen.getByTestId("pronouns-option-decline_to_answer")).toBeChecked();
+    });
+  });
+
+  describe("round trip: every stored field is editable and saves", () => {
+    it("fills every field from the API defaults and PUTs exactly the expected body", async () => {
+      const api = stubApi();
+      await renderReady();
+
+      // Basics
+      setText("firstName-input", "Nicole");
+      setText("middleName-input", "Q");
+      setText("lastName-input", "Example");
+      setText("email-input", "nicole@example.com");
+      setText("phone-input", "555-0100");
+      setText("city-input", "Portland, OR");
+      setText("linkedinUrl-input", "https://www.linkedin.com/in/example");
+      setText("githubUrl-input", "https://github.com/example");
+      // Eligibility
+      fireEvent.click(screen.getByTestId("authorizedToWorkInUs-option-yes"));
+      fireEvent.click(screen.getByTestId("requiresSponsorship-option-no"));
+      fireEvent.click(screen.getByTestId("usCitizen-option-yes"));
+      fireEvent.click(screen.getByTestId("canStartImmediately-option-yes"));
+      // Location
+      setText("currentLocation-input", "Portland, OR");
+      setText("targetLocation-input", "Seattle, WA");
+      fireEvent.click(screen.getByTestId("willingToRelocate-option-no"));
+      fireEvent.click(screen.getByTestId("officeDaysOk-option-yes"));
+      setText("maxTravelPercent-input", "40");
+      // Pay
+      fireEvent.click(screen.getByTestId("acceptsPostedSalaryMidpoint-option-yes"));
+      setText("minAnnualSalaryUsd-input", "$100,000");
+      // Opt-ins
+      for (const key of ["optInNewsletters", "optInJobAlerts", "optInSms", "optInWhatsapp"]) {
+        fireEvent.click(screen.getByTestId(`${key}-checkbox`));
+      }
+      // Background
+      fireEvent.click(screen.getByTestId("hasOutsideBusiness-option-no"));
+      fireEvent.click(screen.getByTestId("hasNonCompete-option-no"));
+      fireEvent.click(screen.getByTestId("hasGovernmentTiesOrConflicts-option-no"));
+      fireEvent.click(screen.getByTestId("backgroundCheckConsent-checkbox"));
+      // Experience
+      setText("yearsOfExperience-input", "12");
+      fireEvent.click(screen.getByTestId("add-skill-button"));
+      setText("skill-name-0", "Python");
+      fireEvent.change(screen.getByTestId("skill-rating-0"), { target: { value: "7" } });
+      const toolInput = screen.getByTestId("ai-tool-chip-input");
+      fireEvent.change(toolInput, { target: { value: "Claude" } });
+      fireEvent.keyDown(toolInput, { key: "Enter" });
+      // Misc
+      setText("howDidYouHearAboutUs-input", "A friend");
+      fireEvent.click(screen.getByTestId("resumeUploadConsent-checkbox"));
+      // Submission mode
+      fireEvent.click(screen.getByTestId("submissionMode-option-submit_on_behalf"));
+
+      clickSave();
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/dashboard");
+      });
+
+      const [put] = api.calls("PUT", PREFS_URL);
+      expect(new Headers(put.headers).get("content-type")).toBe("application/json");
+      expect(JSON.parse(put.body as string)).toEqual(FULL);
+      // Disclosures were never touched, so no disclosures row is written.
+      expect(api.calls("PUT", DISCLOSURES_URL)).toHaveLength(0);
+    });
+
+    it("saves loaded values back unchanged, and clears answers back to null", async () => {
+      const api = stubApi({ prefs: FULL, configured: true });
+      await renderReady();
+
+      // Clear a text field, a yes/no answer and a number back to "not answered".
+      setText("middleName-input", "   ");
+      fireEvent.click(screen.getByTestId("usCitizen-clear"));
+      setText("maxTravelPercent-input", "");
+      fireEvent.click(screen.getByTestId("skill-remove-0"));
+
+      clickSave();
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/dashboard");
+      });
+
+      expect(JSON.parse(api.calls("PUT", PREFS_URL)[0].body as string)).toEqual({
+        ...FULL,
+        middleName: null,
+        usCitizen: null,
+        maxTravelPercent: null,
+        skillRatings: {},
+      });
+    });
+
+    it("edits an existing Python rating and adds a second skill", async () => {
+      const api = stubApi({ prefs: FULL, configured: true });
+      await renderReady();
+
+      fireEvent.change(screen.getByTestId("skill-rating-0"), { target: { value: "8" } });
+      fireEvent.click(screen.getByTestId("add-skill-button"));
+      setText("skill-name-1", "TypeScript");
+      fireEvent.change(screen.getByTestId("skill-rating-1"), { target: { value: "9" } });
+
+      clickSave();
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/dashboard");
+      });
+      expect(JSON.parse(api.calls("PUT", PREFS_URL)[0].body as string).skillRatings).toEqual({
+        Python: 8,
+        TypeScript: 9,
+      });
+    });
+
+    it("tells the user to list only skills they've actually used", async () => {
+      stubApi();
+      await renderReady();
+      expect(screen.getByTestId("skills-honesty-note")).toHaveTextContent(/actually used/i);
+    });
+
+    it("describes resume-upload consent as covering resumes already uploaded", async () => {
+      stubApi();
+      await renderReady();
+      expect(screen.getByTestId("resumeUploadConsent-checkbox")).not.toBeChecked();
+      expect(screen.getByTestId("resume-consent-scope")).toHaveTextContent(/already uploaded/i);
+    });
+
+    it("offers exactly the two submission modes, as radios", async () => {
+      stubApi();
+      await renderReady();
+      const radios = within(screen.getByTestId("submissionMode-group")).getAllByRole("radio");
+      expect(radios.map((radio) => (radio as HTMLInputElement).value)).toEqual([
+        "prep_only",
+        "submit_on_behalf",
+      ]);
+      // The API's own default for an unsaved user.
+      expect(screen.getByTestId("submissionMode-option-prep_only")).toBeChecked();
+    });
+  });
+
+  describe("voluntary disclosures", () => {
+    it.each(DISCLOSURE_GROUPS)(
+      "%s is a real radio group with every option and nothing pre-selected",
+      async (name, values) => {
+        stubApi();
+        await renderReady();
+
+        const group = screen.getByTestId(`${name}-group`);
+        const radios = within(group).getAllByRole("radio") as HTMLInputElement[];
+        expect(radios.map((radio) => radio.value)).toEqual([...values]);
+        for (const radio of radios) {
+          expect(radio).not.toBeChecked();
+          expect(radio).toBeEnabled();
+          expect(radio.name).toBe(name);
+        }
+        // No checkbox standing in for the question.
+        expect(within(group).queryAllByRole("checkbox")).toHaveLength(0);
+        // "Decline" is an ordinary option among the others, not the first/default.
+        expect(radios.length).toBeGreaterThan(2);
+        expect(within(group).queryByTestId(`${name}-clear`)).not.toBeInTheDocument();
+      },
+    );
+
+    it("lets every option, including non-decline answers, be chosen and saved", async () => {
+      const api = stubApi();
+      await renderReady();
+
+      fireEvent.click(screen.getByTestId("race-option-asian"));
+      fireEvent.click(screen.getByTestId("gender-option-non_binary"));
+      fireEvent.click(screen.getByTestId("veteranStatus-option-protected_veteran"));
+      fireEvent.click(screen.getByTestId("disabilityStatus-option-decline_to_answer"));
+      fireEvent.click(screen.getByTestId("pronouns-option-they_them"));
+      // Change of mind within a group: single choice, last one wins.
+      fireEvent.click(screen.getByTestId("race-option-white"));
+      expect(screen.getByTestId("race-option-asian")).not.toBeChecked();
+
+      clickSave();
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/dashboard");
+      });
+
+      const [put] = api.calls("PUT", DISCLOSURES_URL);
+      expect(JSON.parse(put.body as string)).toEqual({
+        race: "white",
+        gender: "non_binary",
+        veteranStatus: "protected_veteran",
+        disabilityStatus: "decline_to_answer",
+        pronouns: "they_them",
+      });
+      // Disclosures never ride along on the main PUT (the API would reject them).
+      const mainBody = JSON.parse(api.calls("PUT", PREFS_URL)[0].body as string);
+      expect(mainBody).not.toHaveProperty("race");
+      expect(mainBody).not.toHaveProperty("gender");
+    });
+
+    it("'Clear answer' returns a question to unanswered (null), distinct from declining", async () => {
+      const api = stubApi({
+        disclosures: { ...NO_DISCLOSURES, gender: "decline_to_answer", race: "asian" },
+      });
+      await renderReady();
+
+      fireEvent.click(screen.getByTestId("gender-clear"));
+      for (const value of GENDER_OPTIONS) {
+        expect(screen.getByTestId(`gender-option-${value}`)).not.toBeChecked();
+      }
+
+      clickSave();
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/dashboard");
+      });
+      expect(JSON.parse(api.calls("PUT", DISCLOSURES_URL)[0].body as string)).toEqual({
+        ...NO_DISCLOSURES,
+        race: "asian",
+      });
+    });
+
+    it("does not PUT disclosures when they are unchanged from what was loaded", async () => {
+      const api = stubApi({ disclosures: { ...NO_DISCLOSURES, race: "asian" } });
+      await renderReady();
+
+      // Touch and revert: no net change.
+      fireEvent.click(screen.getByTestId("race-option-white"));
+      fireEvent.click(screen.getByTestId("race-option-asian"));
+
+      clickSave();
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/dashboard");
+      });
+      expect(api.calls("PUT", DISCLOSURES_URL)).toHaveLength(0);
+      expect(api.calls("PUT", PREFS_URL)).toHaveLength(1);
+    });
+
+    describe("deleting them", () => {
+      it("is not offered when nothing is saved", async () => {
+        stubApi();
+        await renderReady();
+        expect(screen.queryByTestId("delete-disclosures-button")).not.toBeInTheDocument();
+      });
+
+      it("asks first, then DELETEs with no Content-Type header and no body, and clears the answers", async () => {
+        const api = stubApi({ disclosures: { ...NO_DISCLOSURES, race: "asian" } });
+        await renderReady();
+
+        fireEvent.click(screen.getByTestId("delete-disclosures-button"));
+        expect(api.calls("DELETE", DISCLOSURES_URL)).toHaveLength(0);
+        expect(screen.getByTestId("delete-disclosures-confirm")).toHaveTextContent(
+          /other application preferences are not affected/i,
+        );
+
+        fireEvent.click(screen.getByTestId("delete-disclosures-confirm-button"));
+        await waitFor(() => {
+          expect(screen.getByTestId("delete-disclosures-status")).toHaveTextContent(/deleted/i);
+        });
+
+        const [init] = api.calls("DELETE", DISCLOSURES_URL);
+        expect(init.body).toBeUndefined();
+        expect(new Headers(init.headers).has("content-type")).toBe(false);
+        expect(screen.getByTestId("race-option-asian")).not.toBeChecked();
+        expect(screen.queryByTestId("delete-disclosures-button")).not.toBeInTheDocument();
+        // Deleting is not a save: no PUT of anything, no redirect.
+        expect(api.calls("PUT", PREFS_URL)).toHaveLength(0);
+        expect(window.location.pathname).toBe("/application-preferences");
+        expect(api.state.disclosures).toEqual(NO_DISCLOSURES);
+      });
+
+      it("can be cancelled", async () => {
+        const api = stubApi({ disclosures: { ...NO_DISCLOSURES, race: "asian" } });
+        await renderReady();
+
+        fireEvent.click(screen.getByTestId("delete-disclosures-button"));
+        fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+        expect(screen.queryByTestId("delete-disclosures-confirm")).not.toBeInTheDocument();
+        expect(api.calls("DELETE", DISCLOSURES_URL)).toHaveLength(0);
+        expect(screen.getByTestId("race-option-asian")).toBeChecked();
+      });
+
+      it("says so and keeps the answers when the DELETE fails", async () => {
+        stubApi({
+          disclosures: { ...NO_DISCLOSURES, race: "asian" },
+          overrides: { [`DELETE ${DISCLOSURES_URL}`]: () => new Response(null, { status: 500 }) },
+        });
+        await renderReady();
+
+        fireEvent.click(screen.getByTestId("delete-disclosures-button"));
+        fireEvent.click(screen.getByTestId("delete-disclosures-confirm-button"));
+
+        await waitFor(() => {
+          expect(screen.getByTestId("delete-disclosures-status")).toHaveTextContent(/NOT deleted/);
+        });
+        expect(screen.getByTestId("race-option-asian")).toBeChecked();
+      });
+    });
+  });
+
+  describe("LinkedIn/GitHub links (scheme checked before rendering)", () => {
+    it("renders an http(s) URL as a link that opens safely in a new tab", async () => {
+      stubApi({ prefs: FULL, configured: true });
+      await renderReady();
+
+      const link = screen.getByTestId("linkedinUrl-link");
+      expect(link).toHaveAttribute("href", FULL.linkedinUrl);
+      expect(link).toHaveAttribute("target", "_blank");
+      expect(link).toHaveAttribute("rel", "noopener noreferrer");
+      expect(screen.getByTestId("githubUrl-link")).toHaveAttribute("href", FULL.githubUrl);
+    });
+
+    it("never renders a stored javascript: URL as a link, even though the API returned it", async () => {
+      stubApi({
+        prefs: { ...FULL, linkedinUrl: "javascript:alert(1)", githubUrl: " JavaScript:alert(1)" },
+        configured: true,
+      });
+      await renderReady();
+
+      expect(screen.queryByTestId("linkedinUrl-link")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("githubUrl-link")).not.toBeInTheDocument();
+      expect(document.querySelector('a[href^="javascript"]')).toBeNull();
+      expect(document.querySelector('a[href*="alert"]')).toBeNull();
+    });
+
+    it("refuses to save a non-http(s) URL, without calling the API", async () => {
+      const api = stubApi();
+      await renderReady();
+
+      setText("linkedinUrl-input", "javascript:alert(1)");
+      expect(screen.queryByTestId("linkedinUrl-link")).not.toBeInTheDocument();
+      clickSave();
+
+      await waitFor(() => {
+        expect(status()).toHaveTextContent(/LinkedIn URL must be a full web address/);
+      });
+      expect(api.calls("PUT", PREFS_URL)).toHaveLength(0);
+      expect(window.location.pathname).toBe("/application-preferences");
+    });
+  });
+
+  describe("save: redirect on every success (ticket 95b350a's pattern)", () => {
+    it("redirects to the dashboard with replace, not push, after a first save", async () => {
+      stubApi();
+      await renderReady();
+      const replaceSpy = vi.spyOn(window.history, "replaceState");
+      const pushSpy = vi.spyOn(window.history, "pushState");
+
+      clickSave();
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/dashboard");
+      });
+      expect(replaceSpy).toHaveBeenCalled();
+      expect(pushSpy).not.toHaveBeenCalled();
+      replaceSpy.mockRestore();
+      pushSpy.mockRestore();
+    });
+
+    it("also redirects a returning (configured) user -- no first-save-only special case", async () => {
+      stubApi({ prefs: FULL, configured: true });
+      await renderReady();
+      const replaceSpy = vi.spyOn(window.history, "replaceState");
+
+      clickSave();
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/dashboard");
+      });
+      expect(replaceSpy).toHaveBeenCalled();
+      replaceSpy.mockRestore();
+    });
+  });
+
+  describe("save: no redirect, and an honest error, on failure", () => {
+    it.each([
+      ["a 500 server error", () => new Response(null, { status: 500 })],
+      [
+        "a 400 validation failure",
+        () => jsonResponse({ error: "invalid_body", message: "bad", field: "email" }, 400),
+      ],
+    ])("on %s from the main PUT", async (_label, make) => {
+      stubApi({ overrides: { [`PUT ${PREFS_URL}`]: make } });
+      await renderReady();
+
+      clickSave();
+      await waitFor(() => {
+        expect(status()).toHaveTextContent(/application preferences were not saved/i);
+      });
+      expect(window.location.pathname).toBe("/application-preferences");
+    });
+
+    it("names the field the API rejected", async () => {
+      stubApi({
+        overrides: {
+          [`PUT ${PREFS_URL}`]: () =>
+            jsonResponse({ error: "invalid_body", message: "bad", field: "email" }, 400),
+        },
+      });
+      await renderReady();
+
+      clickSave();
+      await waitFor(() => {
+        expect(status()).toHaveTextContent(/"Email"/);
+      });
+    });
+
+    it("on a network failure (fetch rejects)", async () => {
+      stubApi();
+      await renderReady();
+
+      vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+      clickSave();
+
+      await waitFor(() => {
+        expect(status()).toHaveTextContent(/something went wrong/i);
+      });
+      expect(window.location.pathname).toBe("/application-preferences");
+    });
+
+    it.each([PREFS_URL, DISCLOSURES_URL])(
+      "redirects to the splash page, NOT the dashboard, on a 401 from %s during save",
+      async (url) => {
+        stubApi({
+          overrides: {
+            [`PUT ${url}`]: () => jsonResponse({ error: "unauthenticated" }, 401),
+          },
+        });
+        await renderReady();
+        fireEvent.click(screen.getByTestId("gender-option-female"));
+
+        clickSave();
+        await waitFor(() => {
+          expect(window.location.pathname).toBe("/");
+        });
+      },
+    );
+
+    it("client-side validation errors block the save without any request", async () => {
+      const api = stubApi();
+      await renderReady();
+
+      setText("maxTravelPercent-input", "150");
+      clickSave();
+
+      await waitFor(() => {
+        expect(status()).toHaveTextContent(/Not saved\..*from 0 to 100/);
+      });
+      expect(api.calls("PUT", PREFS_URL)).toHaveLength(0);
+      expect(window.location.pathname).toBe("/application-preferences");
+    });
+
+    it("a skill with no rating blocks the save", async () => {
+      const api = stubApi();
+      await renderReady();
+
+      fireEvent.click(screen.getByTestId("add-skill-button"));
+      setText("skill-name-0", "Python");
+      clickSave();
+
+      await waitFor(() => {
+        expect(status()).toHaveTextContent(/Give "Python" a rating/);
+      });
+      expect(api.calls("PUT", PREFS_URL)).toHaveLength(0);
+    });
+  });
+
+  describe("save: partial failure across the two independent PUTs", () => {
+    it("main PUT succeeds, disclosures PUT fails: says exactly that, no redirect; retry finishes it", async () => {
+      const api = stubApi({
+        overrides: { [`PUT ${DISCLOSURES_URL}`]: () => new Response(null, { status: 500 }) },
+      });
+      await renderReady();
+      fireEvent.click(screen.getByTestId("gender-option-female"));
+
+      clickSave();
+      await waitFor(() => {
+        expect(status()).toHaveTextContent(
+          /application preferences were saved, but your voluntary disclosures were NOT/,
+        );
+      });
+      expect(window.location.pathname).toBe("/application-preferences");
+      expect(api.state.configured).toBe(true);
+
+      // The disclosures endpoint recovers; Save again sends them again.
+      api.override(`PUT ${DISCLOSURES_URL}`, (init) => {
+        api.state.disclosures = JSON.parse(init?.body as string);
+        return jsonResponse(api.state.disclosures);
+      });
+      clickSave();
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/dashboard");
+      });
+      expect(api.calls("PUT", DISCLOSURES_URL)).toHaveLength(2);
+      expect(api.state.disclosures.gender).toBe("female");
+    });
+
+    it("disclosures PUT succeeds, main PUT fails: says exactly that; a retry does not re-send the saved disclosures", async () => {
+      const api = stubApi({
+        overrides: {
+          [`PUT ${PREFS_URL}`]: () =>
+            jsonResponse({ error: "invalid_body", message: "bad", field: "phone" }, 400),
+        },
+      });
+      await renderReady();
+      fireEvent.click(screen.getByTestId("pronouns-option-she_her"));
+
+      clickSave();
+      await waitFor(() => {
+        expect(status()).toHaveTextContent(
+          /voluntary disclosures were saved, but your other application preferences were NOT/,
+        );
+      });
+      expect(status()).toHaveTextContent(/"Phone"/);
+      expect(window.location.pathname).toBe("/application-preferences");
+      expect(api.state.disclosures.pronouns).toBe("she_her");
+
+      api.override(`PUT ${PREFS_URL}`, (init) =>
+        jsonResponse({ ...JSON.parse(init?.body as string), configured: true }),
+      );
+      clickSave();
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/dashboard");
+      });
+      expect(api.calls("PUT", DISCLOSURES_URL)).toHaveLength(1);
+      expect(api.calls("PUT", PREFS_URL)).toHaveLength(2);
+    });
+
+    it("both fail: says nothing was saved", async () => {
+      stubApi({
+        overrides: {
+          [`PUT ${PREFS_URL}`]: () => new Response(null, { status: 500 }),
+          [`PUT ${DISCLOSURES_URL}`]: () => new Response(null, { status: 500 }),
+        },
+      });
+      await renderReady();
+      fireEvent.click(screen.getByTestId("gender-option-female"));
+
+      clickSave();
+      await waitFor(() => {
+        expect(status()).toHaveTextContent(/Nothing was saved/);
+      });
+      expect(window.location.pathname).toBe("/application-preferences");
+    });
+  });
+});

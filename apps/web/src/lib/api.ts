@@ -1,9 +1,12 @@
 import type {
+  ApplicationPreferences,
+  ApplicationPreferencesResponse,
   ApplicationStatusEventResponse,
   DataSourceId,
   ListApplicationsResponse,
   SearchPreferencesResponse,
   SuggestedTitlesResponse,
+  VoluntaryDisclosures,
 } from "@friendly-job-finder/shared";
 
 // apps/api is a separate origin in dev (see docker-compose.yml / vite.config.ts
@@ -399,6 +402,125 @@ export async function savePreferences(input: SavePreferencesInput): Promise<Save
   } catch {
     return { ok: false, status: 0 };
   }
+}
+
+// --------------------------------------------------------------------------
+// Application preferences (ticket f92db7c, epic c02e645) -- the client for
+// apps/api/src/application-preferences/routes.ts. Two independent
+// resources: the main preferences and, in their own table, the voluntary
+// disclosures (race, gender, veteran, disability, pronouns).
+//
+// Same never-rejects, discriminated-result contract as every other call in
+// this module (see listApplications for the two failure modes folded into
+// `status: 0`). The save calls additionally surface the API's `field` on a
+// 400 (`{ error: "invalid_body", message, field }`), so the page can say
+// WHICH field was rejected on a 33-field form instead of a bare "something
+// went wrong".
+// --------------------------------------------------------------------------
+
+export type ApiFailure = { ok: false; status: number; field?: string };
+
+async function readFailure(response: Response): Promise<ApiFailure> {
+  if (response.status !== 400) return { ok: false, status: response.status };
+  try {
+    const body = (await response.json()) as { field?: unknown } | null;
+    return typeof body?.field === "string"
+      ? { ok: false, status: 400, field: body.field }
+      : { ok: false, status: 400 };
+  } catch {
+    return { ok: false, status: 400 };
+  }
+}
+
+async function requestJson<T>(
+  path: string,
+  init?: RequestInit,
+): Promise<{ ok: true; data: T } | ApiFailure> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, init);
+  } catch {
+    return { ok: false, status: 0 };
+  }
+
+  if (!response.ok) return readFailure(response);
+
+  try {
+    const data = (await response.json()) as T;
+    return { ok: true, data };
+  } catch {
+    return { ok: false, status: 0 };
+  }
+}
+
+function putJson(body: unknown): RequestInit {
+  return {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  };
+}
+
+export type ApplicationPreferencesResult =
+  | { ok: true; data: ApplicationPreferencesResponse }
+  | ApiFailure;
+
+/** GET /application-preferences. Never 404s: an unsaved user gets the defaults. */
+export function getApplicationPreferences(): Promise<ApplicationPreferencesResult> {
+  return requestJson<ApplicationPreferencesResponse>("/application-preferences");
+}
+
+/**
+ * PUT /application-preferences. A FULL replace: every key of
+ * ApplicationPreferences must be sent (the route rejects a missing or an
+ * unknown key), so the page always sends its complete state.
+ */
+export function saveApplicationPreferences(
+  input: ApplicationPreferences,
+): Promise<ApplicationPreferencesResult> {
+  return requestJson<ApplicationPreferencesResponse>("/application-preferences", putJson(input));
+}
+
+export type VoluntaryDisclosuresResult = { ok: true; data: VoluntaryDisclosures } | ApiFailure;
+
+/** GET /application-preferences/voluntary-disclosures. All-null when none are saved. */
+export function getVoluntaryDisclosures(): Promise<VoluntaryDisclosuresResult> {
+  return requestJson<VoluntaryDisclosures>("/application-preferences/voluntary-disclosures");
+}
+
+/** PUT /application-preferences/voluntary-disclosures. All five keys, each an option or null. */
+export function saveVoluntaryDisclosures(
+  input: VoluntaryDisclosures,
+): Promise<VoluntaryDisclosuresResult> {
+  return requestJson<VoluntaryDisclosures>(
+    "/application-preferences/voluntary-disclosures",
+    putJson(input),
+  );
+}
+
+export type DeleteVoluntaryDisclosuresResult = { ok: true } | ApiFailure;
+
+/**
+ * DELETE /application-preferences/voluntary-disclosures: permanently
+ * removes the user's disclosures row, and only that (application
+ * preferences are untouched). Answers 204.
+ *
+ * Deliberately sends NO headers and NO body. Fastify answers 400 to a
+ * request that declares `Content-Type: application/json` with an empty
+ * body (git-bug 048f161 review note), so this must not reuse putJson's
+ * init or add a content-type "for consistency".
+ */
+export async function deleteVoluntaryDisclosures(): Promise<DeleteVoluntaryDisclosuresResult> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}/application-preferences/voluntary-disclosures`, {
+      method: "DELETE",
+    });
+  } catch {
+    return { ok: false, status: 0 };
+  }
+  if (!response.ok) return readFailure(response);
+  return { ok: true };
 }
 
 /**
