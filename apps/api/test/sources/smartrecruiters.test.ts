@@ -8,6 +8,7 @@ import {
 import { SearchAbortedError } from "../../src/sources/types.js";
 import {
   type RecordingServer,
+  type Route,
   countingFetch,
   startRecordingServer,
 } from "../helpers/recording-http-server.js";
@@ -1921,22 +1922,86 @@ describe("SmartRecruitersSource — caller abort over real HTTP (ticket f62d62a)
     };
   }
 
-  const detailRequests = (s: RecordingServer) =>
-    s.requests.filter((r) => /\/postings\/[^/?]+/.test(r.path));
+  const isDetailPath = (path: string) => /\/postings\/[^/?]+/.test(path);
+  const detailRequests = (s: RecordingServer) => s.requests.filter((r) => isDetailPath(r.path));
+
+  /** Polls until `predicate` holds. Bounded by the test timeout, not by a
+   * guessed delay, so it cannot fail just because the machine is slow. */
+  async function until(predicate: () => boolean) {
+    while (!predicate()) await sleep(5);
+  }
+
+  /** Event-driven abort for the detail fan-out tests, with no wall clock in
+   * the trigger (fable review, f62d62a: a fixed-delay abort raced the
+   * server's per-request delay under CPU load). Wraps `route` so the server
+   * answers the detail requests for `answeredIds` at once and HOLDS every
+   * other detail request open (it never answers on its own: only a
+   * cancellation ends it). The abort fires the moment the
+   * `heldBeforeAbort`-th held request ARRIVES at the server.
+   * `mapWithConcurrency` workers only claim a new posting after their previous
+   * one fully completed, and only `answeredIds` can complete, so once every
+   * worker slot is held: those details completed client-side, the rest are
+   * in flight, and nothing else can start. Gating by id, not arrival order,
+   * keeps it exact even if two connections deliver out of order. Records how
+   * many requests the adapter had ISSUED at that instant (client-side, see
+   * `countingFetch`). */
+  function abortOnceHeld(
+    route: (path: string) => Route,
+    answeredIds: string[],
+    heldBeforeAbort: number,
+    issued: string[],
+  ) {
+    const controller = new AbortController();
+    const at = { issued: -1 };
+    let held = 0;
+    const gated = (path: string): Route => {
+      const base = route(path);
+      if (!isDetailPath(path)) return base;
+      if (answeredIds.includes(detailId(path))) return { ...base, delayMs: 0 };
+      held += 1;
+      if (held === heldBeforeAbort) {
+        // Off the server's request-handler stack, but before any timer.
+        queueMicrotask(() => {
+          at.issued = issued.length;
+          controller.abort(new Error("budget spent"));
+        });
+      }
+      return { ...base, delayMs: HELD_MS };
+    };
+    return { route: gated, signal: controller.signal, at };
+  }
+  const detailId = (path: string) => new URL(path, "http://x").pathname.split("/").pop() ?? "";
+  /** Server-side outcome per detail id, sorted by id: independent of the
+   * order in which concurrent requests happened to arrive. */
+  const detailOutcomes = (s: RecordingServer) =>
+    detailRequests(s)
+      .map((r) => [detailId(r.path), r.outcome])
+      .sort(([a], [b]) => String(a).localeCompare(String(b)));
+  /** Longer than any test timeout: a held request only ends by cancellation,
+   * so search() resolving at all proves it did not wait one out. */
+  const HELD_MS = 120_000;
 
   it("aborted mid detail fan-out: keeps the postings whose detail completed, cancels the in-flight ones on the wire, and makes NO request after the abort", async () => {
-    // 20 postings, 2 at a time, 150ms each: rounds finish at ~150/300/450ms.
-    // Abort at 375ms lands mid round 3 (75ms clear either side).
+    // 20 postings, 2 at a time. sr-0..sr-3 are answered at once; every
+    // other detail is held open, and the abort fires when the 2nd held
+    // request (sr-4, sr-5) ARRIVES at the server: 4 completed, 2 in flight,
+    // nothing else startable — by event, not by clock.
     const b = board(20);
-    const s = await serve(boardsRoute({ [COMPANY]: b }, 150));
     const { fetchImpl, issued } = countingFetch();
-    const { signal, at } = abortAt(375, issued);
+    const { route, signal, at } = abortOnceHeld(
+      boardsRoute({ [COMPANY]: b }, 0),
+      ["sr-0", "sr-1", "sr-2", "sr-3"],
+      2,
+      issued,
+    );
+    const s = await serve(route);
 
-    const started = Date.now();
+    // Returns at the abort, not after waiting out the in-flight requests:
+    // they are held open until cancelled (HELD_MS), so search() resolving
+    // within the test timeout is itself the promptness check.
     const result = await sourceFor(s.origin, [COMPANY], fetchImpl).search({}, { signal });
-    const elapsed = Date.now() - started;
 
-    // Partial results survive: rounds 1-2 completed before the abort.
+    // Partial results survive: the 4 answered details were kept.
     expect(result.jobs.map((j) => j.externalId).sort()).toEqual(["sr-0", "sr-1", "sr-2", "sr-3"]);
     expect(result.partialFailure).toBeInstanceOf(SearchAbortedError);
     expect(result.partialFailure?.message).toContain(
@@ -1944,20 +2009,26 @@ describe("SmartRecruitersSource — caller abort over real HTTP (ticket f62d62a)
     );
     // Cancelled/unstarted postings are not dressed up as per-record failures.
     expect(result.skipped).toEqual([]);
-    // Returned at the abort, not after waiting out the in-flight round.
-    expect(elapsed).toBeLessThan(375 + 100);
 
-    // No request issued after the abort: 1 list + 6 details (rounds 1-3)
-    // when it fired, and still exactly that long after (> 3 more rounds).
+    // No request issued after the abort: 1 list + 6 details when it fired,
+    // and still exactly that many after a grace window (a correct adapter
+    // passes regardless of how long the window really takes under load).
     await sleep(500);
     expect(at.issued).toBe(7);
     expect(issued).toHaveLength(at.issued);
     // Server-side: those 6 detail requests are all that ever arrived; 4
-    // were answered and round 3's 2 were CANCELLED on the wire.
+    // were answered and the 2 held ones were CANCELLED on the wire. Wait
+    // for the server to observe the cancellations rather than assume when.
     const details = detailRequests(s);
-    expect(details).toHaveLength(6);
-    expect(details.filter((r) => r.outcome === "answered")).toHaveLength(4);
-    expect(details.filter((r) => r.outcome === "cancelled")).toHaveLength(2);
+    await until(() => details.every((r) => r.outcome !== "pending"));
+    expect(detailOutcomes(s)).toEqual([
+      ["sr-0", "answered"],
+      ["sr-1", "answered"],
+      ["sr-2", "answered"],
+      ["sr-3", "answered"],
+      ["sr-4", "cancelled"],
+      ["sr-5", "cancelled"],
+    ]);
   });
 
   it("aborted while listing a LATER company: keeps the earlier company's postings, cancels the list request on the wire, does not record the abort as that company's failure, and starts no further company", async () => {
