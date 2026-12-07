@@ -15,6 +15,16 @@ import { compileJobMatcher } from "./filter.js";
  * (./filter.ts) -> dedup on job_url -> new 'backlog' applications, with one
  * search_runs row recording the outcome.
  *
+ * EACH SOURCE WRITES AS SOON AS IT RESOLVES (ticket b9d0e1c). There is no
+ * v1 scoring/ranking step that needs every source's complete result set in
+ * hand before deciding write order (dashboard order is just each
+ * application's own created_at), so a fast source's postings become
+ * visible backlog applications the moment THAT source's fetch resolves,
+ * not after every source (including a slow one, or one that burns its
+ * whole timeout budget) has finished. See runJobSearch's own doc comment
+ * for how this is done without disturbing the run's own completion
+ * bookkeeping or any of 615f83c/e0a549a's error isolation.
+ *
  * No HTTP route and no scheduler here. Ticket 395fabc wires this to an
  * endpoint with the fire-and-forget pattern resume analysis uses, and
  * builds the real adapter registry from configuration.
@@ -91,18 +101,22 @@ interface FetchOutcome {
  *     for: the run completes immediately with no adapter called and an
  *     empty per-source result. That is not an error. See filter.ts for why
  *     empty titles match nothing rather than everything.
- *  3. Fetches from every selected source CONCURRENTLY (different job
- *     boards, independent rate limits), calling each source's adapter
- *     exactly ONCE with all of the user's title phrases (ticket e0a549a;
- *     see fetchFromSource). Each source is isolated: an
- *     adapter that throws or exceeds its time budget becomes that source's
- *     `error`, and the others carry on (epic decision: one flaky board
- *     never blocks the run). See fetchFromSource.
- *  4. Filters every source's postings (pure, so done for all sources up
- *     front: even a run that later dies on the database records every
- *     source's foundCount, matchedCount and fetch error), then creates
- *     applications SEQUENTIALLY in the user's own source order, so a posting
- *     two sources both return goes to the first source deterministically.
+ *  3. Runs one independent PIPELINE PER SOURCE, all started together
+ *     (ticket b9d0e1c; see runOneSource): fetch (exactly ONCE per source
+ *     per run, with all of the user's title phrases -- ticket e0a549a; see
+ *     fetchFromSource), filter, then create applications for that
+ *     source's own matches -- all the way through -- as soon as THAT
+ *     source's fetch resolves, instead of waiting for every source to
+ *     fetch first (the old Phase 1/Phase 2 split: fetch everything, THEN
+ *     write everything). A fast source's postings are visible backlog
+ *     applications well before a slow source (or one that burns its whole
+ *     timeout budget) finishes.
+ *     - Still sequential WITHIN one source's own postings, in the order
+ *       its adapter returned them.
+ *     - An adapter that throws or exceeds its time budget becomes that
+ *       source's `error`; the other sources' pipelines carry on
+ *       regardless (epic decision: one flaky board never blocks the run).
+ *       See fetchFromSource.
  *     - A posting with no job_url (missing, empty or whitespace) is skipped.
  *       KNOWN V1 LIMITATION: without a URL there is no dedup key. Creating it
  *       anyway would add a duplicate row on every re-run. Every current
@@ -113,15 +127,27 @@ interface FetchOutcome {
  *     - A posting whose exact job_url this user already has is skipped by the
  *       database itself (createApplicationFromSearch's ON CONFLICT on the
  *       unique per-user job_url index). That includes rows the user tracked
- *       by hand or imported, and rows created earlier in this same run.
- *       Exact URL equality only; fuzzy/cross-board dedup is deferred (epic
- *       c8d2314).
+ *       by hand or imported, and rows created earlier in this same run --
+ *       INCLUDING one just created by a different source's pipeline that
+ *       happened to resolve first. Before this ticket, a posting two
+ *       sources both returned always went to whichever source the user had
+ *       selected first (write order was fixed, independent of fetch
+ *       speed); now that each source writes the moment IT resolves, which
+ *       source wins is a genuine race, broken by this same ON CONFLICT,
+ *       not by list order. Exact URL equality only; fuzzy/cross-board
+ *       dedup is deferred (epic c8d2314).
  *     - A posting the database REJECTS AS DATA (see isPostingDataError) is
  *       that posting's problem only: it is counted in its source's
- *       failedCount, described in postingErrors, and the run carries on with
- *       the next posting and the next source. Epic c8d2314's promise is that
- *       one bad source never blocks the rest of a run, and a single bad
- *       posting must not do what a whole bad source cannot.
+ *       failedCount, described in postingErrors, and that source's
+ *       pipeline carries on with its next posting. Epic c8d2314's promise
+ *       is that one bad source never blocks the rest of a run, and a
+ *       single bad posting must not do what a whole bad source cannot.
+ *  4. Waits for EVERY source's pipeline to settle (Promise.allSettled, not
+ *     Promise.all) before doing anything else, even if one of them threw a
+ *     run-level error (see below) -- so no source's sourceResults entry is
+ *     ever read half-written, and nothing is still writing to the
+ *     database in the background after this function has returned to its
+ *     caller.
  *  5. Closes the run row with the per-source results and the total.
  *     finishSearchRun sanitizes every string on the way into jsonb (see
  *     toJsonbSafeText in src/db/queries.ts), so no text an adapter or the
@@ -130,10 +156,22 @@ interface FetchOutcome {
  *
  * A failure that is NOT one posting's or one source's problem (the
  * database going away mid-run, a bug in our own SQL, the user being deleted
- * mid-run: see SearchRunUserGoneError) closes the run row
+ * mid-run: see SearchRunUserGoneError) stops THAT source's own pipeline at
+ * once (rethrown out of runOneSource, same as before this ticket), but,
+ * because every pipeline runs independently, does not reach into any OTHER
+ * source's pipeline: a bug specific to one posting's value in one source
+ * no longer costs a different, unrelated source its own perfectly good
+ * postings (ticket b9d0e1c; before this ticket it could, purely as a side
+ * effect of writes being sequential across sources in list order -- see
+ * the "driver-level failure" test for the before/after). Once every
+ * pipeline has settled, if any of them threw, one such error (the first in
+ * the user's own source order, for determinism if more than one source hit
+ * the same outage, e.g. the database really going away) closes the run row
  * with a run-level `error` and is rethrown: when the database cannot take
  * writes, carrying on would only record the same failure against every
- * remaining posting. Applications created before it stay; each one was
+ * remaining posting. Applications created before it stay (whether by the
+ * same source, earlier in its own loop, or by another source's pipeline
+ * that had already finished or was running concurrently); each one was
  * committed together with its status event, and a re-run will not
  * duplicate them. If even closing the row fails, the row stays in flight
  * (see the migration).
@@ -158,24 +196,23 @@ export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise
         remoteOk: preferences.remoteOk,
       });
 
-      const fetched = await Promise.all(
-        dataSources.map((id) => {
-          const source = deps.sources[id as DataSourceId];
-          if (source === undefined) {
-            return Promise.resolve<FetchOutcome>({
-              jobs: [],
-              error: `no adapter configured for data source "${id}"`,
-            });
-          }
-          return fetchFromSource(source, titlePhrases, timeoutMs);
-        }),
-      );
+      // One pipeline per source (ticket b9d0e1c): fetch, filter, then
+      // create applications for THIS source's own matches, start to
+      // finish, independently of every other source's pipeline. See the
+      // runJobSearch doc comment above for why Promise.allSettled, not
+      // Promise.all: every pipeline is left to run to completion even if
+      // another one throws, so sourceResults is never read while a
+      // pipeline is still mid-flight, and nothing keeps writing to the
+      // database in the background after this function has returned.
+      const runOneSource = async (id: string): Promise<void> => {
+        const source = deps.sources[id as DataSourceId];
+        const { jobs, error } =
+          source === undefined
+            ? ({ jobs: [], error: `no adapter configured for data source "${id}"` } as FetchOutcome)
+            : await fetchFromSource(source, titlePhrases, timeoutMs);
 
-      // Phase 1: every source's counts and fetch error, before any write.
-      const toCreate = dataSources.map((id, index) => {
-        const { jobs, error } = fetched[index];
         const matched = jobs.filter((job) => matches(job));
-        sourceResults[id] = {
+        const result: SearchRunSourceResult = {
           foundCount: jobs.length,
           matchedCount: matched.length,
           newCount: 0,
@@ -183,12 +220,12 @@ export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise
           postingErrors: [],
           error,
         };
-        return { id, matched };
-      });
+        // Set as soon as this source's own fetch+filter is done, before
+        // any write: a later run-level failure in a DIFFERENT source's
+        // pipeline must still find this source's fetch outcome on record
+        // (same guarantee Phase 1 used to give, now per-pipeline).
+        sourceResults[id] = result;
 
-      // Phase 2: create applications, one source after another.
-      for (const { id, matched } of toCreate) {
-        const result = sourceResults[id];
         for (const job of matched) {
           const jobUrl = typeof job.jobUrl === "string" ? stripNul(job.jobUrl).trim() : "";
           if (jobUrl === "") continue;
@@ -219,7 +256,17 @@ export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise
             newApplicationIds.push(created.id);
           }
         }
-      }
+      };
+
+      const settled = await Promise.allSettled(dataSources.map((id) => runOneSource(id)));
+      // The first rejection in the user's own source order (not
+      // chronological order), so the reported/rethrown error is
+      // deterministic even if more than one source's pipeline hit the
+      // same run-level failure (e.g. the database really going away).
+      const failure = settled.find(
+        (outcome): outcome is PromiseRejectedResult => outcome.status === "rejected",
+      );
+      if (failure !== undefined) throw failure.reason;
     }
   } catch (err) {
     await finishSearchRun(run.id, {

@@ -448,12 +448,51 @@ describe("runJobSearch", () => {
     expect(events.rowCount).toBe(10);
   });
 
-  it("the same posting from two sources in one run is created once, credited to the first selected source", async () => {
+  it("the same posting from two sources in one run is created once, credited to whichever source's pipeline resolves (and writes) first", async () => {
+    // NOTE on this test's title (ticket b9d0e1c): before this ticket,
+    // "first" meant the user's own source list order -- writes across
+    // sources were strictly sequential in that order, regardless of fetch
+    // speed. Now each source's whole pipeline (fetch, filter, write) runs
+    // independently and concurrently, so which source's INSERT reaches
+    // the database's ON CONFLICT first is a genuine race, not a list-order
+    // guarantee. With both fakes here resolving synchronously (no real
+    // I/O delay), lever -- first in dataSources -- happens to still win in
+    // practice, because its pipeline is kicked off first in the same
+    // microtask turn; that's an implementation detail of this test's
+    // fakes, not a contract. The dedicated test below ("a source later in
+    // the user's list order can still win the race...") proves the
+    // credit genuinely follows resolution order, not list position, by
+    // deliberately delaying the first-listed source.
     const user = await userWithPreferences({ dataSources: ["lever", "greenhouse"] });
     const shared = "https://careers.example.com/shared-posting";
     const greenhouse = staticSource("greenhouse", [
       posting("greenhouse", { title: "Software Engineer", jobUrl: shared }),
     ]);
+    const lever = staticSource("lever", [
+      posting("lever", { title: "Software Engineer", jobUrl: shared }),
+    ]);
+
+    const outcome = await runJobSearch(user.id, { sources: { greenhouse, lever } });
+
+    // Exactly one of the two sources is credited -- the dedup still holds
+    // -- but (see note above) WHICH one is no longer an architectural
+    // guarantee of list order.
+    expect(outcome.sources.lever.newCount + outcome.sources.greenhouse.newCount).toBe(1);
+    expect(await applicationsFor(user.id)).toHaveLength(1);
+  });
+
+  it("a source later in the user's list order can still win the ON CONFLICT race if its pipeline resolves first (ticket b9d0e1c: credit follows resolution order, not list order)", async () => {
+    const user = await userWithPreferences({ dataSources: ["greenhouse", "lever"] });
+    const shared = "https://careers.example.com/race-posting";
+    // greenhouse is listed FIRST but is made to fetch slower than lever,
+    // so lever's pipeline (fetch + write) finishes first and wins the
+    // dedup race despite being listed second -- proof that credit now
+    // tracks which source's write actually reaches the database first,
+    // not the user's source order (the old, now-removed guarantee).
+    const greenhouse = new FakeSource("greenhouse", async () => {
+      await sleep(30);
+      return result([posting("greenhouse", { title: "Software Engineer", jobUrl: shared })]);
+    });
     const lever = staticSource("lever", [
       posting("lever", { title: "Software Engineer", jobUrl: shared }),
     ]);
@@ -470,6 +509,77 @@ describe("runJobSearch", () => {
       error: null,
     });
     expect(await applicationsFor(user.id)).toHaveLength(1);
+  });
+
+  it("acceptance criterion: a fast source's applications are visible in the database, via a real query, before a concurrently-running slow source resolves -- and the run row is still open at that point", async () => {
+    const user = await userWithPreferences({ dataSources: ["greenhouse", "usajobs"] });
+    const fast = staticSource("greenhouse", [
+      posting("greenhouse", { title: "Software Engineer", jobUrl: "https://gh.example/fast-1" }),
+      posting("greenhouse", { title: "Software Engineer", jobUrl: "https://gh.example/fast-2" }),
+    ]);
+
+    // The slow source's fetch is held open by this test, not a timer, so
+    // there is no race against a clock: the assertions below run only
+    // while the slow source is PROVABLY still unresolved.
+    let releaseSlow: () => void = () => {};
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    const slow = new FakeSource("usajobs", async () => {
+      await slowGate;
+      return result([
+        posting("usajobs", { title: "Software Engineer", jobUrl: "https://usa.example/slow" }),
+      ]);
+    });
+
+    const runPromise = runJobSearch(user.id, { sources: { greenhouse: fast, usajobs: slow } });
+
+    // Poll the real database (not an in-memory collection) until the fast
+    // source's postings land, bounded so a genuine regression fails fast
+    // rather than hanging.
+    const deadline = Date.now() + 5_000;
+    let fastApps: { job_url: string }[] = [];
+    while (Date.now() < deadline) {
+      fastApps = await pool
+        .query<{ job_url: string }>("SELECT job_url FROM applications WHERE user_id = $1", [
+          user.id,
+        ])
+        .then((r) => r.rows);
+      if (fastApps.length >= 2) break;
+      await sleep(5);
+    }
+
+    // The core acceptance criterion: both of the fast source's postings
+    // are already real rows, while the slow source has demonstrably not
+    // resolved yet (we are holding its promise open ourselves).
+    expect(fastApps.map((a) => a.job_url).sort()).toEqual([
+      "https://gh.example/fast-1",
+      "https://gh.example/fast-2",
+    ]);
+    // The run's own bookkeeping has NOT been finalized yet, even though
+    // the fast source's applications already exist -- only the
+    // application INSERTs moved earlier, not the run's completion
+    // semantics (ticket b9d0e1c's scope boundary).
+    const openRun = await pool.query<{ completed_at: Date | null }>(
+      "SELECT completed_at FROM search_runs WHERE user_id = $1",
+      [user.id],
+    );
+    expect(openRun.rows).toHaveLength(1);
+    expect(openRun.rows[0].completed_at).toBeNull();
+
+    // Only now let the slow source finish, and let the run complete.
+    releaseSlow();
+    const outcome = await runPromise;
+
+    expect(outcome.newApplicationCount).toBe(3);
+    const run = await findSearchRun(outcome.runId);
+    expect(run?.completedAt).toBeInstanceOf(Date);
+    expect(run?.sourceResults.usajobs.newCount).toBe(1);
+    expect((await applicationsFor(user.id)).map((a) => a.job_url)).toEqual([
+      "https://gh.example/fast-1",
+      "https://gh.example/fast-2",
+      "https://usa.example/slow",
+    ]);
   });
 
   it("dedup is per user: another user's application with the same job_url does not block this one", async () => {
@@ -837,7 +947,7 @@ describe("runJobSearch", () => {
     expect((await findSearchRun(outcome.runId))?.error).toBeNull();
   });
 
-  it("a failure that is not about the posting's data is still run-level: closes the run with an error and rethrows, every source's counts recorded", async () => {
+  it("a failure that is not about the posting's data is still run-level: closes the run with an error and rethrows, every source's counts recorded -- and, since b9d0e1c, an unrelated source's own valid write is unaffected", async () => {
     const user = await userWithPreferences({ dataSources: ["greenhouse", "lever"] });
     // node-postgres calls toPostgres() while building the query, so this
     // throws a plain Error with no SQLSTATE: the same shape as a lost
@@ -870,8 +980,18 @@ describe("runJobSearch", () => {
     const run = await findSearchRun(runs.rows[0].id);
     expect(run?.completedAt).toBeInstanceOf(Date);
     expect(run?.error).toBe("run failed: driver-level failure");
-    expect(run?.newApplicationCount).toBe(1);
-    // Lever was never reached, but its fetch outcome is still on record.
+    // BEHAVIOR SHIFT (ticket b9d0e1c), intentional: before this ticket,
+    // every source wrote sequentially in the user's list order, so
+    // greenhouse (listed first) throwing mid-write meant lever's loop
+    // never even started -- newApplicationCount was 1 and lever's own,
+    // perfectly valid posting was silently never attempted. Now each
+    // source's pipeline runs independently to completion (that
+    // independence is the whole point of this ticket), so a bug confined
+    // to one specific posting's value in greenhouse no longer costs
+    // lever its own unrelated, valid write: lever's posting IS created,
+    // and the run still closes with the run-level error and still
+    // rethrows it.
+    expect(run?.newApplicationCount).toBe(2);
     expect(run?.sourceResults).toEqual({
       greenhouse: {
         foundCount: 2,
@@ -884,7 +1004,7 @@ describe("runJobSearch", () => {
       lever: {
         foundCount: 1,
         matchedCount: 1,
-        newCount: 0,
+        newCount: 1,
         failedCount: 0,
         postingErrors: [],
         error: null,
@@ -892,6 +1012,7 @@ describe("runJobSearch", () => {
     });
     expect((await applicationsFor(user.id)).map((app) => app.job_url)).toEqual([
       "https://gh.example/good",
+      "https://lever.example/l1",
     ]);
   });
 
