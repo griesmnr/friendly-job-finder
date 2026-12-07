@@ -257,6 +257,24 @@ describe("GET/PUT /application-preferences", () => {
     expect(fetched.json()).toEqual({ ...NICOLE, configured: true });
   });
 
+  it.each([
+    ["https LinkedIn", "linkedinUrl", "https://linkedin.com/in/someone"],
+    ["http LinkedIn", "linkedinUrl", "http://linkedin.com/in/someone"],
+    ["https GitHub", "githubUrl", "https://github.com/someone"],
+    ["http GitHub", "githubUrl", "http://github.com/someone"],
+    ["upper-case scheme", "githubUrl", "HTTPS://github.com/someone"],
+    ["null LinkedIn", "linkedinUrl", null],
+    ["null GitHub", "githubUrl", null],
+  ])("accepts a %s value (%s = %s)", async (_name, field, value) => {
+    const app = buildApp({ logger: false });
+    const { token } = await newSignedInUser("urls@example.com");
+    const payload = { ...NICOLE, [field]: value };
+
+    const saved = await request(app, "PUT", PREFS_URL, token, payload);
+    expect(saved.statusCode).toBe(200);
+    expect(saved.json()).toMatchObject({ [field]: value });
+  });
+
   it("a second save overwrites EVERY field (each one differs between the two saves)", async () => {
     const app = buildApp({ logger: false });
     const { token } = await newSignedInUser("resaver@example.com");
@@ -445,6 +463,22 @@ describe("PUT /application-preferences validation: rejected with 400, nothing wr
     ["a null consent", { ...NICOLE, resumeUploadConsent: null }, "resumeUploadConsent"],
     ["a string yes/no answer", { ...NICOLE, usCitizen: "yes" }, "usCitizen"],
     ["a malformed email", { ...NICOLE, email: "not an email" }, "email"],
+    [
+      "a javascript: LinkedIn URL",
+      { ...NICOLE, linkedinUrl: "javascript:alert(1)" },
+      "linkedinUrl",
+    ],
+    ["a data: LinkedIn URL", { ...NICOLE, linkedinUrl: "data:text/html,hi" }, "linkedinUrl"],
+    ["a vbscript: LinkedIn URL", { ...NICOLE, linkedinUrl: "vbscript:msgbox(1)" }, "linkedinUrl"],
+    [
+      "a bare-host LinkedIn URL",
+      { ...NICOLE, linkedinUrl: "linkedin.com/in/example" },
+      "linkedinUrl",
+    ],
+    ["a javascript: GitHub URL", { ...NICOLE, githubUrl: "javascript:alert(1)" }, "githubUrl"],
+    ["a data: GitHub URL", { ...NICOLE, githubUrl: "data:text/html,hi" }, "githubUrl"],
+    ["a vbscript: GitHub URL", { ...NICOLE, githubUrl: "vbscript:msgbox(1)" }, "githubUrl"],
+    ["an ftp GitHub URL", { ...NICOLE, githubUrl: "ftp://github.com/example" }, "githubUrl"],
     ["a control character", { ...NICOLE, city: "Port\u0000land" }, "city"],
     ["an over-long name", { ...NICOLE, lastName: "x".repeat(201) }, "lastName"],
     ["AI tools as a string", { ...NICOLE, aiToolsUsed: "Claude" }, "aiToolsUsed"],
