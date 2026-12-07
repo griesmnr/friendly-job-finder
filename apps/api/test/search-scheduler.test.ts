@@ -230,6 +230,15 @@ describe("createSearchScheduler", () => {
     expect(scheduler.trigger(userA.id)).toBe(true);
     expect(scheduler.isRunning(userA.id)).toBe(true);
 
+    // Confirm A's run has actually reached (and is blocked inside) the
+    // shared adapter before triggering B. Each run issues DB queries
+    // through a shared connection pool before it ever reaches the job
+    // source, so without this wait, B's trigger below could race ahead
+    // and reach the adapter FIRST under load -- making B, not A, the
+    // "first call" that blocks on `blockedA`, which breaks every
+    // assumption below about which user is still running after B settles.
+    await waitUntil(() => sourceCalls === 1);
+
     // B's trigger, on the SAME scheduler instance, while A's run is still
     // blocked inside the shared adapter.
     expect(scheduler.trigger(userB.id)).toBe(true);
