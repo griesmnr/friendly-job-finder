@@ -269,8 +269,10 @@ export type SearchOptions = {
    * short grace period after aborting before it discards the call's result.
    *
    * Optional for adapters: one that ignores it behaves exactly as before
-   * (its result is discarded if it misses the budget). Today only USAJOBS,
-   * the one adapter that loops over phrases inside a single call, honors it.
+   * (its result is discarded if it misses the budget). Honored by the three
+   * adapters that make many requests per call: USAJOBS (pages x phrases),
+   * and SmartRecruiters and Rippling (one detail fetch per posting, ticket
+   * f62d62a). The rest make one request per configured board.
    */
   signal?: AbortSignal;
 };
