@@ -315,9 +315,20 @@ export default function DashboardPage() {
    * concern from `generationRef` above, not a reuse of it: `generationRef`
    * answers "is this mount/StrictMode-cycle still current" (one value per
    * component lifetime, bumped on mount/unmount); this answers "has the
-   * `applications` list changed, by ANY path, more recently than this
-   * particular `refetchApplications` call was issued" -- i.e. would
-   * applying this response now overwrite something newer.
+   * `applications` list changed, via refetchApplications or via
+   * handleMarkedNotInterested's direct local update (see case 2 below),
+   * more recently than this particular `refetchApplications` call was
+   * issued" -- i.e. would applying this response now overwrite something
+   * newer from one of those two paths.
+   *
+   * NOT covered: `loadApplications`'s initial mount-time load (the
+   * `setApplications`/`setPagination` call below, right after this
+   * component's first `listApplications()` resolves) does not read or
+   * bump this ref at all. If that initial load resolves after a
+   * same-tick `refetchApplications` completes, its stale response can
+   * still overwrite the fresher refetched state -- a pre-existing gap in
+   * the same race family, not introduced by this ticket, and NOT fixed
+   * here. Tracked separately as a known gap in ticket 88b54a3.
    *
    * Two distinct races this guards against:
    *
