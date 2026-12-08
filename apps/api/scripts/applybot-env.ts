@@ -1,0 +1,36 @@
+// Shared by the ApplyBot CLI scripts (ticket fb67794): overlay the repo
+// root's .env onto process.env, .env winning -- the same rule
+// scripts/dev.ts applies (ticket 75235c3), so these scripts talk to the
+// same Postgres as `pnpm dev` without extra flags.
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { mergeDotenvOverAmbient } from "./dev-env.js";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+
+export const API_ROOT = path.resolve(here, "..");
+
+export function loadDotenvIntoProcessEnv(): void {
+  const envPath = path.resolve(here, "../../../.env");
+  if (!existsSync(envPath)) {
+    return;
+  }
+  const { env } = mergeDotenvOverAmbient(readFileSync(envPath, "utf8"), process.env);
+  Object.assign(process.env, env);
+}
+
+export const DEFAULT_APPLYBOT_CONCURRENCY = 2;
+
+// APPLYBOT_CONCURRENCY must be a positive integer. Anything else (unset,
+// empty, non-numeric, 0, negative, fractional) falls back to the default:
+// a bare Number() would turn "abc" into NaN (unbounded -- `size >= NaN` is
+// never true) and "0" into a loop that never claims a job.
+export function parseConcurrency(raw: string | undefined): number {
+  const trimmed = raw?.trim() ?? "";
+  if (!/^[0-9]+$/.test(trimmed)) {
+    return DEFAULT_APPLYBOT_CONCURRENCY;
+  }
+  const n = Number(trimmed);
+  return Number.isSafeInteger(n) && n >= 1 ? n : DEFAULT_APPLYBOT_CONCURRENCY;
+}

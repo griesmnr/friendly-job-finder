@@ -119,6 +119,24 @@ ENV PATH="/root/.local/bin:${PATH}"
 # npm package requires Node 22+ as of v2.1.198, which we already have above.
 RUN npm install -g @anthropic-ai/claude-code
 
+# --- Playwright's headless Chromium (ApplyBot, ticket fb67794) ---
+# apps/api's ApplyBot worker drives a real headless browser. Ubuntu 24.04's
+# own `chromium` package is a snap stub that does not work in a container,
+# so this uses Playwright's bundled build instead. `--with-deps` apt-installs
+# the shared libraries it needs (~90 packages, ~320MB); `--only-shell`
+# fetches just chromium-headless-shell (~280MB), not the full headed
+# Chromium, which the worker never uses.
+#
+# PLAYWRIGHT_VERSION MUST equal the exact `playwright` version pinned in
+# apps/api/package.json: each Playwright release looks for its own browser
+# build under ~/.cache/ms-playwright and refuses to launch any other.
+# test/applybot.test.ts fails if the two drift apart. The browser lands in
+# /root/.cache (the image), not /workspace (the bind mount), so it survives
+# `docker compose up` replacing /workspace with the host checkout.
+ENV PLAYWRIGHT_VERSION=1.65.2
+RUN npx -y "playwright@${PLAYWRIGHT_VERSION}" install --with-deps --only-shell chromium \
+    && rm -rf /var/lib/apt/lists/* /root/.npm/_npx
+
 # --- Build-time verification ---
 # Fail the build here, in CI/on this machine, rather than leaving Nicole to
 # discover a broken tool on her Mac with no diagnostic. Every tool this
@@ -129,7 +147,8 @@ RUN node --version \
     && git-bug version \
     && rtk --version \
     && pg_isready --version \
-    && claude --version
+    && claude --version \
+    && ls -d /root/.cache/ms-playwright/chromium_headless_shell-*
 
 WORKDIR /workspace
 
