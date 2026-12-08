@@ -5,6 +5,7 @@ import type {
   DataSourceId,
   ListApplicationsResponse,
   SearchPreferencesResponse,
+  SearchStatusResponse,
   SuggestedTitlesResponse,
   VoluntaryDisclosures,
 } from "@friendly-job-finder/shared";
@@ -398,6 +399,89 @@ export async function savePreferences(input: SavePreferencesInput): Promise<Save
 
   try {
     const data = (await response.json()) as SearchPreferencesResponse;
+    return { ok: true, data };
+  } catch {
+    return { ok: false, status: 0 };
+  }
+}
+
+// --------------------------------------------------------------------------
+// Live search execution (ticket 8d8d3d1, epic c8d2314) -- the client for
+// apps/api/src/search/routes.ts's POST /search/run and GET /search/status,
+// consumed by DashboardPage's "Run search now" button and status display.
+// Same never-rejects, discriminated-result contract as every other call in
+// this module.
+// --------------------------------------------------------------------------
+
+export type RunSearchNowResult =
+  | { ok: true }
+  | {
+      ok: false;
+      status: number;
+      /**
+       * True on a 409 (search_already_running): someone -- this tab's own
+       * button being clicked twice shouldn't normally reach the server at
+       * all, since DashboardPage disables it immediately on click, but
+       * another tab/session for the same account genuinely can -- already
+       * has a run going for this user. DashboardPage treats this as "a
+       * search is in flight" (starts polling) rather than as a trigger
+       * failure to show an error for.
+       */
+      alreadyRunning: boolean;
+    };
+
+/**
+ * Triggers a search run via POST /search/run. Fire-and-forget on the
+ * server side (see apps/api/src/search/routes.ts's doc comment): this
+ * resolves as soon as the 202 (or 409) response arrives, long before the
+ * run itself finishes. The caller polls getSearchStatus() to learn when
+ * it's done.
+ *
+ * Deliberately does not read the 202 body (`{ started: true }`) -- nothing
+ * in apps/web needs it, the response code alone is the signal.
+ */
+export async function runSearchNow(): Promise<RunSearchNowResult> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}/search/run`, { method: "POST" });
+  } catch {
+    return { ok: false, status: 0, alreadyRunning: false };
+  }
+
+  if (!response.ok) {
+    return { ok: false, status: response.status, alreadyRunning: response.status === 409 };
+  }
+
+  return { ok: true };
+}
+
+export type GetSearchStatusResult =
+  | { ok: true; data: SearchStatusResponse }
+  | { ok: false; status: number };
+
+/**
+ * Fetches GET /search/status: whether a search is running right now for
+ * the signed-in user, plus their most recent completed run's summary.
+ * Never 404s (see apps/api/src/search/routes.ts) -- `lastRun` is simply
+ * `null` for a user who has never completed a run.
+ *
+ * Same never-rejects, discriminated-result contract as the other calls in
+ * this module.
+ */
+export async function getSearchStatus(): Promise<GetSearchStatusResult> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}/search/status`);
+  } catch {
+    return { ok: false, status: 0 };
+  }
+
+  if (!response.ok) {
+    return { ok: false, status: response.status };
+  }
+
+  try {
+    const data = (await response.json()) as SearchStatusResponse;
     return { ok: true, data };
   } catch {
     return { ok: false, status: 0 };

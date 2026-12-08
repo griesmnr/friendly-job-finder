@@ -28,8 +28,13 @@ type SaveState = "idle" | "saving" | "error";
  * Display labels for the 8 known adapter ids. Names only -- no adapter
  * code lives in this app yet (ticket 6fd665c); this is just the
  * human-readable label for each checkbox.
+ *
+ * Exported (ticket 8d8d3d1's review fixes) so DashboardPage's "Run search
+ * now" status area can show the same human-readable names for failed
+ * sources instead of raw ids like "smartrecruiters" -- one label map, not
+ * two copies to keep in sync.
  */
-const DATA_SOURCE_LABELS: Record<DataSourceId, string> = {
+export const DATA_SOURCE_LABELS: Record<DataSourceId, string> = {
   greenhouse: "Greenhouse",
   lever: "Lever",
   ashby: "Ashby",
