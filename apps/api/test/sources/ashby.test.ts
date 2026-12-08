@@ -544,6 +544,95 @@ describe("AshbySource — mapping against real captured responses", () => {
     expect(jobs[0]?.payType).toBe("salary");
   });
 
+  it("maps salaryRange from the real minValue/maxValue/currencyCode on the Salary-typed component (ticket 83612b4), the same component mapPayType already selects", async () => {
+    const fetchImpl = fetchByBoard({
+      ramp: () => jsonResponse(rampFixture),
+      notion: () => jsonResponse(notionFixture),
+    });
+    const source = makeSource(fetchImpl, ["ramp", "notion"]);
+
+    const { jobs, skipped } = await source.search({});
+    expect(skipped).toHaveLength(0);
+
+    // Single-tier USD: $211.4K-$290.6K.
+    expect(findJob(jobs, "34413f8d-26bf-4bbc-8ade-eb309a0e2245").salaryRange).toEqual({
+      min: 211400,
+      max: 290600,
+      currency: "USD",
+    });
+    // Multi-tier: the first tier (NY/SF) has the Salary component this
+    // adapter selects — $104K-$143K, not the second tier's $93.6K-$123.7K.
+    expect(findJob(jobs, "94d79eed-34db-42c8-b47c-5edef335b7f2").salaryRange).toEqual({
+      min: 104000,
+      max: 143000,
+      currency: "USD",
+    });
+    // Non-USD currency (GBP).
+    expect(findJob(jobs, "690c661d-7ef7-472c-841b-2e20fb4c5db3").salaryRange).toEqual({
+      min: 60000,
+      max: 82000,
+      currency: "GBP",
+    });
+    // A real monthly (not annual) Salary component — min === max is a real,
+    // valid single-value range, not a bug.
+    expect(findJob(jobs, "67fadb77-43d8-4449-954b-d4cf2c6d3b8b").salaryRange).toEqual({
+      min: 11700,
+      max: 11700,
+      currency: "USD",
+    });
+    // compensation present (includeCompensation=true was sent) but
+    // compensationTiers is empty — comp genuinely not disclosed, not a
+    // fabricated range.
+    expect(findJob(jobs, "05e14247-17c4-4e98-9a13-53828a4e2f13").salaryRange).toBeUndefined();
+    expect(findJob(jobs, "f663839e-46ac-44ad-9720-da2b6aa28093").salaryRange).toBeUndefined();
+  });
+
+  it("leaves salaryRange undefined (not a crash, not a fabricated number) when the Salary-typed component has no numeric minValue/maxValue", async () => {
+    const fetchImpl = fetchByBoard({
+      ramp: () =>
+        jsonResponse({
+          jobs: [
+            makeMinimalPosting({
+              compensation: {
+                compensationTiers: [
+                  {
+                    components: [
+                      {
+                        compensationType: "Salary",
+                        interval: "1 YEAR",
+                        currencyCode: null,
+                        minValue: null,
+                        maxValue: null,
+                      },
+                    ],
+                  },
+                ],
+              },
+            }),
+          ],
+        }),
+    });
+    const source = makeSource(fetchImpl, ["ramp"]);
+
+    const { jobs, skipped } = await source.search({});
+    expect(skipped).toHaveLength(0);
+    // payType still maps (it only needs compensationType/interval); the
+    // numeric range does not.
+    expect(jobs[0]?.payType).toBe("salary");
+    expect(jobs[0]?.salaryRange).toBeUndefined();
+  });
+
+  it("leaves salaryRange undefined when no compensation data is present at all (includeCompensation effectively absent on this record)", async () => {
+    const fetchImpl = fetchByBoard({
+      ramp: () => jsonResponse({ jobs: [makeMinimalPosting({})] }),
+    });
+    const source = makeSource(fetchImpl, ["ramp"]);
+
+    const { jobs, skipped } = await source.search({});
+    expect(skipped).toHaveLength(0);
+    expect(jobs[0]?.salaryRange).toBeUndefined();
+  });
+
   it("never reintroduces enum-based skipping: a record with no employmentType/workplaceType/compensation signal at all is still returned as a job, not skipped", async () => {
     const fetchImpl = fetchByBoard({
       ramp: () => jsonResponse({ jobs: [makeMinimalPosting({})] }),

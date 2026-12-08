@@ -487,6 +487,15 @@ type AshbySecondaryLocation = {
 type AshbyCompensationComponent = {
   compensationType?: string;
   interval?: string;
+  /** Real numeric values when the upstream API states them (see
+   * `mapSalaryRange`) -- `null` on a real posting's non-salary component
+   * (e.g. an `EquityPercentage`/`Commission` component with nothing to
+   * state), not just absent. */
+  minValue?: number | null;
+  maxValue?: number | null;
+  /** ISO 4217 code (e.g. `"USD"`, `"GBP"`), or a real literal `null` on a
+   * component with no numeric value to attach one to. */
+  currencyCode?: string | null;
 };
 
 type AshbyCompensationTier = {
@@ -772,6 +781,7 @@ function normalizeItem(
   const payType = mapPayType(item);
   const commitment = mapCommitment(item);
   const locationType = mapLocationType(item);
+  const salaryRange = mapSalaryRange(item);
 
   // payType/commitment/locationType are optional on `NormalizedJob`: absence
   // (or an un-mappable value) is not a skip condition, only a structural
@@ -790,6 +800,7 @@ function normalizeItem(
       commitment,
       locationType,
       location,
+      salaryRange,
       jobUrl: linkToApply,
       postedAt,
     },
@@ -889,6 +900,42 @@ function mapPayType(item: AshbyJob): NormalizedJob["payType"] | undefined {
       if (component.compensationType?.trim().toLowerCase() !== "salary") continue;
       const interval = component.interval?.trim().toLowerCase() ?? "";
       return interval.includes("hour") ? "hourly" : "salary";
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Maps the SAME `"Salary"`-typed component `mapPayType` found (first match,
+ * scanning tiers/components in the same order) onto `NormalizedJob.
+ * salaryRange`'s real numeric `minValue`/`maxValue`/`currencyCode` — ticket
+ * 83612b4. Deliberately re-walks the same tiers/components structure rather
+ * than sharing a found-component reference with `mapPayType`, so this stays
+ * correct even if a future change makes the two functions select
+ * differently; today they select identically, by construction (same
+ * predicate, same scan order).
+ *
+ * `minValue`/`maxValue` are real, already-numeric fields on the component —
+ * see this file's top-of-file finding 2b and the real fixture values in
+ * __fixtures__/ashby-real-response-ramp.json (e.g. 211400/290600 on
+ * 34413f8d-...). Both must be present as actual numbers; a component with
+ * either `null`/absent (every non-Salary component checked, e.g.
+ * EquityPercentage/Commission) yields `undefined` here, not a guessed or
+ * partial range — same "no guess" discipline as `mapPayType`'s own hourly
+ * classification.
+ */
+function mapSalaryRange(item: AshbyJob): NormalizedJob["salaryRange"] | undefined {
+  const tiers = item.compensation?.compensationTiers ?? [];
+  for (const tier of tiers) {
+    for (const component of tier.components ?? []) {
+      if (component.compensationType?.trim().toLowerCase() !== "salary") continue;
+      const { minValue, maxValue, currencyCode } = component;
+      if (typeof minValue !== "number" || typeof maxValue !== "number") return undefined;
+      return {
+        min: minValue,
+        max: maxValue,
+        currency: typeof currencyCode === "string" ? currencyCode : undefined,
+      };
     }
   }
   return undefined;
