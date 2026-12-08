@@ -308,6 +308,36 @@ export default function DashboardPage() {
   // as the mount-time check resolving could still slip past it.
   const pollLoopActiveRef = useRef(false);
 
+  /**
+   * Request-ordering guard for `refetchApplications` (ticket 0d3604f --
+   * found by da2262c's opus review). This is a DIFFERENT concern from
+   * `generationRef` above, not a reuse of it: `generationRef` answers "is
+   * this mount/StrictMode-cycle still current" (one value per component
+   * lifetime, bumped on mount/unmount); this answers "is this specific
+   * fetch's response still the most recently REQUESTED one" (bumped on
+   * every `refetchApplications` call, regardless of mount/unmount).
+   *
+   * `refetchApplications` can be, and is, called from more than one place
+   * that can race each other: the periodic mid-run refetch (da2262c) and
+   * the "Not interested" dismiss flow's `onStatusConflict` refetch
+   * (f1c6cc0) can both be in flight at once, with no guarantee the one
+   * issued FIRST also resolves first. Without this guard, an older
+   * request's response landing after a newer request's response would
+   * overwrite the newer (correct) state with stale data -- e.g. briefly
+   * un-dismissing an application the user just marked "Not interested" in
+   * between the two requests, until the next refetch or click corrects it.
+   *
+   * Incremented when a request is ISSUED (not when it resolves), so two
+   * overlapping calls always capture two different sequence numbers in the
+   * order they were issued, regardless of resolution order. A response is
+   * only applied to state if its own captured sequence number is still the
+   * latest one issued by the time it comes back -- a response whose
+   * sequence number has since been superseded by a newer request is
+   * discarded rather than applied, even if it happens to be the response
+   * that resolved most recently.
+   */
+  const refetchSequenceRef = useRef(0);
+
   useEffect(() => {
     generationRef.current += 1;
     const myGeneration = generationRef.current;
@@ -707,9 +737,28 @@ export default function DashboardPage() {
    * Silent on failure here (keeps whatever was already loaded) -- the
    * inline error message ApplicationRow already shows is what tells the
    * user something didn't go as expected either way.
+   *
+   * Guarded against out-of-order responses (ticket 0d3604f) via
+   * `refetchSequenceRef` -- see that ref's own doc comment above for why
+   * this is a distinct mechanism from `generationRef`. The sequence number
+   * is captured right after it's incremented, i.e. at the moment this
+   * request is issued, not after `listApplications()` resolves; the
+   * response is only applied to state if no NEWER call to
+   * `refetchApplications` has been issued in the meantime.
    */
   async function refetchApplications() {
+    refetchSequenceRef.current += 1;
+    const mySequence = refetchSequenceRef.current;
+
     const result = await listApplications();
+    if (mySequence !== refetchSequenceRef.current) {
+      // A newer refetchApplications() call was issued after this one --
+      // this response is stale, out-of-order, and would overwrite fresher
+      // state (e.g. un-reverting a dismissal that happened in between).
+      // Discard it rather than apply it.
+      return;
+    }
+
     if (result.ok) {
       setApplications(result.data.applications);
       setPagination(result.data.pagination);

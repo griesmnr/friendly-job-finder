@@ -1425,6 +1425,156 @@ describe("DashboardPage", () => {
     });
   });
 
+  describe("refetchApplications request-ordering guard (ticket 0d3604f)", () => {
+    it("discards an older, out-of-order refetch response instead of letting it overwrite a newer one -- e.g. un-reverting a dismissal that happened in between", async () => {
+      // Reproduces da2262c's opus review finding: two overlapping
+      // refetchApplications() calls -- here, both triggered by a
+      // "Not interested" 409 (ineligible_status) conflict refetch, the
+      // same mechanism the periodic mid-run refetch would also race
+      // against -- where the one issued FIRST (request A) resolves
+      // SECOND, after a later request (request B) has already applied
+      // fresher state. Without a sequence guard, A's stale response would
+      // land last and overwrite B's newer state.
+      const initialApplications: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "app-1",
+            company: "Acme Co",
+            role: "Engineer",
+            currentStatus: "backlog",
+          }),
+          makeApplication({
+            id: "app-2",
+            company: "Globex Co",
+            role: "Designer",
+            currentStatus: "backlog",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+
+      // Request A's eventual response: STALE -- as if nothing happened
+      // since the moment A was issued. If applied, this would wrongly
+      // revert app-1 back to "Backlog" after B has already corrected it.
+      let resolveRequestA: (() => void) | undefined;
+      const requestAPromise = new Promise<Response>((resolve) => {
+        resolveRequestA = () => resolve(jsonResponse(initialApplications));
+      });
+
+      // Request B's response: the fresh, correct state -- app-1 has since
+      // moved to "not_interested" (e.g. picked up elsewhere, same as the
+      // existing 409-conflict tests' "another tab, an email-derived
+      // update" scenario), app-2 is still "backlog".
+      const freshApplications: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "app-1",
+            company: "Acme Co",
+            role: "Engineer",
+            currentStatus: "not_interested",
+          }),
+          makeApplication({
+            id: "app-2",
+            company: "Globex Co",
+            role: "Designer",
+            currentStatus: "backlog",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+
+      let applicationsCallCount = 0;
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/not-interested")) {
+          return Promise.resolve(
+            jsonResponse({ error: "ineligible_status", message: "nope" }, 409),
+          );
+        }
+        if (url.includes("/applications")) {
+          applicationsCallCount += 1;
+          // Call 1: the page's initial load.
+          if (applicationsCallCount === 1) {
+            return Promise.resolve(jsonResponse(initialApplications));
+          }
+          // Call 2: request A -- app-1's dismiss-conflict refetch, issued
+          // first. Held open so its (stale) response can be made to
+          // arrive LAST, after request B's.
+          if (applicationsCallCount === 2) {
+            return requestAPromise;
+          }
+          // Call 3: request B -- app-2's dismiss-conflict refetch, issued
+          // second but resolves immediately (first).
+          return Promise.resolve(jsonResponse(freshApplications));
+        }
+        return Promise.resolve(new Response(null, { status: 401 }));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+
+      const rowByCompany = (company: string) =>
+        screen.getAllByTestId("application-row").find((row) => row.textContent?.includes(company));
+
+      // Issue request A: click app-1's "Not interested" button.
+      fireEvent.click(
+        within(rowByCompany("Acme Co") as HTMLElement).getByTestId("not-interested-button"),
+      );
+      await waitFor(() => {
+        expect(applicationsCallCount).toBe(2);
+      });
+
+      // Issue request B, while A is still unresolved: click app-2's
+      // "Not interested" button.
+      fireEvent.click(
+        within(rowByCompany("Globex Co") as HTMLElement).getByTestId("not-interested-button"),
+      );
+      await waitFor(() => {
+        expect(applicationsCallCount).toBe(3);
+      });
+
+      // B resolves first, applying the fresh state: app-1 now shows
+      // "Not interested".
+      await waitFor(() => {
+        expect(
+          within(rowByCompany("Acme Co") as HTMLElement).getByTestId("status-badge"),
+        ).toHaveTextContent("Not interested");
+      });
+      expect(
+        within(rowByCompany("Acme Co") as HTMLElement).queryByTestId("not-interested-button"),
+      ).not.toBeInTheDocument();
+
+      // Now resolve A -- the OLDER request -- out of order, after B has
+      // already landed.
+      resolveRequestA?.();
+      await waitFor(() => {
+        expect(applicationsCallCount).toBe(3);
+      });
+      // Flush the resolved-but-stale response's own promise chain
+      // (listApplications' fetch -> .json() -> refetchApplications'
+      // sequence check) so a would-be regression has every chance to
+      // apply before the assertion below runs.
+      await act(async () => {
+        await requestAPromise;
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // The guard must have discarded request A's stale response: app-1
+      // must still show "Not interested", NOT reverted back to "Backlog".
+      expect(
+        within(rowByCompany("Acme Co") as HTMLElement).getByTestId("status-badge"),
+      ).toHaveTextContent("Not interested");
+      expect(
+        within(rowByCompany("Acme Co") as HTMLElement).queryByTestId("not-interested-button"),
+      ).not.toBeInTheDocument();
+    });
+  });
+
   describe("'Apply for me' button (ticket ae8519d)", () => {
     // Same reasoning/shape as the application-preferences-nudge describe's
     // own helper above: GET /application-preferences's `configured` flag
