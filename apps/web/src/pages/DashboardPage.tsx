@@ -53,6 +53,29 @@ export const SEARCH_STATUS_POLL_DELAYS_MS: readonly number[] = [
   1000, 2000, 3000, 5000, 5000, 8000, 8000, 10000, 15000, 15000, 20000,
 ];
 
+/**
+ * Cadence (ticket da2262c) for the periodic application-list refetch that
+ * runs ALONGSIDE the existing GET /search/status poll loop above, while a
+ * run is confirmed still in progress -- see `pollSearchStatus`'s own
+ * "attempt > 0" / "attempt % ... === 0" check for where this is used.
+ * b9d0e1c's backend writes each data source's results to the database as
+ * soon as THAT source finishes, not the whole run -- so refetching
+ * `applications` only once, at completion (the pre-existing behavior this
+ * ticket is adding to, not replacing), means a user watching the dashboard
+ * during a long run sees nothing appear until the very end even though
+ * some of it was already sitting in the database minutes earlier.
+ *
+ * Deliberately every OTHER poll tick, not every tick: SEARCH_STATUS_POLL_DELAYS_MS's
+ * own early entries (1s, 2s, 3s) are tight enough that refetching
+ * `applications` on every single one of them risks visible list
+ * flicker/jank for no real benefit -- a source fetch taking a few seconds
+ * is not going to produce new rows between two 1-second-apart checks.
+ * Halving the rate keeps the refetch cadence a bit LOOSER than the status
+ * poll's own (matching the ticket's "similar or slightly longer interval"
+ * guidance) while still growing alongside it as the schedule backs off.
+ */
+const APPLICATIONS_REFETCH_EVERY_N_POLLS = 2;
+
 // Every key here is required at the TYPE level (Record<ApplicationStatus, ...>)
 // -- adding a 9th status (ApplicationStatus) that apps/api can now return
 // without adding its entry here would fail to compile, not silently render
@@ -516,6 +539,13 @@ export default function DashboardPage() {
    * click hits POST /search/run's 409 and this page handles that
    * gracefully too (see handleRunSearchNow) rather than double-starting
    * anything.
+   *
+   * Also refetches `applications` periodically WHILE still running, not
+   * just at completion (ticket da2262c) -- see the `attempt > 0 && attempt
+   * % APPLICATIONS_REFETCH_EVERY_N_POLLS === 0` check inline below for the
+   * exact cadence and why. This reuses this SAME loop/generation/
+   * single-flight machinery rather than adding a second, independent
+   * polling mechanism -- deliberately, per that ticket's scoping.
    */
   async function pollSearchStatus(generation: number) {
     try {
@@ -552,6 +582,40 @@ export default function DashboardPage() {
           await refetchApplications();
           setSearchPolling(false);
           return;
+        }
+
+        // Live-update the application list while the run is STILL going
+        // (ticket da2262c), not just at the completion tick handled just
+        // above -- this is the only new behavior this ticket adds; the
+        // completion refetch above is untouched, pre-existing (8d8d3d1)
+        // behavior.
+        //
+        // `attempt > 0`: skips the loop's very first, immediate check (no
+        // delay has elapsed since the run was confirmed started, whether
+        // by this tab's own click or another tab's, per startPollLoop's
+        // two call sites) -- nothing server-side has had time to change
+        // yet, so refetching here would just be a wasted, flicker-risking
+        // request. `% APPLICATIONS_REFETCH_EVERY_N_POLLS === 0`: see that
+        // constant's own doc comment for why every OTHER tick, not every
+        // one.
+        //
+        // Deliberately reuses `refetchApplications` -- the exact same
+        // function the completion branch above and `onStatusConflict`
+        // already call -- rather than a second, separately-written
+        // fetch-and-setState path: same request, same success/failure
+        // handling (silent on failure, matching that function's own doc
+        // comment), just invoked on a different schedule.
+        //
+        // The generation check straight after the `await` (not just relied
+        // on via the top-of-loop check before the NEXT `getSearchStatus()`
+        // call) matters here specifically: unlike the completion branch
+        // above, this one doesn't immediately `return` afterward, so
+        // without this check a stale generation (unmounted mid-refetch)
+        // would otherwise fall through into scheduling yet another
+        // `setTimeout` on a dead poll loop.
+        if (attempt > 0 && attempt % APPLICATIONS_REFETCH_EVERY_N_POLLS === 0) {
+          await refetchApplications();
+          if (!isCurrentGeneration(generation)) return;
         }
 
         if (attempt >= SEARCH_STATUS_POLL_DELAYS_MS.length) {
