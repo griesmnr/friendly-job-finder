@@ -9,6 +9,7 @@ import {
   createScoringConcurrencyLimiter,
 } from "../matching/scoreBatch.js";
 import { type ScoreJobFn, createScoreJob, disabledScoreJob } from "../matching/scoring.js";
+import { drainWithTimeout } from "../shutdown-drain.js";
 import type { JobSource } from "../sources/types.js";
 import { SearchRunUserGoneError, runJobSearch } from "./run.js";
 
@@ -91,12 +92,20 @@ export interface SearchSchedulerDeps {
    * Overrides SCORING_DRAIN_TIMEOUT_MS. Exists for tests that need to
    * exercise the "a stuck scoring call still lets shutdown proceed"
    * timeout path (ticket ecb327a's second acceptance criterion) without
-   * actually waiting the real, production-sized 15s -- same reason
+   * actually waiting the real, production-sized bound -- same reason
    * src/search/run.ts's JobSearchDeps.sourceTimeoutMs is injectable rather
    * than a hardcoded DEFAULT_SOURCE_TIMEOUT_MS. Not meant to be set in
    * production; src/app.ts never passes it.
    */
   scoringDrainTimeoutMs?: number;
+  /**
+   * Overrides SEARCH_RUN_DRAIN_TIMEOUT_MS (ticket ff08ead), for the exact
+   * same reason and with the exact same "never set in production"
+   * contract as scoringDrainTimeoutMs above -- a test proving "a hung
+   * search run still lets shutdown proceed" needs this bounded well under
+   * a second, not at the real, production-sized value.
+   */
+  searchRunDrainTimeoutMs?: number;
 }
 
 /** Loggable facts about a failure fetching a user's resume bytes for
@@ -175,6 +184,38 @@ function describeError(err: unknown): Record<string, unknown> {
 }
 
 /**
+ * How long app.close()'s onClose hook waits for in-flight SEARCH RUNS
+ * (ticket ff08ead) -- `runJobSearch`, see `run()` below -- to finish
+ * before giving up on them and letting shutdown proceed anyway.
+ *
+ * Before this ticket, this drain had NO timeout of its own: a plain
+ * `await Promise.all(inFlight.values())`, bounded only by each search
+ * source adapter's own DEFAULT_SOURCE_TIMEOUT_MS (180s, src/search/run.ts)
+ * -- so a single slow/stuck source could hold up shutdown for minutes.
+ * Found during an opus review of ticket 30b99c9, which made this drain
+ * actually reachable in production for the first time (see src/
+ * shutdown.ts's SIGKILL BUDGET comment for the full picture).
+ *
+ * 8s, not a larger number, because this drain is the FIRST of three that
+ * run SEQUENTIALLY on a real shutdown (see src/shutdown.ts) -- it has to
+ * leave room for SCORING_DRAIN_TIMEOUT_MS and RESUME_ANALYSIS_DRAIN_TIMEOUT_MS
+ * after it, inside the same stated 30s SIGKILL budget. 8s is NOT sized to
+ * comfortably cover a normal in-flight search run the way
+ * SCORING_DRAIN_TIMEOUT_MS's original 15s was sized for scoring -- a
+ * search run genuinely in flight when shutdown begins (mid-fetch against
+ * a live source, or mid-scoring-dispatch) can easily take longer than 8s
+ * to reach its own natural end. That gap is accepted the same way
+ * SCORING_DRAIN_TIMEOUT_MS already accepts one for a scoreJob call still
+ * waiting on its own HTTP request: this ticket's job is to BOUND the
+ * wait inside a real shutdown budget, not to guarantee every in-flight
+ * run survives a restart. A run cut off by this timeout is not corrupted
+ * -- see SearchRunUserGoneError and this module's "NEVER THROWS" run()
+ * comment -- it simply doesn't finish writing before the process exits,
+ * the same residual risk every bounded drain in this file accepts.
+ */
+export const SEARCH_RUN_DRAIN_TIMEOUT_MS = 8_000;
+
+/**
  * How long app.close()'s onClose hook waits for in-flight SCORING calls
  * (ticket ecb327a) -- `scoreJob(job)` plus the `saveJobScore` write that
  * follows it, see JobSearchDeps.onScoringDispatched in src/search/run.ts
@@ -183,23 +224,22 @@ function describeError(err: unknown): Record<string, unknown> {
  *
  * NOT rate-limit- or retry-derived in the way DEFAULT_SCORING_CONCURRENCY
  * is (see that constant's own comment in src/matching/scoreBatch.ts) --
- * this is a pure shutdown-budget number, chosen from two different
- * directions:
+ * this is a pure shutdown-budget number.
  *
- *  - Long enough to comfortably cover the NORMAL case this ticket exists
- *    to fix: by the time app.close() runs, every in-flight scoring call
- *    has already been through `dispatchScoring`, so the remaining work is
- *    (at most) whatever's left of ONE Anthropic round trip per call
- *    gated behind DEFAULT_SCORING_CONCURRENCY slots, plus one fast local
- *    `saveJobScore` UPDATE each. 15s is generous for that, even for a
- *    handful of calls queued behind the cap.
- *  - Short enough to leave real headroom inside the grace window a deploy
- *    actually gets before something more forceful (a SIGKILL) ends the
- *    process regardless of what app.close() is still doing -- Kubernetes's
- *    own default terminationGracePeriodSeconds, and most PaaS platforms'
- *    defaults, are 30s. Spending all 30 of those on this one drain would
- *    leave nothing for the rest of app.close() (and the process actually
- *    exiting afterward) to run in.
+ * RESIZED FROM 15s TO 8s (ticket ff08ead). The original 15s was sized as
+ * if this drain got the WHOLE shutdown window to itself -- an opus
+ * review flagged that as wrong: this drain runs AFTER the search-run
+ * drain and BEFORE the resume-analysis drain (see src/shutdown.ts's
+ * SIGKILL BUDGET comment for the registration-order reasoning), all
+ * three sequential, so their bounds ADD. Against a stated 30s SIGKILL
+ * budget, three drains at 8s each sum to 24s, leaving ~6s for
+ * closePool() and the process actually exiting -- see src/shutdown.ts.
+ * 8s is still generous for the NORMAL case this ticket exists to cover:
+ * by the time app.close() runs, every in-flight scoring call has already
+ * been through `dispatchScoring`, so the remaining work is (at most)
+ * whatever's left of ONE Anthropic round trip per call gated behind
+ * DEFAULT_SCORING_CONCURRENCY slots, plus one fast local `saveJobScore`
+ * UPDATE each.
  *
  * Deliberately much shorter than ANTHROPIC_REQUEST_TIMEOUT_MS (90s, see
  * src/integrations/anthropic/client.ts) -- a scoreJob call that is still
@@ -211,40 +251,7 @@ function describeError(err: unknown): Record<string, unknown> {
  * for a drain timeout long enough to risk the process being SIGKILLed
  * mid-shutdown instead.
  */
-export const SCORING_DRAIN_TIMEOUT_MS = 15_000;
-
-/**
- * Resolves once every promise currently in `pending` has settled, or
- * `timeoutMs` has elapsed, whichever comes first -- a plain snapshot of
- * `pending` taken immediately, so a promise added to the set AFTER this is
- * called is not waited on (see createSearchScheduler's onClose hook for
- * why that never happens in practice: nothing adds to scoringInFlight
- * after every search run has already finished, which this is always
- * called after).
- *
- * Does not cancel anything still running when the timeout fires -- it
- * simply stops waiting, same semantics as the per-source adapter timeout
- * elsewhere in this codebase (src/search/run.ts's DEFAULT_SOURCE_TIMEOUT_MS).
- */
-async function drainWithTimeout(pending: Set<Promise<void>>, timeoutMs: number): Promise<void> {
-  const snapshot = Array.from(pending);
-  if (snapshot.length === 0) return;
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    await Promise.race([
-      Promise.allSettled(snapshot).then(() => {}),
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, timeoutMs);
-      }),
-    ]);
-  } finally {
-    // Cleared on BOTH outcomes -- including "everything settled first" --
-    // so a timer that lost the race doesn't sit around firing later and
-    // holding the event loop open for `timeoutMs` past the point this
-    // already resolved.
-    clearTimeout(timer);
-  }
-}
+export const SCORING_DRAIN_TIMEOUT_MS = 8_000;
 
 /**
  * Builds the scheduler POST /search/run and GET /search/status share.
@@ -270,10 +277,30 @@ export function createSearchScheduler(
   app.addHook("onClose", async () => {
     // STEP 1: drain every in-flight SEARCH run first. A search run is the
     // ONLY thing that ever dispatches a new scoring call (runOneSource's
-    // dispatchScoring, src/search/run.ts), so once every run tracked here
-    // has finished, `scoringInFlight` has stopped growing -- making step
-    // 2's snapshot-and-wait exact, not a race against new arrivals.
-    await Promise.all(inFlight.values());
+    // dispatchScoring, src/search/run.ts), so in the NORMAL case -- every
+    // run tracked here actually finishes inside
+    // SEARCH_RUN_DRAIN_TIMEOUT_MS -- `scoringInFlight` has stopped growing
+    // by the time this await returns, making step 2's snapshot-and-wait
+    // exact, not a race against new arrivals.
+    //
+    // Bounded by SEARCH_RUN_DRAIN_TIMEOUT_MS (ticket ff08ead) so a
+    // genuinely stuck search run can't block shutdown past this drain's
+    // own share of the overall SIGKILL budget (see that constant's own
+    // comment, and src/shutdown.ts's). ACCEPTED RESIDUAL GAP: if this
+    // timeout fires while a run is still genuinely in flight (not yet at
+    // dispatchScoring), that run keeps executing in the background and
+    // CAN still call onScoringDispatched after step 2 below has already
+    // taken its snapshot -- a scoring call started that late is not
+    // tracked by this drain at all and can have its DB write torn down by
+    // closePool() mid-write. Same category of accepted risk this file
+    // already takes for a scoreJob call that outlives
+    // SCORING_DRAIN_TIMEOUT_MS itself (see that constant's comment): this
+    // ticket's job is to bound shutdown inside a real SIGKILL budget, not
+    // to guarantee every possible in-flight write survives a restart.
+    await drainWithTimeout(
+      inFlight.values(),
+      deps.searchRunDrainTimeoutMs ?? SEARCH_RUN_DRAIN_TIMEOUT_MS,
+    );
     // STEP 2 (ticket ecb327a): scoring is fire-and-forget and deliberately
     // outlives the search run that dispatched it -- so a run finishing
     // (step 1 above) does NOT mean its own dispatched scoring calls have

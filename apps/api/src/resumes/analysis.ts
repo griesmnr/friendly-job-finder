@@ -3,6 +3,7 @@ import type { FastifyBaseLogger, FastifyInstance } from "fastify";
 import { findUnanalyzedLinkedResumeFile, saveResumeAnalysis } from "../db/queries.js";
 import type { AnthropicMessagesClient } from "../integrations/anthropic/client.js";
 import { CONTROL_CHARACTER_PATTERN, MAX_ENTRY_LENGTH } from "../preferences/routes.js";
+import { drainWithTimeout } from "../shutdown-drain.js";
 
 /**
  * Resume analysis (ticket c025609, design e2887a7): ONE Anthropic API call
@@ -634,6 +635,44 @@ export interface ResumeAnalysisScheduler {
 }
 
 /**
+ * How long app.close()'s onClose hook waits for in-flight RESUME ANALYSIS
+ * calls (ticket ff08ead) -- `analyzer.analyze()` plus the
+ * `saveResumeAnalysis` write that follows it, see `loadAndAnalyze` below
+ * -- to finish before giving up on them and letting shutdown proceed
+ * anyway.
+ *
+ * Before this ticket, this drain had NO timeout of its own: a plain
+ * `await Promise.all(inFlight.values())`, bounded only by the Anthropic
+ * client's own ~90s-per-attempt request timeout times up to 2 attempts
+ * (~180s+, see src/integrations/anthropic/client.ts and
+ * createClaudeResumeAnalyzer's `fallbacks: "default"` above) -- so a
+ * single slow/stuck analysis call could hold up shutdown for minutes.
+ * Found during an opus review of ticket 30b99c9, which made this drain
+ * (and the search-run drain it mirrors in src/search/scheduler.ts)
+ * actually reachable in production for the first time.
+ *
+ * 8s, matching SEARCH_RUN_DRAIN_TIMEOUT_MS and SCORING_DRAIN_TIMEOUT_MS
+ * (src/search/scheduler.ts) exactly, and for the same reason: these three
+ * onClose hooks run SEQUENTIALLY on a real shutdown, in reverse
+ * registration order (src/app.ts creates the resume-analysis scheduler
+ * FIRST, so its hook runs LAST -- see src/shutdown.ts's SIGKILL BUDGET
+ * comment for the full ordering and the 8s+8s+8s=24s-of-30s math). Not
+ * sized to comfortably cover a normal in-flight analysis the way a
+ * from-scratch budget for THIS drain alone might be -- a resume analysis
+ * genuinely in flight when shutdown begins (mid Anthropic request) can
+ * easily take longer than 8s to finish. That gap is an accepted residual
+ * risk, the same way SCORING_DRAIN_TIMEOUT_MS already accepts one for a
+ * scoreJob call still waiting on its own HTTP request (see that
+ * constant's own comment in src/search/scheduler.ts): this ticket's job
+ * is to BOUND the wait inside a real shutdown budget, not to guarantee
+ * every in-flight analysis survives a restart. A cut-off analysis is not
+ * corrupted -- it simply leaves the resume's analysis columns null, the
+ * exact same outcome as any other failure this module already treats as
+ * "log and leave null" (see this file's own header comment).
+ */
+export const RESUME_ANALYSIS_DRAIN_TIMEOUT_MS = 8_000;
+
+/**
  * Builds the scheduler the OAuth callback uses (wired in src/app.ts).
  *
  * DUPLICATE-CALL GUARDS, in order:
@@ -658,14 +697,32 @@ export interface ResumeAnalysisScheduler {
  * and what app.close() drains (onClose hook): a graceful shutdown lets an
  * analysis finish and store its result, and tests get a deterministic
  * "analysis is done" point. Entries remove themselves when they settle.
+ * Bounded by RESUME_ANALYSIS_DRAIN_TIMEOUT_MS (ticket ff08ead) so a
+ * genuinely stuck analysis call can't block shutdown indefinitely -- see
+ * that constant's own comment.
  */
 export function createResumeAnalysisScheduler(
   app: FastifyInstance,
   analyzer: ResumeAnalyzer,
+  deps: {
+    /**
+     * Overrides RESUME_ANALYSIS_DRAIN_TIMEOUT_MS. Exists for tests that
+     * need to exercise the "a stuck analysis call still lets shutdown
+     * proceed" timeout path without actually waiting the real,
+     * production-sized bound -- same contract as
+     * src/search/scheduler.ts's SearchSchedulerDeps.scoringDrainTimeoutMs
+     * / searchRunDrainTimeoutMs. Not meant to be set in production;
+     * src/app.ts never passes it.
+     */
+    drainTimeoutMs?: number;
+  } = {},
 ): ResumeAnalysisScheduler {
   const inFlight = new Map<string, Promise<void>>();
   app.addHook("onClose", async () => {
-    await Promise.all(inFlight.values());
+    await drainWithTimeout(
+      inFlight.values(),
+      deps.drainTimeoutMs ?? RESUME_ANALYSIS_DRAIN_TIMEOUT_MS,
+    );
   });
 
   async function loadAndAnalyze(resumeId: string): Promise<void> {

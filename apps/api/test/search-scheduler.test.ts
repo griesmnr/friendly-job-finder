@@ -1031,3 +1031,94 @@ describe("createSearchScheduler: shutdown drain for in-flight scoring (ticket ec
     expect(await scoredCountFor(user.id)).toBe(0);
   }, 10_000);
 });
+
+// --------------------------------------------------------------------------
+// Shutdown drain for in-flight SEARCH RUNS (ticket ff08ead). Before this
+// ticket, STEP 1 of the onClose hook above (`await Promise.all(inFlight.
+// values())`) had no timeout of its own -- an opus review of ticket
+// 30b99c9 found a genuinely stuck search run (e.g. a hung source adapter)
+// could block app.close() -- and therefore closePool() -- indefinitely.
+// Mirrors the "shutdown drain for in-flight scoring" tests directly above,
+// just one level up the drain chain and with a hung JobSource instead of a
+// hung Anthropic client.
+// --------------------------------------------------------------------------
+describe("createSearchScheduler: shutdown drain for in-flight SEARCH RUNS (ticket ff08ead)", () => {
+  it("a stuck/hung search run still lets app.close() resolve, bounded by SEARCH_RUN_DRAIN_TIMEOUT_MS (via searchRunDrainTimeoutMs), instead of blocking shutdown indefinitely", async () => {
+    const user = await userWithPreferences("search-run-shutdown-timeout@example.com");
+    let hangingCalls = 0;
+    // A source whose search() NEVER resolves -- the genuinely-stuck case
+    // this ticket's first acceptance criterion covers, as distinct from a
+    // merely-slow-but-finite adapter.
+    const hangingSource = new FakeSource("greenhouse", () => {
+      hangingCalls += 1;
+      return new Promise<SourceSearchResult>(() => {
+        // Deliberately never settles.
+      });
+    });
+    const instance = Fastify({ logger: false });
+    // A short override (see SearchSchedulerDeps.searchRunDrainTimeoutMs),
+    // so this test proves the timeout path in well under a second rather
+    // than the real, production-sized SEARCH_RUN_DRAIN_TIMEOUT_MS (8s).
+    const drainTimeoutMs = 150;
+    const scheduler = createSearchScheduler(instance, {
+      sources: { greenhouse: hangingSource },
+      anthropicClient: null,
+      searchRunDrainTimeoutMs: drainTimeoutMs,
+    });
+
+    expect(scheduler.trigger(user.id)).toBe(true);
+    await waitUntil(() => hangingCalls === 1);
+    // Still genuinely running: the hung adapter call never let runJobSearch
+    // reach its own close, so the scheduler still reports this user's run
+    // as in flight right up until app.close() gives up on it below.
+    expect(scheduler.isRunning(user.id)).toBe(true);
+
+    const startedAt = Date.now();
+    // If the timeout did not bound this wait, this close() call -- and
+    // this test -- would hang until its own test-runner timeout, rather
+    // than ever resolving on its own.
+    await expect(instance.close()).resolves.toBeUndefined();
+    const elapsedMs = Date.now() - startedAt;
+
+    // Resolved roughly AT the drain timeout, not instantly (proving this
+    // genuinely waited rather than skipping the drain outright) and not
+    // anywhere close to "never" (proving the timeout, not the hang, is
+    // what ended the wait). Same generous slack as the scoring-drain
+    // timeout test above.
+    expect(elapsedMs).toBeGreaterThanOrEqual(drainTimeoutMs - 30);
+    expect(elapsedMs).toBeLessThan(drainTimeoutMs + 5_000);
+
+    // The hung run never got to write anything -- the accepted cost of the
+    // timeout (see SEARCH_RUN_DRAIN_TIMEOUT_MS's own comment in
+    // src/search/scheduler.ts), not a bug this test is papering over.
+    const apps = await pool.query("SELECT 1 FROM applications WHERE user_id = $1", [user.id]);
+    expect(apps.rows).toHaveLength(0);
+  }, 10_000);
+
+  it("a normal, quick search run's own happy path is unaffected: app.close() still waits for it to finish and write before resolving", async () => {
+    const user = await userWithPreferences("search-run-shutdown-happy-path@example.com");
+    const greenhouse = new FakeSource("greenhouse", async () => {
+      // A brief, genuine delay -- long enough that app.close() below is
+      // unambiguously called while the run is still in flight, but far
+      // short of even the SHORT drainTimeoutMs this test sets, proving the
+      // bounded drain does not change quick-shutdown behavior at all.
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      return result([posting("greenhouse")]);
+    });
+    const instance = Fastify({ logger: false });
+    const scheduler = createSearchScheduler(instance, {
+      sources: { greenhouse },
+      anthropicClient: null,
+      searchRunDrainTimeoutMs: 150,
+    });
+
+    expect(scheduler.trigger(user.id)).toBe(true);
+    expect(scheduler.isRunning(user.id)).toBe(true);
+
+    await instance.close();
+
+    expect(scheduler.isRunning(user.id)).toBe(false);
+    const apps = await pool.query("SELECT 1 FROM applications WHERE user_id = $1", [user.id]);
+    expect(apps.rows).toHaveLength(1);
+  });
+});

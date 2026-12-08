@@ -16,6 +16,7 @@ import {
   createClaudeResumeAnalyzer,
   createResumeAnalysisScheduler,
 } from "../src/resumes/analysis.js";
+import type { ResumeAnalyzer } from "../src/resumes/analysis.js";
 import { RESUME_TOKEN_COOKIE_NAME } from "../src/resumes/config.js";
 import { truncateTestTables } from "./helpers/test-db-guard.js";
 
@@ -554,6 +555,180 @@ describe("createResumeAnalysisScheduler's own duplicate/anonymous guard (ticket 
     );
     expect(scheduler.isAnalyzing(await uploadedResume({ linked: true }))).toBe(false);
     await instance.close();
+  });
+});
+
+// --------------------------------------------------------------------------
+// Shutdown drain for in-flight RESUME ANALYSIS (ticket ff08ead). Before
+// this ticket, createResumeAnalysisScheduler's onClose hook had no timeout
+// of its own: a plain `await Promise.all(inFlight.values())`, bounded only
+// by the Anthropic client's own ~90s-per-attempt timeout times up to 2
+// attempts (~180s+). An opus review of ticket 30b99c9 found a genuinely
+// stuck analysis call could block app.close() -- and therefore
+// closePool() -- indefinitely. Mirrors
+// test/search-scheduler.test.ts's "shutdown drain for in-flight SEARCH
+// RUNS" tests directly (same drainTimeoutMs-override technique), one
+// level over in the scheduler this file's header comment says mirrors it
+// on purpose.
+// --------------------------------------------------------------------------
+describe("createResumeAnalysisScheduler: shutdown drain for in-flight resume analysis (ticket ff08ead)", () => {
+  /** Same shape as the "duplicate/anonymous guard" describe block's own
+   * uploadedResume helper above -- duplicated rather than shared because
+   * that one is scoped to its own describe() callback, not module-level. */
+  async function uploadedResume(options: { linked: boolean }): Promise<string> {
+    const correlationTokenHash = hashToken(`token-ff08ead-${Math.random()}`);
+    const resume = await createAnonymousResumeUpload({
+      correlationTokenHash,
+      fileName: "resume.pdf",
+      contentType: "application/pdf",
+      fileBytes: Buffer.from(REAL_PDF_HEADER),
+    });
+    if (options.linked) {
+      const user = await createUser(`u-ff08ead-${resume.id}@example.com`);
+      await linkResumeToUser(correlationTokenHash, user.id);
+    }
+    return resume.id;
+  }
+
+  /** A fake client that answers successfully (near-instantly) and counts
+   * calls -- same shape as the "duplicate/anonymous guard" describe
+   * block's own succeedingClient helper above, duplicated for the same
+   * scoping reason as uploadedResume. */
+  function succeedingClient() {
+    let calls = 0;
+    const client: AnthropicMessagesClient = {
+      beta: {
+        messages: {
+          async create() {
+            calls += 1;
+            return {
+              id: "msg_test",
+              type: "message",
+              role: "assistant",
+              model: "claude-opus-5-5",
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    readable: true,
+                    suggested_titles: ["Backend Engineer"],
+                    federal_titles: [],
+                    summary: "s",
+                  }),
+                  citations: null,
+                },
+              ],
+              stop_reason: "end_turn",
+              stop_sequence: null,
+              stop_details: null,
+              usage: { input_tokens: 1, output_tokens: 1 },
+            } as never;
+          },
+        },
+      },
+    };
+    return { client, callCount: () => calls };
+  }
+
+  async function waitUntil(predicate: () => boolean, timeoutMs = 5000): Promise<void> {
+    const start = Date.now();
+    for (;;) {
+      if (predicate()) return;
+      if (Date.now() - start > timeoutMs) {
+        throw new Error(`waitUntil: condition not met within ${timeoutMs}ms`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+
+  /** A ResumeAnalyzer whose analyze() NEVER resolves -- the genuinely-stuck
+   * case this ticket's second acceptance criterion covers, as distinct
+   * from the merely-slow-but-finite case a real, delayed Anthropic call
+   * would be. */
+  function hangingAnalyzer(): { analyzer: ResumeAnalyzer; callCount: () => number } {
+    let calls = 0;
+    const analyzer: ResumeAnalyzer = {
+      analyze() {
+        calls += 1;
+        return new Promise(() => {
+          // Deliberately never settles.
+        });
+      },
+    };
+    return { analyzer, callCount: () => calls };
+  }
+
+  it("a stuck/hung analysis call still lets app.close() resolve, bounded by RESUME_ANALYSIS_DRAIN_TIMEOUT_MS (via deps.drainTimeoutMs), instead of blocking shutdown indefinitely", async () => {
+    const id = await uploadedResume({ linked: true });
+    const { analyzer, callCount } = hangingAnalyzer();
+    const instance = Fastify({ logger: false });
+    // A short override (see createResumeAnalysisScheduler's own deps
+    // parameter), so this test proves the timeout path in well under a
+    // second rather than the real, production-sized
+    // RESUME_ANALYSIS_DRAIN_TIMEOUT_MS (8s).
+    const drainTimeoutMs = 150;
+    const scheduler = createResumeAnalysisScheduler(instance, analyzer, { drainTimeoutMs });
+
+    scheduler.schedule(id);
+    await waitUntil(() => callCount() === 1);
+    // Still genuinely in flight: the hung analyzer call never let
+    // loadAndAnalyze reach its own return, so the scheduler still reports
+    // this resume as analyzing right up until app.close() gives up on it
+    // below.
+    expect(scheduler.isAnalyzing(id)).toBe(true);
+
+    const startedAt = Date.now();
+    // If the timeout did not bound this wait, this close() call -- and
+    // this test -- would hang until its own test-runner timeout, rather
+    // than ever resolving on its own.
+    await expect(instance.close()).resolves.toBeUndefined();
+    const elapsedMs = Date.now() - startedAt;
+
+    // Resolved roughly AT the drain timeout, not instantly (proving this
+    // genuinely waited rather than skipping the drain outright) and not
+    // anywhere close to "never" (proving the timeout, not the hang, is
+    // what ended the wait). Same generous slack as the equivalent
+    // scoring-drain and search-run-drain timeout tests.
+    expect(elapsedMs).toBeGreaterThanOrEqual(drainTimeoutMs - 30);
+    expect(elapsedMs).toBeLessThan(drainTimeoutMs + 5_000);
+
+    // The hung call's result is never stored -- the accepted cost of the
+    // timeout (see RESUME_ANALYSIS_DRAIN_TIMEOUT_MS's own comment in
+    // src/resumes/analysis.ts), not a bug this test is papering over.
+    const row = await pool.query<{ suggested_titles: unknown; parsed_summary: string | null }>(
+      "SELECT suggested_titles, parsed_summary FROM resumes WHERE id = $1",
+      [id],
+    );
+    expect(row.rows[0]).toEqual({ suggested_titles: null, parsed_summary: null });
+  }, 10_000);
+
+  it("a normal, quick analysis's own happy path is unaffected: app.close() still waits for it to finish and store its result before resolving", async () => {
+    const id = await uploadedResume({ linked: true });
+    const fake = succeedingClient();
+    const instance = Fastify({ logger: false });
+    const scheduler = createResumeAnalysisScheduler(
+      instance,
+      createClaudeResumeAnalyzer(fake.client),
+      {
+        // Short, but far longer than this fake client's near-instant reply
+        // -- proving the bounded drain does not change quick-shutdown
+        // behavior at all.
+        drainTimeoutMs: 150,
+      },
+    );
+
+    scheduler.schedule(id);
+    expect(scheduler.isAnalyzing(id)).toBe(true);
+
+    await instance.close();
+
+    expect(scheduler.isAnalyzing(id)).toBe(false);
+    expect(fake.callCount()).toBe(1);
+    const row = await pool.query<{ suggested_titles: unknown }>(
+      "SELECT suggested_titles FROM resumes WHERE id = $1",
+      [id],
+    );
+    expect(row.rows[0].suggested_titles).toEqual(["Backend Engineer"]);
   });
 });
 
