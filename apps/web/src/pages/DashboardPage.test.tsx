@@ -1016,6 +1016,40 @@ describe("DashboardPage", () => {
       return fetchMock;
     }
 
+    // Ticket df4a5db's "No thanks" tests need the two new
+    // /application-preferences/{nudge-dismissed,dismiss-nudge} routes
+    // mocked distinctly from plain GET /application-preferences (and from
+    // each other) -- unlike mockFetchWithConfigured above, which answers
+    // every /application-preferences* URL identically and is deliberately
+    // too coarse for that. Order matters below: both new URLs also contain
+    // the substring "/application-preferences", so they're matched before
+    // the generic fallback.
+    function mockFetchForDismiss(
+      body: ListApplicationsResponse,
+      options: { configured: boolean; dismissed: boolean; dismissPostOk?: boolean },
+    ): ReturnType<typeof vi.fn> {
+      const { configured, dismissed, dismissPostOk = true } = options;
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/application-preferences/dismiss-nudge")) {
+          return Promise.resolve(
+            dismissPostOk
+              ? jsonResponse({ dismissed: true })
+              : jsonResponse({ error: "internal_error", message: "nope" }, 500),
+          );
+        }
+        if (url.includes("/application-preferences/nudge-dismissed")) {
+          return Promise.resolve(jsonResponse({ dismissed }));
+        }
+        if (url.includes("/application-preferences")) {
+          return Promise.resolve(jsonResponse({ configured }));
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      return fetchMock;
+    }
+
     it("shows the nudge when applications exist and application preferences have never been configured", async () => {
       const body: ListApplicationsResponse = {
         applications: [makeApplication({})],
@@ -1171,6 +1205,138 @@ describe("DashboardPage", () => {
 
       await waitFor(() => {
         expect(window.location.pathname).toBe("/application-preferences");
+      });
+    });
+
+    describe("'No thanks' dismissal (ticket df4a5db)", () => {
+      it("reads 'Application preferences', matching the header link's exact wording", async () => {
+        const body: ListApplicationsResponse = {
+          applications: [makeApplication({})],
+          pagination: { limit: 20, offset: 0, total: 1 },
+        };
+        mockFetchWithConfigured(body, false);
+
+        render(<DashboardPage />);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("application-preferences-nudge")).toBeInTheDocument();
+        });
+        expect(screen.getByTestId("application-preferences-nudge-cta")).toHaveTextContent(
+          "Application preferences",
+        );
+      });
+
+      it("has a second, visually secondary 'No thanks' action alongside the main CTA", async () => {
+        const body: ListApplicationsResponse = {
+          applications: [makeApplication({})],
+          pagination: { limit: 20, offset: 0, total: 1 },
+        };
+        mockFetchWithConfigured(body, false);
+
+        render(<DashboardPage />);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("application-preferences-nudge")).toBeInTheDocument();
+        });
+
+        const dismissButton = screen.getByTestId("application-preferences-nudge-dismiss");
+        expect(dismissButton).toHaveTextContent("No thanks");
+        const ctaButton = screen.getByTestId("application-preferences-nudge-cta");
+        // Lower emphasis than the main CTA: ghost (no border, no fill)
+        // rather than outline's visible border -- see button.tsx's variants.
+        expect(dismissButton.className).not.toContain("border");
+        expect(ctaButton.className).toContain("border");
+      });
+
+      it("hides the nudge immediately when 'No thanks' is clicked, before the persist request resolves", async () => {
+        const body: ListApplicationsResponse = {
+          applications: [makeApplication({})],
+          pagination: { limit: 20, offset: 0, total: 1 },
+        };
+        const fetchMock = mockFetchForDismiss(body, { configured: false, dismissed: false });
+
+        render(<DashboardPage />);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("application-preferences-nudge")).toBeInTheDocument();
+        });
+
+        fireEvent.click(screen.getByTestId("application-preferences-nudge-dismiss"));
+
+        // Synchronous: gone from the DOM in the same tick as the click,
+        // not merely "about to be" once some promise settles.
+        expect(screen.queryByTestId("application-preferences-nudge")).not.toBeInTheDocument();
+
+        await waitFor(() => {
+          expect(fetchMock).toHaveBeenCalledWith(
+            expect.stringContaining("/application-preferences/dismiss-nudge"),
+            expect.objectContaining({ method: "POST" }),
+          );
+        });
+
+        // Still hidden after the persist request settles.
+        await act(async () => {});
+        expect(screen.queryByTestId("application-preferences-nudge")).not.toBeInTheDocument();
+      });
+
+      it("stays hidden after the click even if the persist request fails -- it must not reappear and re-trigger a save", async () => {
+        const body: ListApplicationsResponse = {
+          applications: [makeApplication({})],
+          pagination: { limit: 20, offset: 0, total: 1 },
+        };
+        mockFetchForDismiss(body, { configured: false, dismissed: false, dismissPostOk: false });
+
+        render(<DashboardPage />);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("application-preferences-nudge")).toBeInTheDocument();
+        });
+
+        fireEvent.click(screen.getByTestId("application-preferences-nudge-dismiss"));
+        expect(screen.queryByTestId("application-preferences-nudge")).not.toBeInTheDocument();
+
+        await act(async () => {});
+        expect(screen.queryByTestId("application-preferences-nudge")).not.toBeInTheDocument();
+      });
+
+      it("does not reappear on a later dashboard load once dismissed -- a fresh mount reading a server-persisted dismissal", async () => {
+        // Simulates the "reload" half of the acceptance criteria: this is a
+        // brand-new mount (no prior click in this test at all) whose GET
+        // /application-preferences/nudge-dismissed already answers `true`,
+        // exactly what a real reload after an earlier session's "No thanks"
+        // would see from the server.
+        const body: ListApplicationsResponse = {
+          applications: [makeApplication({})],
+          pagination: { limit: 20, offset: 0, total: 1 },
+        };
+        mockFetchForDismiss(body, { configured: false, dismissed: true });
+
+        render(<DashboardPage />);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("application-list")).toBeInTheDocument();
+        });
+        // Flush the independent GET /application-preferences/nudge-dismissed
+        // effect so its result has definitely been applied before asserting
+        // the nudge never appears -- not just that it hasn't appeared yet.
+        await act(async () => {});
+        expect(screen.queryByTestId("application-preferences-nudge")).not.toBeInTheDocument();
+      });
+
+      it("a user who never clicks 'No thanks' keeps seeing the nudge every time the existing condition holds", async () => {
+        const body: ListApplicationsResponse = {
+          applications: [makeApplication({})],
+          pagination: { limit: 20, offset: 0, total: 1 },
+        };
+        mockFetchForDismiss(body, { configured: false, dismissed: false });
+
+        render(<DashboardPage />);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("application-preferences-nudge")).toBeInTheDocument();
+        });
+        await act(async () => {});
+        expect(screen.getByTestId("application-preferences-nudge")).toBeInTheDocument();
       });
     });
   });
@@ -2275,8 +2441,14 @@ describe("DashboardPage", () => {
         }
       });
 
-      const preferencesCalls = fetchMock.mock.calls.filter((call) =>
-        String(call[0]).includes("/application-preferences"),
+      // Matched on the exact URL, not a substring: ticket df4a5db added a
+      // SEPARATE GET /application-preferences/nudge-dismissed fetch (its
+      // own effect, unrelated to this button), which also contains the
+      // substring "/application-preferences" and would otherwise be
+      // miscounted here as a second call to the endpoint this test is
+      // actually about.
+      const preferencesCalls = fetchMock.mock.calls.filter(
+        (call) => String(call[0]) === "/api/application-preferences",
       );
       expect(preferencesCalls).toHaveLength(1);
     });

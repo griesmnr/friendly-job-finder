@@ -21,7 +21,9 @@ import { Badge, type BadgeProps } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardTitle } from "@/components/ui/card";
 import {
+  dismissApplicationPreferencesNudge,
   getApplicationPreferences,
+  getApplicationPreferencesNudgeDismissed,
   getSearchStatus,
   getSession,
   listApplications,
@@ -215,6 +217,20 @@ export default function DashboardPage() {
   const [applicationPreferencesConfigured, setApplicationPreferencesConfigured] = useState<
     boolean | null
   >(null);
+
+  // Whether this user has permanently dismissed ApplicationPreferencesNudge
+  // via its "No thanks" button (ticket df4a5db) -- GET
+  // /application-preferences/nudge-dismissed's `dismissed` flag. Unlike
+  // `applicationPreferencesConfigured` just above, this is a plain boolean
+  // rather than a null/false/true tri-state: the safe "haven't learned
+  // otherwise yet" value here is `false` ("not dismissed," i.e. keep
+  // showing the nudge, exactly today's behavior), not "don't render yet."
+  // A slow or failed fetch therefore just means the nudge shows until this
+  // resolves, which is the existing default this ticket must leave
+  // unchanged for a user who never clicks "No thanks" -- never "hide it by
+  // default while unsure," which is what null-as-false would risk here.
+  const [applicationPreferencesNudgeDismissed, setApplicationPreferencesNudgeDismissed] =
+    useState(false);
 
   // "Run search now" (ticket 8d8d3d1, epic c8d2314's final piece).
   // `lastSearchRun` is always the most recent COMPLETED run's summary
@@ -562,6 +578,34 @@ export default function DashboardPage() {
     };
   }, []);
 
+  // Independent of, and in parallel with, every other effect here (ticket
+  // df4a5db): a failed or slow GET /application-preferences/nudge-dismissed
+  // must only ever mean "the nudge keeps showing, as if this had never
+  // been added" -- never a page-level error, and never flips the nudge
+  // off by accident (see applicationPreferencesNudgeDismissed's own
+  // comment above for why that state starts `false` rather than null).
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadApplicationPreferencesNudgeDismissed() {
+      try {
+        const result = await getApplicationPreferencesNudgeDismissed();
+        if (cancelled) return;
+        if (result.ok && result.data.dismissed) {
+          setApplicationPreferencesNudgeDismissed(true);
+        }
+      } catch {
+        // Swallow -- see the comment above this function.
+      }
+    }
+
+    loadApplicationPreferencesNudgeDismissed();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   // Independent of, and in parallel with, GET /applications above -- same
   // "never blocks page render, never becomes a page-level error" posture
   // as the getSession effect just above (see its own comment): a failed
@@ -782,6 +826,22 @@ export default function DashboardPage() {
     }
 
     setSearchTriggerError(true);
+  }
+
+  /**
+   * ApplicationPreferencesNudge's "No thanks" (ticket df4a5db). Hides the
+   * nudge immediately, synchronously, before the request to persist that
+   * even starts -- the ticket's explicit "hides the nudge immediately"
+   * requirement, same immediate-local-update-before-await shape as
+   * `handleRunSearchNow` setting `searchTriggering` above. There is no
+   * revert-on-failure: a failed POST just means the nudge may come back on
+   * a later load (same "never a page-level error" posture as every other
+   * fetch on this page), which is far less disruptive than un-hiding a card
+   * the user just told this app to stop showing.
+   */
+  function handleDismissApplicationPreferencesNudge() {
+    setApplicationPreferencesNudgeDismissed(true);
+    void dismissApplicationPreferencesNudge();
   }
 
   /**
@@ -1155,15 +1215,19 @@ export default function DashboardPage() {
           Dashboard nudge (ticket 476f4a3): a DIFFERENT, separate nudge from
           EmptyState below -- shown only once there's at least one
           application (EmptyState already owns the zero-applications case),
-          and only until application preferences are configured. Not
-          dismissible: it shows every time this condition holds, matching
-          EmptyState's own always-shown-until-resolved posture rather than
-          introducing a one-off dismiss affordance this app's minimal-chrome
-          empty/nudge states don't otherwise have.
+          and only until application preferences are configured.
+
+          As of ticket df4a5db, also suppressed once the user has clicked
+          "No thanks" (applicationPreferencesNudgeDismissed) -- permanently,
+          independent of applicationPreferencesConfigured ever becoming
+          true. A user who never clicks "No thanks" keeps seeing this every
+          time the original condition holds, unchanged.
         */}
-        {applications.length > 0 && applicationPreferencesConfigured === false && (
-          <ApplicationPreferencesNudge />
-        )}
+        {applications.length > 0 &&
+          applicationPreferencesConfigured === false &&
+          !applicationPreferencesNudgeDismissed && (
+            <ApplicationPreferencesNudge onDismiss={handleDismissApplicationPreferencesNudge} />
+          )}
 
         {applications.length === 0 ? (
           <EmptyState />
@@ -1510,19 +1574,44 @@ function ApplicationRow({
  * (epic c02e645) would need. See DashboardPage's render condition just
  * above for why this never appears alongside, or instead of, EmptyState:
  * the two are deliberately separate nudges for two separate states.
+ *
+ * The main CTA's wording ("Application preferences", ticket df4a5db)
+ * deliberately matches the persistent header link's exact text (ticket
+ * ba1f32c, data-testid="application-preferences-link", same page) rather
+ * than its own separate phrasing ("Configure preferences" before this
+ * ticket) -- both point at the same destination, so they should read as
+ * the one named thing, not two.
+ *
+ * `onDismiss` (ticket df4a5db) is the "No thanks" button: a second,
+ * visually secondary action (`variant="ghost"`, versus the main CTA's
+ * `variant="outline"`) that permanently suppresses this nudge for the
+ * signed-in user. This component itself holds no persistence logic --
+ * DashboardPage's handleDismissApplicationPreferencesNudge owns hiding the
+ * card and persisting the dismissal; this just reports the click.
  */
-function ApplicationPreferencesNudge() {
+function ApplicationPreferencesNudge({ onDismiss }: { onDismiss: () => void }) {
   return (
     <Card data-testid="application-preferences-nudge" className="mb-4">
       <CardContent className="flex flex-col items-start justify-between gap-3 py-4 sm:flex-row sm:items-center">
         <CardDescription className="text-base text-foreground">
           Want me to apply for you? Configure your application preferences.
         </CardDescription>
-        <Button asChild size="sm" variant="outline" className="shrink-0">
-          <Link to="/application-preferences" data-testid="application-preferences-nudge-cta">
-            Configure preferences
-          </Link>
-        </Button>
+        <div className="flex shrink-0 items-center gap-2">
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            data-testid="application-preferences-nudge-dismiss"
+            onClick={onDismiss}
+          >
+            No thanks
+          </Button>
+          <Button asChild size="sm" variant="outline">
+            <Link to="/application-preferences" data-testid="application-preferences-nudge-cta">
+              Application preferences
+            </Link>
+          </Button>
+        </div>
       </CardContent>
     </Card>
   );

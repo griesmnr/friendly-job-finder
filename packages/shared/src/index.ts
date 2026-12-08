@@ -438,6 +438,23 @@ export interface ApplicationPreferencesResponse extends ApplicationPreferences {
   configured: boolean;
 }
 
+/**
+ * GET /application-preferences/nudge-dismissed, and what POST
+ * /application-preferences/dismiss-nudge answers after setting it: whether
+ * the signed-in user has permanently dismissed the dashboard's
+ * ApplicationPreferencesNudge via its "No thanks" button (ticket df4a5db).
+ * Deliberately a separate resource from ApplicationPreferencesResponse
+ * above, not a field tacked onto it: this is independent of `configured` --
+ * a user can dismiss the nudge without ever saving application
+ * preferences, and the dismissal is never undone by saving them later (the
+ * two conditions are OR'd, not coupled, by the dashboard's render check).
+ * A user who has never dismissed it gets `{ dismissed: false }`, never a
+ * 404.
+ */
+export interface ApplicationPreferencesNudgeDismissedResponse {
+  dismissed: boolean;
+}
+
 // Voluntary disclosures. Each field is single-choice from a fixed list, and
 // "decline_to_answer" is one real choice among the others, never a forced
 // default. `null` means the user has not answered at all, which is not the
