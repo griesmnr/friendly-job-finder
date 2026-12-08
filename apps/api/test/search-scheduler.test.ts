@@ -380,12 +380,59 @@ describe("createSearchScheduler", () => {
     // the per-user slot was correctly freed after the first run's
     // failure, so it doesn't stay stuck rejecting later triggers for this
     // user. It does NOT re-exercise the new "deleted before any insert"
-    // path this ticket fixes: by now the user row is already gone, so
+    // path ticket 01b6a85 fixed: by now the user row is already gone, so
     // this run fails immediately at createSearchRun's own INSERT (FK
-    // violation), before the source above is ever reached again (it logs
-    // at the old warn level, "search run failed" -- a separate, already-
-    // existing gap for starting a run against an already-deleted user,
-    // not something this ticket changes or needs to fix).
+    // violation) instead, before the source above is ever reached again.
+    // That path (triggering for an ALREADY-deleted user, as opposed to one
+    // deleted mid-run) used to fall through to the old generic warn level
+    // -- ticket 2a1b1d2's gap, fixed by that ticket and covered by its own
+    // dedicated test below, not re-asserted here beyond "the slot is
+    // free".
+    expect(scheduler.trigger(user.id)).toBe(true);
+    await waitUntil(() => !scheduler.isRunning(user.id));
+
+    await expect(instance.close()).resolves.toBeUndefined();
+  });
+
+  it("ticket 2a1b1d2: triggering a search for a user ALREADY deleted before the call (not mid-run) is also logged at info (never warn), never crashes the process, and frees the slot", async () => {
+    const user = await userWithPreferences("already-deleted@example.com");
+    const lines: string[] = [];
+    const instance = Fastify({
+      logger: { level: "info", stream: { write: (msg: string) => lines.push(msg) } },
+    });
+    // Deleted BEFORE trigger() is ever called -- unlike the two tests
+    // above, which delete the user WHILE the fake source's own search() is
+    // running (i.e. after createSearchRun already succeeded and opened a
+    // row). Here there is no search_runs row at all: the very first
+    // database call runJobSearch makes, createSearchRun's own INSERT,
+    // already violates the FK constraint on search_runs.user_id, before
+    // this source is ever reached.
+    await pool.query("DELETE FROM users WHERE id = $1", [user.id]);
+    const greenhouse = new FakeSource("greenhouse", () => {
+      throw new Error("must never be called: the run should fail before any source is reached");
+    });
+    const scheduler = createSearchScheduler(instance, { sources: { greenhouse } });
+
+    expect(scheduler.trigger(user.id)).toBe(true);
+    // Same "never crashes the process" guarantee as the other two variants:
+    // if the scheduler let this error propagate out of run() unhandled,
+    // isRunning would never settle back to false.
+    await waitUntil(() => !scheduler.isRunning(user.id));
+
+    const entries = parseLogLines(lines);
+    const goneLines = entries.filter((e) => e.msg === "search run stopped: user no longer exists");
+    expect(goneLines).toHaveLength(1);
+    // pino level 30 is "info"; 40 is "warn". Before ticket 2a1b1d2, this
+    // scenario -- triggering for a user already gone, as opposed to one
+    // deleted mid-run -- failed at createSearchRun's own INSERT and fell
+    // through to the generic catch-all branch ("search run failed"),
+    // logged at warn (40). Fixing that inconsistency is the entire point
+    // of this assertion.
+    expect(goneLines[0]?.level).toBe(30);
+    expect(entries.some((e) => e.msg === "search run failed")).toBe(false);
+
+    // The slot is free again: a LATER trigger() for the same user id is
+    // accepted, not stuck "running" forever.
     expect(scheduler.trigger(user.id)).toBe(true);
     await waitUntil(() => !scheduler.isRunning(user.id));
 
