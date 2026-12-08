@@ -319,6 +319,118 @@ describe("createShutdownHandler", () => {
     expect(first).toBe(second);
   });
 
+  // --------------------------------------------------------------------
+  // Overall hard deadline (ticket 6b2d058): found during an opus review
+  // of ff08ead, which only bounded the three onClose drains (24s worst
+  // case). TWO other steps in the same sequence were, and without this,
+  // still are, themselves unbounded: app.close() itself (waits on
+  // in-flight HTTP requests, no requestTimeout) and closePool() (waits on
+  // checked-out connections, no statement_timeout). These tests use a
+  // short injected hardDeadlineMs/forceExit, same technique as the
+  // drainTimeoutMs tests above, rather than waiting out the real 27s.
+  // --------------------------------------------------------------------
+
+  it("forces exit at the hard deadline if app.close() itself hangs (e.g. a stuck in-flight HTTP request) -- a case none of the three onClose drain timeouts cover", async () => {
+    const instance = Fastify({ logger: false });
+    createSearchScheduler(instance, { sources: {}, anthropicClient: null });
+    // Simulates Fastify's own close() waiting forever on an in-flight
+    // request that never finishes -- this happens BEFORE any onClose
+    // drain hook even runs, so SEARCH_RUN_DRAIN_TIMEOUT_MS and friends
+    // cannot bound it; only the overall deadline can.
+    vi.spyOn(instance, "close").mockImplementation(() => new Promise(() => {}));
+    const closePoolSpy = vi.fn(async () => {});
+    const forceExit = vi.fn();
+    const hardDeadlineMs = 100;
+
+    const shutdown = createShutdownHandler(instance, {
+      closePool: closePoolSpy,
+      hardDeadlineMs,
+      forceExit,
+    });
+
+    const startedAt = Date.now();
+    // Deliberately not awaited: runShutdown's own promise never settles
+    // in this scenario (that's the whole point), so awaiting it would
+    // hang this test forever. What's under test is that forceExit still
+    // fires on time regardless.
+    void shutdown("SIGTERM");
+    await waitUntil(() => forceExit.mock.calls.length > 0);
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(elapsedMs).toBeGreaterThanOrEqual(hardDeadlineMs - 30);
+    expect(elapsedMs).toBeLessThan(hardDeadlineMs + 5_000);
+    expect(forceExit).toHaveBeenCalledTimes(1);
+    // closePool() never runs: app.close() -- the step stuck here -- is
+    // still pending when the deadline fires, same real-world ordering
+    // src/shutdown.ts's own doc comment describes (closePool() must not
+    // run until app.close() has finished).
+    expect(closePoolSpy).not.toHaveBeenCalled();
+  });
+
+  it("forces exit at the hard deadline if closePool() itself hangs (e.g. a query that never returns, blocking pool.end()) -- even though app.close() and every onClose drain already finished", async () => {
+    const instance = Fastify({ logger: false });
+    createSearchScheduler(instance, { sources: {}, anthropicClient: null });
+    // Simulates pool.end() waiting forever on a checked-out connection
+    // whose query never returns -- this happens AFTER every onClose
+    // drain has already finished, so it's a different stuck step than
+    // the previous test, and still none of the three drain timeouts
+    // apply to it.
+    const closePoolSpy = vi.fn(() => new Promise<void>(() => {}));
+    const forceExit = vi.fn();
+    const hardDeadlineMs = 100;
+
+    const shutdown = createShutdownHandler(instance, {
+      closePool: closePoolSpy,
+      hardDeadlineMs,
+      forceExit,
+    });
+
+    const startedAt = Date.now();
+    void shutdown("SIGTERM");
+    await waitUntil(() => forceExit.mock.calls.length > 0);
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(elapsedMs).toBeGreaterThanOrEqual(hardDeadlineMs - 30);
+    expect(elapsedMs).toBeLessThan(hardDeadlineMs + 5_000);
+    expect(forceExit).toHaveBeenCalledTimes(1);
+    // closePool() DID get called this time -- proving it's the step
+    // that's stuck, not that app.close() never reached it.
+    expect(closePoolSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not trip the hard deadline on a normal, fast shutdown -- the deadline's existence doesn't slow down or otherwise affect the happy path", async () => {
+    const instance = Fastify({ logger: false });
+    createSearchScheduler(instance, { sources: {}, anthropicClient: null });
+    const closePoolSpy = vi.fn(async () => {});
+    const forceExit = vi.fn();
+    // Short on purpose: if the deadline timer affected the happy path at
+    // all (e.g. shutdown waited for it instead of resolving as soon as
+    // app.close()/closePool() finish), this would either fail outright
+    // (forceExit firing) or make the elapsed-time assertion below fail.
+    const hardDeadlineMs = 100;
+
+    const shutdown = createShutdownHandler(instance, {
+      closePool: closePoolSpy,
+      hardDeadlineMs,
+      forceExit,
+    });
+
+    const startedAt = Date.now();
+    await shutdown("SIGTERM");
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(elapsedMs).toBeLessThan(hardDeadlineMs);
+    expect(closePoolSpy).toHaveBeenCalledTimes(1);
+    expect(forceExit).not.toHaveBeenCalled();
+
+    // The deadline timer is unref()'d and cleared on settle (see
+    // src/shutdown.ts), so it must not still be live and able to fire
+    // after the fact -- wait past where it would have fired and confirm
+    // forceExit is still never called.
+    await new Promise((resolve) => setTimeout(resolve, hardDeadlineMs + 50));
+    expect(forceExit).not.toHaveBeenCalled();
+  });
+
   it("never runs on its own -- building the handler does not close the app or the pool until it is actually invoked", async () => {
     const instance = Fastify({ logger: false });
     createSearchScheduler(instance, { sources: {}, anthropicClient: null });
