@@ -960,6 +960,181 @@ describe("DashboardPage", () => {
     });
   });
 
+  describe("application preferences nudge (ticket 476f4a3)", () => {
+    // Every test here mocks GET /application-preferences explicitly by URL
+    // (apps/api/src/application-preferences/routes.ts's `configured` flag --
+    // true exactly when findApplicationPreferences(userId) !== null) rather
+    // than relying on the single-response-for-everything fetch mock other
+    // tests in this file use, since that signal is exactly what this nudge
+    // keys off and must not be left ambiguous here.
+    function mockFetchWithConfigured(
+      body: ListApplicationsResponse,
+      configured: boolean,
+    ): ReturnType<typeof vi.fn> {
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/application-preferences")) {
+          return Promise.resolve(jsonResponse({ configured }));
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      return fetchMock;
+    }
+
+    it("shows the nudge when applications exist and application preferences have never been configured", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [makeApplication({})],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      mockFetchWithConfigured(body, false);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-preferences-nudge")).toBeInTheDocument();
+      });
+      expect(
+        screen.getByText("Want me to apply for you? Configure your application preferences."),
+      ).toBeInTheDocument();
+    });
+
+    it("does not show the nudge once application preferences are configured", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [makeApplication({})],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      mockFetchWithConfigured(body, true);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-list")).toBeInTheDocument();
+      });
+      // Flush the independent GET /application-preferences effect (fired
+      // on the same mount, resolved by the same mocked fetch) so its
+      // result has definitely been applied before asserting the nudge
+      // never appears -- not just that it hasn't appeared YET.
+      await act(async () => {});
+      expect(screen.queryByTestId("application-preferences-nudge")).not.toBeInTheDocument();
+    });
+
+    it("does not show the nudge when applications.length === 0, even with preferences unconfigured -- that's EmptyState's territory", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [],
+        pagination: { limit: 20, offset: 0, total: 0 },
+      };
+      mockFetchWithConfigured(body, false);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("dashboard-empty-state")).toBeInTheDocument();
+      });
+      await act(async () => {});
+      expect(screen.queryByTestId("application-preferences-nudge")).not.toBeInTheDocument();
+      // EmptyState itself must render exactly as it always does -- this
+      // nudge must not conflate with or alter EmptyState's own content.
+      expect(screen.getByText(/nothing to show yet/i)).toBeInTheDocument();
+    });
+
+    it("never shows the nudge while GET /application-preferences is failing, even with applications loaded -- regression guard for the === false check (not a falsy check)", async () => {
+      // This is the exact distinction applicationPreferencesConfigured's
+      // three states (null/false/true) exist for: `null` must mean "not
+      // loaded yet" OR "never going to load," not "treat as unconfigured."
+      // If the render condition were ever "simplified" to a falsy check
+      // (!applicationPreferencesConfigured instead of
+      // applicationPreferencesConfigured === false), this is the scenario
+      // that would regress -- a user whose GET /application-preferences
+      // fails (500 here, but a network error/hang is the same null-forever
+      // shape) would see the nudge PERMANENTLY, since `null` is falsy too.
+      // Mutate the render condition to confirm this test actually catches
+      // that before trusting it as a guard.
+      const body: ListApplicationsResponse = {
+        applications: [makeApplication({})],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/application-preferences")) {
+          return Promise.resolve(
+            jsonResponse({ error: "internal_error", message: "Something went wrong." }, 500),
+          );
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-list")).toBeInTheDocument();
+      });
+      // Flush the independent GET /application-preferences effect (same
+      // posture as the "already configured" test above) so its failure has
+      // definitely been applied before asserting the nudge never appears.
+      await act(async () => {});
+      expect(screen.queryByTestId("application-preferences-nudge")).not.toBeInTheDocument();
+      // The application list itself must be entirely unaffected by that
+      // failure -- it's a completely independent effect (see
+      // DashboardPage.tsx's loadApplicationPreferencesConfigured comment).
+      expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+    });
+
+    it("never shows the nudge while GET /application-preferences never resolves, even with applications loaded", async () => {
+      // Same regression as above, but for the "still in flight" shape of
+      // `null` rather than the "permanently failed" shape -- both must
+      // render identically (no nudge), which is exactly what `=== false`
+      // guarantees and a falsy check would not.
+      const body: ListApplicationsResponse = {
+        applications: [makeApplication({})],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/application-preferences")) {
+          return new Promise<Response>(() => {
+            // Deliberately never resolves.
+          });
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-list")).toBeInTheDocument();
+      });
+      await act(async () => {});
+      expect(screen.queryByTestId("application-preferences-nudge")).not.toBeInTheDocument();
+      expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+    });
+
+    it("navigates to /application-preferences when the nudge's link is clicked", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [makeApplication({})],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      mockFetchWithConfigured(body, false);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-preferences-nudge")).toBeInTheDocument();
+      });
+
+      const cta = screen.getByTestId("application-preferences-nudge-cta");
+      expect(cta).toHaveAttribute("href", "/application-preferences");
+
+      fireEvent.click(cta);
+
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/application-preferences");
+      });
+    });
+  });
+
   describe("backlog prioritization", () => {
     it("renders backlog-status applications first, ahead of every other status, regardless of load order", async () => {
       const body: ListApplicationsResponse = {
