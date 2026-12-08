@@ -1894,7 +1894,13 @@ describe("DashboardPage", () => {
   });
 
   describe("match-score tri-state rendering (ticket 12f2508)", () => {
-    it("renders a pending badge, not a blank or zero value, for an application with a null matchScore", async () => {
+    it("renders a neutral 'Not scored' pending badge, not a blank/zero value or anything implying a score is imminent, for an application with a null matchScore", async () => {
+      // Review finding on this ticket: "Scoring…" was rejected because
+      // there is no backfill mechanism -- an application created before
+      // this feature shipped, or scored while scoring is disabled (no API
+      // key), shows this badge FOREVER, so copy that implies imminent
+      // action would be actively misleading for those rows. "Not scored"
+      // is the neutral, non-promising rendering.
       const body: ListApplicationsResponse = {
         applications: [
           makeApplication({ id: "1", company: "Pending Co", role: "A", matchScore: null }),
@@ -1911,8 +1917,9 @@ describe("DashboardPage", () => {
 
       expect(screen.getByTestId("match-score-pending")).toBeInTheDocument();
       expect(screen.queryByTestId("match-score-badge")).not.toBeInTheDocument();
-      expect(screen.getByTestId("match-score-pending").textContent).not.toBe("");
+      expect(screen.getByTestId("match-score-pending").textContent).toBe("Not scored");
       expect(screen.getByTestId("match-score-pending").textContent).not.toContain("0");
+      expect(screen.getByTestId("match-score-pending").textContent).not.toContain("Scoring");
     });
 
     it("renders the real score -- including a real 0 -- not a pending badge, for an application with a non-null matchScore", async () => {

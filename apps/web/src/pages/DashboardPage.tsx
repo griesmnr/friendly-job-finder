@@ -1863,7 +1863,15 @@ function ApplicationRow({
               aria-expanded={showRationale}
               aria-label={`Match score ${application.matchScore} -- ${showRationale ? "hide" : "show"} rationale`}
               onClick={() => setShowRationale((value) => !value)}
-              className="rounded-full focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              // inline-flex, not the default inline: a plain <button> is an
+              // inline element whose own line box can add up to ~1px of
+              // extra row height versus a sibling non-interactive Badge
+              // (<span>), on a row with no OTHER button rendered next to it
+              // -- review finding on this ticket. inline-flex matches how
+              // every other actual <button> on this row (Apply for me,
+              // Not interested, etc., all shadcn Button components) already
+              // renders, so this one no longer stands out from them.
+              className="inline-flex rounded-full focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
               <Badge
                 variant="default"
@@ -1880,12 +1888,25 @@ function ApplicationRow({
             // before any row ever mounts), so a null matchScore here is a
             // real signal from the server: this application genuinely
             // hasn't been scored yet, not a value still in flight.
+            //
+            // "Not scored" -- NOT "Scoring…" (review finding on this
+            // ticket): there is no backfill mechanism, so every
+            // application created before this feature shipped, and every
+            // application scored while scoring is disabled (no API key --
+            // see src/matching/scoring.ts's disabledScoreJob), will show
+            // this badge FOREVER with nothing ever changing it. "Scoring…"
+            // promises imminent action that, for those rows, never
+            // actually happens -- exactly the kind of misleading pending
+            // state this ticket's own acceptance criteria rules out.
+            // Neutral, non-promising copy is the honest rendering for a
+            // state this page cannot distinguish from "will stay null
+            // forever."
             <Badge
               variant="default"
               data-testid="match-score-pending"
               className="opacity-60 shrink-0"
             >
-              Scoring…
+              Not scored
             </Badge>
           )}
           <Badge
