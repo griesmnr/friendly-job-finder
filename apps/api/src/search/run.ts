@@ -310,6 +310,10 @@ export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise
         nearLocations: preferences.nearLocations,
         remoteOk: preferences.remoteOk,
         expandNearbyCities: preferences.expandNearbyCities,
+        // ticket 4b7070d, epic 550f649: null (the column's default) is a
+        // no-op in compileJobMatcher, same as every other optional field
+        // here.
+        minAnnualSalaryUsd: preferences.minAnnualSalaryUsd,
       });
 
       // One pipeline per source (ticket b9d0e1c): fetch, filter, then
