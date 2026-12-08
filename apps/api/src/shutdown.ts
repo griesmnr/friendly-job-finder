@@ -58,12 +58,55 @@ import type { FastifyInstance } from "fastify";
  * time -- without that restructuring. If a future ticket needs more
  * per-drain headroom than 8s each allows, concurrent draining under a
  * shared deadline is the next thing to reach for.
+ *
+ * OVERALL HARD DEADLINE (ticket 6b2d058). The 24s above bounds the three
+ * onClose drains ONLY. An opus review of ff08ead pointed out that two
+ * OTHER steps in this same sequence were never bounded at all, by this
+ * file or anything else:
+ *   - `app.close()` itself (this is Fastify's own close, which runs
+ *     BEFORE any onClose hook) waits for every in-flight HTTP request to
+ *     finish, with no requestTimeout configured -- a stuck request blocks
+ *     this step forever, before the 24s of drain budget above is even
+ *     reached.
+ *   - `deps.closePool()` (`pool.end()`, src/db/client.ts) waits for every
+ *     checked-out connection to be released, with no statement_timeout
+ *     configured -- a query that never returns blocks this step forever,
+ *     AFTER all three drains have already finished.
+ * Both are normally fast -- no route calls Anthropic directly inline, and
+ * most queries are quick -- but "normally fast" is not "bounded," and
+ * safety under a real SIGKILL window is the entire point of this file.
+ *
+ * SHUTDOWN_HARD_DEADLINE_MS below is the backstop for BOTH of those,
+ * wrapping the ENTIRE sequence (`app.close()` + all three onClose drains
+ * + `closePool()`) in one ceiling independent of any single step's own
+ * bound, or lack of one. 27s: 3s of headroom under the 30s SIGKILL
+ * assumption stated above -- enough that the deadline fires (and forces
+ * exit) BEFORE a real SIGKILL would land, not at the same instant -- while
+ * still leaving 3s past the already-covered 24s drain worst case for
+ * closePool() and the process's own exit to complete in the case this
+ * ticket is NOT about (nothing stuck, just somewhat slow). It is a
+ * backstop for the two unbounded steps above, not a tightening of the
+ * drains' existing 24s budget.
  */
+export const SHUTDOWN_HARD_DEADLINE_MS = 27_000;
 export interface ShutdownDeps {
   /** Closes the DB pool (src/db/client.ts's closePool). Injectable so
    * tests can observe exactly when this runs relative to the drain,
    * without needing a real pool for every test. */
   closePool: () => Promise<void>;
+  /** Overrides SHUTDOWN_HARD_DEADLINE_MS. Exists for tests that need to
+   * exercise the deadline firing without actually waiting out the real
+   * 27s -- same reasoning, and same name shape, as every other
+   * `xDrainTimeoutMs` override in this codebase (e.g.
+   * src/search/scheduler.ts's `scoringDrainTimeoutMs`). */
+  hardDeadlineMs?: number;
+  /** Called if `hardDeadlineMs` (or SHUTDOWN_HARD_DEADLINE_MS) elapses
+   * before the shutdown sequence (app.close() + all onClose drains +
+   * closePool()) finishes on its own. Defaults to `process.exit(1)` --
+   * the actual safety mechanism this exists for, see this file's OVERALL
+   * HARD DEADLINE comment above. Injectable so tests can observe the
+   * forced-exit case firing without killing the test process itself. */
+  forceExit?: () => void;
 }
 
 /**
@@ -87,6 +130,20 @@ export interface ShutdownDeps {
  * process.on("SIGTERM"/"SIGINT", ...) is src/server.ts's job, so that a
  * process which exits normally (no signal received) never runs this at
  * all -- see that file's own comment.
+ *
+ * Also starts the OVERALL HARD DEADLINE (ticket 6b2d058, see this file's
+ * header comment) on the FIRST call: a timer, independent of
+ * `runShutdown`'s own promise, that calls `deps.forceExit` if
+ * `app.close()` + every onClose drain + `deps.closePool()` haven't
+ * ALL finished by `deps.hardDeadlineMs` (default SHUTDOWN_HARD_DEADLINE_MS).
+ * This is what makes a stuck `app.close()` (an in-flight HTTP request with
+ * no requestTimeout) or a stuck `closePool()` (a connection pool.end() is
+ * still waiting on) unable to hang the process forever, same as the three
+ * onClose drains are already bounded -- those two steps otherwise have NO
+ * bound of their own. Cleared the moment `runShutdown` settles, so a
+ * normal, fast shutdown is never slowed down by this existing: the timer
+ * only ever does something if `runShutdown` is still pending when it
+ * fires.
  */
 export function createShutdownHandler(
   app: FastifyInstance,
@@ -108,7 +165,25 @@ export function createShutdownHandler(
 
   return function shutdown(signal: NodeJS.Signals): Promise<void> {
     if (shutdownPromise === null) {
-      shutdownPromise = runShutdown(signal);
+      const hardDeadlineMs = deps.hardDeadlineMs ?? SHUTDOWN_HARD_DEADLINE_MS;
+      const forceExit = deps.forceExit ?? (() => process.exit(1));
+      // unref()'d so this timer itself never keeps the event loop (or a
+      // test's own event loop) alive -- same discipline as
+      // drainWithTimeout's per-drain timer in shutdown-drain.ts, just not
+      // cleared on the same path: THIS timer's whole job is to fire when
+      // runShutdown does NOT settle in time, so clearing it only on the
+      // "settled" branch below is correct, not a leak.
+      const deadlineTimer = setTimeout(() => {
+        app.log.error(
+          { signal, hardDeadlineMs },
+          "shutdown did not finish within its overall hard deadline: forcing exit",
+        );
+        forceExit();
+      }, hardDeadlineMs);
+      deadlineTimer.unref();
+      shutdownPromise = runShutdown(signal).finally(() => {
+        clearTimeout(deadlineTimer);
+      });
     }
     return shutdownPromise;
   };

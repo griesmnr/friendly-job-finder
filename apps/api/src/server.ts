@@ -93,6 +93,15 @@ app
 // job is wiring it to the two signals -- nothing here runs on a normal
 // exit (no signal received), which is what keeps this change from
 // affecting that path at all.
+//
+// Ticket 6b2d058: createShutdownHandler also starts the OVERALL HARD
+// DEADLINE on the first call below (default SHUTDOWN_HARD_DEADLINE_MS,
+// see src/shutdown.ts's header comment) -- a backstop covering the WHOLE
+// sequence (app.close() + all three onClose drains + closePool()), not
+// just the three drains ff08ead already bounded. Nothing to configure
+// here: using the defaults (no hardDeadlineMs/forceExit override) is
+// exactly what makes this real process.exit(1) rather than the injectable
+// version the tests use.
 const shutdown = createShutdownHandler(app, { closePool });
 
 // Review fix (30b99c9, round 2): createShutdownHandler's own idempotency
