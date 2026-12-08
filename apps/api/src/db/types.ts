@@ -26,8 +26,12 @@ export interface Application {
   /**
    * The posting's original URL, or null when the source had none (the
    * tracker-import script's "NO_URL" case -- see
-   * apps/api/scripts/import-tracker.ts). Used as a match key for that
-   * script; nothing else reads it today.
+   * apps/api/scripts/import-tracker.ts). Originally used only as a match
+   * key for that script; as of ticket f33049c it's also read by
+   * apps/web's "Apply manually" button (DashboardPage.tsx), which opens it
+   * in a new tab -- treat it as untrusted external data (it comes from
+   * job-board fetchers and the tracker import, unvalidated by scheme) if
+   * anything else here starts rendering or redirecting on it too.
    */
   jobUrl: string | null;
   createdAt: Date;

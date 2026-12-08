@@ -93,6 +93,14 @@ export interface ApplicationResponse {
   company: string;
   role: string;
   notes: string | null;
+  /**
+   * The posting's original URL, or null when there isn't one (e.g. a
+   * manually-entered row with no source posting -- see
+   * apps/api/src/db/types.ts's Application.jobUrl, which this mirrors).
+   * Ticket f33049c: the dashboard's "Apply manually" button opens this in
+   * a new tab, and only renders at all when this is non-null.
+   */
+  jobUrl: string | null;
   /** ISO 8601 timestamp string. */
   createdAt: string;
   /** The most recently detected status, or null if no status events have been logged yet. */

@@ -26,6 +26,10 @@ function makeApplication(overrides: Partial<ApplicationResponse>): ApplicationRe
     company: "Acme Co",
     role: "Senior Widget Engineer",
     notes: null,
+    // Null by default, matching most fixtures here that don't care about
+    // the "Apply manually" button (ticket f33049c) -- tests for that button
+    // override this explicitly.
+    jobUrl: null,
     createdAt: "2026-01-01T00:00:00.000Z",
     currentStatus: "applied",
     statusHistory: [],
@@ -1723,6 +1727,242 @@ describe("DashboardPage", () => {
         String(call[0]).includes("/application-preferences"),
       );
       expect(preferencesCalls).toHaveLength(1);
+    });
+  });
+
+  describe("'Apply manually' button (ticket f33049c)", () => {
+    it("renders as a real link that opens the job URL in a new tab, with noopener/noreferrer", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Acme",
+            role: "Engineer",
+            currentStatus: "backlog",
+            jobUrl: "https://jobs.example.com/acme/engineer",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      const link = await screen.findByTestId("apply-manually-button");
+      // A real <a>, not a button with a JS click handler -- verified via
+      // the rendered element's own attributes, not just that a handler ran.
+      expect(link.tagName).toBe("A");
+      expect(link).toHaveAttribute("href", "https://jobs.example.com/acme/engineer");
+      expect(link).toHaveAttribute("target", "_blank");
+      // Both tokens required, in either order -- rel is a space-separated
+      // attribute, not a single fixed string.
+      const rel = link.getAttribute("rel")?.split(/\s+/) ?? [];
+      expect(rel).toContain("noopener");
+      expect(rel).toContain("noreferrer");
+    });
+
+    it("does not render when the application has no job URL", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Acme",
+            role: "Engineer",
+            currentStatus: "backlog",
+            jobUrl: null,
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-row")).toBeInTheDocument();
+      });
+      expect(screen.queryByTestId("apply-manually-button")).not.toBeInTheDocument();
+    });
+
+    it("shows on a backlog row (not yet applied) but not on an applied row, even though both have a job URL", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Backlog Co",
+            role: "A",
+            currentStatus: "backlog",
+            jobUrl: "https://jobs.example.com/1",
+          }),
+          makeApplication({
+            id: "2",
+            company: "Applied Co",
+            role: "B",
+            currentStatus: "applied",
+            jobUrl: "https://jobs.example.com/2",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+
+      const rows = screen.getAllByTestId("application-row");
+      const rowByCompany = (company: string) =>
+        rows.find((row) => row.textContent?.includes(company));
+
+      expect(
+        within(rowByCompany("Backlog Co") as HTMLElement).queryByTestId("apply-manually-button"),
+      ).toBeInTheDocument();
+      expect(
+        within(rowByCompany("Applied Co") as HTMLElement).queryByTestId("apply-manually-button"),
+      ).not.toBeInTheDocument();
+    });
+
+    it("shows on a needs_action row too -- the other member of APPLY_MANUALLY_STATUSES, not just backlog", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Needs Action Co",
+            role: "A",
+            currentStatus: "needs_action",
+            jobUrl: "https://jobs.example.com/1",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("apply-manually-button")).toBeInTheDocument();
+      });
+    });
+
+    it("does not render when jobUrl is a javascript: URL (opus review, security finding) -- an otherwise-eligible row must not become a clickable script link", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Acme",
+            role: "Engineer",
+            currentStatus: "backlog",
+            jobUrl: "javascript:alert(document.cookie)",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-row")).toBeInTheDocument();
+      });
+      expect(screen.queryByTestId("apply-manually-button")).not.toBeInTheDocument();
+    });
+
+    it("does not render for other non-http(s) schemes either (data:, vbscript:) -- the check is an allowlist of http(s), not a blocklist of javascript: alone", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Data URL Co",
+            role: "A",
+            currentStatus: "backlog",
+            jobUrl: "data:text/html,<script>alert(1)</script>",
+          }),
+          makeApplication({
+            id: "2",
+            company: "VBScript Co",
+            role: "B",
+            currentStatus: "backlog",
+            jobUrl: "vbscript:msgbox(1)",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+      expect(screen.queryByTestId("apply-manually-button")).not.toBeInTheDocument();
+    });
+
+    it("does not render when jobUrl is set but the row has no status yet (currentStatus: null) -- a URL alone isn't enough, the row must also be eligible", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "No Status Co",
+            role: "A",
+            currentStatus: null,
+            jobUrl: "https://jobs.example.com/1",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-row")).toBeInTheDocument();
+      });
+      expect(screen.queryByTestId("apply-manually-button")).not.toBeInTheDocument();
+    });
+
+    it("disappears once the row is marked 'Not interested' -- the row moves out of APPLY_MANUALLY_STATUSES, same as it leaving DISMISSIBLE_STATUSES", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "app-1",
+            company: "Acme",
+            role: "Engineer",
+            currentStatus: "backlog",
+            jobUrl: "https://jobs.example.com/acme/engineer",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      const dismissEvent: ApplicationStatusEventResponse = {
+        id: "evt-1",
+        status: "not_interested",
+        detectedAt: "2026-01-02T00:00:00.000Z",
+        source: "manual",
+        rawNote: null,
+      };
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/not-interested")) {
+          return Promise.resolve(jsonResponse(dismissEvent));
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("apply-manually-button")).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByTestId("not-interested-button"));
+
+      await waitFor(() => {
+        expect(screen.getByText("Not interested")).toBeInTheDocument();
+      });
+      expect(screen.queryByTestId("apply-manually-button")).not.toBeInTheDocument();
     });
   });
 

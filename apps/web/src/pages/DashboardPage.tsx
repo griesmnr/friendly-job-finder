@@ -92,6 +92,52 @@ const DISMISSIBLE_STATUSES: readonly ApplicationStatus[] = ["backlog", "needs_ac
 const APPLY_FOR_ME_STATUSES: readonly ApplicationStatus[] = DISMISSIBLE_STATUSES;
 
 /**
+ * Statuses "Apply manually" (ticket f33049c, epic c02e645's sixth child) is
+ * offered for -- again the SAME set as DISMISSIBLE_STATUSES/
+ * APPLY_FOR_ME_STATUSES, for the same reason: this button only makes sense
+ * on a row nothing has been sent for yet. Unlike "Apply for me", this one is
+ * real/functional from day one (opens the posting in a new tab), but "real"
+ * doesn't change which rows it's offered on -- an "applied"/"heard_back"/etc.
+ * row has already moved past the point where opening the original posting to
+ * apply is the relevant action. Kept as its own named constant for the same
+ * "an obvious, single place to split them later" reason as
+ * APPLY_FOR_ME_STATUSES's own doc comment gives.
+ */
+const APPLY_MANUALLY_STATUSES: readonly ApplicationStatus[] = DISMISSIBLE_STATUSES;
+
+/**
+ * Whether `url` is safe to render as a real, clickable `<a href>`: it must
+ * parse as an absolute URL whose scheme is exactly `http:` or `https:`.
+ *
+ * `application.jobUrl` is untrusted data -- it originates from external
+ * job-board fetchers (Greenhouse, Lever, Ashby, Rippling, USAJOBS, etc.)
+ * and the tracker-import script, and nothing on that ingestion path
+ * validates its scheme today. This "Apply manually" button (ticket
+ * f33049c) is the first place in this app that turns that field into a
+ * clickable link, so it's the first place that needs to guard against a
+ * `javascript:...` (or `data:`, `vbscript:`, etc.) value rendering as one.
+ * React 18.3 -- this app's version -- only logs a console warning for a
+ * `javascript:` href; it does NOT refuse to render it (that protection is
+ * React 19+, see https://github.com/facebook/react/pull/26507), so this
+ * check can't be skipped on the assumption React already handles it.
+ *
+ * `new URL` throws on anything that isn't a syntactically valid absolute
+ * URL, which doubles as the "is this even a URL at all" check -- the same
+ * mechanism apps/api's `optionalHttpUrl` (application-preferences/routes.ts)
+ * uses server-side for LinkedIn/GitHub profile URLs, applied here
+ * client-side as a simpler rendering guard rather than a backend
+ * validator.
+ */
+function isHttpUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+/**
  * The signed-in dashboard: every application GET /applications reports,
  * each with its current status.
  *
@@ -1072,6 +1118,29 @@ function ApplicationRow({
   // "Apply for me" only makes sense on a row nothing has been sent for
   // yet.
   const showApplyForMe = status !== null && APPLY_FOR_ME_STATUSES.includes(status);
+  // Ticket f33049c: only on an eligible (not-yet-applied) row, AND only when
+  // this application actually has a posting URL to open -- some
+  // applications (e.g. manually entered without a URL, or rows from before
+  // this field was ever populated) have `jobUrl: null`, and there is
+  // nothing for this button to do in that case. Not rendered disabled in
+  // that case (unlike "Apply for me", which disables rather than hides,
+  // because its gate -- application preferences -- is expected to resolve
+  // true soon after a user configures them): a missing jobUrl on a given
+  // row is permanent, not a "not loaded yet" state, so hiding it entirely
+  // is the more honest rendering.
+  //
+  // `!= null` (loose), not `!== null`: a stale/malformed cached response
+  // could hand this `undefined` rather than a real `null`, and that must
+  // be treated the same as "no URL" -- not as "present." AND `isHttpUrl`
+  // (opus review, security finding): `jobUrl` is untrusted ingestion data
+  // (see that function's doc comment), so a non-http(s) scheme -- most
+  // dangerously `javascript:` -- must hide this button entirely rather
+  // than render a clickable link for it.
+  const showApplyManually =
+    status !== null &&
+    APPLY_MANUALLY_STATUSES.includes(status) &&
+    application.jobUrl != null &&
+    isHttpUrl(application.jobUrl);
 
   /**
    * Scaffolding-only click handler (ticket ae8519d): no API call, no
@@ -1152,6 +1221,26 @@ function ApplicationRow({
           <span className="text-xs text-muted-foreground" data-testid="apply-for-me-toast">
             Apply-bot isn't built yet -- coming soon
           </span>
+        ) : null}
+        {showApplyManually ? (
+          // A real `<a>`, not a JS-driven window.open: this is a plain
+          // external-URL link with no logic to run first, so the anchor
+          // itself is both simpler and more correct (middle-click/open-in-
+          // new-tab/copy-link all keep working for free) than wiring up a
+          // click handler. target="_blank" + rel="noopener noreferrer" is
+          // required, not optional, for a real external link like this --
+          // noopener stops the opened tab from reaching back via
+          // window.opener, noreferrer drops the Referer header.
+          <Button asChild variant="ghost" size="sm">
+            <a
+              href={application.jobUrl ?? undefined}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="apply-manually-button"
+            >
+              Apply manually
+            </a>
+          </Button>
         ) : null}
         {showApplyForMe ? (
           <Button
