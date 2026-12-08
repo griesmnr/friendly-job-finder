@@ -4,6 +4,7 @@ import type {
   VoluntaryDisclosures,
 } from "@friendly-job-finder/shared";
 import { openSecret, sealSecret } from "../crypto/secrets.js";
+import type { ScoredJobFields } from "../matching/scoring.js";
 import { getPool } from "./client.js";
 import type {
   Application,
@@ -623,6 +624,49 @@ export async function createApplicationFromSearch(
   } finally {
     client.release();
   }
+}
+
+/**
+ * Stores one application's match-scoring result (ticket bde55f3, epic
+ * 9e55f38). Written by application id, from src/search/run.ts's
+ * dispatchScoring, once a ScoreJobFn call for that application resolves --
+ * never on the request path that created the application, only from the
+ * detached scoring task fired after.
+ *
+ * All six columns are written together, whatever ScoredJobFields holds --
+ * including every-field-null, which is exactly what today's
+ * disabledScoreJob stub (src/matching/scoring.ts) resolves with. Writing
+ * nulls back is a harmless no-op today (the columns already default to
+ * null), but keeping ONE unconditional write, rather than special-casing
+ * "all null, skip the UPDATE", is what lets a later real scorer
+ * (dc340aa) plug in here with no change to this function or its caller.
+ *
+ * strengths/gaps are passed as JSON strings and cast, same reason as
+ * saveResumeAnalysis's suggested_titles below: pg would serialize a JS
+ * array parameter as a Postgres ARRAY literal, not valid jsonb, and
+ * `null` stringifies to the JSON literal "null", which casts to a real
+ * jsonb null rather than an empty array.
+ */
+export async function saveJobScore(applicationId: string, score: ScoredJobFields): Promise<void> {
+  await getPool().query(
+    `UPDATE applications
+     SET match_score = $2,
+         rationale = $3,
+         level_fit = $4,
+         level_fit_note = $5,
+         strengths = $6::jsonb,
+         gaps = $7::jsonb
+     WHERE id = $1`,
+    [
+      applicationId,
+      score.matchScore,
+      score.rationale,
+      score.levelFit,
+      score.levelFitNote,
+      JSON.stringify(score.strengths),
+      JSON.stringify(score.gaps),
+    ],
+  );
 }
 
 /**

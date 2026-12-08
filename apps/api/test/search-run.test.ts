@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { DataSourceId } from "@friendly-job-finder/shared";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { closePool, getPool } from "../src/db/client.js";
 import {
   addStatusEvent,
@@ -13,6 +13,7 @@ import {
   toJsonbSafeText,
   upsertSearchPreferences,
 } from "../src/db/queries.js";
+import { type ScoreJobFn, type ScoredJobFields, UNSCORED } from "../src/matching/scoring.js";
 import {
   DEFAULT_SOURCE_TIMEOUT_MS,
   SearchRunUserGoneError,
@@ -1910,6 +1911,182 @@ class CountingSource implements JobSource {
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+interface ScoringRow {
+  match_score: number | null;
+  rationale: string | null;
+  level_fit: string | null;
+  level_fit_note: string | null;
+  strengths: unknown;
+  gaps: unknown;
+}
+
+async function scoringColumnsFor(applicationId: string): Promise<ScoringRow> {
+  const result = await pool.query<ScoringRow>(
+    `SELECT match_score, rationale, level_fit, level_fit_note, strengths, gaps
+     FROM applications WHERE id = $1`,
+    [applicationId],
+  );
+  return result.rows[0];
+}
+
+describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
+  it("a new application's scoring columns are all null (the default, no-op disabledScoreJob stub)", async () => {
+    const user = await userWithPreferences();
+    const greenhouse = staticSource("greenhouse", [
+      posting("greenhouse", {
+        title: "Software Engineer",
+        company: "Acme",
+        jobUrl: "https://gh.example/scoring-1",
+      }),
+    ]);
+
+    // No `scoreJob` in deps -- the default (disabledScoreJob) applies.
+    const outcome = await runJobSearch(user.id, { sources: { greenhouse } });
+    expect(outcome.newApplicationIds).toHaveLength(1);
+
+    expect(await scoringColumnsFor(outcome.newApplicationIds[0])).toEqual({
+      match_score: null,
+      rationale: null,
+      level_fit: null,
+      level_fit_note: null,
+      strengths: null,
+      gaps: null,
+    });
+  });
+
+  it("dispatches a scoring task for every newly created application, using the NormalizedJob already in memory -- not re-fetched", async () => {
+    const user = await userWithPreferences({ titleInclude: ["Engineer"] });
+    const greenhouse = staticSource("greenhouse", [
+      posting("greenhouse", {
+        title: "Backend Engineer",
+        company: "Acme",
+        description: "Build APIs.",
+        jobUrl: "https://gh.example/scoring-2a",
+      }),
+      posting("greenhouse", {
+        title: "Frontend Engineer",
+        company: "Acme",
+        description: "Build UIs.",
+        jobUrl: "https://gh.example/scoring-2b",
+      }),
+    ]);
+
+    const scoredJobs: NormalizedJob[] = [];
+    const scoreJob: ScoreJobFn = async (job) => {
+      scoredJobs.push(job);
+      return UNSCORED;
+    };
+
+    const outcome = await runJobSearch(user.id, { sources: { greenhouse }, scoreJob });
+    expect(outcome.newApplicationIds).toHaveLength(2);
+
+    // Dispatched for every new application -- fire-and-forget, so give its
+    // microtasks a turn before counting.
+    await vi.waitFor(() => expect(scoredJobs).toHaveLength(2));
+    expect(scoredJobs.map((job) => job.title).sort()).toEqual([
+      "Backend Engineer",
+      "Frontend Engineer",
+    ]);
+    // The exact in-memory NormalizedJob, not a re-fetched/re-derived one:
+    // description survives, which nothing re-fetched from the database
+    // could reproduce (applications has no description column at all).
+    expect(scoredJobs.map((job) => job.description).sort()).toEqual(["Build APIs.", "Build UIs."]);
+  });
+
+  it("persists whatever scoreJob resolves with, once its detached task settles", async () => {
+    const user = await userWithPreferences({ titleInclude: ["Engineer"] });
+    const greenhouse = staticSource("greenhouse", [
+      posting("greenhouse", {
+        title: "Staff Engineer",
+        company: "Acme",
+        jobUrl: "https://gh.example/scoring-3",
+      }),
+    ]);
+
+    const scored: ScoredJobFields = {
+      matchScore: 82,
+      rationale: "Strong backend overlap; leveling is a stretch.",
+      levelFit: "underqualified",
+      levelFitNote: "This posting is written for more years than the resume shows.",
+      strengths: ["Node.js", "Postgres"],
+      gaps: ["Kubernetes"],
+    };
+    const scoreJob: ScoreJobFn = async () => scored;
+
+    const outcome = await runJobSearch(user.id, { sources: { greenhouse }, scoreJob });
+    const applicationId = outcome.newApplicationIds[0];
+
+    await vi.waitFor(async () => {
+      expect(await scoringColumnsFor(applicationId)).toEqual({
+        match_score: 82,
+        rationale: "Strong backend overlap; leveling is a stretch.",
+        level_fit: "underqualified",
+        level_fit_note: "This posting is written for more years than the resume shows.",
+        strengths: ["Node.js", "Postgres"],
+        gaps: ["Kubernetes"],
+      });
+    });
+  });
+
+  it("a scoreJob that rejects leaves the application's scoring columns null, and never rejects/throws out of runJobSearch", async () => {
+    const user = await userWithPreferences({ titleInclude: ["Engineer"] });
+    const greenhouse = staticSource("greenhouse", [
+      posting("greenhouse", {
+        title: "Data Engineer",
+        company: "Acme",
+        jobUrl: "https://gh.example/scoring-4",
+      }),
+    ]);
+    const scoreJob: ScoreJobFn = async () => {
+      throw new Error("simulated scorer outage");
+    };
+
+    const outcome = await runJobSearch(user.id, { sources: { greenhouse }, scoreJob });
+    const applicationId = outcome.newApplicationIds[0];
+
+    // Give the detached, rejecting task a turn to settle (and to prove it
+    // does NOT surface as an unhandled rejection that would fail this
+    // test/process).
+    await sleep(20);
+    expect(await scoringColumnsFor(applicationId)).toEqual({
+      match_score: null,
+      rationale: null,
+      level_fit: null,
+      level_fit_note: null,
+      strengths: null,
+      gaps: null,
+    });
+  });
+
+  it("the search response never waits on scoring: runJobSearch resolves while scoreJob's promise is still pending", async () => {
+    const user = await userWithPreferences({ titleInclude: ["Engineer"] });
+    const greenhouse = staticSource("greenhouse", [
+      posting("greenhouse", {
+        title: "Platform Engineer",
+        company: "Acme",
+        jobUrl: "https://gh.example/scoring-5",
+      }),
+    ]);
+
+    let releaseScore: (() => void) | undefined;
+    const scoreJob: ScoreJobFn = () =>
+      new Promise((resolve) => {
+        releaseScore = () => resolve(UNSCORED);
+      });
+
+    // If runJobSearch (or anything it awaits) ever awaited scoreJob's
+    // result directly, this would hang until the test's own timeout --
+    // releaseScore is deliberately never called before this await.
+    const outcome = await runJobSearch(user.id, { sources: { greenhouse }, scoreJob });
+
+    expect(outcome.newApplicationIds).toHaveLength(1);
+    expect(releaseScore).toBeDefined();
+
+    // Clean up the still-pending promise so it cannot leak into another test.
+    releaseScore?.();
+  });
+});
 
 describe("runJobSearch -- one adapter call per source per run (ticket e0a549a)", () => {
   it("a user with 4 saved title phrases triggers exactly ONE search() call per selected source, carrying all 4 phrases", async () => {

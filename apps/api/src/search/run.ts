@@ -4,9 +4,11 @@ import {
   createSearchRun,
   findSearchPreferences,
   finishSearchRun,
+  saveJobScore,
   userExists,
 } from "../db/queries.js";
 import type { SearchRunSourceResult, SearchRunTrigger } from "../db/types.js";
+import { type ScoreJobFn, disabledScoreJob } from "../matching/scoring.js";
 import { type JobSource, type NormalizedJob, SourceError } from "../sources/types.js";
 import { compileJobMatcher } from "./filter.js";
 
@@ -70,6 +72,23 @@ export interface JobSearchDeps {
   triggeredBy?: SearchRunTrigger;
   /** Per-source overall time budget; see DEFAULT_SOURCE_TIMEOUT_MS. */
   sourceTimeoutMs?: number;
+  /**
+   * Match-scoring trigger (ticket bde55f3, epic 9e55f38). Called once per
+   * NEWLY CREATED application, with the NormalizedJob already in memory --
+   * never re-fetched. Defaults to src/matching/scoring.ts's
+   * disabledScoreJob, the same "feature present but nothing configured
+   * yet" contract `sources` above (default `{}`) and
+   * src/resumes/analysis.ts's disabledResumeAnalyzer default already use,
+   * so every existing test and every caller that does not think about this
+   * gets "no scoring happens" rather than a surprise live call.
+   *
+   * NEVER AWAITED by runOneSource below (see dispatchScoring): dc340aa's
+   * real Claude-backed scorer, or ef3d963's bounded-concurrency batch
+   * runner wrapping it, can take real wall-clock time without the search
+   * HTTP response waiting on it even a millisecond longer than it does
+   * today.
+   */
+  scoreJob?: ScoreJobFn;
 }
 
 export interface SearchRunResult {
@@ -231,6 +250,7 @@ interface FetchOutcome {
 export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise<SearchRunResult> {
   const triggeredBy = deps.triggeredBy ?? "manual";
   const timeoutMs = deps.sourceTimeoutMs ?? DEFAULT_SOURCE_TIMEOUT_MS;
+  const scoreJob = deps.scoreJob ?? disabledScoreJob;
   let run: Awaited<ReturnType<typeof createSearchRun>>;
   try {
     run = await createSearchRun(userId, triggeredBy);
@@ -370,6 +390,12 @@ export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise
           if (created !== null) {
             result.newCount += 1;
             newApplicationIds.push(created.id);
+            // Ticket bde55f3: fire scoring for this application using the
+            // `job` object already in memory -- NOT re-fetched -- the
+            // moment it exists. Never awaited: see dispatchScoring's own
+            // doc comment for why this can never slow down the response
+            // this function eventually returns.
+            void dispatchScoring(created.id, job, scoreJob);
           }
         }
       };
@@ -834,6 +860,45 @@ export function truncate(text: string, max = MAX_ERROR_LENGTH): string {
  */
 function stripNul(text: string): string {
   return text.includes("\u0000") ? text.replaceAll("\u0000", "") : text;
+}
+
+/**
+ * Fires scoring for one just-created application (ticket bde55f3, epic
+ * 9e55f38) and persists whatever `scoreJob` resolves with. Called
+ * fire-and-forget (`void dispatchScoring(...)`, never `await`ed) from
+ * runOneSource above -- the ONE deliberate choice this ticket makes so that
+ * a real, Claude-backed `scoreJob` (dc340aa) or a bounded-concurrency batch
+ * wrapper around it (ef3d963), neither of which exists yet, can take real
+ * wall-clock time without the search HTTP response waiting on it even a
+ * millisecond longer than it does today. `job` is the NormalizedJob already
+ * in memory at the call site -- never re-fetched from the database or a
+ * source adapter.
+ *
+ * NEVER THROWS, NEVER REJECTS: this runs detached from the request that
+ * triggered it, with no caller left to catch anything by the time it
+ * settles, so an unhandled rejection here would otherwise crash the
+ * process. `scoreJob` is also untrusted injected code (today,
+ * disabledScoreJob; later, a real implementation) that this function does
+ * not assume is well-behaved. A failure -- scoreJob rejecting, or the
+ * UPDATE itself failing (e.g. the application was deleted in the meantime)
+ * -- just means the application's scoring columns stay in whatever state
+ * they were already in (null, same as every application starts), exactly
+ * as if no scoring had been attempted. There is no logger threaded this
+ * deep into run.ts to report the failure to (same as fetchFromSource's
+ * `work.catch(() => {})` above); a later ticket that wants that visibility
+ * can add it alongside whatever logging context it brings.
+ */
+async function dispatchScoring(
+  applicationId: string,
+  job: NormalizedJob,
+  scoreJob: ScoreJobFn,
+): Promise<void> {
+  try {
+    const score = await scoreJob(job);
+    await saveJobScore(applicationId, score);
+  } catch {
+    // Swallowed deliberately -- see this function's own doc comment.
+  }
 }
 
 /**

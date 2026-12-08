@@ -1,4 +1,4 @@
-import { APPLICATION_STATUSES } from "@friendly-job-finder/shared";
+import { APPLICATION_STATUSES, LEVEL_FITS } from "@friendly-job-finder/shared";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { closePool, getPool } from "../src/db/client.js";
 import {
@@ -322,6 +322,31 @@ describe("schema drift guards", () => {
     ).sort();
 
     expect(allowedInDb).toEqual([...APPLICATION_STATUSES].sort());
+  });
+
+  it("keeps applications' level_fit CHECK constraint in sync with packages/shared's LEVEL_FITS", async () => {
+    // Same reasoning as the status_events test above, for
+    // applications_level_fit_check (ticket bde55f3, epic 9e55f38,
+    // add-match-scoring-columns-to-applications migration). Only one
+    // migration has ever written this constraint so far -- no widen/narrow
+    // history yet, unlike status_events_status_check -- but the same
+    // "constant could drift from the constraint with no new migration to
+    // catch it" risk applies from day one.
+    const result = await pool.query<{ definition: string }>(
+      `SELECT pg_get_constraintdef(oid) AS definition
+       FROM pg_constraint
+       WHERE conrelid = 'applications'::regclass
+         AND conname = 'applications_level_fit_check'`,
+    );
+
+    expect(result.rows).toHaveLength(1);
+
+    const allowedInDb = Array.from(
+      result.rows[0].definition.matchAll(/'([^']*)'::text/g),
+      (match) => match[1],
+    ).sort();
+
+    expect(allowedInDb).toEqual([...LEVEL_FITS].sort());
   });
 });
 

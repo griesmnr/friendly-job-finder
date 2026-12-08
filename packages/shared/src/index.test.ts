@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   APPLICATION_STATUSES,
   DATA_SOURCE_IDS,
+  LEVEL_FITS,
   isApplicationStatus,
   isDataSourceId,
+  isLevelFit,
 } from "./index.js";
 
 describe("isApplicationStatus", () => {
@@ -38,6 +40,24 @@ describe("APPLICATION_STATUSES", () => {
       "closed",
       "not_interested",
     ]);
+  });
+});
+
+describe("isLevelFit", () => {
+  it("accepts every known level fit", () => {
+    for (const levelFit of LEVEL_FITS) {
+      expect(isLevelFit(levelFit)).toBe(true);
+    }
+  });
+
+  it("rejects an unknown value", () => {
+    expect(isLevelFit("overqualified ")).toBe(false);
+  });
+});
+
+describe("LEVEL_FITS", () => {
+  it("is exactly the 3-value set the scoring call's levelFit schema field uses", () => {
+    expect(LEVEL_FITS).toEqual(["underqualified", "well_matched", "overqualified"]);
   });
 });
 
