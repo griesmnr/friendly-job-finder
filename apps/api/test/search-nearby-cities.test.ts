@@ -705,6 +705,54 @@ describe("nearbyCityExpansionWarnings -- the caller-facing, never-silent half", 
     expect(nearbyCityExpansionWarnings("   ")).toEqual([]);
   });
 
+  it("PARTIAL FAILURE, NOT JUST TOTAL FAILURE (ticket 9cdd004 fix): a multi-city phrase that resolves one city and leaves another ambiguous still warns about the unresolved one", () => {
+    // The actual bug flagged in 2a1594a's review: "Seattle; Boston" expands
+    // "Seattle" fine (so the phrase is NOT a total failure -- matchers is
+    // non-empty), but "Boston" is ambiguous nationwide (GA, IN, MA) and used
+    // to be dropped with no warning at all, because the old warning
+    // condition only fired when the WHOLE phrase resolved to zero matchers.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const matchers = compileNearbyCityMatchers("Seattle; Boston");
+    // Seattle half still expands normally -- the fix must not cost the part
+    // that DID resolve.
+    expect(matchers.length).toBeGreaterThan(0);
+    expect(matchers.some((m) => m("Bellevue, WA"))).toBe(true);
+    // ...but the Boston half must still surface a warning, not silence.
+    expect(warn).toHaveBeenCalledTimes(1);
+    const logged = warn.mock.calls[0][0] as string;
+    expect(logged).toContain("boston");
+    for (const state of ["GA", "IN", "MA"]) expect(logged).toContain(state);
+    warn.mockRestore();
+
+    const warnings = nearbyCityExpansionWarnings("Seattle; Boston");
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("boston");
+    for (const state of ["GA", "IN", "MA"]) expect(warnings[0]).toContain(state);
+  });
+
+  it("PARTIAL FAILURE: a resolved city plus a wrong-region segment still warns about the wrong-region one", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    // "Olympia" (unambiguous nationwide) resolves; "Seattle, TX" names a
+    // region with no matching dataset entry for Seattle, so that second
+    // mention is the unresolved segment here.
+    const warnings = nearbyCityExpansionWarnings("Olympia; Seattle, TX");
+    expect(warnings.length).toBeGreaterThan(0);
+    expect(warnings.join(" ")).toContain("seattle");
+    expect(warnings.join(" ")).toContain("TX");
+    const matchers = compileNearbyCityMatchers("Olympia; Seattle, TX");
+    expect(matchers.length).toBeGreaterThan(0);
+    expect(warn.mock.calls.length).toBeGreaterThan(0);
+    warn.mockRestore();
+  });
+
+  it("MUTATION CHECK: a phrase resolving every segment cleanly still warns about nothing, even with multiple cities", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(nearbyCityExpansionWarnings("Seattle; Olympia")).toEqual([]);
+    expect(compileNearbyCityMatchers("Seattle; Olympia").length).toBeGreaterThan(0);
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
   it("never throws, on any input shape", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     for (const phrase of [

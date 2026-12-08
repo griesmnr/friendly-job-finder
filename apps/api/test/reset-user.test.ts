@@ -184,6 +184,7 @@ async function seedUser(email: string, applicationCount: number): Promise<string
     titleInclude: ["Engineer"],
     nearLocations: ["Portland"],
     remoteOk: true,
+    expandNearbyCities: false,
     dataSources: [],
   });
   const finishedRun = await createSearchRun(user.id, "manual");
@@ -655,6 +656,7 @@ describe("resetUser --confirm under concurrent writes: printed counts are exactl
           titleInclude: ["Late"],
           nearLocations: [],
           remoteOk: false,
+          expandNearbyCities: false,
           dataSources: [],
         }),
       // The row it would update is gone, so it tries to insert a fresh one

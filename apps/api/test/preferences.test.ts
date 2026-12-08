@@ -73,7 +73,12 @@ const VALID_PAYLOAD = {
  * row has been saved, so this is still just an alias for readability at
  * each call site below, not a different shape.
  */
-const VALID_PAYLOAD_RESPONSE = { ...VALID_PAYLOAD, configured: true };
+const VALID_PAYLOAD_RESPONSE = {
+  ...VALID_PAYLOAD,
+  configured: true,
+  expandNearbyCities: false,
+  nearbyCityWarnings: [],
+};
 
 describe("GET /preferences", () => {
   it("requires authentication: an unauthenticated request gets 401", async () => {
@@ -102,6 +107,8 @@ describe("GET /preferences", () => {
       nearLocations: [],
       remoteOk: false,
       dataSources: [],
+      expandNearbyCities: false,
+      nearbyCityWarnings: [],
       configured: false,
     });
   });
@@ -134,6 +141,8 @@ describe("GET /preferences", () => {
       nearLocations: [],
       remoteOk: false,
       dataSources: [],
+      expandNearbyCities: false,
+      nearbyCityWarnings: [],
       configured: true,
     });
   });
@@ -176,6 +185,8 @@ describe("PUT /preferences", () => {
       nearLocations: ["Seattle, WA", "Remote"],
       remoteOk: true,
       dataSources: ["greenhouse", "lever", "ashby"],
+      expandNearbyCities: false,
+      nearbyCityWarnings: [],
       configured: true,
     });
 
@@ -190,6 +201,8 @@ describe("PUT /preferences", () => {
       nearLocations: ["Seattle, WA", "Remote"],
       remoteOk: true,
       dataSources: ["greenhouse", "lever", "ashby"],
+      expandNearbyCities: false,
+      nearbyCityWarnings: [],
       configured: true,
     });
   });
@@ -229,6 +242,8 @@ describe("PUT /preferences", () => {
       nearLocations: ["Austin, TX"],
       remoteOk: true,
       dataSources: ["usajobs"],
+      expandNearbyCities: false,
+      nearbyCityWarnings: [],
       configured: true,
     });
 
@@ -252,6 +267,8 @@ describe("PUT /preferences", () => {
       nearLocations: ["Austin, TX"],
       remoteOk: true,
       dataSources: ["usajobs"],
+      expandNearbyCities: false,
+      nearbyCityWarnings: [],
       configured: true,
     });
   });
@@ -279,6 +296,8 @@ describe("PUT /preferences", () => {
       nearLocations: [],
       remoteOk: true,
       dataSources: [],
+      expandNearbyCities: false,
+      nearbyCityWarnings: [],
       configured: true,
     });
   });
@@ -337,6 +356,8 @@ describe("PUT /preferences", () => {
       nearLocations: [],
       remoteOk: false,
       dataSources: [],
+      expandNearbyCities: false,
+      nearbyCityWarnings: [],
       configured: false,
     });
   });
@@ -469,6 +490,8 @@ describe("PUT /preferences", () => {
       nearLocations: ["Seattle, WA"],
       remoteOk: false,
       dataSources: [],
+      expandNearbyCities: false,
+      nearbyCityWarnings: [],
       configured: true,
     });
   });
@@ -496,6 +519,8 @@ describe("PUT /preferences", () => {
       nearLocations: ["Seattle"],
       remoteOk: false,
       dataSources: [],
+      expandNearbyCities: false,
+      nearbyCityWarnings: [],
       configured: true,
     });
   });
@@ -523,6 +548,8 @@ describe("PUT /preferences", () => {
       nearLocations: [],
       remoteOk: false,
       dataSources: ["lever"],
+      expandNearbyCities: false,
+      nearbyCityWarnings: [],
       configured: true,
     });
   });
@@ -813,6 +840,8 @@ describe("PUT /preferences", () => {
         nearLocations: [],
         remoteOk: false,
         dataSources: [],
+        expandNearbyCities: false,
+        nearbyCityWarnings: [],
         configured: false,
       });
     });
@@ -874,6 +903,8 @@ describe("PUT /preferences", () => {
         nearLocations: [],
         remoteOk: false,
         dataSources: [],
+        expandNearbyCities: false,
+        nearbyCityWarnings: [],
         configured: false,
       });
     });
@@ -899,7 +930,9 @@ describe("PUT /preferences", () => {
     expect(Object.keys(response.json() as object).sort()).toEqual([
       "configured",
       "dataSources",
+      "expandNearbyCities",
       "nearLocations",
+      "nearbyCityWarnings",
       "remoteOk",
       "titleInclude",
     ]);
@@ -935,6 +968,8 @@ describe("PUT /preferences", () => {
       nearLocations: [],
       remoteOk: false,
       dataSources: [],
+      expandNearbyCities: false,
+      nearbyCityWarnings: [],
       configured: false,
     });
   });
@@ -984,11 +1019,206 @@ describe("PUT /preferences", () => {
       nearLocations: ["Bob's City"],
       remoteOk: true,
       dataSources: ["usajobs"],
+      expandNearbyCities: false,
+      nearbyCityWarnings: [],
       configured: true,
     });
 
     const rows = (await pool.query("SELECT COUNT(*) AS count FROM search_preferences")).rows;
     expect(Number(rows[0].count)).toBe(2);
+  });
+
+  // --------------------------------------------------------------------------
+  // "include nearby cities" (ticket 9cdd004, epic d62da24): the opt-in
+  // expandNearbyCities flag persists, and its unresolved-phrase warnings
+  // (nearbyCityExpansionWarnings) ride along in the response without being
+  // lost. See test/search-filter.test.ts for the flag actually changing
+  // match behavior, and test/search-nearby-cities.test.ts for the matching
+  // engine's own exhaustive unit tests.
+  // --------------------------------------------------------------------------
+  describe("expandNearbyCities", () => {
+    it("persists true, and GET after reload reflects exactly what was saved", async () => {
+      const app = buildApp({ logger: false });
+      const user = await createUser("expand-on@example.com");
+      const token = await signInAs(user.id);
+
+      const saveResponse = await app.inject({
+        method: "PUT",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        payload: {
+          titleInclude: ["Engineer"],
+          nearLocations: ["Seattle"],
+          remoteOk: false,
+          expandNearbyCities: true,
+          dataSources: [],
+        },
+      });
+      expect(saveResponse.statusCode).toBe(200);
+      expect((saveResponse.json() as { expandNearbyCities: boolean }).expandNearbyCities).toBe(
+        true,
+      );
+
+      const getResponse = await app.inject({
+        method: "GET",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+      });
+      expect((getResponse.json() as { expandNearbyCities: boolean }).expandNearbyCities).toBe(true);
+    });
+
+    it("defaults to false when omitted entirely -- the currently-deployed web client does not send this field yet", async () => {
+      const app = buildApp({ logger: false });
+      const user = await createUser("expand-omitted@example.com");
+      const token = await signInAs(user.id);
+
+      const response = await app.inject({
+        method: "PUT",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        payload: {
+          titleInclude: ["Engineer"],
+          nearLocations: [],
+          remoteOk: false,
+          dataSources: [],
+          // expandNearbyCities intentionally omitted.
+        },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toEqual({
+        titleInclude: ["Engineer"],
+        nearLocations: [],
+        remoteOk: false,
+        dataSources: [],
+        expandNearbyCities: false,
+        nearbyCityWarnings: [],
+        configured: true,
+      });
+    });
+
+    it("rejects a non-boolean expandNearbyCities with a clean 400", async () => {
+      const app = buildApp({ logger: false });
+      const user = await createUser("expand-bad-type@example.com");
+      const token = await signInAs(user.id);
+
+      const response = await app.inject({
+        method: "PUT",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        payload: {
+          titleInclude: [],
+          nearLocations: [],
+          remoteOk: false,
+          expandNearbyCities: "yes",
+          dataSources: [],
+        },
+      });
+
+      expect(response.statusCode).toBe(400);
+      expect((response.json() as { error: string }).error).toBe("invalid_expand_nearby_cities");
+    });
+
+    it("NEVER SILENT: a resolvable nearLocations entry surfaces no warning when the flag is on", async () => {
+      const app = buildApp({ logger: false });
+      const user = await createUser("expand-clean@example.com");
+      const token = await signInAs(user.id);
+
+      const response = await app.inject({
+        method: "PUT",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        payload: {
+          titleInclude: ["Engineer"],
+          nearLocations: ["Seattle"],
+          remoteOk: false,
+          expandNearbyCities: true,
+          dataSources: [],
+        },
+      });
+
+      expect((response.json() as { nearbyCityWarnings: string[] }).nearbyCityWarnings).toEqual([]);
+    });
+
+    it("NEVER SILENT: an unresolvable nearLocations entry surfaces a warning when the flag is on", async () => {
+      const app = buildApp({ logger: false });
+      const user = await createUser("expand-warns@example.com");
+      const token = await signInAs(user.id);
+
+      const response = await app.inject({
+        method: "PUT",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        payload: {
+          titleInclude: ["Engineer"],
+          nearLocations: ["Timbuktu"],
+          remoteOk: false,
+          expandNearbyCities: true,
+          dataSources: [],
+        },
+      });
+
+      const warnings = (response.json() as { nearbyCityWarnings: string[] }).nearbyCityWarnings;
+      expect(warnings.length).toBeGreaterThan(0);
+      expect(warnings.join(" ")).toContain("Timbuktu");
+
+      // Still rides along on a later GET, not just the save response.
+      const getResponse = await app.inject({
+        method: "GET",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+      });
+      expect((getResponse.json() as { nearbyCityWarnings: string[] }).nearbyCityWarnings).toEqual(
+        warnings,
+      );
+    });
+
+    it("NEVER SILENT, PARTIAL FAILURE (ticket 9cdd004 comment #1): a multi-city entry that resolves one city and leaves another ambiguous still surfaces a warning for the unresolved one", async () => {
+      const app = buildApp({ logger: false });
+      const user = await createUser("expand-partial@example.com");
+      const token = await signInAs(user.id);
+
+      const response = await app.inject({
+        method: "PUT",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        payload: {
+          titleInclude: ["Engineer"],
+          // "Seattle" resolves cleanly; "Boston" is ambiguous nationwide
+          // (GA, IN, MA) with no state given -- the exact shape flagged in
+          // 2a1594a's review as silently dropped before this fix.
+          nearLocations: ["Seattle; Boston"],
+          remoteOk: false,
+          expandNearbyCities: true,
+          dataSources: [],
+        },
+      });
+
+      const warnings = (response.json() as { nearbyCityWarnings: string[] }).nearbyCityWarnings;
+      expect(warnings.length).toBeGreaterThan(0);
+      expect(warnings.join(" ").toLowerCase()).toContain("boston");
+    });
+
+    it("produces no warnings at all when the flag is false, even for an entry that would otherwise warn", async () => {
+      const app = buildApp({ logger: false });
+      const user = await createUser("expand-off-no-warn@example.com");
+      const token = await signInAs(user.id);
+
+      const response = await app.inject({
+        method: "PUT",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        payload: {
+          titleInclude: ["Engineer"],
+          nearLocations: ["Timbuktu"],
+          remoteOk: false,
+          expandNearbyCities: false,
+          dataSources: [],
+        },
+      });
+
+      expect((response.json() as { nearbyCityWarnings: string[] }).nearbyCityWarnings).toEqual([]);
+    });
   });
 });
 
@@ -1141,6 +1371,8 @@ describe("GET /preferences/suggested-titles", () => {
       nearLocations: [],
       remoteOk: false,
       dataSources: [],
+      expandNearbyCities: false,
+      nearbyCityWarnings: [],
       configured: false,
     });
   });

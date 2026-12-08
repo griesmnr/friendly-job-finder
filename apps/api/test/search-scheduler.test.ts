@@ -82,6 +82,7 @@ async function userWithPreferences(email: string) {
     titleInclude: ["Software Engineer"],
     nearLocations: [],
     remoteOk: false,
+    expandNearbyCities: false,
     dataSources: ["greenhouse"],
   });
   return user;

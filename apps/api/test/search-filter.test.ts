@@ -214,4 +214,132 @@ describe("compileJobMatcher", () => {
       );
     });
   });
+
+  // --------------------------------------------------------------------------
+  // "include nearby cities" (ticket 9cdd004, epic d62da24): wiring
+  // nearbyCities.ts's distance-based matcher into the real filter, behind
+  // the opt-in expandNearbyCities flag. Pure unit tests only -- no
+  // database, no preferences route. See test/preferences.test.ts for the
+  // flag's persistence and test/search-nearby-cities.test.ts for the
+  // matching engine's own exhaustive unit tests (region collisions, radius
+  // edges, warnings); this block only proves the engine is wired through
+  // compileJobMatcher correctly and that the flag off path is untouched.
+  // --------------------------------------------------------------------------
+  describe("expandNearbyCities (nearby-city expansion, opt-in)", () => {
+    it("OFF BY DEFAULT: a phrase that WOULD expand with the flag on changes nothing when it is omitted or false", () => {
+      // "Bellevue, WA" never literally says "Seattle" -- with the flag off
+      // (the default), nearLocations: ["Seattle"] must not match it, exactly
+      // as it never has.
+      const flagOmitted = compileJobMatcher({
+        titleInclude: ["Software Engineer"],
+        nearLocations: ["Seattle"],
+        remoteOk: false,
+      });
+      const flagFalse = compileJobMatcher({
+        titleInclude: ["Software Engineer"],
+        nearLocations: ["Seattle"],
+        remoteOk: false,
+        expandNearbyCities: false,
+      });
+      const flagTrue = compileJobMatcher({
+        titleInclude: ["Software Engineer"],
+        nearLocations: ["Seattle"],
+        remoteOk: false,
+        expandNearbyCities: true,
+      });
+      const bellevuePosting = job({ title: "Software Engineer", location: "Bellevue, WA" });
+
+      expect(flagOmitted(bellevuePosting)).toBe(false);
+      expect(flagFalse(bellevuePosting)).toBe(false);
+      // Proves this phrase genuinely WOULD have expanded -- the flag, not
+      // the phrase or the posting, is what made the difference above.
+      expect(flagTrue(bellevuePosting)).toBe(true);
+    });
+
+    it('ON: a real-data-shaped Seattle-metro posting that never says "Seattle" now matches (reference app\'s own validation: 29 of 200 real postings had this shape)', () => {
+      const matches = compileJobMatcher({
+        titleInclude: ["Software Engineer"],
+        nearLocations: ["Seattle"],
+        remoteOk: false,
+        expandNearbyCities: true,
+      });
+
+      // Real shapes from the reference corpus (see nearbyCities.ts's header
+      // for the exact counts and company examples): single-city Bellevue
+      // postings in a few different real punctuation/suffix styles, plus a
+      // multi-city posting pairing Bellevue with an out-of-state office.
+      expect(
+        matches(job({ title: "Senior Software Engineer", location: "Bellevue, Washington" })),
+      ).toBe(true);
+      expect(matches(job({ title: "Software Engineer I", location: "Bellevue, WA" }))).toBe(true);
+      expect(matches(job({ title: "Software Engineer", location: "Bellevue, WA, USA" }))).toBe(
+        true,
+      );
+      expect(
+        matches(
+          job({
+            title: "Senior Software Engineer",
+            location: "Bellevue, WA; Menlo Park, CA",
+          }),
+        ),
+      ).toBe(true);
+
+      // A genuinely out-of-radius posting still does not match -- expansion
+      // is additive, not "accept anything".
+      expect(matches(job({ title: "Software Engineer", location: "Austin, TX" }))).toBe(false);
+    });
+
+    it("the caller's own literal phrase still matches first, unmodified, even with the flag on", () => {
+      const matches = compileJobMatcher({
+        titleInclude: ["Software Engineer"],
+        nearLocations: ["Austin, TX"],
+        remoteOk: false,
+        expandNearbyCities: true,
+      });
+      expect(matches(job({ title: "Software Engineer", location: "Austin, TX" }))).toBe(true);
+    });
+
+    it('REGION COLLISION, WIRED THROUGH THE REAL FILTER: Everett, WA (in Seattle\'s radius) matches; Everett, MA (a different real place) does not, even though both are named "Everett"', () => {
+      const matches = compileJobMatcher({
+        titleInclude: ["Software Engineer"],
+        nearLocations: ["Seattle"],
+        remoteOk: false,
+        expandNearbyCities: true,
+      });
+
+      expect(matches(job({ title: "Software Engineer", location: "Everett, WA" }))).toBe(true);
+      expect(matches(job({ title: "Software Engineer", location: "Everett, MA" }))).toBe(false);
+      // The region-collision guard survives even when both show up in the
+      // same multi-city posting string (a real posting shape -- see
+      // nearbyCities.ts's header).
+      expect(
+        matches(job({ title: "Software Engineer", location: "Everett, MA; Everett, WA" })),
+      ).toBe(true);
+      expect(
+        matches(job({ title: "Software Engineer", location: "Everett, MA; Menlo Park, CA" })),
+      ).toBe(false);
+    });
+
+    it("an empty nearLocations is still no restriction at all, flag on or off", () => {
+      const flagOn = compileJobMatcher({
+        titleInclude: ["Software Engineer"],
+        nearLocations: [],
+        remoteOk: false,
+        expandNearbyCities: true,
+      });
+      expect(flagOn(job({ title: "Software Engineer", location: "Tokyo" }))).toBe(true);
+      expect(flagOn(job({ title: "Software Engineer", location: undefined }))).toBe(true);
+    });
+
+    it("a phrase the matcher cannot expand (no coordinate data) still falls back to strict literal matching only", () => {
+      const matches = compileJobMatcher({
+        titleInclude: ["Software Engineer"],
+        nearLocations: ["Remote"],
+        remoteOk: false,
+        expandNearbyCities: true,
+      });
+      expect(matches(job({ title: "Software Engineer", location: "Remote" }))).toBe(true);
+      expect(matches(job({ title: "Software Engineer", location: "Bellevue, WA" }))).toBe(false);
+    });
+  });
 });

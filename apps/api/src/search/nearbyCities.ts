@@ -1021,19 +1021,42 @@ function unresolvedReasonMessages(phrase: string, unresolvedMessages: string[]):
  *
  * In the reference app the filter called this once per `nearLocations`
  * phrase, the API returned the result, and the search form rendered it next
- * to the checkbox. Here, surfacing it is left to the later children of epic
- * d62da24 (wiring: 9cdd004; preferences UI). `[]` for a phrase that resolved (nothing to
- * report) or that named no city at all AND is blank -- a non-blank phrase
- * that names no recognizable city ("Remote", "EMEA", a typo) still reports,
- * same as `compileNearbyCityMatchers`'s own console.warn and for the same
- * reason: this function cannot tell "unsupported real city" apart from "not
- * a city" either, and over-reporting a harmless case costs far less than
- * silently swallowing a real one again.
+ * to the checkbox. Here, surfacing it is wired through GET/PUT /preferences
+ * (ticket 9cdd004; apps/api/src/preferences/routes.ts's `nearbyCityWarnings`)
+ * -- the preferences UI that renders it next to the checkbox is a later
+ * child of epic d62da24. `[]` for a phrase that resolved EVERY city it named
+ * (nothing to report) or that is blank -- a non-blank phrase that names no
+ * recognizable city at all ("Remote", "EMEA", a typo) still reports, same as
+ * `compileNearbyCityMatchers`'s own console.warn and for the same reason:
+ * this function cannot tell "unsupported real city" apart from "not a city"
+ * either, and over-reporting a harmless case costs far less than silently
+ * swallowing a real one again.
+ *
+ * PER-SEGMENT, NOT WHOLE-PHRASE (fix for ticket 9cdd004, comment #1, flagged
+ * in 2a1594a's review): a phrase can name MORE than one city
+ * (`resolveCallerCities`'s own doc comment -- "Seattle or Bellevue" is a
+ * real, supported shape), and `resolveCallerCities` already collects a
+ * separate `unresolvedMessages` entry for every segment that failed to
+ * resolve, independently of whether some OTHER segment in the same phrase
+ * resolved fine. The bug this fixes: an earlier version of this function
+ * returned `[]` whenever `resolved.size > 0`, which threw those
+ * per-segment messages away the moment ANY part of the phrase resolved --
+ * so "Seattle; Boston" (a real multi-city phrase shape, see this file's
+ * header) expanded "Seattle" fine and silently dropped the ambiguous
+ * "Boston" with no warning at all, the exact "NEVER SILENT" violation
+ * (epic d62da24) this whole module exists to avoid. Returning
+ * `unresolvedMessages` whenever it is non-empty -- regardless of whether
+ * `resolved` is ALSO non-empty -- means a phrase that is PARTLY resolved
+ * still reports the part that is not. Only a phrase that resolves
+ * completely clean (`unresolvedMessages` empty) and names at least one city
+ * (`resolved` non-empty) returns `[]`; a phrase resolving nothing at all
+ * still gets the generic "no coordinate data" message via
+ * `unresolvedReasonMessages`, exactly as before.
  */
 export function nearbyCityExpansionWarnings(phrase: string): string[] {
   if (phrase.trim().length === 0) return [];
   const { resolved, unresolvedMessages } = resolveCallerCities(phrase);
-  if (resolved.size > 0) return [];
+  if (resolved.size > 0 && unresolvedMessages.length === 0) return [];
   return unresolvedReasonMessages(phrase, unresolvedMessages);
 }
 
@@ -1070,6 +1093,20 @@ export function nearbyCityExpansionWarnings(phrase: string): string[] {
  * than the cost of silently swallowing the former again. A blank phrase
  * ("", "  ") produces neither a matcher nor a warning: it names no attempt
  * at a location, same as today.
+ *
+ * PER-SEGMENT, NOT WHOLE-PHRASE (fix for ticket 9cdd004, comment #1): the
+ * warning condition used to be `matchers.length === 0`, i.e. "the WHOLE
+ * phrase resolved to nothing" -- which missed a phrase that names more than
+ * one city where only SOME of them resolve ("Seattle; Boston": matchers is
+ * non-empty because Seattle resolved, so the old condition never fired, and
+ * the ambiguous "Boston" half was dropped with no warning at all). The
+ * condition now ALSO fires whenever `unresolvedMessages` is non-empty,
+ * which `resolveCallerCities` populates per-segment regardless of whether
+ * some other segment in the same phrase resolved -- see
+ * `nearbyCityExpansionWarnings`'s doc comment for the full case. The
+ * original `matchers.length === 0` arm stays, unchanged, for a phrase that
+ * names no recognizable city at all ("Remote", "EMEA"), where
+ * `unresolvedMessages` is empty too and only the generic message applies.
  */
 export function compileNearbyCityMatchers(phrase: string): ((location: string) => boolean)[] {
   const { resolved, unresolvedMessages } = resolveCallerCities(phrase);
@@ -1094,7 +1131,7 @@ export function compileNearbyCityMatchers(phrase: string): ((location: string) =
     return (location: string) => cityIsInRegions(name, location, regions, "posting");
   });
 
-  if (matchers.length === 0 && phrase.trim().length > 0) {
+  if (phrase.trim().length > 0 && (matchers.length === 0 || unresolvedMessages.length > 0)) {
     for (const message of unresolvedReasonMessages(phrase, unresolvedMessages)) {
       console.warn(`[nearbyCities] "include nearby cities" could not expand: ${message}`);
     }

@@ -97,6 +97,14 @@ export interface SearchPreferences {
   nearLocations: string[];
   remoteOk: boolean;
   /**
+   * Opt-in "include nearby cities" (ticket 9cdd004, epic d62da24): when
+   * true, src/search/filter.ts additionally expands nearLocations via
+   * src/search/nearbyCities.ts's distance-based matcher. Defaults to
+   * false, like every other column on this table -- see the
+   * add-expand-nearby-cities-to-search-preferences migration.
+   */
+  expandNearbyCities: boolean;
+  /**
    * Stored as plain text, not DataSourceId -- the DB has no way to enforce
    * that constraint (see the migration's comment), so a row could in
    * principle contain something stale if the known-id list ever shrank.

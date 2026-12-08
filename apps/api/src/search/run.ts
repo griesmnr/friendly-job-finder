@@ -266,6 +266,7 @@ export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise
         titleInclude: titlePhrases,
         nearLocations: preferences.nearLocations,
         remoteOk: preferences.remoteOk,
+        expandNearbyCities: preferences.expandNearbyCities,
       });
 
       // One pipeline per source (ticket b9d0e1c): fetch, filter, then
