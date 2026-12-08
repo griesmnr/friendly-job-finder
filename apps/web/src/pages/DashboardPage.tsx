@@ -1861,7 +1861,7 @@ function ApplicationRow({
               type="button"
               data-testid="match-score-toggle"
               aria-expanded={showRationale}
-              aria-label={`Match score ${application.matchScore} -- ${showRationale ? "hide" : "show"} rationale`}
+              aria-label={`${application.matchScore}% match -- ${showRationale ? "hide" : "show"} rationale`}
               onClick={() => setShowRationale((value) => !value)}
               // inline-flex, not the default inline: a plain <button> is an
               // inline element whose own line box can add up to ~1px of
@@ -1878,7 +1878,7 @@ function ApplicationRow({
                 data-testid="match-score-badge"
                 className="cursor-pointer select-none shrink-0"
               >
-                Match {application.matchScore}
+                {application.matchScore}% match
               </Badge>
             </button>
           ) : (
@@ -1889,24 +1889,18 @@ function ApplicationRow({
             // real signal from the server: this application genuinely
             // hasn't been scored yet, not a value still in flight.
             //
-            // "Not scored" -- NOT "Scoring…" (review finding on this
-            // ticket): there is no backfill mechanism, so every
-            // application created before this feature shipped, and every
-            // application scored while scoring is disabled (no API key --
-            // see src/matching/scoring.ts's disabledScoreJob), will show
-            // this badge FOREVER with nothing ever changing it. "Scoring…"
-            // promises imminent action that, for those rows, never
-            // actually happens -- exactly the kind of misleading pending
-            // state this ticket's own acceptance criteria rules out.
-            // Neutral, non-promising copy is the honest rendering for a
-            // state this page cannot distinguish from "will stay null
-            // forever."
+            // "Scoring..." -- deliberately reverted from "Not scored"
+            // (ticket e740af9, Nicole's call): she always has scoring
+            // enabled and resets her account rather than keeping legacy
+            // unscored rows, so the permanently-unscored case does not
+            // apply to her real usage. Known tradeoff, accepted: a
+            // permanently-failed scoring call would also show this forever.
             <Badge
               variant="default"
               data-testid="match-score-pending"
               className="opacity-60 shrink-0"
             >
-              Not scored
+              Scoring...
             </Badge>
           )}
           <Badge
