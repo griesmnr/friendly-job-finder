@@ -65,12 +65,15 @@ const VALID_PAYLOAD = {
 
 /**
  * What GET /preferences answers after VALID_PAYLOAD has been saved. GET's
- * response shape is identical to a PUT body now -- ticket 95b350a removed
- * the `configured` field (added by ticket 910924a) that used to make them
- * differ -- so this is just an alias for readability at each call site
- * below, not a different shape.
+ * response shape was identical to a PUT body between ticket 95b350a
+ * (which removed the `configured` field ticket 910924a had added) and
+ * ticket f1e686b (which brought a `configured` field back, for an
+ * unrelated reason -- see routes.ts's toResponse comment). Both PUT's
+ * save response and GET's later read answer `configured: true` once a
+ * row has been saved, so this is still just an alias for readability at
+ * each call site below, not a different shape.
  */
-const VALID_PAYLOAD_RESPONSE = VALID_PAYLOAD;
+const VALID_PAYLOAD_RESPONSE = { ...VALID_PAYLOAD, configured: true };
 
 describe("GET /preferences", () => {
   it("requires authentication: an unauthenticated request gets 401", async () => {
@@ -99,6 +102,39 @@ describe("GET /preferences", () => {
       nearLocations: [],
       remoteOk: false,
       dataSources: [],
+      configured: false,
+    });
+  });
+
+  it("reports configured: true for a user who saved an intentionally EMPTY titleInclude -- a saved row is the signal, not a non-empty array (ticket f1e686b)", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("cleared-and-saved@example.com");
+    const token = await signInAs(user.id);
+
+    await app.inject({
+      method: "PUT",
+      url: "/preferences",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+      payload: {
+        titleInclude: [],
+        nearLocations: [],
+        remoteOk: false,
+        dataSources: [],
+      },
+    });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/preferences",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.json()).toEqual({
+      titleInclude: [],
+      nearLocations: [],
+      remoteOk: false,
+      dataSources: [],
+      configured: true,
     });
   });
 });
@@ -140,6 +176,7 @@ describe("PUT /preferences", () => {
       nearLocations: ["Seattle, WA", "Remote"],
       remoteOk: true,
       dataSources: ["greenhouse", "lever", "ashby"],
+      configured: true,
     });
 
     const getResponse = await app.inject({
@@ -153,6 +190,7 @@ describe("PUT /preferences", () => {
       nearLocations: ["Seattle, WA", "Remote"],
       remoteOk: true,
       dataSources: ["greenhouse", "lever", "ashby"],
+      configured: true,
     });
   });
 
@@ -191,6 +229,7 @@ describe("PUT /preferences", () => {
       nearLocations: ["Austin, TX"],
       remoteOk: true,
       dataSources: ["usajobs"],
+      configured: true,
     });
 
     // Confirmed against the table directly, not just the route's own
@@ -213,6 +252,7 @@ describe("PUT /preferences", () => {
       nearLocations: ["Austin, TX"],
       remoteOk: true,
       dataSources: ["usajobs"],
+      configured: true,
     });
   });
 
@@ -239,6 +279,7 @@ describe("PUT /preferences", () => {
       nearLocations: [],
       remoteOk: true,
       dataSources: [],
+      configured: true,
     });
   });
 
@@ -288,12 +329,15 @@ describe("PUT /preferences", () => {
       url: "/preferences",
       cookies: { [SESSION_COOKIE_NAME]: token },
     });
-    // Not even the valid entries (greenhouse, lever) were saved.
+    // Not even the valid entries (greenhouse, lever) were saved --
+    // configured: false proves no row was ever created, not just that
+    // these fields are empty.
     expect(getResponse.json()).toEqual({
       titleInclude: [],
       nearLocations: [],
       remoteOk: false,
       dataSources: [],
+      configured: false,
     });
   });
 
@@ -425,6 +469,7 @@ describe("PUT /preferences", () => {
       nearLocations: ["Seattle, WA"],
       remoteOk: false,
       dataSources: [],
+      configured: true,
     });
   });
 
@@ -451,6 +496,7 @@ describe("PUT /preferences", () => {
       nearLocations: ["Seattle"],
       remoteOk: false,
       dataSources: [],
+      configured: true,
     });
   });
 
@@ -477,6 +523,7 @@ describe("PUT /preferences", () => {
       nearLocations: [],
       remoteOk: false,
       dataSources: ["lever"],
+      configured: true,
     });
   });
 
@@ -766,6 +813,7 @@ describe("PUT /preferences", () => {
         nearLocations: [],
         remoteOk: false,
         dataSources: [],
+        configured: false,
       });
     });
 
@@ -826,6 +874,7 @@ describe("PUT /preferences", () => {
         nearLocations: [],
         remoteOk: false,
         dataSources: [],
+        configured: false,
       });
     });
   });
@@ -848,6 +897,7 @@ describe("PUT /preferences", () => {
     });
 
     expect(Object.keys(response.json() as object).sort()).toEqual([
+      "configured",
       "dataSources",
       "nearLocations",
       "remoteOk",
@@ -885,6 +935,7 @@ describe("PUT /preferences", () => {
       nearLocations: [],
       remoteOk: false,
       dataSources: [],
+      configured: false,
     });
   });
 
@@ -933,6 +984,7 @@ describe("PUT /preferences", () => {
       nearLocations: ["Bob's City"],
       remoteOk: true,
       dataSources: ["usajobs"],
+      configured: true,
     });
 
     const rows = (await pool.query("SELECT COUNT(*) AS count FROM search_preferences")).rows;
@@ -1089,6 +1141,7 @@ describe("GET /preferences/suggested-titles", () => {
       nearLocations: [],
       remoteOk: false,
       dataSources: [],
+      configured: false,
     });
   });
 });
