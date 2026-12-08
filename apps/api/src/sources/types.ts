@@ -62,6 +62,61 @@ export type NormalizedJob = {
    * city/region, and not guaranteed to be a single place (see lever.ts's
    * handling of `categories.allLocations`). */
   location?: string;
+  /**
+   * A real, structured numeric salary range, set only when the source's raw
+   * API response states one explicitly -- never inferred, derived, or
+   * fabricated from anything else on the posting. `min`/`max` are read
+   * directly off the upstream payload's own numeric (or numeric-string)
+   * fields.
+   *
+   * Populated today by ashby.ts (`compensation.compensationTiers[].
+   * components[]`'s `minValue`/`maxValue`/`currencyCode` -- only present at
+   * all when the request includes `includeCompensation=true`, which
+   * ashby.ts always sends) and usajobs.ts (`PositionRemuneration[]`'s
+   * `MinimumRange`/`MaximumRange`, sent as numeric strings and parsed here).
+   * Every other adapter (greenhouse, lever, smartrecruiters, rippling,
+   * recruitee, workable) has no equivalent structured field in its own raw
+   * API response -- not a lesser-effort omission, see each adapter's own
+   * header comment -- so this stays `undefined` there, same as any other
+   * "source doesn't state it" field on this type.
+   *
+   * There is no dedicated salary field on `Application`
+   * (apps/api/src/db/types.ts) yet -- that is a separate, not-yet-built
+   * epic child (epic 550f649). This field exists so the real numbers
+   * captured here survive past this adapter's parsing step instead of being
+   * silently dropped, ready for that later ticket to pick up without having
+   * to re-derive them from the raw response again.
+   */
+  salaryRange?: {
+    min: number;
+    max: number;
+    /** ISO 4217 currency code, when the source states one (e.g. Ashby's
+     * `currencyCode`). USAJOBS' raw response states no currency field at
+     * all (it's exclusively USD in practice, but that's not something this
+     * adapter reads off the record, so it isn't guessed here either). */
+    currency?: string;
+    /**
+     * The pay period `min`/`max` are stated in, as the source itself wrote
+     * it -- not normalized into a closed enum. Without this, a number here
+     * is ambiguous: Ashby states real monthly stipends (interval `"1
+     * MONTH"`, e.g. a $11,700/month internship) alongside annual salaries
+     * (`"1 YEAR"`) in the exact same numeric field, and USAJOBS states
+     * hourly rates (`RateIntervalCode` `"PH"`) alongside annual ones
+     * (`"PA"`) in its own. `payType` alone does not disambiguate this: an
+     * Ashby monthly stipend and a USAJOBS annual salary both map to
+     * `payType: "salary"`, but a consumer comparing `min`/`max` against an
+     * annual expectation (e.g. the salary-filter epic, 550f649) needs to
+     * know which period the numbers actually cover.
+     *
+     * Populated from the same compensation component `min`/`max` are read
+     * off of -- Ashby's component `interval` (e.g. `"1 YEAR"`, `"1
+     * MONTH"`) and USAJOBS' `PositionRemuneration` entry's
+     * `RateIntervalCode` (e.g. `"PA"`, `"PH"`). Left `undefined` when the
+     * underlying field isn't present, same no-fabrication discipline as
+     * every other optional field here.
+     */
+    interval?: string;
+  };
   /** The posting's own URL -- named to match `Application.jobUrl`
    * (apps/api/src/db/types.ts), the same concept once this is wired into a
    * tracked application. */

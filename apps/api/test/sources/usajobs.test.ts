@@ -110,6 +110,11 @@ describe("UsajobsSource — mapping against a real captured response", () => {
       // RemoteIndicator: false, TeleworkEligible: true
       locationType: "hybrid",
       location: "Walla Walla, Washington",
+      // Real PositionRemuneration: MinimumRange "99954", MaximumRange
+      // "127443", RateIntervalCode "PA" (numeric strings/code in the raw
+      // response — see usajobs-real-response.json). No CurrencyCode field
+      // appears anywhere on this fixture, so `currency` is omitted.
+      salaryRange: { min: 99954, max: 127443, interval: "PA" },
       jobUrl: "https://www.usajobs.gov:443/job/879434300",
       postedAt: new Date("2026-08-06T00:00:00.0000"),
     });
@@ -125,6 +130,9 @@ describe("UsajobsSource — mapping against a real captured response", () => {
       // RemoteIndicator: false, TeleworkEligible: false
       locationType: "onsite",
       location: "Multiple Locations",
+      // Real PositionRemuneration: MinimumRange "55486", MaximumRange
+      // "99314", RateIntervalCode "PA".
+      salaryRange: { min: 55486, max: 99314, interval: "PA" },
       jobUrl: "https://www.usajobs.gov:443/job/846773600",
       postedAt: new Date("2025-09-29T00:00:00.0000"),
     });
@@ -347,6 +355,112 @@ describe("UsajobsSource — surfaces unmappable fields instead of guessing", () 
     expect(jobs).toHaveLength(0);
     expect(skipped).toHaveLength(0);
     expect(skipRate).toBe(0);
+  });
+});
+
+describe("UsajobsSource — salaryRange (ticket 83612b4)", () => {
+  it("parses real numeric-string MinimumRange/MaximumRange into salaryRange.min/max", async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(real));
+    const source = makeSource(fetchImpl);
+
+    const { jobs } = await source.search({ keywords: ["engineer"] });
+
+    // Real fixture values — see usajobs-real-response.json. Both carry
+    // RateIntervalCode "PA" (per annum).
+    expect(jobs.find((j) => j.externalId === "879434300")?.salaryRange).toEqual({
+      min: 99954,
+      max: 127443,
+      interval: "PA",
+    });
+    expect(jobs.find((j) => j.externalId === "846773600")?.salaryRange).toEqual({
+      min: 55486,
+      max: 99314,
+      interval: "PA",
+    });
+  });
+
+  it("leaves salaryRange undefined (not a crash, not a fabricated number) when MinimumRange/MaximumRange are absent but payType still maps fine", async () => {
+    const noRange = cloneItem(civilEngineer);
+    noRange.MatchedObjectId = "900000007";
+    // RateIntervalCode alone is enough for mapPayType; MinimumRange/
+    // MaximumRange are genuinely absent, not just blank.
+    noRange.MatchedObjectDescriptor.PositionRemuneration = [
+      { RateIntervalCode: "PA", Description: "Per Year" },
+    ];
+
+    const response = {
+      SearchResult: { SearchResultCountAll: 1, SearchResultItems: [noRange] },
+    };
+    const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(response));
+    const source = makeSource(fetchImpl);
+
+    const { jobs, skipped } = await source.search({ keywords: ["engineer"] });
+
+    expect(skipped).toHaveLength(0);
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]?.payType).toBe("salary");
+    expect(jobs[0]?.salaryRange).toBeUndefined();
+  });
+
+  it("leaves salaryRange undefined (not a crash) when PositionRemuneration itself is entirely absent", async () => {
+    const noRemuneration = cloneItem(civilEngineer);
+    noRemuneration.MatchedObjectDescriptor.PositionRemuneration = undefined;
+
+    const response = {
+      SearchResult: { SearchResultCountAll: 1, SearchResultItems: [noRemuneration] },
+    };
+    const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(response));
+    const source = makeSource(fetchImpl);
+
+    const { jobs, skipped } = await source.search({ keywords: ["engineer"] });
+
+    // PositionRemuneration absent also means payType can't be determined
+    // (mapPayType's own contract), so this record is skipped — but the
+    // point stands: no salaryRange is fabricated, and nothing throws.
+    expect(skipped).toHaveLength(1);
+    expect(jobs).toHaveLength(0);
+  });
+
+  it("leaves salaryRange undefined when MinimumRange/MaximumRange are blank strings, not a fabricated 0", async () => {
+    const blankRange = cloneItem(civilEngineer);
+    blankRange.MatchedObjectId = "900000005";
+    blankRange.MatchedObjectDescriptor.PositionRemuneration = [
+      { MinimumRange: "", MaximumRange: "", RateIntervalCode: "PA", Description: "Per Year" },
+    ];
+
+    const response = {
+      SearchResult: { SearchResultCountAll: 1, SearchResultItems: [blankRange] },
+    };
+    const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(response));
+    const source = makeSource(fetchImpl);
+
+    const { jobs, skipped } = await source.search({ keywords: ["engineer"] });
+
+    expect(skipped).toHaveLength(0);
+    expect(jobs).toHaveLength(1);
+    // payType still maps fine from RateIntervalCode "PA" — only the numeric
+    // range is affected.
+    expect(jobs[0]?.payType).toBe("salary");
+    expect(jobs[0]?.salaryRange).toBeUndefined();
+  });
+
+  it("leaves salaryRange undefined when only one side of the range is present, rather than a partial/guessed range", async () => {
+    const partialRange = cloneItem(civilEngineer);
+    partialRange.MatchedObjectId = "900000006";
+    partialRange.MatchedObjectDescriptor.PositionRemuneration = [
+      { MinimumRange: "50000", RateIntervalCode: "PA", Description: "Per Year" },
+    ];
+
+    const response = {
+      SearchResult: { SearchResultCountAll: 1, SearchResultItems: [partialRange] },
+    };
+    const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(response));
+    const source = makeSource(fetchImpl);
+
+    const { jobs, skipped } = await source.search({ keywords: ["engineer"] });
+
+    expect(skipped).toHaveLength(0);
+    expect(jobs[0]?.salaryRange).toBeUndefined();
   });
 });
 

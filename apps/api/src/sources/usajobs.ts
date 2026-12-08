@@ -548,6 +548,16 @@ type UsajobsRemuneration = {
    */
   RateIntervalCode?: string;
   Description?: string;
+  /**
+   * Real numeric values, sent as STRINGS (e.g. `"99954"`, not `99954`) —
+   * verified against the live captured response
+   * (test/sources/__fixtures__/usajobs-real-response.json). See
+   * `mapSalaryRange`, which parses these into `NormalizedJob.salaryRange`'s
+   * numeric `min`/`max`. No currency field appears anywhere on a real
+   * captured response, so `salaryRange.currency` is never set for USAJOBS.
+   */
+  MinimumRange?: string;
+  MaximumRange?: string;
 };
 
 type UsajobsSchedule = {
@@ -710,6 +720,8 @@ function normalizeItem(item: UsajobsSearchResultItem): NormalizeResult {
     };
   }
 
+  const salaryRange = mapSalaryRange(d.PositionRemuneration);
+
   return {
     ok: true,
     job: {
@@ -722,6 +734,7 @@ function normalizeItem(item: UsajobsSearchResultItem): NormalizeResult {
       commitment,
       locationType,
       location: d.PositionLocationDisplay,
+      salaryRange,
       jobUrl,
       postedAt,
     },
@@ -753,6 +766,63 @@ function mapPayType(
   if (entry.Description === "Per Hour") return "hourly";
 
   return undefined;
+}
+
+/**
+ * Parses `PositionRemuneration[0]`'s real `MinimumRange`/`MaximumRange` —
+ * sent as numeric STRINGS, e.g. `"99954"`/`"127443"` (confirmed against the
+ * live captured fixture, test/sources/__fixtures__/usajobs-real-response.json)
+ * — into `NormalizedJob.salaryRange`'s numeric `min`/`max`. Ticket 83612b4.
+ *
+ * Also carries the same entry's `RateIntervalCode` (e.g. `"PA"`) into
+ * `salaryRange.interval`, unchanged -- this is the only thing that
+ * disambiguates the period these numbers cover (USAJOBS states hourly
+ * `"PH"` rates in the exact same `min`/`max` numeric fields as annual `"PA"`
+ * ones; `mapPayType` collapses both down to `payType: "salary" | "hourly"`,
+ * which is not precise enough for a consumer doing real arithmetic on
+ * `min`/`max`). `undefined` when `RateIntervalCode` itself is absent, same
+ * no-fabrication discipline as everything else here.
+ *
+ * Uses the same single entry (`[0]`) `mapPayType`/`mapCommitment` already
+ * key off of, not every entry in the array — consistent with the rest of
+ * this adapter's "first entry is the one that matters" reading of
+ * `PositionRemuneration`.
+ *
+ * Both values must parse to a finite number or this returns `undefined`
+ * rather than a guessed/partial range: an absent field, an empty string, or
+ * a genuinely non-numeric value (none observed on any real record, but not
+ * ruled out by the type system — `PositionRemuneration` is read off an
+ * unvalidated cast, same as every other field on this response) are all
+ * treated the same honest way every other unmappable-but-optional field on
+ * this adapter is.
+ */
+function mapSalaryRange(
+  remuneration: UsajobsRemuneration[] | undefined,
+): NormalizedJob["salaryRange"] | undefined {
+  const entry = remuneration?.[0];
+  if (!entry) return undefined;
+
+  const min = parseRangeValue(entry.MinimumRange);
+  const max = parseRangeValue(entry.MaximumRange);
+  if (min === undefined || max === undefined) return undefined;
+
+  return {
+    min,
+    max,
+    interval: typeof entry.RateIntervalCode === "string" ? entry.RateIntervalCode : undefined,
+  };
+}
+
+/** Trims and parses a `MinimumRange`/`MaximumRange`-style numeric string.
+ * `undefined` for anything absent, blank, or not a finite number — an empty
+ * string must NOT parse to `0` (`Number("")` is `0`, a real but wrong
+ * value), so blankness is checked explicitly before `Number()` runs. */
+function parseRangeValue(raw: string | undefined): number | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (trimmed === "") return undefined;
+  const value = Number(trimmed);
+  return Number.isFinite(value) ? value : undefined;
 }
 
 /**
