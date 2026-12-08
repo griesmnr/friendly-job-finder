@@ -1,6 +1,6 @@
 import type Anthropic from "@anthropic-ai/sdk";
 import Fastify from "fastify";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { closePool, getPool } from "../src/db/client.js";
 import {
   createAnonymousResumeUpload,
@@ -8,6 +8,7 @@ import {
   linkResumeToUser,
   upsertSearchPreferences,
 } from "../src/db/queries.js";
+import * as queries from "../src/db/queries.js";
 import type { AnthropicMessagesClient } from "../src/integrations/anthropic/client.js";
 import { DEFAULT_SCORING_CONCURRENCY } from "../src/matching/scoreBatch.js";
 import { createSearchScheduler } from "../src/search/scheduler.js";
@@ -748,6 +749,60 @@ describe("createSearchScheduler: production scoring wiring (ticket ef3d963)", ()
     await waitUntil(() => !scheduler.isRunning(user.id));
     await instance.close();
 
+    expect(await scoredCountFor(user.id)).toBe(0);
+  });
+
+  it("a resume-bytes fetch that THROWS (a DB error, not merely 'no resume found') still lets the search run complete normally, with scoring disabled for that run only", async () => {
+    const user = await userWithLinkedResume("resume-fetch-throws@example.com");
+    await upsertSearchPreferences({
+      userId: user.id,
+      titleInclude: ["Software Engineer"],
+      nearLocations: [],
+      remoteOk: false,
+      expandNearbyCities: false,
+      dataSources: ["greenhouse"],
+    });
+    const greenhouse = new FakeSource("greenhouse", () => result([posting("greenhouse")]));
+    const fake = fakeAnthropicClient();
+    const instance = Fastify({ logger: false });
+    const scheduler = createSearchScheduler(instance, {
+      sources: { greenhouse },
+      anthropicClient: fake.client,
+    });
+
+    // Forces buildScoreJob's own try/catch (scheduler.ts) down its error
+    // path specifically -- distinct from "findLatestResumeFileForUser
+    // resolved with null" (already covered above): this user DOES have a
+    // linked resume, the fetch itself fails (a dropped connection, in
+    // production), which must degrade to disabled scoring, not fail or
+    // delay this search run's own postings.
+    const spy = vi
+      .spyOn(queries, "findLatestResumeFileForUser")
+      .mockRejectedValueOnce(new Error("simulated DB failure fetching resume bytes"));
+
+    try {
+      expect(scheduler.trigger(user.id)).toBe(true);
+      await waitUntil(() => !scheduler.isRunning(user.id));
+    } finally {
+      spy.mockRestore();
+    }
+    await instance.close();
+
+    // The search itself completed normally: a real run row, closed with no
+    // error, and the posting it found is a real application -- the resume-
+    // fetch failure never reached runJobSearch at all.
+    const runRow = await pool.query<{ completed_at: Date | null; error: string | null }>(
+      "SELECT completed_at, error FROM search_runs WHERE user_id = $1",
+      [user.id],
+    );
+    expect(runRow.rows).toHaveLength(1);
+    expect(runRow.rows[0].completed_at).not.toBeNull();
+    expect(runRow.rows[0].error).toBeNull();
+    const apps = await pool.query("SELECT id FROM applications WHERE user_id = $1", [user.id]);
+    expect(apps.rows).toHaveLength(1);
+
+    // Scoring itself never ran: disabledScoreJob took over for this run.
+    expect(fake.calls).toHaveLength(0);
     expect(await scoredCountFor(user.id)).toBe(0);
   });
 });

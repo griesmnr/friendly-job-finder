@@ -3,7 +3,11 @@ import type { FastifyInstance } from "fastify";
 import { findLatestResumeFileForUser } from "../db/queries.js";
 import type { SearchRunTrigger } from "../db/types.js";
 import type { AnthropicMessagesClient } from "../integrations/anthropic/client.js";
-import { createBoundedScoreJob } from "../matching/scoreBatch.js";
+import {
+  type ScoringConcurrencyLimiter,
+  createBoundedScoreJob,
+  createScoringConcurrencyLimiter,
+} from "../matching/scoreBatch.js";
 import { type ScoreJobFn, createScoreJob, disabledScoreJob } from "../matching/scoring.js";
 import type { JobSource } from "../sources/types.js";
 import { SearchRunUserGoneError, runJobSearch } from "./run.js";
@@ -102,6 +106,15 @@ function describeResumeFetchError(err: unknown): Record<string, unknown> {
  * resume between searches) wrapped in ef3d963's bounded-concurrency batch
  * runner (createBoundedScoreJob) before it is ever handed to runJobSearch.
  *
+ * `limiter` is passed in, NOT constructed here, and that is load-bearing
+ * (review fix, round 2): createSearchScheduler below builds exactly ONE
+ * ScoringConcurrencyLimiter for the lifetime of the process and passes the
+ * SAME instance into every call to this function, across every user and
+ * every run -- see createScoringConcurrencyLimiter's own doc comment in
+ * src/matching/scoreBatch.ts for why a fresh limiter per run (this
+ * function's first version) silently multiplied the real in-flight cap by
+ * however many runs happened to overlap.
+ *
  * THAT ORDERING IS THE WHOLE POINT OF THIS TICKET, NOT AN IMPLEMENTATION
  * DETAIL: there is no code path here, or anywhere else JobSearchDeps.scoreJob
  * is set, that plugs createScoreJob's REAL network-calling function straight
@@ -121,6 +134,7 @@ async function buildScoreJob(
   app: FastifyInstance,
   userId: string,
   anthropicClient: AnthropicMessagesClient | null,
+  limiter: ScoringConcurrencyLimiter,
 ): Promise<ScoreJobFn> {
   if (anthropicClient === null) return disabledScoreJob;
 
@@ -136,7 +150,7 @@ async function buildScoreJob(
   }
   if (resume === null) return disabledScoreJob;
 
-  return createBoundedScoreJob(createScoreJob(anthropicClient, resume.fileBytes));
+  return createBoundedScoreJob(createScoreJob(anthropicClient, resume.fileBytes), limiter);
 }
 
 /** Loggable facts about a failure -- class name and HTTP status only, same
@@ -163,6 +177,17 @@ export function createSearchScheduler(
     await Promise.all(inFlight.values());
   });
 
+  // ONE limiter for the lifetime of this scheduler (hence this process),
+  // constructed OUTSIDE run() below and shared by every call to
+  // buildScoreJob -- across every user and every run, including two runs
+  // that overlap because scoring (fire-and-forget, outliving the run that
+  // started it) is still draining from an earlier run when a later one
+  // starts. See createScoringConcurrencyLimiter's own doc comment in
+  // src/matching/scoreBatch.ts: a limiter built fresh per run, inside
+  // run(), would let the real in-flight cap multiply by however many runs
+  // happen to overlap -- exactly the hazard this ticket exists to close.
+  const scoringLimiter = createScoringConcurrencyLimiter();
+
   /**
    * Runs one search to completion and logs the outcome. NEVER throws and
    * never rejects -- trigger() below is fire-and-forget, so nothing is
@@ -171,7 +196,7 @@ export function createSearchScheduler(
   async function run(userId: string, triggeredBy: SearchRunTrigger): Promise<void> {
     const startedAt = Date.now();
     try {
-      const scoreJob = await buildScoreJob(app, userId, deps.anthropicClient);
+      const scoreJob = await buildScoreJob(app, userId, deps.anthropicClient, scoringLimiter);
       const outcome = await runJobSearch(userId, { sources: deps.sources, triggeredBy, scoreJob });
       app.log.info(
         {

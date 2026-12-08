@@ -2,10 +2,26 @@ import type { ScoreJobFn } from "./scoring.js";
 
 /**
  * The bounded-concurrency batch runner (ticket ef3d963, epic 9e55f38, child
- * 3 of 5) that wraps a per-job `ScoreJobFn` -- disabledScoreJob or
+ * 3 of 5) that gates calls to a per-job `ScoreJobFn` -- disabledScoreJob or
  * createClaudeScoreJob/createScoreJob, src/matching/scoring.ts -- so a
  * search that creates many new applications scores them a handful at a
  * time, never all at once.
+ *
+ * TWO PIECES, DELIBERATELY SEPARATE (review fix, round 2 -- see the
+ * "ONE LIMITER, SHARED ACROSS EVERY SEARCH RUN" note on
+ * ScoringConcurrencyLimiter below for why):
+ *
+ *  - ScoringConcurrencyLimiter / createScoringConcurrencyLimiter: the
+ *    semaphore itself. ONE instance is meant to live for the lifetime of
+ *    the process (src/search/scheduler.ts's createSearchScheduler
+ *    constructs exactly one, outside its per-run `run()` function), and
+ *    every search run's scoring goes through that SAME instance.
+ *  - createBoundedScoreJob: takes an already-built scorer (bound to one
+ *    user's resume bytes, via createScoreJob -- a NEW function per search
+ *    run, since the resume can differ run to run) and a limiter, and
+ *    returns a `ScoreJobFn` that runs every call through that limiter.
+ *    Cheap to call once per search run; it allocates no semaphore state of
+ *    its own.
  *
  * WHY A WRAPPER AROUND ScoreJobFn, NOT A NEW SEAM. src/search/run.ts's
  * runOneSource already calls `void dispatchScoring(created.id, job,
@@ -14,8 +30,8 @@ import type { ScoreJobFn } from "./scoring.js";
  * JobSearchDeps.scoreJob). `createBoundedScoreJob` below produces a
  * function with the EXACT SAME `ScoreJobFn` signature, so it drops straight
  * into that existing call site -- `deps.scoreJob =
- * createBoundedScoreJob(realScoreJob, N)` -- with no change to run.ts, and
- * inherits every guarantee already tested there for free:
+ * createBoundedScoreJob(realScoreJob, limiter)` -- with no change to
+ * run.ts, and inherits every guarantee already tested there for free:
  *
  *  - PROGRESSIVE FILL-IN (acceptance criterion 2/3): each caller's own
  *    `await scoreJob(job)` resolves (and dispatchScoring's saveJobScore
@@ -40,9 +56,10 @@ import type { ScoreJobFn } from "./scoring.js";
  * `scoreJob` call is fast resolve before an earlier-dispatched but slower
  * sibling: see scoreBatch.test.ts's progressive-completion coverage).
  */
-export interface BoundedScoreJobOptions {
-  /** Defaults to DEFAULT_SCORING_CONCURRENCY. Must be a positive integer. */
-  concurrency?: number;
+export interface ScoringConcurrencyLimiter {
+  /** Runs `fn` once a slot is free, releasing it when `fn`'s promise
+   * settles either way. Calls queue in FIFO order once the cap is reached. */
+  run<T>(fn: () => Promise<T>): Promise<T>;
 }
 
 /**
@@ -89,24 +106,42 @@ export interface BoundedScoreJobOptions {
 export const DEFAULT_SCORING_CONCURRENCY = 10;
 
 /**
- * Wraps `scoreJob` so that at most `concurrency` calls to it are ever
- * actually in flight at once; additional calls wait their turn in FIFO
- * order. See this module's own header comment for why this is safe to drop
- * straight into JobSearchDeps.scoreJob with no other change.
+ * Builds ONE semaphore with capacity `concurrency` (defaults to
+ * DEFAULT_SCORING_CONCURRENCY).
  *
- * `concurrency` must be a positive integer -- a semaphore with a
- * non-positive capacity would never release a slot to anyone, hanging
- * every caller forever, which is a configuration bug worth throwing on
- * immediately rather than discovering as a stuck search much later.
+ * ONE LIMITER, SHARED ACROSS EVERY SEARCH RUN IN THIS PROCESS -- NOT ONE
+ * PER RUN. This is the whole reason the limiter and the per-run scorer are
+ * two separate things (see this module's header comment). The FIRST
+ * version of this ticket called the equivalent of
+ * `createBoundedScoreJob(scoreJob, { concurrency })` fresh inside
+ * src/search/scheduler.ts's buildScoreJob, i.e. once PER SEARCH RUN --
+ * which built a brand new semaphore, starting at zero active calls, every
+ * time. Scoring is fire-and-forget and routinely still draining when a
+ * search run itself completes (dispatchScoring is never awaited by
+ * runJobSearch -- see run.ts), so a user re-running a search while their
+ * previous batch was still scoring got a SECOND independent semaphore: 20
+ * calls in flight, not 10, and the number keeps climbing with however many
+ * overlapping runs (same user re-triggering, or several different users)
+ * are scoring at once in this process. The real account limits measured
+ * above make that harmless TODAY, but it defeats the actual point of this
+ * ticket -- "prevent the unbounded-parallel-calls hazard" (dc340aa's
+ * review scope-gap comment) -- a cap that resets every run is not a global
+ * cap at all.
+ *
+ * THE FIX: src/search/scheduler.ts's createSearchScheduler calls this
+ * function exactly ONCE, outside its per-run `run()` closure, and passes
+ * the SAME ScoringConcurrencyLimiter instance into buildScoreJob on every
+ * run. Every user's every search run in this one API process now draws
+ * from one shared pool of `concurrency` slots -- the number this module's
+ * own doc comment reasons about is actually the number that holds,
+ * process-wide, not per-run.
  */
-export function createBoundedScoreJob(
-  scoreJob: ScoreJobFn,
-  options: BoundedScoreJobOptions = {},
-): ScoreJobFn {
-  const concurrency = options.concurrency ?? DEFAULT_SCORING_CONCURRENCY;
+export function createScoringConcurrencyLimiter(
+  concurrency: number = DEFAULT_SCORING_CONCURRENCY,
+): ScoringConcurrencyLimiter {
   if (!Number.isInteger(concurrency) || concurrency < 1) {
     throw new Error(
-      `createBoundedScoreJob: concurrency must be a positive integer, got ${concurrency}`,
+      `createScoringConcurrencyLimiter: concurrency must be a positive integer, got ${concurrency}`,
     );
   }
 
@@ -136,15 +171,34 @@ export function createBoundedScoreJob(
     if (next !== undefined) next();
   }
 
+  return {
+    async run<T>(fn: () => Promise<T>): Promise<T> {
+      await acquire();
+      try {
+        return await fn();
+      } finally {
+        // Always releases, including when `fn` rejects -- see this
+        // module's header comment on ISOLATION: one bad call must free its
+        // slot for the next waiter, not hold the semaphore open forever.
+        release();
+      }
+    },
+  };
+}
+
+/**
+ * Wraps `scoreJob` (one search run's own resume-bound scorer -- a NEW
+ * function per run, see createScoreJob in src/matching/scoring.ts) so every
+ * call to it goes through `limiter`. Cheap and stateless on its own: all
+ * the actual gating lives in `limiter`, which the caller is expected to
+ * share across every run (see createScoringConcurrencyLimiter's own doc
+ * comment on why a fresh limiter per run would defeat the point).
+ */
+export function createBoundedScoreJob(
+  scoreJob: ScoreJobFn,
+  limiter: ScoringConcurrencyLimiter,
+): ScoreJobFn {
   return async function boundedScoreJob(job) {
-    await acquire();
-    try {
-      return await scoreJob(job);
-    } finally {
-      // Always releases, including when `scoreJob` rejects -- see this
-      // module's header comment on ISOLATION: one bad call must free its
-      // slot for the next waiter, not hold the semaphore open forever.
-      release();
-    }
+    return limiter.run(() => scoreJob(job));
   };
 }

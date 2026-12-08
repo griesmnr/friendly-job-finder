@@ -1,16 +1,21 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_SCORING_CONCURRENCY, createBoundedScoreJob } from "../src/matching/scoreBatch.js";
+import {
+  DEFAULT_SCORING_CONCURRENCY,
+  createBoundedScoreJob,
+  createScoringConcurrencyLimiter,
+} from "../src/matching/scoreBatch.js";
 import { UNSCORED } from "../src/matching/scoring.js";
 import type { ScoreJobFn } from "../src/matching/scoring.js";
 import type { NormalizedJob } from "../src/sources/types.js";
 
 // --------------------------------------------------------------------------
-// Pure unit tests for createBoundedScoreJob (ticket ef3d963): no Postgres,
-// no network -- every underlying ScoreJobFn here is a hand-written fake
-// with controllable timing, same pattern as test/scoring.test.ts and
-// test/search-run.test.ts's scoreJob fakes. The production wiring
-// (resume-bytes fetch, createScoreJob, and this wrapper actually being used
-// by a real search run) is covered separately in test/search-scheduler.test.ts.
+// Pure unit tests for createScoringConcurrencyLimiter/createBoundedScoreJob
+// (ticket ef3d963): no Postgres, no network -- every underlying ScoreJobFn
+// here is a hand-written fake with controllable timing, same pattern as
+// test/scoring.test.ts and test/search-run.test.ts's scoreJob fakes. The
+// production wiring (resume-bytes fetch, createScoreJob, ONE shared
+// limiter actually being used across real search runs) is covered
+// separately in test/search-scheduler.test.ts.
 // --------------------------------------------------------------------------
 
 let postingCounter = 0;
@@ -39,8 +44,8 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 2000): Promise<vo
   }
 }
 
-describe("createBoundedScoreJob", () => {
-  it("defaults to DEFAULT_SCORING_CONCURRENCY when no concurrency option is given", () => {
+describe("createScoringConcurrencyLimiter / createBoundedScoreJob", () => {
+  it("DEFAULT_SCORING_CONCURRENCY is a positive integer", () => {
     expect(DEFAULT_SCORING_CONCURRENCY).toBeGreaterThan(0);
     expect(Number.isInteger(DEFAULT_SCORING_CONCURRENCY)).toBe(true);
   });
@@ -57,7 +62,8 @@ describe("createBoundedScoreJob", () => {
       return UNSCORED;
     };
     const concurrency = 3;
-    const bounded = createBoundedScoreJob(fake, { concurrency });
+    const limiter = createScoringConcurrencyLimiter(concurrency);
+    const bounded = createBoundedScoreJob(fake, limiter);
 
     // Fire 10 calls at once, well over the cap, none awaited individually
     // yet -- this is the real shape of run.ts's usage: many
@@ -92,6 +98,55 @@ describe("createBoundedScoreJob", () => {
     expect(maxActive).toBe(concurrency);
   });
 
+  it("ONE SHARED LIMITER caps the COMBINED concurrency of two different scorers wrapped with it -- the whole point of the review fix that split the limiter out from createBoundedScoreJob", async () => {
+    // Models src/search/scheduler.ts's real shape: ONE limiter, shared
+    // across what would be two different search runs' own resume-bound
+    // scorers (createScoreJob returns a NEW function per run) -- NOT two
+    // independent limiters each getting their own full cap, which is
+    // exactly the bug this fix closes (a fresh semaphore per run let two
+    // overlapping runs each get the full cap, doubling the real in-flight
+    // total).
+    let active = 0;
+    let maxActive = 0;
+    const releases: Array<() => void> = [];
+    const makeFake = (): ScoreJobFn => async () => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise<void>((resolve) => releases.push(resolve));
+      active -= 1;
+      return UNSCORED;
+    };
+
+    const concurrency = 4;
+    const sharedLimiter = createScoringConcurrencyLimiter(concurrency);
+    // Two independently-constructed scorers (standing in for two different
+    // search runs' own createScoreJob results), both wrapped with the SAME
+    // limiter instance.
+    const runA = createBoundedScoreJob(makeFake(), sharedLimiter);
+    const runB = createBoundedScoreJob(makeFake(), sharedLimiter);
+
+    // 6 calls to runA + 6 calls to runB = 12 total, well over the shared
+    // cap of 4 -- fired together, exactly as two overlapping search runs'
+    // fire-and-forget dispatchScoring calls would be.
+    const callsA = Array.from({ length: 6 }, () => runA(job()));
+    const callsB = Array.from({ length: 6 }, () => runB(job()));
+
+    await waitUntil(() => active === concurrency);
+    // The combined total across BOTH scorers never exceeds the one shared
+    // cap -- not 4 from runA plus a separate 4 from runB.
+    expect(active).toBe(concurrency);
+    expect(maxActive).toBe(concurrency);
+
+    // Drain everything.
+    while (releases.length > 0) {
+      const release = releases.shift();
+      release?.();
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    await Promise.all([...callsA, ...callsB]);
+    expect(maxActive).toBe(concurrency);
+  });
+
   it("isolation: a call that rejects does not block or fail any other call, and frees its slot", async () => {
     const calls: string[] = [];
     const fake: ScoreJobFn = async (j) => {
@@ -101,7 +156,7 @@ describe("createBoundedScoreJob", () => {
       }
       return UNSCORED;
     };
-    const bounded = createBoundedScoreJob(fake, { concurrency: 2 });
+    const bounded = createBoundedScoreJob(fake, createScoringConcurrencyLimiter(2));
 
     const jobs = [job({ externalId: "a" }), job({ externalId: "bad" }), job({ externalId: "c" })];
     const settled = await Promise.allSettled(jobs.map((j) => bounded(j)));
@@ -118,7 +173,7 @@ describe("createBoundedScoreJob", () => {
         if (j.externalId === "reject-me") throw new Error("boom");
         return UNSCORED;
       }) as ScoreJobFn,
-      { concurrency: 1 },
+      createScoringConcurrencyLimiter(1),
     );
 
     // With concurrency 1, the second call can only start once the first's
@@ -137,7 +192,7 @@ describe("createBoundedScoreJob", () => {
         await new Promise((resolve) => setTimeout(resolve, delayMs));
         return UNSCORED;
       }) as ScoreJobFn,
-      { concurrency: 2 },
+      createScoringConcurrencyLimiter(2),
     );
 
     const order: string[] = [];
@@ -162,7 +217,7 @@ describe("createBoundedScoreJob", () => {
         else if (j.externalId === "b") await new Promise((resolve) => setTimeout(resolve, 10));
         return UNSCORED;
       }) as ScoreJobFn,
-      { concurrency: 2 },
+      createScoringConcurrencyLimiter(2),
     );
 
     const a = bounded(job({ externalId: "a" })); // occupies a slot; blocked until releaseA()
@@ -179,9 +234,8 @@ describe("createBoundedScoreJob", () => {
   });
 
   it("rejects construction with a non-positive or non-integer concurrency instead of hanging every caller forever", () => {
-    const fake: ScoreJobFn = async () => UNSCORED;
-    expect(() => createBoundedScoreJob(fake, { concurrency: 0 })).toThrow();
-    expect(() => createBoundedScoreJob(fake, { concurrency: -1 })).toThrow();
-    expect(() => createBoundedScoreJob(fake, { concurrency: 1.5 })).toThrow();
+    expect(() => createScoringConcurrencyLimiter(0)).toThrow();
+    expect(() => createScoringConcurrencyLimiter(-1)).toThrow();
+    expect(() => createScoringConcurrencyLimiter(1.5)).toThrow();
   });
 });
