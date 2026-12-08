@@ -182,6 +182,15 @@ import {
 // the job pays, not what it pays, and `NormalizedJob.payType` only ever asks
 // the former.
 //
+// CORRECTION (ticket 6b5cc39): the same `salary.min`/`max` figures quoted
+// above were, until this ticket, read only to confirm `payType` wasn't
+// trying to classify a cadence-only record -- the real numbers themselves
+// never reached `NormalizedJob.salaryRange` (which didn't exist when this
+// adapter was first written). `mapSalaryRange` (below) now reads the SAME
+// `item.salary` object, and deliberately returns `undefined` rather than a
+// fabricated range for exactly the `min`/`max`-both-`null` case described
+// above.
+//
 // ---------------------------------------------------------------------------
 // FINDING 8 -- commitment: a documented-adjacent enum, not exhaustively
 // verified
@@ -652,11 +661,12 @@ function normalizeItem(item: RecruiteeOffer, fullDescription: string): Normalize
   const payType = mapPayType(item);
   const commitment = mapCommitment(item);
   const locationType = mapLocationType(item);
+  const salaryRange = mapSalaryRange(item);
 
-  // payType/commitment/locationType are optional on NormalizedJob: absence
-  // (or an un-mappable/ambiguous value) is not a skip condition, only a
-  // structural problem is (missing id, missing title, missing
-  // company_name, missing careers_apply_url/careers_url, missing
+  // payType/commitment/locationType/salaryRange are optional on
+  // NormalizedJob: absence (or an un-mappable/ambiguous value) is not a skip
+  // condition, only a structural problem is (missing id, missing title,
+  // missing company_name, missing careers_apply_url/careers_url, missing
   // description, missing/unparseable published_at -- all checked above).
 
   return {
@@ -671,6 +681,7 @@ function normalizeItem(item: RecruiteeOffer, fullDescription: string): Normalize
       commitment,
       locationType,
       location,
+      salaryRange,
       jobUrl,
       postedAt,
     },
@@ -721,4 +732,60 @@ function mapPayType(item: RecruiteeOffer): NormalizedJob["payType"] | undefined 
   if (period === "hour") return "hourly";
   if (period === "month" || period === "year") return "salary";
   return undefined;
+}
+
+/**
+ * Maps the SAME `item.salary` object `mapPayType` already reads ->
+ * `NormalizedJob.salaryRange` -- ticket 6b5cc39, mirroring 83612b4's
+ * Ashby/USAJOBS pattern. Real values are sent as numeric STRINGS (e.g.
+ * `"200000"`/`"250000"` on a real Channable posting, id 2694685; see
+ * __fixtures__/recruitee-real-response-channable.json and
+ * recruitee-real-response-topicsoftwaredevelopment.json for more real
+ * min/max pairs), same shape as USAJOBS' `MinimumRange`/`MaximumRange` --
+ * `parseSalaryAmount` (below) handles both that and a real already-numeric
+ * value, since `RecruiteeSalary`'s own type admits either.
+ *
+ * See Finding 7 above and this ticket's own explicit edge case: `period` is
+ * sometimes present with `min`/`max` BOTH `null` (real nmbrs/bunq/vitestro
+ * postings state a pay cadence -- "this role pays monthly" -- without
+ * disclosing a figure, e.g. bunq posting 2071367:
+ * `{"min":null,"max":null,"period":"month","currency":"EUR"}`). `mapPayType`
+ * still reads `period` alone in that case (it classifies HOW the job pays,
+ * not what), but `mapSalaryRange` must NOT fabricate a `0`/guessed figure
+ * here -- `parseSalaryAmount(null)` returns `undefined`, which makes this
+ * whole function return `undefined` rather than a partial range, same
+ * no-guess discipline as every other adapter's `mapSalaryRange`.
+ */
+function mapSalaryRange(item: RecruiteeOffer): NormalizedJob["salaryRange"] | undefined {
+  const salary = item.salary;
+  if (!salary) return undefined;
+
+  const min = parseSalaryAmount(salary.min);
+  const max = parseSalaryAmount(salary.max);
+  if (min === undefined || max === undefined) return undefined;
+
+  return {
+    min,
+    max,
+    currency: typeof salary.currency === "string" ? salary.currency : undefined,
+    interval: typeof salary.period === "string" ? salary.period : undefined,
+  };
+}
+
+/**
+ * Parses a `RecruiteeSalary.min`/`.max`-style value -- real data sends these
+ * as numeric strings (`"200000"`), but the type admits an already-numeric
+ * value or a literal `null` too (see `RecruiteeSalary`). `undefined` for
+ * anything absent, `null`, blank, or not a finite number -- an empty string
+ * must NOT parse to `0` (`Number("")` is `0`, a real but wrong value), so
+ * blankness is checked explicitly before `Number()` runs, same guard
+ * usajobs.ts's `parseRangeValue` uses for the same reason.
+ */
+function parseSalaryAmount(raw: string | number | null | undefined): number | undefined {
+  if (typeof raw === "number") return Number.isFinite(raw) ? raw : undefined;
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (trimmed === "") return undefined;
+  const value = Number(trimmed);
+  return Number.isFinite(value) ? value : undefined;
 }

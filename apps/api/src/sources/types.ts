@@ -69,16 +69,25 @@ export type NormalizedJob = {
    * directly off the upstream payload's own numeric (or numeric-string)
    * fields.
    *
-   * Populated today by ashby.ts (`compensation.compensationTiers[].
+   * Populated by ashby.ts (`compensation.compensationTiers[].
    * components[]`'s `minValue`/`maxValue`/`currencyCode` -- only present at
    * all when the request includes `includeCompensation=true`, which
-   * ashby.ts always sends) and usajobs.ts (`PositionRemuneration[]`'s
-   * `MinimumRange`/`MaximumRange`, sent as numeric strings and parsed here).
-   * Every other adapter (greenhouse, lever, smartrecruiters, rippling,
-   * recruitee, workable) has no equivalent structured field in its own raw
-   * API response -- not a lesser-effort omission, see each adapter's own
-   * header comment -- so this stays `undefined` there, same as any other
-   * "source doesn't state it" field on this type.
+   * ashby.ts always sends), usajobs.ts (`PositionRemuneration[]`'s
+   * `MinimumRange`/`MaximumRange`, sent as numeric strings and parsed here),
+   * lever.ts (its own `salaryRange.min`/`max`/`currency`, already the
+   * same object `mapPayType` reads to derive `payType` -- ticket 6b5cc39),
+   * rippling.ts (`payRangeDetails[]`'s `rangeStart`/`rangeEnd`/`currency` --
+   * a field this adapter's own header comment once described as unused;
+   * ticket 6b5cc39 found it does carry real numbers on some postings and
+   * widened this adapter to capture them, as the span across every entry
+   * sharing a currency and frequency when a posting has several -- see
+   * rippling.ts's own `mapSalaryRange` doc comment), and recruitee.ts (`salary.min`/
+   * `max`/`currency`, parsed from the numeric strings the raw API sends --
+   * ticket 6b5cc39). Every other adapter (greenhouse, smartrecruiters,
+   * workable) has no equivalent structured field in its own raw API
+   * response -- not a lesser-effort omission, see each adapter's own header
+   * comment -- so this stays `undefined` there, same as any other "source
+   * doesn't state it" field on this type.
    *
    * There is no dedicated salary field on `Application`
    * (apps/api/src/db/types.ts) yet -- that is a separate, not-yet-built

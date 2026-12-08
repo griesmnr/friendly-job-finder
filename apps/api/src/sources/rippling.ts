@@ -187,13 +187,41 @@ import {
 //
 // `payRangeDetails` (an array of `{location, currency, frequency,
 // rangeStart, rangeEnd, isRemote}`) carries real numeric compensation on
-// some postings, but `NormalizedJob.payType` is a closed hourly/salary
-// ENUM, not a number — there is nowhere on `NormalizedJob` to put an actual
-// range, so this field is read only insofar as `employmentType.label`
-// already gives a more direct hourly/salary signal; the numbers themselves
-// are not stored, consistent with how every other adapter in this project
-// treats compensation it can't represent (see greenhouse.ts's `mapPayType`
-// doc comment).
+// some postings. `employmentType.label` already gives a more direct
+// hourly/salary signal for `payType` (a closed enum, not a number), so this
+// field was originally read only for that cross-check and the numbers
+// themselves were left uncaptured.
+//
+// CORRECTION (ticket 6b5cc39): that was "we chose not to capture it", not
+// "there's nothing there" -- `types.ts` gained a `NormalizedJob.salaryRange`
+// field after this adapter was first written (ticket 83612b4, for
+// Ashby/USAJOBS), and `payRangeDetails` turns out to carry genuinely real
+// numbers on a real fraction of postings checked. Of the 8 real detail
+// fixtures committed here: 5 (account-executive, contractor, hourly,
+// intern-temp, remote-salaried) have an empty `payRangeDetails` array — comp
+// genuinely not disclosed for those postings, not a parsing gap. 2 have
+// exactly one real entry (e.g.
+// __fixtures__/rippling-real-response-rippling-detail-onsite-with-payrange.json:
+// `{location: "US", currency: "USD", frequency: "YEAR", rangeStart: 135000,
+// rangeEnd: 210000, isRemote: false}`). And 1 (Accounting Manager,
+// __fixtures__/rippling-real-response-rippling-detail-accounting-manager.json)
+// has THREE tiered entries for the same posting (`"US Tier 1"`/`"US Tier
+// 2"`/`"US Tier 3"`, each a real, different `rangeStart`/`rangeEnd`, all
+// sharing `currency: "USD"`/`frequency: "YEAR"`) — a region-tiered pay
+// structure, not a mistake in the raw data. There is no signal on this
+// posting (or on `SearchCriteria`) saying which region a given search is
+// actually for, and (opus review) the posting's locations (Seattle, SF,
+// NYC, Austin, Remote (US)) don't tie to a tier either, so `mapSalaryRange`
+// (below) does not pick a single representative tier (Tier 1, the highest,
+// would overstate pay for most candidates) and does not merge/average the
+// numbers — it returns the SPAN from the lowest `rangeStart` to the highest
+// `rangeEnd` across every entry that shares a currency and frequency
+// (Accounting Manager: $91,800-$180,000), which is real because every
+// tier's actual offer falls inside it. If currency or frequency ever
+// disagree across entries, it returns `undefined` rather than guessing,
+// the same honest, no-guess call this project makes elsewhere rather than
+// averaging or unioning numbers that don't actually describe the same
+// offer.
 // ---------------------------------------------------------------------------
 
 const DEFAULT_BASE_URL = "https://api.rippling.com/platform/api/ats/v1/board";
@@ -1040,12 +1068,13 @@ function normalizeItem(
   const payType = mapPayType(detail.employmentType);
   const commitment = mapCommitment(detail.employmentType);
   const locationType = mapLocationType(locations);
+  const salaryRange = mapSalaryRange(detail.payRangeDetails);
 
-  // payType/commitment/locationType are optional on NormalizedJob: absence
-  // (or an un-mappable/ambiguous value) is not a skip condition, only a
-  // structural problem is (missing uuid, name, companyName, description,
-  // url, or createdOn — all checked above). Same convention as every other
-  // adapter in this project.
+  // payType/commitment/locationType/salaryRange are optional on
+  // NormalizedJob: absence (or an un-mappable/ambiguous value) is not a skip
+  // condition, only a structural problem is (missing uuid, name,
+  // companyName, description, url, or createdOn — all checked above). Same
+  // convention as every other adapter in this project.
 
   return {
     ok: true,
@@ -1059,6 +1088,7 @@ function normalizeItem(
       commitment,
       locationType,
       location,
+      salaryRange,
       jobUrl,
       postedAt,
     },
@@ -1149,4 +1179,79 @@ function mapLocationType(locations: string[]): NormalizedJob["locationType"] | u
   if (kinds.size !== 1) return undefined;
   const [only] = kinds;
   return only;
+}
+
+/**
+ * Maps `payRangeDetails`'s real `rangeStart`/`rangeEnd`/`currency`/
+ * `frequency` -> `NormalizedJob.salaryRange` -- ticket 6b5cc39. See Finding
+ * 5's correction above for why `payRangeDetails` is read at all now (it was
+ * previously consulted only to cross-check `payType`, never for its own
+ * numbers).
+ *
+ * CORRECTION (opus review, ticket 6b5cc39): this originally read only
+ * `payRangeDetails[0]`, on the reasoning that usajobs.ts's own
+ * `mapSalaryRange` does the same for `PositionRemuneration[0]`. That
+ * comparison doesn't hold: a USAJOBS announcement normally carries one pay
+ * range, while the real Accounting Manager fixture's three region-tiered
+ * entries (`"US Tier 1"` $108k-$180k, `"US Tier 2"` $97.2k-$162k, `"US Tier
+ * 3"` $91.8k-$153k, all `currency: "USD"`/`frequency: "YEAR"`) are all
+ * `isRemote: false` while the posting's own locations are Seattle, SF, NYC,
+ * Austin, and Remote (US) -- nothing on the posting ties a tier to a
+ * location, so no tie-break picks out "the" tier, and Tier 1 is also the
+ * HIGHEST tier, so taking it unconditionally overstates pay for most
+ * candidates once a min-salary filter (epic 550f649) reads this field.
+ *
+ * So instead: when every entry shares the same `currency` AND `frequency`,
+ * this returns the SPAN across all of them -- `min` the lowest
+ * `rangeStart`, `max` the highest `rangeEnd` (Accounting Manager:
+ * $91,800-$180,000). That isn't a fabrication, since every tier's real
+ * offer falls inside that span. A single-entry posting trivially reduces to
+ * that entry's own range (no behavior change there). If `currency` or
+ * `frequency` disagree across entries (or there's nothing left to compare,
+ * e.g. every entry's `rangeStart`/`rangeEnd` is non-numeric), this returns
+ * `undefined` rather than guessing which tier "counts" -- same no-guess
+ * discipline `mapLocationType` above applies to a posting whose locations
+ * don't unanimously agree.
+ *
+ * `frequency` (real values observed: always `"YEAR"` on postings checked
+ * during this adapter's development) is carried through unchanged as
+ * `interval`, same as every other adapter's own pay-period field -- not
+ * normalized into a closed enum, and not asserted to be the only value
+ * Rippling ever sends.
+ *
+ * `rangeStart`/`rangeEnd` are real numbers on every entry observed (not
+ * numeric strings, unlike USAJOBS) -- but still read defensively (`typeof
+ * ... === "number"`), same discipline as every other field here: the raw
+ * response is an unvalidated cast (see `parseDetailShape`), so a malformed
+ * entry isn't ruled out at the type level. An empty/absent
+ * `payRangeDetails` array (5 of 8 real detail fixtures committed here --
+ * comp genuinely not disclosed) returns `undefined`, never a fabricated or
+ * partial range, same no-guess discipline as `mapPayType`/`mapCommitment`.
+ */
+function mapSalaryRange(
+  payRangeDetails: RipplingPayRangeDetail[] | undefined,
+): NormalizedJob["salaryRange"] | undefined {
+  if (!payRangeDetails || payRangeDetails.length === 0) return undefined;
+
+  const numericEntries = payRangeDetails.filter(
+    (entry): entry is RipplingPayRangeDetail & { rangeStart: number; rangeEnd: number } =>
+      typeof entry?.rangeStart === "number" && typeof entry?.rangeEnd === "number",
+  );
+  if (numericEntries.length === 0) return undefined;
+
+  const { currency, frequency } = numericEntries[0] as RipplingPayRangeDetail;
+  const allSameCurrencyAndFrequency = numericEntries.every(
+    (entry) => entry.currency === currency && entry.frequency === frequency,
+  );
+  if (!allSameCurrencyAndFrequency) return undefined;
+
+  const min = Math.min(...numericEntries.map((entry) => entry.rangeStart));
+  const max = Math.max(...numericEntries.map((entry) => entry.rangeEnd));
+
+  return {
+    min,
+    max,
+    currency: typeof currency === "string" ? currency : undefined,
+    interval: typeof frequency === "string" ? frequency : undefined,
+  };
 }

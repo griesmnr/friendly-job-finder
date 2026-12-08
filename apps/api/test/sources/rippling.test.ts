@@ -479,6 +479,119 @@ describe("RipplingSource — payType and commitment mapping", () => {
 });
 
 // ---------------------------------------------------------------------------
+// salaryRange mapping off payRangeDetails -- ticket 6b5cc39. Finding 5's
+// correction (rippling.ts) found this field DOES carry real numbers on some
+// postings, contrary to this adapter's original "nothing to capture" framing.
+// ---------------------------------------------------------------------------
+describe("RipplingSource — salaryRange mapping", () => {
+  function searchOne(uuid: string) {
+    const fetchImpl = makeFetch({
+      lists: {
+        rippling: () => jsonResponse(listFixture.filter((r: { uuid: string }) => r.uuid === uuid)),
+      },
+    });
+    return makeSource(fetchImpl).search({});
+  }
+
+  it("a posting with one real payRangeDetails entry maps it to salaryRange", async () => {
+    // Real fixture: {location:"US", currency:"USD", frequency:"YEAR",
+    // rangeStart: 135000, rangeEnd: 210000, isRemote: false}.
+    const result = await searchOne("b16e994c-8511-4210-8d21-d343d5a25641");
+    expect(result.jobs[0]?.salaryRange).toEqual({
+      min: 135000,
+      max: 210000,
+      currency: "USD",
+      interval: "YEAR",
+    });
+  });
+
+  it("a posting with three region-tiered payRangeDetails entries (same currency+frequency) maps to the SPAN across all three, not just the first", async () => {
+    // Real Accounting Manager fixture: three tiers, all currency "USD" and
+    // frequency "YEAR" -- "US Tier 1" (rangeStart 108000, rangeEnd 180000),
+    // "US Tier 2" (rangeStart 97200, rangeEnd 162000), "US Tier 3"
+    // (rangeStart 91800, rangeEnd 153000). The span is the lowest
+    // rangeStart (91800, Tier 3) to the highest rangeEnd (180000, Tier 1) --
+    // not Tier 1 alone, which would overstate pay for most candidates.
+    const result = await searchOne("19ae5b34-e7b7-4164-99d4-fc8f84bb37fe");
+    expect(result.jobs[0]?.salaryRange).toEqual({
+      min: 91800,
+      max: 180000,
+      currency: "USD",
+      interval: "YEAR",
+    });
+  });
+
+  it("entries with differing currency or frequency leave salaryRange undefined, never a span across incompatible units", async () => {
+    const fetchImpl = makeFetch({
+      lists: {
+        rippling: () =>
+          jsonResponse(
+            listFixture.filter(
+              (r: { uuid: string }) => r.uuid === "b16e994c-8511-4210-8d21-d343d5a25641",
+            ),
+          ),
+      },
+      details: {
+        "b16e994c-8511-4210-8d21-d343d5a25641": () =>
+          jsonResponse({
+            ...detailOnsiteWithPayrange,
+            payRangeDetails: [
+              {
+                location: "US",
+                currency: "USD",
+                frequency: "YEAR",
+                rangeStart: 135000,
+                rangeEnd: 210000,
+                isRemote: false,
+              },
+              {
+                location: "CA",
+                currency: "CAD",
+                frequency: "YEAR",
+                rangeStart: 140000,
+                rangeEnd: 220000,
+                isRemote: false,
+              },
+            ],
+          }),
+      },
+    });
+    const result = await makeSource(fetchImpl).search({});
+    expect(result.jobs[0]?.salaryRange).toBeUndefined();
+  });
+
+  it("a posting with an empty payRangeDetails array leaves salaryRange undefined, never fabricated", async () => {
+    // Real remote-salaried fixture: employmentType SALARIED_FT but
+    // payRangeDetails: [] -- comp genuinely not disclosed.
+    const result = await searchOne("00dbe4a0-da1e-4696-8c15-d4724a402c42");
+    expect(result.jobs[0]?.payType).toBe("salary");
+    expect(result.jobs[0]?.salaryRange).toBeUndefined();
+  });
+
+  it("a payRangeDetails entry with non-numeric rangeStart/rangeEnd is not fabricated into a partial range", async () => {
+    const fetchImpl = makeFetch({
+      lists: {
+        rippling: () =>
+          jsonResponse(
+            listFixture.filter(
+              (r: { uuid: string }) => r.uuid === "b16e994c-8511-4210-8d21-d343d5a25641",
+            ),
+          ),
+      },
+      details: {
+        "b16e994c-8511-4210-8d21-d343d5a25641": () =>
+          jsonResponse({
+            ...detailOnsiteWithPayrange,
+            payRangeDetails: [{ location: "US", currency: "USD", frequency: "YEAR" }],
+          }),
+      },
+    });
+    const result = await makeSource(fetchImpl).search({});
+    expect(result.jobs[0]?.salaryRange).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
 // skipRate semantics — matching greenhouse.ts/lever.ts's convention:
 // skipped.length / (jobs.length + skipped.length), 0 when nothing was found
 // at all.

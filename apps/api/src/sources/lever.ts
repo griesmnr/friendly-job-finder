@@ -622,12 +622,13 @@ function normalizeItem(
   const payType = mapPayType(item);
   const commitment = mapCommitment(item);
   const locationType = mapLocationType(item);
+  const salaryRange = mapSalaryRange(item);
 
-  // payType/commitment/locationType are optional on `NormalizedJob`:
-  // absence (or an un-mappable value) is not a skip condition, only a
-  // structural problem is (missing id, missing title, missing hostedUrl,
-  // missing description, missing/unparseable createdAt -- all checked
-  // above).
+  // payType/commitment/locationType/salaryRange are optional on
+  // `NormalizedJob`: absence (or an un-mappable value) is not a skip
+  // condition, only a structural problem is (missing id, missing title,
+  // missing hostedUrl, missing description, missing/unparseable createdAt --
+  // all checked above).
 
   return {
     ok: true,
@@ -641,6 +642,7 @@ function normalizeItem(
       commitment,
       locationType,
       location,
+      salaryRange,
       jobUrl,
       postedAt,
     },
@@ -748,4 +750,35 @@ function mapPayType(item: LeverPosting): NormalizedJob["payType"] | undefined {
   if (interval.includes("hour")) return "hourly";
   if (interval.includes("salary")) return "salary";
   return undefined;
+}
+
+/**
+ * Maps the SAME `item.salaryRange` object `mapPayType` already reads --
+ * ticket 6b5cc39, mirroring 83612b4's Ashby/USAJOBS pattern. `LeverSalaryRange`
+ * (declared above) already types real `min`/`max`/`currency`/`interval`
+ * fields, but until this ticket the numbers themselves never reached
+ * `NormalizedJob.salaryRange` -- only `interval` was read, to derive
+ * `payType`. Real fixture values confirm this isn't a guess: two Outreach
+ * postings (__fixtures__/lever-real-response-outreach.json) carry
+ * `{min: 120000, max: 165000, currency: "USD", interval: "per-year-salary"}`
+ * and `{min: 210000, max: 260004, currency: "USD", interval:
+ * "per-year-salary"}`, and the Match Group fixture
+ * (__fixtures__/lever-real-response-matchgroup.json) carries `{min: 190000,
+ * max: 246000, currency: "USD", interval: "per-year-salary"}`.
+ *
+ * As finding 4 above says, "plenty of real records have no `salaryRange` at
+ * all" -- that is not fabricated here: `min`/`max` must both be real,
+ * already-numeric values (Lever's own JSON sends them as numbers, not
+ * numeric strings, unlike USAJOBS) or this returns `undefined`, same
+ * no-guess discipline as `mapPayType`.
+ */
+function mapSalaryRange(item: LeverPosting): NormalizedJob["salaryRange"] | undefined {
+  const { min, max, currency, interval } = item.salaryRange ?? {};
+  if (typeof min !== "number" || typeof max !== "number") return undefined;
+  return {
+    min,
+    max,
+    currency: typeof currency === "string" ? currency : undefined,
+    interval: typeof interval === "string" ? interval : undefined,
+  };
 }

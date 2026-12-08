@@ -332,6 +332,43 @@ describe("LeverSource — mapping against real captured responses", () => {
     expect(byId.get("dc29c7f1-d7ef-431f-a35a-173dac2a4138")?.payType).toBeUndefined();
   });
 
+  it("maps salaryRange from the same real min/max/currency/interval salaryRange object payType is derived from, and leaves it undefined when absent (ticket 6b5cc39)", async () => {
+    const fetchImpl = fetchByCompany({
+      outreach: () => jsonResponse(outreachFixture),
+      acme: () => jsonResponse(matchgroupFixture),
+    });
+    const source = makeSource(fetchImpl, ["outreach", "acme"]);
+
+    const { jobs, skipped } = await source.search({});
+    expect(skipped).toHaveLength(0);
+    const byId = new Map(jobs.map((j) => [j.externalId, j]));
+
+    // Real Outreach fixture values.
+    expect(byId.get("9a24e6ad-3af2-4db0-a606-672946284b40")?.salaryRange).toEqual({
+      min: 120000,
+      max: 165000,
+      currency: "USD",
+      interval: "per-year-salary",
+    });
+    expect(byId.get("3c27d8b2-bdef-4a0c-8507-092ef90fab33")?.salaryRange).toEqual({
+      min: 210000,
+      max: 260004,
+      currency: "USD",
+      interval: "per-year-salary",
+    });
+    // No salaryRange at all in the real fixture -- not fabricated.
+    expect(byId.get("dc29c7f1-d7ef-431f-a35a-173dac2a4138")?.salaryRange).toBeUndefined();
+    // Real Match Group fixture value (its own posting's only real text lives
+    // in the HTML description fallback, but salaryRange is unrelated to that
+    // -- still a real, present value).
+    expect(byId.get("dcc0335f-d4bf-4919-bfab-490e8b3913f5")?.salaryRange).toEqual({
+      min: 190000,
+      max: 246000,
+      currency: "USD",
+      interval: "per-year-salary",
+    });
+  });
+
   it("never reintroduces enum-based skipping: a record with no commitment/workplaceType/salaryRange signal at all is still returned as a job, not skipped", async () => {
     // This is the regression this adapter most needs protecting against: if
     // someone re-adds a check like "skip when payType/commitment/
@@ -360,6 +397,47 @@ describe("LeverSource — mapping against real captured responses", () => {
     expect(jobs[0]?.payType).toBeUndefined();
     expect(jobs[0]?.commitment).toBeUndefined();
     expect(jobs[0]?.locationType).toBeUndefined();
+    expect(jobs[0]?.salaryRange).toBeUndefined();
+  });
+
+  it("maps a per-hour salaryRange to salaryRange with that interval too (companion to the per-hour payType test below)", async () => {
+    const posting = {
+      id: "22222222-2222-2222-2222-222222222222",
+      text: "Hourly Role",
+      hostedUrl: "https://jobs.lever.co/acme/22222222-2222-2222-2222-222222222222",
+      descriptionPlain: "Do the work.",
+      createdAt: 1_700_000_000_000,
+      salaryRange: { min: 20, max: 30, currency: "USD", interval: "per-hour" },
+    };
+    const fetchImpl = fetchByCompany({ outreach: () => jsonResponse([posting]) });
+    const source = makeSource(fetchImpl, ["outreach"]);
+
+    const { jobs, skipped } = await source.search({});
+    expect(skipped).toHaveLength(0);
+    expect(jobs[0]?.payType).toBe("hourly");
+    expect(jobs[0]?.salaryRange).toEqual({
+      min: 20,
+      max: 30,
+      currency: "USD",
+      interval: "per-hour",
+    });
+  });
+
+  it("returns salaryRange undefined when min/max are missing/non-numeric even if currency/interval are present, never fabricating a partial range", async () => {
+    const posting = {
+      id: "33333333-3333-3333-3333-333333333333",
+      text: "Partial Range Role",
+      hostedUrl: "https://jobs.lever.co/acme/33333333-3333-3333-3333-333333333333",
+      descriptionPlain: "Do the work.",
+      createdAt: 1_700_000_000_000,
+      salaryRange: { currency: "USD", interval: "per-year-salary" },
+    };
+    const fetchImpl = fetchByCompany({ outreach: () => jsonResponse([posting]) });
+    const source = makeSource(fetchImpl, ["outreach"]);
+
+    const { jobs, skipped } = await source.search({});
+    expect(skipped).toHaveLength(0);
+    expect(jobs[0]?.salaryRange).toBeUndefined();
   });
 
   it("produces a stable externalId (Lever's posting id) across repeated calls, in the same order", async () => {
