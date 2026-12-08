@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { buildApp } from "./app.js";
 import { closePool, getPool } from "./db/client.js";
 import { logMigrationDriftWarning } from "./db/migrationDrift.js";
@@ -49,8 +50,19 @@ app.log.info(
 // never delay or block app.listen() below, and logMigrationDriftWarning
 // itself never throws (it catches and logs its own failures), so there is
 // nothing here to await or catch.
-const MIGRATIONS_DIR = new URL("../migrations", import.meta.url).pathname;
-void logMigrationDriftWarning(getPool(), MIGRATIONS_DIR, app.log);
+//
+// Review fix (fc8f5b6, round 2): pass `getPool` itself, NOT `getPool()`.
+// `getPool()` throws synchronously when POSTGRES_USER/PASSWORD/DB are
+// unset (see src/db/client.ts's own doc comment, which says production
+// code must not call getPool() at a module's top level for exactly this
+// reason). Evaluating it here, as a plain function-call argument, runs
+// BEFORE logMigrationDriftWarning's try/catch ever starts, so it crashed
+// the process before app.listen() -- a hard-refuse-to-start that reverses
+// this entire ticket's decision. Handing in the getter instead means the
+// throw happens inside logMigrationDriftWarning's own try, where it's
+// caught and logged at warn like any other failure of this diagnostic.
+const MIGRATIONS_DIR = fileURLToPath(new URL("../migrations", import.meta.url));
+void logMigrationDriftWarning(getPool, MIGRATIONS_DIR, app.log);
 
 app
   .listen({ port, host: "0.0.0.0" })

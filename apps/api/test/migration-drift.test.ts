@@ -178,7 +178,7 @@ describe("logMigrationDriftWarning (fake pool + fake logger, no real DB)", () =>
     const pool = fakePool(async () => ({ rows: applied.map((name) => ({ name })) }) as never);
     const log = fakeLogger();
 
-    await logMigrationDriftWarning(pool, migrationsDir, log);
+    await logMigrationDriftWarning(() => pool, migrationsDir, log);
 
     expect(log.errors).toHaveLength(1);
     expect(log.errors[0].obj.missingMigrations).toEqual([missingOne]);
@@ -192,7 +192,7 @@ describe("logMigrationDriftWarning (fake pool + fake logger, no real DB)", () =>
     const pool = fakePool(async () => ({ rows: allNames.map((name) => ({ name })) }) as never);
     const log = fakeLogger();
 
-    await logMigrationDriftWarning(pool, migrationsDir, log);
+    await logMigrationDriftWarning(() => pool, migrationsDir, log);
 
     expect(log.errors).toHaveLength(0);
     expect(log.warns).toHaveLength(0);
@@ -205,7 +205,7 @@ describe("logMigrationDriftWarning (fake pool + fake logger, no real DB)", () =>
     });
     const log = fakeLogger();
 
-    await logMigrationDriftWarning(pool, migrationsDir, log);
+    await logMigrationDriftWarning(() => pool, migrationsDir, log);
 
     expect(log.errors).toHaveLength(0);
     expect(log.warns).toHaveLength(0);
@@ -217,9 +217,24 @@ describe("logMigrationDriftWarning (fake pool + fake logger, no real DB)", () =>
     });
     const log = fakeLogger();
 
-    await expect(logMigrationDriftWarning(pool, migrationsDir, log)).resolves.toBeUndefined();
+    await expect(logMigrationDriftWarning(() => pool, migrationsDir, log)).resolves.toBeUndefined();
 
     expect(log.warns).toHaveLength(1);
+    expect(log.errors).toHaveLength(0);
+  });
+
+  it("never throws: a getter that itself throws (e.g. getPool() failing because POSTGRES_USER/PASSWORD/DB are unset) is caught and logged at warn, not propagated -- this is the real src/server.ts call site's shape, where getPool is passed as a getter specifically so this failure can't crash the process before app.listen()", async () => {
+    const log = fakeLogger();
+    const throwingGetter = (): Pool => {
+      throw new Error("POSTGRES_USER is not set (readPostgresConfig)");
+    };
+
+    await expect(
+      logMigrationDriftWarning(throwingGetter, migrationsDir, log),
+    ).resolves.toBeUndefined();
+
+    expect(log.warns).toHaveLength(1);
+    expect(log.warns[0].msg).toContain("migration drift check failed to run");
     expect(log.errors).toHaveLength(0);
   });
 });

@@ -137,22 +137,35 @@ export interface MigrationDriftLogger {
  * Runs checkMigrationDrift and logs the result -- the one function
  * src/server.ts actually calls at startup.
  *
+ * Takes a `getPool` GETTER, not a `Pool` -- never call `getPool()` (from
+ * src/db/client.ts) at a module's top level/call site and hand in the
+ * already-resolved Pool. That evaluates synchronously, outside this
+ * function's try/catch, so a missing POSTGRES_USER/PASSWORD/DB (which
+ * makes getPool() throw -- see its own doc comment) would crash the
+ * process before app.listen() ever runs: exactly the hard-refuse-to-start
+ * this ticket exists to avoid. Taking a getter and calling it IN HERE,
+ * inside the try below, keeps that failure inside the same
+ * never-throws/log-at-warn path as every other failure this function
+ * guards against.
+ *
  * Never throws and never blocks startup: this is a diagnostic, not a
  * precondition, per the ticket's decision (loud-log-and-continue, not
  * hard-refuse -- see this module's header comment). Any failure of the
  * check itself (not the same thing as drift being found -- that's the
  * normal "found something to report" path, logged at `error`) is caught
  * and logged at `warn` instead of propagating, so a database that is
- * merely slow to accept a connection at the moment this runs can never
- * crash or hang the server over what is meant to be a convenience check.
+ * merely slow to accept a connection at the moment this runs -- or, now,
+ * simply unconfigured -- can never crash or hang the server over what is
+ * meant to be a convenience check.
  */
 export async function logMigrationDriftWarning(
-  pool: Pool,
+  getPool: () => Pool,
   migrationsDir: string,
   log: MigrationDriftLogger,
   options: MigrationDriftOptions = {},
 ): Promise<void> {
   try {
+    const pool = getPool();
     const result = await checkMigrationDrift(pool, migrationsDir, options);
     if (result === null) {
       log.debug(
