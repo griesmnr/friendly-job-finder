@@ -5,7 +5,7 @@
   "type": "module",
   "main": "./dist/server.js",
   "scripts": {
-    "dev": "tsx watch src/server.ts",
+    "dev": "tsx scripts/dev.ts",
     "build": "tsc -p tsconfig.json",
     "test": "vitest run",
     "lint": "biome check .",
