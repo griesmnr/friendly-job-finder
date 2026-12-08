@@ -844,3 +844,173 @@ describe("nearbyCityExpansionWarnings -- the caller-facing, never-silent half", 
     warn.mockRestore();
   });
 });
+
+/**
+ * Ticket 0ccf9be: three accuracy gaps in the user-visible WARNING, found
+ * during opus review of 9cdd004/eb99ac9 and deferred as out of scope there.
+ *
+ * NOT MATCHING-NEUTRAL, DESPITE THE "WARNING TEXT" FRAMING ABOVE -- review
+ * round 1 of this ticket itself found that items 2-3's fixes change
+ * `resolveCallerCities`'s resolution, and that map feeds
+ * `compileNearbyCityMatchers` directly, so a caller phrase can expand to a
+ * genuinely different (and, on inspection, more correct) set of real
+ * matchers than before -- see "changes real matching, not just warning
+ * text" below for the measured cases, and `regionAfterForCallerPhrase`'s /
+ * `regionTokenSpan`'s own doc comments in nearbyCities.ts for the mechanism.
+ * The POSTING-side guard (`cityIsInRegions`/`regionAfter`/`regionOfField`)
+ * is untouched, so this file's own "fails closed AND visibly" and "the
+ * region field is read..." blocks above still describe byte-identical
+ * behavior for a given, already-resolved matcher against a posting.
+ */
+describe("warning-text accuracy (ticket 0ccf9be)", () => {
+  it("item 1: a country name or traditional state abbreviation is not flagged as an unrecognized city", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(nearbyCityExpansionWarnings("Seattle, USA")).toEqual([]);
+    expect(nearbyCityExpansionWarnings("Seattle, Wash.")).toEqual([]);
+    expect(compileNearbyCityMatchers("Seattle, USA").length).toBeGreaterThan(0);
+    expect(compileNearbyCityMatchers("Seattle, Wash.").length).toBeGreaterThan(0);
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+    // Matching itself is unaffected either way -- still resolves and
+    // expands exactly like the plain "Seattle" case.
+    expect(compileNearbyCityMatchers("Seattle, USA").some((m) => m("Bellevue, WA"))).toBe(true);
+  });
+
+  it("item 2: '|' is a phrase separator, same as ';' -- 'Seattle | Olympai' warns about Olympai", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const matchers = compileNearbyCityMatchers("Seattle | Olympai");
+    // Seattle half still expands normally.
+    expect(matchers.length).toBeGreaterThan(0);
+    expect(matchers.some((m) => m("Bellevue, WA"))).toBe(true);
+    // The typo half still surfaces a warning, matching "Seattle; Olympai".
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toContain("Olympai");
+    warn.mockRestore();
+
+    const warnings = nearbyCityExpansionWarnings("Seattle | Olympai");
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("Olympai");
+  });
+
+  it("item 3: a region cut short by 'and'/'or' is still recognized -- 'Salem, OR and X' does not flag Salem as ambiguous", () => {
+    const warnings = nearbyCityExpansionWarnings("Salem, OR and X").join(" ");
+    expect(warnings).not.toContain("multiple states");
+    expect(warnings).not.toMatch(/"salem"/i);
+    // Salem itself resolves to the real Salem, OR and expands normally.
+    expect(compileNearbyCityMatchers("Salem, OR and X").length).toBeGreaterThan(0);
+  });
+
+  it("item 3, review round 1 fix: the 'and'/'or' region-field fix applies to splitPhraseIntoSegments's OWN comma check too, not just the main scan -- any OTHER state, not just 'OR', must not warn about the region text", () => {
+    // "Salem, OR and X" above passed even before this fix, but only by
+    // accident: "or" is ALSO one of splitPhraseIntoSegments's own separator
+    // words, so "OR" never formed its own segment to begin with, regardless
+    // of whether the comma-attachment check recognized it as a region. Any
+    // other state exposes the real bug: the comma-check used plain
+    // `regionAfter` (whose field read runs into "and"/"or" and gives up),
+    // so the comma was treated as a genuine list separator and the region
+    // text itself ("MA"/"WA"/"Texas") became its own segment, which then
+    // failed `segmentNamesAnyKnownCity` and was misreported as an
+    // unrecognized CITY name.
+    expect(nearbyCityExpansionWarnings("Salem, MA and X").join(" ")).not.toMatch(/"MA"/);
+    expect(nearbyCityExpansionWarnings("Seattle, WA and Portland, OR").join(" ")).not.toMatch(
+      /"WA"|"OR"/,
+    );
+    expect(nearbyCityExpansionWarnings("Austin, Texas and Remote").join(" ")).not.toMatch(
+      /"Texas"/,
+    );
+    // Each still resolves and expands its real city/cities normally.
+    expect(compileNearbyCityMatchers("Salem, MA and X").length).toBeGreaterThan(0);
+    expect(compileNearbyCityMatchers("Seattle, WA and Portland, OR").length).toBeGreaterThan(0);
+    expect(compileNearbyCityMatchers("Austin, Texas and Remote").length).toBeGreaterThan(0);
+    // "Seattle, WA and Portland, OR" resolves BOTH named cities -- not just
+    // the first -- so it expands to both metros' siblings.
+    expect(
+      compileNearbyCityMatchers("Seattle, WA and Portland, OR").some((m) => m("Bellevue, WA")),
+    ).toBe(true);
+    expect(
+      compileNearbyCityMatchers("Seattle, WA and Portland, OR").some((m) => m("Beaverton, OR")),
+    ).toBe(true);
+  });
+
+  it("item 3: a full state NAME is recognized as region text, not re-scanned as its own (ambiguous) city", () => {
+    for (const phrase of ["Seattle, Washington", "Salem, Oregon"]) {
+      expect(nearbyCityExpansionWarnings(phrase), phrase).toEqual([]);
+      expect(compileNearbyCityMatchers(phrase).length, phrase).toBeGreaterThan(0);
+    }
+    // Seattle, Washington still expands like plain "Seattle".
+    expect(compileNearbyCityMatchers("Seattle, Washington").some((m) => m("Bellevue, WA"))).toBe(
+      true,
+    );
+  });
+
+  it("regression: genuine ambiguity/wrong-region cases still warn exactly as before", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(compileNearbyCityMatchers("Everett")).toEqual([]);
+    expect(compileNearbyCityMatchers("Pasadena")).toEqual([]);
+    warn.mockRestore();
+
+    expect(nearbyCityExpansionWarnings("Everett").join(" ")).toMatch(/wa/i);
+    expect(nearbyCityExpansionWarnings("Everett").join(" ")).toMatch(/ma/i);
+    expect(nearbyCityExpansionWarnings("Pasadena").join(" ")).toMatch(/ca/i);
+    expect(nearbyCityExpansionWarnings("Pasadena").join(" ")).toMatch(/tx/i);
+    expect(nearbyCityExpansionWarnings("Seattle; Boston").join(" ")).toContain("boston");
+    expect(nearbyCityExpansionWarnings("Seattle; Olympai").join(" ")).toContain("Olympai");
+  });
+});
+
+/**
+ * Ticket 0ccf9be, review round 1: this ticket's fixes are NOT limited to
+ * warning text -- `resolveCallerCities`'s resolution feeds
+ * `compileNearbyCityMatchers` directly, so fixing how it reads a region
+ * field changes the real matcher set a search expands to. Pinned here,
+ * explicitly, rather than left implicit in the warning-text tests above.
+ * All of these are correctness fixes, not regressions: in each case the OLD
+ * behavior was silently resolving (or failing to resolve) a city based on a
+ * misread region field.
+ */
+describe("changes real matching, not just warning text (ticket 0ccf9be, review round 1)", () => {
+  it("'Columbus, Ohio or Indianapolis, Indiana' no longer pulls in the Pittsburgh metro", () => {
+    // Root cause: "Indiana" (the region text naming Indianapolis's own
+    // state) is ALSO, completely separately, a real, UNAMBIGUOUS dataset
+    // city name -- Indiana, PA. Before `regionTokenSpan` (this ticket),
+    // the main scan resolved "Indianapolis" with region "IN", then walked
+    // straight into the next token and resolved "indiana" a SECOND time as
+    // its own, unrelated city, pulling every Indiana-PA/Pittsburgh-area
+    // matcher into a search that never named Pittsburgh.
+    const matchers = compileNearbyCityMatchers("Columbus, Ohio or Indianapolis, Indiana");
+    // Exact count pinned so a future change to this behavior is visible,
+    // not silent -- measured against the bundled dataset (2026-12-08).
+    expect(matchers.length).toBe(398);
+    expect(matchers.some((m) => m("Pittsburgh, PA"))).toBe(false);
+    // The two cities actually named still resolve and expand normally.
+    expect(matchers.some((m) => m("Indianapolis, IN"))).toBe(true);
+    expect(matchers.some((m) => m("Columbus, OH"))).toBe(true);
+  });
+
+  it("'Salem, OR and X' goes from zero matchers to a real Oregon expansion", () => {
+    // Before `regionAfterForCallerPhrase`: the region field read
+    // "OR and X" as one piece, found no region, and Salem -- genuinely
+    // ambiguous nationwide -- resolved to nothing at all.
+    const matchers = compileNearbyCityMatchers("Salem, OR and X");
+    expect(matchers.length).toBeGreaterThan(0);
+    expect(matchers.some((m) => m("Portland, OR"))).toBe(true);
+    expect(matchers.some((m) => m("Boston, MA"))).toBe(false);
+  });
+
+  it("'Seattle, Indiana' no longer silently expands to Indiana, PA's own metro", () => {
+    // A region-field misread in the OTHER direction: before this fix,
+    // "Indiana" resolved as the real, unambiguous city "Indiana, PA" (a
+    // bare, single-state name), and "Seattle, Indiana" was read as two
+    // separate cities rather than one ("Seattle" with a WRONG region named
+    // after it). The fix correctly reads "Indiana" as Seattle's own
+    // (mismatched) region field instead, so the phrase now resolves to
+    // NOTHING (and warns) rather than silently expanding into Pennsylvania.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const matchers = compileNearbyCityMatchers("Seattle, Indiana");
+    expect(matchers).toEqual([]);
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+    expect(nearbyCityExpansionWarnings("Seattle, Indiana").join(" ")).toContain("seattle");
+    expect(nearbyCityExpansionWarnings("Seattle, Indiana").join(" ")).toContain("IN");
+  });
+});
