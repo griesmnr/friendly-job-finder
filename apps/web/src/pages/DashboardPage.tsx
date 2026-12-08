@@ -4,6 +4,7 @@ import {
   type ApplicationStatus,
   type ApplicationStatusEventResponse,
   type ApplicationsPagination,
+  type DataSourceId,
   type SearchRunSummaryResponse,
 } from "@friendly-job-finder/shared";
 import { motion } from "framer-motion";
@@ -30,6 +31,7 @@ import { deriveDisplayName } from "@/lib/displayName";
 import { getTimeOfDayGreeting } from "@/lib/greeting";
 import { Link, navigate } from "@/lib/router";
 import { cn } from "@/lib/utils";
+import { DATA_SOURCE_LABELS } from "@/pages/PreferencesPage";
 
 type LoadState = "loading" | "redirecting" | "error" | "loaded";
 
@@ -133,17 +135,107 @@ export default function DashboardPage() {
   // A failed POST /search/run that ISN'T "already running" (409) -- a 409
   // is not an error from this page's point of view, see handleRunSearchNow.
   const [searchTriggerError, setSearchTriggerError] = useState(false);
-  // Guards every async continuation below (the poll loop's awaits, the
-  // mount-time status fetch) against running after unmount -- same
-  // "cancelled" discipline as every other effect in this file, but a ref
-  // because pollSearchStatus is a plain async function shared by two call
-  // sites (mount and the click handler), not itself a useEffect.
-  const unmountedRef = useRef(false);
+  // Set when a poll loop stops WITHOUT ever learning the run actually
+  // finished -- a failed GET /search/status mid-poll, or the bounded
+  // schedule (SEARCH_STATUS_POLL_DELAYS_MS) running out while the run was
+  // still reportedly in progress. In both cases the button silently
+  // re-enabling with no message would be misleading (reviewer's note,
+  // 8d8d3d1 re-review): the run may well still be going, or may have
+  // finished without this tab ever hearing about it. Cleared at the start
+  // of every fresh trigger/poll loop.
+  const [searchStatusUncertain, setSearchStatusUncertain] = useState(false);
+
+  /**
+   * Replaces the single `unmountedRef` boolean this ticket originally
+   * shipped with (8d8d3d1 re-review, finding #1 -- the actual bug that
+   * reproduces in the real dev server, not just in tests). The old code
+   * set `unmountedRef.current = true` in a cleanup and never reset it back
+   * to `false` -- which is exactly wrong under React's `<StrictMode>`
+   * (apps/web/src/main.tsx wraps the whole app in it): StrictMode mounts,
+   * unmounts, and remounts a component once in dev as a deliberate "did
+   * you clean up correctly" probe. That spurious first unmount flipped the
+   * ref permanently, so for the REAL mount's entire lifetime afterward:
+   * `loadSearchStatus` below returned early on every call (a returning
+   * user's last run never loaded), and `handleRunSearchNow` returned
+   * immediately after `await runSearchNow()` without ever calling
+   * `setSearchTriggering(false)` (spinner stuck forever, no poll loop, no
+   * refetch -- "Run search now" was completely broken in dev, confirmed by
+   * rendering this component inside React's own `<StrictMode>` before this
+   * fix).
+   *
+   * `generationRef` fixes this by giving each mount its own generation
+   * number instead of one sticky flag:
+   *  - Effect SETUP increments the counter and captures the new value as
+   *    this mount's own generation.
+   *  - Effect CLEANUP bumps the counter again, but only if it is still the
+   *    one this cleanup belongs to (`generationRef.current === myGeneration`)
+   *    -- true for both a real final unmount and StrictMode's spurious
+   *    first unmount.
+   *  - Any async continuation (below: `loadSearchStatus`, `pollSearchStatus`,
+   *    `handleRunSearchNow`) captures `generationRef.current` the instant it
+   *    starts, and compares it back via `isCurrentGeneration` after every
+   *    `await`.
+   *
+   * Under StrictMode: mount #1 sets generation=1; its phantom cleanup bumps
+   * it to 2; mount #2 (the one that actually stays) sets generation=3.
+   * Work captured under generation=1 compares against 3 forever after --
+   * correctly stale, EXACTLY ONCE, not permanently broken. Work captured
+   * under generation=3 keeps comparing true until mount #2's *own* cleanup
+   * eventually bumps the counter again (real unmount) -- at which point it,
+   * too, correctly and PERMANENTLY stops, unlike a counter-only scheme
+   * that never resets would wrongly keep allowing it forever past a real
+   * unmount if generations were only ever compared by inequality in the
+   * other direction. (See `isCurrentGeneration`'s doc comment for why plain
+   * equality against the single evolving counter is sufficient for both
+   * cases -- no separate "alive" boolean needed.)
+   *
+   * `pollTimerRef` lives here too (not in `pollSearchStatus` itself, since
+   * that's a plain async function, not a `useEffect`): it holds whichever
+   * `setTimeout` id `pollSearchStatus` is currently waiting on, so this
+   * same cleanup can `clearTimeout` it -- matching PreferencesPage's own
+   * `timer`/`clearTimeout(timer)` pattern for `loadSuggestions` (review
+   * finding #4). Without this, unmounting mid-poll left a dangling timer
+   * that would eventually fire and resume the loop's `await`, relying
+   * solely on the generation check below to no-op it rather than never
+   * firing at all.
+   */
+  const generationRef = useRef(0);
+  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  // Single-flight guard (review finding #2): true for as long as ANY poll
+  // loop -- started by a click, or by the mount-time status check finding
+  // `running: true` -- is actually active. A ref, not state: both call
+  // sites must see a synchronously up-to-date answer, not one delayed
+  // until React's next render/batch, or a click landing in the same tick
+  // as the mount-time check resolving could still slip past it.
+  const pollLoopActiveRef = useRef(false);
+
   useEffect(() => {
+    generationRef.current += 1;
+    const myGeneration = generationRef.current;
+
     return () => {
-      unmountedRef.current = true;
+      if (generationRef.current === myGeneration) {
+        generationRef.current += 1;
+      }
+      if (pollTimerRef.current !== undefined) {
+        clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = undefined;
+      }
     };
   }, []);
+
+  /**
+   * Whether `generation` (captured by some async caller via
+   * `generationRef.current` when it started) is still the live one. False
+   * for a generation superseded by a later mount (StrictMode's phantom
+   * first mount) AND false once that generation's own cleanup has run
+   * (this mount's real, final unmount) -- the cleanup above bumps the
+   * counter in both cases, so plain equality covers both without a second
+   * "alive" flag.
+   */
+  function isCurrentGeneration(generation: number) {
+    return generation === generationRef.current;
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -241,34 +333,63 @@ export default function DashboardPage() {
   // this tab hasn't clicked anything yet -- this starts polling right
   // away so the button renders disabled/spinning to match reality, per
   // the ticket's explicit "handle this regardless" note.
+  //
+  // startPollLoop/isCurrentGeneration are intentionally omitted from the
+  // dependency array below: stable function bodies (no props/state they
+  // close over ever change identity in a way that would change their
+  // behavior -- the setters are stable, generationRef/pollLoopActiveRef/
+  // pollTimerRef are refs, and refetchApplications reads current state
+  // via its own closure the same way handleMarkedNotInterested does), and
+  // this effect must run exactly once per mount, not on every render.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: see comment above.
   useEffect(() => {
-    let cancelled = false;
+    const generation = generationRef.current;
 
     async function loadSearchStatus() {
       const result = await getSearchStatus();
-      if (cancelled || unmountedRef.current) return;
+      if (!isCurrentGeneration(generation)) return;
       if (!result.ok) return;
+
+      // Single-flight guard (review finding #2): if a click already
+      // started its own poll loop before this mount-time check resolved,
+      // that loop now OWNS `lastSearchRun`/`searchPolling` going forward.
+      // This response describes whatever the status was BEFORE that
+      // click -- applying it now could clobber a newer value the poll
+      // loop already picked up (the exact "slow mount response overwrites
+      // a newer lastRun" race the reviewer found), and starting a SECOND
+      // loop here would double up every subsequent status check and
+      // applications refetch. Bail out entirely rather than doing either.
+      if (pollLoopActiveRef.current) return;
 
       setLastSearchRun(result.data.lastRun);
       if (result.data.running) {
-        setSearchPolling(true);
-        void pollSearchStatus();
+        startPollLoop(generation);
       }
     }
 
     loadSearchStatus();
 
     return () => {
-      cancelled = true;
+      // Generation invalidation (and the pending poll timer, if any) is
+      // handled by the mount-tracking effect above -- nothing additional
+      // to clean up here.
     };
-    // pollSearchStatus is intentionally omitted: it's a stable function
-    // body (no props/state it closes over ever changes identity in a way
-    // that would change its behavior -- setLastSearchRun/setSearchPolling
-    // are stable setters, and refetchApplications reads current state via
-    // its own closure the same way handleMarkedNotInterested does), and
-    // this effect must run exactly once on mount, not on every render.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  /**
+   * Starts the poll loop, unless one is already active (review finding
+   * #2's single-flight guard) -- the mount-time status check and a click
+   * both funnel through this one function rather than calling
+   * `pollSearchStatus` (and `setSearchPolling(true)`) directly, so neither
+   * call site has to duplicate the guard itself.
+   */
+  function startPollLoop(generation: number) {
+    if (pollLoopActiveRef.current) return;
+    pollLoopActiveRef.current = true;
+    setSearchStatusUncertain(false);
+    setSearchPolling(true);
+    void pollSearchStatus(generation);
+  }
 
   /**
    * Polls GET /search/status until the run it finds completes, bounded by
@@ -277,44 +398,57 @@ export default function DashboardPage() {
    * the first request), then a wait before each subsequent check, and a
    * hard stop once the schedule runs out rather than polling forever.
    *
-   * Stops (clears `searchPolling`, re-enabling the button) on: the run
-   * completing (`running: false` -- also re-fetches applications, so
-   * anything the run just found shows up without a manual reload, per the
-   * ticket's requirement 5), a failed status fetch, unmount, or the bound
-   * being reached while still running. That last case deliberately does
-   * NOT mean "the run finished" -- `lastSearchRun` is left as whatever it
-   * last was, and the button simply re-enables; if the run is genuinely
-   * still going, a fresh click hits POST /search/run's 409 and this page
-   * handles that gracefully too (see handleRunSearchNow) rather than
-   * double-starting anything.
+   * Stops (clears `searchPolling`, re-enabling the button, and releases
+   * `pollLoopActiveRef` so a later click/mount-check can start a new loop)
+   * on: the run completing (`running: false` -- also re-fetches
+   * applications, so anything the run just found shows up without a
+   * manual reload, per the ticket's requirement 5), a failed status
+   * fetch, unmount/a superseded generation, or the bound being reached
+   * while still running. The latter two cases deliberately do NOT mean
+   * "the run finished" -- `lastSearchRun` is left as whatever it last
+   * was, `searchStatusUncertain` is set so the UI says so instead of
+   * silently re-enabling the button as if everything resolved normally
+   * (review finding #7), and if the run is genuinely still going, a fresh
+   * click hits POST /search/run's 409 and this page handles that
+   * gracefully too (see handleRunSearchNow) rather than double-starting
+   * anything.
    */
-  async function pollSearchStatus() {
-    for (let attempt = 0; ; attempt += 1) {
-      const result = await getSearchStatus();
-      if (unmountedRef.current) return;
+  async function pollSearchStatus(generation: number) {
+    try {
+      for (let attempt = 0; ; attempt += 1) {
+        const result = await getSearchStatus();
+        if (!isCurrentGeneration(generation)) return;
 
-      if (!result.ok) {
-        setSearchPolling(false);
-        return;
+        if (!result.ok) {
+          setSearchPolling(false);
+          setSearchStatusUncertain(true);
+          return;
+        }
+
+        setLastSearchRun(result.data.lastRun);
+
+        if (!result.data.running) {
+          setSearchPolling(false);
+          await refetchApplications();
+          return;
+        }
+
+        if (attempt >= SEARCH_STATUS_POLL_DELAYS_MS.length) {
+          setSearchPolling(false);
+          setSearchStatusUncertain(true);
+          return;
+        }
+
+        await new Promise<void>((resolve) => {
+          pollTimerRef.current = setTimeout(() => {
+            pollTimerRef.current = undefined;
+            resolve();
+          }, SEARCH_STATUS_POLL_DELAYS_MS[attempt]);
+        });
+        if (!isCurrentGeneration(generation)) return;
       }
-
-      setLastSearchRun(result.data.lastRun);
-
-      if (!result.data.running) {
-        setSearchPolling(false);
-        await refetchApplications();
-        return;
-      }
-
-      if (attempt >= SEARCH_STATUS_POLL_DELAYS_MS.length) {
-        setSearchPolling(false);
-        return;
-      }
-
-      await new Promise<void>((resolve) => {
-        setTimeout(resolve, SEARCH_STATUS_POLL_DELAYS_MS[attempt]);
-      });
-      if (unmountedRef.current) return;
+    } finally {
+      pollLoopActiveRef.current = false;
     }
   }
 
@@ -336,16 +470,16 @@ export default function DashboardPage() {
   async function handleRunSearchNow() {
     if (searchTriggering || searchPolling) return;
 
+    const generation = generationRef.current;
     setSearchTriggering(true);
     setSearchTriggerError(false);
 
     const result = await runSearchNow();
-    if (unmountedRef.current) return;
+    if (!isCurrentGeneration(generation)) return;
     setSearchTriggering(false);
 
     if (result.ok || result.alreadyRunning) {
-      setSearchPolling(true);
-      void pollSearchStatus();
+      startPollLoop(generation);
       return;
     }
 
@@ -406,11 +540,44 @@ export default function DashboardPage() {
   // show NOTHING extra for a clean run rather than an empty "0 failures"
   // line (ticket 8d8d3d1) -- this is the compactness she flagged as a
   // thing to watch.
+  //
+  // Labeled via DATA_SOURCE_LABELS (review finding #5) -- the same map
+  // PreferencesPage's checkboxes use -- instead of the raw source id, so
+  // this reads "SmartRecruiters" rather than "smartrecruiters". A source
+  // id this build's label map doesn't recognize (forward-compat, same
+  // posture as STATUS_META's lookup) falls back to the raw id rather than
+  // showing nothing.
   const failedSearchSources = useMemo(() => {
     if (!lastSearchRun) return [];
     return Object.entries(lastSearchRun.sources)
       .filter(([, result]) => result.error !== null)
-      .map(([sourceId]) => sourceId);
+      .map(([sourceId]) => DATA_SOURCE_LABELS[sourceId as DataSourceId] ?? sourceId);
+  }, [lastSearchRun]);
+
+  // The compact, single-line summary of the last completed search run
+  // (review finding #6): "Manual search · Dec 7, 10:00 AM · Found 3 new"
+  // instead of the old two-line "Last search: manual at
+  // 12/7/2026, 10:00:00 AM" / "Found 3 new" -- capitalized trigger type,
+  // no seconds in the timestamp, one line instead of two. A run-level
+  // failure (review finding #3 -- `lastSearchRun.error`, e.g. the run
+  // crashed outright rather than any single source failing) replaces the
+  // found-count clause with "Search failed" instead, so a failed run never
+  // reads as a normal "Found 0 new" -- indistinguishable from a real,
+  // successful, empty run.
+  const searchStatusLine = useMemo(() => {
+    if (!lastSearchRun) return null;
+    const triggerLabel =
+      lastSearchRun.triggeredBy.charAt(0).toUpperCase() + lastSearchRun.triggeredBy.slice(1);
+    const when = new Date(lastSearchRun.startedAt).toLocaleString(undefined, {
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    });
+    const outcome = lastSearchRun.error
+      ? "Search failed"
+      : `Found ${lastSearchRun.newApplicationCount} new`;
+    return `${triggerLabel} search · ${when} · ${outcome}`;
   }, [lastSearchRun]);
 
   // Per-status counts across ALL loaded applications (not the
@@ -591,24 +758,19 @@ export default function DashboardPage() {
                 </Button>
                 {/*
                   Compact by design (Nicole's explicit caveat, ticket
-                  8d8d3d1): just the two lines a completed run can add, and
-                  the failed-sources line only when there's something to
+                  8d8d3d1): one line for the run itself (trigger type,
+                  timestamp, and outcome -- found-count or "Search failed"),
+                  and the failed-sources line only when there's something to
                   say. No search-history page, no per-source breakdown of
                   counts that succeeded -- those are each deliberately out
                   of this ticket's scope.
                 */}
-                {lastSearchRun && (
+                {lastSearchRun && searchStatusLine && (
                   <div
                     data-testid="search-status"
                     className="text-right text-xs text-muted-foreground"
                   >
-                    <p data-testid="search-status-last-run">
-                      Last search: {lastSearchRun.triggeredBy} at{" "}
-                      {new Date(lastSearchRun.startedAt).toLocaleString()}
-                    </p>
-                    <p data-testid="search-status-found">
-                      Found {lastSearchRun.newApplicationCount} new
-                    </p>
+                    <p data-testid="search-status-last-run">{searchStatusLine}</p>
                     {failedSearchSources.length > 0 && (
                       <p data-testid="search-status-failed-sources">
                         Failed: {failedSearchSources.join(", ")}
@@ -619,6 +781,14 @@ export default function DashboardPage() {
                 {searchTriggerError && (
                   <p data-testid="search-trigger-error" className="text-xs text-destructive">
                     Couldn't start a search -- try again?
+                  </p>
+                )}
+                {searchStatusUncertain && (
+                  <p
+                    data-testid="search-status-uncertain"
+                    className="text-xs text-muted-foreground"
+                  >
+                    Couldn't confirm the search finished -- try refreshing in a bit.
                   </p>
                 )}
               </div>

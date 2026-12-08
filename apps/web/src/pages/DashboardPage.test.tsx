@@ -7,6 +7,7 @@ import {
   type SearchStatusResponse,
 } from "@friendly-job-finder/shared";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { STATUS_ROW_ACCENT_CLASS } from "@/components/dashboard/statusVisuals";
@@ -1405,7 +1406,7 @@ describe("DashboardPage", () => {
         expect(screen.getByTestId("search-status-last-run")).toBeInTheDocument();
       });
       expect(screen.getByTestId("search-status-last-run").textContent).toMatch(/scheduled/i);
-      expect(screen.getByTestId("search-status-found").textContent).toMatch(/found 0 new/i);
+      expect(screen.getByTestId("search-status-last-run").textContent).toMatch(/found 0 new/i);
       expect(screen.queryByTestId("search-status-failed-sources")).not.toBeInTheDocument();
     });
 
@@ -1437,7 +1438,7 @@ describe("DashboardPage", () => {
       render(<DashboardPage />);
 
       await waitFor(() => {
-        expect(screen.getByTestId("search-status-found").textContent).toMatch(/found 3 new/i);
+        expect(screen.getByTestId("search-status-last-run").textContent).toMatch(/found 3 new/i);
       });
       // No failures -- nothing extra, not even an empty "0 failures" line.
       expect(screen.queryByTestId("search-status-failed-sources")).not.toBeInTheDocument();
@@ -1551,7 +1552,7 @@ describe("DashboardPage", () => {
       // The run completed -- the button re-enables and the status area
       // reflects it.
       expect(screen.getByTestId("run-search-now-button")).not.toBeDisabled();
-      expect(screen.getByTestId("search-status-found").textContent).toMatch(/found 1 new/i);
+      expect(screen.getByTestId("search-status-last-run").textContent).toMatch(/found 1 new/i);
     });
 
     it("handles a 409 (search already running, e.g. from another tab/session) gracefully: polls instead of showing an error", async () => {
@@ -1594,7 +1595,7 @@ describe("DashboardPage", () => {
 
       await waitFor(
         () => {
-          expect(screen.getByTestId("search-status-found").textContent).toMatch(/found 2 new/i);
+          expect(screen.getByTestId("search-status-last-run").textContent).toMatch(/found 2 new/i);
         },
         { timeout: 5000 },
       );
@@ -1689,6 +1690,261 @@ describe("DashboardPage", () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+
+    describe("8d8d3d1 re-review fixes", () => {
+      it("starts the button disabled (with the spinner), not just after a click, when GET /search/status already reports a run in progress on mount", async () => {
+        const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/search/status")) {
+            return Promise.resolve(jsonResponse(statusResponse({ running: true, lastRun: null })));
+          }
+          return Promise.resolve(jsonResponse(EMPTY_APPLICATIONS));
+        });
+        vi.stubGlobal("fetch", fetchMock);
+
+        render(<DashboardPage />);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("run-search-now-button")).toBeDisabled();
+        });
+        expect(screen.getByTestId("run-search-now-spinner")).toBeInTheDocument();
+
+        // Nothing was clicked -- this is purely the mount-time status
+        // check finding a run already in progress (most plausibly another
+        // tab/session for this account) and starting its own poll loop.
+        const runCall = fetchMock.mock.calls.find((call) =>
+          String(call[0]).includes("/search/run"),
+        );
+        expect(runCall).toBeUndefined();
+      });
+
+      it("stops polling and fires no further requests once unmounted mid-poll (the generation-based cancellation mechanism)", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/search/status")) {
+              // Always reports a run in progress -- this test is about
+              // unmounting stopping the poll loop, not the run completing
+              // on its own.
+              return Promise.resolve(
+                jsonResponse(statusResponse({ running: true, lastRun: null })),
+              );
+            }
+            return Promise.resolve(jsonResponse(EMPTY_APPLICATIONS));
+          });
+          vi.stubGlobal("fetch", fetchMock);
+
+          const { unmount } = render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("run-search-now-button")).toBeDisabled();
+          });
+
+          const callCountAtUnmount = fetchMock.mock.calls.length;
+          expect(callCountAtUnmount).toBeGreaterThan(0);
+
+          unmount();
+
+          // Advance well past several scheduled poll delays (and the
+          // pending setTimeout the poll loop was waiting on when it was
+          // unmounted) -- if cancellation weren't working, this would
+          // fire more /search/status calls.
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(120000);
+          });
+
+          expect(fetchMock.mock.calls.length).toBe(callCountAtUnmount);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("loads the last run and the button correctly re-enables after a completed run when rendered inside React's own <StrictMode> (regression test for the unmountedRef StrictMode bug)", async () => {
+        const lastRun = makeSearchRun({ newApplicationCount: 4 });
+        const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/search/run")) {
+            return Promise.resolve(jsonResponse({ started: true }, 202));
+          }
+          if (url.includes("/search/status")) {
+            return Promise.resolve(jsonResponse(statusResponse({ running: false, lastRun })));
+          }
+          return Promise.resolve(jsonResponse(EMPTY_APPLICATIONS));
+        });
+        vi.stubGlobal("fetch", fetchMock);
+
+        render(
+          <StrictMode>
+            <DashboardPage />
+          </StrictMode>,
+        );
+
+        // Bug #1 regression: under the old sticky `unmountedRef` boolean,
+        // StrictMode's dev-only mount -> cleanup -> remount cycle flipped
+        // it to `true` on the phantom first cleanup and never reset it --
+        // so the REAL (second) mount's own mount-time GET /search/status
+        // response was discarded by `loadSearchStatus`'s
+        // `unmountedRef.current` check, and this would never appear.
+        await waitFor(() => {
+          expect(screen.getByTestId("search-status-last-run")).toBeInTheDocument();
+        });
+        expect(screen.getByTestId("search-status-last-run").textContent).toMatch(/found 4 new/i);
+
+        // Also exercises the click path under StrictMode: under the old
+        // bug, handleRunSearchNow returned right after
+        // `await runSearchNow()` without ever calling
+        // `setSearchTriggering(false)` (because `unmountedRef.current`
+        // was permanently `true`) -- the button would stay
+        // disabled/spinning forever, no poll loop, no refetch.
+        fireEvent.click(screen.getByTestId("run-search-now-button"));
+        expect(screen.getByTestId("run-search-now-button")).toBeDisabled();
+
+        await waitFor(() => {
+          expect(screen.getByTestId("run-search-now-button")).not.toBeDisabled();
+        });
+      });
+
+      it("shows a 'Search failed' line, not a normal-looking empty summary, when the last completed run had a run-level failure", async () => {
+        const lastRun = makeSearchRun({ newApplicationCount: 0, error: "user_deleted_mid_run" });
+        vi.stubGlobal(
+          "fetch",
+          vi.fn().mockImplementation((input: RequestInfo | URL) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/search/status")) {
+              return Promise.resolve(jsonResponse(statusResponse({ lastRun })));
+            }
+            return Promise.resolve(jsonResponse(EMPTY_APPLICATIONS));
+          }),
+        );
+
+        render(<DashboardPage />);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("search-status-last-run")).toBeInTheDocument();
+        });
+        const text = screen.getByTestId("search-status-last-run").textContent ?? "";
+        expect(text).toMatch(/search failed/i);
+        // Must not ALSO claim "Found 0 new" -- that would read as a
+        // normal, successful, empty run rather than a run that failed
+        // outright.
+        expect(text).not.toMatch(/found 0 new/i);
+      });
+
+      it("resolves the click-before-mount-status-check race with only one poll loop, not two, and no duplicate refetches", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          let resolveMountStatus: (() => void) | undefined;
+          // Deliberately resolves with `running: true` -- the exact shape
+          // that WOULD start a second poll loop (via its own
+          // `startPollLoop` call) if the single-flight guard weren't
+          // there. A `running: false` response wouldn't exercise the
+          // guard at all (loadSearchStatus only ever calls
+          // `startPollLoop` when `running` is true), so it wouldn't
+          // actually distinguish the fix from its absence.
+          const mountStatusPromise = new Promise<Response>((resolve) => {
+            resolveMountStatus = () =>
+              resolve(jsonResponse(statusResponse({ running: true, lastRun: null })));
+          });
+
+          const completedRun = makeSearchRun({ newApplicationCount: 2 });
+          // Calls after the (deliberately held-open) mount-time check
+          // belong to the click's own poll loop: first "still running",
+          // then "completed".
+          const pollSequence: SearchStatusResponse[] = [
+            statusResponse({ running: true, lastRun: null }),
+            statusResponse({ running: false, lastRun: completedRun }),
+          ];
+          let statusCallCount = 0;
+          let applicationsCallCount = 0;
+
+          const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/search/run")) {
+              return Promise.resolve(jsonResponse({ started: true }, 202));
+            }
+            if (url.includes("/search/status")) {
+              statusCallCount += 1;
+              if (statusCallCount === 1) {
+                // The mount-time check -- deliberately held open so the
+                // click below fires, and its own poll loop takes over,
+                // BEFORE this ever resolves.
+                return mountStatusPromise;
+              }
+              const next = pollSequence[Math.min(statusCallCount - 2, pollSequence.length - 1)];
+              return Promise.resolve(jsonResponse(next));
+            }
+            if (url.includes("/applications")) {
+              applicationsCallCount += 1;
+            }
+            return Promise.resolve(jsonResponse(EMPTY_APPLICATIONS));
+          });
+          vi.stubGlobal("fetch", fetchMock);
+
+          render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("run-search-now-button")).toBeInTheDocument();
+          });
+          // The mount-time check has fired (and is being held open) but
+          // has not resolved yet.
+          expect(statusCallCount).toBe(1);
+
+          fireEvent.click(screen.getByTestId("run-search-now-button"));
+
+          await waitFor(() => {
+            expect(screen.getByTestId("run-search-now-button")).toBeDisabled();
+          });
+          // The click's own loop has made its first (immediate) check.
+          expect(statusCallCount).toBe(2);
+
+          // Now let the stale mount-time response resolve, well after the
+          // click's own loop has already taken over -- this is the exact
+          // race: a slow mount-time response arriving after a newer loop
+          // is already authoritative. Under the single-flight guard this
+          // is a no-op; without it, this starts a SECOND loop (the
+          // mutation this test must catch).
+          resolveMountStatus?.();
+          await act(async () => {
+            // Flush the microtasks loadSearchStatus's resumed
+            // continuation needs (its own await, then any state
+            // updates/second `startPollLoop` call) before advancing
+            // timers below.
+            await Promise.resolve();
+            await Promise.resolve();
+          });
+
+          // Advance past the click's own loop's scheduled retry delay --
+          // its only remaining scheduled work. If a second, duplicate
+          // loop were also running (the bug this guards against), it
+          // would ALSO have made its own immediate check by now (no
+          // delay before a loop's first check), inflating both counts
+          // below.
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(SEARCH_STATUS_POLL_DELAYS_MS[0] + 500);
+          });
+
+          await waitFor(() => {
+            expect(screen.getByTestId("search-status-last-run").textContent).toMatch(
+              /found 2 new/i,
+            );
+          });
+          expect(screen.getByTestId("run-search-now-button")).not.toBeDisabled();
+
+          // Exactly one poll loop ran end-to-end: the held mount check
+          // (1) + the click's own loop's two checks (2) = 3 total
+          // /search/status calls -- not more, which a second, duplicate
+          // loop (one started by the click, one by the stale mount
+          // response) would produce.
+          expect(statusCallCount).toBe(3);
+          // One load on mount, one refetch once the run completed -- not
+          // a second, redundant refetch from a duplicate loop.
+          expect(applicationsCallCount).toBe(2);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
     });
   });
 });
