@@ -844,3 +844,74 @@ describe("nearbyCityExpansionWarnings -- the caller-facing, never-silent half", 
     warn.mockRestore();
   });
 });
+
+/**
+ * Ticket 0ccf9be: three accuracy gaps in the WARNING TEXT, found during
+ * opus review of 9cdd004/eb99ac9 and deferred as out of scope there since
+ * they only affect wording/detection, never matching -- see this file's own
+ * "fails closed AND visibly" and "the region field is read..." describe
+ * blocks above for the matching-correctness tests these leave untouched.
+ */
+describe("warning-text accuracy (ticket 0ccf9be)", () => {
+  it("item 1: a country name or traditional state abbreviation is not flagged as an unrecognized city", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(nearbyCityExpansionWarnings("Seattle, USA")).toEqual([]);
+    expect(nearbyCityExpansionWarnings("Seattle, Wash.")).toEqual([]);
+    expect(compileNearbyCityMatchers("Seattle, USA").length).toBeGreaterThan(0);
+    expect(compileNearbyCityMatchers("Seattle, Wash.").length).toBeGreaterThan(0);
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+    // Matching itself is unaffected either way -- still resolves and
+    // expands exactly like the plain "Seattle" case.
+    expect(compileNearbyCityMatchers("Seattle, USA").some((m) => m("Bellevue, WA"))).toBe(true);
+  });
+
+  it("item 2: '|' is a phrase separator, same as ';' -- 'Seattle | Olympai' warns about Olympai", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const matchers = compileNearbyCityMatchers("Seattle | Olympai");
+    // Seattle half still expands normally.
+    expect(matchers.length).toBeGreaterThan(0);
+    expect(matchers.some((m) => m("Bellevue, WA"))).toBe(true);
+    // The typo half still surfaces a warning, matching "Seattle; Olympai".
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toContain("Olympai");
+    warn.mockRestore();
+
+    const warnings = nearbyCityExpansionWarnings("Seattle | Olympai");
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("Olympai");
+  });
+
+  it("item 3: a region cut short by 'and'/'or' is still recognized -- 'Salem, OR and X' does not flag Salem as ambiguous", () => {
+    const warnings = nearbyCityExpansionWarnings("Salem, OR and X").join(" ");
+    expect(warnings).not.toContain("multiple states");
+    expect(warnings).not.toMatch(/"salem"/i);
+    // Salem itself resolves to the real Salem, OR and expands normally.
+    expect(compileNearbyCityMatchers("Salem, OR and X").length).toBeGreaterThan(0);
+  });
+
+  it("item 3: a full state NAME is recognized as region text, not re-scanned as its own (ambiguous) city", () => {
+    for (const phrase of ["Seattle, Washington", "Salem, Oregon"]) {
+      expect(nearbyCityExpansionWarnings(phrase), phrase).toEqual([]);
+      expect(compileNearbyCityMatchers(phrase).length, phrase).toBeGreaterThan(0);
+    }
+    // Seattle, Washington still expands like plain "Seattle".
+    expect(compileNearbyCityMatchers("Seattle, Washington").some((m) => m("Bellevue, WA"))).toBe(
+      true,
+    );
+  });
+
+  it("regression: genuine ambiguity/wrong-region cases still warn exactly as before", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(compileNearbyCityMatchers("Everett")).toEqual([]);
+    expect(compileNearbyCityMatchers("Pasadena")).toEqual([]);
+    warn.mockRestore();
+
+    expect(nearbyCityExpansionWarnings("Everett").join(" ")).toMatch(/wa/i);
+    expect(nearbyCityExpansionWarnings("Everett").join(" ")).toMatch(/ma/i);
+    expect(nearbyCityExpansionWarnings("Pasadena").join(" ")).toMatch(/ca/i);
+    expect(nearbyCityExpansionWarnings("Pasadena").join(" ")).toMatch(/tx/i);
+    expect(nearbyCityExpansionWarnings("Seattle; Boston").join(" ")).toContain("boston");
+    expect(nearbyCityExpansionWarnings("Seattle; Olympai").join(" ")).toContain("Olympai");
+  });
+});

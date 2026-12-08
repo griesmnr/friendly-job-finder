@@ -777,6 +777,38 @@ function regionAfter(text: string, index: number): string | undefined {
   return regionOfField(match[1].trim());
 }
 
+/**
+ * Like `regionAfter`, but the field it reads additionally stops before a
+ * standalone "and"/"or" connector word, not just at `,`/`;`/`|`/`/` --
+ * ticket 0ccf9be. Used ONLY by `resolveCallerCities`'s own city+region
+ * resolution, never by the posting-side guard (`cityIsInRegions`) or by
+ * `splitPhraseIntoSegments`'s comma-attachment check, which both keep
+ * calling plain `regionAfter` unchanged.
+ *
+ * Why a separate function rather than teaching `regionAfter`/`regionOfField`
+ * this cut generally: those two also back POSTING-side matching, and this
+ * ticket's scope is the CALLER-facing warning text only -- widening what a
+ * POSTING's region field resolves to would be a matching-correctness change
+ * (see this file's header and the ticket body), which is explicitly out of
+ * scope here. Confining the "and"/"or" cut to this caller-only copy keeps
+ * posting-side behavior byte-identical.
+ *
+ * The bug this fixes: a caller phrase like "Salem, OR and X" read its whole
+ * trailing text ("OR and X") as one field, which is not a region-table key,
+ * so plain `regionAfter` returns `undefined` for a region that is actually
+ * right there. Salem is genuinely ambiguous nationwide (16 states,
+ * including OR), so an undetected region left it reported as ambiguous
+ * instead of resolved to Oregon. Cutting before "and"/"or" first gives
+ * `regionOfField` just "OR", which it already resolves via its ordinary
+ * whole-field lookup -- no change needed inside that function.
+ */
+function regionAfterForCallerPhrase(phrase: string, index: number): string | undefined {
+  const rest = phrase.slice(index).replace(/^[\s,]*/, "");
+  const cut = /[,;|/]|\s+(?:and|or)\b/i.exec(rest);
+  const field = cut === null ? rest : rest.slice(0, cut.index);
+  return regionOfField(field.trim());
+}
+
 /** `\b city \b`, case-insensitive, global (the caller walks occurrences).
  * Dataset names are lowercase letters, spaces, hyphens and apostrophes only
  * (`cityCoordinates.ts`'s own filtering guarantees it), none of which are
@@ -948,7 +980,7 @@ type CityCoordinateCandidate = {
 
 /**
  * Splits `phrase` into location-list segments on the separators that
- * unambiguously join DIFFERENT city mentions -- `;`, `/`, and the
+ * unambiguously join DIFFERENT city mentions -- `;`, `|`, `/`, and the
  * connector words " or "/" and " (whole-word, case-insensitive) -- plus a
  * comma, but ONLY at a comma where what immediately follows is NOT a
  * region mention for the city just before it. That last condition is what
@@ -966,10 +998,18 @@ type CityCoordinateCandidate = {
  * unsegmented phrase (a dataset name can legitimately span what looks
  * like a separator-free run across segment boundaries only in the sense
  * that each segment is itself scanned for names independently here; no
- * real dataset name contains `;`/`/`/" or "/" and " internally).
+ * real dataset name contains `;`/`|`/`/`/" or "/" and " internally).
+ *
+ * `|` ADDED HERE, TICKET 0ccf9be: `regionAfter` already cuts a region
+ * field at `|` (this file's header), but this function's own separator set
+ * did not, so "Seattle | Olympai" fell into the single, unsplit segment
+ * "Seattle | Olympai" -- which DOES contain a known city ("seattle"), so
+ * `segmentNamesAnyKnownCity` reported it as fully covered and the typo
+ * "Olympai" vanished silently, unlike the equivalent "Seattle; Olympai"
+ * (which already warned correctly, because `;` was already in this set).
  */
 function splitPhraseIntoSegments(phrase: string): string[] {
-  const separator = /;|\/|\bor\b|\band\b|,/gi;
+  const separator = /;|\||\/|\bor\b|\band\b|,/gi;
   const segments: string[] = [];
   let start = 0;
   let match: RegExpExecArray | null;
@@ -1014,6 +1054,103 @@ function segmentNamesAnyKnownCity(segment: string): boolean {
   return false;
 }
 
+/**
+ * Country names/phrases that name no city at all -- ticket 0ccf9be.
+ * Recognized so a segment like "USA" in "Seattle, USA" does not earn the
+ * coverage check's "no coordinate data for X" message, which implies X
+ * might have been a real, unsupported CITY when it is plainly not a city
+ * name of any kind. Matching is unaffected either way (the dataset has
+ * never had a "usa" entry to match against); this only changes whether
+ * the warning fires. Compared exact, case-insensitive, against the whole
+ * SEGMENT `splitPhraseIntoSegments` produced -- not a substring scan.
+ */
+const NON_CITY_COUNTRY_NAMES: ReadonlySet<string> = new Set([
+  "usa",
+  "us",
+  "u.s.",
+  "u.s.a.",
+  "united states",
+  "united states of america",
+]);
+
+/**
+ * Is `segment` a traditional, pre-ZIP-code US state abbreviation written
+ * with a trailing period ("Wash.", "Calif.", "Mass.") -- ticket 0ccf9be --
+ * rather than the two-letter postal code `REGION_CODE_BY_NAME` already
+ * recognizes ("WA", "CA", "MA")? Recognized only here, in the coverage
+ * check's "is this even a plausible city name" question, so a segment like
+ * "Wash." in "Seattle, Wash." does not earn the misleading "no coordinate
+ * data for Wash." message. Deliberately NOT added to `REGION_CODE_BY_NAME`
+ * itself or to `regionOfField`'s lookup: doing so would let "Wash." start
+ * resolving as a REGION (on both the caller and posting side), which
+ * would change which postings match -- a matching-correctness change this
+ * cosmetic-only ticket explicitly does not make (see this file's header).
+ *
+ * A segment qualifies when it ends with a period and, with that period
+ * stripped, is a case-insensitive PREFIX (at least 2 letters) of EXACTLY
+ * ONE full US state/province name in `REGION_CODE_BY_NAME` -- "wash" of
+ * "washington", "calif" of "california". Checked against every full name
+ * already in that table rather than a second, separately hand-picked
+ * abbreviation list, so it needs no separate upkeep if the region table
+ * ever grows.
+ */
+function isTraditionalRegionAbbreviation(segment: string): boolean {
+  if (!segment.endsWith(".")) return false;
+  const stem = segment.slice(0, -1).toLowerCase();
+  if (stem.length < 2) return false;
+  let matchCount = 0;
+  for (const name of REGION_CODE_BY_NAME.keys()) {
+    if (name.length <= 2 || name.includes(".")) continue; // skip postal codes and "d.c."
+    if (name.startsWith(stem)) matchCount++;
+    if (matchCount > 1) return false;
+  }
+  return matchCount === 1;
+}
+
+/**
+ * Is `segment` a non-city token the coverage check should never flag as an
+ * "unresolved segment", even though `segmentNamesAnyKnownCity` correctly
+ * says it names no dataset city (it isn't a city at all) -- ticket 0ccf9be,
+ * items 1. See `NON_CITY_COUNTRY_NAMES` and `isTraditionalRegionAbbreviation`
+ * for the two recognized shapes.
+ */
+function isNonCityToken(segment: string): boolean {
+  return (
+    NON_CITY_COUNTRY_NAMES.has(segment.toLowerCase()) || isTraditionalRegionAbbreviation(segment)
+  );
+}
+
+/**
+ * How many CONSECUTIVE word tokens, starting at `tokenIndex` in `tokens`,
+ * spell out the SAME region `regionAfterForCallerPhrase` just resolved
+ * immediately after a city -- ticket 0ccf9be, item 3. Used only to skip
+ * those tokens in `resolveCallerCities`'s own scan so they are never
+ * independently re-scanned as an unrelated city name of their own: "Seattle,
+ * Washington" resolves "Seattle" with region "WA", and without this skip
+ * the very next token, "washington", is ALSO a real (and nationally
+ * ambiguous) dataset city name in its own right -- "Washington" is a real
+ * town in 16 states -- so the scan would go on to report it as ambiguous,
+ * even though it was just consumed as Seattle's region, not named as a
+ * second, separate city. Longest key first (a full region name can be more
+ * than one word, e.g. "new hampshire"), bounded by the same
+ * `MAX_REGION_WORDS` the region table itself is bounded by.
+ */
+function regionTokenSpan(
+  tokens: readonly { word: string }[],
+  tokenIndex: number,
+  region: string,
+): number {
+  const maxLen = Math.min(MAX_REGION_WORDS, tokens.length - tokenIndex);
+  for (let len = maxLen; len >= 1; len--) {
+    const key = tokens
+      .slice(tokenIndex, tokenIndex + len)
+      .map((t) => t.word)
+      .join(" ");
+    if (REGION_CODE_BY_NAME.get(key) === region) return len;
+  }
+  return 0;
+}
+
 function resolveCallerCities(phrase: string): {
   resolved: Map<string, CityCoordinateCandidate[]>;
   unresolvedMessages: string[];
@@ -1047,7 +1184,7 @@ function resolveCallerCities(phrase: string): {
     }
 
     const matchEnd = tokens[i + matchedLen - 1].end;
-    const region = regionAfter(phrase, matchEnd);
+    const region = regionAfterForCallerPhrase(phrase, matchEnd);
     if (region !== undefined) {
       const inRegion = candidates.filter((c) => c.state === region);
       if (inRegion.length > 0) {
@@ -1057,6 +1194,10 @@ function resolveCallerCities(phrase: string): {
           `"${candidateName}" was named with region "${region}", but the bundled dataset has no such place there`,
         );
       }
+      // Skip the region tokens just consumed (ticket 0ccf9be, item 3) so
+      // they are never re-scanned below as an unrelated city name of their
+      // own -- see `regionTokenSpan`'s doc comment ("Seattle, Washington").
+      i += matchedLen + regionTokenSpan(tokens, i + matchedLen, region);
     } else {
       const states = [...new Set(candidates.map((c) => c.state))].sort();
       if (states.length === 1) {
@@ -1078,8 +1219,8 @@ function resolveCallerCities(phrase: string): {
             `(e.g. "${candidateName}, ${suggestedState}") to use "include nearby cities" for it`,
         );
       }
+      i += matchedLen;
     }
-    i += matchedLen;
   }
 
   // Coverage check (fix for ticket 9cdd004 review round 2): the scan above
@@ -1092,6 +1233,11 @@ function resolveCallerCities(phrase: string): {
     const trimmedSegment = segment.trim();
     if (trimmedSegment.length === 0) continue;
     if (segmentNamesAnyKnownCity(trimmedSegment)) continue;
+    // ticket 0ccf9be, item 1: a segment that is a country name ("USA") or a
+    // traditional, period-abbreviated state name ("Wash.") names no city at
+    // all, so it should not be reported as if it were an unrecognized CITY
+    // name -- see `isNonCityToken`'s doc comment.
+    if (isNonCityToken(trimmedSegment)) continue;
     unresolvedMessages.push(
       `no coordinate data for "${trimmedSegment}" in the bundled dataset -- "include nearby cities" has no effect for this location`,
     );
