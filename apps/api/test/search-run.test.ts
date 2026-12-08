@@ -1302,6 +1302,34 @@ describe("runJobSearch", () => {
     expect(userRow.rowCount).toBe(1);
   });
 
+  it("ticket 2a1b1d2: a user deleted BEFORE the search was even triggered (not mid-run) fails at createSearchRun's own INSERT and is still classified SearchRunUserGoneError, not a generic failure", async () => {
+    const user = await userWithPreferences({ dataSources: ["greenhouse"] });
+    // Deleted before runJobSearch is ever called -- unlike every other
+    // SearchRunUserGoneError test above, which deletes the user WHILE the
+    // fake source's own search() is running (i.e. after createSearchRun
+    // already succeeded). Here there is no search_runs row at all: the
+    // very first database call runJobSearch makes, createSearchRun's own
+    // INSERT, already violates the FK constraint on search_runs.user_id.
+    await pool.query("DELETE FROM users WHERE id = $1", [user.id]);
+    const greenhouse = new FakeSource("greenhouse", () => {
+      throw new Error("must never be called: the run should fail before any source is reached");
+    });
+
+    const failure = await runJobSearch(user.id, { sources: { greenhouse } }).catch((e) => e);
+
+    expect(failure).toBeInstanceOf(SearchRunUserGoneError);
+    expect(failure.runId).toBeNull();
+    expect(failure.message).toBe(
+      `user ${user.id} no longer exists (deleted before search run could be created); run never started`,
+    );
+    // No source was ever reached, and nothing was left behind: not even a
+    // search_runs row exists, since createSearchRun's own INSERT is what
+    // failed.
+    expect(greenhouse.calls).toHaveLength(0);
+    expect((await pool.query("SELECT 1 FROM search_runs")).rowCount).toBe(0);
+    expect((await pool.query("SELECT 1 FROM applications")).rowCount).toBe(0);
+  });
+
   // ------------------------------------------------------------------------
   // Ticket 77d1205: a run-level error in one source's pipeline now signals
   // every OTHER still-fetching source to abort early (via the same

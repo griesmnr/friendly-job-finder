@@ -231,7 +231,27 @@ interface FetchOutcome {
 export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise<SearchRunResult> {
   const triggeredBy = deps.triggeredBy ?? "manual";
   const timeoutMs = deps.sourceTimeoutMs ?? DEFAULT_SOURCE_TIMEOUT_MS;
-  const run = await createSearchRun(userId, triggeredBy);
+  let run: Awaited<ReturnType<typeof createSearchRun>>;
+  try {
+    run = await createSearchRun(userId, triggeredBy);
+  } catch (err) {
+    // ticket 2a1b1d2: a THIRD discovery point for "the user is gone" (see
+    // SearchRunUserGoneError's own doc comment below), earlier than either
+    // of the other two -- triggered for a user who was ALREADY deleted
+    // before this call, as opposed to deleted mid-run. The INSERT itself
+    // violates search_runs.user_id's FK constraint (23503, same SQLSTATE
+    // isUserGoneError already classifies for the later posting-insert
+    // case), so this never even gets a run row to record anything on:
+    // nothing is open yet for the catch block below (or anything else in
+    // this function) to close. Classified here, before any source is ever
+    // reached, so this gets the same "expected, log at info, free the slot
+    // cleanly" treatment as every other user-gone variant, instead of
+    // falling through to the generic warn-level catch-all.
+    if (isUserGoneError(err)) {
+      throw new SearchRunUserGoneError(userId, null);
+    }
+    throw err;
+  }
 
   const sourceResults: Record<string, SearchRunSourceResult> = {};
   const newApplicationIds: string[] = [];
@@ -814,9 +834,9 @@ function stripNul(text: string): string {
 }
 
 /**
- * The run's user was deleted while the run was in flight (e.g. by
- * scripts/reset-user.ts). Thrown from TWO places in runJobSearch, covering
- * the two different points at which this can be discovered:
+ * The run's user was deleted (e.g. by scripts/reset-user.ts). Thrown from
+ * THREE places in runJobSearch, covering the three different points at
+ * which this can be discovered:
  *
  *  1. The common case: some source's pipeline attempts an insert, which
  *     fails with 23503 (see isUserGoneError). Every remaining insert would
@@ -831,20 +851,30 @@ function stripNul(text: string): string {
  *     gone (see that call site's comment for why, and for the opus review
  *     follow-up that added a direct userExists check): this error is only
  *     thrown there once that check confirms it.
+ *  3. Ticket 2a1b1d2: the user was ALREADY deleted before the run was even
+ *     triggered (as opposed to deleted mid-run, cases 1 and 2 above), so
+ *     createSearchRun's own INSERT is what hits the FK violation (23503,
+ *     the same SQLSTATE as case 1, just on search_runs.user_id instead of
+ *     applications.user_id) -- before any run row exists at all. `runId` is
+ *     `null` here, not a real id: unlike cases 1 and 2, there never was a
+ *     run to name.
  *
  * NOTE: search_runs.user_id is ON DELETE CASCADE, so by the time this is
- * thrown the run's own row is normally gone too and there is nothing left
- * to record the error ON; runJobSearch's attempt to close the row (case 1)
- * or the close itself (case 2) is then a no-op/not-found. This error,
- * thrown to the caller, is the record.
+ * thrown for case 1 or 2 the run's own row is normally gone too and there
+ * is nothing left to record the error ON; runJobSearch's attempt to close
+ * the row (case 1) or the close itself (case 2) is then a no-op/not-found.
+ * Case 3 never had a row to begin with. This error, thrown to the caller,
+ * is the record.
  */
 export class SearchRunUserGoneError extends Error {
   constructor(
     readonly userId: string,
-    readonly runId: string,
+    readonly runId: string | null,
   ) {
     super(
-      `user ${userId} no longer exists (deleted while search run ${runId} was in progress); run stopped`,
+      runId === null
+        ? `user ${userId} no longer exists (deleted before search run could be created); run never started`
+        : `user ${userId} no longer exists (deleted while search run ${runId} was in progress); run stopped`,
     );
     this.name = "SearchRunUserGoneError";
   }
