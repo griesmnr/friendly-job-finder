@@ -1,5 +1,6 @@
 import {
   type ApplicationPreferences,
+  type ApplicationPreferencesNudgeDismissedResponse,
   type ApplicationPreferencesResponse,
   DISABILITY_STATUS_OPTIONS,
   GENDER_OPTIONS,
@@ -16,7 +17,9 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { requireSession } from "../auth/session.js";
 import {
   deleteVoluntaryDisclosures,
+  dismissApplicationPreferencesNudge,
   findApplicationPreferences,
+  findApplicationPreferencesNudgeDismissed,
   findVoluntaryDisclosures,
   upsertApplicationPreferences,
   upsertVoluntaryDisclosures,
@@ -36,7 +39,18 @@ import { scrubDatabaseError } from "./db-errors.js";
 //   GET    /application-preferences/voluntary-disclosures
 //   PUT    /application-preferences/voluntary-disclosures
 //   DELETE /application-preferences/voluntary-disclosures
+//   GET    /application-preferences/nudge-dismissed
+//   POST   /application-preferences/dismiss-nudge
 //
+// The last two (ticket df4a5db) are unrelated to the preferences data
+// itself: they back the dashboard's ApplicationPreferencesNudge card's
+// "No thanks" button, a one-way per-user flag (users.
+// application_preferences_nudge_dismissed) that permanently suppresses
+// that nudge once set. They live in this file, as their own sub-resource,
+// rather than as fields folded into GET/PUT /application-preferences above,
+// because that full-replace contract (every key required, unknown keys
+// rejected) is the wrong shape for a flag that is set exactly once, by its
+// own action, and is otherwise never part of what a client "saves".
 // Same pattern as /preferences (src/preferences/routes.ts): one row per
 // user, GET never 404s (an unsaved user gets the defaults), PUT is a full
 // replace in which every key is required, and every field is validated
@@ -557,6 +571,53 @@ export function registerApplicationPreferencesRoutes(app: FastifyInstance): void
         return databaseFailure(request, reply, "delete voluntary disclosures", err);
       }
       return reply.code(204).send();
+    },
+  );
+
+  /**
+   * Whether the signed-in user has already clicked "No thanks" on the
+   * dashboard's ApplicationPreferencesNudge (ticket df4a5db). Never 404s: a
+   * user who has never dismissed it gets `{ dismissed: false }`, same
+   * never-404 posture as GET /application-preferences above.
+   */
+  app.get(
+    "/application-preferences/nudge-dismissed",
+    { preHandler: requireSession },
+    async (request, reply) => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+      reply.header("cache-control", "no-store");
+      try {
+        const response: ApplicationPreferencesNudgeDismissedResponse = {
+          dismissed: await findApplicationPreferencesNudgeDismissed(user.id),
+        };
+        return response;
+      } catch (err) {
+        return databaseFailure(request, reply, "load application preferences nudge dismissed", err);
+      }
+    },
+  );
+
+  /**
+   * Permanently dismisses the dashboard's ApplicationPreferencesNudge for
+   * the signed-in user: it never shows again, even once
+   * applicationPreferencesConfigured becomes true (configuring preferences
+   * already independently stops it the usual way, via that condition).
+   * Idempotent -- calling this on an already-dismissed user just confirms
+   * dismissal again, it does not error.
+   */
+  app.post(
+    "/application-preferences/dismiss-nudge",
+    { preHandler: requireSession },
+    async (request, reply) => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+      reply.header("cache-control", "no-store");
+      try {
+        await dismissApplicationPreferencesNudge(user.id);
+      } catch (err) {
+        return databaseFailure(request, reply, "dismiss application preferences nudge", err);
+      }
+      const response: ApplicationPreferencesNudgeDismissedResponse = { dismissed: true };
+      return response;
     },
   );
 }

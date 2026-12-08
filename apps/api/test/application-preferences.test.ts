@@ -18,7 +18,9 @@ import {
   createSession,
   createUser,
   deleteVoluntaryDisclosures,
+  dismissApplicationPreferencesNudge,
   findApplicationPreferences,
+  findApplicationPreferencesNudgeDismissed,
   findVoluntaryDisclosures,
   upsertVoluntaryDisclosures,
 } from "../src/db/queries.js";
@@ -72,6 +74,8 @@ async function newSignedInUser(email: string): Promise<{ id: string; token: stri
 
 const PREFS_URL = "/application-preferences";
 const DISCLOSURES_URL = "/application-preferences/voluntary-disclosures";
+const NUDGE_DISMISSED_URL = "/application-preferences/nudge-dismissed";
+const DISMISS_NUDGE_URL = "/application-preferences/dismiss-nudge";
 
 /** Nicole's own answers from epic c02e645, with every field filled in. */
 const NICOLE: ApplicationPreferences = {
@@ -173,7 +177,7 @@ type App = ReturnType<typeof buildApp>;
 
 function request(
   app: App,
-  method: "GET" | "PUT" | "DELETE",
+  method: "GET" | "PUT" | "DELETE" | "POST",
   url: string,
   token: string,
   payload?: unknown,
@@ -202,6 +206,8 @@ describe("authentication", () => {
     ["GET", DISCLOSURES_URL],
     ["PUT", DISCLOSURES_URL],
     ["DELETE", DISCLOSURES_URL],
+    ["GET", NUDGE_DISMISSED_URL],
+    ["POST", DISMISS_NUDGE_URL],
   ] as const)("%s %s without a session is 401 and writes nothing", async (method, url) => {
     const app = buildApp({ logger: false });
     const response = await app.inject({
@@ -915,5 +921,93 @@ describe("voluntary disclosures: independent delete", () => {
 
     expect(await findApplicationPreferences(id)).toBeNull();
     expect(await findVoluntaryDisclosures(id)).toBeNull();
+  });
+});
+
+describe("GET /application-preferences/nudge-dismissed and POST /application-preferences/dismiss-nudge (ticket df4a5db)", () => {
+  it("a user who has never dismissed gets { dismissed: false }, not a 404", async () => {
+    const app = buildApp({ logger: false });
+    const { token } = await newSignedInUser("never-dismissed@example.com");
+
+    const response = await request(app, "GET", NUDGE_DISMISSED_URL, token);
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ dismissed: false });
+  });
+
+  it("dismissing sets the flag, and it is then reflected on a later GET -- the 'persists across a reload' contract", async () => {
+    const app = buildApp({ logger: false });
+    const { id, token } = await newSignedInUser("dismisser@example.com");
+
+    const dismissResponse = await request(app, "POST", DISMISS_NUDGE_URL, token);
+    expect(dismissResponse.statusCode).toBe(200);
+    expect(dismissResponse.json()).toEqual({ dismissed: true });
+
+    // A brand-new request with the same session -- simulating a reload --
+    // still sees it, because this is read from the database, not from
+    // anything held in memory for this one request/response cycle.
+    const laterGet = await request(app, "GET", NUDGE_DISMISSED_URL, token);
+    expect(laterGet.statusCode).toBe(200);
+    expect(laterGet.json()).toEqual({ dismissed: true });
+
+    // And the underlying query function the route calls agrees.
+    expect(await findApplicationPreferencesNudgeDismissed(id)).toBe(true);
+  });
+
+  it("is idempotent: dismissing twice is not an error and leaves the flag true", async () => {
+    const app = buildApp({ logger: false });
+    const { token } = await newSignedInUser("idempotent@example.com");
+
+    expect((await request(app, "POST", DISMISS_NUDGE_URL, token)).statusCode).toBe(200);
+    const second = await request(app, "POST", DISMISS_NUDGE_URL, token);
+    expect(second.statusCode).toBe(200);
+    expect(second.json()).toEqual({ dismissed: true });
+  });
+
+  it("is independent of applicationPreferencesConfigured in both directions", async () => {
+    const app = buildApp({ logger: false });
+
+    // Dismissing never creates an application_preferences row, i.e. never
+    // flips `configured` on as a side effect.
+    const { id: dismisserId, token: dismisserToken } = await newSignedInUser(
+      "dismiss-only@example.com",
+    );
+    await request(app, "POST", DISMISS_NUDGE_URL, dismisserToken);
+    expect((await request(app, "GET", PREFS_URL, dismisserToken)).json()).toMatchObject({
+      configured: false,
+    });
+    expect(await findApplicationPreferences(dismisserId)).toBeNull();
+
+    // And saving application preferences never dismisses the nudge as a
+    // side effect -- the two signals are OR'd by the dashboard, not coupled
+    // server-side.
+    const { id: saverId, token: saverToken } = await newSignedInUser("save-only@example.com");
+    await request(app, "PUT", PREFS_URL, saverToken, NICOLE);
+    expect((await request(app, "GET", NUDGE_DISMISSED_URL, saverToken)).json()).toEqual({
+      dismissed: false,
+    });
+    expect(await findApplicationPreferencesNudgeDismissed(saverId)).toBe(false);
+  });
+
+  it("only dismisses the signed-in user's own nudge", async () => {
+    const app = buildApp({ logger: false });
+    const alice = await newSignedInUser("alice-nudge@example.com");
+    const bob = await newSignedInUser("bob-nudge@example.com");
+
+    await request(app, "POST", DISMISS_NUDGE_URL, alice.token);
+
+    expect((await request(app, "GET", NUDGE_DISMISSED_URL, alice.token)).json()).toEqual({
+      dismissed: true,
+    });
+    expect((await request(app, "GET", NUDGE_DISMISSED_URL, bob.token)).json()).toEqual({
+      dismissed: false,
+    });
+  });
+
+  it("dismissApplicationPreferencesNudge/findApplicationPreferencesNudgeDismissed round-trip directly", async () => {
+    const user = await createUser("query-nudge@example.com");
+    expect(await findApplicationPreferencesNudgeDismissed(user.id)).toBe(false);
+    await dismissApplicationPreferencesNudge(user.id);
+    expect(await findApplicationPreferencesNudgeDismissed(user.id)).toBe(true);
   });
 });

@@ -2,7 +2,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   deleteVoluntaryDisclosures,
   disconnectGmail,
+  dismissApplicationPreferencesNudge,
   getApplicationPreferences,
+  getApplicationPreferencesNudgeDismissed,
   getPreferences,
   getSession,
   getSuggestedTitles,
@@ -410,5 +412,52 @@ describe("application preferences calls (ticket f92db7c)", () => {
 
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
     expect(await deleteVoluntaryDisclosures()).toEqual({ ok: false, status: 0 });
+  });
+});
+
+describe("application preferences nudge dismissal calls (ticket df4a5db)", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function json(body: unknown, status = 200): Response {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  }
+
+  it("GETs /application-preferences/nudge-dismissed", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json({ dismissed: true })));
+
+    expect(await getApplicationPreferencesNudgeDismissed()).toEqual({
+      ok: true,
+      data: { dismissed: true },
+    });
+    const [url] = vi.mocked(fetch).mock.calls[0] as [string];
+    expect(url).toBe("/api/application-preferences/nudge-dismissed");
+  });
+
+  it("POSTs to /application-preferences/dismiss-nudge with no Content-Type header and no body, same as the DELETE above and for the same reason", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json({ dismissed: true })));
+
+    expect(await dismissApplicationPreferencesNudge()).toEqual({
+      ok: true,
+      data: { dismissed: true },
+    });
+
+    const [url, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/application-preferences/dismiss-nudge");
+    expect(init.method).toBe("POST");
+    expect(init.body).toBeUndefined();
+    expect(new Headers(init.headers).has("content-type")).toBe(false);
+  });
+
+  it("reports failures, including fetch rejecting, without throwing", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 500 })));
+    expect(await dismissApplicationPreferencesNudge()).toEqual({ ok: false, status: 500 });
+
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+    expect(await getApplicationPreferencesNudgeDismissed()).toEqual({ ok: false, status: 0 });
   });
 });

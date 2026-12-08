@@ -1,5 +1,6 @@
 import type {
   ApplicationPreferences,
+  ApplicationPreferencesNudgeDismissedResponse,
   ApplicationPreferencesResponse,
   ApplicationStatusEventResponse,
   DataSourceId,
@@ -605,6 +606,37 @@ export async function deleteVoluntaryDisclosures(): Promise<DeleteVoluntaryDiscl
   }
   if (!response.ok) return readFailure(response);
   return { ok: true };
+}
+
+export type NudgeDismissedResult =
+  | { ok: true; data: ApplicationPreferencesNudgeDismissedResponse }
+  | ApiFailure;
+
+/**
+ * GET /application-preferences/nudge-dismissed (ticket df4a5db): whether
+ * this user already clicked "No thanks" on the dashboard's
+ * ApplicationPreferencesNudge. Never 404s -- a user who never dismissed it
+ * gets `{ dismissed: false }`, same discriminated-result contract as every
+ * other call in this module.
+ */
+export function getApplicationPreferencesNudgeDismissed(): Promise<NudgeDismissedResult> {
+  return requestJson<ApplicationPreferencesNudgeDismissedResponse>(
+    "/application-preferences/nudge-dismissed",
+  );
+}
+
+/**
+ * POST /application-preferences/dismiss-nudge: permanently dismisses the
+ * nudge for this user. Deliberately sends no headers and no body, same as
+ * deleteVoluntaryDisclosures just above and for the same reason (Fastify
+ * answers 400 to a request that declares a JSON content-type with an empty
+ * body).
+ */
+export function dismissApplicationPreferencesNudge(): Promise<NudgeDismissedResult> {
+  return requestJson<ApplicationPreferencesNudgeDismissedResponse>(
+    "/application-preferences/dismiss-nudge",
+    { method: "POST" },
+  );
 }
 
 /**

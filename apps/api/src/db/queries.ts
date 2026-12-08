@@ -1613,3 +1613,35 @@ export async function deleteVoluntaryDisclosures(userId: string): Promise<boolea
   ]);
   return (result.rowCount ?? 0) > 0;
 }
+
+/**
+ * Whether userId has permanently dismissed the dashboard's
+ * ApplicationPreferencesNudge via "No thanks" (ticket df4a5db) --
+ * users.application_preferences_nudge_dismissed. Independent of
+ * findApplicationPreferences: a user can dismiss this without ever saving
+ * application preferences, and saving them later does not change it.
+ * `false` for a userId with no users row too (there is no caller that can
+ * reach this without an already-authenticated, already-existing user, but
+ * treating a missing row as "not dismissed" is the same fail-open posture
+ * the rest of this file uses for every other "has this user done X yet"
+ * check).
+ */
+export async function findApplicationPreferencesNudgeDismissed(userId: string): Promise<boolean> {
+  const result = await getPool().query<{ application_preferences_nudge_dismissed: boolean }>(
+    "SELECT application_preferences_nudge_dismissed FROM users WHERE id = $1",
+    [userId],
+  );
+  return result.rows.length > 0 ? result.rows[0].application_preferences_nudge_dismissed : false;
+}
+
+/**
+ * Permanently dismisses the dashboard's ApplicationPreferencesNudge for
+ * userId. Idempotent: dismissing an already-dismissed nudge is a no-op, not
+ * an error, so the route can call this without first checking.
+ */
+export async function dismissApplicationPreferencesNudge(userId: string): Promise<void> {
+  await getPool().query(
+    "UPDATE users SET application_preferences_nudge_dismissed = true WHERE id = $1",
+    [userId],
+  );
+}
