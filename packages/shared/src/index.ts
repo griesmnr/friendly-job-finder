@@ -290,18 +290,21 @@ export interface SearchPreferencesResponse {
   dataSources: DataSourceId[];
   /**
    * Minimum-salary threshold, whole US dollars per year, or `null` for "no
-   * minimum set" (ticket a452d00, epic 550f649's child 1 -- storage + API
-   * only; no filtering logic yet, child 2, and no UI yet, child 3). `null`
-   * is the normal state for most users, not an error state -- same
-   * "absence means no restriction" posture as nearLocations being empty.
+   * minimum set" (ticket a452d00, epic 550f649's child 1 -- storage + API;
+   * UI wired up by child 3, ticket addb227). `null` is the normal state for
+   * most users, not an error state -- same "absence means no restriction"
+   * posture as nearLocations being empty.
    *
-   * Optional (`?`), unlike every other field on this response, so that
-   * existing callers built before this field existed (apps/web's
-   * PreferencesPage and its tests) keep type-checking unchanged while
-   * child 3 is still unbuilt; the real GET/PUT /preferences routes always
-   * send it.
+   * REQUIRED, like every other field on this response. It was briefly
+   * optional (`?`) so apps/web could keep type-checking before this ticket
+   * existed; now that PreferencesPage actually reads and writes it, every
+   * caller must carry it through -- most importantly, PUT /preferences
+   * REPLACES THE WHOLE ROW (no partial update), so a save that omits this
+   * field silently clears a user's saved minimum to null. See
+   * PreferencesPage.tsx's handleSave for how every save includes it, even
+   * ones triggered by unrelated field edits.
    */
-  minAnnualSalaryUsd?: number | null;
+  minAnnualSalaryUsd: number | null;
 }
 
 /**

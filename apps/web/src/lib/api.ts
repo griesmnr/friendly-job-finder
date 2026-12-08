@@ -373,6 +373,18 @@ export interface SavePreferencesInput {
    */
   expandNearbyCities: boolean;
   dataSources: DataSourceId[];
+  /**
+   * Minimum-salary threshold, whole US dollars per year, or `null` for "no
+   * minimum set" (ticket addb227, epic 550f649's child 3). Required, for
+   * the same "send the complete desired state" reason as every other field
+   * here -- see this interface's and savePreferences' own comments:
+   * PreferencesPage.tsx's handleSave must include this on EVERY save, read
+   * from its already-loaded preferences state, even a save triggered by
+   * editing an unrelated field (e.g. cities). Omitting it would silently
+   * overwrite a saved minimum with null, since PUT /preferences has no
+   * partial-update variant.
+   */
+  minAnnualSalaryUsd: number | null;
 }
 
 export type SavePreferencesResult =
@@ -381,7 +393,7 @@ export type SavePreferencesResult =
 
 /**
  * Saves the signed-in user's search preferences via PUT /preferences --
- * always sends the COMPLETE desired state (all 5 fields), matching the
+ * always sends the COMPLETE desired state (all 6 fields), matching the
  * route's "overwrite in full" contract (see
  * apps/api/src/db/queries.ts's upsertSearchPreferences): there is no
  * partial-update variant of this call, and PreferencesPage must not try

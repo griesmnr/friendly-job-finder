@@ -28,6 +28,7 @@ const EMPTY_PREFERENCES: SearchPreferencesResponse = {
   expandNearbyCities: false,
   nearbyCityWarnings: [],
   dataSources: [],
+  minAnnualSalaryUsd: null,
   configured: false,
 };
 
@@ -43,6 +44,7 @@ const CLEARED_AND_SAVED_PREFERENCES: SearchPreferencesResponse = {
   expandNearbyCities: false,
   nearbyCityWarnings: [],
   dataSources: [],
+  minAnnualSalaryUsd: null,
   configured: true,
 };
 
@@ -187,6 +189,7 @@ describe("PreferencesPage", () => {
       expandNearbyCities: false,
       nearbyCityWarnings: [],
       dataSources: ["greenhouse", "lever"],
+      minAnnualSalaryUsd: null,
       configured: true,
     };
     stubApi({ preferences: saved, suggestions: ["Should Not Appear"] });
@@ -217,6 +220,7 @@ describe("PreferencesPage", () => {
         expandNearbyCities: true,
         nearbyCityWarnings: [],
         dataSources: [],
+        minAnnualSalaryUsd: null,
         configured: true,
       };
       stubApi({ preferences: saved });
@@ -248,6 +252,7 @@ describe("PreferencesPage", () => {
         expandNearbyCities: true,
         nearbyCityWarnings: [],
         dataSources: [],
+        minAnnualSalaryUsd: null,
         configured: true,
       };
       const saveFetch = vi.fn().mockResolvedValue(jsonResponse(saved));
@@ -280,6 +285,7 @@ describe("PreferencesPage", () => {
         expandNearbyCities: true,
         nearbyCityWarnings: ['"Timbuktu" did not match any known city.'],
         dataSources: [],
+        minAnnualSalaryUsd: null,
         configured: true,
       };
       stubApi({ preferences: saved });
@@ -304,6 +310,177 @@ describe("PreferencesPage", () => {
       });
 
       expect(screen.queryByTestId("nearby-city-warnings")).not.toBeInTheDocument();
+    });
+  });
+
+  // Ticket addb227 (epic 550f649, child 3): the minimum-salary input, its
+  // save/load round-trip, and the CRITICAL "must not clear an unrelated
+  // save" behavior flagged in the ticket's own review comment -- PUT
+  // /preferences replaces the whole row, so every save from this page must
+  // carry minAnnualSalaryUsd, not just a save that edited this field.
+  describe("minimum salary input", () => {
+    it("shows helper text making clear this only filters postings that state a salary", async () => {
+      stubApi();
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      expect(screen.getByTestId("min-annual-salary-input")).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          "Only excludes postings that explicitly state a lower salary. Postings with no stated salary are still shown.",
+        ),
+      ).toBeInTheDocument();
+    });
+
+    it("loads a previously-saved minimum salary", async () => {
+      const saved: SearchPreferencesResponse = {
+        ...EMPTY_PREFERENCES,
+        minAnnualSalaryUsd: 120_000,
+        configured: true,
+      };
+      stubApi({ preferences: saved });
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      expect(screen.getByTestId("min-annual-salary-input")).toHaveValue(120_000);
+    });
+
+    it("starts blank for a user who has never set a minimum", async () => {
+      stubApi({ preferences: EMPTY_PREFERENCES });
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      expect(screen.getByTestId("min-annual-salary-input")).toHaveValue(null);
+    });
+
+    it("setting a minimum salary and saving persists it, and reloading the page reflects the saved state", async () => {
+      stubApi({ preferences: EMPTY_PREFERENCES });
+
+      const firstMount = render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      fireEvent.change(screen.getByTestId("min-annual-salary-input"), {
+        target: { value: "120000" },
+      });
+
+      const saved: SearchPreferencesResponse = {
+        ...EMPTY_PREFERENCES,
+        minAnnualSalaryUsd: 120_000,
+        configured: true,
+      };
+      const saveFetch = vi.fn().mockResolvedValue(jsonResponse(saved));
+      vi.stubGlobal("fetch", saveFetch);
+      fireEvent.click(screen.getByTestId("save-preferences-button"));
+
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/dashboard");
+      });
+
+      const [, init] = saveFetch.mock.calls[0] as [string, RequestInit];
+      expect(JSON.parse(init.body as string).minAnnualSalaryUsd).toBe(120_000);
+
+      // "Reloading the page" -- a genuinely fresh mount, with GET answering
+      // what was just saved.
+      firstMount.unmount();
+      window.history.pushState({}, "", "/preferences");
+      stubApi({ preferences: saved });
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("min-annual-salary-input")).toHaveValue(120_000);
+      });
+    });
+
+    it("clearing a previously-saved minimum salary and saving persists null", async () => {
+      const saved: SearchPreferencesResponse = {
+        ...EMPTY_PREFERENCES,
+        minAnnualSalaryUsd: 120_000,
+        configured: true,
+      };
+      stubApi({ preferences: saved });
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("min-annual-salary-input")).toHaveValue(120_000);
+
+      fireEvent.change(screen.getByTestId("min-annual-salary-input"), {
+        target: { value: "" },
+      });
+      expect(screen.getByTestId("min-annual-salary-input")).toHaveValue(null);
+
+      const cleared: SearchPreferencesResponse = {
+        ...EMPTY_PREFERENCES,
+        minAnnualSalaryUsd: null,
+        configured: true,
+      };
+      const saveFetch = vi.fn().mockResolvedValue(jsonResponse(cleared));
+      vi.stubGlobal("fetch", saveFetch);
+      fireEvent.click(screen.getByTestId("save-preferences-button"));
+
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/dashboard");
+      });
+
+      const [, init] = saveFetch.mock.calls[0] as [string, RequestInit];
+      expect(JSON.parse(init.body as string).minAnnualSalaryUsd).toBeNull();
+    });
+
+    // THE gotcha this ticket exists to prevent (see git-bug addb227's
+    // review comment): PUT /preferences has no partial-update variant, so
+    // a save triggered by an UNRELATED field (here, adding a city) must
+    // still carry the already-loaded minAnnualSalaryUsd -- omitting it
+    // would silently clear the user's saved minimum to null.
+    it("editing an unrelated field (a city) and saving does NOT clear an already-saved minimum salary", async () => {
+      const saved: SearchPreferencesResponse = {
+        ...EMPTY_PREFERENCES,
+        minAnnualSalaryUsd: 120_000,
+        configured: true,
+      };
+      stubApi({ preferences: saved });
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("min-annual-salary-input")).toHaveValue(120_000);
+
+      // Edit a completely unrelated field -- never touch the salary input.
+      const cityInput = screen.getByTestId("city-chip-input");
+      fireEvent.change(cityInput, { target: { value: "Seattle, WA" } });
+      fireEvent.keyDown(cityInput, { key: "Enter" });
+
+      const saveFetch = vi.fn().mockResolvedValue(
+        jsonResponse({
+          ...saved,
+          nearLocations: ["Seattle, WA"],
+        }),
+      );
+      vi.stubGlobal("fetch", saveFetch);
+      fireEvent.click(screen.getByTestId("save-preferences-button"));
+
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/dashboard");
+      });
+
+      const [, init] = saveFetch.mock.calls[0] as [string, RequestInit];
+      const body = JSON.parse(init.body as string);
+      expect(body.nearLocations).toEqual(["Seattle, WA"]);
+      // The exact bug this ticket's gotcha warns about: this must still be
+      // 120000, not null/undefined, even though this save never touched
+      // the salary field.
+      expect(body.minAnnualSalaryUsd).toBe(120_000);
     });
   });
 
@@ -389,6 +566,7 @@ describe("PreferencesPage", () => {
       remoteOk: false,
       expandNearbyCities: false,
       dataSources: [],
+      minAnnualSalaryUsd: null,
     });
   });
 
@@ -462,6 +640,7 @@ describe("PreferencesPage", () => {
       remoteOk: true,
       expandNearbyCities: false,
       dataSources: ["usajobs"],
+      minAnnualSalaryUsd: null,
     });
   });
 
@@ -595,6 +774,7 @@ describe("PreferencesPage", () => {
         expandNearbyCities: false,
         nearbyCityWarnings: [],
         dataSources: [],
+        minAnnualSalaryUsd: null,
         configured: true,
       };
       stubApi({ preferences: saved });
@@ -692,6 +872,7 @@ describe("PreferencesPage", () => {
         nearLocations: [],
         remoteOk: false,
         dataSources: [],
+        minAnnualSalaryUsd: null,
         configured: true,
         expandNearbyCities: false,
         nearbyCityWarnings: [],
@@ -974,6 +1155,7 @@ describe("PreferencesPage", () => {
         expandNearbyCities: false,
         nearbyCityWarnings: [],
         dataSources: [],
+        minAnnualSalaryUsd: null,
         configured: true,
       };
       vi.stubGlobal(
