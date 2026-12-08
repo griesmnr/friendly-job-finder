@@ -150,7 +150,9 @@
  * see "CA", call the posting foreign, and drop a job that genuinely is in
  * Bellevue. So the guard reads only the comma-delimited field that follows
  * the matched city, cut at the first `;`/`|`/`/` -- i.e. the "WA" in
- * "Bellevue, WA; Menlo Park, CA".
+ * "Bellevue, WA; Menlo Park, CA". (What actually ENFORCES "only the
+ * leading text" is `regionOfField`'s leading-words scan, not that cut --
+ * the cut is redundant with it; see `regionAfter`'s doc comment.)
  *
  * That field is a region mention when it IS a region name/code ("WA",
  * "Washington") or BEGINS with one at a word boundary with a non-word after
@@ -219,7 +221,8 @@
  * it on, and every way the guard can be wrong costs coverage this feature
  * would otherwise have added. A user who hits one sees exactly strict
  * behavior.
- */ import { CITY_COORDINATES } from "./cityCoordinates.js";
+ */
+import { CITY_COORDINATES } from "./cityCoordinates.js";
 
 /**
  * How far "nearby" reaches, in miles, as the great-circle (straight-line)
@@ -749,6 +752,24 @@ function regionOfField(field: string): string | undefined {
  * the result with `regionOfField`. "…, WA; Menlo Park, CA" -> "WA". "…,
  * Washington, United States" -> "WA". "…, MA 02149" -> "MA". ", USA" /
  * " (Hybrid)" / ", in office 3 days" / "" -> undefined.
+ *
+ * THE CUT AT `,`/`;`/`|`/`/` IS REDUNDANT, NOT LOAD-BEARING (found in this
+ * port's review, ticket 2a1594a; inherited unchanged from the reference).
+ * Letting the field run to end of string returns the same region for every
+ * input, because `regionOfField` already reads only the field's LEADING
+ * words: (1) its whole-field lookup can never succeed on text that still
+ * contains a separator, since no region key contains one; (2) its
+ * word-prefix regex (`[A-Za-z]+\.?`) cannot step across a separator, so
+ * the prefixes it tries are identical with or without the cut; and (3) the
+ * boundary check after each prefix only looks at the first non-space
+ * character, which is a separator or end of string either way, and neither
+ * is a letter. Checked: a mutation removing the cut passes every test in
+ * test/search-nearby-cities.test.ts, and 2,000,000 random inputs built from
+ * region names, codes, separators and suffixes (2026-12-07) showed no
+ * difference between the two versions. Kept as defense-in-depth: it bounds
+ * what `regionOfField` sees if its prefix scan is ever loosened. A change
+ * to `regionOfField` that relies on the cut must add a test that fails
+ * without it, because no such test exists today.
  */
 function regionAfter(text: string, index: number): string | undefined {
   const match = /^[\s,]*([^,;|/]*)/.exec(text.slice(index));

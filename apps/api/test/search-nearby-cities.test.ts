@@ -622,13 +622,21 @@ describe("the region field is read immediately after the matched city, not anywh
     expect(matchesAny("Los Angeles", "Pasadena, TX; Glendale, CA")).toBe(true);
   });
 
-  it("the field is cut at ';', '|' and '/' as well as ','", () => {
+  it("a region in the NEXT ';' / '|' / '/' segment is never borrowed by the city before it", () => {
+    // What this pins is the OUTCOME of "read only the text right after the
+    // city", across the separator shapes real postings use. It does NOT
+    // prove that regionAfter's cut at those characters is what produces it:
+    // regionOfField's leading-words scan already stops at any separator, so
+    // removing the cut passes this test too (shown in this port's review,
+    // and in regionAfter's doc comment, which explains why). The
+    // contains-anywhere mutation IS caught, by the test above and by the
+    // "Everett / WA" cases here.
     expect(matchesAny("Seattle", "Bellevue, WA | Menlo Park, CA")).toBe(true);
     expect(matchesAny("Seattle", "Bellevue, WA / Menlo Park, CA")).toBe(true);
     expect(matchesAny("Seattle", "Everett, MA | Menlo Park, CA")).toBe(false);
-    // The cut also means a region in the NEXT segment is never borrowed: the
-    // field after "Everett" here is empty, so a nationally-ambiguous name
-    // has no positive region and is not expanded into.
+    // The field after "Everett" here starts with a separator, so it names no
+    // region; a nationally-ambiguous name then has no positive region and is
+    // not expanded into, even though "WA" follows in the next segment.
     expect(matchesAny("Seattle", "Everett / WA")).toBe(false);
     expect(matchesAny("Seattle", "Everett | WA")).toBe(false);
     expect(matchesAny("Seattle", "Everett; WA")).toBe(false);
