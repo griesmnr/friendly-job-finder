@@ -39,12 +39,24 @@ export const shorthands: ColumnDefinitions | undefined = undefined;
  * is schema + the async trigger point only (src/search/run.ts); dc340aa
  * (the real Claude call) and ef3d963 (bounded-concurrency batching) are
  * separate tickets that fill them in without needing another migration.
+ *
+ * match_score ALSO gets a range CHECK (review finding on this ticket,
+ * before it ever merged -- added here, in this same not-yet-applied-
+ * anywhere migration, rather than as a second one; every OTHER CHECK in
+ * this schema is only ever widened/narrowed via a brand-new migration
+ * because node-pg-migrate never re-runs one already applied somewhere
+ * real, which does not yet apply to this file): matchScore's own schema
+ * comment above says "0-100", so a value outside that range is bad data,
+ * not a legitimate "not yet scored" state (NULL already covers that).
  */
-const CONSTRAINT_NAME = "applications_level_fit_check";
+const LEVEL_FIT_CONSTRAINT_NAME = "applications_level_fit_check";
+const MATCH_SCORE_CONSTRAINT_NAME = "applications_match_score_check";
 
 function levelFitCheck(values: readonly string[]): string {
   return `level_fit IN (${values.map((value) => `'${value}'`).join(", ")})`;
 }
+
+const MATCH_SCORE_CHECK = "match_score IS NULL OR (match_score >= 0 AND match_score <= 100)";
 
 export async function up(pgm: MigrationBuilder): Promise<void> {
   pgm.addColumns("applications", {
@@ -74,22 +86,27 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
     },
   });
 
-  // A separate addConstraint, not an inline `check` on the column above,
-  // to give it a predictable, greppable name (CONSTRAINT_NAME) -- same
-  // reasoning as every other CHECK in this schema (see
+  // Separate addConstraint calls, not an inline `check` on the columns
+  // above, to give each a predictable, greppable name -- same reasoning as
+  // every other CHECK in this schema (see
   // add-search-to-status-events-source.ts).
-  pgm.addConstraint("applications", CONSTRAINT_NAME, {
+  pgm.addConstraint("applications", LEVEL_FIT_CONSTRAINT_NAME, {
     check: levelFitCheck(LEVEL_FITS),
+  });
+  pgm.addConstraint("applications", MATCH_SCORE_CONSTRAINT_NAME, {
+    check: MATCH_SCORE_CHECK,
   });
 }
 
 export async function down(pgm: MigrationBuilder): Promise<void> {
-  // dropColumns drops the CHECK constraint along with level_fit
+  // dropColumns drops both CHECK constraints along with their columns
   // automatically (Postgres drops a column's own CHECK when the column
-  // goes), but dropping it explicitly first keeps this migration's down()
-  // symmetrical with its up() and matches the drop-the-constraint-by-name
-  // style every other CHECK migration here uses.
-  pgm.dropConstraint("applications", CONSTRAINT_NAME);
+  // goes), but dropping them explicitly first keeps this migration's
+  // down() symmetrical with its up() and matches the
+  // drop-the-constraint-by-name style every other CHECK migration here
+  // uses.
+  pgm.dropConstraint("applications", MATCH_SCORE_CONSTRAINT_NAME);
+  pgm.dropConstraint("applications", LEVEL_FIT_CONSTRAINT_NAME);
   pgm.dropColumns("applications", [
     "match_score",
     "rationale",

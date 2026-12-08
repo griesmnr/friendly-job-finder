@@ -643,10 +643,25 @@ export async function createApplicationFromSearch(
  *
  * strengths/gaps are passed as JSON strings and cast, same reason as
  * saveResumeAnalysis's suggested_titles below: pg would serialize a JS
- * array parameter as a Postgres ARRAY literal, not valid jsonb, and
- * `null` stringifies to the JSON literal "null", which casts to a real
- * jsonb null rather than an empty array.
+ * array parameter as a Postgres ARRAY literal, not valid jsonb.
+ *
+ * NULL IS HANDLED SEPARATELY FROM JSON.stringify (adversarial review
+ * finding, bde55f3): `JSON.stringify(null)` is the STRING "null", and
+ * `'null'::jsonb` is a real jsonb value -- a JSON null stored INSIDE the
+ * column -- not a SQL NULL. `strengths IS NULL` is false for a row holding
+ * that jsonb null, which breaks this ticket's own "all scoring columns
+ * null" acceptance criterion for exactly these two columns (confirmed live
+ * against a real database during review: `pg` deserializes both a jsonb
+ * null AND a true SQL NULL back to JS `null` on read, which is what let
+ * this slip past every existing test -- none of them queried the raw
+ * column with IS NULL). jsonbOrNull below passes an actual `null`
+ * parameter -- a true SQL NULL -- whenever the JS value is null, and only
+ * stringifies a real array.
  */
+function jsonbOrNull(value: string[] | null): string | null {
+  return value === null ? null : JSON.stringify(value);
+}
+
 export async function saveJobScore(applicationId: string, score: ScoredJobFields): Promise<void> {
   await getPool().query(
     `UPDATE applications
@@ -663,8 +678,8 @@ export async function saveJobScore(applicationId: string, score: ScoredJobFields
       score.rationale,
       score.levelFit,
       score.levelFitNote,
-      JSON.stringify(score.strengths),
-      JSON.stringify(score.gaps),
+      jsonbOrNull(score.strengths),
+      jsonbOrNull(score.gaps),
     ],
   );
 }

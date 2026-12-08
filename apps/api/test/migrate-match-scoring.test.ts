@@ -94,7 +94,7 @@ afterAll(async () => {
 
 describe("add-match-scoring-columns-to-applications migration", () => {
   it.skipIf(!isThisMigrationNewest())(
-    "adds six nullable columns (plus a level_fit CHECK) without touching existing rows, and down() removes them -- skipped once a newer migration exists (see test/migrate.test.ts for why)",
+    "adds six nullable columns (plus level_fit/match_score CHECKs) without touching existing rows, and down() removes them -- skipped once a newer migration exists (see test/migrate.test.ts for why)",
     async () => {
       // Everything up to, but not including, this migration.
       await migrate("up", { count: migrationFilesInOrder().length - 1 });
@@ -157,6 +157,30 @@ describe("add-match-scoring-columns-to-applications migration", () => {
       // does against status_events_status_check (test/db.test.ts).
       await expect(
         pool.query(`UPDATE ${s}.applications SET level_fit = 'amazing_fit' WHERE id = $1`, [
+          application.rows[0].id,
+        ]),
+      ).rejects.toThrow();
+
+      // match_score's own range CHECK (review finding on this ticket):
+      // null, and the full 0-100 range including both edges, are fine...
+      await pool.query(`UPDATE ${s}.applications SET match_score = NULL WHERE id = $1`, [
+        application.rows[0].id,
+      ]);
+      for (const value of [0, 50, 100]) {
+        await pool.query(`UPDATE ${s}.applications SET match_score = $2 WHERE id = $1`, [
+          application.rows[0].id,
+          value,
+        ]);
+      }
+      // ...but anything outside it is rejected, same as an out-of-range
+      // level_fit value is above.
+      await expect(
+        pool.query(`UPDATE ${s}.applications SET match_score = -1 WHERE id = $1`, [
+          application.rows[0].id,
+        ]),
+      ).rejects.toThrow();
+      await expect(
+        pool.query(`UPDATE ${s}.applications SET match_score = 101 WHERE id = $1`, [
           application.rows[0].id,
         ]),
       ).rejects.toThrow();
