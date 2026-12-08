@@ -643,10 +643,26 @@ async function fetchFromSource(
     const jobs = [...collected.values()];
 
     if (runAbortedEarly) {
+      if (outcome === "failed") {
+        // Settled within the grace window by REJECTING, not resolving --
+        // still an answer, not a non-response. A cooperating adapter
+        // (USAJOBS is the real case: `if (pagesFetched === 0) throw
+        // failure;` when its own signal is aborted before the first page
+        // completes, which is the common shape when a SIBLING's run-level
+        // abort fires early) gets to report ITS OWN failure here, exactly
+        // like the plain (non-abort) fallthrough further below already
+        // does for `outcome === "failed"` -- per 77d1205's reporting
+        // decision, same as the `outcome === "done"` case just below.
+        // Must come before the `outcome !== "done"` check: a rejection is
+        // not "done", but it is just as much a response as a resolve is,
+        // and must not be lumped in with "never responded at all".
+        return { jobs, error: truncate(describeError(await work.catch((err: unknown) => err))) };
+      }
       if (outcome !== "done") {
         // Genuinely never responded within the grace window -- the only
         // case the generic message is for. A cooperating adapter that DID
-        // respond (below) gets to speak for itself instead.
+        // respond, by resolving (below) or by rejecting (above), gets to
+        // speak for itself instead.
         return {
           jobs: [],
           error: "stopped early: a sibling source's pipeline hit a run-level error",

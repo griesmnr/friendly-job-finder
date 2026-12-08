@@ -1645,6 +1645,134 @@ describe("runJobSearch", () => {
       error: "usajobs stopped early, 0 results kept",
     });
   });
+
+  it("ticket 79ac115 second opus review: a COOPERATING sibling that REJECTS (throws) within the grace window gets to report its OWN rejection message, not the generic run-abort one", async () => {
+    // Second opus review of 7922d03 (the fix for the regression test just
+    // above): that fix made `outcome === "done"` (the adapter's own
+    // promise RESOLVED within the grace window) defer to the adapter's own
+    // message, but treated `outcome !== "done"` as "never responded at
+    // all" -- lumping a REJECTION in with a true non-response. A rejection
+    // is just as much an answer as a resolution is. This is not
+    // hypothetical: the real USAJOBS adapter (apps/api/src/sources/
+    // usajobs.ts, `if (pagesFetched === 0) throw failure;`) does exactly
+    // this -- throws a SearchAbortedError when its signal is aborted
+    // before its first page completes, which is the common case when a
+    // SIBLING's run-level abort fires early. This test proves the fix:
+    // the rejecting adapter's own message wins over the generic one.
+    const user = await userWithPreferences({ dataSources: ["greenhouse", "usajobs"] });
+
+    // Same non-posting-data, row-preserving trigger as the two tests
+    // above (not user deletion -- see the first of those for why).
+    const explodingCompany = {
+      toPostgres() {
+        throw new Error("driver-level failure");
+      },
+    };
+    const greenhouse = staticSource("greenhouse", [
+      posting("greenhouse", {
+        title: "Software Engineer",
+        company: explodingCompany as unknown as string,
+      }),
+    ]);
+
+    // usajobs: a COOPERATING adapter that reacts to the combined signal's
+    // "abort" event by REJECTING (not resolving) right away, well within
+    // the grace window -- the real USAJOBS adapter's actual shape when
+    // `pagesFetched === 0` at abort time, unlike the regression test
+    // above (which exercises its OTHER branch: resolving with a
+    // partialFailure once at least one page has already landed).
+    const usajobs: JobSource = {
+      dataSource: "usajobs",
+      search: (_criteria, options) =>
+        new Promise((_resolve, reject) => {
+          options?.signal?.addEventListener("abort", () =>
+            reject(new Error("USAJOBS search stopped by the caller after 0 page(s)")),
+          );
+        }),
+    };
+
+    const failure = await runJobSearch(user.id, {
+      sources: { greenhouse, usajobs },
+    }).catch((e) => e);
+
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toMatch(/driver-level failure/);
+
+    const runs = await pool.query<{ id: string }>("SELECT id FROM search_runs WHERE user_id = $1", [
+      user.id,
+    ]);
+    expect(runs.rows).toHaveLength(1);
+    const run = await findSearchRun(runs.rows[0].id);
+    // The SPECIFIC rejection message usajobs itself reported, not the
+    // generic sibling-abort one -- this is the regression this test
+    // guards against.
+    expect(run?.sourceResults.usajobs).toEqual({
+      foundCount: 0,
+      matchedCount: 0,
+      newCount: 0,
+      failedCount: 0,
+      postingErrors: [],
+      error: "USAJOBS search stopped by the caller after 0 page(s)",
+    });
+  });
+
+  it("ticket 79ac115 second opus review: a COOPERATING sibling that resolves CLEANLY (no partialFailure) within the grace window records error: null, not the generic run-abort one", async () => {
+    // The reviewer verified this case already works correctly today (via
+    // a manual probe) but noted nothing in the test suite actually guards
+    // it: `outcome === "done"` with no `partialFailure` falls through to
+    // `return { jobs, error: null }` in the `runAbortedEarly` branch, same
+    // as a genuine success. This test adds that missing coverage.
+    const user = await userWithPreferences({ dataSources: ["greenhouse", "usajobs"] });
+
+    const explodingCompany = {
+      toPostgres() {
+        throw new Error("driver-level failure");
+      },
+    };
+    const greenhouse = staticSource("greenhouse", [
+      posting("greenhouse", {
+        title: "Software Engineer",
+        company: explodingCompany as unknown as string,
+      }),
+    ]);
+
+    // usajobs: a COOPERATING adapter that reacts to the combined signal's
+    // "abort" event by resolving CLEANLY -- no `partialFailure` key at
+    // all, same shape a genuinely successful call would have -- well
+    // within the grace window.
+    const usajobs: JobSource = {
+      dataSource: "usajobs",
+      search: (_criteria, options) =>
+        new Promise((resolve) => {
+          options?.signal?.addEventListener("abort", () =>
+            resolve({ jobs: [], skipped: [], skipRate: 0 }),
+          );
+        }),
+    };
+
+    const failure = await runJobSearch(user.id, {
+      sources: { greenhouse, usajobs },
+    }).catch((e) => e);
+
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toMatch(/driver-level failure/);
+
+    const runs = await pool.query<{ id: string }>("SELECT id FROM search_runs WHERE user_id = $1", [
+      user.id,
+    ]);
+    expect(runs.rows).toHaveLength(1);
+    const run = await findSearchRun(runs.rows[0].id);
+    // A clean success, exactly as if the run-abort race arm had never
+    // preempted `settled` -- not the generic sibling-abort message.
+    expect(run?.sourceResults.usajobs).toEqual({
+      foundCount: 0,
+      matchedCount: 0,
+      newCount: 0,
+      failedCount: 0,
+      postingErrors: [],
+      error: null,
+    });
+  });
 });
 
 // --------------------------------------------------------------------------
