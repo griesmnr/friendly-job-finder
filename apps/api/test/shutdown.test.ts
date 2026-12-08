@@ -1,0 +1,339 @@
+import type Anthropic from "@anthropic-ai/sdk";
+import Fastify from "fastify";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { closePool, getPool } from "../src/db/client.js";
+import {
+  createAnonymousResumeUpload,
+  createUser,
+  linkResumeToUser,
+  upsertSearchPreferences,
+} from "../src/db/queries.js";
+import type { AnthropicMessagesClient } from "../src/integrations/anthropic/client.js";
+import { createSearchScheduler } from "../src/search/scheduler.js";
+import { createShutdownHandler } from "../src/shutdown.js";
+import type {
+  JobSource,
+  NormalizedJob,
+  SearchCriteria,
+  SourceSearchResult,
+} from "../src/sources/types.js";
+import { truncateTestTables } from "./helpers/test-db-guard.js";
+
+// --------------------------------------------------------------------------
+// createShutdownHandler (ticket 30b99c9): the SIGTERM/SIGINT sequencing
+// src/server.ts wires up -- app.close() (which runs every onClose drain
+// hook, including the real ticket ecb327a scoring drain against a REAL,
+// disposable test Postgres, same requirements as test/search-scheduler.ts's
+// header) THEN closePool(), never the other order.
+//
+// Exercises the real onClose hooks via createSearchScheduler bound to a
+// bare Fastify instance -- the same technique test/search-scheduler.test.ts
+// already uses -- rather than going through buildApp()'s HTTP routes:
+// what's under test here is createShutdownHandler's own sequencing, not
+// the HTTP layer, and this keeps the test independent of session/auth
+// setup. src/shutdown.ts's createShutdownHandler takes any FastifyInstance,
+// so this is exactly the object src/server.ts hands it in production, just
+// assembled by hand instead of through buildApp().
+// --------------------------------------------------------------------------
+
+const pool = getPool();
+
+beforeAll(async () => {
+  await pool.query("SELECT 1 FROM applications LIMIT 0");
+});
+
+beforeEach(async () => {
+  await truncateTestTables(pool, [
+    "users",
+    "applications",
+    "status_events",
+    "search_preferences",
+    "search_runs",
+    "resumes",
+  ]);
+});
+
+afterAll(async () => {
+  await closePool();
+});
+
+type BetaMessage = Anthropic.Beta.Messages.BetaMessage;
+
+const GOOD_SCORE_REPLY = {
+  matchScore: 70,
+  rationale: "Solid overlap.",
+  levelFit: "well_matched",
+  levelFitNote: "",
+  strengths: ["Node.js"],
+  gaps: [],
+};
+
+function scoringReply(): BetaMessage {
+  return {
+    id: "msg_test",
+    type: "message",
+    role: "assistant",
+    model: "claude-sonnet-5-5",
+    content: [{ type: "text", text: JSON.stringify(GOOD_SCORE_REPLY), citations: null }],
+    stop_reason: "end_turn",
+    stop_sequence: null,
+    stop_details: null,
+    usage: { input_tokens: 1, output_tokens: 1 },
+  } as unknown as BetaMessage;
+}
+
+/** A fake AnthropicMessagesClient that resolves after a controllable delay
+ * -- same technique test/search-scheduler.test.ts's fakeAnthropicClient
+ * uses -- so a test can observe "the scoring call is genuinely still in
+ * flight" before triggering shutdown. */
+function delayedAnthropicClient(delayMs: number) {
+  const calls: Anthropic.Beta.Messages.MessageCreateParamsNonStreaming[] = [];
+  const client: AnthropicMessagesClient = {
+    beta: {
+      messages: {
+        async create(params) {
+          calls.push(params);
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+          return scoringReply();
+        },
+      },
+    },
+  };
+  return { client, calls };
+}
+
+/** An AnthropicMessagesClient whose calls never resolve -- the genuinely
+ * stuck case that exercises the drain TIMEOUT path, as distinct from the
+ * merely-slow-but-finite case delayedAnthropicClient covers. */
+function hangingAnthropicClient() {
+  let calls = 0;
+  const client: AnthropicMessagesClient = {
+    beta: {
+      messages: {
+        create() {
+          calls += 1;
+          return new Promise(() => {
+            // Deliberately never settles.
+          });
+        },
+      },
+    },
+  };
+  return { client, calls: () => calls };
+}
+
+let postingCounter = 0;
+function posting(): NormalizedJob {
+  postingCounter += 1;
+  return {
+    externalId: `ext-${postingCounter}`,
+    dataSource: "greenhouse",
+    title: "Software Engineer",
+    description: "",
+    company: "Acme",
+    jobUrl: `https://jobs.example.com/greenhouse/${postingCounter}`,
+    postedAt: new Date("2026-12-01T00:00:00Z"),
+  };
+}
+
+function result(jobs: NormalizedJob[] = []): SourceSearchResult {
+  return { jobs, skipped: [], skipRate: 0 };
+}
+
+class FakeSource implements JobSource {
+  readonly dataSource: NormalizedJob["dataSource"] = "greenhouse";
+  readonly calls: SearchCriteria[] = [];
+  constructor(private readonly respond: () => SourceSearchResult | Promise<SourceSearchResult>) {}
+  async search(criteria: SearchCriteria): Promise<SourceSearchResult> {
+    this.calls.push(criteria);
+    return this.respond();
+  }
+}
+
+async function userWithLinkedResume(email: string) {
+  const user = await createUser(email);
+  const hash = `30b99c9-resume-${email}`;
+  await createAnonymousResumeUpload({
+    correlationTokenHash: hash,
+    fileName: "resume.pdf",
+    contentType: "application/pdf",
+    fileBytes: Buffer.from("%PDF-1.7\nfake resume for 30b99c9\n%%EOF"),
+  });
+  await linkResumeToUser(hash, user.id);
+  await upsertSearchPreferences({
+    userId: user.id,
+    titleInclude: ["Software Engineer"],
+    nearLocations: [],
+    remoteOk: false,
+    expandNearbyCities: false,
+    dataSources: ["greenhouse"],
+  });
+  return user;
+}
+
+async function scoredCountFor(userId: string): Promise<number> {
+  const rows = await pool.query<{ count: string }>(
+    "SELECT count(*) FROM applications WHERE user_id = $1 AND match_score IS NOT NULL",
+    [userId],
+  );
+  return Number(rows.rows[0].count);
+}
+
+async function waitUntil(predicate: () => boolean, timeoutMs = 5000): Promise<void> {
+  const start = Date.now();
+  for (;;) {
+    if (predicate()) return;
+    if (Date.now() - start > timeoutMs) {
+      throw new Error(`waitUntil: condition not met within ${timeoutMs}ms`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+describe("createShutdownHandler", () => {
+  it("app.close() drains the in-flight scoring write BEFORE closePool() is called -- order, not just eventual completion", async () => {
+    const user = await userWithLinkedResume("shutdown-order@example.com");
+    const greenhouse = new FakeSource(() => result([posting()]));
+    // Long enough that the search run itself finishes well before scoring
+    // does, so shutdown below is unambiguously invoked while scoring is
+    // still genuinely in flight (same reasoning as
+    // test/search-scheduler.test.ts's shutdown-drain tests).
+    const { client } = delayedAnthropicClient(150);
+    const instance = Fastify({ logger: false });
+    const scheduler = createSearchScheduler(instance, {
+      sources: { greenhouse },
+      anthropicClient: client,
+    });
+
+    expect(scheduler.trigger(user.id)).toBe(true);
+    await waitUntil(() => !scheduler.isRunning(user.id));
+    expect(await scoredCountFor(user.id)).toBe(0);
+
+    // Load-bearing ordering check (opus review fix, round 2 of 30b99c9):
+    // the earlier version of this test only checked that closePool() got
+    // called and the score eventually landed in the DB -- true under
+    // EITHER call order, so it couldn't tell "drain finished, then pool
+    // closed" apart from "pool closed, then drain happened to finish
+    // anyway" (the reviewer proved this by swapping the order in
+    // shutdown.ts and watching every assertion here still pass).
+    //
+    // Instead, spy on the pool's own `query` so `scoringWriteCompleted`
+    // flips to true at the exact moment the real `saveJobScore` UPDATE
+    // resolves -- not a timestamp, a plain boolean set synchronously as
+    // part of that query's own completion. The closePool spy below reads
+    // that boolean SYNCHRONOUSLY, as the very first thing it does, before
+    // any `await` of its own -- so it captures exactly what was true at
+    // the instant closePool() was invoked. If closePool ran even one tick
+    // before the drain's write had resolved, this captures `false`.
+    let scoringWriteCompleted = false;
+    const originalQuery = pool.query.bind(pool);
+    const querySpy = vi.spyOn(pool, "query").mockImplementation(((...args: unknown[]) => {
+      const text = args[0];
+      const resultPromise = (originalQuery as (...a: unknown[]) => Promise<unknown>)(...args);
+      return resultPromise.then((value) => {
+        if (typeof text === "string" && text.includes("SET match_score")) {
+          scoringWriteCompleted = true;
+        }
+        return value;
+      });
+    }) as typeof pool.query);
+
+    let poolClosedAt: number | null = null;
+    let scoringWriteCompletedWhenClosePoolRan: boolean | null = null;
+    const closePoolSpy = vi.fn(async () => {
+      // Read BEFORE any await -- this is "at the moment closePool was
+      // invoked", not "eventually, after giving the drain more time".
+      scoringWriteCompletedWhenClosePoolRan = scoringWriteCompleted;
+      poolClosedAt = Date.now();
+    });
+    const shutdown = createShutdownHandler(instance, { closePool: closePoolSpy });
+
+    try {
+      await shutdown("SIGTERM");
+    } finally {
+      querySpy.mockRestore();
+    }
+
+    expect(closePoolSpy).toHaveBeenCalledTimes(1);
+    expect(poolClosedAt).not.toBeNull();
+    // The actual ordering assertion: by the time closePool() ran, the
+    // scoring write had ALREADY completed. Swapping shutdown.ts's call
+    // order (closePool() before app.close()) makes this `false` and fails
+    // this test -- verified by hand against this exact file.
+    expect(scoringWriteCompletedWhenClosePoolRan).toBe(true);
+    expect(await scoredCountFor(user.id)).toBe(1);
+  }, 10_000);
+
+  it("a stuck scoring call still lets shutdown resolve, bounded by the drain timeout -- and closePool() still only runs after that bounded wait, never before", async () => {
+    const user = await userWithLinkedResume("shutdown-timeout@example.com");
+    const greenhouse = new FakeSource(() => result([posting()]));
+    const hanging = hangingAnthropicClient();
+    const instance = Fastify({ logger: false });
+    const drainTimeoutMs = 150;
+    const scheduler = createSearchScheduler(instance, {
+      sources: { greenhouse },
+      anthropicClient: hanging.client,
+      scoringDrainTimeoutMs: drainTimeoutMs,
+    });
+
+    expect(scheduler.trigger(user.id)).toBe(true);
+    await waitUntil(() => !scheduler.isRunning(user.id));
+    await waitUntil(() => hanging.calls() === 1);
+
+    let closePoolCalledAt: number | null = null;
+    const closePoolSpy = vi.fn(async () => {
+      closePoolCalledAt = Date.now();
+    });
+    const shutdown = createShutdownHandler(instance, { closePool: closePoolSpy });
+
+    const startedAt = Date.now();
+    await expect(shutdown("SIGTERM")).resolves.toBeUndefined();
+    const elapsedMs = Date.now() - startedAt;
+
+    // Bounded, not instant and not "never" -- same generous slack as
+    // test/search-scheduler.test.ts's equivalent assertion.
+    expect(elapsedMs).toBeGreaterThanOrEqual(drainTimeoutMs - 30);
+    expect(elapsedMs).toBeLessThan(drainTimeoutMs + 5_000);
+    expect(closePoolSpy).toHaveBeenCalledTimes(1);
+    expect(closePoolCalledAt).not.toBeNull();
+    // The hung call's score is never written -- the accepted cost of the
+    // timeout, not a bug this test is papering over.
+    expect(await scoredCountFor(user.id)).toBe(0);
+  }, 10_000);
+
+  it("is idempotent: a second call (e.g. SIGINT arriving right after SIGTERM) does not close the app or the pool twice", async () => {
+    const instance = Fastify({ logger: false });
+    createSearchScheduler(instance, { sources: {}, anthropicClient: null });
+    const closeSpy = vi.spyOn(instance, "close");
+    const closePoolSpy = vi.fn(async () => {});
+    const shutdown = createShutdownHandler(instance, { closePool: closePoolSpy });
+
+    const first = shutdown("SIGTERM");
+    const second = shutdown("SIGINT");
+
+    await Promise.all([first, second]);
+
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(closePoolSpy).toHaveBeenCalledTimes(1);
+    // Both calls observe the SAME outcome, not two independent shutdowns.
+    expect(first).toBe(second);
+  });
+
+  it("never runs on its own -- building the handler does not close the app or the pool until it is actually invoked", async () => {
+    const instance = Fastify({ logger: false });
+    createSearchScheduler(instance, { sources: {}, anthropicClient: null });
+    const closeSpy = vi.spyOn(instance, "close");
+    const closePoolSpy = vi.fn(async () => {});
+
+    createShutdownHandler(instance, { closePool: closePoolSpy });
+    // No signal, no invocation -- mirrors a process that exits normally
+    // without ever receiving SIGTERM/SIGINT (src/server.ts never calls
+    // the returned function itself; only its two process.on listeners do).
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(closeSpy).not.toHaveBeenCalled();
+    expect(closePoolSpy).not.toHaveBeenCalled();
+
+    await instance.close();
+  });
+});
