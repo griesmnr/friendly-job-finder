@@ -76,10 +76,12 @@ export type NormalizedJob = {
    * `MinimumRange`/`MaximumRange`, sent as numeric strings and parsed here),
    * lever.ts (its own `salaryRange.min`/`max`/`currency`, already the
    * same object `mapPayType` reads to derive `payType` -- ticket 6b5cc39),
-   * rippling.ts (`payRangeDetails[0]`'s `rangeStart`/`rangeEnd`/`currency` --
+   * rippling.ts (`payRangeDetails[]`'s `rangeStart`/`rangeEnd`/`currency` --
    * a field this adapter's own header comment once described as unused;
    * ticket 6b5cc39 found it does carry real numbers on some postings and
-   * widened this adapter to capture them), and recruitee.ts (`salary.min`/
+   * widened this adapter to capture them, as the span across every entry
+   * sharing a currency and frequency when a posting has several -- see
+   * rippling.ts's own `mapSalaryRange` doc comment), and recruitee.ts (`salary.min`/
    * `max`/`currency`, parsed from the numeric strings the raw API sends --
    * ticket 6b5cc39). Every other adapter (greenhouse, smartrecruiters,
    * workable) has no equivalent structured field in its own raw API
