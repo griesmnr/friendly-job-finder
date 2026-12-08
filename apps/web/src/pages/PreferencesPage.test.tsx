@@ -10,19 +10,33 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-// All-empty preferences, used as the default stub response for most tests
-// below. Ticket 910924a once distinguished this from a genuinely
-// never-saved user via a `configured` field (and a separate
-// NEW_USER_PREFERENCES constant); ticket 95b350a removed that field --
-// every successful save redirects to the dashboard now regardless of
-// whether the user had saved anything before, so the distinction no
-// longer has any observable effect on this page and the two constants
-// collapsed into this one.
+// All-empty, never-saved preferences, used as the default stub response
+// for most tests below. Ticket 910924a once distinguished this from a
+// genuinely never-saved user via a `configured` field (and a separate
+// NEW_USER_PREFERENCES constant); ticket 95b350a removed that field, since
+// at the time nothing on this page read it anymore. Ticket f1e686b brings
+// `configured` back for an unrelated reason (never re-offering cleared
+// title suggestions) -- this constant represents the "never saved
+// anything" case specifically, so `configured: false`.
 const EMPTY_PREFERENCES: SearchPreferencesResponse = {
   titleInclude: [],
   nearLocations: [],
   remoteOk: false,
   dataSources: [],
+  configured: false,
+};
+
+// A saved row with an intentionally-emptied titleInclude (ticket f1e686b,
+// design ticket 56050f5): the user saw suggested chips, removed all of
+// them, and saved. `configured: true` is what distinguishes this from
+// EMPTY_PREFERENCES above at the wire level -- both have an empty
+// titleInclude, but only this one must never see suggestions again.
+const CLEARED_AND_SAVED_PREFERENCES: SearchPreferencesResponse = {
+  titleInclude: [],
+  nearLocations: [],
+  remoteOk: false,
+  dataSources: [],
+  configured: true,
 };
 
 const SUGGESTIONS_URL = "/api/preferences/suggested-titles";
@@ -160,6 +174,7 @@ describe("PreferencesPage", () => {
       nearLocations: ["Seattle, WA"],
       remoteOk: true,
       dataSources: ["greenhouse", "lever"],
+      configured: true,
     };
     stubApi({ preferences: saved, suggestions: ["Should Not Appear"] });
 
@@ -455,6 +470,7 @@ describe("PreferencesPage", () => {
         nearLocations: [],
         remoteOk: false,
         dataSources: [],
+        configured: true,
       };
       stubApi({ preferences: saved });
 
@@ -654,7 +670,15 @@ describe("PreferencesPage", () => {
       expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
     });
 
-    it("pre-fills correctly when suggestions arrive BEFORE the preferences load", async () => {
+    // Through ticket f1e686b, this used to be "pre-fills correctly when
+    // suggestions arrive BEFORE the preferences load" -- the two requests
+    // fired in parallel, order-independent. Ticket f1e686b removes that
+    // independence on purpose: the suggestions fetch now has to know
+    // `configured` (only GET /preferences can answer that) before it can
+    // decide whether to fetch AT ALL, so it no longer starts until GET
+    // /preferences has answered. This test now asserts that ordering
+    // directly, instead of the race it used to cover.
+    it("does not call GET /preferences/suggested-titles until GET /preferences has answered, then still pre-fills", async () => {
       let resolvePreferences: (response: Response) => void = () => {};
       const preferencesPromise = new Promise<Response>((r) => {
         resolvePreferences = r;
@@ -672,7 +696,13 @@ describe("PreferencesPage", () => {
       );
 
       render(<PreferencesPage />);
-      await waitFor(() => expect(suggestionsFetched).toHaveBeenCalled());
+      // Give the suggestions fetch every chance to have fired already, if
+      // it were (wrongly) still independent of GET /preferences.
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(suggestionsFetched).not.toHaveBeenCalled();
+
       await act(async () => {
         resolvePreferences(jsonResponse(EMPTY_PREFERENCES));
         await preferencesPromise;
@@ -681,6 +711,63 @@ describe("PreferencesPage", () => {
       await waitFor(() => {
         expect(chipTexts()).toEqual(["Backend Engineer"]);
       });
+      expect(suggestionsFetched).toHaveBeenCalledTimes(1);
+    });
+
+    it("never fetches or pre-fills suggestions for a user who saved an intentionally empty title list (ticket f1e686b)", async () => {
+      const suggestionsFetched = vi.fn();
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((url: string) => {
+          if (url === SUGGESTIONS_URL) {
+            suggestionsFetched();
+            return Promise.resolve(jsonResponse({ suggestedTitles: ["Should Not Reappear"] }));
+          }
+          return Promise.resolve(jsonResponse(CLEARED_AND_SAVED_PREFERENCES));
+        }),
+      );
+
+      await renderReady();
+      // Nothing to await on the suggestions side (the fetch must never
+      // happen), so just let any pending microtasks flush before asserting
+      // the negative.
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(suggestionsFetched).not.toHaveBeenCalled();
+      expect(chipTexts()).toEqual([]);
+      expect(screen.queryByTestId("title-suggestions-note")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
+    });
+
+    it("keeps a returning user's saved non-empty titles, and never fetches suggestions for them either (ticket f1e686b regression)", async () => {
+      const suggestionsFetched = vi.fn();
+      const saved: SearchPreferencesResponse = {
+        titleInclude: ["Staff Engineer"],
+        nearLocations: [],
+        remoteOk: false,
+        dataSources: [],
+        configured: true,
+      };
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((url: string) => {
+          if (url === SUGGESTIONS_URL) {
+            suggestionsFetched();
+            return Promise.resolve(jsonResponse({ suggestedTitles: ["Should Not Appear"] }));
+          }
+          return Promise.resolve(jsonResponse(saved));
+        }),
+      );
+
+      await renderReady();
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(chipTexts()).toEqual(["Staff Engineer"]);
+      expect(suggestionsFetched).not.toHaveBeenCalled();
     });
 
     it.each([

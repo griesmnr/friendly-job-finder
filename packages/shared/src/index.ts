@@ -172,6 +172,23 @@ export function isDataSourceId(value: string): value is DataSourceId {
  */
 export interface SearchPreferencesResponse {
   /**
+   * True iff the user has a previously-saved search_preferences ROW, even
+   * one whose titleInclude is currently empty (ticket f1e686b). This is a
+   * DIFFERENT consumer of the same name and the same underlying "saved row
+   * exists" signal as ApplicationPreferencesResponse.configured below --
+   * ticket 910924a's original naming convention, reused rather than
+   * reinvented. It is NOT a revival of ticket 910924a's own
+   * search-preferences `configured` flag, which ticket 95b350a removed
+   * (that one drove a save-redirect special case; every successful save
+   * still redirects regardless of this flag). apps/web's PreferencesPage
+   * reads this once, at load, to distinguish "never saved anything" from
+   * "saved an intentionally empty titleInclude" -- only the latter must
+   * never see title suggestions pre-filled or even fetched again (design
+   * ticket 56050f5): an intentionally-empty saved list means the user
+   * already made their own call on titles.
+   */
+  configured: boolean;
+  /**
    * Title phrases that qualify; a posting needs ANY one of them (whole-word,
    * case-insensitive; apps/api/src/search/filter.ts). EMPTY MEANS LIVE
    * SEARCH MATCHES NOTHING: no job source is even queried. It does NOT mean

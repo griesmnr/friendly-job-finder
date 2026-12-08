@@ -22,8 +22,14 @@ import type { ResumeAnalysisScheduler } from "../resumes/analysis.js";
 // #1) -- it is not a TODO, it is a field that does not exist here on
 // purpose.
 
-/** What GET /preferences answers for a user who has never saved anything yet. */
-const DEFAULT_PREFERENCES: SearchPreferencesResponse = {
+/**
+ * What GET /preferences answers for a user who has never saved anything
+ * yet -- everything except `configured`, which toResponse adds (`false`
+ * here, `true` once a row exists) rather than hard-coding into this
+ * constant, same split application-preferences/routes.ts's
+ * DEFAULT_APPLICATION_PREFERENCES uses for the same field.
+ */
+const DEFAULT_PREFERENCES: Omit<SearchPreferencesResponse, "configured"> = {
   titleInclude: [],
   nearLocations: [],
   remoteOk: false,
@@ -216,12 +222,28 @@ function parseDataSources(raw: unknown): FieldResult<DataSourceId[]> {
   return { ok: true, value: values };
 }
 
-function toResponse(preferences: {
-  titleInclude: string[];
-  nearLocations: string[];
-  remoteOk: boolean;
-  dataSources: string[];
-}): SearchPreferencesResponse {
+/**
+ * Builds the GET/PUT /preferences response. `preferences === null` means
+ * no row exists yet (GET only -- PUT's `saved` argument is always a real
+ * row); `configured` is set from that exact same null check (ticket
+ * f1e686b), mirroring application-preferences/routes.ts's toResponse and
+ * ticket 910924a's original `configured` naming convention. A saved row
+ * with an EMPTY titleInclude still gets `configured: true` -- the whole
+ * point of this ticket is that an empty array alone can no longer be read
+ * as "never saved" (see SearchPreferencesResponse.configured's comment in
+ * packages/shared).
+ */
+function toResponse(
+  preferences: {
+    titleInclude: string[];
+    nearLocations: string[];
+    remoteOk: boolean;
+    dataSources: string[];
+  } | null,
+): SearchPreferencesResponse {
+  if (preferences === null) {
+    return { ...DEFAULT_PREFERENCES, configured: false };
+  }
   return {
     titleInclude: preferences.titleInclude,
     nearLocations: preferences.nearLocations,
@@ -233,6 +255,7 @@ function toResponse(preferences: {
     // db/types.ts for the one way this invariant could in principle be
     // violated (a row written outside this module).
     dataSources: preferences.dataSources as DataSourceId[],
+    configured: true,
   };
 }
 
@@ -251,18 +274,23 @@ export function registerPreferencesRoutes(
    * for "no row yet", since "nothing configured" is a normal, expected
    * state for a brand-new user (see DEFAULT_PREFERENCES's comment).
    *
-   * No longer carries a `configured` flag (ticket 910924a added one,
-   * ticket 95b350a removed it): it existed only so apps/web's
-   * PreferencesPage could tell a first-time save from a returning user's
-   * and auto-redirect just the former to the dashboard. Nicole reversed
-   * that distinction -- every successful save redirects now -- so nothing
-   * reads this flag anymore.
+   * Carries a `configured` flag again (ticket f1e686b) -- this is NOT a
+   * revival of ticket 910924a's save-redirect flag that 95b350a removed
+   * (every successful save still redirects regardless of this value; that
+   * distinction stays gone). It is a different consumer reusing the same
+   * field name and the same underlying "a saved row exists" signal
+   * (`preferences !== null`), per that ticket's original `configured`
+   * naming convention -- the same one application-preferences/routes.ts
+   * still follows. apps/web/src/pages/PreferencesPage.tsx reads it once,
+   * at load, to tell "never saved anything" from "saved an intentionally
+   * empty titleInclude": only the latter must never see title suggestions
+   * pre-filled, or even fetched, again (design ticket 56050f5).
    */
   app.get("/preferences", { preHandler: requireSession }, async (request) => {
     const user = request.authUser as NonNullable<typeof request.authUser>;
 
     const preferences = await findSearchPreferences(user.id);
-    return preferences === null ? DEFAULT_PREFERENCES : toResponse(preferences);
+    return toResponse(preferences);
   });
 
   /**
@@ -294,6 +322,18 @@ export function registerPreferencesRoutes(
    *
    * Session-only (no requireResume): an empty answer is the correct
    * response for a user with no resume, not a 403.
+   *
+   * Deliberately NOT changed by ticket f1e686b (never-reoffer-cleared-
+   * titles): that ticket's fix is applied entirely client-side --
+   * apps/web/src/pages/PreferencesPage.tsx now skips calling this route
+   * at all once GET /preferences' `configured` is true, rather than this
+   * route also having to look up search_preferences and short-circuit
+   * itself. This route stays what it already was: an honest, stateless
+   * answer to "what does the latest resume analysis say", independent of
+   * whether search preferences were ever saved. One consumer (the
+   * preferences page) already has the `configured` signal and controls
+   * whether it asks; duplicating that check here would just be a second
+   * place for the same decision to go stale.
    */
   app.get("/preferences/suggested-titles", { preHandler: requireSession }, async (request) => {
     const user = request.authUser as NonNullable<typeof request.authUser>;

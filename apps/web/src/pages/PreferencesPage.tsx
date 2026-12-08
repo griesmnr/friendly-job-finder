@@ -112,6 +112,15 @@ export default function PreferencesPage() {
   const titleIncludeRef = useRef<string[]>([]);
   // The pre-fill decision is made exactly once per page visit.
   const prefillDecidedRef = useRef(false);
+  // Whether the signed-in user has ANY saved preferences row, read once
+  // from GET /preferences' `configured` field (ticket f1e686b). True means
+  // the user has saved before -- even with an empty titleInclude, which
+  // means they deliberately cleared it (design ticket 56050f5) -- so
+  // suggestions must never be fetched or pre-filled again this visit.
+  // Distinct from ticket 910924a's old save-redirect `configured` flag
+  // (removed by 95b350a): this is a different consumer of the same name
+  // and the same underlying "saved row exists" signal.
+  const [configured, setConfigured] = useState(false);
 
   useEffect(() => {
     titleIncludeRef.current = titleInclude;
@@ -143,6 +152,7 @@ export default function PreferencesPage() {
         setNearLocations(result.data.nearLocations);
         setRemoteOk(result.data.remoteOk);
         setDataSources(result.data.dataSources);
+        setConfigured(result.data.configured);
         setLoadState("ready");
       } catch {
         if (!cancelled) setLoadState("error");
@@ -156,10 +166,17 @@ export default function PreferencesPage() {
     };
   }, []);
 
-  // Fetched independently of, and in parallel with, GET /preferences
-  // above. Nothing on the page waits for it: the form renders as soon as
-  // the preferences load, and only the title field shows a loading state
-  // while this is still out.
+  // Waits for GET /preferences to answer (loadState === "ready") before
+  // ever calling GET /preferences/suggested-titles -- NOT fetched in
+  // parallel with it anymore. That used to be true (see git history), but
+  // ticket f1e686b needs to know `configured` before deciding whether to
+  // fetch at all: once the user has ANY saved preferences row, suggestions
+  // must never be fetched, not just never pre-filled (design ticket
+  // 56050f5) -- and `configured` only exists once GET /preferences has
+  // answered. The trade-off is one round trip's worth of added latency
+  // before this fetch can start, for every user, not just configured ones;
+  // GET /preferences is a single indexed lookup, so this is cheap compared
+  // to the Claude call the suggestions themselves may still be waiting on.
   //
   // RE-FETCH WHILE PENDING. For a first-time user, sign-in starts the
   // resume analysis and redirects straight here -- long before one Claude
@@ -171,6 +188,18 @@ export default function PreferencesPage() {
   // turn out to exist, or the schedule runs out (bounded, never forever).
   // Unmounting stops it too.
   useEffect(() => {
+    if (loadState !== "ready") return;
+
+    // A saved preferences row exists at all -- never fetch suggestions,
+    // regardless of whether titleInclude is currently empty (ticket
+    // f1e686b). `suggestedTitles` is set directly to "nothing to suggest"
+    // so the rest of the page (suggestionsLoading, the pre-fill effect
+    // below) behaves exactly as it does once a real empty answer arrives.
+    if (configured) {
+      setSuggestedTitles([]);
+      return;
+    }
+
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -216,7 +245,7 @@ export default function PreferencesPage() {
       cancelled = true;
       if (timer !== undefined) clearTimeout(timer);
     };
-  }, []);
+  }, [loadState, configured]);
 
   // Pre-fill, once both requests have finished. Only for a user whose
   // loaded titleInclude is EMPTY (first time through onboarding, or never
