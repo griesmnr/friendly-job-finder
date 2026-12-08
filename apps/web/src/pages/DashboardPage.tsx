@@ -321,14 +321,12 @@ export default function DashboardPage() {
    * issued" -- i.e. would applying this response now overwrite something
    * newer from one of those two paths.
    *
-   * NOT covered: `loadApplications`'s initial mount-time load (the
-   * `setApplications`/`setPagination` call below, right after this
-   * component's first `listApplications()` resolves) does not read or
-   * bump this ref at all. If that initial load resolves after a
-   * same-tick `refetchApplications` completes, its stale response can
-   * still overwrite the fresher refetched state -- a pre-existing gap in
-   * the same race family, not introduced by this ticket, and NOT fixed
-   * here. Tracked separately as a known gap in ticket 88b54a3.
+   * `loadApplications`'s initial mount-time load also participates in this
+   * same race family, guarded via the separate `lastAppliedSequenceRef`
+   * below rather than this one directly -- see that ref's own doc comment
+   * for why a second ref, not just a read of this one, was needed (ticket
+   * 88b54a3; this used to be a known, explicitly-not-fixed gap noted right
+   * here, closed by that ticket).
    *
    * Two distinct races this guards against:
    *
@@ -365,6 +363,46 @@ export default function DashboardPage() {
    */
   const refetchSequenceRef = useRef(0);
 
+  /**
+   * Closes the gap `refetchSequenceRef`'s doc comment above used to
+   * describe as a known, explicitly-unfixed hole (ticket 88b54a3):
+   * `loadApplications`, the component's very first data load on mount,
+   * never read or bumped `refetchSequenceRef` at all, so a same-tick
+   * completion refetch (or a direct local update like
+   * `handleMarkedNotInterested`'s) that resolved/applied FIRST could still
+   * be silently overwritten by the slow initial load's stale snapshot once
+   * IT finally resolved, with nothing scheduled to refetch again
+   * afterward.
+   *
+   * A second ref, not just a read of `refetchSequenceRef` itself, is
+   * needed because `refetchSequenceRef` is bumped the instant a change is
+   * ISSUED (or applied directly), not when a response is actually applied
+   * -- a refetch that was issued but then failed, or was itself discarded
+   * as stale, still bumps it. If `loadApplications` skipped applying its
+   * own response merely because `refetchSequenceRef` had changed at all
+   * since it started, a failed/discarded refetch racing it would wrongly
+   * suppress the initial load too, potentially leaving the list empty for
+   * no good reason. `lastAppliedSequenceRef` instead only ever moves to a
+   * sequence number that was ACTUALLY applied to `applications` state --
+   * written by `refetchApplications` right after its own
+   * `setApplications`/`setPagination` call, and by
+   * `handleMarkedNotInterested`'s direct-update path, both alongside their
+   * existing `refetchSequenceRef` bump.
+   *
+   * `loadApplications` captures `refetchSequenceRef.current` as its own
+   * "issued at" sequence number the instant its effect runs (synchronously,
+   * before its `listApplications()` call or anything else can bump either
+   * ref), then -- once its response comes back -- only applies it if
+   * `lastAppliedSequenceRef.current` has not moved past that captured
+   * number in the meantime. If it has, something newer was already
+   * applied while the initial load was in flight, and applying the
+   * initial load's now-stale snapshot on top of it would revert that
+   * newer state; the data-apply step is skipped, but `setState("loaded")`
+   * still runs either way so the page never gets stuck showing "Loading
+   * your dashboard...".
+   */
+  const lastAppliedSequenceRef = useRef(0);
+
   useEffect(() => {
     generationRef.current += 1;
     const myGeneration = generationRef.current;
@@ -395,6 +433,12 @@ export default function DashboardPage() {
 
   useEffect(() => {
     let cancelled = false;
+    // Captured synchronously, the instant this effect runs -- before
+    // `listApplications()` or anything else has a chance to bump either
+    // sequence ref. See `lastAppliedSequenceRef`'s doc comment above
+    // (ticket 88b54a3) for why this, not just "did refetchSequenceRef
+    // change at all", is the right comparison below.
+    const issuedAtSequence = refetchSequenceRef.current;
 
     async function loadApplications() {
       // listApplications() itself never rejects (see api.ts) -- it reports
@@ -424,8 +468,20 @@ export default function DashboardPage() {
           return;
         }
 
-        setApplications(result.data.applications);
-        setPagination(result.data.pagination);
+        // Skip the apply -- but NOT the "loaded" transition below -- if a
+        // newer refetch (or direct local update) has ALREADY been applied
+        // since this load was issued (ticket 88b54a3): e.g. a same-tick
+        // completion refetch (da2262c) resolving fast with fresher data
+        // while this slower initial GET is still in flight. Applying this
+        // now-stale snapshot on top of that would silently revert it, with
+        // nothing scheduled to refetch again afterward. A refetch that was
+        // merely ISSUED but then failed or was itself discarded as stale
+        // never moves `lastAppliedSequenceRef`, so it correctly does NOT
+        // suppress this apply.
+        if (lastAppliedSequenceRef.current <= issuedAtSequence) {
+          setApplications(result.data.applications);
+          setPagination(result.data.pagination);
+        }
         setState("loaded");
       } catch {
         if (!cancelled) setState("error");
@@ -745,9 +801,16 @@ export default function DashboardPage() {
    * here means any such already-in-flight refetch is retroactively stale
    * by the time it comes back, and gets discarded instead of reverting
    * this change. See `refetchSequenceRef`'s own doc comment above.
+   *
+   * Also bumps `lastAppliedSequenceRef` to the same new value (ticket
+   * 88b54a3): this IS a direct apply to `applications` state, so a slow
+   * initial `loadApplications` still in flight at this moment must treat
+   * this dismissal the same way it would treat a newer refetch's applied
+   * response -- see that ref's own doc comment above.
    */
   function handleMarkedNotInterested(applicationId: string, event: ApplicationStatusEventResponse) {
     refetchSequenceRef.current += 1;
+    lastAppliedSequenceRef.current = refetchSequenceRef.current;
     setApplications((previous) =>
       previous.map((application) =>
         application.id === applicationId
@@ -783,6 +846,13 @@ export default function DashboardPage() {
    * request is issued, not after `listApplications()` resolves; the
    * response is only applied to state if no NEWER call to
    * `refetchApplications` has been issued in the meantime.
+   *
+   * Also bumps `lastAppliedSequenceRef` to this call's own sequence number
+   * right alongside the `setApplications`/`setPagination` call below
+   * (ticket 88b54a3), but ONLY on that success path -- never on the
+   * discard-as-stale return just above, and never when `result.ok` is
+   * false. See that ref's own doc comment above for why a response that
+   * was issued but never actually applied must not count.
    */
   async function refetchApplications() {
     refetchSequenceRef.current += 1;
@@ -800,6 +870,7 @@ export default function DashboardPage() {
     if (result.ok) {
       setApplications(result.data.applications);
       setPagination(result.data.pagination);
+      lastAppliedSequenceRef.current = mySequence;
     }
   }
 
