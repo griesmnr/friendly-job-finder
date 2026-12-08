@@ -74,7 +74,7 @@ export type NormalizedJob = {
    * all when the request includes `includeCompensation=true`, which
    * ashby.ts always sends), usajobs.ts (`PositionRemuneration[]`'s
    * `MinimumRange`/`MaximumRange`, sent as numeric strings and parsed here),
-   * lever.ts (its own `salaryRange.min`/`max`/`currencyCode`, already the
+   * lever.ts (its own `salaryRange.min`/`max`/`currency`, already the
    * same object `mapPayType` reads to derive `payType` -- ticket 6b5cc39),
    * rippling.ts (`payRangeDetails[0]`'s `rangeStart`/`rangeEnd`/`currency` --
    * a field this adapter's own header comment once described as unused;

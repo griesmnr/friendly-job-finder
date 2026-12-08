@@ -505,17 +505,59 @@ describe("RipplingSource — salaryRange mapping", () => {
     });
   });
 
-  it("a posting with three region-tiered payRangeDetails entries maps only the FIRST one, not a merge/average of all three", async () => {
-    // Real Accounting Manager fixture: three tiers, "US Tier 1" first
-    // (rangeStart 108000, rangeEnd 180000), "US Tier 2" and "US Tier 3"
-    // after it.
+  it("a posting with three region-tiered payRangeDetails entries (same currency+frequency) maps to the SPAN across all three, not just the first", async () => {
+    // Real Accounting Manager fixture: three tiers, all currency "USD" and
+    // frequency "YEAR" -- "US Tier 1" (rangeStart 108000, rangeEnd 180000),
+    // "US Tier 2" (rangeStart 97200, rangeEnd 162000), "US Tier 3"
+    // (rangeStart 91800, rangeEnd 153000). The span is the lowest
+    // rangeStart (91800, Tier 3) to the highest rangeEnd (180000, Tier 1) --
+    // not Tier 1 alone, which would overstate pay for most candidates.
     const result = await searchOne("19ae5b34-e7b7-4164-99d4-fc8f84bb37fe");
     expect(result.jobs[0]?.salaryRange).toEqual({
-      min: 108000,
+      min: 91800,
       max: 180000,
       currency: "USD",
       interval: "YEAR",
     });
+  });
+
+  it("entries with differing currency or frequency leave salaryRange undefined, never a span across incompatible units", async () => {
+    const fetchImpl = makeFetch({
+      lists: {
+        rippling: () =>
+          jsonResponse(
+            listFixture.filter(
+              (r: { uuid: string }) => r.uuid === "b16e994c-8511-4210-8d21-d343d5a25641",
+            ),
+          ),
+      },
+      details: {
+        "b16e994c-8511-4210-8d21-d343d5a25641": () =>
+          jsonResponse({
+            ...detailOnsiteWithPayrange,
+            payRangeDetails: [
+              {
+                location: "US",
+                currency: "USD",
+                frequency: "YEAR",
+                rangeStart: 135000,
+                rangeEnd: 210000,
+                isRemote: false,
+              },
+              {
+                location: "CA",
+                currency: "CAD",
+                frequency: "YEAR",
+                rangeStart: 140000,
+                rangeEnd: 220000,
+                isRemote: false,
+              },
+            ],
+          }),
+      },
+    });
+    const result = await makeSource(fetchImpl).search({});
+    expect(result.jobs[0]?.salaryRange).toBeUndefined();
   });
 
   it("a posting with an empty payRangeDetails array leaves salaryRange undefined, never fabricated", async () => {

@@ -206,16 +206,22 @@ import {
 // rangeEnd: 210000, isRemote: false}`). And 1 (Accounting Manager,
 // __fixtures__/rippling-real-response-rippling-detail-accounting-manager.json)
 // has THREE tiered entries for the same posting (`"US Tier 1"`/`"US Tier
-// 2"`/`"US Tier 3"`, each a real, different `rangeStart`/`rangeEnd`) — a
-// region-tiered pay structure, not a mistake in the raw data. `mapSalaryRange`
-// (below) reads only the FIRST entry, the same "first entry is the one that
-// matters" convention usajobs.ts's own `mapSalaryRange` already applies to
-// `PositionRemuneration` — there is no signal on this posting (or on
-// `SearchCriteria`) saying which region a given search is actually for, so
-// picking a single representative tier rather than trying to merge three
-// genuinely different ranges into one is the same honest, no-guess call this
-// project makes elsewhere rather than averaging or unioning numbers that
-// don't actually describe the same offer.
+// 2"`/`"US Tier 3"`, each a real, different `rangeStart`/`rangeEnd`, all
+// sharing `currency: "USD"`/`frequency: "YEAR"`) — a region-tiered pay
+// structure, not a mistake in the raw data. There is no signal on this
+// posting (or on `SearchCriteria`) saying which region a given search is
+// actually for, and (opus review) the posting's locations (Seattle, SF,
+// NYC, Austin, Remote (US)) don't tie to a tier either, so `mapSalaryRange`
+// (below) does not pick a single representative tier (Tier 1, the highest,
+// would overstate pay for most candidates) and does not merge/average the
+// numbers — it returns the SPAN from the lowest `rangeStart` to the highest
+// `rangeEnd` across every entry that shares a currency and frequency
+// (Accounting Manager: $91,800-$180,000), which is real because every
+// tier's actual offer falls inside it. If currency or frequency ever
+// disagree across entries, it returns `undefined` rather than guessing,
+// the same honest, no-guess call this project makes elsewhere rather than
+// averaging or unioning numbers that don't actually describe the same
+// offer.
 // ---------------------------------------------------------------------------
 
 const DEFAULT_BASE_URL = "https://api.rippling.com/platform/api/ats/v1/board";
@@ -1158,14 +1164,54 @@ function mapCommitment(
  * `mapPayType`), that ambiguity is reported honestly as "not stated" rather
  * than resolved by picking whichever label happened to be aggregated first.
  */
+function mapLocationType(locations: string[]): NormalizedJob["locationType"] | undefined {
+  if (locations.length === 0) return undefined;
+
+  const kinds = new Set(
+    locations.map((label): "remote" | "hybrid" | "onsite" => {
+      const lower = label.toLowerCase();
+      if (lower.startsWith("remote")) return "remote";
+      if (lower.startsWith("hybrid")) return "hybrid";
+      return "onsite";
+    }),
+  );
+
+  if (kinds.size !== 1) return undefined;
+  const [only] = kinds;
+  return only;
+}
+
 /**
- * Maps `payRangeDetails[0]`'s real `rangeStart`/`rangeEnd`/`currency` ->
- * `NormalizedJob.salaryRange` -- ticket 6b5cc39. See Finding 5's correction
- * above for why `payRangeDetails` is read at all now (it was previously
- * consulted only to cross-check `payType`, never for its own numbers) and
- * why only the FIRST entry is used when a posting carries several
- * region-tiered ranges (e.g. the real Accounting Manager fixture's `"US Tier
- * 1"`/`"US Tier 2"`/`"US Tier 3"`) rather than merging them.
+ * Maps `payRangeDetails`'s real `rangeStart`/`rangeEnd`/`currency`/
+ * `frequency` -> `NormalizedJob.salaryRange` -- ticket 6b5cc39. See Finding
+ * 5's correction above for why `payRangeDetails` is read at all now (it was
+ * previously consulted only to cross-check `payType`, never for its own
+ * numbers).
+ *
+ * CORRECTION (opus review, ticket 6b5cc39): this originally read only
+ * `payRangeDetails[0]`, on the reasoning that usajobs.ts's own
+ * `mapSalaryRange` does the same for `PositionRemuneration[0]`. That
+ * comparison doesn't hold: a USAJOBS announcement normally carries one pay
+ * range, while the real Accounting Manager fixture's three region-tiered
+ * entries (`"US Tier 1"` $108k-$180k, `"US Tier 2"` $97.2k-$162k, `"US Tier
+ * 3"` $91.8k-$153k, all `currency: "USD"`/`frequency: "YEAR"`) are all
+ * `isRemote: false` while the posting's own locations are Seattle, SF, NYC,
+ * Austin, and Remote (US) -- nothing on the posting ties a tier to a
+ * location, so no tie-break picks out "the" tier, and Tier 1 is also the
+ * HIGHEST tier, so taking it unconditionally overstates pay for most
+ * candidates once a min-salary filter (epic 550f649) reads this field.
+ *
+ * So instead: when every entry shares the same `currency` AND `frequency`,
+ * this returns the SPAN across all of them -- `min` the lowest
+ * `rangeStart`, `max` the highest `rangeEnd` (Accounting Manager:
+ * $91,800-$180,000). That isn't a fabrication, since every tier's real
+ * offer falls inside that span. A single-entry posting trivially reduces to
+ * that entry's own range (no behavior change there). If `currency` or
+ * `frequency` disagree across entries (or there's nothing left to compare,
+ * e.g. every entry's `rangeStart`/`rangeEnd` is non-numeric), this returns
+ * `undefined` rather than guessing which tier "counts" -- same no-guess
+ * discipline `mapLocationType` above applies to a posting whose locations
+ * don't unanimously agree.
  *
  * `frequency` (real values observed: always `"YEAR"` on postings checked
  * during this adapter's development) is carried through unchanged as
@@ -1185,33 +1231,27 @@ function mapCommitment(
 function mapSalaryRange(
   payRangeDetails: RipplingPayRangeDetail[] | undefined,
 ): NormalizedJob["salaryRange"] | undefined {
-  const entry = payRangeDetails?.[0];
-  if (!entry) return undefined;
+  if (!payRangeDetails || payRangeDetails.length === 0) return undefined;
 
-  const { rangeStart, rangeEnd, currency, frequency } = entry;
-  if (typeof rangeStart !== "number" || typeof rangeEnd !== "number") return undefined;
+  const numericEntries = payRangeDetails.filter(
+    (entry): entry is RipplingPayRangeDetail & { rangeStart: number; rangeEnd: number } =>
+      typeof entry?.rangeStart === "number" && typeof entry?.rangeEnd === "number",
+  );
+  if (numericEntries.length === 0) return undefined;
+
+  const { currency, frequency } = numericEntries[0] as RipplingPayRangeDetail;
+  const allSameCurrencyAndFrequency = numericEntries.every(
+    (entry) => entry.currency === currency && entry.frequency === frequency,
+  );
+  if (!allSameCurrencyAndFrequency) return undefined;
+
+  const min = Math.min(...numericEntries.map((entry) => entry.rangeStart));
+  const max = Math.max(...numericEntries.map((entry) => entry.rangeEnd));
 
   return {
-    min: rangeStart,
-    max: rangeEnd,
+    min,
+    max,
     currency: typeof currency === "string" ? currency : undefined,
     interval: typeof frequency === "string" ? frequency : undefined,
   };
-}
-
-function mapLocationType(locations: string[]): NormalizedJob["locationType"] | undefined {
-  if (locations.length === 0) return undefined;
-
-  const kinds = new Set(
-    locations.map((label): "remote" | "hybrid" | "onsite" => {
-      const lower = label.toLowerCase();
-      if (lower.startsWith("remote")) return "remote";
-      if (lower.startsWith("hybrid")) return "hybrid";
-      return "onsite";
-    }),
-  );
-
-  if (kinds.size !== 1) return undefined;
-  const [only] = kinds;
-  return only;
 }
