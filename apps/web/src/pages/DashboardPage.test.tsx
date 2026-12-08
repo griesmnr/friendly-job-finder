@@ -1707,6 +1707,146 @@ describe("DashboardPage", () => {
     });
   });
 
+  describe("initial load sequence guard (ticket 88b54a3)", () => {
+    function statusResponse(overrides: Partial<SearchStatusResponse> = {}): SearchStatusResponse {
+      return { running: false, lastRun: null, ...overrides };
+    }
+
+    it("does not let the slow initial load overwrite fresher data a same-tick completion refetch already applied (opus's 0d3604f-review repro: a newly found application silently disappearing until a manual reload)", async () => {
+      // Reproduces the exact scenario from the ticket: the dashboard mounts
+      // while a search run from elsewhere is already in progress. The
+      // mount-time GET /search/status sees running:true and starts the
+      // poll loop; the poll loop's very first (immediate, no-delay) tick
+      // then sees running:false and fires the completion refetch
+      // (da2262c), which resolves FAST with the post-run data (2
+      // applications, including the one the run just found). The
+      // component's own very first load (loadApplications), kicked off at
+      // mount at the same time as the first GET /search/status, is held
+      // open here so it resolves LAST, with the pre-run (stale, 1
+      // application) snapshot it actually fetched -- without the guard,
+      // applying that now-stale response would silently revert the
+      // fresher, already-applied completion-refetch data.
+      const staleInitialSnapshot: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "existing", company: "Existing Co", role: "Engineer" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      const freshSnapshot: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "existing", company: "Existing Co", role: "Engineer" }),
+          makeApplication({ id: "new-1", company: "Brand New Co", role: "Found By Search" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+      const completedRun: SearchRunSummaryResponse = {
+        id: "run-1",
+        triggeredBy: "scheduled",
+        startedAt: "2026-12-07T10:00:00.000Z",
+        completedAt: "2026-12-07T10:01:00.000Z",
+        newApplicationCount: 1,
+        sources: {},
+        error: null,
+      };
+
+      // Call 1 (mount-time loadSearchStatus): a run is already going.
+      // Call 2 (poll loop's own immediate first tick): the run just
+      // finished -- this is what fires the completion refetch.
+      const statusSequence: SearchStatusResponse[] = [
+        statusResponse({ running: true, lastRun: null }),
+        statusResponse({ running: false, lastRun: completedRun }),
+      ];
+      let statusCallIndex = 0;
+
+      let resolveInitialLoad: (() => void) | undefined;
+      const initialLoadPromise = new Promise<Response>((resolve) => {
+        resolveInitialLoad = () => resolve(jsonResponse(staleInitialSnapshot));
+      });
+
+      let applicationsCallCount = 0;
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/search/status")) {
+          const next = statusSequence[Math.min(statusCallIndex, statusSequence.length - 1)];
+          statusCallIndex += 1;
+          return Promise.resolve(jsonResponse(next));
+        }
+        if (url.includes("/applications")) {
+          applicationsCallCount += 1;
+          // Call 1: the component's very first load (loadApplications) --
+          // held open so it resolves LAST, after the completion refetch
+          // below.
+          if (applicationsCallCount === 1) {
+            return initialLoadPromise;
+          }
+          // Call 2: the completion refetch (da2262c), fired by the poll
+          // loop's first tick -- resolves immediately, with the fresher
+          // post-run data.
+          return Promise.resolve(jsonResponse(freshSnapshot));
+        }
+        return Promise.resolve(new Response(null, { status: 401 }));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+
+      // Let the completion refetch be issued (and, given it resolves
+      // immediately while the initial load stays held open, fully applied)
+      // before the stale initial load is allowed to resolve.
+      await waitFor(() => {
+        expect(applicationsCallCount).toBe(2);
+      });
+
+      // NOW let the slow initial load resolve, with its stale, pre-run
+      // snapshot -- out of order, after the fresher completion-refetch
+      // data already landed.
+      resolveInitialLoad?.();
+
+      // The page must not get stuck on "Loading your dashboard..." just
+      // because the data-apply step is skipped.
+      await waitFor(() => {
+        expect(screen.queryByTestId("dashboard-greeting")).toBeInTheDocument();
+      });
+
+      // The guard must have discarded the stale initial load: the fresher,
+      // post-run data (2 applications, including the newly found one)
+      // must still be what's rendered, not reverted to the pre-run
+      // 1-application snapshot.
+      await waitFor(() => {
+        expect(screen.getByText("Brand New Co")).toBeInTheDocument();
+      });
+      expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      expect(screen.getByText("Existing Co")).toBeInTheDocument();
+    });
+
+    it("applies the initial load normally when nothing else raced it -- the new guard must not suppress the common case", async () => {
+      const applicationsResponse: ListApplicationsResponse = {
+        applications: [makeApplication({ id: "1", company: "Acme Co", role: "Engineer" })],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/search/status")) {
+            return Promise.resolve(jsonResponse(statusResponse()));
+          }
+          if (url.includes("/applications")) {
+            return Promise.resolve(jsonResponse(applicationsResponse));
+          }
+          return Promise.resolve(new Response(null, { status: 401 }));
+        }),
+      );
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByText("Acme Co")).toBeInTheDocument();
+      });
+      expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+    });
+  });
+
   describe("'Apply for me' button (ticket ae8519d)", () => {
     // Same reasoning/shape as the application-preferences-nudge describe's
     // own helper above: GET /application-preferences's `configured` flag
