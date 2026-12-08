@@ -41,6 +41,8 @@
 //   search_runs.user_id         -> users  CASCADE  (..._create-search-runs.ts)
 //   application_preferences.user_id -> users CASCADE (..._create-application-preferences.ts)
 //   voluntary_disclosures.user_id   -> users CASCADE (..._create-voluntary-disclosures.ts)
+//   applybot_jobs.user_id           -> users CASCADE (..._create-applybot-jobs.ts)
+//   applybot_jobs.application_id    -> applications CASCADE (same migration)
 //
 // (magic_link_tokens also cascaded but was dropped by
 // 1796316189146_drop-magic-link-tokens.ts.) Anonymous resume uploads that
@@ -135,6 +137,7 @@ export interface UserDataCounts {
   searchRuns: number;
   applicationPreferences: number;
   voluntaryDisclosures: number;
+  applybotJobs: number;
   sessions: number;
   googleOAuthTokens: number;
 }
@@ -153,6 +156,8 @@ export interface ResetUserResult {
  */
 export const EXPECTED_CASCADE_FOREIGN_KEYS: readonly string[] = [
   "application_preferences.user_id -> users",
+  "applybot_jobs.application_id -> applications",
+  "applybot_jobs.user_id -> users",
   "applications.user_id -> users",
   "google_oauth_tokens.user_id -> users",
   "resumes.user_id -> users",
@@ -172,6 +177,7 @@ const USER_DATA_TABLES = [
   "search_runs",
   "application_preferences",
   "voluntary_disclosures",
+  "applybot_jobs",
   "sessions",
   "google_oauth_tokens",
 ];
@@ -243,6 +249,7 @@ async function lockUserData(client: PoolClient, userId: string): Promise<void> {
     "search_runs",
     "application_preferences",
     "voluntary_disclosures",
+    "applybot_jobs",
     "sessions",
     "google_oauth_tokens",
   ]) {
@@ -259,6 +266,7 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
     search_runs: number;
     application_preferences: number;
     voluntary_disclosures: number;
+    applybot_jobs: number;
     sessions: number;
     google_oauth_tokens: number;
   }>(
@@ -272,6 +280,7 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
        (SELECT count(*) FROM search_runs WHERE user_id = $1)::int AS search_runs,
        (SELECT count(*) FROM application_preferences WHERE user_id = $1)::int AS application_preferences,
        (SELECT count(*) FROM voluntary_disclosures WHERE user_id = $1)::int AS voluntary_disclosures,
+       (SELECT count(*) FROM applybot_jobs WHERE user_id = $1)::int AS applybot_jobs,
        (SELECT count(*) FROM sessions WHERE user_id = $1)::int AS sessions,
        (SELECT count(*) FROM google_oauth_tokens WHERE user_id = $1)::int AS google_oauth_tokens`,
     [userId],
@@ -285,6 +294,7 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
     searchRuns: row.search_runs,
     applicationPreferences: row.application_preferences,
     voluntaryDisclosures: row.voluntary_disclosures,
+    applybotJobs: row.applybot_jobs,
     sessions: row.sessions,
     googleOAuthTokens: row.google_oauth_tokens,
   };
@@ -407,6 +417,7 @@ export function formatResult(result: ResetUserResult): string {
     ["search_runs", counts.searchRuns],
     ["application_preferences", counts.applicationPreferences],
     ["voluntary_disclosures", counts.voluntaryDisclosures],
+    ["applybot_jobs", counts.applybotJobs],
     ["sessions", counts.sessions],
     ["google_oauth_tokens", counts.googleOAuthTokens],
   ] as const;

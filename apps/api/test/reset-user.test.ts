@@ -14,6 +14,7 @@ import {
   resetUser,
 } from "../scripts/reset-user.js";
 import { DEFAULT_APPLICATION_PREFERENCES } from "../src/application-preferences/routes.js";
+import { enqueueApplyJob } from "../src/applybot/jobs.js";
 import { closePool, getPool } from "../src/db/client.js";
 import {
   addStatusEvent,
@@ -65,6 +66,7 @@ const TABLES = [
   "search_runs",
   "application_preferences",
   "voluntary_disclosures",
+  "applybot_jobs",
   "sessions",
   "google_oauth_tokens",
 ] as const;
@@ -134,6 +136,8 @@ async function snapshotUser(userId: string): Promise<Record<string, string[]>> {
       "SELECT to_jsonb(t)::text AS row FROM application_preferences t WHERE user_id = $1 ORDER BY 1",
     voluntary_disclosures:
       "SELECT to_jsonb(t)::text AS row FROM voluntary_disclosures t WHERE user_id = $1 ORDER BY 1",
+    applybot_jobs:
+      "SELECT to_jsonb(t)::text AS row FROM applybot_jobs t WHERE user_id = $1 ORDER BY 1",
     sessions: "SELECT to_jsonb(t)::text AS row FROM sessions t WHERE user_id = $1 ORDER BY 1",
     google_oauth_tokens:
       "SELECT to_jsonb(t)::text AS row FROM google_oauth_tokens t WHERE user_id = $1 ORDER BY 1",
@@ -170,6 +174,8 @@ async function seedUser(email: string, applicationCount: number): Promise<string
     });
     await addStatusEvent({ applicationId: app.id, status: "applied", source: "manual" });
     await addStatusEvent({ applicationId: app.id, status: "interviewing", source: "email" });
+    // One queued ApplyBot job per application (ticket fb67794).
+    expect((await enqueueApplyJob(user.id, app.id)).kind).toBe("enqueued");
   }
   const resumeHash = uniqueHash("resume");
   await createAnonymousResumeUpload({
@@ -307,6 +313,7 @@ describe("reset-user CLI against a disposable database", () => {
     expect(stdout).toMatch(/search_runs\s+2\n/);
     expect(stdout).toMatch(/application_preferences\s+1\n/);
     expect(stdout).toMatch(/voluntary_disclosures\s+1\n/);
+    expect(stdout).toMatch(/applybot_jobs\s+3\n/);
     expect(stdout).toMatch(/sessions\s+2\n/);
     expect(stdout).toMatch(/google_oauth_tokens\s+1\n/);
     expect(stdout).toContain("--confirm");
@@ -339,6 +346,7 @@ describe("reset-user CLI against a disposable database", () => {
     expect(stdout).toMatch(/search_runs\s+2\n/);
     expect(stdout).toMatch(/application_preferences\s+1\n/);
     expect(stdout).toMatch(/voluntary_disclosures\s+1\n/);
+    expect(stdout).toMatch(/applybot_jobs\s+3\n/);
     expect(stdout).toMatch(/sessions\s+2\n/);
     expect(stdout).toMatch(/google_oauth_tokens\s+1/);
 
@@ -426,7 +434,7 @@ describe("resetUser safety checks", () => {
     await seedUser(TARGET, 1);
     const result = await resetUser(pool, TARGET, { confirm: false });
     expect(result.mode).toBe("dry-run");
-    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(9);
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(11);
     // search_runs (ticket 615f83c) is known, so the guard does not refuse
     // with "Unexpected: search_runs.user_id -> users", and its rows are
     // counted.
@@ -438,9 +446,14 @@ describe("resetUser safety checks", () => {
     expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain("voluntary_disclosures.user_id -> users");
     expect(result.counts.applicationPreferences).toBe(1);
     expect(result.counts.voluntaryDisclosures).toBe(1);
+    // And applybot_jobs (ticket fb67794), which references both users and
+    // applications.
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain("applybot_jobs.user_id -> users");
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain("applybot_jobs.application_id -> applications");
+    expect(result.counts.applybotJobs).toBe(1);
   });
 
-  it.each(["search_runs", "application_preferences", "voluntary_disclosures"])(
+  it.each(["search_runs", "application_preferences", "voluntary_disclosures", "applybot_jobs"])(
     "%s.user_id is declared ON DELETE CASCADE in the migrated schema",
     async (table) => {
       const result = await pool.query<{ on_delete: string }>(
