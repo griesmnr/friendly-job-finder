@@ -220,17 +220,23 @@ export default function DashboardPage() {
 
   // Whether this user has permanently dismissed ApplicationPreferencesNudge
   // via its "No thanks" button (ticket df4a5db) -- GET
-  // /application-preferences/nudge-dismissed's `dismissed` flag. Unlike
-  // `applicationPreferencesConfigured` just above, this is a plain boolean
-  // rather than a null/false/true tri-state: the safe "haven't learned
-  // otherwise yet" value here is `false` ("not dismissed," i.e. keep
-  // showing the nudge, exactly today's behavior), not "don't render yet."
-  // A slow or failed fetch therefore just means the nudge shows until this
-  // resolves, which is the existing default this ticket must leave
-  // unchanged for a user who never clicks "No thanks" -- never "hide it by
-  // default while unsure," which is what null-as-false would risk here.
-  const [applicationPreferencesNudgeDismissed, setApplicationPreferencesNudgeDismissed] =
-    useState(false);
+  // /application-preferences/nudge-dismissed's `dismissed` flag. Same
+  // null/false/true tri-state as `applicationPreferencesConfigured` just
+  // above, and for the same reason: the render condition below already
+  // keeps the whole card hidden until `applicationPreferencesConfigured`
+  // resolves to a confirmed `false`, so starting THIS flag at `null` too
+  // (rather than a plain boolean defaulting `false`) costs a never-
+  // dismissed user nothing -- they see no extra render either way, since
+  // `applicationPreferencesConfigured` is still gating everything. What it
+  // fixes is an ALREADY-dismissed user: a plain `false` default meant this
+  // GET resolving after the other two (or failing outright) let the nudge
+  // flash on, or stay on, despite the earlier dismissal (opus review,
+  // df4a5db). `null` means "don't know yet," so the render condition's
+  // `=== false` only shows the card once this has genuinely confirmed
+  // "not dismissed" -- never while still in flight or failed.
+  const [applicationPreferencesNudgeDismissed, setApplicationPreferencesNudgeDismissed] = useState<
+    boolean | null
+  >(null);
 
   // "Run search now" (ticket 8d8d3d1, epic c8d2314's final piece).
   // `lastSearchRun` is always the most recent COMPLETED run's summary
@@ -580,10 +586,11 @@ export default function DashboardPage() {
 
   // Independent of, and in parallel with, every other effect here (ticket
   // df4a5db): a failed or slow GET /application-preferences/nudge-dismissed
-  // must only ever mean "the nudge keeps showing, as if this had never
-  // been added" -- never a page-level error, and never flips the nudge
-  // off by accident (see applicationPreferencesNudgeDismissed's own
-  // comment above for why that state starts `false` rather than null).
+  // must only ever mean "stays null, so the render condition's `=== false`
+  // keeps the nudge from showing until this is confirmed" -- never a
+  // page-level error. See applicationPreferencesNudgeDismissed's own
+  // comment above for why `null` (not a plain `false` default) is what
+  // makes that true.
   useEffect(() => {
     let cancelled = false;
 
@@ -591,8 +598,8 @@ export default function DashboardPage() {
       try {
         const result = await getApplicationPreferencesNudgeDismissed();
         if (cancelled) return;
-        if (result.ok && result.data.dismissed) {
-          setApplicationPreferencesNudgeDismissed(true);
+        if (result.ok) {
+          setApplicationPreferencesNudgeDismissed(result.data.dismissed);
         }
       } catch {
         // Swallow -- see the comment above this function.
@@ -1222,10 +1229,18 @@ export default function DashboardPage() {
           independent of applicationPreferencesConfigured ever becoming
           true. A user who never clicks "No thanks" keeps seeing this every
           time the original condition holds, unchanged.
+
+          `=== false`, not falsy/`!...`: applicationPreferencesNudgeDismissed
+          is null until its own GET resolves, same tri-state discipline as
+          applicationPreferencesConfigured just above and for the same
+          reason -- `!null` is `true`, so a falsy check would show the
+          nudge for an already-dismissed user for as long as that GET is
+          still in flight (a flash on every load) or forever if it fails
+          (opus review, df4a5db).
         */}
         {applications.length > 0 &&
           applicationPreferencesConfigured === false &&
-          !applicationPreferencesNudgeDismissed && (
+          applicationPreferencesNudgeDismissed === false && (
             <ApplicationPreferencesNudge onDismiss={handleDismissApplicationPreferencesNudge} />
           )}
 

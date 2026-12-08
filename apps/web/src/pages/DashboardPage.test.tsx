@@ -1007,6 +1007,16 @@ describe("DashboardPage", () => {
     ): ReturnType<typeof vi.fn> {
       const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
         const url = typeof input === "string" ? input : input.toString();
+        // Checked before the generic "/application-preferences" match just
+        // below, which it would otherwise also satisfy: every test using
+        // this helper is about `configured`, not about dismissal, so this
+        // always answers "never dismissed" (ticket df4a5db) -- otherwise
+        // GET /application-preferences/nudge-dismissed would fall through
+        // to `{ configured }`, which has no `dismissed` key, and the
+        // nudge's `=== false` render check would never resolve true.
+        if (url.includes("/application-preferences/nudge-dismissed")) {
+          return Promise.resolve(jsonResponse({ dismissed: false }));
+        }
         if (url.includes("/application-preferences")) {
           return Promise.resolve(jsonResponse({ configured }));
         }
@@ -1319,6 +1329,51 @@ describe("DashboardPage", () => {
         // Flush the independent GET /application-preferences/nudge-dismissed
         // effect so its result has definitely been applied before asserting
         // the nudge never appears -- not just that it hasn't appeared yet.
+        await act(async () => {});
+        expect(screen.queryByTestId("application-preferences-nudge")).not.toBeInTheDocument();
+      });
+
+      it("never flashes on for an already-dismissed user while GET /application-preferences/nudge-dismissed is still resolving -- regression guard for the === false check (not a falsy check), opus review", async () => {
+        // Deliberately holds back ONLY the nudge-dismissed GET, not all
+        // three parallel fetches together (the earlier "does not reappear
+        // on a later dashboard load" test resolves everything at once,
+        // which cannot catch a flash caused by THIS ONE fetch resolving
+        // later than the other two -- exactly the bug the review found).
+        const body: ListApplicationsResponse = {
+          applications: [makeApplication({})],
+          pagination: { limit: 20, offset: 0, total: 1 },
+        };
+        let resolveDismissed: ((response: Response) => void) | undefined;
+        const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/application-preferences/nudge-dismissed")) {
+            return new Promise<Response>((resolve) => {
+              resolveDismissed = resolve;
+            });
+          }
+          if (url.includes("/application-preferences")) {
+            return Promise.resolve(jsonResponse({ configured: false }));
+          }
+          return Promise.resolve(jsonResponse(body));
+        });
+        vi.stubGlobal("fetch", fetchMock);
+
+        render(<DashboardPage />);
+
+        // The applications list and GET /application-preferences (configured:
+        // false) have both resolved by now -- only nudge-dismissed is still
+        // pending. If the render condition used a falsy check instead of
+        // `=== false`, this is exactly when the nudge would wrongly appear
+        // for a user who had already dismissed it.
+        await waitFor(() => {
+          expect(screen.getByTestId("application-list")).toBeInTheDocument();
+        });
+        await act(async () => {});
+        expect(screen.queryByTestId("application-preferences-nudge")).not.toBeInTheDocument();
+
+        // Resolving it as "already dismissed" must not make it appear
+        // either -- it must never have shown, not even for one tick.
+        resolveDismissed?.(jsonResponse({ dismissed: true }));
         await act(async () => {});
         expect(screen.queryByTestId("application-preferences-nudge")).not.toBeInTheDocument();
       });
