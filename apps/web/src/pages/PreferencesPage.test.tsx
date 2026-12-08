@@ -1,7 +1,10 @@
 import type { SearchPreferencesResponse } from "@friendly-job-finder/shared";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import PreferencesPage, { SUGGESTION_RETRY_DELAYS_MS } from "./PreferencesPage.tsx";
+import PreferencesPage, {
+  FIRST_SEARCH_PREFS_SAVE_FLAG,
+  SUGGESTION_RETRY_DELAYS_MS,
+} from "./PreferencesPage.tsx";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -78,6 +81,10 @@ describe("PreferencesPage", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     window.history.pushState({}, "", "/");
+    // Tests in this file share one jsdom window (vitest's "jsdom"
+    // environment resets per FILE, not per `it`) -- clear this one key so
+    // a flag set by one test's save flow can't leak into the next.
+    window.sessionStorage.removeItem(FIRST_SEARCH_PREFS_SAVE_FLAG);
   });
 
   it("redirects to the splash page instead of rendering the form when signed out", async () => {
@@ -536,6 +543,99 @@ describe("PreferencesPage", () => {
       });
       expect(window.location.pathname).toBe("/dashboard");
 
+      replaceSpy.mockRestore();
+    });
+  });
+
+  describe("first-save highlight flag for DashboardPage (ticket 772ab97)", () => {
+    it("sets the sessionStorage flag on a genuinely first-ever save (configured was false)", async () => {
+      stubApi({ preferences: EMPTY_PREFERENCES });
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+      expect(window.sessionStorage.getItem(FIRST_SEARCH_PREFS_SAVE_FLAG)).toBeNull();
+
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(EMPTY_PREFERENCES)));
+      fireEvent.click(screen.getByTestId("save-preferences-button"));
+
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/dashboard");
+      });
+      expect(window.sessionStorage.getItem(FIRST_SEARCH_PREFS_SAVE_FLAG)).toBe("1");
+    });
+
+    it("does NOT set the flag when the user had already saved preferences before (configured was true)", async () => {
+      const saved: SearchPreferencesResponse = {
+        titleInclude: ["Staff Engineer"],
+        nearLocations: [],
+        remoteOk: false,
+        dataSources: [],
+        configured: true,
+      };
+      stubApi({ preferences: saved });
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(saved)));
+      fireEvent.click(screen.getByTestId("save-preferences-button"));
+
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/dashboard");
+      });
+      expect(window.sessionStorage.getItem(FIRST_SEARCH_PREFS_SAVE_FLAG)).toBeNull();
+    });
+
+    it("does not re-set the flag on a SECOND save in the same visit, even if DashboardPage hasn't consumed it yet", async () => {
+      stubApi({ preferences: EMPTY_PREFERENCES });
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(EMPTY_PREFERENCES)));
+      fireEvent.click(screen.getByTestId("save-preferences-button"));
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/dashboard");
+      });
+      expect(window.sessionStorage.getItem(FIRST_SEARCH_PREFS_SAVE_FLAG)).toBe("1");
+
+      // Simulate the flag NOT having been consumed yet (e.g. DashboardPage
+      // hasn't mounted/read it this tick) -- it must still not be set
+      // again by a second save in the same visit, because `configured`
+      // flips to true locally after the first successful save.
+      const titleInput = screen.getByTestId("title-chip-input");
+      fireEvent.change(titleInput, { target: { value: "Staff Engineer" } });
+      fireEvent.keyDown(titleInput, { key: "Enter" });
+
+      window.sessionStorage.setItem(FIRST_SEARCH_PREFS_SAVE_FLAG, "sentinel-from-first-save");
+      const replaceSpy = vi.spyOn(window.history, "replaceState");
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(
+          jsonResponse({
+            titleInclude: ["Staff Engineer"],
+            nearLocations: [],
+            remoteOk: false,
+            dataSources: [],
+          }),
+        ),
+      );
+      fireEvent.click(screen.getByTestId("save-preferences-button"));
+
+      await waitFor(() => {
+        expect(replaceSpy).toHaveBeenCalled();
+      });
+      // Untouched by the second save -- still the sentinel this test set,
+      // not freshly overwritten with "1".
+      expect(window.sessionStorage.getItem(FIRST_SEARCH_PREFS_SAVE_FLAG)).toBe(
+        "sentinel-from-first-save",
+      );
       replaceSpy.mockRestore();
     });
   });

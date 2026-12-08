@@ -11,6 +11,7 @@ import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { STATUS_ROW_ACCENT_CLASS } from "@/components/dashboard/statusVisuals";
+import { FIRST_SEARCH_PREFS_SAVE_FLAG } from "@/pages/PreferencesPage";
 import DashboardPage, { SEARCH_STATUS_POLL_DELAYS_MS } from "./DashboardPage.tsx";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -45,6 +46,10 @@ describe("DashboardPage", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     window.history.pushState({}, "", "/");
+    // Tests in this file share one jsdom window (vitest's "jsdom"
+    // environment resets per FILE, not per `it`) -- clear this one key so
+    // a flag set by one test can't leak into the next.
+    window.sessionStorage.removeItem(FIRST_SEARCH_PREFS_SAVE_FLAG);
   });
 
   it("redirects to the splash page instead of rendering dashboard content when signed out", async () => {
@@ -294,6 +299,100 @@ describe("DashboardPage", () => {
         expect(screen.getByTestId("run-search-now-button")).toBeInTheDocument();
       });
       expect(screen.getByTestId("run-search-now-button")).not.toBeDisabled();
+    });
+  });
+
+  describe("'Run search now' prominence + one-time highlight (ticket 772ab97)", () => {
+    const EMPTY_APPLICATIONS: ListApplicationsResponse = {
+      applications: [],
+      pagination: { limit: 20, offset: 0, total: 0 },
+    };
+
+    function mockFetchConfiguredTrue() {
+      return vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+          return Promise.resolve(
+            jsonResponse({
+              configured: true,
+              titleInclude: [],
+              nearLocations: [],
+              remoteOk: false,
+              dataSources: [],
+            }),
+          );
+        }
+        return Promise.resolve(jsonResponse(EMPTY_APPLICATIONS));
+      });
+    }
+
+    it("is the modestly-prominent `default` button style at rest, not the old `outline` treatment", async () => {
+      vi.stubGlobal("fetch", mockFetchConfiguredTrue());
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("run-search-now-button")).toBeInTheDocument();
+      });
+      const button = screen.getByTestId("run-search-now-button");
+      // button.tsx's `default` variant is "bg-primary ..."; `outline` is
+      // "border border-border bg-background ...". Asserting the former is
+      // present (and the latter's bg is not) is enough to pin the variant
+      // without over-specifying every class on a "don't perfect this"
+      // ticket.
+      expect(button).toHaveClass("bg-primary");
+      expect(button).not.toHaveClass("bg-background");
+    });
+
+    it("shows the one-time highlight and consumes the flag when landing right after a first-ever preferences save", async () => {
+      window.sessionStorage.setItem(FIRST_SEARCH_PREFS_SAVE_FLAG, "1");
+      vi.stubGlobal("fetch", mockFetchConfiguredTrue());
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("run-search-now-button")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("run-search-now-button")).toHaveAttribute(
+        "data-highlighted",
+        "true",
+      );
+      // Read-and-cleared: gone immediately, so nothing later in this visit
+      // (or a refresh of this same URL) can replay it.
+      expect(window.sessionStorage.getItem(FIRST_SEARCH_PREFS_SAVE_FLAG)).toBeNull();
+    });
+
+    it("shows no highlight on an ordinary visit where the first-save flag was never set", async () => {
+      vi.stubGlobal("fetch", mockFetchConfiguredTrue());
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("run-search-now-button")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("run-search-now-button")).not.toHaveAttribute("data-highlighted");
+    });
+
+    it("shows no highlight replay on a SECOND dashboard visit after the flag was already consumed once", async () => {
+      window.sessionStorage.setItem(FIRST_SEARCH_PREFS_SAVE_FLAG, "1");
+      vi.stubGlobal("fetch", mockFetchConfiguredTrue());
+
+      const { unmount } = render(<DashboardPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("run-search-now-button")).toHaveAttribute(
+          "data-highlighted",
+          "true",
+        );
+      });
+      unmount();
+
+      // A second mount -- e.g. the user navigates away and back -- with
+      // the flag already gone from the first mount's read-and-clear.
+      render(<DashboardPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("run-search-now-button")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("run-search-now-button")).not.toHaveAttribute("data-highlighted");
     });
   });
 
