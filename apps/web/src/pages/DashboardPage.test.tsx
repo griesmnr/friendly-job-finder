@@ -1644,9 +1644,8 @@ describe("DashboardPage", () => {
       expect(screen.getByTestId("apply-for-me-button")).toBeDisabled();
     });
 
-    it("auto-clears the 'coming soon' toast after its timeout, and cleans up the row's timer on unmount without a React state-update warning", async () => {
+    it("auto-clears the 'coming soon' toast after its timeout, and clears the row's pending toast timer on unmount", async () => {
       vi.useFakeTimers({ shouldAdvanceTime: true });
-      const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
       try {
         const body: ListApplicationsResponse = {
           applications: [
@@ -1679,24 +1678,22 @@ describe("DashboardPage", () => {
         });
         expect(screen.queryByTestId("apply-for-me-toast")).not.toBeInTheDocument();
 
-        // Click again, then unmount while that second timer is still
-        // pending. If the row's cleanup effect didn't clear it, the
-        // timer would later fire setShowApplyForMeToast on an unmounted
-        // component and React would log a state-update warning.
+        // Click again so a toast timer is pending, then unmount. The row's
+        // cleanup effect must clearTimeout that pending timer, so unmounting
+        // removes exactly one fake timer. (React 18 no longer warns about
+        // late state updates, so a console-error check cannot detect a
+        // missing clearTimeout.) Compare counts rather than expecting 0,
+        // since unrelated fake timers may still be pending in this render.
         fireEvent.click(screen.getByTestId("apply-for-me-button"));
         await waitFor(() => {
           expect(screen.getByTestId("apply-for-me-toast")).toBeInTheDocument();
         });
+        const timersBeforeUnmount = vi.getTimerCount();
 
         unmount();
 
-        await act(async () => {
-          await vi.advanceTimersByTimeAsync(4000);
-        });
-
-        expect(consoleErrorSpy).not.toHaveBeenCalled();
+        expect(vi.getTimerCount()).toBe(timersBeforeUnmount - 1);
       } finally {
-        consoleErrorSpy.mockRestore();
         vi.useRealTimers();
       }
     });
