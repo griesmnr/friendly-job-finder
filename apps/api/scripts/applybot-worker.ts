@@ -14,13 +14,13 @@
 import path from "node:path";
 import { createApplyBotWorker } from "../src/applybot/worker.js";
 import { closePool } from "../src/db/client.js";
-import { API_ROOT, loadDotenvIntoProcessEnv } from "./applybot-env.js";
+import { API_ROOT, loadDotenvIntoProcessEnv, parseConcurrency } from "./applybot-env.js";
 
 loadDotenvIntoProcessEnv();
 
 const screenshotDir =
   process.env.APPLYBOT_SCREENSHOT_DIR ?? path.join(API_ROOT, "var", "applybot-screenshots");
-const concurrency = Number(process.env.APPLYBOT_CONCURRENCY ?? 2);
+const concurrency = parseConcurrency(process.env.APPLYBOT_CONCURRENCY);
 
 const log = (level: string) => (obj: object, msg: string) =>
   console.log(JSON.stringify({ time: new Date().toISOString(), level, msg, ...obj }));

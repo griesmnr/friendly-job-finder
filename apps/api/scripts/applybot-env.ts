@@ -19,3 +19,18 @@ export function loadDotenvIntoProcessEnv(): void {
   const { env } = mergeDotenvOverAmbient(readFileSync(envPath, "utf8"), process.env);
   Object.assign(process.env, env);
 }
+
+export const DEFAULT_APPLYBOT_CONCURRENCY = 2;
+
+// APPLYBOT_CONCURRENCY must be a positive integer. Anything else (unset,
+// empty, non-numeric, 0, negative, fractional) falls back to the default:
+// a bare Number() would turn "abc" into NaN (unbounded -- `size >= NaN` is
+// never true) and "0" into a loop that never claims a job.
+export function parseConcurrency(raw: string | undefined): number {
+  const trimmed = raw?.trim() ?? "";
+  if (!/^[0-9]+$/.test(trimmed)) {
+    return DEFAULT_APPLYBOT_CONCURRENCY;
+  }
+  const n = Number(trimmed);
+  return Number.isSafeInteger(n) && n >= 1 ? n : DEFAULT_APPLYBOT_CONCURRENCY;
+}

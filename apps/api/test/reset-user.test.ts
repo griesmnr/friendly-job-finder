@@ -879,5 +879,8 @@ describe("reset-user CLI invoked by any spelling tsx runs as this script", () =>
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+    // Ten CLI subprocesses (five spellings x dry run + --confirm) each
+    // booting tsx; 2.5-3.3s in isolation, over vitest's 5s default under
+    // concurrent-agent load (see ticket 379e4da).
+  }, 20000);
 });

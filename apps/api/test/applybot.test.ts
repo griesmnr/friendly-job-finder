@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { type Browser, type Cookie, chromium } from "playwright";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { DEFAULT_APPLYBOT_CONCURRENCY, parseConcurrency } from "../scripts/applybot-env.js";
 import { assertNavigableUrl, screenshotPathFor } from "../src/applybot/browser-job.js";
 import {
   type ApplyJob,
@@ -106,6 +107,34 @@ async function waitForFinished(jobId: string, timeoutMs = 30_000): Promise<Apply
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
 }
+
+describe("APPLYBOT_CONCURRENCY parsing", () => {
+  it("accepts a positive integer", () => {
+    expect(parseConcurrency("1")).toBe(1);
+    expect(parseConcurrency("4")).toBe(4);
+    expect(parseConcurrency(" 8 ")).toBe(8);
+  });
+
+  it("falls back to the default for anything that is not a positive integer", () => {
+    expect(DEFAULT_APPLYBOT_CONCURRENCY).toBe(2);
+    for (const raw of [
+      undefined,
+      "",
+      "  ",
+      "abc",
+      "0",
+      "-1",
+      "1.5",
+      "2e1",
+      "0x4",
+      "Infinity",
+      "NaN",
+      "99999999999999999999",
+    ]) {
+      expect(parseConcurrency(raw), JSON.stringify(raw)).toBe(DEFAULT_APPLYBOT_CONCURRENCY);
+    }
+  });
+});
 
 describe("Playwright install", () => {
   it("the Dockerfile's PLAYWRIGHT_VERSION matches the playwright version apps/api pins and installs", () => {
