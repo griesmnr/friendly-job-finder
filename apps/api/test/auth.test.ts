@@ -1310,6 +1310,7 @@ describe("GET /auth/google/callback", () => {
         titleInclude: ["Staff Engineer"],
         nearLocations: [],
         remoteOk: true,
+        expandNearbyCities: false,
         dataSources: [],
       });
 
@@ -1872,6 +1873,7 @@ describe("GET /auth/session's hasResume and preferencesConfigured (ticket b2c6b8
       titleInclude: [],
       nearLocations: [],
       remoteOk: false,
+      expandNearbyCities: false,
       dataSources: [],
     });
 

@@ -112,6 +112,7 @@ async function userWithPreferences(
     titleInclude: string[];
     nearLocations: string[];
     remoteOk: boolean;
+    expandNearbyCities: boolean;
     dataSources: DataSourceId[];
   }> = {},
   email = "searcher@example.com",
@@ -122,6 +123,7 @@ async function userWithPreferences(
     titleInclude: ["Software Engineer"],
     nearLocations: [],
     remoteOk: false,
+    expandNearbyCities: false,
     dataSources: ["greenhouse", "lever"],
     ...preferences,
   });

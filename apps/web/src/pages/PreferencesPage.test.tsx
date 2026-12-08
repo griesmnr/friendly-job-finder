@@ -25,6 +25,8 @@ const EMPTY_PREFERENCES: SearchPreferencesResponse = {
   titleInclude: [],
   nearLocations: [],
   remoteOk: false,
+  expandNearbyCities: false,
+  nearbyCityWarnings: [],
   dataSources: [],
   configured: false,
 };
@@ -38,6 +40,8 @@ const CLEARED_AND_SAVED_PREFERENCES: SearchPreferencesResponse = {
   titleInclude: [],
   nearLocations: [],
   remoteOk: false,
+  expandNearbyCities: false,
+  nearbyCityWarnings: [],
   dataSources: [],
   configured: true,
 };
@@ -180,6 +184,8 @@ describe("PreferencesPage", () => {
       titleInclude: ["Staff Engineer"],
       nearLocations: ["Seattle, WA"],
       remoteOk: true,
+      expandNearbyCities: false,
+      nearbyCityWarnings: [],
       dataSources: ["greenhouse", "lever"],
       configured: true,
     };
@@ -476,6 +482,8 @@ describe("PreferencesPage", () => {
         titleInclude: ["Staff Engineer"],
         nearLocations: [],
         remoteOk: false,
+        expandNearbyCities: false,
+        nearbyCityWarnings: [],
         dataSources: [],
         configured: true,
       };
@@ -847,6 +855,8 @@ describe("PreferencesPage", () => {
         titleInclude: ["Staff Engineer"],
         nearLocations: [],
         remoteOk: false,
+        expandNearbyCities: false,
+        nearbyCityWarnings: [],
         dataSources: [],
         configured: true,
       };

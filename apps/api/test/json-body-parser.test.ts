@@ -221,7 +221,12 @@ describe("byte order marks match Fastify's default JSON parser", () => {
       cookies: { [SESSION_COOKIE_NAME]: token },
     });
     expect(get.statusCode).toBe(200);
-    expect(get.json()).toEqual({ ...prefs, configured: true });
+    expect(get.json()).toEqual({
+      ...prefs,
+      configured: true,
+      expandNearbyCities: false,
+      nearbyCityWarnings: [],
+    });
   });
 });
 
@@ -338,7 +343,12 @@ describe("well-formed multi-byte UTF-8 survives a real save-then-read round trip
         cookies: { [SESSION_COOKIE_NAME]: token },
       });
       expect(get.statusCode).toBe(200);
-      expect(get.json()).toEqual({ ...MULTIBYTE, configured: true });
+      expect(get.json()).toEqual({
+        ...MULTIBYTE,
+        configured: true,
+        expandNearbyCities: false,
+        nearbyCityWarnings: [],
+      });
       expect(get.body).not.toContain("�");
     });
   }

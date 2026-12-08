@@ -915,6 +915,29 @@ function wordTokensWithOffsets(text: string): { word: string; start: number; end
  * A phrase can name more than one city ("Seattle or Bellevue"), which is
  * unusual but not wrong -- every resolved name's coordinates are returned,
  * not just the first.
+ *
+ * COVERAGE CHECK, SEPARATE FROM THE SCAN ABOVE (fix for ticket 9cdd004
+ * review round 2): the token scan above only ever reports a KNOWN dataset
+ * name that failed to resolve (ambiguous, wrong region). It has no way to
+ * notice text that never matched any dataset name at all, because it just
+ * steps past an unmatched word (`i += 1`) without recording anything --
+ * fine for a phrase that is ENTIRELY unrecognized text (the zero-matchers
+ * case `compileNearbyCityMatchers` already warns about), but silent for a
+ * MULTI-CITY phrase where at least one OTHER part resolved: "Seattle;
+ * Olympai" (a typo) scanned "Seattle" fine, then stepped past "Olympai"
+ * one word at a time finding nothing, and reported nothing -- the exact
+ * "Olympia" bug (the one that motivated this whole distance-based
+ * rewrite) recurring in multi-city form, because `unresolvedMessages`
+ * above only grows for a name the dataset KNOWS is ambiguous or
+ * region-mismatched, never for text the dataset has simply never heard
+ * of.
+ *
+ * `splitPhraseIntoSegments`/`segmentNamesAnyKnownCity` below close this:
+ * every list-separated segment of the phrase is checked for containing
+ * ANY recognized dataset name anywhere in it (ambiguous or not -- that
+ * distinction is exactly what the scan above already handles); a segment
+ * with NONE gets its own unresolved message, in addition to whatever the
+ * scan above already found.
  */
 type CityCoordinateCandidate = {
   state: string;
@@ -922,6 +945,74 @@ type CityCoordinateCandidate = {
   lon: number;
   alandSqMi: number;
 };
+
+/**
+ * Splits `phrase` into location-list segments on the separators that
+ * unambiguously join DIFFERENT city mentions -- `;`, `/`, and the
+ * connector words " or "/" and " (whole-word, case-insensitive) -- plus a
+ * comma, but ONLY at a comma where what immediately follows is NOT a
+ * region mention for the city just before it. That last condition is what
+ * keeps "Seattle, WA" one segment (the comma attaches a region to
+ * Seattle) while still splitting "Seattle, Portland" into two (no region
+ * follows that comma, so it is a plain list separator) -- reusing
+ * `regionAfter` at the comma's own position rather than re-deriving a
+ * second, possibly-drifting notion of "is this a region" (see that
+ * function's doc comment for the one rule this file applies everywhere
+ * else a region is read).
+ *
+ * Exists only to feed the coverage check in `resolveCallerCities`'s own
+ * doc comment above -- not a general-purpose location parser, and not
+ * used by the main token scan, which still runs over the whole,
+ * unsegmented phrase (a dataset name can legitimately span what looks
+ * like a separator-free run across segment boundaries only in the sense
+ * that each segment is itself scanned for names independently here; no
+ * real dataset name contains `;`/`/`/" or "/" and " internally).
+ */
+function splitPhraseIntoSegments(phrase: string): string[] {
+  const separator = /;|\/|\bor\b|\band\b|,/gi;
+  const segments: string[] = [];
+  let start = 0;
+  let match: RegExpExecArray | null;
+  // biome-ignore lint/suspicious/noAssignInExpressions: a `for` loop here would need the same assignment in its condition anyway.
+  while ((match = separator.exec(phrase)) !== null) {
+    if (match[0] === ",") {
+      // A comma immediately followed by a region mention attaches that
+      // region to the city before it ("Seattle, WA") -- not a separator
+      // between two different mentions, so this comma stays inside the
+      // current segment.
+      if (regionAfter(phrase, match.index) !== undefined) continue;
+    }
+    segments.push(phrase.slice(start, match.index));
+    start = match.index + match[0].length;
+  }
+  segments.push(phrase.slice(start));
+  return segments;
+}
+
+/**
+ * Does `segment` contain ANY dataset city name anywhere in it, ambiguous
+ * or not, resolved or not? Presence only -- the same longest-match n-gram
+ * scan `resolveCallerCities` runs over the whole phrase, but asking only
+ * "is there a name here at all", never region/ambiguity resolution (the
+ * main scan already owns that). Used by `resolveCallerCities`'s coverage
+ * check to tell "a real but ambiguous/wrong-region city" (already
+ * reported by the main scan) apart from "no recognizable city at all" (a
+ * typo or free text, reported here instead).
+ */
+function segmentNamesAnyKnownCity(segment: string): boolean {
+  const tokens = wordTokensWithOffsets(segment);
+  for (let i = 0; i < tokens.length; i++) {
+    const maxLen = Math.min(MAX_CITY_NAME_WORDS, tokens.length - i);
+    for (let len = maxLen; len >= 1; len--) {
+      const name = tokens
+        .slice(i, i + len)
+        .map((t) => t.word)
+        .join(" ");
+      if (CITY_COORDINATES_BY_NAME.has(name)) return true;
+    }
+  }
+  return false;
+}
 
 function resolveCallerCities(phrase: string): {
   resolved: Map<string, CityCoordinateCandidate[]>;
@@ -991,6 +1082,21 @@ function resolveCallerCities(phrase: string): {
     i += matchedLen;
   }
 
+  // Coverage check (fix for ticket 9cdd004 review round 2): the scan above
+  // only ever reports a KNOWN name that failed to resolve. A segment with
+  // NO recognizable city name at all -- a typo, free text -- otherwise
+  // vanishes the moment some OTHER segment in the same phrase resolves.
+  // See this function's own doc comment, "COVERAGE CHECK, SEPARATE FROM
+  // THE SCAN ABOVE", for the full case ("Seattle; Olympai").
+  for (const segment of splitPhraseIntoSegments(phrase)) {
+    const trimmedSegment = segment.trim();
+    if (trimmedSegment.length === 0) continue;
+    if (segmentNamesAnyKnownCity(trimmedSegment)) continue;
+    unresolvedMessages.push(
+      `no coordinate data for "${trimmedSegment}" in the bundled dataset -- "include nearby cities" has no effect for this location`,
+    );
+  }
+
   return { resolved, unresolvedMessages };
 }
 
@@ -1021,19 +1127,42 @@ function unresolvedReasonMessages(phrase: string, unresolvedMessages: string[]):
  *
  * In the reference app the filter called this once per `nearLocations`
  * phrase, the API returned the result, and the search form rendered it next
- * to the checkbox. Here, surfacing it is left to the later children of epic
- * d62da24 (wiring: 9cdd004; preferences UI). `[]` for a phrase that resolved (nothing to
- * report) or that named no city at all AND is blank -- a non-blank phrase
- * that names no recognizable city ("Remote", "EMEA", a typo) still reports,
- * same as `compileNearbyCityMatchers`'s own console.warn and for the same
- * reason: this function cannot tell "unsupported real city" apart from "not
- * a city" either, and over-reporting a harmless case costs far less than
- * silently swallowing a real one again.
+ * to the checkbox. Here, surfacing it is wired through GET/PUT /preferences
+ * (ticket 9cdd004; apps/api/src/preferences/routes.ts's `nearbyCityWarnings`)
+ * -- the preferences UI that renders it next to the checkbox is a later
+ * child of epic d62da24. `[]` for a phrase that resolved EVERY city it named
+ * (nothing to report) or that is blank -- a non-blank phrase that names no
+ * recognizable city at all ("Remote", "EMEA", a typo) still reports, same as
+ * `compileNearbyCityMatchers`'s own console.warn and for the same reason:
+ * this function cannot tell "unsupported real city" apart from "not a city"
+ * either, and over-reporting a harmless case costs far less than silently
+ * swallowing a real one again.
+ *
+ * PER-SEGMENT, NOT WHOLE-PHRASE (fix for ticket 9cdd004, comment #1, flagged
+ * in 2a1594a's review): a phrase can name MORE than one city
+ * (`resolveCallerCities`'s own doc comment -- "Seattle or Bellevue" is a
+ * real, supported shape), and `resolveCallerCities` already collects a
+ * separate `unresolvedMessages` entry for every segment that failed to
+ * resolve, independently of whether some OTHER segment in the same phrase
+ * resolved fine. The bug this fixes: an earlier version of this function
+ * returned `[]` whenever `resolved.size > 0`, which threw those
+ * per-segment messages away the moment ANY part of the phrase resolved --
+ * so "Seattle; Boston" (a real multi-city phrase shape, see this file's
+ * header) expanded "Seattle" fine and silently dropped the ambiguous
+ * "Boston" with no warning at all, the exact "NEVER SILENT" violation
+ * (epic d62da24) this whole module exists to avoid. Returning
+ * `unresolvedMessages` whenever it is non-empty -- regardless of whether
+ * `resolved` is ALSO non-empty -- means a phrase that is PARTLY resolved
+ * still reports the part that is not. Only a phrase that resolves
+ * completely clean (`unresolvedMessages` empty) and names at least one city
+ * (`resolved` non-empty) returns `[]`; a phrase resolving nothing at all
+ * still gets the generic "no coordinate data" message via
+ * `unresolvedReasonMessages`, exactly as before.
  */
 export function nearbyCityExpansionWarnings(phrase: string): string[] {
   if (phrase.trim().length === 0) return [];
   const { resolved, unresolvedMessages } = resolveCallerCities(phrase);
-  if (resolved.size > 0) return [];
+  if (resolved.size > 0 && unresolvedMessages.length === 0) return [];
   return unresolvedReasonMessages(phrase, unresolvedMessages);
 }
 
@@ -1070,6 +1199,20 @@ export function nearbyCityExpansionWarnings(phrase: string): string[] {
  * than the cost of silently swallowing the former again. A blank phrase
  * ("", "  ") produces neither a matcher nor a warning: it names no attempt
  * at a location, same as today.
+ *
+ * PER-SEGMENT, NOT WHOLE-PHRASE (fix for ticket 9cdd004, comment #1): the
+ * warning condition used to be `matchers.length === 0`, i.e. "the WHOLE
+ * phrase resolved to nothing" -- which missed a phrase that names more than
+ * one city where only SOME of them resolve ("Seattle; Boston": matchers is
+ * non-empty because Seattle resolved, so the old condition never fired, and
+ * the ambiguous "Boston" half was dropped with no warning at all). The
+ * condition now ALSO fires whenever `unresolvedMessages` is non-empty,
+ * which `resolveCallerCities` populates per-segment regardless of whether
+ * some other segment in the same phrase resolved -- see
+ * `nearbyCityExpansionWarnings`'s doc comment for the full case. The
+ * original `matchers.length === 0` arm stays, unchanged, for a phrase that
+ * names no recognizable city at all ("Remote", "EMEA"), where
+ * `unresolvedMessages` is empty too and only the generic message applies.
  */
 export function compileNearbyCityMatchers(phrase: string): ((location: string) => boolean)[] {
   const { resolved, unresolvedMessages } = resolveCallerCities(phrase);
@@ -1094,7 +1237,7 @@ export function compileNearbyCityMatchers(phrase: string): ((location: string) =
     return (location: string) => cityIsInRegions(name, location, regions, "posting");
   });
 
-  if (matchers.length === 0 && phrase.trim().length > 0) {
+  if (phrase.trim().length > 0 && (matchers.length === 0 || unresolvedMessages.length > 0)) {
     for (const message of unresolvedReasonMessages(phrase, unresolvedMessages)) {
       console.warn(`[nearbyCities] "include nearby cities" could not expand: ${message}`);
     }

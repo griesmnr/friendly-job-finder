@@ -124,6 +124,7 @@ interface SearchPreferencesRow {
   title_include: string[];
   near_locations: string[];
   remote_ok: boolean;
+  expand_nearby_cities: boolean;
   data_sources: string[];
   created_at: Date;
   updated_at: Date;
@@ -199,6 +200,7 @@ function mapSearchPreferencesRow(row: SearchPreferencesRow): SearchPreferences {
     titleInclude: row.title_include,
     nearLocations: row.near_locations,
     remoteOk: row.remote_ok,
+    expandNearbyCities: row.expand_nearby_cities,
     dataSources: row.data_sources,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -1017,6 +1019,7 @@ export interface UpsertSearchPreferencesInput {
   titleInclude: string[];
   nearLocations: string[];
   remoteOk: boolean;
+  expandNearbyCities: boolean;
   dataSources: string[];
 }
 
@@ -1037,16 +1040,24 @@ export async function upsertSearchPreferences(
   input: UpsertSearchPreferencesInput,
 ): Promise<SearchPreferences> {
   const result = await getPool().query<SearchPreferencesRow>(
-    `INSERT INTO search_preferences (user_id, title_include, near_locations, remote_ok, data_sources)
-     VALUES ($1, $2, $3, $4, $5)
+    `INSERT INTO search_preferences (user_id, title_include, near_locations, remote_ok, expand_nearby_cities, data_sources)
+     VALUES ($1, $2, $3, $4, $5, $6)
      ON CONFLICT (user_id) DO UPDATE SET
        title_include = EXCLUDED.title_include,
        near_locations = EXCLUDED.near_locations,
        remote_ok = EXCLUDED.remote_ok,
+       expand_nearby_cities = EXCLUDED.expand_nearby_cities,
        data_sources = EXCLUDED.data_sources,
        updated_at = now()
-     RETURNING user_id, title_include, near_locations, remote_ok, data_sources, created_at, updated_at`,
-    [input.userId, input.titleInclude, input.nearLocations, input.remoteOk, input.dataSources],
+     RETURNING user_id, title_include, near_locations, remote_ok, expand_nearby_cities, data_sources, created_at, updated_at`,
+    [
+      input.userId,
+      input.titleInclude,
+      input.nearLocations,
+      input.remoteOk,
+      input.expandNearbyCities,
+      input.dataSources,
+    ],
   );
   return mapSearchPreferencesRow(result.rows[0]);
 }
@@ -1062,7 +1073,7 @@ export async function upsertSearchPreferences(
  */
 export async function findSearchPreferences(userId: string): Promise<SearchPreferences | null> {
   const result = await getPool().query<SearchPreferencesRow>(
-    `SELECT user_id, title_include, near_locations, remote_ok, data_sources, created_at, updated_at
+    `SELECT user_id, title_include, near_locations, remote_ok, expand_nearby_cities, data_sources, created_at, updated_at
      FROM search_preferences
      WHERE user_id = $1`,
     [userId],

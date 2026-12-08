@@ -13,6 +13,7 @@ import {
   upsertSearchPreferences,
 } from "../db/queries.js";
 import type { ResumeAnalysisScheduler } from "../resumes/analysis.js";
+import { nearbyCityExpansionWarnings } from "../search/nearbyCities.js";
 
 // GET/PUT /preferences: the "search helper" half of onboarding step 3
 // (ticket 6fd665c). Pure preference capture -- no search execution, no
@@ -33,6 +34,8 @@ const DEFAULT_PREFERENCES: Omit<SearchPreferencesResponse, "configured"> = {
   titleInclude: [],
   nearLocations: [],
   remoteOk: false,
+  expandNearbyCities: false,
+  nearbyCityWarnings: [],
   dataSources: [],
 };
 
@@ -187,6 +190,38 @@ function parseRemoteOk(raw: unknown): FieldResult<boolean> {
 }
 
 /**
+ * Validates `expandNearbyCities`: a real boolean when present, but --
+ * UNLIKE every other field on this route -- OPTIONAL, defaulting to
+ * `false` when omitted entirely (ticket 9cdd004, epic d62da24).
+ *
+ * This is a deliberate, narrow exception to parseBody's "every field is
+ * required, missing is never read as a default" rule (see parseBody's own
+ * comment for why that rule exists for titleInclude/nearLocations/
+ * remoteOk/dataSources): this field did not exist before this ticket, and
+ * apps/web's PreferencesPage -- the one real caller of PUT /preferences --
+ * does not send it yet (the checkbox UI is epic d62da24's child 3, ticket
+ * eb99ac9, not built here). Requiring it strictly would 400 every save
+ * that client makes until that later ticket ships, which would be this
+ * ticket breaking a currently-working save flow for a feature it isn't
+ * even wiring a UI for. Once eb99ac9 lands and always sends this field,
+ * this leniency can be tightened to match the others -- nothing here
+ * depends on staying lenient forever.
+ *
+ * A non-boolean, non-undefined value (a typo, a stray `"false"` string)
+ * still 400s rather than being silently coerced, same spirit as every
+ * other field here.
+ */
+function parseExpandNearbyCities(raw: unknown): FieldResult<boolean> {
+  if (raw === undefined) {
+    return { ok: true, value: false };
+  }
+  if (typeof raw !== "boolean") {
+    return { ok: false, message: "expandNearbyCities must be a boolean." };
+  }
+  return { ok: true, value: raw };
+}
+
+/**
  * Validates `dataSources`: a required array of known adapter ids
  * (DATA_SOURCE_IDS), deduped, with at most MAX_ENTRIES_PER_LIST entries.
  * An EMPTY array is explicitly valid -- per the ticket's acceptance
@@ -233,11 +268,30 @@ function parseDataSources(raw: unknown): FieldResult<DataSourceId[]> {
  * as "never saved" (see SearchPreferencesResponse.configured's comment in
  * packages/shared).
  */
+/**
+ * The warnings to surface for a saved row's nearLocations, given its
+ * expandNearbyCities setting (ticket 9cdd004, epic d62da24's "NEVER
+ * SILENT" requirement). `[]` whenever expandNearbyCities is false --
+ * nothing was attempted, so there is nothing to report, same as
+ * nearLocations itself having no effect when the checkbox is off. One
+ * nearbyCityExpansionWarnings call per nearLocations entry when it is
+ * true, concatenated in nearLocations' own order -- see that function's
+ * doc comment (apps/api/src/search/nearbyCities.ts) for what it reports
+ * and why, including the per-segment fix (ticket 9cdd004 comment #1) that
+ * makes a partially-ambiguous multi-city entry still surface a warning for
+ * its unresolved part.
+ */
+function computeNearbyCityWarnings(nearLocations: string[], expandNearbyCities: boolean): string[] {
+  if (!expandNearbyCities) return [];
+  return nearLocations.flatMap((phrase) => nearbyCityExpansionWarnings(phrase));
+}
+
 function toResponse(
   preferences: {
     titleInclude: string[];
     nearLocations: string[];
     remoteOk: boolean;
+    expandNearbyCities: boolean;
     dataSources: string[];
   } | null,
 ): SearchPreferencesResponse {
@@ -248,6 +302,11 @@ function toResponse(
     titleInclude: preferences.titleInclude,
     nearLocations: preferences.nearLocations,
     remoteOk: preferences.remoteOk,
+    expandNearbyCities: preferences.expandNearbyCities,
+    nearbyCityWarnings: computeNearbyCityWarnings(
+      preferences.nearLocations,
+      preferences.expandNearbyCities,
+    ),
     // Cast, not re-validated: every value that reaches a stored row either
     // came from parseDataSources above (this same request) or from an
     // earlier save that itself went through parseDataSources, so it is
@@ -391,12 +450,22 @@ export function registerPreferencesRoutes(
       if (!dataSourcesResult.ok) {
         return badRequest(reply, "invalid_data_sources", dataSourcesResult.message);
       }
+      // Validated LAST, deliberately: see parseExpandNearbyCities's own
+      // comment for why this field alone is optional. Checking it last
+      // means a request that's invalid for some OTHER, required field
+      // still reports that field's error first, exactly as it did before
+      // this field existed, regardless of whether this one is present.
+      const expandNearbyCitiesResult = parseExpandNearbyCities(body.expandNearbyCities);
+      if (!expandNearbyCitiesResult.ok) {
+        return badRequest(reply, "invalid_expand_nearby_cities", expandNearbyCitiesResult.message);
+      }
 
       const saved = await upsertSearchPreferences({
         userId: user.id,
         titleInclude: titleIncludeResult.value,
         nearLocations: nearLocationsResult.value,
         remoteOk: remoteOkResult.value,
+        expandNearbyCities: expandNearbyCitiesResult.value,
         dataSources: dataSourcesResult.value,
       });
 

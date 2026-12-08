@@ -62,6 +62,7 @@ async function userReadyToSearch(email: string, dataSources: DataSourceId[] = ["
     titleInclude: ["Software Engineer"],
     nearLocations: [],
     remoteOk: false,
+    expandNearbyCities: false,
     dataSources,
   });
   return { user, token: await signInAs(user.id) };
@@ -284,6 +285,7 @@ describe("GET /search/status", () => {
       titleInclude: ["Software Engineer"],
       nearLocations: [],
       remoteOk: false,
+      expandNearbyCities: false,
       dataSources: ["greenhouse", "lever"],
     });
 

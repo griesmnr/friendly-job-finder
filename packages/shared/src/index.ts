@@ -227,6 +227,37 @@ export interface SearchPreferencesResponse {
   nearLocations: string[];
   /** Accept confirmed-remote roles anywhere. */
   remoteOk: boolean;
+  /**
+   * Opt-in "include nearby cities" (ticket 9cdd004, epic d62da24). FALSE IS
+   * THE DEFAULT AND MEANS STRICT: when false, nearLocations matches only
+   * the literal place names given (unchanged from before this field
+   * existed -- see apps/api/src/search/filter.ts's JobMatchCriteria
+   * comment for the explicit byte-identical-when-off guarantee). When
+   * true, nearLocations is additionally expanded to postings within
+   * apps/api/src/search/nearbyCities.ts's NEARBY_CITY_RADIUS_MILES
+   * (currently 60 miles, straight-line) of a listed place, even one that
+   * never names that place literally (e.g. nearLocations ["Seattle"]
+   * matching a "Bellevue, WA" posting). Has no effect at all when
+   * nearLocations is empty, same as remoteOk's own "no restriction"
+   * fallback above.
+   */
+  expandNearbyCities: boolean;
+  /**
+   * Reasons "include nearby cities" could not expand one or more
+   * nearLocations entries, for the preferences UI to show next to the
+   * checkbox (epic d62da24's "NEVER SILENT" requirement -- a user typing
+   * an unrecognized or ambiguous city must see why the checkbox did
+   * nothing for it, not get a silent no-op). Sourced from
+   * apps/api/src/search/nearbyCities.ts's nearbyCityExpansionWarnings, one
+   * call per nearLocations entry, concatenated in nearLocations' own
+   * order. ALWAYS EMPTY when expandNearbyCities is false -- nothing was
+   * attempted, so there is nothing to warn about, same as nearLocations
+   * itself having no effect when the checkbox is unchecked. A later ticket
+   * (eb99ac9) decides how this is actually DISPLAYED; this field's job is
+   * only to not lose the warnings between the matching engine and the
+   * wire.
+   */
+  nearbyCityWarnings: string[];
   /** Which of DATA_SOURCE_IDS are enabled. Empty is allowed -- it means none yet. */
   dataSources: DataSourceId[];
 }

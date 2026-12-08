@@ -1,4 +1,5 @@
 import type { NormalizedJob } from "../sources/types.js";
+import { compileNearbyCityMatchers } from "./nearbyCities.js";
 
 /**
  * The deterministic matcher live search uses to decide which fetched
@@ -34,12 +35,43 @@ import type { NormalizedJob } from "../sources/types.js";
  *     in one case: remoteOk with EMPTY nearLocations meant "remote only"
  *     there, but under the ticket's rule it is no restriction at all. The
  *     product owner confirmed the ticket's rule (615f83c review round 1).
+ *
+ *     OPTIONAL NEARBY-CITY EXPANSION (ticket 9cdd004, epic d62da24): when
+ *     `expandNearbyCities` is true, a posting ALSO passes rule 2 if its
+ *     location is within nearbyCities.ts's NEARBY_CITY_RADIUS_MILES of a
+ *     nearLocations phrase, even one that never names that phrase
+ *     literally (e.g. nearLocations ["Seattle"] matching a "Bellevue, WA"
+ *     posting) -- see nearbyCities.ts's own module comment for the full
+ *     rationale (region disambiguation, the 60-mile radius, and why this is
+ *     opt-in). ADDITIVE AND OPT-IN ONLY: the literal `locationMatchers`
+ *     above are always compiled and tested FIRST, unmodified, so a posting
+ *     that matched with the flag off always still matches with it on.
+ *     `expandNearbyCities: false` (the default) must behave byte-
+ *     identically to this file before ticket 9cdd004 -- this is an
+ *     explicit acceptance criterion, not a nice-to-have, which is why the
+ *     nearby-city matchers below are only ever compiled when the flag is
+ *     true (nothing in nearbyCities.ts is even invoked in the off branch).
  */
 
 export interface JobMatchCriteria {
   titleInclude: readonly string[];
   nearLocations: readonly string[];
   remoteOk: boolean;
+  /**
+   * Opt-in "include nearby cities" (ticket 9cdd004, epic d62da24): expands
+   * nearLocations' location matching via nearbyCities.ts's distance-based
+   * matcher when true. See this interface's module comment, "OPTIONAL
+   * NEARBY-CITY EXPANSION", above.
+   *
+   * OPTIONAL, not required like the other three fields -- `undefined` is
+   * treated exactly like `false` (see compileJobMatcher). This is
+   * deliberate, not an oversight: it is what keeps every caller (and every
+   * existing test) written before this field existed compiling and
+   * behaving exactly as before without being touched, which is this
+   * field's own acceptance criterion. src/preferences/routes.ts, the one
+   * caller that persists this choice, always sends an explicit boolean.
+   */
+  expandNearbyCities?: boolean;
 }
 
 export type MatchableJob = Pick<NormalizedJob, "title" | "location" | "locationType">;
@@ -130,17 +162,27 @@ function compilePhrases(phrases: readonly string[]): ((haystack: string) => bool
 /**
  * Compiles the user's criteria once into a per-posting predicate. See the
  * module comment for the rule.
+ *
+ * `nearbyMatchers` is built from nearbyCities.ts ONLY when
+ * `criteria.expandNearbyCities` is true -- when it is false (the default),
+ * `compileNearbyCityMatchers` is never even called, so this function's
+ * behavior is byte-identical to its pre-9cdd004 self (see JobMatchCriteria's
+ * doc comment).
  */
 export function compileJobMatcher(criteria: JobMatchCriteria): (job: MatchableJob) => boolean {
   const titleMatchers = compilePhrases(criteria.titleInclude);
   const locationMatchers = compilePhrases(criteria.nearLocations);
+  const nearbyMatchers = criteria.expandNearbyCities
+    ? criteria.nearLocations.flatMap((phrase) => compileNearbyCityMatchers(phrase))
+    : [];
   const { remoteOk } = criteria;
 
   return (job) => {
     if (!titleMatchers.some((matches) => matches(job.title))) return false;
-    if (locationMatchers.length === 0) return true;
+    if (locationMatchers.length === 0 && nearbyMatchers.length === 0) return true;
     const location = job.location ?? "";
     if (locationMatchers.some((matches) => matches(location))) return true;
+    if (nearbyMatchers.some((matches) => matches(location))) return true;
     return remoteOk && isConfirmedRemote(job);
   };
 }
