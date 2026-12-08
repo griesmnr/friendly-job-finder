@@ -1,5 +1,6 @@
 import { buildApp } from "./app.js";
-import { closePool } from "./db/client.js";
+import { closePool, getPool } from "./db/client.js";
+import { logMigrationDriftWarning } from "./db/migrationDrift.js";
 import { createAnthropicClientFromEnv } from "./integrations/anthropic/client.js";
 import { createClaudeResumeAnalyzer, disabledResumeAnalyzer } from "./resumes/analysis.js";
 import { createConfiguredSources } from "./search/sources.js";
@@ -36,6 +37,20 @@ app.log.info(
   { configuredSourceIds },
   `live search sources configured: ${configuredSourceIds.length} of 8`,
 );
+
+// Ticket fc8f5b6: a loud, non-blocking startup check for migration drift --
+// the real database silently sitting behind apps/api/migrations/ (every
+// disposable test cluster gets migrated as part of its own setup, but
+// nothing previously told anyone to run migrate:up against the one
+// database Nicole actually uses after a migration-adding ticket merged).
+// Decided with Nicole (2026-12-08): log loudly and keep going, never
+// refuse to start over this -- see src/db/migrationDrift.ts's header
+// comment for the full reasoning. Deliberately NOT awaited here: it must
+// never delay or block app.listen() below, and logMigrationDriftWarning
+// itself never throws (it catches and logs its own failures), so there is
+// nothing here to await or catch.
+const MIGRATIONS_DIR = new URL("../migrations", import.meta.url).pathname;
+void logMigrationDriftWarning(getPool(), MIGRATIONS_DIR, app.log);
 
 app
   .listen({ port, host: "0.0.0.0" })
