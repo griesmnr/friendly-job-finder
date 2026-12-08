@@ -138,6 +138,94 @@ describe("malformed UTF-8 bytes on the wire are rejected before any route runs",
 });
 
 // --------------------------------------------------------------------------
+// Ticket 83f9a49: byte order marks. The custom parser decodes with
+// `ignoreBOM: true` so a leading BOM reaches Fastify's default parser
+// unchanged, and secure-json-parse strips exactly one, as it does on main.
+// Codes below were measured against a bare Fastify instance running the
+// default application/json parser (the same parser main used before the
+// custom one existed): a double BOM and a BOM-only body are both
+// FST_ERR_CTP_INVALID_JSON_BODY, and only an empty body is
+// FST_ERR_CTP_EMPTY_JSON_BODY.
+// --------------------------------------------------------------------------
+
+const BOM = Buffer.from([0xef, 0xbb, 0xbf]);
+
+describe("byte order marks match Fastify's default JSON parser", () => {
+  it("a double-BOM body gets 400 FST_ERR_CTP_INVALID_JSON_BODY, as Fastify's default parser does", async () => {
+    const app = buildApp({ logger: false });
+
+    const response = await app.inject({
+      method: "PUT",
+      url: "/preferences",
+      headers: { "content-type": "application/json" },
+      payload: Buffer.concat([BOM, BOM, Buffer.from('{"titleInclude":[]}')]),
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json()).toMatchObject({ code: "FST_ERR_CTP_INVALID_JSON_BODY" });
+  });
+
+  it("a BOM-only body gets 400 FST_ERR_CTP_INVALID_JSON_BODY, as Fastify's default parser does", async () => {
+    const app = buildApp({ logger: false });
+
+    const response = await app.inject({
+      method: "PUT",
+      url: "/preferences",
+      headers: { "content-type": "application/json" },
+      payload: BOM,
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json()).toMatchObject({ code: "FST_ERR_CTP_INVALID_JSON_BODY" });
+  });
+
+  it("a single BOM before a well-formed body gets past the parser (401 from auth, not 400) -- control case", async () => {
+    const app = buildApp({ logger: false });
+
+    const response = await app.inject({
+      method: "PUT",
+      url: "/preferences",
+      headers: { "content-type": "application/json" },
+      payload: Buffer.concat([
+        BOM,
+        Buffer.from('{"titleInclude":[],"nearLocations":[],"remoteOk":false,"dataSources":[]}'),
+      ]),
+    });
+
+    expect(response.statusCode).toBe(401);
+  });
+
+  it("an authenticated PUT then GET /preferences with a single leading BOM saves and reads back the exact data", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("bom@example.com");
+    const token = await signInAs(user.id);
+    const prefs = {
+      titleInclude: ["Engineer"],
+      nearLocations: ["Zürich, CH"],
+      remoteOk: true,
+      dataSources: ["greenhouse"],
+    };
+
+    const put = await app.inject({
+      method: "PUT",
+      url: "/preferences",
+      headers: { "content-type": "application/json" },
+      cookies: { [SESSION_COOKIE_NAME]: token },
+      payload: Buffer.concat([BOM, Buffer.from(JSON.stringify(prefs), "utf8")]),
+    });
+    expect(put.statusCode).toBe(200);
+
+    const get = await app.inject({
+      method: "GET",
+      url: "/preferences",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+    expect(get.statusCode).toBe(200);
+    expect(get.json()).toEqual(prefs);
+  });
+});
+
+// --------------------------------------------------------------------------
 // Prototype-poisoning protection. Fastify's default JSON parser uses
 // secure-json-parse, which rejects `__proto__` and `constructor.prototype`
 // keys. An earlier revision of the custom parser in src/app.ts called plain
