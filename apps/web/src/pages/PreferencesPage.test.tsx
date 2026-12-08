@@ -581,6 +581,8 @@ describe("PreferencesPage", () => {
         remoteOk: false,
         dataSources: [],
         configured: true,
+        expandNearbyCities: false,
+        nearbyCityWarnings: [],
       };
       stubApi({ preferences: saved });
 
