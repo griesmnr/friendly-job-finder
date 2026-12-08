@@ -1070,6 +1070,13 @@ export default function DashboardPage() {
                 >
                   Search preferences
                 </Link>
+                <Link
+                  to="/application-preferences"
+                  data-testid="application-preferences-link"
+                  className="whitespace-nowrap text-sm font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+                >
+                  Application preferences
+                </Link>
               </div>
               {/*
                 "Run search now" (ticket 8d8d3d1, epic c8d2314's final

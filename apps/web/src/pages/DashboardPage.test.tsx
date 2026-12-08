@@ -939,6 +939,16 @@ describe("DashboardPage", () => {
       expect(screen.getByTestId("preferences-link")).toHaveAttribute("href", "/preferences");
       expect(screen.getByTestId("preferences-link")).toHaveTextContent(/^Search preferences$/);
 
+      // Ticket ba1f32c: a third always-visible, top-level peer link to
+      // Application preferences, so it is reachable without the nudge banner.
+      expect(screen.getByTestId("application-preferences-link")).toHaveAttribute(
+        "href",
+        "/application-preferences",
+      );
+      expect(screen.getByTestId("application-preferences-link")).toHaveTextContent(
+        /^Application preferences$/,
+      );
+
       // The Gmail connect/disconnect control itself (ticket 3f76583)
       // must no longer render anywhere on the dashboard, even once
       // GET /auth/session has resolved with a fully-connected `gmail`.
@@ -961,6 +971,26 @@ describe("DashboardPage", () => {
       });
       expect(screen.getByTestId("settings-link")).toHaveAttribute("href", "/settings");
       expect(screen.getByTestId("preferences-link")).toHaveAttribute("href", "/preferences");
+    });
+
+    it("shows the application preferences link even for a user with zero applications (ticket ba1f32c)", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [],
+        pagination: { limit: 20, offset: 0, total: 0 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("dashboard-empty-state")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("application-preferences-link")).toHaveAttribute(
+        "href",
+        "/application-preferences",
+      );
+      // The nudge banner is gated on applications.length > 0, so it must be absent here.
+      expect(screen.queryByTestId("application-preferences-nudge-cta")).not.toBeInTheDocument();
     });
   });
 
@@ -1130,6 +1160,12 @@ describe("DashboardPage", () => {
 
       const cta = screen.getByTestId("application-preferences-nudge-cta");
       expect(cta).toHaveAttribute("href", "/application-preferences");
+      // Ticket ba1f32c: the persistent header link coexists with the nudge
+      // CTA, under its own distinct testid.
+      expect(screen.getByTestId("application-preferences-link")).toHaveAttribute(
+        "href",
+        "/application-preferences",
+      );
 
       fireEvent.click(cta);
 
