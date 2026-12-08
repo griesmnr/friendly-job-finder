@@ -1845,6 +1845,103 @@ describe("DashboardPage", () => {
       });
       expect(screen.getAllByTestId("application-row")).toHaveLength(1);
     });
+
+    it("still applies the initial load's own valid data once it resolves, even though a completion refetch was ISSUED and then FAILED while it was in flight -- a refetch that was merely issued, not actually applied, must not suppress it", async () => {
+      // This is the mirror image of the first test above: there, a refetch
+      // that actually SUCCEEDED (and was applied) correctly suppresses the
+      // slower, now-stale initial load. Here, a refetch is issued during
+      // that same window but FAILS (a non-OK response) -- since it was
+      // never actually applied to `applications` state, it must NOT
+      // suppress the initial load once ITS OWN (perfectly valid, not
+      // stale) response finally comes back. This is exactly what
+      // distinguishes the correct `lastAppliedSequenceRef`-based guard from
+      // two incorrect-but-plausible implementations: (1) naively comparing
+      // `refetchSequenceRef.current === issuedAtSequence` (that ref is
+      // bumped the instant the refetch is ISSUED, regardless of outcome, so
+      // this would wrongly see "something changed" and suppress the
+      // initial load), and (2) writing `lastAppliedSequenceRef` before
+      // checking `result.ok` in `refetchApplications` (that would wrongly
+      // mark this failed refetch as "applied").
+      const initialLoadSnapshot: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "existing", company: "Existing Co", role: "Engineer" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      const completedRun: SearchRunSummaryResponse = {
+        id: "run-1",
+        triggeredBy: "scheduled",
+        startedAt: "2026-12-07T10:00:00.000Z",
+        completedAt: "2026-12-07T10:01:00.000Z",
+        newApplicationCount: 0,
+        sources: {},
+        error: null,
+      };
+
+      // Call 1 (mount-time loadSearchStatus): a run is already going.
+      // Call 2 (poll loop's own immediate first tick): the run just
+      // finished -- this is what fires the completion refetch.
+      const statusSequence: SearchStatusResponse[] = [
+        statusResponse({ running: true, lastRun: null }),
+        statusResponse({ running: false, lastRun: completedRun }),
+      ];
+      let statusCallIndex = 0;
+
+      let resolveInitialLoad: (() => void) | undefined;
+      const initialLoadPromise = new Promise<Response>((resolve) => {
+        resolveInitialLoad = () => resolve(jsonResponse(initialLoadSnapshot));
+      });
+
+      let applicationsCallCount = 0;
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/search/status")) {
+          const next = statusSequence[Math.min(statusCallIndex, statusSequence.length - 1)];
+          statusCallIndex += 1;
+          return Promise.resolve(jsonResponse(next));
+        }
+        if (url.includes("/applications")) {
+          applicationsCallCount += 1;
+          // Call 1: the component's very first load (loadApplications) --
+          // held open so it resolves LAST, after the completion refetch
+          // below is issued and fails.
+          if (applicationsCallCount === 1) {
+            return initialLoadPromise;
+          }
+          // Call 2: the completion refetch (da2262c), fired by the poll
+          // loop's first tick -- resolves immediately, but with a FAILURE
+          // (not a fresher snapshot). It must never be applied to state,
+          // and it must not suppress the initial load either.
+          return Promise.resolve(new Response(null, { status: 500 }));
+        }
+        return Promise.resolve(new Response(null, { status: 401 }));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+
+      // Let the completion refetch be issued -- and resolve, as a failure
+      // -- before the initial load (still held open) is allowed to
+      // resolve.
+      await waitFor(() => {
+        expect(applicationsCallCount).toBe(2);
+      });
+
+      // NOW let the initial load resolve, with its own valid data.
+      resolveInitialLoad?.();
+
+      // The page must not get stuck on "Loading your dashboard...".
+      await waitFor(() => {
+        expect(screen.queryByTestId("dashboard-greeting")).toBeInTheDocument();
+      });
+
+      // The initial load's own valid data must have been applied normally
+      // -- the failed refetch must not have suppressed it.
+      await waitFor(() => {
+        expect(screen.getByText("Existing Co")).toBeInTheDocument();
+      });
+      expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+    });
   });
 
   describe("'Apply for me' button (ticket ae8519d)", () => {

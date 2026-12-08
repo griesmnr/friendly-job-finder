@@ -478,16 +478,6 @@ export default function DashboardPage() {
         // merely ISSUED but then failed or was itself discarded as stale
         // never moves `lastAppliedSequenceRef`, so it correctly does NOT
         // suppress this apply.
-        // Skip the apply -- but NOT the "loaded" transition below -- if a
-        // newer refetch (or direct local update) has ALREADY been applied
-        // since this load was issued (ticket 88b54a3): e.g. a same-tick
-        // completion refetch (da2262c) resolving fast with fresher data
-        // while this slower initial GET is still in flight. Applying this
-        // now-stale snapshot on top of that would silently revert it, with
-        // nothing scheduled to refetch again afterward. A refetch that was
-        // merely ISSUED but then failed or was itself discarded as stale
-        // never moves `lastAppliedSequenceRef`, so it correctly does NOT
-        // suppress this apply.
         if (lastAppliedSequenceRef.current <= issuedAtSequence) {
           setApplications(result.data.applications);
           setPagination(result.data.pagination);
