@@ -426,7 +426,9 @@ describe("reset-user CLI against a disposable database", () => {
     }
 
     expect(await snapshotAll()).toEqual(before);
-  });
+    // Six CLI subprocesses each booting tsx, after seedUser; over vitest's
+    // 5s default under concurrent-agent load (see ticket 379e4da).
+  }, 20000);
 });
 
 describe("resetUser safety checks", () => {
