@@ -166,7 +166,14 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         // `fatal: true` is the difference from Fastify's own default
         // decode (plain buffer.toString()): it throws on a malformed byte
         // sequence instead of silently substituting U+FFFD for it.
-        text = new TextDecoder("utf-8", { fatal: true }).decode(body);
+        // `ignoreBOM: true` keeps a leading byte order mark in the text
+        // rather than letting TextDecoder strip it. Fastify's default
+        // decode (buffer.toString()) keeps it, and secure-json-parse strips
+        // exactly one BOM itself, so keeping it here preserves that exact
+        // behavior: a single BOM still parses, while a double BOM or a
+        // BOM-only body reaches the default parser unchanged and gets its
+        // FST_ERR_CTP_INVALID_JSON_BODY, as it does on main.
+        text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body);
       } catch {
         done(
           Object.assign(new Error("Body contains a malformed UTF-8 byte sequence."), {
