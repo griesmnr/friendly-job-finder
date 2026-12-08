@@ -315,17 +315,7 @@ export function createClaudeResumeAnalyzer(client: AnthropicMessagesClient): Res
         messages: [
           {
             role: "user",
-            content: [
-              {
-                type: "document",
-                source: {
-                  type: "base64",
-                  media_type: "application/pdf",
-                  data: fileBytes.toString("base64"),
-                },
-              },
-              { type: "text", text: USER_INSTRUCTION },
-            ],
+            content: [buildPdfDocumentBlock(fileBytes), { type: "text", text: USER_INSTRUCTION }],
           },
         ],
       });
@@ -339,8 +329,39 @@ function normalizeContentType(contentType: string): string {
   return contentType.split(";")[0].trim().toLowerCase();
 }
 
-function looksLikePdf(bytes: Buffer): boolean {
+/**
+ * Whether `bytes` actually starts with a PDF's magic header -- used to catch
+ * a mislabelled upload (declared content-type says PDF, the bytes don't)
+ * before spending an API call on it. Exported (ticket dc340aa) so
+ * src/matching/scoring.ts can apply the SAME check to a resume's stored
+ * bytes before sending them as a scoring prompt's cached prefix, rather than
+ * re-deriving this one-line check a second time.
+ */
+export function looksLikePdf(bytes: Buffer): boolean {
   return bytes.subarray(0, 5).toString("latin1") === "%PDF-";
+}
+
+/**
+ * Builds the `document` content block every PDF-bytes-to-Claude call in
+ * this app sends -- this function and src/matching/scoring.ts's real
+ * scorer (ticket dc340aa) are its only two callers. No `cache_control`
+ * here: resume analysis is a one-off call per resume, nothing to cache
+ * across; a caller that wants the block cached (scoring.ts, where the same
+ * resume is sent once per job in a search) adds `cache_control` itself by
+ * spreading onto this function's return value, rather than this function
+ * growing an options parameter neither existing caller needs by default.
+ */
+export function buildPdfDocumentBlock(
+  fileBytes: Buffer,
+): Anthropic.Beta.Messages.BetaRequestDocumentBlock {
+  return {
+    type: "document",
+    source: {
+      type: "base64",
+      media_type: "application/pdf",
+      data: fileBytes.toString("base64"),
+    },
+  };
 }
 
 /**
