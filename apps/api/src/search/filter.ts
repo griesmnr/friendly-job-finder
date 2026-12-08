@@ -51,6 +51,16 @@ import { compileNearbyCityMatchers } from "./nearbyCities.js";
  *     explicit acceptance criterion, not a nice-to-have, which is why the
  *     nearby-city matchers below are only ever compiled when the flag is
  *     true (nothing in nearbyCities.ts is even invoked in the off branch).
+ *
+ *  3. SALARY (ticket 4b7070d, epic 550f649): optional, additive, and
+ *     "don't penalize missing data" like rule 2's remoteOk -- see
+ *     `JobMatchCriteria.minAnnualSalaryUsd`'s doc comment and
+ *     `passesMinSalary` below for the full rule. A posting fails this rule
+ *     ONLY when its own `salaryRange` is present, its `interval` is one
+ *     this file knows how to annualize, AND the annualized top of its
+ *     range is still below the threshold. `minAnnualSalaryUsd` unset, a
+ *     missing `salaryRange`, or an interval this file doesn't recognize
+ *     all mean "no restriction" for this posting.
  */
 
 export interface JobMatchCriteria {
@@ -72,9 +82,31 @@ export interface JobMatchCriteria {
    * caller that persists this choice, always sends an explicit boolean.
    */
   expandNearbyCities?: boolean;
+  /**
+   * Minimum acceptable ANNUAL salary, whole US dollars (ticket a452d00,
+   * epic 550f649's child 1 -- `SearchPreferences.minAnnualSalaryUsd`).
+   * `null`/`undefined` mean "no minimum set" -- a no-op, same contract as
+   * every other optional field here (OPTIONAL, not required like
+   * titleInclude/nearLocations/remoteOk, for the same reason
+   * `expandNearbyCities` is optional: every caller/test written before
+   * this field existed keeps compiling and behaving exactly as before
+   * without being touched).
+   *
+   * See `passesMinSalary` for the exact rule (ticket 4b7070d): a posting
+   * is excluded ONLY when its own `NormalizedJob.salaryRange` is present,
+   * its `interval` is one this file can annualize, and the annualized top
+   * of its range (`salaryRange.max`) still falls below this threshold.
+   * Unknown salary, or an unrecognized/ambiguous interval, NEVER
+   * excludes -- the same "don't penalize missing data" philosophy as
+   * `nearLocations`/`remoteOk`.
+   */
+  minAnnualSalaryUsd?: number | null;
 }
 
-export type MatchableJob = Pick<NormalizedJob, "title" | "location" | "locationType">;
+export type MatchableJob = Pick<
+  NormalizedJob,
+  "title" | "location" | "locationType" | "salaryRange"
+>;
 
 function escapeForRegex(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -153,6 +185,131 @@ export function isConfirmedRemote(job: Pick<NormalizedJob, "location" | "locatio
   return REMOTE_TEXT.test(job.location ?? "");
 }
 
+// ---------------------------------------------------------------------------
+// Salary filter (ticket 4b7070d, epic 550f649's child 2).
+//
+// `NormalizedJob.salaryRange` (sources/types.ts) is a real numeric
+// min/max/currency/interval, populated today only by ashby.ts and
+// usajobs.ts -- every other adapter leaves it `undefined` because its
+// source states nothing structured (same "don't guess" discipline as
+// every other optional NormalizedJob field). This filter is written
+// against the field generically, so it works unchanged for Lever/
+// Rippling/Recruitee whenever a future ticket widens those adapters too.
+//
+// `search_preferences.minAnnualSalaryUsd` (db/types.ts) is explicitly
+// ANNUAL. A posting's own range may be stated per year, per month, or per
+// hour -- `salaryRange.interval` is free text as the SOURCE wrote it, not
+// a closed enum (see salaryRange's doc comment in sources/types.ts), so
+// this file has to read it rather than assume it matches the threshold's
+// unit.
+// ---------------------------------------------------------------------------
+
+/** 40hr/week x 52wk -- the standard full-time-hours convention. Used to
+ * annualize an hourly rate. This codebase has no per-posting
+ * hours-per-week figure to do better with; the alternative would be to
+ * refuse to compare hourly postings against the threshold at all, which
+ * is worse for a filter whose whole point is to catch real mismatches. */
+const STANDARD_WORK_HOURS_PER_YEAR = 2080;
+const MONTHS_PER_YEAR = 12;
+const WEEKS_PER_YEAR = 52;
+
+/** Ashby's free-text interval, e.g. `"1 YEAR"`, `"1 MONTH"` (real data --
+ * see ashby.ts's mapSalaryRange comment). Parsed generically as "<count>
+ * <unit>" rather than hardcoding "1", in case a future posting states e.g.
+ * "2 WEEK". */
+const ASHBY_STYLE_INTERVAL = /^(\d+(?:\.\d+)?)\s*(year|month|week|hour)s?$/;
+
+/** How many of each unit occur in a year, for annualizing an Ashby-style
+ * "<count> <unit>" interval: `UNITS_PER_YEAR[unit] / count` periods occur
+ * per year, and a posting's `max` covers one period, so multiplying `max`
+ * by that many periods annualizes it. E.g. "1 MONTH" -> 12/1 = 12 periods
+ * a year -> a $11,700/month figure annualizes to $140,400. */
+const UNITS_PER_YEAR: Record<string, number> = {
+  year: 1,
+  month: MONTHS_PER_YEAR,
+  week: WEEKS_PER_YEAR,
+  hour: STANDARD_WORK_HOURS_PER_YEAR,
+};
+
+/**
+ * Converts a `salaryRange.interval` string into the multiplier that turns
+ * `salaryRange.max` into an annual figure, or returns `null` when the
+ * interval is missing or not one of the handful of strings this
+ * codebase's adapters are known to emit.
+ *
+ * `null` is a DELIBERATE "don't know", not "treat as annual" (which would
+ * silently multiply a monthly or hourly figure by 1 and could wrongly
+ * exclude a perfectly good posting) and not "treat as zero" (which would
+ * wrongly exclude every posting with an unrecognized interval). Callers
+ * must treat `null` the same as "no salary data at all" -- see
+ * `passesMinSalary`.
+ *
+ * Recognized today:
+ *  - USAJOBS' `RateIntervalCode`, carried through unchanged (see
+ *    usajobs.ts's mapSalaryRange): `"PA"` (per annum, multiplier 1) and
+ *    `"PH"` (per hour, annualized via `STANDARD_WORK_HOURS_PER_YEAR`).
+ *    These are the only two codes usajobs.ts's own `mapPayType` ever lets
+ *    a posting through on (every other code, e.g. `"PD"` Per Day, makes
+ *    the whole record unmappable before it would ever reach this filter
+ *    -- see usajobs.ts's `mapPayType` comment) -- but this function
+ *    returns `null` for any other code rather than leaning on that
+ *    invariant holding forever.
+ *  - Ashby's free-text "<count> <unit>" interval (see ashby.ts's
+ *    mapSalaryRange): `"1 YEAR"` (the overwhelming majority of real
+ *    Salary components) and `"1 MONTH"` (the one real internship
+ *    stipend observed) are the two values actually seen; `"<n> week"`/
+ *    `"<n> hour"` are handled the same way even though no real posting
+ *    has shown them yet, since the format is free text, not a closed set.
+ */
+function annualMultiplierForInterval(interval: string | undefined): number | null {
+  if (interval === undefined) return null;
+  const trimmed = interval.trim().toLowerCase();
+  if (trimmed === "") return null;
+
+  if (trimmed === "pa") return 1;
+  if (trimmed === "ph") return STANDARD_WORK_HOURS_PER_YEAR;
+
+  const match = ASHBY_STYLE_INTERVAL.exec(trimmed);
+  if (!match) return null;
+  const count = Number.parseFloat(match[1]);
+  if (!Number.isFinite(count) || count <= 0) return null;
+  const unitsPerYear = UNITS_PER_YEAR[match[2]];
+  return unitsPerYear === undefined ? null : unitsPerYear / count;
+}
+
+/**
+ * Whether a posting passes the minimum-annual-salary rule (ticket
+ * 4b7070d). "Don't penalize missing data", the same philosophy as
+ * `isConfirmedRemote`/`nearLocations` above: a posting fails ONLY when
+ * ALL of the following hold --
+ *
+ *  1. `minAnnualSalaryUsd` is actually set (not `null`/`undefined`).
+ *  2. The posting's own `salaryRange` is present.
+ *  3. `salaryRange.interval` is one `annualMultiplierForInterval`
+ *     recognizes (an absent, unparseable, or unrecognized interval is
+ *     treated as AMBIGUOUS -- the safe default under this philosophy is
+ *     to NOT exclude, exactly as if `salaryRange` were absent).
+ *  4. Even the TOP of the posting's range, annualized, is still below the
+ *     threshold -- comparing against `max` rather than `min` is the most
+ *     permissive reading of a range against a single floor, consistent
+ *     with every other "don't guess against the user" choice in this
+ *     file (epic 550f649, comment #2).
+ */
+export function passesMinSalary(
+  job: Pick<NormalizedJob, "salaryRange">,
+  minAnnualSalaryUsd: number | null | undefined,
+): boolean {
+  if (minAnnualSalaryUsd === null || minAnnualSalaryUsd === undefined) return true;
+  const { salaryRange } = job;
+  if (!salaryRange) return true;
+
+  const multiplier = annualMultiplierForInterval(salaryRange.interval);
+  if (multiplier === null) return true;
+
+  const annualMax = salaryRange.max * multiplier;
+  return annualMax >= minAnnualSalaryUsd;
+}
+
 function compilePhrases(phrases: readonly string[]): ((haystack: string) => boolean)[] {
   return phrases
     .map(makePhraseMatcher)
@@ -175,10 +332,11 @@ export function compileJobMatcher(criteria: JobMatchCriteria): (job: MatchableJo
   const nearbyMatchers = criteria.expandNearbyCities
     ? criteria.nearLocations.flatMap((phrase) => compileNearbyCityMatchers(phrase))
     : [];
-  const { remoteOk } = criteria;
+  const { remoteOk, minAnnualSalaryUsd } = criteria;
 
   return (job) => {
     if (!titleMatchers.some((matches) => matches(job.title))) return false;
+    if (!passesMinSalary(job, minAnnualSalaryUsd)) return false;
     if (locationMatchers.length === 0 && nearbyMatchers.length === 0) return true;
     const location = job.location ?? "";
     if (locationMatchers.some((matches) => matches(location))) return true;

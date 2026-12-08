@@ -4,6 +4,7 @@ import {
   compileJobMatcher,
   isConfirmedRemote,
   makePhraseMatcher,
+  passesMinSalary,
 } from "../src/search/filter.js";
 
 // Pure tests of the deterministic live-search filter (ticket 615f83c). No
@@ -91,6 +92,98 @@ describe("isConfirmedRemote", () => {
     expect(isConfirmedRemote({ location: "Seattle, WA" })).toBe(false);
     expect(isConfirmedRemote({ location: "Remoteville, OH" })).toBe(false);
     expect(isConfirmedRemote({ location: undefined })).toBe(false);
+  });
+});
+
+describe("passesMinSalary", () => {
+  it("no threshold set (null/undefined) is a no-op, whatever the posting's own salary", () => {
+    expect(passesMinSalary({ salaryRange: { min: 1, max: 1, interval: "PA" } }, null)).toBe(true);
+    expect(passesMinSalary({ salaryRange: { min: 1, max: 1, interval: "PA" } }, undefined)).toBe(
+      true,
+    );
+    expect(passesMinSalary({ salaryRange: undefined }, null)).toBe(true);
+  });
+
+  it("TRUE NEGATIVE: a known annual range entirely below the threshold is excluded", () => {
+    expect(
+      passesMinSalary({ salaryRange: { min: 60_000, max: 80_000, interval: "1 YEAR" } }, 100_000),
+    ).toBe(false);
+    expect(
+      passesMinSalary({ salaryRange: { min: 60_000, max: 80_000, interval: "PA" } }, 100_000),
+    ).toBe(false);
+  });
+
+  it("a known annual range that overlaps/exceeds the threshold is NOT excluded (compares against max)", () => {
+    expect(
+      passesMinSalary({ salaryRange: { min: 90_000, max: 110_000, interval: "1 YEAR" } }, 100_000),
+    ).toBe(true);
+    expect(
+      passesMinSalary({ salaryRange: { min: 150_000, max: 200_000, interval: "PA" } }, 100_000),
+    ).toBe(true);
+    // exactly at the threshold passes (>=, not >)
+    expect(
+      passesMinSalary({ salaryRange: { min: 100_000, max: 100_000, interval: "PA" } }, 100_000),
+    ).toBe(true);
+  });
+
+  it("no salary data at all is NEVER excluded, regardless of threshold", () => {
+    expect(passesMinSalary({ salaryRange: undefined }, 100_000)).toBe(true);
+    expect(passesMinSalary({ salaryRange: undefined }, 1_000_000)).toBe(true);
+  });
+
+  it("MONTHLY (Ashby-style): a monthly figure that would wrongly look 'too low' misread as annual is correctly annualized and NOT excluded", () => {
+    // $11,700/month (the real Ramp internship stipend shape, ashby.ts) ==
+    // $140,400/year -- well above a $100k threshold, but misreading the
+    // raw 11,700 figure as if it were already annual would wrongly
+    // exclude this posting.
+    expect(
+      passesMinSalary({ salaryRange: { min: 11_700, max: 11_700, interval: "1 MONTH" } }, 100_000),
+    ).toBe(true);
+  });
+
+  it("MONTHLY (Ashby-style): a monthly figure that still annualizes BELOW the threshold is correctly excluded", () => {
+    // $3,000/month == $36,000/year -- genuinely below a $100k threshold
+    // even after correct annualization (proves this isn't just "never
+    // exclude monthly postings").
+    expect(
+      passesMinSalary({ salaryRange: { min: 3_000, max: 3_000, interval: "1 MONTH" } }, 100_000),
+    ).toBe(false);
+  });
+
+  it("HOURLY (USAJOBS PH): annualizes via the standard 2,080-hour work year", () => {
+    // $100/hour * 2,080 == $208,000/year -- above a $100k threshold.
+    expect(passesMinSalary({ salaryRange: { min: 100, max: 100, interval: "PH" } }, 100_000)).toBe(
+      true,
+    );
+    // $20/hour * 2,080 == $41,600/year -- below a $100k threshold.
+    expect(passesMinSalary({ salaryRange: { min: 20, max: 20, interval: "PH" } }, 100_000)).toBe(
+      false,
+    );
+  });
+
+  it("UNRECOGNIZED/ambiguous interval is NEVER excluded (safe default), even when the raw max reads as 'too low'", () => {
+    // USAJOBS "PD" (Per Day) never reaches a real NormalizedJob in
+    // practice (usajobs.ts's mapPayType refuses to map it), but this
+    // function must not rely on that invariant: an unknown code must not
+    // be treated as annual.
+    expect(passesMinSalary({ salaryRange: { min: 50, max: 50, interval: "PD" } }, 100_000)).toBe(
+      true,
+    );
+    // A missing interval is just as ambiguous as an unrecognized one.
+    expect(passesMinSalary({ salaryRange: { min: 50, max: 50 } }, 100_000)).toBe(true);
+    // Garbage/unparseable text.
+    expect(
+      passesMinSalary({ salaryRange: { min: 50, max: 50, interval: "whenever" } }, 100_000),
+    ).toBe(true);
+  });
+
+  it("interval matching is case-insensitive and tolerant of surrounding whitespace", () => {
+    expect(
+      passesMinSalary({ salaryRange: { min: 50_000, max: 50_000, interval: " pa " } }, 100_000),
+    ).toBe(false);
+    expect(
+      passesMinSalary({ salaryRange: { min: 11_700, max: 11_700, interval: "1 month" } }, 100_000),
+    ).toBe(true);
   });
 });
 
@@ -340,6 +433,133 @@ describe("compileJobMatcher", () => {
       });
       expect(matches(job({ title: "Software Engineer", location: "Remote" }))).toBe(true);
       expect(matches(job({ title: "Software Engineer", location: "Bellevue, WA" }))).toBe(false);
+    });
+  });
+
+  // --------------------------------------------------------------------------
+  // Minimum-salary threshold (ticket 4b7070d, epic 550f649's child 2): proves
+  // `minAnnualSalaryUsd` is wired through the real filter correctly, on top
+  // of title/location. `passesMinSalary`'s own describe block above already
+  // exhaustively covers the annualization/ambiguous-interval rules; this
+  // block only proves the wiring and that the salary rule combines with
+  // title/location as an independent AND, not a replacement for either.
+  // --------------------------------------------------------------------------
+  describe("minAnnualSalaryUsd (minimum-salary threshold)", () => {
+    it("omitted/null is a no-op: a title-matching posting with no salary data still passes", () => {
+      const noThreshold = compileJobMatcher({
+        titleInclude: ["Software Engineer"],
+        nearLocations: [],
+        remoteOk: false,
+      });
+      const explicitNull = compileJobMatcher({
+        titleInclude: ["Software Engineer"],
+        nearLocations: [],
+        remoteOk: false,
+        minAnnualSalaryUsd: null,
+      });
+      for (const matches of [noThreshold, explicitNull]) {
+        expect(matches(job({ title: "Software Engineer" }))).toBe(true);
+        expect(
+          matches(
+            job({
+              title: "Software Engineer",
+              salaryRange: { min: 10_000, max: 10_000, interval: "PA" },
+            }),
+          ),
+        ).toBe(true);
+      }
+    });
+
+    it("TRUE NEGATIVE: a title-matching posting with a known salary range entirely below the threshold is excluded", () => {
+      const matches = compileJobMatcher({
+        titleInclude: ["Software Engineer"],
+        nearLocations: [],
+        remoteOk: false,
+        minAnnualSalaryUsd: 100_000,
+      });
+      expect(
+        matches(
+          job({
+            title: "Senior Software Engineer",
+            salaryRange: { min: 70_000, max: 85_000, interval: "1 YEAR" },
+          }),
+        ),
+      ).toBe(false);
+    });
+
+    it("a posting whose range overlaps/exceeds the threshold still passes", () => {
+      const matches = compileJobMatcher({
+        titleInclude: ["Software Engineer"],
+        nearLocations: [],
+        remoteOk: false,
+        minAnnualSalaryUsd: 100_000,
+      });
+      expect(
+        matches(
+          job({
+            title: "Senior Software Engineer",
+            salaryRange: { min: 95_000, max: 130_000, interval: "1 YEAR" },
+          }),
+        ),
+      ).toBe(true);
+    });
+
+    it("a posting with no salary data at all is NEVER excluded, even with a high threshold", () => {
+      const matches = compileJobMatcher({
+        titleInclude: ["Software Engineer"],
+        nearLocations: [],
+        remoteOk: false,
+        minAnnualSalaryUsd: 500_000,
+      });
+      expect(matches(job({ title: "Software Engineer", salaryRange: undefined }))).toBe(true);
+    });
+
+    it("still ANDs with title and location: a below-threshold posting with a matching title but unlisted location still fails on location, and a non-matching title always fails regardless of salary", () => {
+      const matches = compileJobMatcher({
+        titleInclude: ["Software Engineer"],
+        nearLocations: ["Seattle"],
+        remoteOk: false,
+        minAnnualSalaryUsd: 100_000,
+      });
+      // Salary alone would pass (above threshold), title matches, but
+      // location is unlisted and not remote -- still excluded.
+      expect(
+        matches(
+          job({
+            title: "Software Engineer",
+            location: "Austin, TX",
+            salaryRange: { min: 150_000, max: 180_000, interval: "1 YEAR" },
+          }),
+        ),
+      ).toBe(false);
+      // Title doesn't match at all -- excluded regardless of a
+      // comfortably-above-threshold salary.
+      expect(
+        matches(
+          job({
+            title: "Account Executive",
+            location: "Seattle, WA",
+            salaryRange: { min: 150_000, max: 180_000, interval: "1 YEAR" },
+          }),
+        ),
+      ).toBe(false);
+    });
+
+    it("an unrecognized/ambiguous interval is NOT excluded even with a high threshold (safe default wired through)", () => {
+      const matches = compileJobMatcher({
+        titleInclude: ["Software Engineer"],
+        nearLocations: [],
+        remoteOk: false,
+        minAnnualSalaryUsd: 500_000,
+      });
+      expect(
+        matches(
+          job({
+            title: "Software Engineer",
+            salaryRange: { min: 50, max: 50, interval: "PD" },
+          }),
+        ),
+      ).toBe(true);
     });
   });
 });
