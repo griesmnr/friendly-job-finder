@@ -1,6 +1,7 @@
 import type {
   ApplicationPreferences,
   ApplicationStatus,
+  LevelFit,
   StatusEventSource,
   VoluntaryDisclosures,
 } from "@friendly-job-finder/shared";
@@ -35,6 +36,20 @@ export interface Application {
    */
   jobUrl: string | null;
   createdAt: Date;
+  /**
+   * Match-scoring result (ticket bde55f3/dc340aa/ef3d963, epic 9e55f38),
+   * mirroring ScoredJobFields in src/matching/scoring.ts and the
+   * add-match-scoring-columns-to-applications migration one-for-one. All
+   * six null together until a scoring call for this application resolves
+   * (see saveJobScore) -- treat null as "not yet scored," never as 0/falsy;
+   * matchScore's valid range (0-100) includes 0.
+   */
+  matchScore: number | null;
+  rationale: string | null;
+  levelFit: LevelFit | null;
+  levelFitNote: string | null;
+  strengths: string[] | null;
+  gaps: string[] | null;
 }
 
 /**

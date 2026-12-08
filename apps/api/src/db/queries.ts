@@ -1,6 +1,7 @@
 import type {
   ApplicationPreferences,
   ApplicationStatus,
+  LevelFit,
   VoluntaryDisclosures,
 } from "@friendly-job-finder/shared";
 import { openSecret, sealSecret } from "../crypto/secrets.js";
@@ -41,6 +42,12 @@ interface ApplicationRow {
   notes: string | null;
   job_url: string | null;
   created_at: Date;
+  match_score: number | null;
+  rationale: string | null;
+  level_fit: string | null;
+  level_fit_note: string | null;
+  strengths: string[] | null;
+  gaps: string[] | null;
 }
 
 /**
@@ -79,6 +86,19 @@ const APPLICATION_COLUMNS = {
   notes: "notes",
   job_url: "job_url",
   created_at: "created_at",
+  // Match-scoring columns (ticket 12f2508, epic 9e55f38 child 4 of 5):
+  // wired into ApplicationRow/Application/mapApplicationRow so GET
+  // /applications can surface them to the dashboard, same APPLICATION_SELECT
+  // single-source-of-truth mechanism this map's own doc comment describes --
+  // previously real columns (bde55f3) that this map deliberately left out
+  // (see test/applications.test.ts's schema drift guards, which that ticket
+  // updated and this one updates again).
+  match_score: "match_score",
+  rationale: "rationale",
+  level_fit: "level_fit",
+  level_fit_note: "level_fit_note",
+  strengths: "strengths",
+  gaps: "gaps",
 } as const satisfies Record<keyof ApplicationRow, string>;
 
 const APPLICATION_SELECT = Object.values(APPLICATION_COLUMNS).join(", ");
@@ -154,6 +174,24 @@ function mapApplicationRow(row: ApplicationRow): Application {
     notes: row.notes,
     jobUrl: row.job_url,
     createdAt: row.created_at,
+    matchScore: row.match_score,
+    rationale: row.rationale,
+    // The level_fit column is a plain `text` CHECK-constrained to
+    // LEVEL_FITS (see add-match-scoring-columns-to-applications.ts) -- the
+    // CHECK is the actual enforcement; this cast just tells TS what that
+    // constraint already guarantees about a non-null value, same posture
+    // as mapStatusEventRow's `status as ApplicationStatus` above.
+    levelFit: row.level_fit as LevelFit | null,
+    levelFitNote: row.level_fit_note,
+    // strengths/gaps are jsonb columns -- pg already parses jsonb into a
+    // real JS array (or null) on read, no JSON.parse needed here. See
+    // saveJobScore's own comment below for the write-side null/jsonb-null
+    // distinction; reading back a row the write side wrote gives either a
+    // true SQL NULL or an array, never a JSON "null" that could confuse
+    // this with a SQL NULL -- `pg` collapses both to JS `null`, which is
+    // exactly the "not yet scored" signal this type wants.
+    strengths: row.strengths,
+    gaps: row.gaps,
   };
 }
 

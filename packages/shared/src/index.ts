@@ -136,6 +136,34 @@ export interface ApplicationResponse {
    * this array alone whether it is the complete history or a truncated one.
    */
   statusHistory: ApplicationStatusEventResponse[];
+  /**
+   * Match-scoring fields (epic 9e55f38; see apps/api/src/matching/scoring.ts's
+   * ScoredJobFields, which this mirrors field-for-field) -- all six null
+   * together until a scoring call for this application resolves (or forever,
+   * if scoring stays disabled, or an application predates the scoring
+   * columns -- see the add-match-scoring-columns-to-applications migration).
+   * `null` here means "not yet scored," a genuine pending state -- NEVER
+   * treat it as 0/falsy: matchScore's own valid range includes 0, and a
+   * plain-falsy check would render a real low score the same as "pending."
+   * Ticket 12f2508 (epic 9e55f38, child 4 of 5) is the first consumer of
+   * these on the wire; its own DashboardPage.tsx renders matchScore and
+   * rationale, but deliberately does not render levelFit/levelFitNote/
+   * strengths/gaps in v1 (see that ticket's PR notes) -- they are still
+   * included here rather than dropped from the response, since the backend
+   * already computes them and a later ticket may want them without another
+   * API change.
+   */
+  matchScore: number | null;
+  /** One or two sentences: what lines up, what is missing. Null iff matchScore is null. */
+  rationale: string | null;
+  /** Judged separately from matchScore -- see LevelFit's own doc comment. Null iff matchScore is null. */
+  levelFit: LevelFit | null;
+  /** One short plain-language sentence on how level fit affects the candidate's odds. Null iff matchScore is null. */
+  levelFitNote: string | null;
+  /** Discrete strengths a screener would notice. Null iff matchScore is null. */
+  strengths: string[] | null;
+  /** Discrete gaps a screener would raise. Null iff matchScore is null. */
+  gaps: string[] | null;
 }
 
 export interface ApplicationsPagination {

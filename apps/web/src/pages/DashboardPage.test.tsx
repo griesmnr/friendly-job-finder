@@ -34,6 +34,15 @@ function makeApplication(overrides: Partial<ApplicationResponse>): ApplicationRe
     createdAt: "2026-01-01T00:00:00.000Z",
     currentStatus: "applied",
     statusHistory: [],
+    // Match-scoring fields (ticket 12f2508, epic 9e55f38): null by
+    // default, same "not yet scored" posture as jobUrl's own default
+    // above -- tests for scoring behavior override these explicitly.
+    matchScore: null,
+    rationale: null,
+    levelFit: null,
+    levelFitNote: null,
+    strengths: null,
+    gaps: null,
     ...overrides,
   };
 }
@@ -1686,6 +1695,402 @@ describe("DashboardPage", () => {
 
       expect(rows[0]).toHaveAttribute("data-status", "backlog");
       expect(rows[1]).toHaveAttribute("data-status", "backlog");
+    });
+  });
+
+  describe("match-score sorting (ticket 12f2508)", () => {
+    it("defaults to best-match-first within the default 'All' status filter, with no user interaction (Nicole's follow-up comment)", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Low Score Co",
+            role: "A",
+            currentStatus: "applied",
+            matchScore: 40,
+          }),
+          makeApplication({
+            id: "2",
+            company: "High Score Co",
+            role: "B",
+            currentStatus: "applied",
+            matchScore: 92,
+          }),
+          makeApplication({
+            id: "3",
+            company: "Mid Score Co",
+            role: "C",
+            currentStatus: "applied",
+            matchScore: 65,
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 3 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(3);
+      });
+
+      // No click on the sort toggle, no status pill click -- this is the
+      // page's own default landing state. The "Best match" sort option
+      // must already be the active one.
+      expect(screen.getByTestId("sort-order-score")).toHaveAttribute("aria-pressed", "true");
+      expect(screen.getByTestId("sort-order-recent")).toHaveAttribute("aria-pressed", "false");
+
+      const companiesInOrder = screen
+        .getAllByTestId("application-row")
+        .map((row) => row.textContent);
+      expect(companiesInOrder[0]).toContain("High Score Co");
+      expect(companiesInOrder[1]).toContain("Mid Score Co");
+      expect(companiesInOrder[2]).toContain("Low Score Co");
+    });
+
+    it("sorts a mix of scored and pending (null matchScore) applications with every pending one sinking below every scored one, never treated as a 0", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Pending Co One",
+            role: "A",
+            currentStatus: "applied",
+            matchScore: null,
+          }),
+          makeApplication({
+            id: "2",
+            company: "Zero Score Co",
+            role: "B",
+            currentStatus: "applied",
+            // A real, low (but not pending) score -- must still outrank
+            // every pending row, proving null isn't being coerced to 0.
+            matchScore: 0,
+          }),
+          makeApplication({
+            id: "3",
+            company: "High Score Co",
+            role: "C",
+            currentStatus: "applied",
+            matchScore: 88,
+          }),
+          makeApplication({
+            id: "4",
+            company: "Pending Co Two",
+            role: "D",
+            currentStatus: "applied",
+            matchScore: null,
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 4 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(4);
+      });
+
+      const companiesInOrder = screen
+        .getAllByTestId("application-row")
+        .map((row) => row.textContent);
+      expect(companiesInOrder[0]).toContain("High Score Co");
+      expect(companiesInOrder[1]).toContain("Zero Score Co");
+      // Both pending rows come after every scored row (in their original
+      // relative order, since Array.prototype.sort is stable).
+      expect(companiesInOrder[2]).toContain("Pending Co One");
+      expect(companiesInOrder[3]).toContain("Pending Co Two");
+    });
+
+    it("keeps backlog-status rows ahead of non-backlog rows even when a non-backlog row scores higher", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "High Score Applied Co",
+            role: "A",
+            currentStatus: "applied",
+            matchScore: 95,
+          }),
+          makeApplication({
+            id: "2",
+            company: "Low Score Backlog Co",
+            role: "B",
+            currentStatus: "backlog",
+            matchScore: 10,
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+
+      const companiesInOrder = screen
+        .getAllByTestId("application-row")
+        .map((row) => row.textContent);
+      expect(companiesInOrder[0]).toContain("Low Score Backlog Co");
+      expect(companiesInOrder[1]).toContain("High Score Applied Co");
+    });
+
+    it("switches to creation order (no score reordering) when the 'Newest' sort option is clicked, and back again", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Low Score Co",
+            role: "A",
+            currentStatus: "applied",
+            matchScore: 40,
+          }),
+          makeApplication({
+            id: "2",
+            company: "High Score Co",
+            role: "B",
+            currentStatus: "applied",
+            matchScore: 92,
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+
+      // Default: best match first.
+      let companiesInOrder = screen.getAllByTestId("application-row").map((row) => row.textContent);
+      expect(companiesInOrder[0]).toContain("High Score Co");
+
+      fireEvent.click(screen.getByTestId("sort-order-recent"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("sort-order-recent")).toHaveAttribute("aria-pressed", "true");
+      });
+
+      // Back to the original (fetch) order -- "Low Score Co" was listed
+      // first in the response body above.
+      companiesInOrder = screen.getAllByTestId("application-row").map((row) => row.textContent);
+      expect(companiesInOrder[0]).toContain("Low Score Co");
+      expect(companiesInOrder[1]).toContain("High Score Co");
+
+      fireEvent.click(screen.getByTestId("sort-order-score"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("sort-order-score")).toHaveAttribute("aria-pressed", "true");
+      });
+
+      companiesInOrder = screen.getAllByTestId("application-row").map((row) => row.textContent);
+      expect(companiesInOrder[0]).toContain("High Score Co");
+    });
+  });
+
+  describe("match-score tri-state rendering (ticket 12f2508)", () => {
+    it("renders a pending badge, not a blank or zero value, for an application with a null matchScore", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Pending Co", role: "A", matchScore: null }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+
+      expect(screen.getByTestId("match-score-pending")).toBeInTheDocument();
+      expect(screen.queryByTestId("match-score-badge")).not.toBeInTheDocument();
+      expect(screen.getByTestId("match-score-pending").textContent).not.toBe("");
+      expect(screen.getByTestId("match-score-pending").textContent).not.toContain("0");
+    });
+
+    it("renders the real score -- including a real 0 -- not a pending badge, for an application with a non-null matchScore", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Zero Score Co", role: "A", matchScore: 0 }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+
+      expect(screen.queryByTestId("match-score-pending")).not.toBeInTheDocument();
+      expect(screen.getByTestId("match-score-badge")).toBeInTheDocument();
+      expect(screen.getByTestId("match-score-badge").textContent).toContain("0");
+    });
+
+    it("keeps the rationale hidden until the match-score badge is clicked, then shows it, then hides it again", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Scored Co",
+            role: "A",
+            matchScore: 87,
+            rationale: "Strong backend overlap; missing recent Kubernetes experience.",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+
+      expect(screen.queryByTestId("match-rationale")).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByTestId("match-score-toggle"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("match-rationale")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("match-rationale").textContent).toBe(
+        "Strong backend overlap; missing recent Kubernetes experience.",
+      );
+
+      fireEvent.click(screen.getByTestId("match-score-toggle"));
+
+      await waitFor(() => {
+        expect(screen.queryByTestId("match-rationale")).not.toBeInTheDocument();
+      });
+    });
+
+    it("has no way to expand a rationale for a pending (unscored) row -- there is no score to click", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Pending Co", role: "A", matchScore: null }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+
+      expect(screen.queryByTestId("match-score-toggle")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("match-rationale")).not.toBeInTheDocument();
+    });
+  });
+
+  describe("row footprint stability (ticket 12f2508)", () => {
+    it("renders a scored row's default (collapsed) DOM with the same row padding/structure as a pending row -- the rationale is absent, not merely hidden, until expanded", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Pending Co",
+            role: "A",
+            matchScore: null,
+          }),
+          makeApplication({
+            id: "2",
+            company: "Scored Co",
+            role: "B",
+            matchScore: 87,
+            rationale: "Strong backend overlap; missing recent Kubernetes experience.",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+
+      const rows = screen.getAllByTestId("application-row");
+      const pendingRow = rows.find((row) => row.textContent?.includes("Pending Co")) as HTMLElement;
+      const scoredRow = rows.find((row) => row.textContent?.includes("Scored Co")) as HTMLElement;
+
+      // Both rows keep the exact same row-level padding/layout classes --
+      // adding the match-score badge/toggle did not change the row
+      // container's own box model. Both fixtures share the same
+      // (unoverridden) currentStatus, so their outer className should be
+      // byte-identical -- the only difference between the two rows is
+      // which badge renders INSIDE the row, not the row container itself.
+      expect(pendingRow.className).toContain("py-2");
+      expect(pendingRow.className).toContain("pl-3");
+      expect(pendingRow.className).toContain("pr-2");
+      expect(scoredRow.className).toBe(pendingRow.className);
+      // Neither row renders the rationale paragraph by default -- the
+      // scored row's rationale is collapsed, not merely visually hidden:
+      // the node itself doesn't exist until the badge is clicked (see the
+      // tri-state describe block above for that interaction).
+      expect(within(pendingRow).queryByTestId("match-rationale")).not.toBeInTheDocument();
+      expect(within(scoredRow).queryByTestId("match-rationale")).not.toBeInTheDocument();
+      // Exactly one direct child wrapping the company/role/buttons/badges
+      // row -- the only structural addition versus the pre-ticket markup
+      // is this one wrapping div (replacing the row's own former
+      // items-center/justify-between classes, now moved onto it), which
+      // adds no padding/margin of its own and so no height.
+      expect(scoredRow.children).toHaveLength(1);
+      expect(pendingRow.children).toHaveLength(1);
+    });
+
+    it("only grows the clicked row's own DOM when its rationale is expanded -- sibling rows are unaffected", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Scored Co One",
+            role: "A",
+            matchScore: 70,
+            rationale: "Rationale one.",
+          }),
+          makeApplication({
+            id: "2",
+            company: "Scored Co Two",
+            role: "B",
+            matchScore: 80,
+            rationale: "Rationale two.",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+
+      const rows = screen.getAllByTestId("application-row");
+      const rowOne = rows.find((row) => row.textContent?.includes("Scored Co One")) as HTMLElement;
+      const rowTwo = rows.find((row) => row.textContent?.includes("Scored Co Two")) as HTMLElement;
+
+      fireEvent.click(within(rowOne).getByTestId("match-score-toggle"));
+
+      await waitFor(() => {
+        expect(within(rowOne).getByTestId("match-rationale")).toBeInTheDocument();
+      });
+      expect(within(rowTwo).queryByTestId("match-rationale")).not.toBeInTheDocument();
+      expect(rowOne.children).toHaveLength(2);
+      expect(rowTwo.children).toHaveLength(1);
     });
   });
 

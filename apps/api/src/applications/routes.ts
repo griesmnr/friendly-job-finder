@@ -162,6 +162,16 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
             jobUrl: application.jobUrl,
             createdAt: application.createdAt.toISOString(),
             currentStatus: latest?.status ?? null,
+            // Match-scoring fields (ticket 12f2508, epic 9e55f38 child 4 of
+            // 5) -- passed straight through from the Application the query
+            // layer already loaded; see Application's own doc comment in
+            // src/db/types.ts for the all-six-null-together contract.
+            matchScore: application.matchScore,
+            rationale: application.rationale,
+            levelFit: application.levelFit,
+            levelFitNote: application.levelFitNote,
+            strengths: application.strengths,
+            gaps: application.gaps,
             statusHistory: fullHistory.slice(-STATUS_HISTORY_LIMIT).map((event) => ({
               id: event.id,
               status: event.status,

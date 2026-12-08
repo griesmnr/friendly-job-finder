@@ -13,6 +13,7 @@ import {
   getCurrentApplicationStatus,
   linkResumeToUser,
   listApplicationsForUser,
+  saveJobScore,
 } from "../src/db/queries.js";
 import { truncateTestTables } from "./helpers/test-db-guard.js";
 
@@ -219,6 +220,80 @@ describe("GET /applications", () => {
     const returnedWithoutUrl = body.applications.find((a) => a.id === withoutUrl.id);
     expect(returnedWithUrl?.jobUrl).toBe("https://jobs.example.com/acme/staff-engineer");
     expect(returnedWithoutUrl?.jobUrl).toBeNull();
+  });
+
+  it("returns all six match-scoring fields for a scored application, and all six null for one that hasn't been scored yet (ticket 12f2508)", async () => {
+    // This is the dashboard-UI ticket's own wiring: GET /applications
+    // previously never returned match_score/rationale/level_fit/
+    // level_fit_note/strengths/gaps at all (see this file's "schema drift
+    // guards" describe block -- they were real columns, deliberately left
+    // off ApplicationRow/APPLICATION_COLUMNS until this ticket). Checks
+    // both halves of the "not yet scored" contract: a genuinely scored row
+    // round-trips every field, and an unscored row comes back with real
+    // SQL NULLs (never 0, an empty string, or an empty array -- any of
+    // which would misreport "pending" as "scored with a zero/empty
+    // result").
+    const app = buildApp({ logger: false });
+    const user = await createUser("scored-apps@example.com");
+    const token = await signInAs(user.id);
+
+    const scored = await createApplication({
+      userId: user.id,
+      company: "Scored Co",
+      role: "Senior Engineer",
+    });
+    await saveJobScore(scored.id, {
+      matchScore: 87,
+      rationale: "Strong backend overlap; missing recent Kubernetes experience.",
+      levelFit: "well_matched",
+      levelFitNote: "Posting's level matches this candidate's experience.",
+      strengths: ["Node.js", "Postgres"],
+      gaps: ["Kubernetes"],
+    });
+    const unscored = await createApplication({
+      userId: user.id,
+      company: "Unscored Co",
+      role: "Staff Engineer",
+    });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as {
+      applications: Array<{
+        id: string;
+        matchScore: number | null;
+        rationale: string | null;
+        levelFit: string | null;
+        levelFitNote: string | null;
+        strengths: string[] | null;
+        gaps: string[] | null;
+      }>;
+    };
+    const returnedScored = body.applications.find((a) => a.id === scored.id);
+    const returnedUnscored = body.applications.find((a) => a.id === unscored.id);
+
+    expect(returnedScored?.matchScore).toBe(87);
+    expect(returnedScored?.rationale).toBe(
+      "Strong backend overlap; missing recent Kubernetes experience.",
+    );
+    expect(returnedScored?.levelFit).toBe("well_matched");
+    expect(returnedScored?.levelFitNote).toBe(
+      "Posting's level matches this candidate's experience.",
+    );
+    expect(returnedScored?.strengths).toEqual(["Node.js", "Postgres"]);
+    expect(returnedScored?.gaps).toEqual(["Kubernetes"]);
+
+    expect(returnedUnscored?.matchScore).toBeNull();
+    expect(returnedUnscored?.rationale).toBeNull();
+    expect(returnedUnscored?.levelFit).toBeNull();
+    expect(returnedUnscored?.levelFitNote).toBeNull();
+    expect(returnedUnscored?.strengths).toBeNull();
+    expect(returnedUnscored?.gaps).toBeNull();
   });
 
   it("returns null currentStatus and empty history for an application with no status events yet", async () => {
@@ -872,7 +947,7 @@ describe("schema drift guards (ticket 9758507, following f33049c's job_url findi
   // ApplicationRow/Application, update BOTH of these tests' expected
   // column lists and the fixture below -- that is the maintenance cost of
   // a hand-maintained guard, traded deliberately for not needing a bigger
-  // framework for one seven-column table.
+  // framework for this table (13 columns as of ticket 12f2508).
 
   it("keeps the applications table's real columns in sync with what the application queries assume", async () => {
     const result = await pool.query<{ column_name: string }>(
@@ -889,13 +964,10 @@ describe("schema drift guards (ticket 9758507, following f33049c's job_url findi
     //
     // match_score/rationale/level_fit/level_fit_note/strengths/gaps
     // (ticket bde55f3, epic 9e55f38) are REAL columns as of
-    // add-match-scoring-columns-to-applications.ts, but are deliberately
-    // NOT in ApplicationRow/APPLICATION_COLUMNS yet -- this ticket is
-    // schema + the async scoring trigger only; wiring them into
-    // ApplicationRow/Application/mapApplicationRow (and this list's
-    // sibling test below, which iterates ApplicationRow's own fields) is
-    // later work in the same epic. Listed here so this test, which reads
-    // the table's REAL columns independently of any TS type, still passes.
+    // add-match-scoring-columns-to-applications.ts, and as of ticket
+    // 12f2508 (epic 9e55f38, child 4 of 5) are now also wired into
+    // ApplicationRow/APPLICATION_COLUMNS/Application/mapApplicationRow so
+    // GET /applications can surface them to the dashboard.
     const expectedColumns = [
       "id",
       "user_id",
@@ -931,6 +1003,19 @@ describe("schema drift guards (ticket 9758507, following f33049c's job_url findi
       // round trip, not merely *a* value.
       jobUrl: "https://example.com/drift-guard-job",
     });
+    // Same "real, non-null value for every nullable field" reasoning for
+    // the six match-scoring columns (ticket 12f2508 wired these into
+    // ApplicationRow/mapApplicationRow): a dropped column here reads back
+    // `undefined`, not `null`, so `toBe(87)`/`toEqual([...])` below catch
+    // it the same way the jobUrl assertion already does.
+    await saveJobScore(created.id, {
+      matchScore: 87,
+      rationale: "Strong overlap on core requirements.",
+      levelFit: "well_matched",
+      levelFitNote: "Matches the posting's stated level.",
+      strengths: ["TypeScript"],
+      gaps: ["GraphQL"],
+    });
 
     const page = await listApplicationsForUser(user.id, { limit: 10, offset: 0 });
 
@@ -943,5 +1028,11 @@ describe("schema drift guards (ticket 9758507, following f33049c's job_url findi
     expect(application.notes).toBe("some notes");
     expect(application.jobUrl).toBe("https://example.com/drift-guard-job");
     expect(application.createdAt).toBeInstanceOf(Date);
+    expect(application.matchScore).toBe(87);
+    expect(application.rationale).toBe("Strong overlap on core requirements.");
+    expect(application.levelFit).toBe("well_matched");
+    expect(application.levelFitNote).toBe("Matches the posting's stated level.");
+    expect(application.strengths).toEqual(["TypeScript"]);
+    expect(application.gaps).toEqual(["GraphQL"]);
   });
 });

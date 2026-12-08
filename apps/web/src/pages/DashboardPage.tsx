@@ -40,6 +40,86 @@ import { DATA_SOURCE_LABELS, FIRST_SEARCH_PREFS_SAVE_FLAG } from "@/pages/Prefer
 type LoadState = "loading" | "redirecting" | "error" | "loaded";
 
 /**
+ * "score" (best-match-first) is the default (see the `sortOrder` state's
+ * own comment) -- "recent" keeps this page's pre-existing behavior
+ * (whatever relative order the applications already arrived in from GET
+ * /applications, newest-created first) for a user who prefers that.
+ */
+type SortOrder = "score" | "recent";
+
+/**
+ * Orders two applications by matchScore, best (highest) first, for the
+ * "score" SortOrder. `null` (ticket 12f2508: not yet scored, or scoring
+ * stayed disabled/failed -- see ApplicationResponse's own doc comment in
+ * packages/shared) always sinks below every real score, including 0 --
+ * matchScore's valid range is 0-100, so a plain falsy/missing check would
+ * wrongly treat a real low score the same as "pending." Two pending rows,
+ * or two equal real scores, compare equal here -- Array.prototype.sort has
+ * been a stable sort since ES2019 (true in Node 22 and every evergreen
+ * browser this app targets), so ties keep their relative order from
+ * whatever the caller's own comparison (e.g. backlog-first) already gave
+ * them, rather than this function having to re-derive a tiebreaker.
+ */
+function compareByMatchScore(a: number | null, b: number | null): number {
+  if (a === null && b === null) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+  return b - a;
+}
+
+/**
+ * Two-option toggle between the two SortOrder values -- same "real
+ * <button> wrapping styling, aria-pressed carries the selected state"
+ * pattern StatusFilterPills (components/dashboard/StatusFilterPills.tsx)
+ * already established for this page's status pills, kept local to this
+ * file rather than factored out alongside that component: unlike the
+ * status pills, this toggle has no per-status color/count data to look
+ * up, so there's nothing shared worth a common abstraction yet.
+ */
+function SortOrderToggle({
+  active,
+  onChange,
+}: {
+  active: SortOrder;
+  onChange: (value: SortOrder) => void;
+}) {
+  const options: Array<{ value: SortOrder; label: string; testId: string }> = [
+    { value: "score", label: "Best match", testId: "sort-order-score" },
+    { value: "recent", label: "Newest", testId: "sort-order-recent" },
+  ];
+  return (
+    <div
+      data-testid="sort-order-toggle"
+      className="flex items-center gap-2 text-xs text-muted-foreground"
+    >
+      <span className="font-medium">Sort:</span>
+      <div className="flex items-center gap-1">
+        {options.map((option) => {
+          const isActive = active === option.value;
+          return (
+            <button
+              key={option.value}
+              type="button"
+              data-testid={option.testId}
+              aria-pressed={isActive}
+              onClick={() => onChange(option.value)}
+              className={cn(
+                "inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold whitespace-nowrap transition",
+                isActive
+                  ? "bg-foreground text-background"
+                  : "bg-secondary text-secondary-foreground hover:bg-secondary/80",
+              )}
+            >
+              {option.label}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+/**
  * How long to wait between each re-poll of GET /search/status while a run
  * is in progress (ticket 8d8d3d1). Same bounded-backoff SHAPE as
  * PreferencesPage's SUGGESTION_RETRY_DELAYS_MS (first check happens
@@ -205,6 +285,15 @@ export default function DashboardPage() {
   const [displayName, setDisplayName] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<StatusFilterValue>("all");
   const [search, setSearch] = useState("");
+  // Ticket 12f2508 (epic 9e55f38 child 4 of 5), per Nicole's own follow-up
+  // comment on that ticket: the default landing view (statusFilter's own
+  // default, "all", above) must be sorted best-match-first, not merely
+  // offer that as a toggle a user has to discover -- so "score" is the
+  // initial value, not "recent". Deliberately orthogonal to statusFilter
+  // (no custom logic coupling the two, per that same comment): whichever
+  // status pill is active, this sort order applies to whatever rows pass
+  // the filter, same as it would with no filter active at all.
+  const [sortOrder, setSortOrder] = useState<SortOrder>("score");
 
   // Dashboard nudge signal (ticket 476f4a3, epic c02e645's fourth child):
   // whether the signed-in user has EVER saved application preferences, per
@@ -1120,7 +1209,9 @@ export default function DashboardPage() {
   }, [applications]);
 
   // The list actually rendered: status-filtered, then search-filtered,
-  // then backlog-first sorted -- in that order, though filter/search are
+  // then backlog-first sorted (and, within each of those two groups,
+  // best-match-first sorted when sortOrder is "score" -- see
+  // compareByMatchScore) -- in that order, though filter/search are
   // commutative with each other so the order between those two doesn't
   // matter, only that sorting happens last so it governs final render
   // order.
@@ -1146,9 +1237,22 @@ export default function DashboardPage() {
         // disturbs relative order within either group.
         const aBacklog = a.currentStatus === "backlog" ? 0 : 1;
         const bBacklog = b.currentStatus === "backlog" ? 0 : 1;
-        return aBacklog - bBacklog;
+        if (aBacklog !== bBacklog) return aBacklog - bBacklog;
+        // Ticket 12f2508: best-match-first WITHIN the backlog/non-backlog
+        // group, not instead of it -- Nicole's own reasoning (see that
+        // ticket's comment #1) is that match score is a real
+        // prioritization signal only for applications not yet acted on
+        // (backlog), and merely FYI once past that, so there's no need for
+        // special-case logic that scores ONLY within backlog; applying the
+        // same comparator to both groups is simpler and does no harm to
+        // the FYI group. "recent" skips this and keeps the groups in
+        // whatever order they already had (today's pre-ticket behavior).
+        if (sortOrder === "score") {
+          return compareByMatchScore(a.matchScore, b.matchScore);
+        }
+        return 0;
       });
-  }, [applications, statusFilter, search]);
+  }, [applications, statusFilter, search, sortOrder]);
 
   if (state === "loading" || state === "redirecting") {
     // Deliberately bare: this is either a brief fetch-in-flight state or
@@ -1416,15 +1520,18 @@ export default function DashboardPage() {
                 active={statusFilter}
                 onChange={setStatusFilter}
               />
-              <input
-                type="search"
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
-                placeholder="Search by company or role..."
-                aria-label="Search applications by company or role"
-                data-testid="application-search"
-                className="h-9 w-full rounded-md border border-border bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring sm:w-64"
-              />
+              <div className="flex flex-wrap items-center gap-3">
+                <input
+                  type="search"
+                  value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                  placeholder="Search by company or role..."
+                  aria-label="Search applications by company or role"
+                  data-testid="application-search"
+                  className="h-9 w-full rounded-md border border-border bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring sm:w-64"
+                />
+                <SortOrderToggle active={sortOrder} onChange={setSortOrder} />
+              </div>
             </div>
 
             {visibleApplications.length === 0 ? (
@@ -1521,6 +1628,14 @@ function ApplicationRow({
   // status in another tab since this page loaded, etc.) must not look like
   // it succeeded.
   const [actionError, setActionError] = useState<string | null>(null);
+
+  // Ticket 12f2508: the rationale is collapsed by default on every row --
+  // clicking the match-score badge reveals it. Collapsed is the row's
+  // normal, loaded state, so this starting as `false` is what keeps the
+  // row's default footprint unchanged from before this ticket (see the
+  // rationale <p> below, which simply isn't rendered at all while this is
+  // false -- not hidden via CSS, not present-but-empty).
+  const [showRationale, setShowRationale] = useState(false);
 
   // "Apply for me" (ticket ae8519d) is purely visual/state scaffolding --
   // there is no apply mechanism behind it yet (a separate future epic).
@@ -1652,6 +1767,14 @@ function ApplicationRow({
     onMarkedNotInterested(application.id, result.data);
   }
 
+  // Ticket 12f2508: `=== null`, never a plain falsy check -- matchScore's
+  // valid range (0-100) includes 0, a real low score that a falsy check
+  // would wrongly render as "pending" (same tri-state bug class already
+  // caught twice this session on applicationPreferencesConfigured/
+  // searchPreferencesConfigured; see ApplicationResponse's own doc comment
+  // in packages/shared for why null specifically means "not yet scored").
+  const isScored = application.matchScore !== null;
+
   return (
     <motion.div
       variants={{ hidden: { opacity: 0, y: 6 }, visible: { opacity: 1, y: 0 } }}
@@ -1659,73 +1782,126 @@ function ApplicationRow({
       data-testid="application-row"
       data-status={status ?? "none"}
       className={cn(
-        "flex items-center justify-between gap-3 rounded-md border-l-4 py-2 pl-3 pr-2",
+        "flex flex-col rounded-md border-l-4 py-2 pl-3 pr-2",
         accentClass ?? "border-l-transparent",
       )}
     >
-      <div className="flex min-w-0 items-baseline gap-2">
-        <span className="font-medium">{application.company}</span>
-        <span className="text-sm text-muted-foreground">{application.role}</span>
-      </div>
-      <div className="flex shrink-0 items-center gap-2">
-        {actionError ? (
-          <span className="text-xs text-destructive" data-testid="not-interested-error">
-            {actionError}
-          </span>
-        ) : null}
-        {showApplyForMeToast ? (
-          <span className="text-xs text-muted-foreground" data-testid="apply-for-me-toast">
-            Apply-bot isn't built yet -- coming soon
-          </span>
-        ) : null}
-        {showApplyManually ? (
-          // A real `<a>`, not a JS-driven window.open: this is a plain
-          // external-URL link with no logic to run first, so the anchor
-          // itself is both simpler and more correct (middle-click/open-in-
-          // new-tab/copy-link all keep working for free) than wiring up a
-          // click handler. target="_blank" + rel="noopener noreferrer" is
-          // required, not optional, for a real external link like this --
-          // noopener stops the opened tab from reaching back via
-          // window.opener, noreferrer drops the Referer header.
-          <Button asChild variant="ghost" size="sm">
-            <a
-              href={application.jobUrl ?? undefined}
-              target="_blank"
-              rel="noopener noreferrer"
-              data-testid="apply-manually-button"
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex min-w-0 items-baseline gap-2">
+          <span className="font-medium">{application.company}</span>
+          <span className="text-sm text-muted-foreground">{application.role}</span>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          {actionError ? (
+            <span className="text-xs text-destructive" data-testid="not-interested-error">
+              {actionError}
+            </span>
+          ) : null}
+          {showApplyForMeToast ? (
+            <span className="text-xs text-muted-foreground" data-testid="apply-for-me-toast">
+              Apply-bot isn't built yet -- coming soon
+            </span>
+          ) : null}
+          {showApplyManually ? (
+            // A real `<a>`, not a JS-driven window.open: this is a plain
+            // external-URL link with no logic to run first, so the anchor
+            // itself is both simpler and more correct (middle-click/open-in-
+            // new-tab/copy-link all keep working for free) than wiring up a
+            // click handler. target="_blank" + rel="noopener noreferrer" is
+            // required, not optional, for a real external link like this --
+            // noopener stops the opened tab from reaching back via
+            // window.opener, noreferrer drops the Referer header.
+            <Button asChild variant="ghost" size="sm">
+              <a
+                href={application.jobUrl ?? undefined}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="apply-manually-button"
+              >
+                Open job page
+              </a>
+            </Button>
+          ) : null}
+          {showApplyForMe ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              data-testid="apply-for-me-button"
+              onClick={handleApplyForMe}
+              disabled={!applicationPreferencesConfigured}
             >
-              Open job page
-            </a>
-          </Button>
-        ) : null}
-        {showApplyForMe ? (
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            data-testid="apply-for-me-button"
-            onClick={handleApplyForMe}
-            disabled={!applicationPreferencesConfigured}
+              Apply for me
+            </Button>
+          ) : null}
+          {isDismissible ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              data-testid="not-interested-button"
+              onClick={handleNotInterested}
+              disabled={isSubmitting}
+            >
+              {isSubmitting ? "Updating..." : "Not interested"}
+            </Button>
+          ) : null}
+          {/*
+            Ticket 12f2508: match score + rationale, without growing the
+            row -- both the pending badge and the scored badge are the SAME
+            compact pill size Badge already renders for every status, just
+            another pill in this same shrink-0 row. The rationale itself is
+            NOT rendered here at all (see the <p> below, outside this row)
+            unless showRationale is true, so clicking the scored badge is
+            the only thing that can grow this row's height, and only for
+            that one row.
+          */}
+          {isScored ? (
+            <button
+              type="button"
+              data-testid="match-score-toggle"
+              aria-expanded={showRationale}
+              aria-label={`Match score ${application.matchScore} -- ${showRationale ? "hide" : "show"} rationale`}
+              onClick={() => setShowRationale((value) => !value)}
+              className="rounded-full focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <Badge
+                variant="default"
+                data-testid="match-score-badge"
+                className="cursor-pointer select-none shrink-0"
+              >
+                Match {application.matchScore}
+              </Badge>
+            </button>
+          ) : (
+            // Confirmed-null, not "not loaded yet" -- by the time this row
+            // renders, the applications page-level fetch has already
+            // resolved (DashboardPage's `state === "loading"` check returns
+            // before any row ever mounts), so a null matchScore here is a
+            // real signal from the server: this application genuinely
+            // hasn't been scored yet, not a value still in flight.
+            <Badge
+              variant="default"
+              data-testid="match-score-pending"
+              className="opacity-60 shrink-0"
+            >
+              Scoring…
+            </Badge>
+          )}
+          <Badge
+            variant={meta?.variant ?? "default"}
+            data-testid="status-badge"
+            className="shrink-0"
           >
-            Apply for me
-          </Button>
-        ) : null}
-        {isDismissible ? (
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            data-testid="not-interested-button"
-            onClick={handleNotInterested}
-            disabled={isSubmitting}
-          >
-            {isSubmitting ? "Updating..." : "Not interested"}
-          </Button>
-        ) : null}
-        <Badge variant={meta?.variant ?? "default"} data-testid="status-badge" className="shrink-0">
-          {label}
-        </Badge>
+            {label}
+          </Badge>
+        </div>
       </div>
+      {showRationale && isScored ? (
+        <p data-testid="match-rationale" className="mt-1 text-xs text-muted-foreground">
+          {application.rationale ?? "No rationale available for this score."}
+        </p>
+      ) : null}
     </motion.div>
   );
 }
