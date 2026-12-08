@@ -308,6 +308,63 @@ export default function DashboardPage() {
   // as the mount-time check resolving could still slip past it.
   const pollLoopActiveRef = useRef(false);
 
+  /**
+   * Staleness guard for `refetchApplications` (ticket 0d3604f -- found by
+   * da2262c's opus review; broadened after a second opus review on this
+   * same ticket found the original scope too narrow). This is a DIFFERENT
+   * concern from `generationRef` above, not a reuse of it: `generationRef`
+   * answers "is this mount/StrictMode-cycle still current" (one value per
+   * component lifetime, bumped on mount/unmount); this answers "has the
+   * `applications` list changed, via refetchApplications or via
+   * handleMarkedNotInterested's direct local update (see case 2 below),
+   * more recently than this particular `refetchApplications` call was
+   * issued" -- i.e. would applying this response now overwrite something
+   * newer from one of those two paths.
+   *
+   * NOT covered: `loadApplications`'s initial mount-time load (the
+   * `setApplications`/`setPagination` call below, right after this
+   * component's first `listApplications()` resolves) does not read or
+   * bump this ref at all. If that initial load resolves after a
+   * same-tick `refetchApplications` completes, its stale response can
+   * still overwrite the fresher refetched state -- a pre-existing gap in
+   * the same race family, not introduced by this ticket, and NOT fixed
+   * here. Tracked separately as a known gap in ticket 88b54a3.
+   *
+   * Two distinct races this guards against:
+   *
+   * 1. refetch-vs-refetch: `refetchApplications` can be, and is, called
+   *    from more than one place that can race each other -- the periodic
+   *    mid-run refetch (da2262c) and the "Not interested" dismiss flow's
+   *    `onStatusConflict` refetch (f1c6cc0) can both be in flight at once,
+   *    with no guarantee the one issued FIRST also resolves first. Without
+   *    this guard, an older request's response landing after a newer
+   *    request's response would overwrite the newer (correct) state with
+   *    stale data.
+   *
+   * 2. refetch-vs-direct-local-update: `handleMarkedNotInterested`'s
+   *    success path updates `applications` directly via `setApplications`,
+   *    WITHOUT going through `refetchApplications` at all. If a refetch was
+   *    already in flight when that direct update happened, the refetch's
+   *    sequence number predates the dismissal and its response -- once it
+   *    finally resolves -- would otherwise look just as "latest" as it did
+   *    when issued, and would overwrite the dismissal with the stale
+   *    pre-dismissal data it fetched (reverting the row from "Not
+   *    interested" back to its prior status). `handleMarkedNotInterested`
+   *    therefore also bumps this same ref on its direct-update path, even
+   *    though it never calls `refetchApplications` itself, specifically so
+   *    any refetch already in flight at that moment is retroactively marked
+   *    stale and gets discarded when it resolves.
+   *
+   * In both cases the ref is incremented when a change is ISSUED or applied
+   * (not when a fetch resolves), so overlapping operations always capture
+   * different sequence numbers in the order they occurred, regardless of
+   * resolution order. A `refetchApplications` response is only applied to
+   * state if its own captured sequence number is still the latest one by
+   * the time it comes back -- otherwise it's discarded, even if it happens
+   * to be the response that resolved most recently.
+   */
+  const refetchSequenceRef = useRef(0);
+
   useEffect(() => {
     generationRef.current += 1;
     const myGeneration = generationRef.current;
@@ -678,8 +735,19 @@ export default function DashboardPage() {
    * refetch. Keyed by id and otherwise a no-op if that id isn't in the
    * currently-loaded page -- defensive only; ApplicationRow can't call
    * this for an id that didn't come from this same `applications` list.
+   *
+   * Bumps `refetchSequenceRef` (ticket 0d3604f, second opus review) even
+   * though this function never calls `refetchApplications` itself: this is
+   * a direct local update to `applications`, and a `refetchApplications`
+   * call issued (but not yet resolved) BEFORE this dismissal would
+   * otherwise still look "latest" when it eventually resolves, overwriting
+   * this dismissal with the stale pre-dismissal data it fetched. Bumping
+   * here means any such already-in-flight refetch is retroactively stale
+   * by the time it comes back, and gets discarded instead of reverting
+   * this change. See `refetchSequenceRef`'s own doc comment above.
    */
   function handleMarkedNotInterested(applicationId: string, event: ApplicationStatusEventResponse) {
+    refetchSequenceRef.current += 1;
     setApplications((previous) =>
       previous.map((application) =>
         application.id === applicationId
@@ -707,9 +775,28 @@ export default function DashboardPage() {
    * Silent on failure here (keeps whatever was already loaded) -- the
    * inline error message ApplicationRow already shows is what tells the
    * user something didn't go as expected either way.
+   *
+   * Guarded against out-of-order responses (ticket 0d3604f) via
+   * `refetchSequenceRef` -- see that ref's own doc comment above for why
+   * this is a distinct mechanism from `generationRef`. The sequence number
+   * is captured right after it's incremented, i.e. at the moment this
+   * request is issued, not after `listApplications()` resolves; the
+   * response is only applied to state if no NEWER call to
+   * `refetchApplications` has been issued in the meantime.
    */
   async function refetchApplications() {
+    refetchSequenceRef.current += 1;
+    const mySequence = refetchSequenceRef.current;
+
     const result = await listApplications();
+    if (mySequence !== refetchSequenceRef.current) {
+      // A newer refetchApplications() call was issued after this one --
+      // this response is stale, out-of-order, and would overwrite fresher
+      // state (e.g. un-reverting a dismissal that happened in between).
+      // Discard it rather than apply it.
+      return;
+    }
+
     if (result.ok) {
       setApplications(result.data.applications);
       setPagination(result.data.pagination);
