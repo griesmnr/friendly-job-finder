@@ -3496,6 +3496,137 @@ describe("DashboardPage", () => {
           vi.useRealTimers();
         }
       });
+
+      it("does no post-refetch work once unmounted while a periodic refetch is itself still in flight (the generation check after its await, not just the next poll timer)", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          let statusCallCount = 0;
+          let applicationsCallCount = 0;
+          // Held open: the periodic in-progress refetch's response is not
+          // delivered until the test says so, which is after unmount.
+          let resolvePeriodicRefetch: (() => void) | undefined;
+          const periodicRefetchResponse = new Promise<Response>((resolve) => {
+            resolvePeriodicRefetch = () => resolve(jsonResponse(EMPTY_APPLICATIONS));
+          });
+          const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/search/status")) {
+              statusCallCount += 1;
+              return Promise.resolve(
+                jsonResponse(statusResponse({ running: true, lastRun: null })),
+              );
+            }
+            if (url.includes("/applications")) {
+              applicationsCallCount += 1;
+              // Call 1 is the page's own mount-time load and resolves
+              // normally. Call 2 is the first periodic in-progress refetch
+              // (attempt 2) and stays pending.
+              return applicationsCallCount === 1
+                ? Promise.resolve(jsonResponse(EMPTY_APPLICATIONS))
+                : periodicRefetchResponse;
+            }
+            return Promise.resolve(jsonResponse(EMPTY_APPLICATIONS));
+          });
+          vi.stubGlobal("fetch", fetchMock);
+
+          const { unmount } = render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("run-search-now-button")).toBeDisabled();
+          });
+
+          // Advance to attempt 2, where the periodic refetch fires and then
+          // hangs. Confirm it really is in flight before unmounting.
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(
+              SEARCH_STATUS_POLL_DELAYS_MS[0] + SEARCH_STATUS_POLL_DELAYS_MS[1] + 500,
+            );
+          });
+          expect(applicationsCallCount).toBe(2);
+
+          unmount();
+          const statusCallsAtUnmount = statusCallCount;
+          const applicationsCallsAtUnmount = applicationsCallCount;
+          const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+
+          // The in-flight refetch now resolves AFTER unmount. Its
+          // post-await generation check must stop the loop from scheduling
+          // another poll timer or doing any further work.
+          await act(async () => {
+            resolvePeriodicRefetch?.();
+            await vi.advanceTimersByTimeAsync(100);
+          });
+          expect(setTimeoutSpy).not.toHaveBeenCalled();
+          setTimeoutSpy.mockRestore();
+
+          // Then advance well past every remaining poll and refetch point.
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(120000);
+          });
+
+          expect(statusCallCount).toBe(statusCallsAtUnmount);
+          expect(applicationsCallCount).toBe(applicationsCallsAtUnmount);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("renders a newly found application in the list WHILE the run is still in progress (button still disabled), proving the periodic refetch's data is applied, not merely fetched", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          let applicationsCallCount = 0;
+          const midRunApplications: ListApplicationsResponse = {
+            applications: [
+              makeApplication({ id: "mid-run-1", company: "Mid-Run Co", role: "Found Mid Run" }),
+            ],
+            pagination: { limit: 20, offset: 0, total: 1 },
+          };
+          const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/search/status")) {
+              // Run never completes during this test, so the only way the
+              // new row can appear is via the periodic in-progress refetch.
+              return Promise.resolve(
+                jsonResponse(statusResponse({ running: true, lastRun: null })),
+              );
+            }
+            if (url.includes("/applications")) {
+              applicationsCallCount += 1;
+              // Call 1 (mount) is empty. The periodic refetch (call 2+)
+              // returns the new row.
+              return Promise.resolve(
+                jsonResponse(applicationsCallCount === 1 ? EMPTY_APPLICATIONS : midRunApplications),
+              );
+            }
+            return Promise.resolve(jsonResponse(EMPTY_APPLICATIONS));
+          });
+          vi.stubGlobal("fetch", fetchMock);
+
+          render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("run-search-now-button")).toBeDisabled();
+          });
+          expect(screen.queryByText("Mid-Run Co")).not.toBeInTheDocument();
+
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(
+              SEARCH_STATUS_POLL_DELAYS_MS[0] + SEARCH_STATUS_POLL_DELAYS_MS[1] + 500,
+            );
+          });
+
+          // The new row is visible in the list...
+          await waitFor(() => {
+            expect(screen.getByText("Mid-Run Co")).toBeInTheDocument();
+          });
+          expect(applicationsCallCount).toBeGreaterThanOrEqual(2);
+          // ...while the run is still shown as in progress.
+          expect(screen.getByTestId("run-search-now-button")).toBeDisabled();
+          expect(screen.getByTestId("run-search-now-spinner")).toBeInTheDocument();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
     });
   });
 });
