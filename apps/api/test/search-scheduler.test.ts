@@ -342,14 +342,19 @@ describe("createSearchScheduler", () => {
         // which is the path this ticket fixes.
         await pool.query("DELETE FROM users WHERE id = $1", [user.id]);
       }
-      // Every call, including the later trigger() below, returns no
-      // postings: that keeps EVERY run in this test on the one new code
-      // path this ticket added (discovered at the final close, with
-      // userExists confirming the user is really gone), rather than the
-      // second run quietly re-exercising the already-existing
-      // after-first-insert (23503) path instead -- which is what returning
-      // a real posting here used to do, for no reason this test needed.
-      // That path already has its own dedicated coverage above.
+      // Returning no postings here keeps this FIRST run on the one new
+      // code path this ticket added (discovered at the final close, with
+      // userExists confirming the user is really gone), rather than
+      // quietly re-exercising the already-existing after-first-insert
+      // (23503) path instead -- which is what returning a real posting
+      // here used to do, for no reason this test needed. That path
+      // already has its own dedicated coverage above.
+      //
+      // What this source returns on a later call (see the second
+      // trigger() below) makes no difference: by then the user is
+      // already deleted, so that run fails immediately at
+      // createSearchRun's own INSERT (FK violation) and this source is
+      // never called a second time.
       return result([]);
     });
     const scheduler = createSearchScheduler(instance, { sources: { greenhouse } });
@@ -370,9 +375,17 @@ describe("createSearchScheduler", () => {
     expect(goneLines[0]?.level).toBe(30);
     expect(entries.some((e) => e.msg === "search run failed")).toBe(false);
 
-    // The slot is free again: a LATER trigger() for the same user id
-    // succeeds, and (per the comment in the fake source above) exercises
-    // the SAME new code path a second time, not the after-first-insert one.
+    // The slot is free again: a LATER trigger() for the same user id is
+    // accepted, which is all this second call is here to prove -- that
+    // the per-user slot was correctly freed after the first run's
+    // failure, so it doesn't stay stuck rejecting later triggers for this
+    // user. It does NOT re-exercise the new "deleted before any insert"
+    // path this ticket fixes: by now the user row is already gone, so
+    // this run fails immediately at createSearchRun's own INSERT (FK
+    // violation), before the source above is ever reached again (it logs
+    // at the old warn level, "search run failed" -- a separate, already-
+    // existing gap for starting a run against an already-deleted user,
+    // not something this ticket changes or needs to fix).
     expect(scheduler.trigger(user.id)).toBe(true);
     await waitUntil(() => !scheduler.isRunning(user.id));
 
