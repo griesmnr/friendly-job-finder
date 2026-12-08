@@ -559,6 +559,7 @@ describe("AshbySource — mapping against real captured responses", () => {
       min: 211400,
       max: 290600,
       currency: "USD",
+      interval: "1 YEAR",
     });
     // Multi-tier: the first tier (NY/SF) has the Salary component this
     // adapter selects — $104K-$143K, not the second tier's $93.6K-$123.7K.
@@ -566,19 +567,27 @@ describe("AshbySource — mapping against real captured responses", () => {
       min: 104000,
       max: 143000,
       currency: "USD",
+      interval: "1 YEAR",
     });
     // Non-USD currency (GBP).
     expect(findJob(jobs, "690c661d-7ef7-472c-841b-2e20fb4c5db3").salaryRange).toEqual({
       min: 60000,
       max: 82000,
       currency: "GBP",
+      interval: "1 YEAR",
     });
     // A real monthly (not annual) Salary component — min === max is a real,
-    // valid single-value range, not a bug.
+    // valid single-value range, not a bug. `interval: "1 MONTH"` (the exact
+    // raw value — see __fixtures__/ashby-real-response-ramp.json, job
+    // 67fadb77-...) is what distinguishes this $11.7K/month stipend from an
+    // annual salary of the same numeric value; without it, a consumer
+    // comparing against an annual expectation would misread this as
+    // $11.7K/year.
     expect(findJob(jobs, "67fadb77-43d8-4449-954b-d4cf2c6d3b8b").salaryRange).toEqual({
       min: 11700,
       max: 11700,
       currency: "USD",
+      interval: "1 MONTH",
     });
     // compensation present (includeCompensation=true was sent) but
     // compensationTiers is empty — comp genuinely not disclosed, not a

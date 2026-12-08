@@ -774,6 +774,15 @@ function mapPayType(
  * live captured fixture, test/sources/__fixtures__/usajobs-real-response.json)
  * — into `NormalizedJob.salaryRange`'s numeric `min`/`max`. Ticket 83612b4.
  *
+ * Also carries the same entry's `RateIntervalCode` (e.g. `"PA"`) into
+ * `salaryRange.interval`, unchanged -- this is the only thing that
+ * disambiguates the period these numbers cover (USAJOBS states hourly
+ * `"PH"` rates in the exact same `min`/`max` numeric fields as annual `"PA"`
+ * ones; `mapPayType` collapses both down to `payType: "salary" | "hourly"`,
+ * which is not precise enough for a consumer doing real arithmetic on
+ * `min`/`max`). `undefined` when `RateIntervalCode` itself is absent, same
+ * no-fabrication discipline as everything else here.
+ *
  * Uses the same single entry (`[0]`) `mapPayType`/`mapCommitment` already
  * key off of, not every entry in the array — consistent with the rest of
  * this adapter's "first entry is the one that matters" reading of
@@ -797,7 +806,11 @@ function mapSalaryRange(
   const max = parseRangeValue(entry.MaximumRange);
   if (min === undefined || max === undefined) return undefined;
 
-  return { min, max };
+  return {
+    min,
+    max,
+    interval: typeof entry.RateIntervalCode === "string" ? entry.RateIntervalCode : undefined,
+  };
 }
 
 /** Trims and parses a `MinimumRange`/`MaximumRange`-style numeric string.

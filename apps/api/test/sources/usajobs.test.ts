@@ -111,10 +111,10 @@ describe("UsajobsSource — mapping against a real captured response", () => {
       locationType: "hybrid",
       location: "Walla Walla, Washington",
       // Real PositionRemuneration: MinimumRange "99954", MaximumRange
-      // "127443" (numeric strings in the raw response — see
-      // usajobs-real-response.json). No CurrencyCode field appears
-      // anywhere on this fixture, so `currency` is omitted.
-      salaryRange: { min: 99954, max: 127443 },
+      // "127443", RateIntervalCode "PA" (numeric strings/code in the raw
+      // response — see usajobs-real-response.json). No CurrencyCode field
+      // appears anywhere on this fixture, so `currency` is omitted.
+      salaryRange: { min: 99954, max: 127443, interval: "PA" },
       jobUrl: "https://www.usajobs.gov:443/job/879434300",
       postedAt: new Date("2026-08-06T00:00:00.0000"),
     });
@@ -131,8 +131,8 @@ describe("UsajobsSource — mapping against a real captured response", () => {
       locationType: "onsite",
       location: "Multiple Locations",
       // Real PositionRemuneration: MinimumRange "55486", MaximumRange
-      // "99314".
-      salaryRange: { min: 55486, max: 99314 },
+      // "99314", RateIntervalCode "PA".
+      salaryRange: { min: 55486, max: 99314, interval: "PA" },
       jobUrl: "https://www.usajobs.gov:443/job/846773600",
       postedAt: new Date("2025-09-29T00:00:00.0000"),
     });
@@ -365,14 +365,17 @@ describe("UsajobsSource — salaryRange (ticket 83612b4)", () => {
 
     const { jobs } = await source.search({ keywords: ["engineer"] });
 
-    // Real fixture values — see usajobs-real-response.json.
+    // Real fixture values — see usajobs-real-response.json. Both carry
+    // RateIntervalCode "PA" (per annum).
     expect(jobs.find((j) => j.externalId === "879434300")?.salaryRange).toEqual({
       min: 99954,
       max: 127443,
+      interval: "PA",
     });
     expect(jobs.find((j) => j.externalId === "846773600")?.salaryRange).toEqual({
       min: 55486,
       max: 99314,
+      interval: "PA",
     });
   });
 

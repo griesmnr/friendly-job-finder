@@ -908,8 +908,12 @@ function mapPayType(item: AshbyJob): NormalizedJob["payType"] | undefined {
 /**
  * Maps the SAME `"Salary"`-typed component `mapPayType` found (first match,
  * scanning tiers/components in the same order) onto `NormalizedJob.
- * salaryRange`'s real numeric `minValue`/`maxValue`/`currencyCode` — ticket
- * 83612b4. Deliberately re-walks the same tiers/components structure rather
+ * salaryRange`'s real numeric `minValue`/`maxValue`/`currencyCode`/`interval`
+ * — ticket 83612b4. `interval` is read off that same component (e.g. `"1
+ * YEAR"`, or the one real `"1 MONTH"` stipend case -- see finding above),
+ * never a second, independently-selected lookup, so it can never disagree
+ * with the period the numbers it's attached to actually cover. Deliberately
+ * re-walks the same tiers/components structure rather
  * than sharing a found-component reference with `mapPayType`, so this stays
  * correct even if a future change makes the two functions select
  * differently; today they select identically, by construction (same
@@ -929,12 +933,13 @@ function mapSalaryRange(item: AshbyJob): NormalizedJob["salaryRange"] | undefine
   for (const tier of tiers) {
     for (const component of tier.components ?? []) {
       if (component.compensationType?.trim().toLowerCase() !== "salary") continue;
-      const { minValue, maxValue, currencyCode } = component;
+      const { minValue, maxValue, currencyCode, interval } = component;
       if (typeof minValue !== "number" || typeof maxValue !== "number") return undefined;
       return {
         min: minValue,
         max: maxValue,
         currency: typeof currencyCode === "string" ? currencyCode : undefined,
+        interval: typeof interval === "string" ? interval : undefined,
       };
     }
   }
