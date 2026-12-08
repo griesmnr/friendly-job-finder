@@ -1,0 +1,103 @@
+import { describe, expect, it } from "vitest";
+import { mergeDotenvOverAmbient } from "../scripts/dev-env.js";
+
+// Ticket 75235c3: found live that an already-exported ambient value for
+// ANTHROPIC_API_KEY/USAJOBS_API_KEY/USAJOBS_USER_AGENT/POSTGRES_HOST wins
+// over a correct .env on every dev-server restart, silently, because
+// neither Node's --env-file flag nor any standard dotenv loader ever
+// overrides an already-set process.env entry. These tests exercise the
+// pure merge function apps/api/scripts/dev.ts uses to invert that: .env
+// wins, not the ambient shell.
+describe("mergeDotenvOverAmbient", () => {
+  it("overrides a stale ambient value with .env's value for the same key", () => {
+    const ambient = { ANTHROPIC_API_KEY: "sk-ant-STALE-from-some-earlier-session" };
+    const { env, overriddenKeys } = mergeDotenvOverAmbient(
+      "ANTHROPIC_API_KEY=sk-ant-REAL-value\n",
+      ambient,
+    );
+
+    expect(env.ANTHROPIC_API_KEY).toBe("sk-ant-REAL-value");
+    expect(overriddenKeys).toEqual(["ANTHROPIC_API_KEY"]);
+  });
+
+  it("overrides an ambient value that was blanked out, not just a differing non-empty one", () => {
+    // Matches the exact incident: USAJOBS_API_KEY/USAJOBS_USER_AGENT were
+    // ambient-set to "" while .env had the real values.
+    const ambient = { USAJOBS_API_KEY: "", USAJOBS_USER_AGENT: "" };
+    const { env, overriddenKeys } = mergeDotenvOverAmbient(
+      "USAJOBS_API_KEY=real-key\nUSAJOBS_USER_AGENT=someone@example.com\n",
+      ambient,
+    );
+
+    expect(env.USAJOBS_API_KEY).toBe("real-key");
+    expect(env.USAJOBS_USER_AGENT).toBe("someone@example.com");
+    expect(overriddenKeys.sort()).toEqual(["USAJOBS_API_KEY", "USAJOBS_USER_AGENT"]);
+  });
+
+  it("overrides a wrong-but-non-blank ambient value, e.g. POSTGRES_HOST", () => {
+    const ambient = { POSTGRES_HOST: "postgres" };
+    const { env, overriddenKeys } = mergeDotenvOverAmbient("POSTGRES_HOST=localhost\n", ambient);
+
+    expect(env.POSTGRES_HOST).toBe("localhost");
+    expect(overriddenKeys).toEqual(["POSTGRES_HOST"]);
+  });
+
+  it("does not report an override when the ambient value already agrees with .env", () => {
+    const ambient = { POSTGRES_HOST: "localhost" };
+    const { env, overriddenKeys } = mergeDotenvOverAmbient("POSTGRES_HOST=localhost\n", ambient);
+
+    expect(env.POSTGRES_HOST).toBe("localhost");
+    expect(overriddenKeys).toEqual([]);
+  });
+
+  it("leaves a key genuinely absent from .env untouched, preserving the app's own default", () => {
+    // Regression guard (ticket 75235c3 acceptance criteria): a var that
+    // .env simply never mentions must NOT be forced to "" or any other
+    // value by this merge -- createAnthropicClientFromEnv's null/disabled
+    // fallback only fires when ANTHROPIC_API_KEY is truly unset, not
+    // merely blank.
+    const ambient = { SOME_UNRELATED_VAR: "whatever-was-already-there" };
+    const { env, overriddenKeys } = mergeDotenvOverAmbient("POSTGRES_HOST=localhost\n", ambient);
+
+    expect(env.SOME_UNRELATED_VAR).toBe("whatever-was-already-there");
+    expect(overriddenKeys).toEqual([]);
+  });
+
+  it("leaves ANTHROPIC_API_KEY unset when it is genuinely absent from both .env and ambient", () => {
+    const ambient: NodeJS.ProcessEnv = {};
+    const { env, overriddenKeys } = mergeDotenvOverAmbient("POSTGRES_HOST=localhost\n", ambient);
+
+    expect(env.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(overriddenKeys).toEqual([]);
+  });
+
+  it("adds a key present only in .env, with nothing ambient to override", () => {
+    const { env, overriddenKeys } = mergeDotenvOverAmbient("NEW_VAR=from-dotenv\n", {});
+
+    expect(env.NEW_VAR).toBe("from-dotenv");
+    expect(overriddenKeys).toEqual([]);
+  });
+
+  it("handles comments and quoted values the way a real .env file uses them", () => {
+    const ambient = { ANTHROPIC_API_KEY: "stale" };
+    const dotenv = [
+      "# a comment",
+      'ANTHROPIC_API_KEY="real value with spaces"',
+      "",
+      "POSTGRES_HOST=localhost",
+    ].join("\n");
+
+    const { env, overriddenKeys } = mergeDotenvOverAmbient(dotenv, ambient);
+
+    expect(env.ANTHROPIC_API_KEY).toBe("real value with spaces");
+    expect(env.POSTGRES_HOST).toBe("localhost");
+    expect(overriddenKeys).toEqual(["ANTHROPIC_API_KEY"]);
+  });
+
+  it("does not mutate the ambient env object it was given", () => {
+    const ambient = { POSTGRES_HOST: "postgres" };
+    mergeDotenvOverAmbient("POSTGRES_HOST=localhost\n", ambient);
+
+    expect(ambient.POSTGRES_HOST).toBe("postgres");
+  });
+});
