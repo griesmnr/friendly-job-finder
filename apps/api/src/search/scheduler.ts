@@ -108,9 +108,10 @@ export function createSearchScheduler(
       );
     } catch (err) {
       if (err instanceof SearchRunUserGoneError) {
-        // Expected and informational, not a crash: the user was deleted
-        // while this run was in flight (e.g. scripts/reset-user.ts). See
-        // 615f83c's merge comment (follow-up #2), which flagged this
+        // Expected and informational, not a crash: the user was deleted,
+        // either while this run was in flight, or (ticket 2a1b1d2)
+        // before the run was even created (e.g. scripts/reset-user.ts).
+        // See 615f83c's merge comment (follow-up #2), which flagged this
         // exact case for whoever built this scheduler.
         app.log.info({ userId, runId: err.runId }, "search run stopped: user no longer exists");
         return;
