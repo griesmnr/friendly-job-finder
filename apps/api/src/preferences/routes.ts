@@ -97,7 +97,7 @@ function parseBody(raw: unknown): FieldResult<Record<string, unknown>> {
     return {
       ok: false,
       message:
-        "Request body must be a JSON object with titleInclude, nearLocations, remoteOk, and dataSources.",
+        "Request body must be a JSON object with titleInclude, nearLocations, remoteOk, expandNearbyCities, and dataSources.",
     };
   }
   return { ok: true, value: raw as Record<string, unknown> };
@@ -190,30 +190,32 @@ function parseRemoteOk(raw: unknown): FieldResult<boolean> {
 }
 
 /**
- * Validates `expandNearbyCities`: a real boolean when present, but --
- * UNLIKE every other field on this route -- OPTIONAL, defaulting to
- * `false` when omitted entirely (ticket 9cdd004, epic d62da24).
+ * Validates `expandNearbyCities`: a required, real boolean (ticket
+ * eb99ac9, epic d62da24).
  *
- * This is a deliberate, narrow exception to parseBody's "every field is
+ * Ticket 9cdd004 made this field OPTIONAL-with-default-false as a
+ * deliberate, narrow, temporary exception to parseBody's "every field is
  * required, missing is never read as a default" rule (see parseBody's own
  * comment for why that rule exists for titleInclude/nearLocations/
- * remoteOk/dataSources): this field did not exist before this ticket, and
- * apps/web's PreferencesPage -- the one real caller of PUT /preferences --
- * does not send it yet (the checkbox UI is epic d62da24's child 3, ticket
- * eb99ac9, not built here). Requiring it strictly would 400 every save
- * that client makes until that later ticket ships, which would be this
- * ticket breaking a currently-working save flow for a feature it isn't
- * even wiring a UI for. Once eb99ac9 lands and always sends this field,
- * this leniency can be tightened to match the others -- nothing here
- * depends on staying lenient forever.
+ * remoteOk/dataSources) -- at the time, apps/web's PreferencesPage, the
+ * one real caller of PUT /preferences, had no checkbox UI yet and so never
+ * sent this field; requiring it strictly then would have 400'd every save
+ * that client made. Ticket eb99ac9 is that checkbox UI: PreferencesPage
+ * now always sends this field (apps/web/src/lib/api.ts's
+ * SavePreferencesInput requires it), so the exception's own stated
+ * condition for staying lenient no longer holds, and leaving it lenient
+ * past that point would mean a malformed/wrong-shaped body that happens to
+ * omit this field keeps being silently read as "false" instead of being
+ * rejected as the malformed request it actually is -- exactly the class of
+ * bug parseBody's own comment describes for the OTHER fields. Required
+ * again now, same as every other field here.
  *
- * A non-boolean, non-undefined value (a typo, a stray `"false"` string)
- * still 400s rather than being silently coerced, same spirit as every
- * other field here.
+ * A non-boolean value (a typo, a stray `"false"` string) still 400s rather
+ * than being silently coerced, same spirit as every other field here.
  */
 function parseExpandNearbyCities(raw: unknown): FieldResult<boolean> {
   if (raw === undefined) {
-    return { ok: true, value: false };
+    return { ok: false, message: "expandNearbyCities is required." };
   }
   if (typeof raw !== "boolean") {
     return { ok: false, message: "expandNearbyCities must be a boolean." };
@@ -450,11 +452,11 @@ export function registerPreferencesRoutes(
       if (!dataSourcesResult.ok) {
         return badRequest(reply, "invalid_data_sources", dataSourcesResult.message);
       }
-      // Validated LAST, deliberately: see parseExpandNearbyCities's own
-      // comment for why this field alone is optional. Checking it last
-      // means a request that's invalid for some OTHER, required field
-      // still reports that field's error first, exactly as it did before
-      // this field existed, regardless of whether this one is present.
+      // Still validated last (now just for a stable, backward-compatible
+      // error order, not because this field is any less required than the
+      // others above -- see parseExpandNearbyCities's own comment): a
+      // request that's invalid for some OTHER field still reports that
+      // field's error first, same ordering as before this field existed.
       const expandNearbyCitiesResult = parseExpandNearbyCities(body.expandNearbyCities);
       if (!expandNearbyCitiesResult.ok) {
         return badRequest(reply, "invalid_expand_nearby_cities", expandNearbyCitiesResult.message);

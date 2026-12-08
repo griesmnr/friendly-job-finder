@@ -216,6 +216,7 @@ describe("savePreferences", () => {
       titleInclude: ["Engineer"],
       nearLocations: ["Austin, TX"],
       remoteOk: false,
+      expandNearbyCities: false,
       dataSources: ["lever" as const],
     };
     vi.stubGlobal(
@@ -244,6 +245,7 @@ describe("savePreferences", () => {
       titleInclude: [],
       nearLocations: [],
       remoteOk: false,
+      expandNearbyCities: false,
       dataSources: [],
     });
 
@@ -257,6 +259,7 @@ describe("savePreferences", () => {
       titleInclude: [],
       nearLocations: [],
       remoteOk: false,
+      expandNearbyCities: false,
       dataSources: [],
     });
 

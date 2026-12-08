@@ -203,6 +203,7 @@ describe("byte order marks match Fastify's default JSON parser", () => {
       titleInclude: ["Engineer"],
       nearLocations: ["Zürich, CH"],
       remoteOk: true,
+      expandNearbyCities: false,
       dataSources: ["greenhouse"],
     };
 
@@ -317,6 +318,7 @@ describe("well-formed multi-byte UTF-8 survives a real save-then-read round trip
     titleInclude: ["Ingénieur 日本語 🎉", "Développeur Ünïcödé"],
     nearLocations: ["Zürich, CH", "東京"],
     remoteOk: true,
+    expandNearbyCities: false,
     dataSources: ["greenhouse"],
   };
 
