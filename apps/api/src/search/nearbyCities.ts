@@ -780,18 +780,37 @@ function regionAfter(text: string, index: number): string | undefined {
 /**
  * Like `regionAfter`, but the field it reads additionally stops before a
  * standalone "and"/"or" connector word, not just at `,`/`;`/`|`/`/` --
- * ticket 0ccf9be. Used ONLY by `resolveCallerCities`'s own city+region
- * resolution, never by the posting-side guard (`cityIsInRegions`) or by
- * `splitPhraseIntoSegments`'s comma-attachment check, which both keep
- * calling plain `regionAfter` unchanged.
+ * ticket 0ccf9be. Used by `resolveCallerCities`'s own city+region
+ * resolution AND by `splitPhraseIntoSegments`'s comma-attachment check
+ * (both are CALLER-phrase-side only). Never used by the posting-side guard
+ * (`cityIsInRegions`), which keeps calling plain `regionAfter` unchanged --
+ * see below for why that split matters.
+ *
+ * NOT A COSMETIC-ONLY CHANGE -- IT CHANGES WHICH POSTINGS A SEARCH PULLS IN.
+ * `resolveCallerCities` is not just warning-generation plumbing: its
+ * `resolved` map is what `compileNearbyCityMatchers` expands into real
+ * search matchers. Before this function existed, a caller phrase whose
+ * region field ran into "and"/"or" ("Salem, OR and X") failed to detect the
+ * region at all and fell through to the ambiguous-bare-name branch --
+ * zero matchers, zero nearby cities, even though "OR" was right there.
+ * Fixing the region-field read so it DOES see "OR" means "Salem, OR and X"
+ * now resolves to the real Salem, OR and expands to its real nearby cities
+ * (measured: 0 -> 94 on the bundled dataset) -- a genuine matching
+ * correctness improvement, not a wording change. (A second, separate effect
+ * of this ticket's fixes -- `regionTokenSpan` below, for the full-state-name
+ * case -- changes expansion counts further still; see that function's own
+ * doc comment.) What stays unaffected is specifically the POSTING side:
+ * `cityIsInRegions`/`regionAfter`/`regionOfField`, which decide whether a
+ * given JOB POSTING'S location string satisfies an already-resolved
+ * matcher, are untouched by this file, so a posting that matched before
+ * still matches, byte-identically, after.
  *
  * Why a separate function rather than teaching `regionAfter`/`regionOfField`
- * this cut generally: those two also back POSTING-side matching, and this
- * ticket's scope is the CALLER-facing warning text only -- widening what a
- * POSTING's region field resolves to would be a matching-correctness change
- * (see this file's header and the ticket body), which is explicitly out of
- * scope here. Confining the "and"/"or" cut to this caller-only copy keeps
- * posting-side behavior byte-identical.
+ * this cut generally: those two also back that POSTING-side guard, and
+ * widening what a POSTING's region field resolves to was never part of what
+ * this ticket measured or the reviewer approved -- confining the "and"/"or"
+ * cut to this caller-phrase-only copy keeps posting-side behavior exactly
+ * as it was.
  *
  * The bug this fixes: a caller phrase like "Salem, OR and X" read its whole
  * trailing text ("OR and X") as one field, which is not a region-table key,
@@ -987,10 +1006,24 @@ type CityCoordinateCandidate = {
  * keeps "Seattle, WA" one segment (the comma attaches a region to
  * Seattle) while still splitting "Seattle, Portland" into two (no region
  * follows that comma, so it is a plain list separator) -- reusing
- * `regionAfter` at the comma's own position rather than re-deriving a
- * second, possibly-drifting notion of "is this a region" (see that
- * function's doc comment for the one rule this file applies everywhere
- * else a region is read).
+ * `regionAfterForCallerPhrase` at the comma's own position rather than
+ * re-deriving a second, possibly-drifting notion of "is this a region"
+ * (see that function's doc comment for the one rule the CALLER-phrase side
+ * of this file applies everywhere a region is read).
+ *
+ * `regionAfterForCallerPhrase`, NOT PLAIN `regionAfter` (ticket 0ccf9be
+ * review round 1 fix): using plain `regionAfter` here left this function
+ * only ACCIDENTALLY correct for "Salem, OR and X" -- "OR" happens to also
+ * be one of this function's own separator words (`\bor\b`), so it was
+ * split off into its own segment regardless of whether the comma-check
+ * recognized it as a region. Any OTHER state exposed the real bug: "Salem,
+ * MA and X", "Seattle, WA and Portland, OR", "Austin, Texas and Remote" all
+ * warned about the REGION text ("MA"/"WA"/"Texas") as if it were an
+ * unrecognized city, because plain `regionAfter`'s field read ran into
+ * "and" before finding the region (see `regionAfterForCallerPhrase`'s own
+ * doc comment) and the comma was treated as a genuine list separator.
+ * Using the "and"/"or"-aware variant here instead fixes all of these the
+ * same way it fixes the main token scan's own version of this bug.
  *
  * Exists only to feed the coverage check in `resolveCallerCities`'s own
  * doc comment above -- not a general-purpose location parser, and not
@@ -1020,7 +1053,7 @@ function splitPhraseIntoSegments(phrase: string): string[] {
       // region to the city before it ("Seattle, WA") -- not a separator
       // between two different mentions, so this comma stays inside the
       // current segment.
-      if (regionAfter(phrase, match.index) !== undefined) continue;
+      if (regionAfterForCallerPhrase(phrase, match.index) !== undefined) continue;
     }
     segments.push(phrase.slice(start, match.index));
     start = match.index + match[0].length;
@@ -1082,9 +1115,13 @@ const NON_CITY_COUNTRY_NAMES: ReadonlySet<string> = new Set([
  * "Wash." in "Seattle, Wash." does not earn the misleading "no coordinate
  * data for Wash." message. Deliberately NOT added to `REGION_CODE_BY_NAME`
  * itself or to `regionOfField`'s lookup: doing so would let "Wash." start
- * resolving as a REGION (on both the caller and posting side), which
- * would change which postings match -- a matching-correctness change this
- * cosmetic-only ticket explicitly does not make (see this file's header).
+ * resolving as a REGION on the POSTING side too, which would change which
+ * postings match through a path this ticket never measured or reviewed --
+ * unlike `regionAfterForCallerPhrase`/`regionTokenSpan` elsewhere in this
+ * file, whose matching-behavior changes ARE deliberate, measured and
+ * reviewed (see their own doc comments). This item (1) stays warning-text
+ * only, on purpose: it is the one item of the three where a matching
+ * change was never needed to fix the misleading message.
  *
  * A segment qualifies when it ends with a period and, with that period
  * stripped, is a case-insensitive PREFIX (at least 2 letters) of EXACTLY
@@ -1123,17 +1160,37 @@ function isNonCityToken(segment: string): boolean {
 /**
  * How many CONSECUTIVE word tokens, starting at `tokenIndex` in `tokens`,
  * spell out the SAME region `regionAfterForCallerPhrase` just resolved
- * immediately after a city -- ticket 0ccf9be, item 3. Used only to skip
- * those tokens in `resolveCallerCities`'s own scan so they are never
+ * immediately after a city -- ticket 0ccf9be, item 3. Used to skip those
+ * tokens in `resolveCallerCities`'s own scan so they are never
  * independently re-scanned as an unrelated city name of their own: "Seattle,
  * Washington" resolves "Seattle" with region "WA", and without this skip
  * the very next token, "washington", is ALSO a real (and nationally
  * ambiguous) dataset city name in its own right -- "Washington" is a real
  * town in 16 states -- so the scan would go on to report it as ambiguous,
  * even though it was just consumed as Seattle's region, not named as a
- * second, separate city. Longest key first (a full region name can be more
- * than one word, e.g. "new hampshire"), bounded by the same
- * `MAX_REGION_WORDS` the region table itself is bounded by.
+ * second, separate city.
+ *
+ * NOT A COSMETIC-ONLY CHANGE -- IT CHANGES WHICH POSTINGS A SEARCH PULLS IN,
+ * sometimes by shrinking a wrongly-inflated result rather than growing it.
+ * "Indiana" (the region text after "Indianapolis,") is ALSO, in its own
+ * right, a real, UNAMBIGUOUS dataset city name -- Indiana, PA (one state,
+ * so it resolves bare with no region needed). Before this skip, a phrase
+ * like "Columbus, Ohio or Indianapolis, Indiana" resolved "Indiana" as that
+ * second, wholly unrelated city, adding every nearby-Pittsburgh-metro
+ * matcher to the set even though the phrase never named Pittsburgh --
+ * measured on the bundled dataset: 776 matchers before this fix, 396 after.
+ * The reviewer who found this (ticket 0ccf9be review round 1) judged the
+ * drop a correctness fix, not a regression: Pittsburgh postings were never
+ * something a Columbus-or-Indianapolis search should have pulled in, and
+ * the earlier, inflated count was the actual bug, hiding inside what looked
+ * like a region string. See `test/search-nearby-cities.test.ts`'s own
+ * "changes real matching, not just warning text" block for this pinned as
+ * a test, and `regionAfterForCallerPhrase`'s doc comment for the parallel
+ * effect on phrases like "Salem, OR and X" (0 -> 94 matchers).
+ *
+ * Longest key first (a full region name can be more than one word, e.g.
+ * "new hampshire"), bounded by the same `MAX_REGION_WORDS` the region table
+ * itself is bounded by.
  */
 function regionTokenSpan(
   tokens: readonly { word: string }[],
