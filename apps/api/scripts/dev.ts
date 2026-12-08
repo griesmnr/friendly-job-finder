@@ -47,6 +47,14 @@ const child = spawn("tsx", ["watch", "src/server.ts"], {
 
 child.on("exit", (code, signal) => {
   if (signal) {
+    // Re-raising the signal on ourselves below would otherwise just invoke
+    // our own SIGINT/SIGTERM listener (registered further down) again,
+    // instead of falling through to Node's default handler -- which is
+    // what actually terminates the process with the conventional
+    // 128+signum exit code (130 for SIGINT, 143 for SIGTERM). Drop our
+    // listener first so the re-raised signal behaves like an unhandled
+    // one.
+    process.removeAllListeners(signal);
     process.kill(process.pid, signal);
     return;
   }
