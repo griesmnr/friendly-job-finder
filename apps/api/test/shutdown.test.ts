@@ -209,22 +209,58 @@ describe("createShutdownHandler", () => {
     await waitUntil(() => !scheduler.isRunning(user.id));
     expect(await scoredCountFor(user.id)).toBe(0);
 
+    // Load-bearing ordering check (opus review fix, round 2 of 30b99c9):
+    // the earlier version of this test only checked that closePool() got
+    // called and the score eventually landed in the DB -- true under
+    // EITHER call order, so it couldn't tell "drain finished, then pool
+    // closed" apart from "pool closed, then drain happened to finish
+    // anyway" (the reviewer proved this by swapping the order in
+    // shutdown.ts and watching every assertion here still pass).
+    //
+    // Instead, spy on the pool's own `query` so `scoringWriteCompleted`
+    // flips to true at the exact moment the real `saveJobScore` UPDATE
+    // resolves -- not a timestamp, a plain boolean set synchronously as
+    // part of that query's own completion. The closePool spy below reads
+    // that boolean SYNCHRONOUSLY, as the very first thing it does, before
+    // any `await` of its own -- so it captures exactly what was true at
+    // the instant closePool() was invoked. If closePool ran even one tick
+    // before the drain's write had resolved, this captures `false`.
+    let scoringWriteCompleted = false;
+    const originalQuery = pool.query.bind(pool);
+    const querySpy = vi.spyOn(pool, "query").mockImplementation(((...args: unknown[]) => {
+      const text = args[0];
+      const resultPromise = (originalQuery as (...a: unknown[]) => Promise<unknown>)(...args);
+      return resultPromise.then((value) => {
+        if (typeof text === "string" && text.includes("SET match_score")) {
+          scoringWriteCompleted = true;
+        }
+        return value;
+      });
+    }) as typeof pool.query);
+
     let poolClosedAt: number | null = null;
+    let scoringWriteCompletedWhenClosePoolRan: boolean | null = null;
     const closePoolSpy = vi.fn(async () => {
+      // Read BEFORE any await -- this is "at the moment closePool was
+      // invoked", not "eventually, after giving the drain more time".
+      scoringWriteCompletedWhenClosePoolRan = scoringWriteCompleted;
       poolClosedAt = Date.now();
     });
     const shutdown = createShutdownHandler(instance, { closePool: closePoolSpy });
 
-    await shutdown("SIGTERM");
+    try {
+      await shutdown("SIGTERM");
+    } finally {
+      querySpy.mockRestore();
+    }
 
-    // closePool() must have run, and by the time it did, the scoring
-    // write must ALREADY be visible -- not "eventually, if you poll a
-    // little longer after this". If closePool() ran before (or
-    // concurrently with) the drain finishing, this would be racy exactly
-    // the way the ticket describes: the pool closing out from under an
-    // in-flight write.
     expect(closePoolSpy).toHaveBeenCalledTimes(1);
     expect(poolClosedAt).not.toBeNull();
+    // The actual ordering assertion: by the time closePool() ran, the
+    // scoring write had ALREADY completed. Swapping shutdown.ts's call
+    // order (closePool() before app.close()) makes this `false` and fails
+    // this test -- verified by hand against this exact file.
+    expect(scoringWriteCompletedWhenClosePoolRan).toBe(true);
     expect(await scoredCountFor(user.id)).toBe(1);
   }, 10_000);
 

@@ -68,7 +68,27 @@ app
 // affecting that path at all.
 const shutdown = createShutdownHandler(app, { closePool });
 
+// Review fix (30b99c9, round 2): createShutdownHandler's own idempotency
+// (see its doc comment) means a second SIGTERM/SIGINT while the first is
+// still draining shares that SAME in-flight promise and does nothing
+// extra -- fine for the drain itself, but it means an operator's second
+// Ctrl-C during a shutdown that's stuck (e.g. a hung drain not yet past
+// its own timeout) has no effect at all. Track that here, one level up,
+// so a second signal exits immediately instead of silently no-op'ing: the
+// first signal already asked for a graceful drain; a second one means the
+// operator wants out now, not a repeat of the same wait.
+let shutdownInProgress = false;
+
 function handleShutdownSignal(signal: NodeJS.Signals): void {
+  if (shutdownInProgress) {
+    app.log.warn(
+      { signal },
+      "second shutdown signal received while shutdown already in progress: exiting immediately",
+    );
+    process.exit(1);
+  }
+  shutdownInProgress = true;
+
   shutdown(signal)
     .then(() => {
       process.exit(0);
