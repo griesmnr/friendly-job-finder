@@ -9,6 +9,7 @@ import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import { registerApplicationPreferencesRoutes } from "./application-preferences/routes.js";
 import { registerApplicationRoutes } from "./applications/routes.js";
 import { registerAuthRoutes } from "./auth/routes.js";
+import type { AnthropicMessagesClient } from "./integrations/anthropic/client.js";
 import { redactSensitiveQuery } from "./logging/redact.js";
 import { registerPreferencesRoutes } from "./preferences/routes.js";
 import {
@@ -65,6 +66,20 @@ export interface BuildAppOptions {
    * src/search/sources.ts's createConfiguredSources().
    */
   searchSources?: Partial<Record<DataSourceId, JobSource>>;
+  /**
+   * What a search run's match-scoring step calls through to (ticket
+   * ef3d963, epic 9e55f38's scope-gap comment): passed straight through to
+   * src/search/scheduler.ts's SearchSchedulerDeps.anthropicClient, which
+   * builds the real, per-user, concurrency-capped ScoreJobFn from it at
+   * the moment each search run starts (see that file's buildScoreJob).
+   * Defaults to `null` -- scoring off -- so every test that builds an app
+   * without thinking about this gets "no scoring happens", the same
+   * "feature present but nothing configured yet" contract `resumeAnalyzer`
+   * and `searchSources` above already use. src/server.ts is the one place
+   * that passes the real, ANTHROPIC_API_KEY-backed client -- the SAME
+   * instance `resumeAnalyzer` above is built from, not a second one.
+   */
+  anthropicClient?: AnthropicMessagesClient | null;
 }
 
 const DEFAULT_SAMPLE_STATUS: ApplicationStatus = "applied";
@@ -278,7 +293,10 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   // instance, same reasoning as resumeAnalysis above: its onClose hook
   // (draining any in-flight search) must run on app.close(). Same lack of
   // per-route plugin config today as every registration above.
-  const searchScheduler = createSearchScheduler(app, { sources: options.searchSources ?? {} });
+  const searchScheduler = createSearchScheduler(app, {
+    sources: options.searchSources ?? {},
+    anthropicClient: options.anthropicClient ?? null,
+  });
   registerSearchRoutes(app, { searchScheduler });
 
   return app;

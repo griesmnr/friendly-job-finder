@@ -1460,6 +1460,39 @@ export async function findLatestResumeAnalysisForUser(
   };
 }
 
+/**
+ * The bytes a search run needs to score against (ticket ef3d963, epic
+ * 9e55f38): a signed-in user's MOST RECENT linked resume's raw file bytes,
+ * or null if they have no linked resume -- same "most recent by
+ * created_at" choice as findLatestResumeAnalysisForUser above, for the
+ * identical reason (a user who replaced their resume should be scored
+ * against the one they actually have on file now, not an older one that
+ * happens to still carry analysis results).
+ *
+ * UNLIKE findUnanalyzedLinkedResumeFile, this does NOT filter on analysis
+ * state at all -- scoring and title-suggestion analysis are two independent
+ * features reading the same bytes for two different purposes, and whether
+ * suggested_titles/parsed_summary have been filled in yet says nothing
+ * about whether the PDF itself is usable for scoring. createScoreJob's own
+ * looksLikePdf check (src/matching/scoring.ts) is what actually decides
+ * whether these bytes are scoreable; this query's only job is "find the
+ * right row".
+ */
+export async function findLatestResumeFileForUser(
+  userId: string,
+): Promise<{ resumeId: string; fileBytes: Buffer } | null> {
+  const result = await getPool().query<{ id: string; file_bytes: Buffer }>(
+    `SELECT id, file_bytes
+     FROM resumes
+     WHERE user_id = $1
+     ORDER BY created_at DESC, id DESC
+     LIMIT 1`,
+    [userId],
+  );
+  if (result.rows.length === 0) return null;
+  return { resumeId: result.rows[0].id, fileBytes: result.rows[0].file_bytes };
+}
+
 // --------------------------------------------------------------------------
 // Application preferences and voluntary disclosures (ticket 048f161).
 //
