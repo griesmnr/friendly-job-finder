@@ -9,6 +9,7 @@ import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import { registerApplicationPreferencesRoutes } from "./application-preferences/routes.js";
 import { registerApplicationRoutes } from "./applications/routes.js";
 import { registerAuthRoutes } from "./auth/routes.js";
+import { processGitCommit, processStartedAt } from "./health/build-info.js";
 import type { AnthropicMessagesClient } from "./integrations/anthropic/client.js";
 import { redactSensitiveQuery } from "./logging/redact.js";
 import { registerPreferencesRoutes } from "./preferences/routes.js";
@@ -29,6 +30,10 @@ export interface HealthResponse {
   // runtime value (isApplicationStatus) from packages/shared, even though no
   // application data exists yet at this stage of the scaffold.
   sampleStatus: ApplicationStatus;
+  /** ISO timestamp of when this process booted (ticket ccb30a5). */
+  startedAt: string;
+  /** Short git HEAD SHA at boot, or "unknown" if git could not be read. */
+  gitCommit: string;
 }
 
 export interface BuildAppOptions {
@@ -246,7 +251,12 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     const candidate = process.env.SAMPLE_STATUS ?? DEFAULT_SAMPLE_STATUS;
     const sampleStatus = isApplicationStatus(candidate) ? candidate : DEFAULT_SAMPLE_STATUS;
 
-    return { status: "ok", sampleStatus };
+    return {
+      status: "ok",
+      sampleStatus,
+      startedAt: processStartedAt,
+      gitCommit: processGitCommit,
+    };
   });
 
   // Wrapped in its own register() rather than called directly on `app`.
