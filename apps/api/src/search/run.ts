@@ -526,7 +526,8 @@ export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise
  * chance to catch up within the grace window. Whether it does determines
  * which message gets reported (see the `runAbortedEarly` branch below): a
  * cooperating adapter that settles within that window gets to speak for
- * itself (its own result, or its own partialFailure message) rather than
+ * itself (its own result, its own partialFailure message, or its own
+ * rejection message) rather than
  * being overwritten by the generic sibling-abort message, which is
  * reserved for a source that never responds within the grace window at
  * all. That paragraph's last sentence used to end "An adapter that does NOT
@@ -645,10 +646,12 @@ async function fetchFromSource(
   try {
     let outcome = await Promise.race([settled, after(timeoutMs - grace), runAborted]);
     let timedOut = false;
-    // ticket 79ac115: true for EITHER reason this function might stop
-    // waiting early -- its own timeout, or a sibling's run-level abort.
-    // Both reuse the identical grace-then-abandon shape below; only the
-    // reported `error` (further down) distinguishes which one it was.
+    // ticket 79ac115: `runAbortedEarly` is set ONLY on the run-abort path
+    // (a sibling's run-level abort). This source's own timeout sets the
+    // separate `timedOut` flag above instead, so these are two distinct
+    // booleans, never one flag that is true for either reason. Both paths
+    // reuse the identical grace-then-abandon shape below; the reported
+    // `error` (further down) is what distinguishes them.
     let runAbortedEarly = false;
     if (outcome === "run-aborted") {
       runAbortedEarly = true;
