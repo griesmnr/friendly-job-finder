@@ -309,32 +309,48 @@ export default function DashboardPage() {
   const pollLoopActiveRef = useRef(false);
 
   /**
-   * Request-ordering guard for `refetchApplications` (ticket 0d3604f --
-   * found by da2262c's opus review). This is a DIFFERENT concern from
-   * `generationRef` above, not a reuse of it: `generationRef` answers "is
-   * this mount/StrictMode-cycle still current" (one value per component
-   * lifetime, bumped on mount/unmount); this answers "is this specific
-   * fetch's response still the most recently REQUESTED one" (bumped on
-   * every `refetchApplications` call, regardless of mount/unmount).
+   * Staleness guard for `refetchApplications` (ticket 0d3604f -- found by
+   * da2262c's opus review; broadened after a second opus review on this
+   * same ticket found the original scope too narrow). This is a DIFFERENT
+   * concern from `generationRef` above, not a reuse of it: `generationRef`
+   * answers "is this mount/StrictMode-cycle still current" (one value per
+   * component lifetime, bumped on mount/unmount); this answers "has the
+   * `applications` list changed, by ANY path, more recently than this
+   * particular `refetchApplications` call was issued" -- i.e. would
+   * applying this response now overwrite something newer.
    *
-   * `refetchApplications` can be, and is, called from more than one place
-   * that can race each other: the periodic mid-run refetch (da2262c) and
-   * the "Not interested" dismiss flow's `onStatusConflict` refetch
-   * (f1c6cc0) can both be in flight at once, with no guarantee the one
-   * issued FIRST also resolves first. Without this guard, an older
-   * request's response landing after a newer request's response would
-   * overwrite the newer (correct) state with stale data -- e.g. briefly
-   * un-dismissing an application the user just marked "Not interested" in
-   * between the two requests, until the next refetch or click corrects it.
+   * Two distinct races this guards against:
    *
-   * Incremented when a request is ISSUED (not when it resolves), so two
-   * overlapping calls always capture two different sequence numbers in the
-   * order they were issued, regardless of resolution order. A response is
-   * only applied to state if its own captured sequence number is still the
-   * latest one issued by the time it comes back -- a response whose
-   * sequence number has since been superseded by a newer request is
-   * discarded rather than applied, even if it happens to be the response
-   * that resolved most recently.
+   * 1. refetch-vs-refetch: `refetchApplications` can be, and is, called
+   *    from more than one place that can race each other -- the periodic
+   *    mid-run refetch (da2262c) and the "Not interested" dismiss flow's
+   *    `onStatusConflict` refetch (f1c6cc0) can both be in flight at once,
+   *    with no guarantee the one issued FIRST also resolves first. Without
+   *    this guard, an older request's response landing after a newer
+   *    request's response would overwrite the newer (correct) state with
+   *    stale data.
+   *
+   * 2. refetch-vs-direct-local-update: `handleMarkedNotInterested`'s
+   *    success path updates `applications` directly via `setApplications`,
+   *    WITHOUT going through `refetchApplications` at all. If a refetch was
+   *    already in flight when that direct update happened, the refetch's
+   *    sequence number predates the dismissal and its response -- once it
+   *    finally resolves -- would otherwise look just as "latest" as it did
+   *    when issued, and would overwrite the dismissal with the stale
+   *    pre-dismissal data it fetched (reverting the row from "Not
+   *    interested" back to its prior status). `handleMarkedNotInterested`
+   *    therefore also bumps this same ref on its direct-update path, even
+   *    though it never calls `refetchApplications` itself, specifically so
+   *    any refetch already in flight at that moment is retroactively marked
+   *    stale and gets discarded when it resolves.
+   *
+   * In both cases the ref is incremented when a change is ISSUED or applied
+   * (not when a fetch resolves), so overlapping operations always capture
+   * different sequence numbers in the order they occurred, regardless of
+   * resolution order. A `refetchApplications` response is only applied to
+   * state if its own captured sequence number is still the latest one by
+   * the time it comes back -- otherwise it's discarded, even if it happens
+   * to be the response that resolved most recently.
    */
   const refetchSequenceRef = useRef(0);
 
@@ -708,8 +724,19 @@ export default function DashboardPage() {
    * refetch. Keyed by id and otherwise a no-op if that id isn't in the
    * currently-loaded page -- defensive only; ApplicationRow can't call
    * this for an id that didn't come from this same `applications` list.
+   *
+   * Bumps `refetchSequenceRef` (ticket 0d3604f, second opus review) even
+   * though this function never calls `refetchApplications` itself: this is
+   * a direct local update to `applications`, and a `refetchApplications`
+   * call issued (but not yet resolved) BEFORE this dismissal would
+   * otherwise still look "latest" when it eventually resolves, overwriting
+   * this dismissal with the stale pre-dismissal data it fetched. Bumping
+   * here means any such already-in-flight refetch is retroactively stale
+   * by the time it comes back, and gets discarded instead of reverting
+   * this change. See `refetchSequenceRef`'s own doc comment above.
    */
   function handleMarkedNotInterested(applicationId: string, event: ApplicationStatusEventResponse) {
+    refetchSequenceRef.current += 1;
     setApplications((previous) =>
       previous.map((application) =>
         application.id === applicationId
