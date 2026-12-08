@@ -1945,6 +1945,126 @@ describe("DashboardPage", () => {
           vi.useRealTimers();
         }
       });
+
+      it("keeps the button disabled through the entire post-completion refetch, not just until the run is known to be done (8d8d3d1 second re-review, finding #1)", async () => {
+        const initialApplications: ListApplicationsResponse = {
+          applications: [
+            makeApplication({ id: "existing", company: "Existing Co", role: "Engineer" }),
+          ],
+          pagination: { limit: 20, offset: 0, total: 1 },
+        };
+        const refreshedApplications: ListApplicationsResponse = {
+          applications: [
+            makeApplication({ id: "existing", company: "Existing Co", role: "Engineer" }),
+            makeApplication({ id: "new-1", company: "Brand New Co", role: "Found By Search" }),
+          ],
+          pagination: { limit: 20, offset: 0, total: 2 },
+        };
+        const completedRun = makeSearchRun({ newApplicationCount: 1 });
+
+        // Held open deliberately: this is the exact window the bug lives
+        // in -- between "the poll loop knows the run is done" and "the
+        // post-completion refetch has actually resolved."
+        let resolveRefetch: (() => void) | undefined;
+        const refetchPromise = new Promise<Response>((resolve) => {
+          resolveRefetch = () => resolve(jsonResponse(refreshedApplications));
+        });
+
+        let runCallCount = 0;
+        let statusCallCount = 0;
+        let applicationsCallCount = 0;
+
+        const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/search/run")) {
+            runCallCount += 1;
+            return Promise.resolve(jsonResponse({ started: true }, 202));
+          }
+          if (url.includes("/search/status")) {
+            statusCallCount += 1;
+            // Call 1 is the mount-time check (nothing running yet). Call 2
+            // is the click's own poll loop finding the run ALREADY
+            // complete on its first, immediate check -- the simplest shape
+            // that reaches the completion branch without needing fake
+            // timers. Any later call (the re-enabled button's own fresh
+            // click, at the end of this test) gets the same "already
+            // done" shape.
+            if (statusCallCount === 1) {
+              return Promise.resolve(
+                jsonResponse(statusResponse({ running: false, lastRun: null })),
+              );
+            }
+            return Promise.resolve(
+              jsonResponse(statusResponse({ running: false, lastRun: completedRun })),
+            );
+          }
+          if (url.includes("/applications")) {
+            applicationsCallCount += 1;
+            // Call 1 is the page's initial load, which resolves right
+            // away. Call 2 (and any later call) is the post-completion
+            // refetch inside pollSearchStatus -- held open so this test
+            // can observe the window between "run known done" and "refetch
+            // actually finished."
+            if (applicationsCallCount === 1) {
+              return Promise.resolve(jsonResponse(initialApplications));
+            }
+            return refetchPromise;
+          }
+          return Promise.resolve(new Response(null, { status: 401 }));
+        });
+        vi.stubGlobal("fetch", fetchMock);
+
+        render(<DashboardPage />);
+
+        await waitFor(() => {
+          expect(screen.getByText("Existing Co")).toBeInTheDocument();
+        });
+
+        fireEvent.click(screen.getByTestId("run-search-now-button"));
+
+        // The run is reported complete, and the status line updates
+        // immediately -- preserved from before this fix, since
+        // `setLastSearchRun` still runs before the refetch, not after.
+        await waitFor(() => {
+          expect(screen.getByTestId("search-status-last-run").textContent).toMatch(/found 1 new/i);
+        });
+        expect(applicationsCallCount).toBe(2);
+        expect(runCallCount).toBe(1);
+
+        // THE RACE: the button must stay disabled for the entire refetch
+        // above, not just up to the point the run was known to be done --
+        // `pollLoopActiveRef` isn't released until the `finally` block,
+        // AFTER this same refetch, so releasing the button any earlier
+        // reopens a window where a click fires a REAL second
+        // POST /search/run while `startPollLoop` silently no-ops against
+        // the still-held guard: a genuine server-side run with nothing on
+        // screen to show it.
+        expect(screen.getByTestId("run-search-now-button")).toBeDisabled();
+
+        fireEvent.click(screen.getByTestId("run-search-now-button"));
+        // No-op: the button is still disabled and the guard is still held,
+        // so neither a second run nor a second poll/status check happens.
+        expect(runCallCount).toBe(1);
+        expect(statusCallCount).toBe(2);
+
+        // Only once the held-open refetch actually resolves should the
+        // button re-enable and the guard release.
+        resolveRefetch?.();
+
+        await waitFor(() => {
+          expect(screen.getByTestId("run-search-now-button")).not.toBeDisabled();
+        });
+        expect(screen.getByText("Brand New Co")).toBeInTheDocument();
+
+        // Now that the guard has genuinely released, a fresh click starts
+        // exactly one new run -- not zero (stuck forever) and not an
+        // orphaned extra from the earlier, blocked click sneaking through
+        // once the guard opened.
+        fireEvent.click(screen.getByTestId("run-search-now-button"));
+        await waitFor(() => {
+          expect(runCallCount).toBe(2);
+        });
+      });
     });
   });
 });

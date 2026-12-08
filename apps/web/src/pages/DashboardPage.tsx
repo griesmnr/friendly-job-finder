@@ -428,8 +428,25 @@ export default function DashboardPage() {
         setLastSearchRun(result.data.lastRun);
 
         if (!result.data.running) {
-          setSearchPolling(false);
+          // Re-enabling the button (`setSearchPolling(false)`) happens
+          // AFTER this refetch resolves, not before (8d8d3d1 second
+          // re-review, finding #1): releasing the button early, while this
+          // `await` is still in flight, reopens the single-flight guard's
+          // own window -- `pollLoopActiveRef.current` isn't cleared until
+          // the `finally` below, but the button is the only thing stopping
+          // a click from reaching `handleRunSearchNow` in the first place.
+          // A click landing in that gap starts a genuine second run
+          // server-side (POST /search/run succeeds) while `startPollLoop`
+          // silently no-ops against the still-held guard -- no spinner, no
+          // status update, nothing on screen, even though a real run is in
+          // progress. Keeping the button disabled through this await closes
+          // that window: it now covers the exact same span the guard does,
+          // so by the time either releases, both have. `setLastSearchRun`
+          // above is deliberately NOT part of this reordering -- the
+          // "Found X new" status line should (and does) appear immediately
+          // once this response arrives, not wait on the refetch too.
           await refetchApplications();
+          setSearchPolling(false);
           return;
         }
 
