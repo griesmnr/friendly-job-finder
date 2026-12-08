@@ -1,0 +1,497 @@
+import Anthropic from "@anthropic-ai/sdk";
+import { describe, expect, it } from "vitest";
+import type { AnthropicMessagesClient } from "../src/integrations/anthropic/client.js";
+import {
+  MAX_SCORING_OUTPUT_TOKENS,
+  SCORING_MODEL,
+  SCORING_PREAMBLE,
+  SCORING_SCHEMA,
+  ScoringError,
+  UNSCORED,
+  buildJobSuffix,
+  createClaudeScoreJob,
+  createScoreJob,
+  disabledScoreJob,
+  parseScoringResponse,
+} from "../src/matching/scoring.js";
+import type { NormalizedJob } from "../src/sources/types.js";
+
+// --------------------------------------------------------------------------
+// Pure unit tests: no Postgres, no network. Every Anthropic interaction
+// goes through a hand-written fake of AnthropicMessagesClient, same pattern
+// as test/resume-analysis.test.ts -- see that file's own header comment.
+// test/setup/no-live-anthropic.ts additionally makes a real request
+// impossible.
+//
+// run.ts's own scoring wiring (dispatchScoring, the disabled default, the
+// non-blocking/persist-on-resolve behavior) is already covered end to end
+// in test/search-run.test.ts (ticket bde55f3) -- this file is about the
+// scoring CALL itself: the request it sends, and how it turns a reply (or a
+// failure) into ScoredJobFields.
+// --------------------------------------------------------------------------
+
+type BetaMessage = Anthropic.Beta.Messages.BetaMessage;
+type CreateParams = Anthropic.Beta.Messages.MessageCreateParamsNonStreaming;
+
+const PDF_BYTES = Buffer.from("%PDF-1.7\nfake resume body for tests\n%%EOF");
+
+function job(overrides: Partial<NormalizedJob> = {}): NormalizedJob {
+  return {
+    externalId: "ext-1",
+    dataSource: "greenhouse",
+    title: "Backend Engineer",
+    description: "Build and operate backend services.",
+    company: "Acme",
+    jobUrl: "https://acme.example/jobs/1",
+    postedAt: new Date("2026-12-01T00:00:00Z"),
+    ...overrides,
+  };
+}
+
+/** A reply shaped like the real API's, carrying `content` and `stop_reason`. */
+function message(
+  content: BetaMessage["content"],
+  overrides: Partial<BetaMessage> = {},
+): BetaMessage {
+  return {
+    id: "msg_test",
+    type: "message",
+    role: "assistant",
+    model: SCORING_MODEL,
+    content,
+    stop_reason: "end_turn",
+    stop_sequence: null,
+    stop_details: null,
+    usage: { input_tokens: 1, output_tokens: 1 },
+    ...overrides,
+  } as unknown as BetaMessage;
+}
+
+function textReply(payload: unknown, overrides: Partial<BetaMessage> = {}): BetaMessage {
+  const text = typeof payload === "string" ? payload : JSON.stringify(payload);
+  return message([{ type: "text", text, citations: null }] as BetaMessage["content"], overrides);
+}
+
+/** A fake client that answers every call with `reply` (or rejects with it). */
+function fakeClient(reply: BetaMessage | Error) {
+  const calls: CreateParams[] = [];
+  const client: AnthropicMessagesClient = {
+    beta: {
+      messages: {
+        async create(params) {
+          calls.push(params);
+          if (reply instanceof Error) throw reply;
+          return reply;
+        },
+      },
+    },
+  };
+  return { client, calls };
+}
+
+const GOOD_REPLY = {
+  matchScore: 82,
+  rationale: "Strong backend overlap; leveling is a stretch.",
+  levelFit: "underqualified",
+  levelFitNote: "This posting is written for more years of experience than the resume shows.",
+  strengths: ["Node.js", "Postgres"],
+  gaps: ["Kubernetes"],
+};
+
+describe("createClaudeScoreJob", () => {
+  it("sends the preamble and the cached resume document ahead of the job suffix, in one user message", async () => {
+    const { client, calls } = fakeClient(textReply(GOOD_REPLY));
+    const scoreJob = createClaudeScoreJob(client, PDF_BYTES);
+
+    const scored = await scoreJob(job());
+
+    expect(calls).toHaveLength(1);
+    const params = calls[0];
+    expect(params.model).toBe(SCORING_MODEL);
+    expect(params.max_tokens).toBe(MAX_SCORING_OUTPUT_TOKENS);
+    expect(params.output_config?.format?.type).toBe("json_schema");
+    expect(params.messages).toHaveLength(1);
+
+    // Review fix (dc340aa): same server-side refusal fallback
+    // src/resumes/analysis.ts's call already uses -- without it, a
+    // declined request just leaves this application's score null forever
+    // instead of retrying on a fallback model.
+    expect(params.betas).toEqual(["server-side-fallback-2026-07-01"]);
+    expect(params.fallbacks).toBe("default");
+
+    const content = params.messages[0].content as Anthropic.Beta.Messages.BetaContentBlockParam[];
+    expect(content).toHaveLength(3);
+
+    // Block 1: the preamble, no cache_control of its own -- the breakpoint
+    // sits on block 2 and covers everything up to and including it.
+    expect(content[0]).toEqual({ type: "text", text: SCORING_PREAMBLE });
+
+    // Block 2: the resume, sent as a `document` block (this app has no
+    // resumeText -- see src/matching/scoring.ts's header comment), marked
+    // as the cache breakpoint.
+    expect(content[1]).toEqual({
+      type: "document",
+      source: {
+        type: "base64",
+        media_type: "application/pdf",
+        data: PDF_BYTES.toString("base64"),
+      },
+      cache_control: { type: "ephemeral" },
+    });
+
+    // Block 3: the per-job suffix, unmarked -- the only block that varies
+    // call to call.
+    expect(content[2]).toEqual({ type: "text", text: buildJobSuffix(job()) });
+
+    expect(scored).toEqual({
+      matchScore: 82,
+      rationale: GOOD_REPLY.rationale,
+      levelFit: "underqualified",
+      levelFitNote: GOOD_REPLY.levelFitNote,
+      strengths: ["Node.js", "Postgres"],
+      gaps: ["Kubernetes"],
+    });
+  });
+
+  it("sends the SAME resume document bytes on every call for one scorer, so the prefix stays byte-identical (cacheable)", async () => {
+    const { client, calls } = fakeClient(textReply(GOOD_REPLY));
+    const scoreJob = createClaudeScoreJob(client, PDF_BYTES);
+
+    await scoreJob(job({ title: "Backend Engineer" }));
+    await scoreJob(job({ title: "Platform Engineer" }));
+
+    expect(calls).toHaveLength(2);
+    const firstDoc = (
+      calls[0].messages[0].content as Anthropic.Beta.Messages.BetaContentBlockParam[]
+    )[1];
+    const secondDoc = (
+      calls[1].messages[0].content as Anthropic.Beta.Messages.BetaContentBlockParam[]
+    )[1];
+    expect(firstDoc).toEqual(secondDoc);
+  });
+
+  it("builds the per-job suffix from title/company/location/description, with optional fields falling back to 'not stated'", async () => {
+    const { client, calls } = fakeClient(textReply(GOOD_REPLY));
+    const scoreJob = createClaudeScoreJob(client, PDF_BYTES);
+
+    await scoreJob(
+      job({
+        title: "Staff Engineer",
+        company: "Globex",
+        description: "Own the platform.",
+        location: undefined,
+        locationType: undefined,
+        payType: undefined,
+        commitment: undefined,
+      }),
+    );
+
+    const content = calls[0].messages[0].content as Anthropic.Beta.Messages.BetaContentBlockParam[];
+    const suffix = (content[2] as { text: string }).text;
+    expect(suffix).toContain("Title: Staff Engineer");
+    expect(suffix).toContain("Employer: Globex");
+    expect(suffix).toContain("Location: not stated");
+    expect(suffix).toContain("Type: not stated, not stated");
+    expect(suffix).toContain("Own the platform.");
+  });
+
+  it("includes location and location type together when both are known", async () => {
+    const { client, calls } = fakeClient(textReply(GOOD_REPLY));
+    const scoreJob = createClaudeScoreJob(client, PDF_BYTES);
+
+    await scoreJob(job({ location: "Remote (US)", locationType: "remote" }));
+
+    const content = calls[0].messages[0].content as Anthropic.Beta.Messages.BetaContentBlockParam[];
+    const suffix = (content[2] as { text: string }).text;
+    expect(suffix).toContain("Location: Remote (US) (remote)");
+  });
+
+  it("truncates an oversized job description instead of sending it in full", async () => {
+    const { client, calls } = fakeClient(textReply(GOOD_REPLY));
+    const scoreJob = createClaudeScoreJob(client, PDF_BYTES);
+
+    const longDescription = "x".repeat(10_000);
+    await scoreJob(job({ description: longDescription }));
+
+    const content = calls[0].messages[0].content as Anthropic.Beta.Messages.BetaContentBlockParam[];
+    const suffix = (content[2] as { text: string }).text;
+    expect(suffix.length).toBeLessThan(longDescription.length);
+  });
+
+  // Ticket dc340aa acceptance criterion: a resume too short to clear the
+  // real API's caching minimum must still score correctly -- cache_control
+  // is sent unconditionally regardless of resume length (this file does not
+  // special-case it; the live API decides), and a 0/0 (no cache created)
+  // usage response must not error. Mirrors the reference app's identical
+  // coverage for its text-based prefix (demo-match.test.ts); this is the
+  // PDF-document-block version the ticket calls out as needing its own
+  // check, since this is a real adaptation, not a drop-in port.
+  it("a resume too short to cache still scores correctly -- cache_control is sent regardless, and a 0/0 cache-usage response does not error", async () => {
+    const SHORT_PDF = Buffer.from("%PDF-1.7\ntiny\n%%EOF");
+    const { client, calls } = fakeClient(
+      textReply(GOOD_REPLY, {
+        usage: {
+          input_tokens: 210,
+          output_tokens: 120,
+          cache_read_input_tokens: 0,
+          cache_creation_input_tokens: 0,
+        },
+      } as Partial<BetaMessage>),
+    );
+    const scoreJob = createClaudeScoreJob(client, SHORT_PDF);
+
+    const scored = await scoreJob(job());
+
+    const content = calls[0].messages[0].content as Anthropic.Beta.Messages.BetaContentBlockParam[];
+    expect((content[1] as { cache_control?: unknown }).cache_control).toEqual({
+      type: "ephemeral",
+    });
+    expect(scored.matchScore).toBe(82);
+  });
+
+  it("resolves with UNSCORED, making no API call, when the resume bytes are not actually a PDF", async () => {
+    const { client, calls } = fakeClient(textReply(GOOD_REPLY));
+    const scoreJob = createClaudeScoreJob(client, Buffer.from("not a pdf at all"));
+
+    const scored = await scoreJob(job());
+
+    expect(scored).toEqual(UNSCORED);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("propagates a malformed reply as a rejection rather than crashing synchronously (run.ts's dispatchScoring absorbs it)", async () => {
+    const { client } = fakeClient(textReply("Sure! Here is a score:"));
+    const scoreJob = createClaudeScoreJob(client, PDF_BYTES);
+
+    await expect(scoreJob(job())).rejects.toThrowError(ScoringError);
+    await expect(scoreJob(job())).rejects.toThrowError(/invalid_json/);
+  });
+
+  it("propagates API failures (the caller, run.ts's dispatchScoring, is what absorbs them)", async () => {
+    const failure = new Anthropic.APIConnectionTimeoutError();
+    const { client, calls } = fakeClient(failure);
+
+    await expect(createClaudeScoreJob(client, PDF_BYTES)(job())).rejects.toBe(failure);
+    expect(calls).toHaveLength(1);
+  });
+});
+
+describe("parseScoringResponse", () => {
+  it("throws a refusal error when the model declined", () => {
+    const reply = textReply("", {
+      stop_reason: "refusal",
+      stop_details: { type: "refusal", category: "cyber", explanation: null },
+    } as Partial<BetaMessage>);
+    expect(() => parseScoringResponse(reply)).toThrowError(ScoringError);
+    expect(() => parseScoringResponse(reply)).toThrowError(/refusal/);
+  });
+
+  it("throws on a reply truncated by max_tokens rather than parsing half a JSON object", () => {
+    const reply = textReply('{"matchScore": 80, "rationale": "Str', { stop_reason: "max_tokens" });
+    expect(() => parseScoringResponse(reply)).toThrowError(/max_tokens/);
+  });
+
+  it("throws on a reply with no text", () => {
+    expect(() => parseScoringResponse(message([]))).toThrowError(/no_text/);
+  });
+
+  it("throws on non-JSON text", () => {
+    expect(() => parseScoringResponse(textReply("Looks like a strong match!"))).toThrowError(
+      /invalid_json/,
+    );
+  });
+
+  it.each([
+    ["an array", []],
+    [
+      "missing matchScore",
+      { rationale: "x", levelFit: "well_matched", levelFitNote: "", strengths: [], gaps: [] },
+    ],
+    [
+      "matchScore not an integer",
+      {
+        matchScore: 50.5,
+        rationale: "x",
+        levelFit: "well_matched",
+        levelFitNote: "",
+        strengths: [],
+        gaps: [],
+      },
+    ],
+    [
+      "matchScore out of range",
+      {
+        matchScore: 142,
+        rationale: "x",
+        levelFit: "well_matched",
+        levelFitNote: "",
+        strengths: [],
+        gaps: [],
+      },
+    ],
+    [
+      "matchScore negative",
+      {
+        matchScore: -1,
+        rationale: "x",
+        levelFit: "well_matched",
+        levelFitNote: "",
+        strengths: [],
+        gaps: [],
+      },
+    ],
+    [
+      "rationale not a string",
+      {
+        matchScore: 50,
+        rationale: 9,
+        levelFit: "well_matched",
+        levelFitNote: "",
+        strengths: [],
+        gaps: [],
+      },
+    ],
+    [
+      "levelFit not a recognized value",
+      {
+        matchScore: 50,
+        rationale: "x",
+        levelFit: "perfectly_matched",
+        levelFitNote: "",
+        strengths: [],
+        gaps: [],
+      },
+    ],
+    [
+      "levelFitNote not a string",
+      {
+        matchScore: 50,
+        rationale: "x",
+        levelFit: "well_matched",
+        levelFitNote: null,
+        strengths: [],
+        gaps: [],
+      },
+    ],
+    [
+      "strengths not an array",
+      {
+        matchScore: 50,
+        rationale: "x",
+        levelFit: "well_matched",
+        levelFitNote: "",
+        strengths: "none",
+        gaps: [],
+      },
+    ],
+    [
+      "strengths contains a non-string",
+      {
+        matchScore: 50,
+        rationale: "x",
+        levelFit: "well_matched",
+        levelFitNote: "",
+        strengths: [1],
+        gaps: [],
+      },
+    ],
+    [
+      "gaps not an array",
+      {
+        matchScore: 50,
+        rationale: "x",
+        levelFit: "well_matched",
+        levelFitNote: "",
+        strengths: [],
+        gaps: "none",
+      },
+    ],
+  ])("throws on a wrongly shaped reply (%s)", (_label, payload) => {
+    expect(() => parseScoringResponse(textReply(payload))).toThrowError(/invalid_shape/);
+  });
+
+  it("accepts matchScore at the boundary values 0 and 100", () => {
+    const low = parseScoringResponse(textReply({ ...GOOD_REPLY, matchScore: 0 }));
+    const high = parseScoringResponse(textReply({ ...GOOD_REPLY, matchScore: 100 }));
+    expect(low.matchScore).toBe(0);
+    expect(high.matchScore).toBe(100);
+  });
+
+  it("trims rationale and levelFitNote", () => {
+    const parsed = parseScoringResponse(
+      textReply({ ...GOOD_REPLY, rationale: "  padded  ", levelFitNote: "  also padded  " }),
+    );
+    expect(parsed.rationale).toBe("padded");
+    expect(parsed.levelFitNote).toBe("also padded");
+  });
+
+  it("uses only the text after a fallback block when a fallback model answered", () => {
+    const reply = message([
+      { type: "text", text: '{"matchScore": 1', citations: null },
+      { type: "fallback", from: { model: "a" }, to: { model: "b" } },
+      { type: "text", text: JSON.stringify(GOOD_REPLY), citations: null },
+    ] as unknown as BetaMessage["content"]);
+
+    expect(parseScoringResponse(reply)).toEqual({
+      matchScore: GOOD_REPLY.matchScore,
+      rationale: GOOD_REPLY.rationale,
+      levelFit: GOOD_REPLY.levelFit,
+      levelFitNote: GOOD_REPLY.levelFitNote,
+      strengths: GOOD_REPLY.strengths,
+      gaps: GOOD_REPLY.gaps,
+    });
+  });
+
+  it("ignores thinking blocks before the answer", () => {
+    const reply = message([
+      { type: "thinking", thinking: "", signature: "sig" },
+      { type: "text", text: JSON.stringify(GOOD_REPLY), citations: null },
+    ] as unknown as BetaMessage["content"]);
+    expect(parseScoringResponse(reply).matchScore).toBe(GOOD_REPLY.matchScore);
+  });
+});
+
+describe("SCORING_SCHEMA", () => {
+  it("requires every ScoredJobFields field and forbids extra properties", () => {
+    expect(SCORING_SCHEMA.required).toEqual([
+      "matchScore",
+      "rationale",
+      "levelFit",
+      "levelFitNote",
+      "strengths",
+      "gaps",
+    ]);
+    expect(SCORING_SCHEMA.additionalProperties).toBe(false);
+    expect(SCORING_SCHEMA.properties.levelFit.enum).toEqual([
+      "underqualified",
+      "well_matched",
+      "overqualified",
+    ]);
+  });
+});
+
+describe("buildJobSuffix", () => {
+  it("keeps the job-specific fields out of the cached prefix (that's SCORING_PREAMBLE's job to stay free of)", () => {
+    const suffix = buildJobSuffix(job({ title: "Unique Title Marker" }));
+    expect(suffix).toContain("Unique Title Marker");
+    expect(SCORING_PREAMBLE).not.toContain("Unique Title Marker");
+  });
+});
+
+describe("createScoreJob", () => {
+  it("returns disabledScoreJob (never calls anything) when there is no Anthropic client -- the ANTHROPIC_API_KEY-unset case", async () => {
+    const scoreJob = createScoreJob(null, PDF_BYTES);
+    expect(scoreJob).toBe(disabledScoreJob);
+    await expect(scoreJob(job())).resolves.toEqual(UNSCORED);
+  });
+
+  it("returns a real, Claude-backed scorer when a client is provided", async () => {
+    const { client, calls } = fakeClient(textReply(GOOD_REPLY));
+    const scoreJob = createScoreJob(client, PDF_BYTES);
+
+    const scored = await scoreJob(job());
+
+    expect(calls).toHaveLength(1);
+    expect(scored.matchScore).toBe(GOOD_REPLY.matchScore);
+  });
+});
