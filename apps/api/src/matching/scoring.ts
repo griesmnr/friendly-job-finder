@@ -437,6 +437,20 @@ export function createClaudeScoreJob(
     const response = await client.beta.messages.create({
       model: SCORING_MODEL,
       max_tokens: MAX_SCORING_OUTPUT_TOKENS,
+      // Server-side refusal fallback, same reason and same pattern as
+      // src/resumes/analysis.ts's identical call (that file's own comment):
+      // if a safety classifier declines the request on this model, the API
+      // re-runs it on a fallback model inside this same call instead of
+      // just stopping. A false-positive decline on an ordinary job
+      // description is unlikely, but without this a refusal just leaves
+      // this one application's score null forever (there is no retry loop
+      // anywhere above this call -- run.ts's dispatchScoring treats a
+      // rejection as "leave it null" and moves on), rather than it being a
+      // non-event. parseScoringResponse already skips past any `fallback`
+      // content block to the answer after it, the same way
+      // parseAnalysisResponse does, so no parsing change is needed here.
+      betas: ["server-side-fallback-2026-07-01"],
+      fallbacks: "default",
       // Adaptive thinking is on by default for this model; effort is set
       // explicitly, the same deliberate-not-accidental reasoning
       // RESUME_ANALYSIS_MODEL's call gives for its own "medium": matchScore

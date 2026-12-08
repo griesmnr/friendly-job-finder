@@ -112,6 +112,13 @@ describe("createClaudeScoreJob", () => {
     expect(params.output_config?.format?.type).toBe("json_schema");
     expect(params.messages).toHaveLength(1);
 
+    // Review fix (dc340aa): same server-side refusal fallback
+    // src/resumes/analysis.ts's call already uses -- without it, a
+    // declined request just leaves this application's score null forever
+    // instead of retrying on a fallback model.
+    expect(params.betas).toEqual(["server-side-fallback-2026-07-01"]);
+    expect(params.fallbacks).toBe("default");
+
     const content = params.messages[0].content as Anthropic.Beta.Messages.BetaContentBlockParam[];
     expect(content).toHaveLength(3);
 
