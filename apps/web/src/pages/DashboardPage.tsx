@@ -106,6 +106,38 @@ const APPLY_FOR_ME_STATUSES: readonly ApplicationStatus[] = DISMISSIBLE_STATUSES
 const APPLY_MANUALLY_STATUSES: readonly ApplicationStatus[] = DISMISSIBLE_STATUSES;
 
 /**
+ * Whether `url` is safe to render as a real, clickable `<a href>`: it must
+ * parse as an absolute URL whose scheme is exactly `http:` or `https:`.
+ *
+ * `application.jobUrl` is untrusted data -- it originates from external
+ * job-board fetchers (Greenhouse, Lever, Ashby, Rippling, USAJOBS, etc.)
+ * and the tracker-import script, and nothing on that ingestion path
+ * validates its scheme today. This "Apply manually" button (ticket
+ * f33049c) is the first place in this app that turns that field into a
+ * clickable link, so it's the first place that needs to guard against a
+ * `javascript:...` (or `data:`, `vbscript:`, etc.) value rendering as one.
+ * React 18.3 -- this app's version -- only logs a console warning for a
+ * `javascript:` href; it does NOT refuse to render it (that protection is
+ * React 19+, see https://github.com/facebook/react/pull/26507), so this
+ * check can't be skipped on the assumption React already handles it.
+ *
+ * `new URL` throws on anything that isn't a syntactically valid absolute
+ * URL, which doubles as the "is this even a URL at all" check -- the same
+ * mechanism apps/api's `optionalHttpUrl` (application-preferences/routes.ts)
+ * uses server-side for LinkedIn/GitHub profile URLs, applied here
+ * client-side as a simpler rendering guard rather than a backend
+ * validator.
+ */
+function isHttpUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+/**
  * The signed-in dashboard: every application GET /applications reports,
  * each with its current status.
  *
@@ -1096,8 +1128,19 @@ function ApplicationRow({
   // true soon after a user configures them): a missing jobUrl on a given
   // row is permanent, not a "not loaded yet" state, so hiding it entirely
   // is the more honest rendering.
+  //
+  // `!= null` (loose), not `!== null`: a stale/malformed cached response
+  // could hand this `undefined` rather than a real `null`, and that must
+  // be treated the same as "no URL" -- not as "present." AND `isHttpUrl`
+  // (opus review, security finding): `jobUrl` is untrusted ingestion data
+  // (see that function's doc comment), so a non-http(s) scheme -- most
+  // dangerously `javascript:` -- must hide this button entirely rather
+  // than render a clickable link for it.
   const showApplyManually =
-    status !== null && APPLY_MANUALLY_STATUSES.includes(status) && application.jobUrl !== null;
+    status !== null &&
+    APPLY_MANUALLY_STATUSES.includes(status) &&
+    application.jobUrl != null &&
+    isHttpUrl(application.jobUrl);
 
   /**
    * Scaffolding-only click handler (ticket ae8519d): no API call, no

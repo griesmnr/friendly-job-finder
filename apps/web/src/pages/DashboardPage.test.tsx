@@ -1845,6 +1845,125 @@ describe("DashboardPage", () => {
         expect(screen.getByTestId("apply-manually-button")).toBeInTheDocument();
       });
     });
+
+    it("does not render when jobUrl is a javascript: URL (opus review, security finding) -- an otherwise-eligible row must not become a clickable script link", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Acme",
+            role: "Engineer",
+            currentStatus: "backlog",
+            jobUrl: "javascript:alert(document.cookie)",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-row")).toBeInTheDocument();
+      });
+      expect(screen.queryByTestId("apply-manually-button")).not.toBeInTheDocument();
+    });
+
+    it("does not render for other non-http(s) schemes either (data:, vbscript:) -- the check is an allowlist of http(s), not a blocklist of javascript: alone", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Data URL Co",
+            role: "A",
+            currentStatus: "backlog",
+            jobUrl: "data:text/html,<script>alert(1)</script>",
+          }),
+          makeApplication({
+            id: "2",
+            company: "VBScript Co",
+            role: "B",
+            currentStatus: "backlog",
+            jobUrl: "vbscript:msgbox(1)",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+      expect(screen.queryByTestId("apply-manually-button")).not.toBeInTheDocument();
+    });
+
+    it("does not render when jobUrl is set but the row has no status yet (currentStatus: null) -- a URL alone isn't enough, the row must also be eligible", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "No Status Co",
+            role: "A",
+            currentStatus: null,
+            jobUrl: "https://jobs.example.com/1",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-row")).toBeInTheDocument();
+      });
+      expect(screen.queryByTestId("apply-manually-button")).not.toBeInTheDocument();
+    });
+
+    it("disappears once the row is marked 'Not interested' -- the row moves out of APPLY_MANUALLY_STATUSES, same as it leaving DISMISSIBLE_STATUSES", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "app-1",
+            company: "Acme",
+            role: "Engineer",
+            currentStatus: "backlog",
+            jobUrl: "https://jobs.example.com/acme/engineer",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      const dismissEvent: ApplicationStatusEventResponse = {
+        id: "evt-1",
+        status: "not_interested",
+        detectedAt: "2026-01-02T00:00:00.000Z",
+        source: "manual",
+        rawNote: null,
+      };
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/not-interested")) {
+          return Promise.resolve(jsonResponse(dismissEvent));
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("apply-manually-button")).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByTestId("not-interested-button"));
+
+      await waitFor(() => {
+        expect(screen.getByText("Not interested")).toBeInTheDocument();
+      });
+      expect(screen.queryByTestId("apply-manually-button")).not.toBeInTheDocument();
+    });
   });
 
   describe("not_interested exclusion from the funnel and summary grid (ticket f1c6cc0)", () => {
