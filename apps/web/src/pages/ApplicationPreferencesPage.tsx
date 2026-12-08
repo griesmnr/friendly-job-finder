@@ -309,22 +309,22 @@ export default function ApplicationPreferencesPage() {
       setSaveState("error");
       if (!prefsResult.ok && discResult !== null && !discResult.ok) {
         setSaveMessage(
-          `Nothing was saved -- neither your application preferences nor your voluntary disclosures. ${failureDetail(
+          `Nothing was saved -- neither your ApplyBot preferences nor your voluntary disclosures. ${failureDetail(
             [prefsResult, FIELD_LABELS],
             [discResult, DISCLOSURE_FIELD_LABELS],
           )}`,
         );
       } else if (!prefsResult.ok && discResult?.ok) {
         setSaveMessage(
-          `Your voluntary disclosures were saved, but your other application preferences were NOT. ${failureDetail([prefsResult, FIELD_LABELS])}`,
+          `Your voluntary disclosures were saved, but your other ApplyBot preferences were NOT. ${failureDetail([prefsResult, FIELD_LABELS])}`,
         );
       } else if (!prefsResult.ok) {
         setSaveMessage(
-          `Your application preferences were not saved. ${failureDetail([prefsResult, FIELD_LABELS])}`,
+          `Your ApplyBot preferences were not saved. ${failureDetail([prefsResult, FIELD_LABELS])}`,
         );
       } else if (discResult !== null && !discResult.ok) {
         setSaveMessage(
-          `Your application preferences were saved, but your voluntary disclosures were NOT. ${failureDetail([discResult, DISCLOSURE_FIELD_LABELS])}`,
+          `Your ApplyBot preferences were saved, but your voluntary disclosures were NOT. ${failureDetail([discResult, DISCLOSURE_FIELD_LABELS])}`,
         );
       }
     } catch {
@@ -358,7 +358,7 @@ export default function ApplicationPreferencesPage() {
     return (
       <main className="flex min-h-screen items-center justify-center bg-background text-foreground">
         <output className="text-sm text-muted-foreground">
-          Loading your application preferences...
+          Loading your ApplyBot preferences...
         </output>
       </main>
     );
@@ -368,7 +368,7 @@ export default function ApplicationPreferencesPage() {
     return (
       <main className="flex min-h-screen flex-col items-center justify-center gap-2 bg-background px-4 text-center text-foreground">
         <p data-testid="application-preferences-error" className="text-muted-foreground">
-          Something went wrong loading your application preferences. Mind trying again?
+          Something went wrong loading your ApplyBot preferences. Mind trying again?
         </p>
       </main>
     );
@@ -465,7 +465,7 @@ export default function ApplicationPreferencesPage() {
           >
             Back to dashboard
           </Link>
-          <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">Application preferences</h1>
+          <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">ApplyBot preferences</h1>
           <p className="mt-2 text-lg text-muted-foreground">
             Your answers to the questions job applications usually ask. Nothing applies to jobs for
             you yet -- for now this just saves them. Leave anything you'd rather not answer blank.
@@ -597,7 +597,7 @@ export default function ApplicationPreferencesPage() {
               >
                 <p>
                   This permanently deletes your saved answers to these five questions, right now.
-                  Your other application preferences are not affected. Saving is paused until you
+                  Your other ApplyBot preferences are not affected. Saving is paused until you
                   delete or cancel.
                 </p>
                 <div className="flex gap-2">
@@ -787,7 +787,7 @@ export default function ApplicationPreferencesPage() {
               onClick={handleSave}
               disabled={saveDisabled}
             >
-              {saveState === "saving" ? "Saving..." : "Save application preferences"}
+              {saveState === "saving" ? "Saving..." : "Save ApplyBot preferences"}
             </Button>
             <output
               data-testid="save-application-preferences-status"

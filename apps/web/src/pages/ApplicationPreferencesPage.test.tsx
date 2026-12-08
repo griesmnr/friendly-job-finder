@@ -242,7 +242,7 @@ describe("ApplicationPreferencesPage", () => {
         expect(screen.getByTestId("application-preferences-error")).toBeInTheDocument();
       });
       expect(screen.getByTestId("application-preferences-error").textContent).toBe(
-        "Something went wrong loading your application preferences. Mind trying again?",
+        "Something went wrong loading your ApplyBot preferences. Mind trying again?",
       );
       expect(screen.queryByTestId("race-group")).not.toBeInTheDocument();
     });
@@ -256,16 +256,16 @@ describe("ApplicationPreferencesPage", () => {
 
       render(<ApplicationPreferencesPage />);
 
-      const loading = screen.getByText("Loading your application preferences...");
-      expect(loading.textContent).toBe("Loading your application preferences...");
+      const loading = screen.getByText("Loading your ApplyBot preferences...");
+      expect(loading.textContent).toBe("Loading your ApplyBot preferences...");
       expect(screen.queryByTestId("save-application-preferences-button")).not.toBeInTheDocument();
     });
 
-    it("labels the save button 'Save application preferences', and 'Saving...' while a save is in flight", async () => {
+    it("labels the save button 'Save ApplyBot preferences', and 'Saving...' while a save is in flight", async () => {
       stubApi();
       await renderReady();
       expect(screen.getByTestId("save-application-preferences-button").textContent).toBe(
-        "Save application preferences",
+        "Save ApplyBot preferences",
       );
 
       // Hold the main PUT open so the in-flight label is observable.
@@ -559,7 +559,7 @@ describe("ApplicationPreferencesPage", () => {
         fireEvent.click(screen.getByTestId("delete-disclosures-button"));
         expect(api.calls("DELETE", DISCLOSURES_URL)).toHaveLength(0);
         expect(screen.getByTestId("delete-disclosures-confirm")).toHaveTextContent(
-          /other application preferences are not affected/i,
+          /other ApplyBot preferences are not affected/i,
         );
 
         fireEvent.click(screen.getByTestId("delete-disclosures-confirm-button"));
@@ -852,7 +852,7 @@ describe("ApplicationPreferencesPage", () => {
 
       clickSave();
       await waitFor(() => {
-        expect(status()).toHaveTextContent(/application preferences were not saved/i);
+        expect(status()).toHaveTextContent(/ApplyBot preferences were not saved/i);
       });
       expect(window.location.pathname).toBe("/application-preferences");
     });
@@ -943,7 +943,7 @@ describe("ApplicationPreferencesPage", () => {
       clickSave();
       await waitFor(() => {
         expect(status()).toHaveTextContent(
-          /application preferences were saved, but your voluntary disclosures were NOT/,
+          /ApplyBot preferences were saved, but your voluntary disclosures were NOT/,
         );
       });
       expect(window.location.pathname).toBe("/application-preferences");
@@ -975,7 +975,7 @@ describe("ApplicationPreferencesPage", () => {
       clickSave();
       await waitFor(() => {
         expect(status()).toHaveTextContent(
-          /voluntary disclosures were saved, but your other application preferences were NOT/,
+          /voluntary disclosures were saved, but your other ApplyBot preferences were NOT/,
         );
       });
       expect(status()).toHaveTextContent(/"Phone"/);
@@ -1039,7 +1039,7 @@ describe("ApplicationPreferencesPage", () => {
 
       clickSave();
       await waitFor(() => {
-        expect(status()).toHaveTextContent(/application preferences were not saved/i);
+        expect(status()).toHaveTextContent(/ApplyBot preferences were not saved/i);
       });
       expect(status()).toHaveTextContent(/Something went wrong/);
       expect(status()).not.toHaveTextContent(/didn't accept/);
