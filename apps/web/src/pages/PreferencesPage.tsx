@@ -186,8 +186,15 @@ export default function PreferencesPage() {
         setNearLocations(result.data.nearLocations);
         setRemoteOk(result.data.remoteOk);
         setDataSources(result.data.dataSources);
-        setExpandNearbyCities(result.data.expandNearbyCities);
-        setNearbyCityWarnings(result.data.nearbyCityWarnings);
+        // `?? false` / `?? []`: result.data is only `as`-cast to
+        // SearchPreferencesResponse at the fetch boundary (apps/web/src/lib/
+        // api.ts), never actually validated against it -- a real server (or
+        // a test mock) answering with an older/short response shape must
+        // not crash the page here. See nearbyCityWarnings.length below,
+        // which is exactly what an undefined value crashed on before this
+        // guard existed.
+        setExpandNearbyCities(result.data.expandNearbyCities ?? false);
+        setNearbyCityWarnings(result.data.nearbyCityWarnings ?? []);
         setConfigured(result.data.configured);
         setLoadState("ready");
       } catch {
@@ -343,7 +350,7 @@ export default function PreferencesPage() {
         setSaveState("error");
         return;
       }
-      setNearbyCityWarnings(result.data.nearbyCityWarnings);
+      setNearbyCityWarnings(result.data.nearbyCityWarnings ?? []);
       // Ticket 772ab97: `configured` here is still whatever GET
       // /preferences answered BEFORE this call (or `true` from an earlier
       // successful save this same visit, via the setConfigured(true)
