@@ -322,4 +322,110 @@ describe("createSearchScheduler", () => {
 
     await expect(instance.close()).resolves.toBeUndefined();
   });
+
+  it("ticket 01b6a85: a user deleted BEFORE any source attempts an insert is ALSO logged at info (never warn), never crashes the process, and frees the slot the same way the after-first-insert case does", async () => {
+    const user = await userWithPreferences("deleted-before-any-insert@example.com");
+    const lines: string[] = [];
+    const instance = Fastify({
+      logger: { level: "info", stream: { write: (msg: string) => lines.push(msg) } },
+    });
+    let sourceCalls = 0;
+    const greenhouse = new FakeSource("greenhouse", async () => {
+      sourceCalls += 1;
+      if (sourceCalls === 1) {
+        // Deleted before this source's fetch even returns, so there is no
+        // posting for runOneSource to match or insert at all -- unlike the
+        // existing "mid-run" test above, where a real posting is returned
+        // and the FIRST INSERT ATTEMPT is what discovers the user is gone
+        // (23503). Here nothing is ever inserted: the user being gone is
+        // only discovered at runJobSearch's final close (see run.ts),
+        // which is the path this ticket fixes.
+        await pool.query("DELETE FROM users WHERE id = $1", [user.id]);
+      }
+      // Returning no postings here keeps this FIRST run on the one new
+      // code path this ticket added (discovered at the final close, with
+      // userExists confirming the user is really gone), rather than
+      // quietly re-exercising the already-existing after-first-insert
+      // (23503) path instead -- which is what returning a real posting
+      // here used to do, for no reason this test needed. That path
+      // already has its own dedicated coverage above.
+      //
+      // What this source returns on a later call (see the second
+      // trigger() below) makes no difference: by then the user is
+      // already deleted, so that run fails immediately at
+      // createSearchRun's own INSERT (FK violation) and this source is
+      // never called a second time.
+      return result([]);
+    });
+    const scheduler = createSearchScheduler(instance, { sources: { greenhouse } });
+
+    expect(scheduler.trigger(user.id)).toBe(true);
+    // Same "never crashes the process" guarantee as the mid-run test: if
+    // the scheduler let this error propagate out of run() unhandled,
+    // isRunning would never settle back to false.
+    await waitUntil(() => !scheduler.isRunning(user.id));
+
+    const entries = parseLogLines(lines);
+    const goneLines = entries.filter((e) => e.msg === "search run stopped: user no longer exists");
+    expect(goneLines).toHaveLength(1);
+    // pino level 30 is "info"; 40 is "warn". Before ticket 01b6a85, this
+    // scenario fell through to the generic catch-all branch ("search run
+    // failed"), logged at warn (40) -- fixing that inconsistency is the
+    // entire point of this assertion.
+    expect(goneLines[0]?.level).toBe(30);
+    expect(entries.some((e) => e.msg === "search run failed")).toBe(false);
+
+    // The slot is free again: a LATER trigger() for the same user id is
+    // accepted, which is all this second call is here to prove -- that
+    // the per-user slot was correctly freed after the first run's
+    // failure, so it doesn't stay stuck rejecting later triggers for this
+    // user. It does NOT re-exercise the new "deleted before any insert"
+    // path this ticket fixes: by now the user row is already gone, so
+    // this run fails immediately at createSearchRun's own INSERT (FK
+    // violation), before the source above is ever reached again (it logs
+    // at the old warn level, "search run failed" -- a separate, already-
+    // existing gap for starting a run against an already-deleted user,
+    // not something this ticket changes or needs to fix).
+    expect(scheduler.trigger(user.id)).toBe(true);
+    await waitUntil(() => !scheduler.isRunning(user.id));
+
+    await expect(instance.close()).resolves.toBeUndefined();
+  });
+
+  it("opus review follow-up (ticket 01b6a85): a run closed by something other than the user being deleted, while the user still exists, is logged at the old warn level ('search run failed'), not info -- not misclassified as the user being gone", async () => {
+    const user = await userWithPreferences("closed-out-of-band@example.com");
+    const lines: string[] = [];
+    const instance = Fastify({
+      logger: { level: "info", stream: { write: (msg: string) => lines.push(msg) } },
+    });
+    const greenhouse = new FakeSource("greenhouse", async () => {
+      // Simulates an out-of-band close (an operator's manual UPDATE, or a
+      // future stale-run sweeper -- see run.ts's own comment at this
+      // close site) racing this run's own completion, while the user row
+      // is left completely untouched. This is the exact symptom a user
+      // deletion also leaves (finishSearchRun's own final close finding no
+      // open row), which is why run.ts now verifies with userExists
+      // instead of inferring -- this test is the regression coverage for
+      // that verification actually mattering end to end, through the
+      // scheduler's logging.
+      await pool.query("UPDATE search_runs SET completed_at = now() WHERE user_id = $1", [user.id]);
+      return result([]);
+    });
+    const scheduler = createSearchScheduler(instance, { sources: { greenhouse } });
+
+    expect(scheduler.trigger(user.id)).toBe(true);
+    await waitUntil(() => !scheduler.isRunning(user.id));
+
+    const entries = parseLogLines(lines);
+    // NOT the "user is gone" info-level branch: the user was never deleted.
+    expect(entries.some((e) => e.msg === "search run stopped: user no longer exists")).toBe(false);
+    const failedLines = entries.filter((e) => e.msg === "search run failed");
+    expect(failedLines).toHaveLength(1);
+    // pino level 40 is "warn" -- the old, generic, unclassified-failure
+    // level, which is exactly what this condition should still get: it is
+    // not the expected/informational "user is gone" case.
+    expect(failedLines[0]?.level).toBe(40);
+
+    await expect(instance.close()).resolves.toBeUndefined();
+  });
 });

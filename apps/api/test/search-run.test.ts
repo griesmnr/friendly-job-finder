@@ -1226,6 +1226,81 @@ describe("runJobSearch", () => {
     expect((await pool.query("SELECT 1 FROM status_events")).rowCount).toBe(0);
   });
 
+  it("ticket 01b6a85: a user deleted BEFORE any source attempts an insert (every source finds zero matches) still surfaces as SearchRunUserGoneError, not a generic 'no longer open' error", async () => {
+    const user = await userWithPreferences({ dataSources: ["greenhouse"] });
+    // Returns a posting that does NOT match the saved title phrase
+    // ("Software Engineer"), so matched.length is 0 and runOneSource's
+    // insert loop (createApplicationFromSearch) never runs at all -- this
+    // is what makes this scenario different from the existing mid-run
+    // tests above, where the FIRST insert attempt is what discovers the
+    // user is gone (23503). Here, nothing ever attempts an insert; the
+    // user being gone is only discovered at runJobSearch's own final
+    // finishSearchRun close, after every source's pipeline has already
+    // settled cleanly.
+    const greenhouse = new FakeSource("greenhouse", async () => {
+      // Deleted before this source's fetch even returns, i.e. strictly
+      // before any insert could possibly be attempted by any source.
+      await pool.query("DELETE FROM users WHERE id = $1", [user.id]);
+      return result([posting("greenhouse", { title: "Non-Matching Role Entirely" })]);
+    });
+
+    const failure = await runJobSearch(user.id, { sources: { greenhouse } }).catch((e) => e);
+
+    expect(failure).toBeInstanceOf(SearchRunUserGoneError);
+    expect(failure.message).toMatch(
+      new RegExp(
+        `^user ${user.id} no longer exists \\(deleted while search run [0-9a-f-]{36} was in progress\\); run stopped$`,
+      ),
+    );
+    // Confirms no insert was ever attempted: nothing created, nothing
+    // orphaned, and the run's own row went with its user (ON DELETE
+    // CASCADE), exactly like the after-first-insert case.
+    expect((await pool.query("SELECT 1 FROM search_runs")).rows).toEqual([]);
+    expect((await pool.query("SELECT 1 FROM applications")).rows).toEqual([]);
+  });
+
+  it("opus review follow-up (ticket 01b6a85): a run row closed by something OTHER than the user being deleted -- e.g. an out-of-band operator UPDATE or a future stale-run sweeper -- while the user still exists, is NOT misclassified as SearchRunUserGoneError", async () => {
+    // This is the exact gap the opus review found in the first fix for
+    // this ticket: that fix inferred "the user is gone" purely from
+    // finishSearchRun's own final close finding no open row, reasoning
+    // that ON DELETE CASCADE makes user deletion the only way a row can
+    // disappear out from under a still-in-flight run. That inference holds
+    // for every CURRENT code path, but it is not a logical guarantee --
+    // the search-runs migration's own comment explicitly floats treating
+    // "a very old NULL completed_at" as a cleanup heuristic, which is an
+    // open invitation for an operator's manual UPDATE/DELETE, or a future
+    // stale-run sweeper, to close this exact row for a reason that has
+    // nothing to do with the user. This test simulates that: something
+    // else closes the row directly, while the user row is left completely
+    // untouched.
+    const user = await userWithPreferences({ dataSources: ["greenhouse"] });
+    const greenhouse = new FakeSource("greenhouse", async () => {
+      // The out-of-band close, simulated with a direct UPDATE (standing in
+      // for an operator's manual fix-up or a sweeper), racing this run's
+      // own in-flight completion. completed_at is now NOT NULL by the time
+      // runJobSearch gets to its own final finishSearchRun call below, so
+      // that call finds no open row to close -- the EXACT SAME SYMPTOM a
+      // user deletion leaves (null | completedAt === null), but for a
+      // wholly unrelated reason, with the user very much still here.
+      await pool.query("UPDATE search_runs SET completed_at = now() WHERE user_id = $1", [user.id]);
+      return result([]); // no postings: nothing for runOneSource to insert either way
+    });
+
+    const failure = await runJobSearch(user.id, { sources: { greenhouse } }).catch((e) => e);
+
+    // NOT SearchRunUserGoneError: inferring that from the symptom alone,
+    // without checking, would have mislabeled this as "expected, user no
+    // longer exists" when the user is in fact still here and something
+    // else entirely went wrong -- the exact failure mode the review found.
+    expect(failure).not.toBeInstanceOf(SearchRunUserGoneError);
+    expect(failure).toBeInstanceOf(Error);
+    expect(failure.message).toMatch(/was no longer open when it finished/);
+
+    // Confirmed directly, not inferred: the user row is untouched.
+    const userRow = await pool.query("SELECT 1 FROM users WHERE id = $1", [user.id]);
+    expect(userRow.rowCount).toBe(1);
+  });
+
   // ------------------------------------------------------------------------
   // Ticket 77d1205: a run-level error in one source's pipeline now signals
   // every OTHER still-fetching source to abort early (via the same

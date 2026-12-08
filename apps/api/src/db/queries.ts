@@ -1242,6 +1242,21 @@ export async function userHasResume(userId: string): Promise<boolean> {
 }
 
 /**
+ * Whether a user row still exists, right now. A real query against current
+ * state (same EXISTS pattern as userHasResume above), not an inference from
+ * some other symptom: see runJobSearch's final finishSearchRun close
+ * (ticket 01b6a85, opus review fix) for why inferring "the user is gone"
+ * from a side effect, rather than checking it directly, was the bug.
+ */
+export async function userExists(userId: string): Promise<boolean> {
+  const result = await getPool().query<{ exists: boolean }>(
+    "SELECT EXISTS (SELECT 1 FROM users WHERE id = $1) AS exists",
+    [userId],
+  );
+  return result.rows[0].exists;
+}
+
+/**
  * The bytes resume analysis needs, for a LINKED resume that has not been
  * analyzed yet -- or null if the resume does not exist, is still
  * anonymous, or already has either analysis column filled in.
