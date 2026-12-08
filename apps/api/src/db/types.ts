@@ -102,9 +102,11 @@ export interface Session {
 /**
  * A user's current search preferences (ticket 6fd665c) -- a single
  * current-state row per user, not a history: saving twice overwrites in
- * place (see upsertSearchPreferences in ./queries.ts). NO salary field --
- * removed from this ticket's scope before implementation (git-bug 6fd665c,
- * comment #1); deliberately not represented here at all.
+ * place (see upsertSearchPreferences in ./queries.ts). A minimum-salary
+ * field was deliberately removed from ticket 6fd665c's original scope
+ * before implementation (git-bug 6fd665c, comment #1) and was not
+ * represented here at all; it was reintroduced, by design, as its own
+ * ticket (a452d00, epic 550f649) -- see minAnnualSalaryUsd below.
  */
 export interface SearchPreferences {
   userId: string;
@@ -128,6 +130,17 @@ export interface SearchPreferences {
    * that boundary, not here.
    */
   dataSources: string[];
+  /**
+   * Minimum-salary threshold, whole US dollars per year (ticket a452d00,
+   * epic 550f649's child 1) -- same unit convention as
+   * application_preferences.minAnnualSalaryUsd, the one other money field
+   * in this codebase. `null` means "no minimum set", which is the normal
+   * state for most rows (see the add-min-annual-salary-usd-to-search-
+   * preferences migration's header) -- never a required field. Storage
+   * only: nothing reads this to filter search results yet (child 2) and
+   * apps/web does not surface it yet (child 3).
+   */
+  minAnnualSalaryUsd: number | null;
   createdAt: Date;
   updatedAt: Date;
 }

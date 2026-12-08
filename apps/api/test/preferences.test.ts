@@ -79,6 +79,7 @@ const VALID_PAYLOAD_RESPONSE = {
   configured: true,
   expandNearbyCities: false,
   nearbyCityWarnings: [],
+  minAnnualSalaryUsd: null,
 };
 
 describe("GET /preferences", () => {
@@ -110,6 +111,7 @@ describe("GET /preferences", () => {
       dataSources: [],
       expandNearbyCities: false,
       nearbyCityWarnings: [],
+      minAnnualSalaryUsd: null,
       configured: false,
     });
   });
@@ -145,6 +147,7 @@ describe("GET /preferences", () => {
       dataSources: [],
       expandNearbyCities: false,
       nearbyCityWarnings: [],
+      minAnnualSalaryUsd: null,
       configured: true,
     });
   });
@@ -190,6 +193,7 @@ describe("PUT /preferences", () => {
       dataSources: ["greenhouse", "lever", "ashby"],
       expandNearbyCities: false,
       nearbyCityWarnings: [],
+      minAnnualSalaryUsd: null,
       configured: true,
     });
 
@@ -206,6 +210,7 @@ describe("PUT /preferences", () => {
       dataSources: ["greenhouse", "lever", "ashby"],
       expandNearbyCities: false,
       nearbyCityWarnings: [],
+      minAnnualSalaryUsd: null,
       configured: true,
     });
   });
@@ -249,6 +254,7 @@ describe("PUT /preferences", () => {
       dataSources: ["usajobs"],
       expandNearbyCities: false,
       nearbyCityWarnings: [],
+      minAnnualSalaryUsd: null,
       configured: true,
     });
 
@@ -274,6 +280,7 @@ describe("PUT /preferences", () => {
       dataSources: ["usajobs"],
       expandNearbyCities: false,
       nearbyCityWarnings: [],
+      minAnnualSalaryUsd: null,
       configured: true,
     });
   });
@@ -304,6 +311,7 @@ describe("PUT /preferences", () => {
       dataSources: [],
       expandNearbyCities: false,
       nearbyCityWarnings: [],
+      minAnnualSalaryUsd: null,
       configured: true,
     });
   });
@@ -366,6 +374,7 @@ describe("PUT /preferences", () => {
       dataSources: [],
       expandNearbyCities: false,
       nearbyCityWarnings: [],
+      minAnnualSalaryUsd: null,
       configured: false,
     });
   });
@@ -506,6 +515,7 @@ describe("PUT /preferences", () => {
       dataSources: [],
       expandNearbyCities: false,
       nearbyCityWarnings: [],
+      minAnnualSalaryUsd: null,
       configured: true,
     });
   });
@@ -536,6 +546,7 @@ describe("PUT /preferences", () => {
       dataSources: [],
       expandNearbyCities: false,
       nearbyCityWarnings: [],
+      minAnnualSalaryUsd: null,
       configured: true,
     });
   });
@@ -566,6 +577,7 @@ describe("PUT /preferences", () => {
       dataSources: ["lever"],
       expandNearbyCities: false,
       nearbyCityWarnings: [],
+      minAnnualSalaryUsd: null,
       configured: true,
     });
   });
@@ -864,6 +876,7 @@ describe("PUT /preferences", () => {
         dataSources: [],
         expandNearbyCities: false,
         nearbyCityWarnings: [],
+        minAnnualSalaryUsd: null,
         configured: false,
       });
     });
@@ -928,12 +941,13 @@ describe("PUT /preferences", () => {
         dataSources: [],
         expandNearbyCities: false,
         nearbyCityWarnings: [],
+        minAnnualSalaryUsd: null,
         configured: false,
       });
     });
   });
 
-  it("never leaks a min_salary field anywhere in the response -- that field was removed from this ticket's scope", async () => {
+  it("response has exactly the known field set, now including minAnnualSalaryUsd -- ticket a452d00 reintroduces a minimum-salary field that ticket 6fd665c had deliberately left out", async () => {
     const app = buildApp({ logger: false });
     const user = await createUser("no-salary@example.com");
     const token = await signInAs(user.id);
@@ -948,6 +962,8 @@ describe("PUT /preferences", () => {
         remoteOk: true,
         expandNearbyCities: false,
         dataSources: ["greenhouse"],
+        // minAnnualSalaryUsd intentionally omitted -- not required, see
+        // parseMinAnnualSalaryUsd's comment.
       },
     });
 
@@ -955,11 +971,15 @@ describe("PUT /preferences", () => {
       "configured",
       "dataSources",
       "expandNearbyCities",
+      "minAnnualSalaryUsd",
       "nearLocations",
       "nearbyCityWarnings",
       "remoteOk",
       "titleInclude",
     ]);
+    expect(
+      (response.json() as { minAnnualSalaryUsd: number | null }).minAnnualSalaryUsd,
+    ).toBeNull();
   });
 
   it("never returns another user's preferences -- cross-user isolation", async () => {
@@ -995,6 +1015,7 @@ describe("PUT /preferences", () => {
       dataSources: [],
       expandNearbyCities: false,
       nearbyCityWarnings: [],
+      minAnnualSalaryUsd: null,
       configured: false,
     });
   });
@@ -1048,6 +1069,7 @@ describe("PUT /preferences", () => {
       dataSources: ["usajobs"],
       expandNearbyCities: false,
       nearbyCityWarnings: [],
+      minAnnualSalaryUsd: null,
       configured: true,
     });
 
@@ -1249,6 +1271,213 @@ describe("PUT /preferences", () => {
       expect((response.json() as { nearbyCityWarnings: string[] }).nearbyCityWarnings).toEqual([]);
     });
   });
+
+  // --------------------------------------------------------------------------
+  // Minimum-salary threshold (ticket a452d00, epic 550f649's child 1):
+  // storage + API only. No filtering logic (child 2) and no UI (child 3)
+  // yet -- these tests cover exactly the round-trip save/load, null
+  // handling, and invalid-input rejection the ticket's acceptance criteria
+  // call for.
+  // --------------------------------------------------------------------------
+  describe("minAnnualSalaryUsd", () => {
+    it("round-trips a saved non-negative integer: PUT persists it and a later GET returns the same value", async () => {
+      const app = buildApp({ logger: false });
+      const user = await createUser("min-salary-roundtrip@example.com");
+      const token = await signInAs(user.id);
+
+      const saveResponse = await app.inject({
+        method: "PUT",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        payload: { ...VALID_PAYLOAD, minAnnualSalaryUsd: 120_000 },
+      });
+
+      expect(saveResponse.statusCode).toBe(200);
+      expect(
+        (saveResponse.json() as { minAnnualSalaryUsd: number | null }).minAnnualSalaryUsd,
+      ).toBe(120_000);
+
+      const getResponse = await app.inject({
+        method: "GET",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+      });
+      expect((getResponse.json() as { minAnnualSalaryUsd: number | null }).minAnnualSalaryUsd).toBe(
+        120_000,
+      );
+    });
+
+    it("accepts 0 (a real, meaningful boundary value, not treated as falsy/absent)", async () => {
+      const app = buildApp({ logger: false });
+      const user = await createUser("min-salary-zero@example.com");
+      const token = await signInAs(user.id);
+
+      const response = await app.inject({
+        method: "PUT",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        payload: { ...VALID_PAYLOAD, minAnnualSalaryUsd: 0 },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect((response.json() as { minAnnualSalaryUsd: number | null }).minAnnualSalaryUsd).toBe(0);
+    });
+
+    it("defaults to null when the field is omitted entirely -- never required", async () => {
+      const app = buildApp({ logger: false });
+      const user = await createUser("min-salary-omitted@example.com");
+      const token = await signInAs(user.id);
+
+      const response = await app.inject({
+        method: "PUT",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        payload: VALID_PAYLOAD,
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(
+        (response.json() as { minAnnualSalaryUsd: number | null }).minAnnualSalaryUsd,
+      ).toBeNull();
+    });
+
+    it("persists an explicit null, including clearing a previously-saved value back to null", async () => {
+      const app = buildApp({ logger: false });
+      const user = await createUser("min-salary-clear@example.com");
+      const token = await signInAs(user.id);
+
+      await app.inject({
+        method: "PUT",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        payload: { ...VALID_PAYLOAD, minAnnualSalaryUsd: 90_000 },
+      });
+
+      const clearResponse = await app.inject({
+        method: "PUT",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        payload: { ...VALID_PAYLOAD, minAnnualSalaryUsd: null },
+      });
+
+      expect(clearResponse.statusCode).toBe(200);
+      expect(
+        (clearResponse.json() as { minAnnualSalaryUsd: number | null }).minAnnualSalaryUsd,
+      ).toBeNull();
+
+      const getResponse = await app.inject({
+        method: "GET",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+      });
+      expect(
+        (getResponse.json() as { minAnnualSalaryUsd: number | null }).minAnnualSalaryUsd,
+      ).toBeNull();
+    });
+
+    it("rejects a negative number with a clean 400, and does not save it", async () => {
+      const app = buildApp({ logger: false });
+      const user = await createUser("min-salary-negative@example.com");
+      const token = await signInAs(user.id);
+
+      const response = await app.inject({
+        method: "PUT",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        payload: { ...VALID_PAYLOAD, minAnnualSalaryUsd: -1 },
+      });
+
+      expect(response.statusCode).toBe(400);
+      expect((response.json() as { error: string }).error).toBe("invalid_min_annual_salary_usd");
+
+      const getResponse = await app.inject({
+        method: "GET",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+      });
+      expect((getResponse.json() as { configured: boolean }).configured).toBe(false);
+    });
+
+    it("rejects a non-integer (fractional) number with a clean 400", async () => {
+      const app = buildApp({ logger: false });
+      const user = await createUser("min-salary-fraction@example.com");
+      const token = await signInAs(user.id);
+
+      const response = await app.inject({
+        method: "PUT",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        payload: { ...VALID_PAYLOAD, minAnnualSalaryUsd: 100_000.5 },
+      });
+
+      expect(response.statusCode).toBe(400);
+      expect((response.json() as { error: string }).error).toBe("invalid_min_annual_salary_usd");
+    });
+
+    it("rejects a non-numeric type (string) with a clean 400 instead of coercing it", async () => {
+      const app = buildApp({ logger: false });
+      const user = await createUser("min-salary-string@example.com");
+      const token = await signInAs(user.id);
+
+      const response = await app.inject({
+        method: "PUT",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        payload: { ...VALID_PAYLOAD, minAnnualSalaryUsd: "120000" },
+      });
+
+      expect(response.statusCode).toBe(400);
+      expect((response.json() as { error: string }).error).toBe("invalid_min_annual_salary_usd");
+    });
+
+    it("rejects a value over the upper bound with a clean 400, not a Postgres integer-overflow 500", async () => {
+      const app = buildApp({ logger: false });
+      const user = await createUser("min-salary-too-big@example.com");
+      const token = await signInAs(user.id);
+
+      const response = await app.inject({
+        method: "PUT",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        payload: { ...VALID_PAYLOAD, minAnnualSalaryUsd: Number.MAX_SAFE_INTEGER },
+      });
+
+      expect(response.statusCode).toBe(400);
+      expect((response.json() as { error: string }).error).toBe("invalid_min_annual_salary_usd");
+    });
+
+    it("does not wipe an existing saved minAnnualSalaryUsd when an unrelated field is rejected", async () => {
+      const app = buildApp({ logger: false });
+      const user = await createUser("min-salary-survives@example.com");
+      const token = await signInAs(user.id);
+
+      await app.inject({
+        method: "PUT",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        payload: { ...VALID_PAYLOAD, minAnnualSalaryUsd: 75_000 },
+      });
+
+      const response = await app.inject({
+        method: "PUT",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        payload: { ...VALID_PAYLOAD, remoteOk: "yes", minAnnualSalaryUsd: 999_999 },
+      });
+
+      expect(response.statusCode).toBe(400);
+      expect((response.json() as { error: string }).error).toBe("invalid_remote_ok");
+
+      const getResponse = await app.inject({
+        method: "GET",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+      });
+      expect((getResponse.json() as { minAnnualSalaryUsd: number | null }).minAnnualSalaryUsd).toBe(
+        75_000,
+      );
+    });
+  });
 });
 
 /**
@@ -1402,6 +1631,7 @@ describe("GET /preferences/suggested-titles", () => {
       dataSources: [],
       expandNearbyCities: false,
       nearbyCityWarnings: [],
+      minAnnualSalaryUsd: null,
       configured: false,
     });
   });

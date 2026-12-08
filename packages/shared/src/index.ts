@@ -288,6 +288,20 @@ export interface SearchPreferencesResponse {
   nearbyCityWarnings: string[];
   /** Which of DATA_SOURCE_IDS are enabled. Empty is allowed -- it means none yet. */
   dataSources: DataSourceId[];
+  /**
+   * Minimum-salary threshold, whole US dollars per year, or `null` for "no
+   * minimum set" (ticket a452d00, epic 550f649's child 1 -- storage + API
+   * only; no filtering logic yet, child 2, and no UI yet, child 3). `null`
+   * is the normal state for most users, not an error state -- same
+   * "absence means no restriction" posture as nearLocations being empty.
+   *
+   * Optional (`?`), unlike every other field on this response, so that
+   * existing callers built before this field existed (apps/web's
+   * PreferencesPage and its tests) keep type-checking unchanged while
+   * child 3 is still unbuilt; the real GET/PUT /preferences routes always
+   * send it.
+   */
+  minAnnualSalaryUsd?: number | null;
 }
 
 /**
