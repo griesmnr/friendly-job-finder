@@ -806,3 +806,125 @@ describe("createSearchScheduler: production scoring wiring (ticket ef3d963)", ()
     expect(await scoredCountFor(user.id)).toBe(0);
   });
 });
+
+// --------------------------------------------------------------------------
+// Shutdown drain for in-flight SCORING calls (ticket ecb327a). Found during
+// opus review of ef3d963: the onClose hook above already drains in-flight
+// SEARCH runs, but scoring (dispatchScoring, src/search/run.ts) is
+// fire-and-forget and deliberately outlives the search run that dispatched
+// it (ticket bde55f3) -- so a restart landing in the window after a run
+// finishes but before its own dispatched scoring calls have finished
+// writing their results used to tear the DB connection down mid-write,
+// silently. These tests are this ticket's two acceptance criteria, almost
+// verbatim.
+// --------------------------------------------------------------------------
+describe("createSearchScheduler: shutdown drain for in-flight scoring (ticket ecb327a)", () => {
+  it("app.close() waits for an in-flight scoring call -- the Anthropic round trip AND the saveJobScore write that follows it -- to complete before resolving", async () => {
+    const user = await userWithLinkedResume("shutdown-drain-normal@example.com");
+    await upsertSearchPreferences({
+      userId: user.id,
+      titleInclude: ["Software Engineer"],
+      nearLocations: [],
+      remoteOk: false,
+      expandNearbyCities: false,
+      dataSources: ["greenhouse"],
+    });
+    const greenhouse = new FakeSource("greenhouse", () => result([posting("greenhouse")]));
+    // A controllable delay, not instant -- long enough that the search run
+    // itself (isRunning() flips to false) reliably finishes well before
+    // this scoring call does, so app.close() below is unambiguously called
+    // while scoring is still genuinely in flight, not racing to catch it.
+    const fake = fakeAnthropicClient(150);
+    const instance = Fastify({ logger: false });
+    const scheduler = createSearchScheduler(instance, {
+      sources: { greenhouse },
+      anthropicClient: fake.client,
+    });
+
+    expect(scheduler.trigger(user.id)).toBe(true);
+    await waitUntil(() => !scheduler.isRunning(user.id));
+    // The search run has already finished -- confirms this test is
+    // exercising exactly the window ticket ecb327a is about (run done,
+    // scoring still draining), not merely "close() called before the run
+    // itself finished" (already covered by the existing search-run drain
+    // tests above).
+    await waitUntil(() => fake.calls.length === 1);
+    expect(await scoredCountFor(user.id)).toBe(0);
+
+    // Must not resolve until the scoring call above -- network call AND
+    // its DB write -- has fully settled.
+    await instance.close();
+
+    // The INSTANT close() resolves, the write must already be visible --
+    // not "eventually, if you poll a little longer after this". If
+    // app.close() only drained the Anthropic call itself and not the
+    // `saveJobScore` write that follows it, this assertion would be racy
+    // (sometimes failing); tracking dispatchScoring's own full promise
+    // (src/search/run.ts's onScoringDispatched, wired in
+    // src/search/scheduler.ts) is what makes it exact.
+    expect(await scoredCountFor(user.id)).toBe(1);
+  }, 10_000);
+
+  it("a stuck/hung scoring call still lets app.close() resolve, bounded by the drain timeout, instead of blocking shutdown indefinitely", async () => {
+    const user = await userWithLinkedResume("shutdown-drain-timeout@example.com");
+    await upsertSearchPreferences({
+      userId: user.id,
+      titleInclude: ["Software Engineer"],
+      nearLocations: [],
+      remoteOk: false,
+      expandNearbyCities: false,
+      dataSources: ["greenhouse"],
+    });
+    const greenhouse = new FakeSource("greenhouse", () => result([posting("greenhouse")]));
+    let hangingCalls = 0;
+    // A scorer that NEVER resolves -- the genuinely-stuck case this
+    // ticket's second acceptance criterion covers, as distinct from the
+    // merely-slow-but-finite case the test above covers.
+    const hangingClient: AnthropicMessagesClient = {
+      beta: {
+        messages: {
+          create() {
+            hangingCalls += 1;
+            return new Promise(() => {
+              // Deliberately never settles.
+            });
+          },
+        },
+      },
+    };
+    const instance = Fastify({ logger: false });
+    // A short override (see SearchSchedulerDeps.scoringDrainTimeoutMs), so
+    // this test proves the timeout path in well under a second rather than
+    // the real, production-sized SCORING_DRAIN_TIMEOUT_MS (15s).
+    const drainTimeoutMs = 150;
+    const scheduler = createSearchScheduler(instance, {
+      sources: { greenhouse },
+      anthropicClient: hangingClient,
+      scoringDrainTimeoutMs: drainTimeoutMs,
+    });
+
+    expect(scheduler.trigger(user.id)).toBe(true);
+    await waitUntil(() => !scheduler.isRunning(user.id));
+    await waitUntil(() => hangingCalls === 1);
+
+    const startedAt = Date.now();
+    // If the timeout did not bound this wait, this close() call -- and
+    // this test -- would hang until its own test-runner timeout, rather
+    // than ever resolving on its own.
+    await expect(instance.close()).resolves.toBeUndefined();
+    const elapsedMs = Date.now() - startedAt;
+
+    // Resolved roughly AT the drain timeout, not instantly (proving this
+    // genuinely waited rather than skipping the drain outright) and not
+    // anywhere close to "never" (proving the timeout, not the hang, is
+    // what ended the wait). Generous slack on both sides for CI/scheduler
+    // jitter -- the exact number is not the point, only that it is bounded.
+    expect(elapsedMs).toBeGreaterThanOrEqual(drainTimeoutMs - 30);
+    expect(elapsedMs).toBeLessThan(drainTimeoutMs + 5_000);
+
+    // The hung call's score is never written -- the accepted cost of the
+    // timeout (see SCORING_DRAIN_TIMEOUT_MS's own comment in
+    // src/search/scheduler.ts), not a bug this test is papering over.
+    expect(await scoredCountFor(user.id)).toBe(0);
+  }, 10_000);
+});

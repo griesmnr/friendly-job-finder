@@ -89,6 +89,28 @@ export interface JobSearchDeps {
    * today.
    */
   scoreJob?: ScoreJobFn;
+  /**
+   * Shutdown-drain hook (ticket ecb327a). Called synchronously, once per
+   * dispatchScoring() call below -- i.e. once per newly-created
+   * application, same cadence as `scoreJob` above -- with THAT call's own
+   * promise, covering BOTH steps dispatchScoring does (the `scoreJob(job)`
+   * call itself and the `saveJobScore` write that follows it), so a
+   * caller that wants to know when a scoring call has truly finished
+   * (write included, not merely "the scorer answered") can observe that
+   * without runOneSource ever awaiting it itself.
+   *
+   * Still fire-and-forget from THIS function's point of view: registering
+   * the promise with this callback is a synchronous call, not an `await`,
+   * so it changes nothing about dispatchScoring's existing "never slows
+   * the search response down" guarantee. Optional, and unused by every
+   * existing caller/test (default: nobody is told) -- only
+   * src/search/scheduler.ts's createSearchScheduler passes one, to feed
+   * app.close()'s onClose hook (see that file for why the hook needs this
+   * at all: scoring outlives the search run that dispatched it, so
+   * draining the run itself, which already happened before this ticket,
+   * is not enough).
+   */
+  onScoringDispatched?: (task: Promise<void>) => void;
 }
 
 export interface SearchRunResult {
@@ -251,6 +273,7 @@ export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise
   const triggeredBy = deps.triggeredBy ?? "manual";
   const timeoutMs = deps.sourceTimeoutMs ?? DEFAULT_SOURCE_TIMEOUT_MS;
   const scoreJob = deps.scoreJob ?? disabledScoreJob;
+  const onScoringDispatched = deps.onScoringDispatched;
   let run: Awaited<ReturnType<typeof createSearchRun>>;
   try {
     run = await createSearchRun(userId, triggeredBy);
@@ -395,8 +418,14 @@ export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise
             // `job` object already in memory -- NOT re-fetched -- the
             // moment it exists. Never awaited: see dispatchScoring's own
             // doc comment for why this can never slow down the response
-            // this function eventually returns.
-            void dispatchScoring(created.id, job, scoreJob);
+            // this function eventually returns. `onScoringDispatched` is
+            // handed the same promise synchronously (ticket ecb327a) --
+            // that is a plain function call, not an `await`, so it changes
+            // nothing about the "never awaited" guarantee above; it only
+            // lets a caller (src/search/scheduler.ts) know this call
+            // exists, to drain it on shutdown.
+            const scoringTask = dispatchScoring(created.id, job, scoreJob);
+            onScoringDispatched?.(scoringTask);
           }
         }
       };
@@ -866,8 +895,11 @@ function stripNul(text: string): string {
 /**
  * Fires scoring for one just-created application (ticket bde55f3, epic
  * 9e55f38) and persists whatever `scoreJob` resolves with. Called
- * fire-and-forget (`void dispatchScoring(...)`, never `await`ed) from
- * runOneSource above -- the ONE deliberate choice this ticket makes so that
+ * fire-and-forget (never `await`ed) from runOneSource above -- its
+ * returned promise is, at most, handed synchronously to
+ * `onScoringDispatched` (ticket ecb327a) for shutdown-draining purposes
+ * only, never awaited there either -- the ONE deliberate choice this
+ * ticket makes so that
  * a real, Claude-backed `scoreJob` (dc340aa) or a bounded-concurrency batch
  * wrapper around it (ef3d963), neither of which exists yet, can take real
  * wall-clock time without the search HTTP response waiting on it even a

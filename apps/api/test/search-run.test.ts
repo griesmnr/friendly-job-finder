@@ -2248,6 +2248,83 @@ describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
     // Clean up the still-pending promise so it cannot leak into another test.
     releaseScore?.();
   });
+
+  it("ticket ecb327a: onScoringDispatched is handed a promise that settles only once dispatchScoring's OWN write has actually landed -- not merely once scoreJob itself answers", async () => {
+    const user = await userWithPreferences({ titleInclude: ["Engineer"] });
+    const greenhouse = staticSource("greenhouse", [
+      posting("greenhouse", {
+        title: "Platform Engineer",
+        company: "Acme",
+        jobUrl: "https://gh.example/scoring-dispatch-1",
+      }),
+    ]);
+
+    // Same controllable-promise technique as the "never waits on scoring"
+    // test above, but used here to prove the OPPOSITE property: that the
+    // promise handed to onScoringDispatched does NOT settle just because
+    // scoreJob has -- it must also wait for saveJobScore's own write.
+    let releaseScore: (() => void) | undefined;
+    const scored: ScoredJobFields = {
+      matchScore: 61,
+      rationale: "Reasonable overlap.",
+      levelFit: "well_matched",
+      levelFitNote: "",
+      strengths: ["Node.js"],
+      gaps: [],
+    };
+    const scoreJob: ScoreJobFn = () =>
+      new Promise((resolve) => {
+        releaseScore = () => resolve(scored);
+      });
+
+    const dispatched: Array<Promise<void>> = [];
+    const outcome = await runJobSearch(user.id, {
+      sources: { greenhouse },
+      scoreJob,
+      onScoringDispatched: (task) => dispatched.push(task),
+    });
+
+    expect(dispatched).toHaveLength(1);
+    const applicationId = outcome.newApplicationIds[0];
+    let settled = false;
+    dispatched[0]?.then(() => {
+      settled = true;
+    });
+
+    // scoreJob is still provably unresolved (releaseScore not called yet),
+    // so the dispatched task must not have settled either, and nothing is
+    // written yet.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(settled).toBe(false);
+    expect(await scoringColumnsFor(applicationId)).toEqual({
+      match_score: null,
+      rationale: null,
+      level_fit: null,
+      level_fit_note: null,
+      strengths: null,
+      gaps: null,
+    });
+
+    releaseScore?.();
+
+    // NOW it settles -- and by the time it does, the write is already
+    // visible. This is the exact property src/search/scheduler.ts's
+    // onClose hook relies on to safely stop waiting the moment every
+    // dispatched promise has settled (ticket ecb327a): if this promise
+    // could settle BEFORE the write landed, draining it would not be
+    // enough to protect the write from a shutdown racing right behind it.
+    await vi.waitFor(() => {
+      expect(settled).toBe(true);
+    });
+    expect(await scoringColumnsFor(applicationId)).toEqual({
+      match_score: 61,
+      rationale: "Reasonable overlap.",
+      level_fit: "well_matched",
+      level_fit_note: "",
+      strengths: ["Node.js"],
+      gaps: [],
+    });
+  });
 });
 
 describe("runJobSearch -- one adapter call per source per run (ticket e0a549a)", () => {

@@ -87,6 +87,16 @@ export interface SearchSchedulerDeps {
    * fresh per search -- see buildScoreJob below.
    */
   anthropicClient: AnthropicMessagesClient | null;
+  /**
+   * Overrides SCORING_DRAIN_TIMEOUT_MS. Exists for tests that need to
+   * exercise the "a stuck scoring call still lets shutdown proceed"
+   * timeout path (ticket ecb327a's second acceptance criterion) without
+   * actually waiting the real, production-sized 15s -- same reason
+   * src/search/run.ts's JobSearchDeps.sourceTimeoutMs is injectable rather
+   * than a hardcoded DEFAULT_SOURCE_TIMEOUT_MS. Not meant to be set in
+   * production; src/app.ts never passes it.
+   */
+  scoringDrainTimeoutMs?: number;
 }
 
 /** Loggable facts about a failure fetching a user's resume bytes for
@@ -165,6 +175,78 @@ function describeError(err: unknown): Record<string, unknown> {
 }
 
 /**
+ * How long app.close()'s onClose hook waits for in-flight SCORING calls
+ * (ticket ecb327a) -- `scoreJob(job)` plus the `saveJobScore` write that
+ * follows it, see JobSearchDeps.onScoringDispatched in src/search/run.ts
+ * -- to finish before giving up on them and letting shutdown proceed
+ * anyway.
+ *
+ * NOT rate-limit- or retry-derived in the way DEFAULT_SCORING_CONCURRENCY
+ * is (see that constant's own comment in src/matching/scoreBatch.ts) --
+ * this is a pure shutdown-budget number, chosen from two different
+ * directions:
+ *
+ *  - Long enough to comfortably cover the NORMAL case this ticket exists
+ *    to fix: by the time app.close() runs, every in-flight scoring call
+ *    has already been through `dispatchScoring`, so the remaining work is
+ *    (at most) whatever's left of ONE Anthropic round trip per call
+ *    gated behind DEFAULT_SCORING_CONCURRENCY slots, plus one fast local
+ *    `saveJobScore` UPDATE each. 15s is generous for that, even for a
+ *    handful of calls queued behind the cap.
+ *  - Short enough to leave real headroom inside the grace window a deploy
+ *    actually gets before something more forceful (a SIGKILL) ends the
+ *    process regardless of what app.close() is still doing -- Kubernetes's
+ *    own default terminationGracePeriodSeconds, and most PaaS platforms'
+ *    defaults, are 30s. Spending all 30 of those on this one drain would
+ *    leave nothing for the rest of app.close() (and the process actually
+ *    exiting afterward) to run in.
+ *
+ * Deliberately much shorter than ANTHROPIC_REQUEST_TIMEOUT_MS (90s, see
+ * src/integrations/anthropic/client.ts) -- a scoreJob call that is still
+ * waiting on the Anthropic HTTP request ITSELF when shutdown begins is
+ * already an unusually slow case; this ticket's job is to BOUND the wait,
+ * not to guarantee every such call survives a restart. That residual gap
+ * -- same severity as the one this ticket closes (a restart drops one
+ * application's score, logged nowhere) -- is accepted rather than traded
+ * for a drain timeout long enough to risk the process being SIGKILLed
+ * mid-shutdown instead.
+ */
+export const SCORING_DRAIN_TIMEOUT_MS = 15_000;
+
+/**
+ * Resolves once every promise currently in `pending` has settled, or
+ * `timeoutMs` has elapsed, whichever comes first -- a plain snapshot of
+ * `pending` taken immediately, so a promise added to the set AFTER this is
+ * called is not waited on (see createSearchScheduler's onClose hook for
+ * why that never happens in practice: nothing adds to scoringInFlight
+ * after every search run has already finished, which this is always
+ * called after).
+ *
+ * Does not cancel anything still running when the timeout fires -- it
+ * simply stops waiting, same semantics as the per-source adapter timeout
+ * elsewhere in this codebase (src/search/run.ts's DEFAULT_SOURCE_TIMEOUT_MS).
+ */
+async function drainWithTimeout(pending: Set<Promise<void>>, timeoutMs: number): Promise<void> {
+  const snapshot = Array.from(pending);
+  if (snapshot.length === 0) return;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      Promise.allSettled(snapshot).then(() => {}),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } finally {
+    // Cleared on BOTH outcomes -- including "everything settled first" --
+    // so a timer that lost the race doesn't sit around firing later and
+    // holding the event loop open for `timeoutMs` past the point this
+    // already resolved.
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Builds the scheduler POST /search/run and GET /search/status share.
  * See SearchScheduler's doc comment for the concurrency contract.
  */
@@ -173,8 +255,35 @@ export function createSearchScheduler(
   deps: SearchSchedulerDeps,
 ): SearchScheduler {
   const inFlight = new Map<string, Promise<void>>();
+
+  // Ticket ecb327a: every dispatchScoring() promise reported through
+  // JobSearchDeps.onScoringDispatched below, tracked from the moment it is
+  // dispatched until it settles -- same "Set of pending promises" shape as
+  // `inFlight` above, just keyed by nothing (scoring calls, unlike search
+  // runs, are not one-per-user; several can be in flight for the same user
+  // at once). Lives at THIS scope, not inside run() below, because scoring
+  // deliberately outlives the search run that dispatched it (ticket
+  // bde55f3) -- a run can finish, drop out of `inFlight`, and still have
+  // scoring calls draining into `scoringInFlight` for a while after.
+  const scoringInFlight = new Set<Promise<void>>();
+
   app.addHook("onClose", async () => {
+    // STEP 1: drain every in-flight SEARCH run first. A search run is the
+    // ONLY thing that ever dispatches a new scoring call (runOneSource's
+    // dispatchScoring, src/search/run.ts), so once every run tracked here
+    // has finished, `scoringInFlight` has stopped growing -- making step
+    // 2's snapshot-and-wait exact, not a race against new arrivals.
     await Promise.all(inFlight.values());
+    // STEP 2 (ticket ecb327a): scoring is fire-and-forget and deliberately
+    // outlives the search run that dispatched it -- so a run finishing
+    // (step 1 above) does NOT mean its own dispatched scoring calls have
+    // finished scoring AND writing their results yet. Without this, a
+    // deploy/restart landing in exactly that window tears down the DB
+    // connection mid-write, and the application just silently never gets a
+    // score. Bounded by SCORING_DRAIN_TIMEOUT_MS so a genuinely stuck
+    // scoreJob call can't block shutdown forever (see that constant's own
+    // comment).
+    await drainWithTimeout(scoringInFlight, deps.scoringDrainTimeoutMs ?? SCORING_DRAIN_TIMEOUT_MS);
   });
 
   // ONE limiter for the lifetime of this scheduler (hence this process),
@@ -197,7 +306,22 @@ export function createSearchScheduler(
     const startedAt = Date.now();
     try {
       const scoreJob = await buildScoreJob(app, userId, deps.anthropicClient, scoringLimiter);
-      const outcome = await runJobSearch(userId, { sources: deps.sources, triggeredBy, scoreJob });
+      const outcome = await runJobSearch(userId, {
+        sources: deps.sources,
+        triggeredBy,
+        scoreJob,
+        // Ticket ecb327a: registers each dispatched scoring call's promise
+        // in scoringInFlight (this scheduler's own scope, not run()'s --
+        // see that Set's own comment) so the onClose hook above can drain
+        // it on shutdown. Synchronous, not an `await`: see
+        // JobSearchDeps.onScoringDispatched's own doc comment in
+        // src/search/run.ts for why this changes nothing about
+        // dispatchScoring staying fire-and-forget.
+        onScoringDispatched: (task) => {
+          scoringInFlight.add(task);
+          task.finally(() => scoringInFlight.delete(task)).catch(() => {});
+        },
+      });
       app.log.info(
         {
           userId,
