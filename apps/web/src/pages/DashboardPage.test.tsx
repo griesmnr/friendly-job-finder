@@ -1038,6 +1038,79 @@ describe("DashboardPage", () => {
       expect(screen.getByText(/nothing to show yet/i)).toBeInTheDocument();
     });
 
+    it("never shows the nudge while GET /application-preferences is failing, even with applications loaded -- regression guard for the === false check (not a falsy check)", async () => {
+      // This is the exact distinction applicationPreferencesConfigured's
+      // three states (null/false/true) exist for: `null` must mean "not
+      // loaded yet" OR "never going to load," not "treat as unconfigured."
+      // If the render condition were ever "simplified" to a falsy check
+      // (!applicationPreferencesConfigured instead of
+      // applicationPreferencesConfigured === false), this is the scenario
+      // that would regress -- a user whose GET /application-preferences
+      // fails (500 here, but a network error/hang is the same null-forever
+      // shape) would see the nudge PERMANENTLY, since `null` is falsy too.
+      // Mutate the render condition to confirm this test actually catches
+      // that before trusting it as a guard.
+      const body: ListApplicationsResponse = {
+        applications: [makeApplication({})],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/application-preferences")) {
+          return Promise.resolve(
+            jsonResponse({ error: "internal_error", message: "Something went wrong." }, 500),
+          );
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-list")).toBeInTheDocument();
+      });
+      // Flush the independent GET /application-preferences effect (same
+      // posture as the "already configured" test above) so its failure has
+      // definitely been applied before asserting the nudge never appears.
+      await act(async () => {});
+      expect(screen.queryByTestId("application-preferences-nudge")).not.toBeInTheDocument();
+      // The application list itself must be entirely unaffected by that
+      // failure -- it's a completely independent effect (see
+      // DashboardPage.tsx's loadApplicationPreferencesConfigured comment).
+      expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+    });
+
+    it("never shows the nudge while GET /application-preferences never resolves, even with applications loaded", async () => {
+      // Same regression as above, but for the "still in flight" shape of
+      // `null` rather than the "permanently failed" shape -- both must
+      // render identically (no nudge), which is exactly what `=== false`
+      // guarantees and a falsy check would not.
+      const body: ListApplicationsResponse = {
+        applications: [makeApplication({})],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/application-preferences")) {
+          return new Promise<Response>(() => {
+            // Deliberately never resolves.
+          });
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-list")).toBeInTheDocument();
+      });
+      await act(async () => {});
+      expect(screen.queryByTestId("application-preferences-nudge")).not.toBeInTheDocument();
+      expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+    });
+
     it("navigates to /application-preferences when the nudge's link is clicked", async () => {
       const body: ListApplicationsResponse = {
         applications: [makeApplication({})],

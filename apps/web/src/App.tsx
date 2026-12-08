@@ -93,11 +93,14 @@ export default function App() {
     return <PreferencesPage />;
   }
 
-  // Ticket f92db7c. Routed but deliberately not linked from the dashboard
-  // header yet: epic c02e645 bundles the "Preferences" -> "Search
-  // preferences" rename (child 3) and the dashboard nudge that links here
-  // (child 4) into their own tickets, so two look-alike "preferences" links
-  // never sit side by side.
+  // Ticket f92db7c. Not linked from the dashboard header itself -- epic
+  // c02e645 kept the "Preferences" -> "Search preferences" rename (child 3)
+  // and this page's own entry point (child 4) as separate tickets, so two
+  // look-alike "preferences" links never sit side by side in the header.
+  // Ticket 476f4a3 (child 4) added that entry point as the dashboard nudge's
+  // CTA instead (DashboardPage.tsx's ApplicationPreferencesNudge), shown
+  // only to a user with at least one application and unconfigured
+  // preferences -- so this route is reachable, just not from the header.
   if (pathname === "/application-preferences") {
     return <ApplicationPreferencesPage />;
   }
