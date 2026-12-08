@@ -322,4 +322,53 @@ describe("createSearchScheduler", () => {
 
     await expect(instance.close()).resolves.toBeUndefined();
   });
+
+  it("ticket 01b6a85: a user deleted BEFORE any source attempts an insert is ALSO logged at info (never warn), never crashes the process, and frees the slot the same way the after-first-insert case does", async () => {
+    const user = await userWithPreferences("deleted-before-any-insert@example.com");
+    const lines: string[] = [];
+    const instance = Fastify({
+      logger: { level: "info", stream: { write: (msg: string) => lines.push(msg) } },
+    });
+    let sourceCalls = 0;
+    const greenhouse = new FakeSource("greenhouse", async () => {
+      sourceCalls += 1;
+      if (sourceCalls === 1) {
+        // Deleted before this source's fetch even returns, so there is no
+        // posting for runOneSource to match or insert at all on the FIRST
+        // run -- unlike the existing "mid-run" test above, where a real
+        // posting is returned and the FIRST INSERT ATTEMPT is what
+        // discovers the user is gone (23503). Here nothing is ever
+        // inserted: the user being gone is only discovered at
+        // runJobSearch's final close (see run.ts), which is the path this
+        // ticket fixes.
+        await pool.query("DELETE FROM users WHERE id = $1", [user.id]);
+        return result([]);
+      }
+      return result([posting("greenhouse")]);
+    });
+    const scheduler = createSearchScheduler(instance, { sources: { greenhouse } });
+
+    expect(scheduler.trigger(user.id)).toBe(true);
+    // Same "never crashes the process" guarantee as the mid-run test: if
+    // the scheduler let this error propagate out of run() unhandled,
+    // isRunning would never settle back to false.
+    await waitUntil(() => !scheduler.isRunning(user.id));
+
+    const entries = parseLogLines(lines);
+    const goneLines = entries.filter((e) => e.msg === "search run stopped: user no longer exists");
+    expect(goneLines).toHaveLength(1);
+    // pino level 30 is "info"; 40 is "warn". Before ticket 01b6a85, this
+    // scenario fell through to the generic catch-all branch ("search run
+    // failed"), logged at warn (40) -- fixing that inconsistency is the
+    // entire point of this assertion.
+    expect(goneLines[0]?.level).toBe(30);
+    expect(entries.some((e) => e.msg === "search run failed")).toBe(false);
+
+    // The slot is free again: a LATER trigger() for the same user id
+    // succeeds, exactly like the after-first-insert case.
+    expect(scheduler.trigger(user.id)).toBe(true);
+    await waitUntil(() => !scheduler.isRunning(user.id));
+
+    await expect(instance.close()).resolves.toBeUndefined();
+  });
 });

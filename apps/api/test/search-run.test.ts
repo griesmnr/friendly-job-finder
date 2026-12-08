@@ -1226,6 +1226,39 @@ describe("runJobSearch", () => {
     expect((await pool.query("SELECT 1 FROM status_events")).rowCount).toBe(0);
   });
 
+  it("ticket 01b6a85: a user deleted BEFORE any source attempts an insert (every source finds zero matches) still surfaces as SearchRunUserGoneError, not a generic 'no longer open' error", async () => {
+    const user = await userWithPreferences({ dataSources: ["greenhouse"] });
+    // Returns a posting that does NOT match the saved title phrase
+    // ("Software Engineer"), so matched.length is 0 and runOneSource's
+    // insert loop (createApplicationFromSearch) never runs at all -- this
+    // is what makes this scenario different from the existing mid-run
+    // tests above, where the FIRST insert attempt is what discovers the
+    // user is gone (23503). Here, nothing ever attempts an insert; the
+    // user being gone is only discovered at runJobSearch's own final
+    // finishSearchRun close, after every source's pipeline has already
+    // settled cleanly.
+    const greenhouse = new FakeSource("greenhouse", async () => {
+      // Deleted before this source's fetch even returns, i.e. strictly
+      // before any insert could possibly be attempted by any source.
+      await pool.query("DELETE FROM users WHERE id = $1", [user.id]);
+      return result([posting("greenhouse", { title: "Non-Matching Role Entirely" })]);
+    });
+
+    const failure = await runJobSearch(user.id, { sources: { greenhouse } }).catch((e) => e);
+
+    expect(failure).toBeInstanceOf(SearchRunUserGoneError);
+    expect(failure.message).toMatch(
+      new RegExp(
+        `^user ${user.id} no longer exists \\(deleted while search run [0-9a-f-]{36} was in progress\\); run stopped$`,
+      ),
+    );
+    // Confirms no insert was ever attempted: nothing created, nothing
+    // orphaned, and the run's own row went with its user (ON DELETE
+    // CASCADE), exactly like the after-first-insert case.
+    expect((await pool.query("SELECT 1 FROM search_runs")).rows).toEqual([]);
+    expect((await pool.query("SELECT 1 FROM applications")).rows).toEqual([]);
+  });
+
   // ------------------------------------------------------------------------
   // Ticket 77d1205: a run-level error in one source's pipeline now signals
   // every OTHER still-fetching source to abort early (via the same
