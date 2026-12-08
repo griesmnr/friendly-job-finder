@@ -56,11 +56,13 @@ import { compileNearbyCityMatchers } from "./nearbyCities.js";
  *     "don't penalize missing data" like rule 2's remoteOk -- see
  *     `JobMatchCriteria.minAnnualSalaryUsd`'s doc comment and
  *     `passesMinSalary` below for the full rule. A posting fails this rule
- *     ONLY when its own `salaryRange` is present, its `interval` is one
- *     this file knows how to annualize, AND the annualized top of its
- *     range is still below the threshold. `minAnnualSalaryUsd` unset, a
- *     missing `salaryRange`, or an interval this file doesn't recognize
- *     all mean "no restriction" for this posting.
+ *     ONLY when its own `salaryRange` is present, its `currency` is
+ *     absent or explicitly "USD", its `interval` is one this file knows
+ *     how to annualize, AND the annualized top of its range is still
+ *     below the threshold. `minAnnualSalaryUsd` unset, a missing
+ *     `salaryRange`, an explicitly non-USD `currency` (this file has no
+ *     conversion logic), or an interval this file doesn't recognize all
+ *     mean "no restriction" for this posting.
  */
 
 export interface JobMatchCriteria {
@@ -278,6 +280,28 @@ function annualMultiplierForInterval(interval: string | undefined): number | nul
 }
 
 /**
+ * Whether `salaryRange.currency` should block a USD-threshold comparison.
+ * `minAnnualSalaryUsd` is explicitly a USD figure (see
+ * `JobMatchCriteria.minAnnualSalaryUsd`'s doc comment), and this file has
+ * no currency-conversion logic -- comparing a non-USD `max` straight
+ * against it would be wrong, not just imprecise (a real example: Ashby's
+ * Ramp fixture states GBP 60,000-82,000, which is roughly $104k, well
+ * above a $90k threshold, yet 82,000 < 90,000 if compared raw).
+ *
+ * `undefined`/absent counts as USD, not "different" -- USAJOBS sends no
+ * currency field at all (see `NormalizedJob.salaryRange.currency`'s doc
+ * comment in sources/types.ts), so treating a missing currency as
+ * "non-USD" would wrongly stop comparing every USAJOBS posting. Only an
+ * EXPLICITLY different currency code should short-circuit the comparison;
+ * comparison is case-insensitive since currency codes aren't guaranteed
+ * casing by source.
+ */
+function isExplicitlyNonUsd(currency: string | undefined): boolean {
+  if (currency === undefined) return false;
+  return currency.trim().toUpperCase() !== "USD";
+}
+
+/**
  * Whether a posting passes the minimum-annual-salary rule (ticket
  * 4b7070d). "Don't penalize missing data", the same philosophy as
  * `isConfirmedRemote`/`nearLocations` above: a posting fails ONLY when
@@ -285,11 +309,16 @@ function annualMultiplierForInterval(interval: string | undefined): number | nul
  *
  *  1. `minAnnualSalaryUsd` is actually set (not `null`/`undefined`).
  *  2. The posting's own `salaryRange` is present.
- *  3. `salaryRange.interval` is one `annualMultiplierForInterval`
+ *  3. `salaryRange.currency` is absent, or is explicitly "USD"
+ *     (case-insensitive) -- an explicitly different currency is treated
+ *     exactly like an unrecognized interval (see `isExplicitlyNonUsd`):
+ *     this file has no conversion logic to do a real comparison, so it
+ *     does not guess and does not exclude.
+ *  4. `salaryRange.interval` is one `annualMultiplierForInterval`
  *     recognizes (an absent, unparseable, or unrecognized interval is
  *     treated as AMBIGUOUS -- the safe default under this philosophy is
  *     to NOT exclude, exactly as if `salaryRange` were absent).
- *  4. Even the TOP of the posting's range, annualized, is still below the
+ *  5. Even the TOP of the posting's range, annualized, is still below the
  *     threshold -- comparing against `max` rather than `min` is the most
  *     permissive reading of a range against a single floor, consistent
  *     with every other "don't guess against the user" choice in this
@@ -302,6 +331,8 @@ export function passesMinSalary(
   if (minAnnualSalaryUsd === null || minAnnualSalaryUsd === undefined) return true;
   const { salaryRange } = job;
   if (!salaryRange) return true;
+
+  if (isExplicitlyNonUsd(salaryRange.currency)) return true;
 
   const multiplier = annualMultiplierForInterval(salaryRange.interval);
   if (multiplier === null) return true;

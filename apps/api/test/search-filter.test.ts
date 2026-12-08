@@ -185,6 +185,42 @@ describe("passesMinSalary", () => {
       passesMinSalary({ salaryRange: { min: 11_700, max: 11_700, interval: "1 month" } }, 100_000),
     ).toBe(true);
   });
+
+  it("NON-USD currency is NEVER excluded, even when the raw max reads as 'too low' against a USD threshold (real Ashby Ramp fixture: GBP 60,000-82,000 at '1 YEAR')", () => {
+    // Real posting from ashby-real-response-ramp.json: GBP 60,000-82,000
+    // annually. 82,000 < 90,000 if compared raw against a $90k threshold,
+    // but GBP 82,000 is roughly $104k -- well above it. This file has no
+    // currency-conversion logic, so an explicitly non-USD currency must
+    // be treated like an unrecognized interval (don't guess, don't
+    // exclude), not compared straight against the USD threshold.
+    expect(
+      passesMinSalary(
+        { salaryRange: { min: 60_000, max: 82_000, interval: "1 YEAR", currency: "GBP" } },
+        90_000,
+      ),
+    ).toBe(true);
+  });
+
+  it("currency is case-insensitive, and an explicit USD currency still compares normally", () => {
+    expect(
+      passesMinSalary(
+        { salaryRange: { min: 60_000, max: 82_000, interval: "1 YEAR", currency: "gbp" } },
+        90_000,
+      ),
+    ).toBe(true);
+    expect(
+      passesMinSalary(
+        { salaryRange: { min: 60_000, max: 80_000, interval: "1 YEAR", currency: "USD" } },
+        100_000,
+      ),
+    ).toBe(false);
+  });
+
+  it("MISSING currency counts as USD, not as a different currency (USAJOBS sends no currency field at all)", () => {
+    expect(
+      passesMinSalary({ salaryRange: { min: 60_000, max: 80_000, interval: "PA" } }, 100_000),
+    ).toBe(false);
+  });
 });
 
 describe("compileJobMatcher", () => {
