@@ -1225,6 +1225,162 @@ describe("runJobSearch", () => {
     expect((await pool.query("SELECT 1 FROM applications")).rowCount).toBe(0);
     expect((await pool.query("SELECT 1 FROM status_events")).rowCount).toBe(0);
   });
+
+  // ------------------------------------------------------------------------
+  // Ticket 77d1205: a run-level error in one source's pipeline now signals
+  // every OTHER still-fetching source to abort early (via the same
+  // AbortSignal plumbing f62d62a wired into every adapter), instead of
+  // leaving them to run to their own per-source timeout budget.
+  // ------------------------------------------------------------------------
+
+  it("ticket 77d1205: when one source hits a run-level error (user deleted mid-run), a concurrently-running sibling source is aborted at once, not left running until its own timeout budget", async () => {
+    const user = await userWithPreferences({ dataSources: ["greenhouse", "usajobs"] });
+
+    const greenhouse = new FakeSource("greenhouse", async () => {
+      // Deleted while the run is fetching, as scripts/reset-user.ts would.
+      await pool.query("DELETE FROM users WHERE id = $1", [user.id]);
+      return result([posting("greenhouse", { title: "Software Engineer" })]);
+    });
+
+    // usajobs's search() has NO timer of its own anywhere in it -- the
+    // ONLY way this promise ever settles is its own signal firing. If
+    // runJobSearch does not thread greenhouse's run-level failure into
+    // usajobs's combined signal (AbortSignal.any in fetchFromSource),
+    // this hangs until usajobs's OWN per-source timeout budget
+    // (BUDGET_MS, deliberately generous below) aborts the LOCAL
+    // controller instead -- which would make `elapsed` land near
+    // BUDGET_MS, not near-instant. That's the gate this test uses in
+    // place of a timer, same discipline as the existing multi-source
+    // user-deleted test's `usajobsGate` above.
+    let sawSignal: AbortSignal | undefined;
+    const usajobs: JobSource = {
+      dataSource: "usajobs",
+      search: (_criteria, options) =>
+        new Promise((resolve) => {
+          sawSignal = options?.signal;
+          options?.signal?.addEventListener("abort", () =>
+            resolve({
+              jobs: [],
+              skipped: [],
+              skipRate: 0,
+              partialFailure: new Error("aborted by a sibling source's run-level error"),
+            }),
+          );
+        }),
+    };
+
+    const BUDGET_MS = 20_000; // usajobs's own per-source budget: deliberately long
+    const started = Date.now();
+    const failure = await runJobSearch(user.id, {
+      sources: { greenhouse, usajobs },
+      sourceTimeoutMs: BUDGET_MS,
+    }).catch((e) => e);
+    const elapsed = Date.now() - started;
+
+    expect(failure).toBeInstanceOf(SearchRunUserGoneError);
+    expect(sawSignal).toBeInstanceOf(AbortSignal);
+    expect(sawSignal?.aborted).toBe(true);
+    // Aborted almost immediately after greenhouse's failure -- nowhere
+    // near usajobs's own 20s per-source budget. Before this ticket, this
+    // elapsed time would have been ~BUDGET_MS (usajobs's own timeout is
+    // the only thing that would ever abort it).
+    expect(elapsed).toBeLessThan(2_000);
+  }, 10_000);
+
+  it("ticket 77d1205: a per-posting data error does NOT trigger cross-source abort -- a concurrently-running sibling's signal is untouched", async () => {
+    const user = await userWithPreferences({ dataSources: ["greenhouse", "usajobs"] });
+
+    // greenhouse: one posting fails as a POSTING-DATA error (NOT NULL
+    // violation on company, SQLSTATE 23502) -- isolated to this source's
+    // own loop (isPostingDataError catches it), never rethrown, so it can
+    // never reach runAbortController.abort() at all.
+    const greenhouse = staticSource("greenhouse", [
+      posting("greenhouse", { title: "Software Engineer", company: null as unknown as string }),
+    ]);
+
+    // usajobs: the sibling under test, held open by this test (not a
+    // timer) so it is provably still mid-fetch when greenhouse's posting
+    // failure resolves, with its own signal captured so the test can
+    // assert it was never touched.
+    let sawSignal: AbortSignal | undefined;
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const usajobs: JobSource = {
+      dataSource: "usajobs",
+      search: async (_criteria, options) => {
+        sawSignal = options?.signal;
+        await gate;
+        return result([]);
+      },
+    };
+
+    // Long enough that usajobs's OWN per-source timeout cannot fire during
+    // this test's short check window below -- isolates the proof to
+    // "greenhouse's posting failure did not abort it", not "it happened
+    // not to have timed out yet for some other reason".
+    const runPromise = runJobSearch(user.id, {
+      sources: { greenhouse, usajobs },
+      sourceTimeoutMs: 10_000,
+    });
+
+    // greenhouse is a synchronous fake (no network): its posting failure
+    // has already resolved well within this. usajobs is still gated open.
+    await sleep(200);
+    expect(sawSignal).toBeInstanceOf(AbortSignal);
+    expect(sawSignal?.aborted).toBe(false);
+
+    release();
+    const outcome = await runPromise;
+
+    expect(outcome.sources.greenhouse).toMatchObject({ failedCount: 1, error: null });
+    expect(outcome.sources.usajobs).toEqual({
+      foundCount: 0,
+      matchedCount: 0,
+      newCount: 0,
+      failedCount: 0,
+      postingErrors: [],
+      error: null,
+    });
+    // No run-level failure occurred: the run itself completes cleanly.
+    expect((await findSearchRun(outcome.runId))?.error).toBeNull();
+  }, 10_000);
+
+  it("ticket 77d1205: a per-source timeout does NOT trigger cross-source abort -- a sibling that already finished keeps its own un-aborted signal", async () => {
+    const user = await userWithPreferences({ dataSources: ["greenhouse", "lever"] });
+
+    // greenhouse resolves immediately, well before lever's own per-source
+    // timeout fires.
+    let sawSignal: AbortSignal | undefined;
+    const greenhouse: JobSource = {
+      dataSource: "greenhouse",
+      search: async (_criteria, options) => {
+        sawSignal = options?.signal;
+        return result([posting("greenhouse", { title: "Software Engineer" })]);
+      },
+    };
+
+    // lever never answers at all -- recorded as ITS OWN per-source timeout
+    // once BUDGET_MS elapses, never rethrown (fetchFromSource never
+    // throws), so it can never reach runAbortController.abort() either.
+    const lever = new FakeSource("lever", () => new Promise(() => {}));
+
+    const BUDGET_MS = 200;
+    const outcome = await runJobSearch(user.id, {
+      sources: { greenhouse, lever },
+      sourceTimeoutMs: BUDGET_MS,
+    });
+
+    expect(outcome.sources.lever.error).toBe(`timed out after ${BUDGET_MS}ms`);
+    expect(outcome.sources.greenhouse).toMatchObject({ newCount: 1, error: null });
+    // greenhouse's combined signal, captured when IT was called (long
+    // before lever's own timeout later fired), must still show no abort
+    // at all: lever's per-source timeout controller is local to lever's
+    // own pipeline only, and the run itself never hit a run-level error.
+    expect(sawSignal).toBeInstanceOf(AbortSignal);
+    expect(sawSignal?.aborted).toBe(false);
+  });
 });
 
 // --------------------------------------------------------------------------

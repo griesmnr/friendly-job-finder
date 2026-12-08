@@ -159,22 +159,62 @@ interface FetchOutcome {
  * mid-run: see SearchRunUserGoneError) stops THAT source's own pipeline at
  * once (rethrown out of runOneSource, same as before this ticket), but,
  * because every pipeline runs independently, does not reach into any OTHER
- * source's pipeline: a bug specific to one posting's value in one source
- * no longer costs a different, unrelated source its own perfectly good
- * postings (ticket b9d0e1c; before this ticket it could, purely as a side
- * effect of writes being sequential across sources in list order -- see
- * the "driver-level failure" test for the before/after). Once every
- * pipeline has settled, if any of them threw, one such error (the first in
- * the user's own source order, for determinism if more than one source hit
- * the same outage, e.g. the database really going away) closes the run row
- * with a run-level `error` and is rethrown: when the database cannot take
- * writes, carrying on would only record the same failure against every
- * remaining posting. Applications created before it stay (whether by the
- * same source, earlier in its own loop, or by another source's pipeline
- * that had already finished or was running concurrently); each one was
- * committed together with its status event, and a re-run will not
- * duplicate them. If even closing the row fails, the row stays in flight
- * (see the migration).
+ * source's pipeline's RESULTS OR WRITES: a bug specific to one posting's
+ * value in one source no longer costs a different, unrelated source its
+ * own perfectly good postings (ticket b9d0e1c; before this ticket it
+ * could, purely as a side effect of writes being sequential across
+ * sources in list order -- see the "driver-level failure" test for the
+ * before/after).
+ *
+ * It DOES now reach into every other still-running pipeline's FETCH, but
+ * only as an early-ABORT signal (ticket 77d1205): see runAbortController
+ * where the per-source pipelines are set up below, and fetchFromSource's
+ * own doc comment. A sibling source whose adapter already honors
+ * SearchOptions.signal stops fetching at once instead of running on to its
+ * own timeout budget, since by the time any pipeline throws a run-level
+ * error, every other source's own eventual insert attempt would fail the
+ * exact same way (the FK violation that detects a deleted user, or
+ * whatever took the database down) -- there is nothing left for a slower
+ * sibling to usefully finish fetching for. This changes WHEN a sibling's
+ * fetch stops, never WHAT is credited to it: a sibling that had already
+ * finished fetching (or finishes fast enough to race ahead of the abort)
+ * keeps its own results and writes exactly as before -- e.g. the
+ * "driver-level failure" test's lever posting is still created, because
+ * lever's one-shot fake fetch resolves before greenhouse's throw has
+ * anything to abort.
+ *
+ * Once every pipeline has settled, if any of them threw, one such error
+ * (the first in the user's own source order, for determinism if more than
+ * one source hit the same outage, e.g. the database really going away)
+ * closes the run row with a run-level `error` and is rethrown: when the
+ * database cannot take writes, carrying on would only record the same
+ * failure against every remaining posting. Applications created before it
+ * stay (whether by the same source, earlier in its own loop, or by another
+ * source's pipeline that had already finished or was running
+ * concurrently); each one was committed together with its status event,
+ * and a re-run will not duplicate them. If even closing the row fails, the
+ * row stays in flight (see the migration).
+ *
+ * SOURCE_RESULTS REPORTING FOR AN ABORTED SIBLING (ticket 77d1205,
+ * decision call -- see the ticket for the alternatives considered): a
+ * sibling cut short this way gets NO new category of its own in
+ * `sourceResults`. It is recorded exactly the way fetchFromSource already
+ * reports any cut-short fetch -- as that source's own `error` (a
+ * SearchAbortedError/partialFailure description from an adapter that
+ * returned partial results when told to stop, or nothing different at all
+ * from an adapter that does not look at the signal and is simply abandoned
+ * once ITS OWN timeout, unaffected by the abort, elapses). No new
+ * "cancelled-due-to-run-abort" field was added, for two reasons: (1) the
+ * run row this closes with already carries the real, authoritative reason
+ * the WHOLE run failed in its own top-level `error` (e.g.
+ * SearchRunUserGoneError's message) -- a person reading search_runs learns
+ * why the run failed from that field, not from puzzling over one more
+ * failed-looking source among several; (2) threading a synthetic
+ * distinction through FetchOutcome/SearchRunSourceResult would cost real
+ * plumbing for a run that is, in every case that reaches this path,
+ * already being reported as failed. If a later ticket needs the dashboard
+ * to say "cancelled" instead of "timed out" for a specific sibling, that is
+ * new, separately-scoped UI/reporting work, not implied by this one.
  */
 export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise<SearchRunResult> {
   const triggeredBy = deps.triggeredBy ?? "manual";
@@ -204,12 +244,28 @@ export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise
       // another one throws, so sourceResults is never read while a
       // pipeline is still mid-flight, and nothing keeps writing to the
       // database in the background after this function has returned.
+      // Shared across every source's pipeline (ticket 77d1205): aborted the
+      // moment ANY pipeline hits a RUN-LEVEL error (see the two throw sites
+      // below), so every OTHER still-fetching source's adapter call gets
+      // told to give up at once instead of running to its own per-source
+      // timeout budget (up to DEFAULT_SOURCE_TIMEOUT_MS). Each source's own
+      // combined signal (see fetchFromSource) is this signal ANDed with
+      // that source's own per-source timeout controller, via
+      // AbortSignal.any -- the same pattern each adapter already uses
+      // (f62d62a) to merge the engine's timeout signal with its own
+      // internal per-request one. A per-posting or per-source-isolated
+      // failure (a bad posting, an adapter throwing, an adapter timing out)
+      // NEVER reaches this controller: fetchFromSource never throws (every
+      // adapter failure becomes that source's own `error`), so the only
+      // code that can call .abort() here is the run-level rethrow below.
+      const runAbortController = new AbortController();
+
       const runOneSource = async (id: string): Promise<void> => {
         const source = deps.sources[id as DataSourceId];
         const { jobs, error } =
           source === undefined
             ? ({ jobs: [], error: `no adapter configured for data source "${id}"` } as FetchOutcome)
-            : await fetchFromSource(source, titlePhrases, timeoutMs);
+            : await fetchFromSource(source, titlePhrases, timeoutMs, runAbortController.signal);
 
         const matched = jobs.filter((job) => matches(job));
         const result: SearchRunSourceResult = {
@@ -240,8 +296,33 @@ export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise
               rawNote: `Found by live search (${id}, search run ${run.id}).`,
             });
           } catch (err) {
-            if (isUserGoneError(err)) throw new SearchRunUserGoneError(userId, run.id);
-            if (!isPostingDataError(err)) throw err;
+            if (isUserGoneError(err)) {
+              // Run-level: every other source's pipeline is about to try
+              // (and fail) the exact same insert the moment it gets there,
+              // so there is no reason to let any of them keep fetching
+              // first. See runAbortController's own comment above for why
+              // this is the only place (besides the rethrow just below)
+              // that ever calls .abort() on it.
+              runAbortController.abort(
+                new Error(
+                  `search run ${run.id}: a sibling source's pipeline hit a run-level error`,
+                ),
+              );
+              throw new SearchRunUserGoneError(userId, run.id);
+            }
+            if (!isPostingDataError(err)) {
+              // Also run-level (e.g. the database connection itself is
+              // gone, or a bug in our own SQL) -- same reasoning as above:
+              // every other source's own eventual insert would fail the
+              // same way, so cut them off now instead of at their own
+              // timeout.
+              runAbortController.abort(
+                new Error(
+                  `search run ${run.id}: a sibling source's pipeline hit a run-level error`,
+                ),
+              );
+              throw err;
+            }
             result.failedCount += 1;
             if (result.postingErrors.length < MAX_POSTING_ERRORS) {
               result.postingErrors.push({
@@ -349,19 +430,37 @@ export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise
  * afterwards is merged into this run, its eventual rejection is swallowed
  * rather than surfacing as an unhandled rejection, and it contributes no
  * postings.
+ *
+ * RUN-LEVEL ABORT (ticket 77d1205). `runSignal` is runJobSearch's shared
+ * controller's signal, aborted the instant any OTHER source's pipeline hits
+ * a run-level error (SearchRunUserGoneError, or a rethrown non-posting-data
+ * error -- see runOneSource). The signal actually handed to the adapter is
+ * `AbortSignal.any([runSignal, controller.signal])`, so an adapter that
+ * already honors SearchOptions.signal (USAJOBS, SmartRecruiters, Rippling)
+ * reacts to EITHER this source's own timeout or a sibling's run-level
+ * failure the same way, with no adapter-side change needed. If `runSignal`
+ * fires well before this source's own timeout would have, the race below
+ * resolves via `settled` (the adapter returning early, with or without a
+ * partialFailure) rather than via the `after(timeoutMs - grace)` timer, so
+ * this returns well short of `timeoutMs` -- that promptness is the whole
+ * point of this ticket. An adapter that does NOT look at the signal is
+ * unaffected either way, exactly as before: it is abandoned at its own
+ * timeout, same as if no sibling had failed.
  */
 async function fetchFromSource(
   source: JobSource,
   phrases: readonly string[],
   timeoutMs: number,
+  runSignal: AbortSignal,
 ): Promise<FetchOutcome> {
   const collected = new Map<string, NormalizedJob>();
   let partialFailure: unknown;
   let abandoned = false;
   const controller = new AbortController();
+  const signal = AbortSignal.any([runSignal, controller.signal]);
 
   const work = (async () => {
-    const result = await source.search({ keywords: [...phrases] }, { signal: controller.signal });
+    const result = await source.search({ keywords: [...phrases] }, { signal });
     if (abandoned) return;
     if (result === null || typeof result !== "object" || !Array.isArray(result.jobs)) {
       throw new Error("adapter returned a result with no jobs array");
