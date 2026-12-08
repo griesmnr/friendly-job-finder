@@ -471,6 +471,59 @@ describe("RecruiteeSource — mapping against real captured responses", () => {
     expect(findJob(jobs, 2642872).payType).toBeUndefined();
   });
 
+  it("maps salaryRange from the same real salary.min/max/currency/period object payType is derived from (ticket 6b5cc39)", async () => {
+    const fetchImpl = fetchByCompany({
+      channable: () => jsonResponse(channableFixture),
+      topicsoftwaredevelopment: () => jsonResponse(topicFixture),
+    });
+    const source = makeSource(fetchImpl, ["channable", "topicsoftwaredevelopment"]);
+
+    const { jobs, skipped } = await source.search({});
+    expect(skipped).toHaveLength(0);
+
+    // Real channable "Account Executive" posting: {"max":"250000","min":"200000","period":"year","currency":"USD"}.
+    expect(findJob(jobs, 2694685).salaryRange).toEqual({
+      min: 200000,
+      max: 250000,
+      currency: "USD",
+      interval: "year",
+    });
+    // Real channable "Python Software Engineer" posting: monthly EUR figures.
+    expect(findJob(jobs, 2548164).salaryRange).toEqual({
+      min: 3600,
+      max: 5000,
+      currency: "EUR",
+      interval: "month",
+    });
+    // Real TOPIC Software Development postings: annual EUR figures.
+    expect(findJob(jobs, 2713866).salaryRange).toEqual({
+      min: 57000,
+      max: 76000,
+      currency: "EUR",
+      interval: "year",
+    });
+    expect(findJob(jobs, 2632276).salaryRange).toEqual({
+      min: 61000,
+      max: 85000,
+      currency: "EUR",
+      interval: "year",
+    });
+  });
+
+  it("returns salaryRange undefined when period is stated but min/max are both null -- a pay cadence disclosed without a figure, not a fabricated range", async () => {
+    const fetchImpl = fetchByCompany({ bunq: () => jsonResponse(bunqFixture) });
+    const source = makeSource(fetchImpl, ["bunq"]);
+
+    const { jobs, skipped } = await source.search({});
+    expect(skipped).toHaveLength(0);
+
+    // Real bunq "KYC Analyst" posting: {"max":null,"min":null,"period":"month","currency":"EUR"}.
+    expect(findJob(jobs, 2071367).payType).toBe("salary");
+    expect(findJob(jobs, 2071367).salaryRange).toBeUndefined();
+    // Real bunq posting with salary entirely null (no period either).
+    expect(findJob(jobs, 2642872).salaryRange).toBeUndefined();
+  });
+
   it("maps a salary.period of 'hour' to payType 'hourly' (real value observed on vandebron postings during this adapter's research, not present in the committed fixtures)", async () => {
     // Real vandebron postings (e.g. "Office & Keuken Medewerker", verified
     // live 2026-09-23, not saved as a fixture here) state
@@ -485,6 +538,9 @@ describe("RecruiteeSource — mapping against real captured responses", () => {
     const { jobs, skipped } = await source.search({});
     expect(skipped).toHaveLength(0);
     expect(jobs[0]?.payType).toBe("hourly");
+    // max is null -- a disclosed min with no max is a partial range, not
+    // fabricated into a full one.
+    expect(jobs[0]?.salaryRange).toBeUndefined();
   });
 
   it("maps employment_type_code 'parttime_fixed_term' to commitment 'part-time' (real value observed on vandebron postings during this adapter's research, not present in the committed fixtures)", async () => {
@@ -511,6 +567,7 @@ describe("RecruiteeSource — mapping against real captured responses", () => {
     expect(jobs[0]?.payType).toBeUndefined();
     expect(jobs[0]?.commitment).toBeUndefined();
     expect(jobs[0]?.locationType).toBeUndefined();
+    expect(jobs[0]?.salaryRange).toBeUndefined();
   });
 
   it("produces a stable externalId (Recruitee's numeric offer id) across repeated calls, in the same order", async () => {
