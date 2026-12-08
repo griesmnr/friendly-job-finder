@@ -133,6 +133,12 @@ describe("DashboardPage", () => {
     // single <a> child via Radix Slot, so `cta` IS the anchor itself here,
     // not a wrapper to drill into.
     expect(cta).toHaveAttribute("href", "/preferences");
+
+    // Ticket 8ebc1ad: "Run search now" is gated on search preferences
+    // being configured -- this fixture's catch-all mock never answers
+    // GET /preferences with a real `configured` field, so it must stay
+    // hidden here same as the real "never saved preferences" case.
+    expect(screen.queryByTestId("run-search-now-button")).not.toBeInTheDocument();
   });
 
   it("does not show the /preferences CTA once the user has applications", async () => {
@@ -153,6 +159,116 @@ describe("DashboardPage", () => {
     // separate from "Settings", stays reachable even once the empty-state
     // CTA is gone (i.e. once the user has applications).
     expect(screen.getByTestId("preferences-link")).toHaveAttribute("href", "/preferences");
+  });
+
+  describe("search preferences gating (ticket 8ebc1ad)", () => {
+    const EMPTY_APPLICATIONS: ListApplicationsResponse = {
+      applications: [],
+      pagination: { limit: 20, offset: 0, total: 0 },
+    };
+
+    // Mirrors the real SearchPreferencesResponse shape (packages/shared's
+    // `configured` field, ticket f1e686b) for the GET /preferences branch,
+    // and falls back to `applicationsBody` for everything else (GET
+    // /applications, /auth/session, /application-preferences, etc.) --
+    // same single-fallback pattern this file already uses elsewhere.
+    // `configured: "pending"` returns a promise that never resolves, to
+    // exercise the "GET /preferences hasn't answered yet" tri-state.
+    function mockFetchWithSearchPreferencesConfigured(
+      applicationsBody: ListApplicationsResponse,
+      configured: boolean | "pending",
+    ) {
+      return vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+          if (configured === "pending") {
+            return new Promise<Response>(() => {
+              // Deliberately never resolves.
+            });
+          }
+          return Promise.resolve(
+            jsonResponse({
+              configured,
+              titleInclude: [],
+              nearLocations: [],
+              remoteOk: false,
+              dataSources: [],
+            }),
+          );
+        }
+        return Promise.resolve(jsonResponse(applicationsBody));
+      });
+    }
+
+    it("shows the 'Tell me what you're looking for' CTA and hides 'Run search now' when search preferences are unconfigured, with zero applications", async () => {
+      vi.stubGlobal("fetch", mockFetchWithSearchPreferencesConfigured(EMPTY_APPLICATIONS, false));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("dashboard-empty-state")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("preferences-cta")).toBeInTheDocument();
+      expect(screen.queryByTestId("run-search-now-button")).not.toBeInTheDocument();
+    });
+
+    it("shows 'Run search now', not the preferences CTA, when search preferences are configured but there are zero applications", async () => {
+      vi.stubGlobal("fetch", mockFetchWithSearchPreferencesConfigured(EMPTY_APPLICATIONS, true));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("run-search-now-button")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("dashboard-empty-state")).toBeInTheDocument();
+      expect(screen.queryByTestId("preferences-cta")).not.toBeInTheDocument();
+      expect(screen.getByText(/try running a search/i)).toBeInTheDocument();
+    });
+
+    it("keeps the 'Tell me what you're looking for' CTA, and keeps 'Run search now' hidden, while GET /preferences is still resolving -- regression guard for the === true check, not a falsy/truthy check", async () => {
+      vi.stubGlobal(
+        "fetch",
+        mockFetchWithSearchPreferencesConfigured(EMPTY_APPLICATIONS, "pending"),
+      );
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("dashboard-empty-state")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("preferences-cta")).toBeInTheDocument();
+      expect(screen.queryByTestId("run-search-now-button")).not.toBeInTheDocument();
+    });
+
+    it("hides 'Run search now' when search preferences are unconfigured even though applications already exist", async () => {
+      const withApplications: ListApplicationsResponse = {
+        applications: [makeApplication({})],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", mockFetchWithSearchPreferencesConfigured(withApplications, false));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-list")).toBeInTheDocument();
+      });
+      expect(screen.queryByTestId("run-search-now-button")).not.toBeInTheDocument();
+    });
+
+    it("shows 'Run search now' when search preferences are configured and applications already exist -- the pre-existing path this ticket must leave unaffected", async () => {
+      const withApplications: ListApplicationsResponse = {
+        applications: [makeApplication({})],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", mockFetchWithSearchPreferencesConfigured(withApplications, true));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("run-search-now-button")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("run-search-now-button")).not.toBeDisabled();
+    });
   });
 
   it("renders a populated list with visually distinct status indicators", async () => {
@@ -2832,6 +2948,17 @@ describe("DashboardPage", () => {
       };
       const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
         const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+          return Promise.resolve(
+            jsonResponse({
+              configured: true,
+              titleInclude: [],
+              nearLocations: [],
+              remoteOk: false,
+              dataSources: [],
+            }),
+          );
+        }
         if (url.includes("/search/run")) return runPromise;
         if (url.includes("/search/status")) {
           return Promise.resolve(jsonResponse(statusResponse()));
@@ -2892,6 +3019,17 @@ describe("DashboardPage", () => {
         "fetch",
         vi.fn().mockImplementation((input: RequestInfo | URL) => {
           const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+            return Promise.resolve(
+              jsonResponse({
+                configured: true,
+                titleInclude: [],
+                nearLocations: [],
+                remoteOk: false,
+                dataSources: [],
+              }),
+            );
+          }
           if (url.includes("/search/status")) {
             return Promise.resolve(jsonResponse(statusResponse({ lastRun })));
           }
@@ -2927,6 +3065,17 @@ describe("DashboardPage", () => {
         "fetch",
         vi.fn().mockImplementation((input: RequestInfo | URL) => {
           const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+            return Promise.resolve(
+              jsonResponse({
+                configured: true,
+                titleInclude: [],
+                nearLocations: [],
+                remoteOk: false,
+                dataSources: [],
+              }),
+            );
+          }
           if (url.includes("/search/status")) {
             return Promise.resolve(jsonResponse(statusResponse({ lastRun })));
           }
@@ -2969,6 +3118,17 @@ describe("DashboardPage", () => {
         "fetch",
         vi.fn().mockImplementation((input: RequestInfo | URL) => {
           const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+            return Promise.resolve(
+              jsonResponse({
+                configured: true,
+                titleInclude: [],
+                nearLocations: [],
+                remoteOk: false,
+                dataSources: [],
+              }),
+            );
+          }
           if (url.includes("/search/status")) {
             return Promise.resolve(jsonResponse(statusResponse({ lastRun })));
           }
@@ -3014,6 +3174,17 @@ describe("DashboardPage", () => {
 
       const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
         const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+          return Promise.resolve(
+            jsonResponse({
+              configured: true,
+              titleInclude: [],
+              nearLocations: [],
+              remoteOk: false,
+              dataSources: [],
+            }),
+          );
+        }
         if (url.includes("/search/run")) {
           return Promise.resolve(jsonResponse({ started: true }, 202));
         }
@@ -3065,6 +3236,17 @@ describe("DashboardPage", () => {
 
       const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
         const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+          return Promise.resolve(
+            jsonResponse({
+              configured: true,
+              titleInclude: [],
+              nearLocations: [],
+              remoteOk: false,
+              dataSources: [],
+            }),
+          );
+        }
         if (url.includes("/search/run")) {
           return Promise.resolve(
             jsonResponse({ error: "search_already_running", message: "already running" }, 409),
@@ -3105,6 +3287,17 @@ describe("DashboardPage", () => {
     it("shows an inline error, and re-enables the button, when the trigger fails for a reason other than 'already running'", async () => {
       const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
         const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+          return Promise.resolve(
+            jsonResponse({
+              configured: true,
+              titleInclude: [],
+              nearLocations: [],
+              remoteOk: false,
+              dataSources: [],
+            }),
+          );
+        }
         if (url.includes("/search/run")) {
           return Promise.resolve(new Response(null, { status: 500 }));
         }
@@ -3143,6 +3336,17 @@ describe("DashboardPage", () => {
 
         const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
           const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+            return Promise.resolve(
+              jsonResponse({
+                configured: true,
+                titleInclude: [],
+                nearLocations: [],
+                remoteOk: false,
+                dataSources: [],
+              }),
+            );
+          }
           if (url.includes("/search/run")) {
             return Promise.resolve(jsonResponse({ started: true }, 202));
           }
@@ -3195,6 +3399,17 @@ describe("DashboardPage", () => {
       it("starts the button disabled (with the spinner), not just after a click, when GET /search/status already reports a run in progress on mount", async () => {
         const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
           const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+            return Promise.resolve(
+              jsonResponse({
+                configured: true,
+                titleInclude: [],
+                nearLocations: [],
+                remoteOk: false,
+                dataSources: [],
+              }),
+            );
+          }
           if (url.includes("/search/status")) {
             return Promise.resolve(jsonResponse(statusResponse({ running: true, lastRun: null })));
           }
@@ -3223,6 +3438,17 @@ describe("DashboardPage", () => {
         try {
           const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
             const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+              return Promise.resolve(
+                jsonResponse({
+                  configured: true,
+                  titleInclude: [],
+                  nearLocations: [],
+                  remoteOk: false,
+                  dataSources: [],
+                }),
+              );
+            }
             if (url.includes("/search/status")) {
               // Always reports a run in progress -- this test is about
               // unmounting stopping the poll loop, not the run completing
@@ -3264,6 +3490,17 @@ describe("DashboardPage", () => {
         const lastRun = makeSearchRun({ newApplicationCount: 4 });
         const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
           const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+            return Promise.resolve(
+              jsonResponse({
+                configured: true,
+                titleInclude: [],
+                nearLocations: [],
+                remoteOk: false,
+                dataSources: [],
+              }),
+            );
+          }
           if (url.includes("/search/run")) {
             return Promise.resolve(jsonResponse({ started: true }, 202));
           }
@@ -3311,6 +3548,17 @@ describe("DashboardPage", () => {
           "fetch",
           vi.fn().mockImplementation((input: RequestInfo | URL) => {
             const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+              return Promise.resolve(
+                jsonResponse({
+                  configured: true,
+                  titleInclude: [],
+                  nearLocations: [],
+                  remoteOk: false,
+                  dataSources: [],
+                }),
+              );
+            }
             if (url.includes("/search/status")) {
               return Promise.resolve(jsonResponse(statusResponse({ lastRun })));
             }
@@ -3360,6 +3608,17 @@ describe("DashboardPage", () => {
 
           const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
             const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+              return Promise.resolve(
+                jsonResponse({
+                  configured: true,
+                  titleInclude: [],
+                  nearLocations: [],
+                  remoteOk: false,
+                  dataSources: [],
+                }),
+              );
+            }
             if (url.includes("/search/run")) {
               return Promise.resolve(jsonResponse({ started: true }, 202));
             }
@@ -3475,6 +3734,17 @@ describe("DashboardPage", () => {
 
         const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
           const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+            return Promise.resolve(
+              jsonResponse({
+                configured: true,
+                titleInclude: [],
+                nearLocations: [],
+                remoteOk: false,
+                dataSources: [],
+              }),
+            );
+          }
           if (url.includes("/search/run")) {
             runCallCount += 1;
             return Promise.resolve(jsonResponse({ started: true }, 202));
@@ -3573,6 +3843,17 @@ describe("DashboardPage", () => {
           let applicationsCallCount = 0;
           const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
             const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+              return Promise.resolve(
+                jsonResponse({
+                  configured: true,
+                  titleInclude: [],
+                  nearLocations: [],
+                  remoteOk: false,
+                  dataSources: [],
+                }),
+              );
+            }
             if (url.includes("/search/status")) {
               // Always reports a run in progress -- the mount-time check
               // itself finds this and starts the poll loop with no click
@@ -3652,6 +3933,17 @@ describe("DashboardPage", () => {
 
           const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
             const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+              return Promise.resolve(
+                jsonResponse({
+                  configured: true,
+                  titleInclude: [],
+                  nearLocations: [],
+                  remoteOk: false,
+                  dataSources: [],
+                }),
+              );
+            }
             if (url.includes("/search/run")) {
               return Promise.resolve(jsonResponse({ started: true }, 202));
             }
@@ -3708,6 +4000,17 @@ describe("DashboardPage", () => {
           let applicationsCallCount = 0;
           const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
             const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+              return Promise.resolve(
+                jsonResponse({
+                  configured: true,
+                  titleInclude: [],
+                  nearLocations: [],
+                  remoteOk: false,
+                  dataSources: [],
+                }),
+              );
+            }
             if (url.includes("/search/status")) {
               // Always reports a run in progress -- this test is about
               // unmounting stopping the NEW periodic refetch, not the run
@@ -3773,6 +4076,17 @@ describe("DashboardPage", () => {
           });
           const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
             const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+              return Promise.resolve(
+                jsonResponse({
+                  configured: true,
+                  titleInclude: [],
+                  nearLocations: [],
+                  remoteOk: false,
+                  dataSources: [],
+                }),
+              );
+            }
             if (url.includes("/search/status")) {
               statusCallCount += 1;
               return Promise.resolve(
@@ -3846,6 +4160,17 @@ describe("DashboardPage", () => {
           };
           const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
             const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+              return Promise.resolve(
+                jsonResponse({
+                  configured: true,
+                  titleInclude: [],
+                  nearLocations: [],
+                  remoteOk: false,
+                  dataSources: [],
+                }),
+              );
+            }
             if (url.includes("/search/status")) {
               // Run never completes during this test, so the only way the
               // new row can appear is via the periodic in-progress refetch.

@@ -24,6 +24,7 @@ import {
   dismissApplicationPreferencesNudge,
   getApplicationPreferences,
   getApplicationPreferencesNudgeDismissed,
+  getPreferences,
   getSearchStatus,
   getSession,
   listApplications,
@@ -237,6 +238,27 @@ export default function DashboardPage() {
   const [applicationPreferencesNudgeDismissed, setApplicationPreferencesNudgeDismissed] = useState<
     boolean | null
   >(null);
+
+  // Ticket 8ebc1ad: whether the signed-in user has EVER saved SEARCH
+  // preferences, from GET /preferences' `configured` flag (same field
+  // ticket f1e686b added to SearchPreferencesResponse -- see
+  // apps/api/src/preferences/routes.ts's toResponse, and PreferencesPage's
+  // own `configured` state for the other existing consumer). This is a
+  // DIFFERENT flag from applicationPreferencesConfigured above -- that one
+  // gates the "Apply for me" nudge/button, this one gates "Run search now"
+  // and EmptyState's CTA, below.
+  //
+  // Same null/true/false tri-state discipline as applicationPreferencesConfigured
+  // and applicationPreferencesNudgeDismissed above, and for the identical
+  // reason: `null` means "GET /preferences hasn't answered yet," and must
+  // never be treated as a confirmed "false" -- that would flash "Run search
+  // now" hidden and EmptyState's "configure preferences" CTA for an
+  // ALREADY-configured user for one render before the real answer arrives.
+  // Every render condition that depends on this checks `=== true` or
+  // `=== false` explicitly, never a plain truthy/falsy check.
+  const [searchPreferencesConfigured, setSearchPreferencesConfigured] = useState<boolean | null>(
+    null,
+  );
 
   // "Run search now" (ticket 8d8d3d1, epic c8d2314's final piece).
   // `lastSearchRun` is always the most recent COMPLETED run's summary
@@ -578,6 +600,36 @@ export default function DashboardPage() {
     }
 
     loadApplicationPreferencesConfigured();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Ticket 8ebc1ad: independent of, and in parallel with, every other
+  // effect here -- same "never blocks page render, never becomes a
+  // page-level error" posture as loadApplicationPreferencesConfigured just
+  // above: a failed or slow GET /preferences must only ever mean
+  // "searchPreferencesConfigured stays null" (which the render conditions
+  // below already treat the same as a confirmed "false" for EmptyState's
+  // CTA, and keeps "Run search now" hidden), never "Loading your
+  // dashboard..." forever and never a page-level error.
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadSearchPreferencesConfigured() {
+      try {
+        const result = await getPreferences();
+        if (cancelled) return;
+        if (result.ok) {
+          setSearchPreferencesConfigured(result.data.configured);
+        }
+      } catch {
+        // Swallow -- see the comment above this function.
+      }
+    }
+
+    loadSearchPreferencesConfigured();
 
     return () => {
       cancelled = true;
@@ -1154,25 +1206,38 @@ export default function DashboardPage() {
                 while this is in flight -- nothing here gates `state` or
                 wraps the page in an overlay, it only ever touches this
                 one button and the small status block below it.
+
+                Ticket 8ebc1ad: the button itself is HIDDEN (not disabled)
+                until searchPreferencesConfigured is confirmed `=== true` --
+                there's nothing to search for yet otherwise. `null`
+                ("not loaded yet") and `false` ("confirmed unconfigured")
+                both hide it, same as every other tri-state check on this
+                page -- see searchPreferencesConfigured's own comment
+                above. The status/error messaging below is untouched by
+                this gate: a configured-but-never-run user has no
+                lastSearchRun to show anyway, so there's nothing to
+                suppress there.
               */}
               <div className="flex flex-col items-end gap-1">
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  data-testid="run-search-now-button"
-                  onClick={handleRunSearchNow}
-                  disabled={searchTriggering || searchPolling}
-                >
-                  {(searchTriggering || searchPolling) && (
-                    <span
-                      aria-hidden="true"
-                      data-testid="run-search-now-spinner"
-                      className="mr-2 h-3 w-3 animate-spin rounded-full border-2 border-current border-t-transparent"
-                    />
-                  )}
-                  {searchTriggering || searchPolling ? "Searching..." : "Run search now"}
-                </Button>
+                {searchPreferencesConfigured === true && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    data-testid="run-search-now-button"
+                    onClick={handleRunSearchNow}
+                    disabled={searchTriggering || searchPolling}
+                  >
+                    {(searchTriggering || searchPolling) && (
+                      <span
+                        aria-hidden="true"
+                        data-testid="run-search-now-spinner"
+                        className="mr-2 h-3 w-3 animate-spin rounded-full border-2 border-current border-t-transparent"
+                      />
+                    )}
+                    {searchTriggering || searchPolling ? "Searching..." : "Run search now"}
+                  </Button>
+                )}
                 {/*
                   Compact by design (Nicole's explicit caveat, ticket
                   8d8d3d1): one line for the run itself (trigger type,
@@ -1245,7 +1310,7 @@ export default function DashboardPage() {
           )}
 
         {applications.length === 0 ? (
-          <EmptyState />
+          <EmptyState searchPreferencesConfigured={searchPreferencesConfigured} />
         ) : (
           <>
             <StatusSummary counts={counts} meta={STATUS_META} />
@@ -1646,20 +1711,48 @@ function ApplicationPreferencesNudge({ onDismiss }: { onDismiss: () => void }) {
  * approach unless a full gate were nearly free, and it isn't (it would
  * mean a new "has this user ever saved preferences" check on every
  * dashboard load, for a UX call the ticket explicitly leaves optional).
+ *
+ * Ticket 8ebc1ad: that CTA is wrong for a user who has ALREADY saved
+ * search preferences (configured -- just hasn't run a search yet, or ran
+ * one that found nothing) -- it told them to do something they'd already
+ * done. `searchPreferencesConfigured === true` swaps the copy to point at
+ * "Run search now" instead (the real button lives in the header above,
+ * which this same ticket makes visible exactly when this condition holds
+ * -- no need to duplicate it here). Every other case (`false`, or still
+ * `null` while GET /preferences is in flight) keeps the original
+ * "Tell me what you're looking for" CTA unchanged -- never mistaking
+ * "not loaded yet" for "confirmed unconfigured" matters less here than
+ * elsewhere on this page (both outcomes render the same CTA), but the
+ * explicit `=== true` check (rather than `!== false`) keeps this
+ * consistent with every other tri-state check on this page.
  */
-function EmptyState() {
+function EmptyState({
+  searchPreferencesConfigured,
+}: {
+  searchPreferencesConfigured: boolean | null;
+}) {
+  const hasSearchPreferences = searchPreferencesConfigured === true;
+
   return (
     <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.4 }}>
       <Card data-testid="dashboard-empty-state">
         <CardContent className="flex flex-col items-center gap-3 py-16 text-center">
           <CardTitle className="text-xl">Nothing to show yet</CardTitle>
-          <CardDescription className="max-w-sm text-base">
-            Once you start applying, I'll pick up status updates from your inbox and they'll show up
-            here automatically.
-          </CardDescription>
-          <Button asChild data-testid="preferences-cta">
-            <Link to="/preferences">Tell me what you're looking for</Link>
-          </Button>
+          {hasSearchPreferences ? (
+            <CardDescription className="max-w-sm text-base">
+              No applications yet -- try running a search.
+            </CardDescription>
+          ) : (
+            <>
+              <CardDescription className="max-w-sm text-base">
+                Once you start applying, I'll pick up status updates from your inbox and they'll
+                show up here automatically.
+              </CardDescription>
+              <Button asChild data-testid="preferences-cta">
+                <Link to="/preferences">Tell me what you're looking for</Link>
+              </Button>
+            </>
+          )}
         </CardContent>
       </Card>
     </motion.div>
