@@ -2786,5 +2786,200 @@ describe("DashboardPage", () => {
         });
       });
     });
+
+    describe("live-updates the application list while a run is in progress (ticket da2262c)", () => {
+      it("refetches the application list at least once while GET /search/status reports running: true across multiple poll ticks, not only at the final completion tick", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          let applicationsCallCount = 0;
+          const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/search/status")) {
+              // Always reports a run in progress -- the mount-time check
+              // itself finds this and starts the poll loop with no click
+              // needed (same shape as the "fires no further requests once
+              // unmounted mid-poll" test above), so this test is purely
+              // about what happens WHILE that loop keeps ticking.
+              return Promise.resolve(
+                jsonResponse(statusResponse({ running: true, lastRun: null })),
+              );
+            }
+            if (url.includes("/applications")) {
+              applicationsCallCount += 1;
+            }
+            return Promise.resolve(jsonResponse(EMPTY_APPLICATIONS));
+          });
+          vi.stubGlobal("fetch", fetchMock);
+
+          render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("run-search-now-button")).toBeDisabled();
+          });
+          // Just the page's own initial-mount-time load so far -- the poll
+          // loop's first (immediate) tick deliberately does not also
+          // refetch applications (see APPLICATIONS_REFETCH_EVERY_N_POLLS's
+          // doc comment: nothing has had time to change yet at that exact
+          // instant).
+          const callsAtMount = applicationsCallCount;
+          expect(callsAtMount).toBe(1);
+
+          // Advance past the loop's first two scheduled retries (attempt 1
+          // and attempt 2) while the run keeps reporting `running: true`
+          // the whole time -- attempt 2 is this cadence's first periodic
+          // refetch point.
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(
+              SEARCH_STATUS_POLL_DELAYS_MS[0] + SEARCH_STATUS_POLL_DELAYS_MS[1] + 500,
+            );
+          });
+
+          // More than just the initial load -- a genuine mid-run refetch
+          // happened while the status was still `running: true`, not only
+          // at some eventual completion tick (there isn't one in this
+          // test -- the run never completes).
+          expect(applicationsCallCount).toBeGreaterThan(callsAtMount);
+
+          // GET /search/status itself must still be the ONLY thing
+          // driving this -- no second, independent polling timer was
+          // introduced. (Covered structurally by this test even passing
+          // at all: the new refetch only ever fires from inside
+          // pollSearchStatus's own loop.)
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("does not double-fetch the application list right at the exact tick a run finishes, even when that tick would otherwise also be a periodic in-progress refetch point", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          const completedRun = makeSearchRun({ newApplicationCount: 3 });
+          // Call 1 (mount): nothing running. Calls 2 and 3 (the click's own
+          // poll loop, attempts 0 and 1): still running. Call 4 (attempt 2
+          // -- an EVEN, non-zero attempt, i.e. exactly the tick that would
+          // otherwise trigger this ticket's periodic in-progress refetch):
+          // the run has just finished. This is deliberately the same
+          // attempt number the periodic refetch would fire on, to prove
+          // the completion branch's own refetch (pre-existing, 8d8d3d1)
+          // and the new periodic one don't BOTH fire for that one tick.
+          const statusSequence: SearchStatusResponse[] = [
+            statusResponse({ running: false, lastRun: null }),
+            statusResponse({ running: true, lastRun: null }),
+            statusResponse({ running: true, lastRun: null }),
+            statusResponse({ running: false, lastRun: completedRun }),
+          ];
+          let statusCallIndex = 0;
+          let applicationsCallCount = 0;
+
+          const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/search/run")) {
+              return Promise.resolve(jsonResponse({ started: true }, 202));
+            }
+            if (url.includes("/search/status")) {
+              const next = statusSequence[Math.min(statusCallIndex, statusSequence.length - 1)];
+              statusCallIndex += 1;
+              return Promise.resolve(jsonResponse(next));
+            }
+            if (url.includes("/applications")) {
+              applicationsCallCount += 1;
+            }
+            return Promise.resolve(jsonResponse(EMPTY_APPLICATIONS));
+          });
+          vi.stubGlobal("fetch", fetchMock);
+
+          render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("run-search-now-button")).toBeInTheDocument();
+          });
+          expect(applicationsCallCount).toBe(1);
+
+          fireEvent.click(screen.getByTestId("run-search-now-button"));
+
+          await waitFor(() => {
+            expect(screen.getByTestId("run-search-now-button")).toBeDisabled();
+          });
+
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(
+              SEARCH_STATUS_POLL_DELAYS_MS[0] + SEARCH_STATUS_POLL_DELAYS_MS[1] + 500,
+            );
+          });
+
+          await waitFor(() => {
+            expect(screen.getByTestId("search-status-last-run").textContent).toMatch(
+              /found 3 new/i,
+            );
+          });
+          expect(screen.getByTestId("run-search-now-button")).not.toBeDisabled();
+
+          // Exactly 2: the initial mount-time load, plus ONE completion
+          // refetch -- not a second, redundant one from the periodic
+          // in-progress mechanism firing on the very same tick.
+          expect(applicationsCallCount).toBe(2);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("stops refetching the application list once unmounted mid-run, same cancellation mechanism the status poll loop itself already uses", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          let applicationsCallCount = 0;
+          const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/search/status")) {
+              // Always reports a run in progress -- this test is about
+              // unmounting stopping the NEW periodic refetch, not the run
+              // completing on its own (same posture as the pre-existing
+              // "fires no further requests once unmounted mid-poll" test
+              // above, but asserting on GET /applications specifically).
+              return Promise.resolve(
+                jsonResponse(statusResponse({ running: true, lastRun: null })),
+              );
+            }
+            if (url.includes("/applications")) {
+              applicationsCallCount += 1;
+            }
+            return Promise.resolve(jsonResponse(EMPTY_APPLICATIONS));
+          });
+          vi.stubGlobal("fetch", fetchMock);
+
+          const { unmount } = render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("run-search-now-button")).toBeDisabled();
+          });
+
+          // Let the loop genuinely pass its first periodic refetch point
+          // (attempt 2) WHILE STILL MOUNTED, so the later assertion is a
+          // real test of cancellation stopping something that was
+          // actually happening -- not just an absence of activity that
+          // was never going to happen in this window anyway.
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(
+              SEARCH_STATUS_POLL_DELAYS_MS[0] + SEARCH_STATUS_POLL_DELAYS_MS[1] + 500,
+            );
+          });
+          const callsBeforeUnmount = applicationsCallCount;
+          expect(callsBeforeUnmount).toBeGreaterThan(1);
+
+          unmount();
+
+          // Advance well past several more scheduled periodic-refetch
+          // points -- if the new refetch didn't respect the same
+          // generation-based cancellation the status poll loop already
+          // uses, this would fire more GET /applications calls.
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(120000);
+          });
+
+          expect(applicationsCallCount).toBe(callsBeforeUnmount);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+    });
   });
 });
