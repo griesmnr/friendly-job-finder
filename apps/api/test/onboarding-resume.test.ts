@@ -6,6 +6,7 @@ import { closePool, getPool } from "../src/db/client.js";
 import {
   createAnonymousResumeUpload,
   createUser,
+  findLatestResumeFileForUser,
   findPendingResumeByCorrelationTokenHash,
   linkResumeToUser,
   saveResumeAnalysis,
@@ -553,5 +554,87 @@ describe("createResumeAnalysisScheduler's own duplicate/anonymous guard (ticket 
     );
     expect(scheduler.isAnalyzing(await uploadedResume({ linked: true }))).toBe(false);
     await instance.close();
+  });
+});
+
+/**
+ * findLatestResumeFileForUser (ticket ef3d963): the query
+ * src/search/scheduler.ts's buildScoreJob uses to fetch a signed-in user's
+ * resume bytes at the moment a search run starts. Deliberately NOT gated
+ * on analysis state -- see this function's own doc comment in
+ * src/db/queries.ts for why, in contrast with
+ * findUnanalyzedLinkedResumeFile just above it.
+ */
+describe("findLatestResumeFileForUser", () => {
+  it("returns null for a user with no linked resume at all", async () => {
+    const user = await createUser("no-resume@example.com");
+    expect(await findLatestResumeFileForUser(user.id)).toBeNull();
+  });
+
+  it("returns the linked resume's bytes, regardless of analysis state", async () => {
+    const hash = "resume-file-query-test-hash";
+    const bytes = Buffer.from("%PDF-1.7\nresume bytes for ef3d963\n%%EOF");
+    await createAnonymousResumeUpload({
+      correlationTokenHash: hash,
+      fileName: "resume.pdf",
+      contentType: "application/pdf",
+      fileBytes: bytes,
+    });
+    const user = await createUser("resume-file-query-test@example.com");
+    await linkResumeToUser(hash, user.id);
+
+    // Never analyzed (suggested_titles/parsed_summary both still null) --
+    // unlike findUnanalyzedLinkedResumeFile's own gate, this query's answer
+    // must not depend on that at all.
+    const result = await findLatestResumeFileForUser(user.id);
+    expect(result).not.toBeNull();
+    expect(result?.fileBytes.equals(bytes)).toBe(true);
+
+    const row = await pool.query<{ id: string }>("SELECT id FROM resumes WHERE user_id = $1", [
+      user.id,
+    ]);
+    expect(result?.resumeId).toBe(row.rows[0].id);
+  });
+
+  it("never returns an anonymous (unlinked) upload", async () => {
+    const hash = "resume-file-query-unlinked-hash";
+    await createAnonymousResumeUpload({
+      correlationTokenHash: hash,
+      fileName: "resume.pdf",
+      contentType: "application/pdf",
+      fileBytes: Buffer.from("test"),
+    });
+    const user = await createUser("resume-file-query-unlinked@example.com");
+    // Deliberately never linked -- `user.id` has no resume at all.
+    expect(await findLatestResumeFileForUser(user.id)).toBeNull();
+  });
+
+  it("returns the MOST RECENT linked resume's bytes when a user has more than one", async () => {
+    const user = await createUser("resume-file-query-multi@example.com");
+
+    const olderHash = "resume-file-query-multi-older";
+    await createAnonymousResumeUpload({
+      correlationTokenHash: olderHash,
+      fileName: "older.pdf",
+      contentType: "application/pdf",
+      fileBytes: Buffer.from("older resume bytes"),
+    });
+    await linkResumeToUser(olderHash, user.id);
+
+    // A later-created row, same user -- created_at ordering (not insertion
+    // order alone) is what this query promises, same as
+    // findLatestResumeAnalysisForUser's identical choice.
+    const newerHash = "resume-file-query-multi-newer";
+    const newerBytes = Buffer.from("newer resume bytes");
+    await createAnonymousResumeUpload({
+      correlationTokenHash: newerHash,
+      fileName: "newer.pdf",
+      contentType: "application/pdf",
+      fileBytes: newerBytes,
+    });
+    await linkResumeToUser(newerHash, user.id);
+
+    const result = await findLatestResumeFileForUser(user.id);
+    expect(result?.fileBytes.equals(newerBytes)).toBe(true);
   });
 });

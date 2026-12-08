@@ -15,11 +15,18 @@ const app = buildApp({
   resumeAnalyzer:
     anthropicClient === null ? disabledResumeAnalyzer : createClaudeResumeAnalyzer(anthropicClient),
   searchSources,
+  // Match-scoring (ticket ef3d963): the SAME client instance resumeAnalyzer
+  // is built from above, not a second one -- src/search/scheduler.ts's
+  // buildScoreJob is what turns this into a real, per-user,
+  // concurrency-capped ScoreJobFn at the moment each search run starts.
+  anthropicClient,
 });
 const port = Number(process.env.PORT ?? 3000);
 
 if (anthropicClient === null) {
-  app.log.info("ANTHROPIC_API_KEY is not set: resume title suggestions are disabled");
+  app.log.info(
+    "ANTHROPIC_API_KEY is not set: resume title suggestions and match-scoring are disabled",
+  );
 }
 
 const configuredSourceIds = Object.keys(searchSources);

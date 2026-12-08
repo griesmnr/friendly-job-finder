@@ -1,7 +1,15 @@
+import type Anthropic from "@anthropic-ai/sdk";
 import Fastify from "fastify";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { closePool, getPool } from "../src/db/client.js";
-import { createUser, upsertSearchPreferences } from "../src/db/queries.js";
+import {
+  createAnonymousResumeUpload,
+  createUser,
+  linkResumeToUser,
+  upsertSearchPreferences,
+} from "../src/db/queries.js";
+import type { AnthropicMessagesClient } from "../src/integrations/anthropic/client.js";
+import { DEFAULT_SCORING_CONCURRENCY } from "../src/matching/scoreBatch.js";
 import { createSearchScheduler } from "../src/search/scheduler.js";
 import type {
   JobSource,
@@ -34,6 +42,7 @@ beforeEach(async () => {
     "status_events",
     "search_preferences",
     "search_runs",
+    "resumes",
   ]);
 });
 
@@ -128,7 +137,10 @@ describe("createSearchScheduler", () => {
       return result([posting("greenhouse")]);
     });
     const instance = Fastify({ logger: false });
-    const scheduler = createSearchScheduler(instance, { sources: { greenhouse } });
+    const scheduler = createSearchScheduler(instance, {
+      sources: { greenhouse },
+      anthropicClient: null,
+    });
 
     const started = scheduler.trigger(user.id);
 
@@ -151,7 +163,10 @@ describe("createSearchScheduler", () => {
     const user = await userWithPreferences("concurrent@example.com");
     const greenhouse = new FakeSource("greenhouse", () => result([posting("greenhouse")]));
     const instance = Fastify({ logger: false });
-    const scheduler = createSearchScheduler(instance, { sources: { greenhouse } });
+    const scheduler = createSearchScheduler(instance, {
+      sources: { greenhouse },
+      anthropicClient: null,
+    });
 
     // All before any await: the interleaving that defeated the old
     // read-then-act DB check in ResumeAnalysisScheduler's own history
@@ -181,7 +196,10 @@ describe("createSearchScheduler", () => {
       return result([posting("greenhouse")]);
     });
     const instance = Fastify({ logger: false });
-    const scheduler = createSearchScheduler(instance, { sources: { greenhouse } });
+    const scheduler = createSearchScheduler(instance, {
+      sources: { greenhouse },
+      anthropicClient: null,
+    });
 
     const first = scheduler.trigger(user.id);
     // Issued while the first run is still awaiting `blocked` inside the
@@ -226,7 +244,10 @@ describe("createSearchScheduler", () => {
       return result([posting("greenhouse")]);
     });
     const instance = Fastify({ logger: false });
-    const scheduler = createSearchScheduler(instance, { sources: { greenhouse } });
+    const scheduler = createSearchScheduler(instance, {
+      sources: { greenhouse },
+      anthropicClient: null,
+    });
 
     expect(scheduler.trigger(userA.id)).toBe(true);
     expect(scheduler.isRunning(userA.id)).toBe(true);
@@ -267,7 +288,7 @@ describe("createSearchScheduler", () => {
 
   it("does not report a user who was never triggered as running", async () => {
     const instance = Fastify({ logger: false });
-    const scheduler = createSearchScheduler(instance, { sources: {} });
+    const scheduler = createSearchScheduler(instance, { sources: {}, anthropicClient: null });
     expect(scheduler.isRunning("00000000-0000-0000-0000-000000000000")).toBe(false);
     await instance.close();
   });
@@ -295,7 +316,10 @@ describe("createSearchScheduler", () => {
       }
       return result([posting("greenhouse")]);
     });
-    const scheduler = createSearchScheduler(instance, { sources: { greenhouse } });
+    const scheduler = createSearchScheduler(instance, {
+      sources: { greenhouse },
+      anthropicClient: null,
+    });
 
     expect(scheduler.trigger(user.id)).toBe(true);
     // If the scheduler ever let SearchRunUserGoneError propagate out of
@@ -358,7 +382,10 @@ describe("createSearchScheduler", () => {
       // never called a second time.
       return result([]);
     });
-    const scheduler = createSearchScheduler(instance, { sources: { greenhouse } });
+    const scheduler = createSearchScheduler(instance, {
+      sources: { greenhouse },
+      anthropicClient: null,
+    });
 
     expect(scheduler.trigger(user.id)).toBe(true);
     // Same "never crashes the process" guarantee as the mid-run test: if
@@ -412,7 +439,10 @@ describe("createSearchScheduler", () => {
     const greenhouse = new FakeSource("greenhouse", () => {
       throw new Error("must never be called: the run should fail before any source is reached");
     });
-    const scheduler = createSearchScheduler(instance, { sources: { greenhouse } });
+    const scheduler = createSearchScheduler(instance, {
+      sources: { greenhouse },
+      anthropicClient: null,
+    });
 
     expect(scheduler.trigger(user.id)).toBe(true);
     // Same "never crashes the process" guarantee as the other two variants:
@@ -459,7 +489,10 @@ describe("createSearchScheduler", () => {
       await pool.query("UPDATE search_runs SET completed_at = now() WHERE user_id = $1", [user.id]);
       return result([]);
     });
-    const scheduler = createSearchScheduler(instance, { sources: { greenhouse } });
+    const scheduler = createSearchScheduler(instance, {
+      sources: { greenhouse },
+      anthropicClient: null,
+    });
 
     expect(scheduler.trigger(user.id)).toBe(true);
     await waitUntil(() => !scheduler.isRunning(user.id));
@@ -475,5 +508,246 @@ describe("createSearchScheduler", () => {
     expect(failedLines[0]?.level).toBe(40);
 
     await expect(instance.close()).resolves.toBeUndefined();
+  });
+});
+
+// --------------------------------------------------------------------------
+// Production scoring wiring (ticket ef3d963, epic 9e55f38's scope-gap
+// comment): createSearchScheduler's buildScoreJob is what fetches a
+// signed-in user's resume bytes at search-run time and wires the real
+// scorer (dc340aa's createScoreJob) through ef3d963's bounded-concurrency
+// batch runner (createBoundedScoreJob) -- the two landing TOGETHER is the
+// whole point of this ticket, see scheduler.ts's own doc comment on
+// buildScoreJob. No live Anthropic call is made anywhere in this file:
+// test/setup/no-live-anthropic.ts makes that impossible even by accident,
+// and every client here is a hand-written AnthropicMessagesClient fake,
+// same pattern as test/scoring.test.ts.
+// --------------------------------------------------------------------------
+
+type BetaMessage = Anthropic.Beta.Messages.BetaMessage;
+
+const GOOD_SCORE_REPLY = {
+  matchScore: 70,
+  rationale: "Solid overlap.",
+  levelFit: "well_matched",
+  levelFitNote: "",
+  strengths: ["Node.js"],
+  gaps: [],
+};
+
+function scoringReply(payload: unknown = GOOD_SCORE_REPLY): BetaMessage {
+  return {
+    id: "msg_test",
+    type: "message",
+    role: "assistant",
+    model: "claude-sonnet-5-5",
+    content: [{ type: "text", text: JSON.stringify(payload), citations: null }],
+    stop_reason: "end_turn",
+    stop_sequence: null,
+    stop_details: null,
+    usage: { input_tokens: 1, output_tokens: 1 },
+  } as unknown as BetaMessage;
+}
+
+/** A fake AnthropicMessagesClient that tracks concurrent in-flight calls
+ * and resolves after `delayMs` (controllable timing, same requirement
+ * test/scoreBatch.test.ts's acceptance-criterion test has). */
+function fakeAnthropicClient(delayMs = 5) {
+  let active = 0;
+  let maxActive = 0;
+  const calls: Anthropic.Beta.Messages.MessageCreateParamsNonStreaming[] = [];
+  const client: AnthropicMessagesClient = {
+    beta: {
+      messages: {
+        async create(params) {
+          calls.push(params);
+          active += 1;
+          maxActive = Math.max(maxActive, active);
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+          active -= 1;
+          return scoringReply();
+        },
+      },
+    },
+  };
+  return {
+    client,
+    calls,
+    maxActive: () => maxActive,
+  };
+}
+
+async function userWithLinkedResume(
+  email: string,
+  fileBytes: Buffer = Buffer.from("%PDF-1.7\nfake resume for ef3d963\n%%EOF"),
+) {
+  const user = await createUser(email);
+  const hash = `ef3d963-resume-${email}`;
+  await createAnonymousResumeUpload({
+    correlationTokenHash: hash,
+    fileName: "resume.pdf",
+    contentType: "application/pdf",
+    fileBytes,
+  });
+  await linkResumeToUser(hash, user.id);
+  return user;
+}
+
+function manyPostings(dataSource: NormalizedJob["dataSource"], count: number): NormalizedJob[] {
+  return Array.from({ length: count }, () => posting(dataSource));
+}
+
+async function scoredCountFor(userId: string): Promise<number> {
+  const rows = await pool.query<{ count: string }>(
+    "SELECT count(*) FROM applications WHERE user_id = $1 AND match_score IS NOT NULL",
+    [userId],
+  );
+  return Number(rows.rows[0].count);
+}
+
+/** Polls scoredCountFor (a DB read, so plain waitUntil's sync predicate
+ * can't express it) until `expected` applications are scored or the
+ * timeout elapses. */
+async function waitForScoredCount(
+  userId: string,
+  expected: number,
+  timeoutMs = 10_000,
+): Promise<void> {
+  const start = Date.now();
+  for (;;) {
+    if ((await scoredCountFor(userId)) === expected) return;
+    if (Date.now() - start > timeoutMs) {
+      throw new Error(
+        `waitForScoredCount: ${expected} scored rows not reached within ${timeoutMs}ms`,
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+describe("createSearchScheduler: production scoring wiring (ticket ef3d963)", () => {
+  it("wires the real scorer through the bounded-concurrency cap: with more new applications than the cap, concurrent calls to the Anthropic client never exceed DEFAULT_SCORING_CONCURRENCY, and every one is eventually scored", async () => {
+    const user = await userWithLinkedResume("wired-scoring@example.com");
+    await upsertSearchPreferences({
+      userId: user.id,
+      titleInclude: ["Software Engineer"],
+      nearLocations: [],
+      remoteOk: false,
+      expandNearbyCities: false,
+      dataSources: ["greenhouse"],
+    });
+    const postingCount = DEFAULT_SCORING_CONCURRENCY + 3;
+    const greenhouse = new FakeSource("greenhouse", () =>
+      result(manyPostings("greenhouse", postingCount)),
+    );
+    const fake = fakeAnthropicClient(15);
+    const instance = Fastify({ logger: false });
+    const scheduler = createSearchScheduler(instance, {
+      sources: { greenhouse },
+      anthropicClient: fake.client,
+    });
+
+    expect(scheduler.trigger(user.id)).toBe(true);
+    await waitUntil(() => !scheduler.isRunning(user.id), 10_000);
+    // The search run itself completing does NOT mean every application's
+    // scoring call has resolved and been persisted yet -- dispatchScoring
+    // (src/search/run.ts) is fire-and-forget, deliberately never awaited by
+    // runJobSearch, so scoring keeps draining through the bounded-
+    // concurrency queue after isRunning() has already flipped back to
+    // false. Wait for the Anthropic fake itself to have seen every call
+    // before asserting on it.
+    await waitUntil(() => fake.calls.length === postingCount, 10_000);
+    await waitForScoredCount(user.id, postingCount);
+    await instance.close();
+
+    expect(fake.calls).toHaveLength(postingCount);
+    expect(fake.maxActive()).toBeLessThanOrEqual(DEFAULT_SCORING_CONCURRENCY);
+    expect(fake.maxActive()).toBeGreaterThan(0);
+    expect(await scoredCountFor(user.id)).toBe(postingCount);
+  }, 15_000);
+
+  it("fetches and sends THIS user's own resume bytes to the scorer", async () => {
+    const resumeBytes = Buffer.from("%PDF-1.7\nthis users very own resume\n%%EOF");
+    const user = await userWithLinkedResume("resume-bytes-wired@example.com", resumeBytes);
+    await upsertSearchPreferences({
+      userId: user.id,
+      titleInclude: ["Software Engineer"],
+      nearLocations: [],
+      remoteOk: false,
+      expandNearbyCities: false,
+      dataSources: ["greenhouse"],
+    });
+    const greenhouse = new FakeSource("greenhouse", () => result([posting("greenhouse")]));
+    const fake = fakeAnthropicClient(1);
+    const instance = Fastify({ logger: false });
+    const scheduler = createSearchScheduler(instance, {
+      sources: { greenhouse },
+      anthropicClient: fake.client,
+    });
+
+    expect(scheduler.trigger(user.id)).toBe(true);
+    await waitUntil(() => !scheduler.isRunning(user.id));
+    // Same fire-and-forget race as the previous test -- wait for the
+    // Anthropic fake to have actually seen the call before reading it.
+    await waitUntil(() => fake.calls.length === 1);
+    await instance.close();
+
+    expect(fake.calls).toHaveLength(1);
+    const content = fake.calls[0]?.messages[0]?.content;
+    const documentBlock = Array.isArray(content)
+      ? content.find((block) => (block as { type?: string }).type === "document")
+      : undefined;
+    const source = (documentBlock as { source?: { data?: string } } | undefined)?.source;
+    expect(source?.data).toBe(resumeBytes.toString("base64"));
+  });
+
+  it("falls back to disabledScoreJob (no Anthropic call, score stays null) when the user has no linked resume, even with a real client configured", async () => {
+    const user = await createUser("no-resume-wired@example.com");
+    await upsertSearchPreferences({
+      userId: user.id,
+      titleInclude: ["Software Engineer"],
+      nearLocations: [],
+      remoteOk: false,
+      expandNearbyCities: false,
+      dataSources: ["greenhouse"],
+    });
+    const greenhouse = new FakeSource("greenhouse", () => result([posting("greenhouse")]));
+    const fake = fakeAnthropicClient();
+    const instance = Fastify({ logger: false });
+    const scheduler = createSearchScheduler(instance, {
+      sources: { greenhouse },
+      anthropicClient: fake.client,
+    });
+
+    expect(scheduler.trigger(user.id)).toBe(true);
+    await waitUntil(() => !scheduler.isRunning(user.id));
+    await instance.close();
+
+    expect(fake.calls).toHaveLength(0);
+    expect(await scoredCountFor(user.id)).toBe(0);
+  });
+
+  it("falls back to disabledScoreJob (no Anthropic call) when anthropicClient is null, even for a user with a linked resume -- the existing default every other test in this file relies on", async () => {
+    const user = await userWithLinkedResume("null-client-wired@example.com");
+    await upsertSearchPreferences({
+      userId: user.id,
+      titleInclude: ["Software Engineer"],
+      nearLocations: [],
+      remoteOk: false,
+      expandNearbyCities: false,
+      dataSources: ["greenhouse"],
+    });
+    const greenhouse = new FakeSource("greenhouse", () => result([posting("greenhouse")]));
+    const instance = Fastify({ logger: false });
+    const scheduler = createSearchScheduler(instance, {
+      sources: { greenhouse },
+      anthropicClient: null,
+    });
+
+    expect(scheduler.trigger(user.id)).toBe(true);
+    await waitUntil(() => !scheduler.isRunning(user.id));
+    await instance.close();
+
+    expect(await scoredCountFor(user.id)).toBe(0);
   });
 });
