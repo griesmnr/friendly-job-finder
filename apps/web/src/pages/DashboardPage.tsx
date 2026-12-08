@@ -21,6 +21,7 @@ import { Badge, type BadgeProps } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardTitle } from "@/components/ui/card";
 import {
+  getApplicationPreferences,
   getSearchStatus,
   getSession,
   listApplications,
@@ -116,6 +117,19 @@ export default function DashboardPage() {
   const [displayName, setDisplayName] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<StatusFilterValue>("all");
   const [search, setSearch] = useState("");
+
+  // Dashboard nudge signal (ticket 476f4a3, epic c02e645's fourth child):
+  // whether the signed-in user has EVER saved application preferences, per
+  // GET /application-preferences's `configured` flag (see
+  // apps/api/src/application-preferences/routes.ts's toResponse -- true
+  // exactly when findApplicationPreferences(userId) !== null, false for an
+  // unsaved user's defaults). `null` means "not loaded yet" and, like the
+  // other two booleans this nudge's render condition depends on, must
+  // never be mistaken for a real "false": it keeps the nudge from
+  // flashing on for every user for one render before this resolves.
+  const [applicationPreferencesConfigured, setApplicationPreferencesConfigured] = useState<
+    boolean | null
+  >(null);
 
   // "Run search now" (ticket 8d8d3d1, epic c8d2314's final piece).
   // `lastSearchRun` is always the most recent COMPLETED run's summary
@@ -316,6 +330,34 @@ export default function DashboardPage() {
     }
 
     loadSessionDerivedState();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Independent of, and in parallel with, every other effect here -- same
+  // "never blocks page render, never becomes a page-level error" posture
+  // as loadSessionDerivedState just above: a failed or slow
+  // GET /application-preferences must only ever mean "the nudge doesn't
+  // show yet" (applicationPreferencesConfigured stays null), never
+  // "Loading your dashboard..." forever and never a page-level error.
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadApplicationPreferencesConfigured() {
+      try {
+        const result = await getApplicationPreferences();
+        if (cancelled) return;
+        if (result.ok) {
+          setApplicationPreferencesConfigured(result.data.configured);
+        }
+      } catch {
+        // Swallow -- see the comment above this function.
+      }
+    }
+
+    loadApplicationPreferencesConfigured();
 
     return () => {
       cancelled = true;
@@ -818,6 +860,20 @@ export default function DashboardPage() {
           </p>
         </motion.div>
 
+        {/*
+          Dashboard nudge (ticket 476f4a3): a DIFFERENT, separate nudge from
+          EmptyState below -- shown only once there's at least one
+          application (EmptyState already owns the zero-applications case),
+          and only until application preferences are configured. Not
+          dismissible: it shows every time this condition holds, matching
+          EmptyState's own always-shown-until-resolved posture rather than
+          introducing a one-off dismiss affordance this app's minimal-chrome
+          empty/nudge states don't otherwise have.
+        */}
+        {applications.length > 0 && applicationPreferencesConfigured === false && (
+          <ApplicationPreferencesNudge />
+        )}
+
         {applications.length === 0 ? (
           <EmptyState />
         ) : (
@@ -1028,6 +1084,31 @@ function ApplicationRow({
         </Badge>
       </div>
     </motion.div>
+  );
+}
+
+/**
+ * Nudges a user who already has at least one application, but has never
+ * saved application preferences, toward /application-preferences (ticket
+ * f92db7c's page) -- the data an eventual "apply for me" assistant
+ * (epic c02e645) would need. See DashboardPage's render condition just
+ * above for why this never appears alongside, or instead of, EmptyState:
+ * the two are deliberately separate nudges for two separate states.
+ */
+function ApplicationPreferencesNudge() {
+  return (
+    <Card data-testid="application-preferences-nudge" className="mb-4">
+      <CardContent className="flex flex-col items-start justify-between gap-3 py-4 sm:flex-row sm:items-center">
+        <CardDescription className="text-base text-foreground">
+          Want me to apply for you? Configure your application preferences.
+        </CardDescription>
+        <Button asChild size="sm" variant="outline" className="shrink-0">
+          <Link to="/application-preferences" data-testid="application-preferences-nudge-cta">
+            Configure preferences
+          </Link>
+        </Button>
+      </CardContent>
+    </Card>
   );
 }
 
