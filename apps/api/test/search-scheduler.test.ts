@@ -578,6 +578,43 @@ function fakeAnthropicClient(delayMs = 5) {
   };
 }
 
+/** A fake AnthropicMessagesClient whose calls all stay in flight until
+ * `open()` is called -- the controllable hold the cross-run concurrency
+ * test needs, so that "how many calls are in flight RIGHT NOW" can be
+ * observed while both overlapping runs are still scoring. Every call
+ * counts as active from the moment it reaches the client until its promise
+ * resolves, same accounting as fakeAnthropicClient above. */
+function gatedAnthropicClient() {
+  let active = 0;
+  let maxActive = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const calls: Anthropic.Beta.Messages.MessageCreateParamsNonStreaming[] = [];
+  const client: AnthropicMessagesClient = {
+    beta: {
+      messages: {
+        async create(params) {
+          calls.push(params);
+          active += 1;
+          maxActive = Math.max(maxActive, active);
+          await gate;
+          active -= 1;
+          return scoringReply();
+        },
+      },
+    },
+  };
+  return {
+    client,
+    calls,
+    active: () => active,
+    maxActive: () => maxActive,
+    open: () => release(),
+  };
+}
+
 async function userWithLinkedResume(
   email: string,
   fileBytes: Buffer = Buffer.from("%PDF-1.7\nfake resume for ef3d963\n%%EOF"),
@@ -805,6 +842,72 @@ describe("createSearchScheduler: production scoring wiring (ticket ef3d963)", ()
     expect(fake.calls).toHaveLength(0);
     expect(await scoredCountFor(user.id)).toBe(0);
   });
+
+  it("ticket 0fd3d42: two OVERLAPPING search runs (different users) through the real scheduler share ONE scoring pool -- combined in-flight Anthropic calls never exceed DEFAULT_SCORING_CONCURRENCY", async () => {
+    // Regression guard for ef3d963's shared-limiter fix at the SCHEDULER
+    // level. scoreBatch.test.ts already proves the limiter caps a single
+    // pool; this proves createSearchScheduler actually hands the SAME pool
+    // to every run. If createSearchScheduler built a fresh limiter inside
+    // run() instead, each user's run would get its own cap and the combined
+    // in-flight count here would reach 2 * DEFAULT_SCORING_CONCURRENCY.
+    const userA = await userWithLinkedResume(
+      "overlap-a@example.com",
+      Buffer.from("%PDF-1.7\nresume A\n%%EOF"),
+    );
+    const userB = await userWithLinkedResume(
+      "overlap-b@example.com",
+      Buffer.from("%PDF-1.7\nresume B\n%%EOF"),
+    );
+    for (const user of [userA, userB]) {
+      await upsertSearchPreferences({
+        userId: user.id,
+        titleInclude: ["Software Engineer"],
+        nearLocations: [],
+        remoteOk: false,
+        expandNearbyCities: false,
+        dataSources: ["greenhouse"],
+      });
+    }
+    // Each run finds exactly the cap's worth of NEW postings, so each run
+    // alone would saturate a per-run pool, and the two together demand 2x
+    // the cap at the same time.
+    const greenhouse = new FakeSource("greenhouse", () =>
+      result(manyPostings("greenhouse", DEFAULT_SCORING_CONCURRENCY)),
+    );
+    const fake = gatedAnthropicClient();
+    const instance = Fastify({ logger: false });
+    const scheduler = createSearchScheduler(instance, {
+      sources: { greenhouse },
+      anthropicClient: fake.client,
+    });
+
+    // Both triggers are issued back to back, before either run's scoring
+    // has started, so the two runs overlap on the scheduler's shared pool.
+    expect(scheduler.trigger(userA.id)).toBe(true);
+    expect(scheduler.trigger(userB.id)).toBe(true);
+    await waitUntil(() => !scheduler.isRunning(userA.id) && !scheduler.isRunning(userB.id), 10_000);
+    // Scoring is fire-and-forget, so wait until the pool has actually
+    // saturated (the gate holds every call open), then give any call that
+    // WOULD exceed the cap a moment to reach the fake before we look.
+    await waitUntil(() => fake.calls.length >= DEFAULT_SCORING_CONCURRENCY, 10_000);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+
+    const inFlightWhileSaturated = fake.active();
+    const maxInFlight = fake.maxActive();
+
+    // Release every held call and let both runs drain to completion.
+    fake.open();
+    const totalPostings = DEFAULT_SCORING_CONCURRENCY * 2;
+    await waitForScoredCount(userA.id, DEFAULT_SCORING_CONCURRENCY);
+    await waitForScoredCount(userB.id, DEFAULT_SCORING_CONCURRENCY);
+    await instance.close();
+
+    expect(inFlightWhileSaturated).toBeLessThanOrEqual(DEFAULT_SCORING_CONCURRENCY);
+    expect(maxInFlight).toBeLessThanOrEqual(DEFAULT_SCORING_CONCURRENCY);
+    // The cap was actually reached, not trivially satisfied by nothing running.
+    expect(maxInFlight).toBe(DEFAULT_SCORING_CONCURRENCY);
+    expect(fake.calls).toHaveLength(totalPostings);
+  }, 20_000);
 });
 
 // --------------------------------------------------------------------------
