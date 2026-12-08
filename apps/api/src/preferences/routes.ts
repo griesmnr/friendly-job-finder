@@ -17,11 +17,13 @@ import { nearbyCityExpansionWarnings } from "../search/nearbyCities.js";
 
 // GET/PUT /preferences: the "search helper" half of onboarding step 3
 // (ticket 6fd665c). Pure preference capture -- no search execution, no
-// adapters run from here. NO salary field anywhere in this file: min_salary
-// was in the ticket's original body but was removed from scope in a
+// adapters run from here. A minimum-salary field (min_salary) was in
+// ticket 6fd665c's original body but was removed from scope in a
 // follow-up comment before any of this was built (git-bug 6fd665c, comment
-// #1) -- it is not a TODO, it is a field that does not exist here on
-// purpose.
+// #1) -- it was deliberately absent from this file until it was
+// reintroduced, by design, as its own ticket: minAnnualSalaryUsd below is
+// ticket a452d00 (epic 550f649's child 1, storage + API only -- no
+// filtering logic yet, child 2, and no UI yet, child 3).
 
 /**
  * What GET /preferences answers for a user who has never saved anything
@@ -37,6 +39,7 @@ const DEFAULT_PREFERENCES: Omit<SearchPreferencesResponse, "configured"> = {
   expandNearbyCities: false,
   nearbyCityWarnings: [],
   dataSources: [],
+  minAnnualSalaryUsd: null,
 };
 
 /**
@@ -55,6 +58,21 @@ const DEFAULT_PREFERENCES: Omit<SearchPreferencesResponse, "configured"> = {
  */
 export const MAX_ENTRY_LENGTH = 200;
 const MAX_ENTRIES_PER_LIST = 50;
+
+/**
+ * Generous upper bound on `minAnnualSalaryUsd`. Reused as-is from
+ * application-preferences/routes.ts's identically-named, identically-
+ * reasoned MAX_ANNUAL_SALARY_USD ("It only exists to reject garbage") --
+ * same value, same unit (whole US dollars/year), same column convention
+ * (see the add-min-annual-salary-usd-to-search-preferences migration).
+ * It also keeps a huge value (e.g. Number.MAX_SAFE_INTEGER) from ever
+ * reaching the database, where the column is a 4-byte Postgres `integer`
+ * (max ~2.1 billion) -- without this cap, a value JS can represent but
+ * Postgres cannot would fail the INSERT/UPDATE and leak a raw "integer out
+ * of range" error as a 500, the same class of bug this file's other
+ * caps/CONTROL_CHARACTER_PATTERN checks exist to avoid.
+ */
+const MAX_ANNUAL_SALARY_USD = 10_000_000;
 
 /**
  * C0 control characters (U+0000-U+001F) and DEL (U+007F) -- most notably
@@ -97,7 +115,7 @@ function parseBody(raw: unknown): FieldResult<Record<string, unknown>> {
     return {
       ok: false,
       message:
-        "Request body must be a JSON object with titleInclude, nearLocations, remoteOk, expandNearbyCities, and dataSources.",
+        "Request body must be a JSON object with titleInclude, nearLocations, remoteOk, expandNearbyCities, and dataSources (and, optionally, minAnnualSalaryUsd).",
     };
   }
   return { ok: true, value: raw as Record<string, unknown> };
@@ -260,6 +278,39 @@ function parseDataSources(raw: unknown): FieldResult<DataSourceId[]> {
 }
 
 /**
+ * Validates `minAnnualSalaryUsd`: a minimum-salary threshold, whole US
+ * dollars per year (ticket a452d00, epic 550f649's child 1).
+ *
+ * DELIBERATELY the one field on this endpoint that is NOT required --
+ * every other parser in this file rejects `undefined` outright (see
+ * parseBody's comment for why: a missing required field must 400, not be
+ * silently read as a default). This field is the opposite case on
+ * purpose: "never set" is the normal, permanent state for most users, not
+ * a malformed-request signal, so both `undefined` (omitted, as every
+ * caller before this ticket -- including apps/web's current
+ * PreferencesPage, which has no UI for this field yet, child 3 -- already
+ * sends) and `null` (explicitly cleared) are accepted and stored as the
+ * same SQL NULL ("no minimum set"; see SearchPreferences.minAnnualSalaryUsd's
+ * comment in src/db/types.ts). A non-null value must be a real, whole,
+ * non-negative number at or below MAX_ANNUAL_SALARY_USD -- the same shape
+ * application-preferences/routes.ts's optionalInteger(0,
+ * MAX_ANNUAL_SALARY_USD) already enforces for the one other field storing
+ * this same kind of value, reused here rather than reinvented.
+ */
+function parseMinAnnualSalaryUsd(raw: unknown): FieldResult<number | null> {
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: null };
+  }
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0 || raw > MAX_ANNUAL_SALARY_USD) {
+    return {
+      ok: false,
+      message: `minAnnualSalaryUsd must be a non-negative whole number of at most ${MAX_ANNUAL_SALARY_USD}, or null.`,
+    };
+  }
+  return { ok: true, value: raw };
+}
+
+/**
  * Builds the GET/PUT /preferences response. `preferences === null` means
  * no row exists yet (GET only -- PUT's `saved` argument is always a real
  * row); `configured` is set from that exact same null check (ticket
@@ -295,6 +346,7 @@ function toResponse(
     remoteOk: boolean;
     expandNearbyCities: boolean;
     dataSources: string[];
+    minAnnualSalaryUsd: number | null;
   } | null,
 ): SearchPreferencesResponse {
   if (preferences === null) {
@@ -316,6 +368,7 @@ function toResponse(
     // db/types.ts for the one way this invariant could in principle be
     // violated (a row written outside this module).
     dataSources: preferences.dataSources as DataSourceId[],
+    minAnnualSalaryUsd: preferences.minAnnualSalaryUsd,
     configured: true,
   };
 }
@@ -461,6 +514,14 @@ export function registerPreferencesRoutes(
       if (!expandNearbyCitiesResult.ok) {
         return badRequest(reply, "invalid_expand_nearby_cities", expandNearbyCitiesResult.message);
       }
+      // Validated last, same "stable error order" reasoning as
+      // expandNearbyCities above -- also deliberately the only one of
+      // these calls whose own result can be `ok: true` for an
+      // undefined/omitted input (see parseMinAnnualSalaryUsd's comment).
+      const minAnnualSalaryUsdResult = parseMinAnnualSalaryUsd(body.minAnnualSalaryUsd);
+      if (!minAnnualSalaryUsdResult.ok) {
+        return badRequest(reply, "invalid_min_annual_salary_usd", minAnnualSalaryUsdResult.message);
+      }
 
       const saved = await upsertSearchPreferences({
         userId: user.id,
@@ -469,6 +530,7 @@ export function registerPreferencesRoutes(
         remoteOk: remoteOkResult.value,
         expandNearbyCities: expandNearbyCitiesResult.value,
         dataSources: dataSourcesResult.value,
+        minAnnualSalaryUsd: minAnnualSalaryUsdResult.value,
       });
 
       return toResponse(saved);

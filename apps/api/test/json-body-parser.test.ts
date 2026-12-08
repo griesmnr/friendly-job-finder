@@ -227,6 +227,7 @@ describe("byte order marks match Fastify's default JSON parser", () => {
       configured: true,
       expandNearbyCities: false,
       nearbyCityWarnings: [],
+      minAnnualSalaryUsd: null,
     });
   });
 });
@@ -350,6 +351,7 @@ describe("well-formed multi-byte UTF-8 survives a real save-then-read round trip
         configured: true,
         expandNearbyCities: false,
         nearbyCityWarnings: [],
+        minAnnualSalaryUsd: null,
       });
       expect(get.body).not.toContain("�");
     });
