@@ -182,6 +182,44 @@ describe("GET /applications", () => {
     expect(returned.statusHistory[1].rawNote).toBe("Recruiter screen scheduled");
   });
 
+  it("returns jobUrl for an application that has one, and null for one that doesn't (ticket f33049c)", async () => {
+    // Regression coverage for a real gap this ticket found: the SELECT
+    // behind listApplicationsForUser never fetched job_url at all, even
+    // though Application/ApplicationRow's types both declared it present --
+    // so GET /applications silently returned `jobUrl: undefined` for every
+    // application, not `null`, before this ticket's fix.
+    const app = buildApp({ logger: false });
+    const user = await createUser("has-job-url@example.com");
+    const token = await signInAs(user.id);
+
+    const withUrl = await createApplication({
+      userId: user.id,
+      company: "Acme Corp",
+      role: "Staff Engineer",
+      jobUrl: "https://jobs.example.com/acme/staff-engineer",
+    });
+    const withoutUrl = await createApplication({
+      userId: user.id,
+      company: "Beta Inc",
+      role: "PM",
+    });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as {
+      applications: Array<{ id: string; jobUrl: string | null }>;
+    };
+    const returnedWithUrl = body.applications.find((a) => a.id === withUrl.id);
+    const returnedWithoutUrl = body.applications.find((a) => a.id === withoutUrl.id);
+    expect(returnedWithUrl?.jobUrl).toBe("https://jobs.example.com/acme/staff-engineer");
+    expect(returnedWithoutUrl?.jobUrl).toBeNull();
+  });
+
   it("returns null currentStatus and empty history for an application with no status events yet", async () => {
     const app = buildApp({ logger: false });
     const user = await createUser("fresh-app@example.com");

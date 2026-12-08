@@ -159,6 +159,7 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
             company: application.company,
             role: application.role,
             notes: application.notes,
+            jobUrl: application.jobUrl,
             createdAt: application.createdAt.toISOString(),
             currentStatus: latest?.status ?? null,
             statusHistory: fullHistory.slice(-STATUS_HISTORY_LIMIT).map((event) => ({

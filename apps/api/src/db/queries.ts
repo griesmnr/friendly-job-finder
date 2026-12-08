@@ -895,7 +895,7 @@ export async function listApplicationsForUser(
 ): Promise<ApplicationsPage> {
   const [rowsResult, countResult] = await Promise.all([
     getPool().query<ApplicationRow>(
-      `SELECT id, user_id, company, role, notes, created_at
+      `SELECT id, user_id, company, role, notes, job_url, created_at
        FROM applications
        WHERE user_id = $1
        ORDER BY created_at DESC, id DESC
