@@ -35,7 +35,7 @@ import { deriveDisplayName } from "@/lib/displayName";
 import { getTimeOfDayGreeting } from "@/lib/greeting";
 import { Link, navigate } from "@/lib/router";
 import { cn } from "@/lib/utils";
-import { DATA_SOURCE_LABELS } from "@/pages/PreferencesPage";
+import { DATA_SOURCE_LABELS, FIRST_SEARCH_PREFS_SAVE_FLAG } from "@/pages/PreferencesPage";
 
 type LoadState = "loading" | "redirecting" | "error" | "loaded";
 
@@ -259,6 +259,16 @@ export default function DashboardPage() {
   const [searchPreferencesConfigured, setSearchPreferencesConfigured] = useState<boolean | null>(
     null,
   );
+
+  // Ticket 772ab97: a one-time, non-looping highlight on "Run search now"
+  // the moment a user lands here right after saving search preferences
+  // for the VERY FIRST time -- never on a later visit, even one where
+  // they're freshly configured. Starts false; the mount effect below
+  // (reading FIRST_SEARCH_PREFS_SAVE_FLAG) is the only thing that ever
+  // sets it true, and it's flipped back to false itself once the
+  // animation finishes, so it cannot replay even if something else on
+  // this page re-renders while it's up.
+  const [highlightRunSearchNow, setHighlightRunSearchNow] = useState(false);
 
   // "Run search now" (ticket 8d8d3d1, epic c8d2314's final piece).
   // `lastSearchRun` is always the most recent COMPLETED run's summary
@@ -609,11 +619,31 @@ export default function DashboardPage() {
   // Ticket 8ebc1ad: independent of, and in parallel with, every other
   // effect here -- same "never blocks page render, never becomes a
   // page-level error" posture as loadApplicationPreferencesConfigured just
-  // above: a failed or slow GET /preferences must only ever mean
-  // "searchPreferencesConfigured stays null" (which the render conditions
-  // below already treat the same as a confirmed "false" for EmptyState's
-  // CTA, and keeps "Run search now" hidden), never "Loading your
-  // dashboard..." forever and never a page-level error.
+  // above: a slow GET /preferences must only ever mean
+  // "searchPreferencesConfigured stays null (not loaded yet)," which the
+  // render conditions below treat as its own third branch -- NEITHER
+  // CTA, "Run search now" hidden -- never "Loading your dashboard..."
+  // forever and never a page-level error. (Reworded post-8ebc1ad review:
+  // this used to say null was treated the same as a confirmed "false" for
+  // EmptyState's CTA, which stopped being true once EmptyState got its
+  // genuine null-only branch.)
+  //
+  // Ticket 772ab97 housekeeping item #2: a REQUEST FAILURE (the `!result.ok`
+  // branch, or the catch below) is different from "still loading" -- it's
+  // confirmed never going to answer on its own. Left unhandled, that would
+  // leave searchPreferencesConfigured null forever, so a zero-application
+  // user who hits this gets EmptyState's title-only null branch (no CTA at
+  // all) for the rest of the visit -- a mild regression from the
+  // always-some-CTA behavior before 8ebc1ad. Deliberate choice: treat a
+  // CONFIRMED failure as equivalent to `false` (falls back to the
+  // "configure preferences" CTA, same as an honestly-unconfigured user,
+  // and keeps "Run search now" hidden, which is correct -- a failed fetch
+  // never actually confirmed the user IS configured). The alternative
+  // (leave it null forever on failure) was rejected: silently losing all
+  // guidance for a zero-application user on a transient network blip is a
+  // worse failure mode than briefly misdirecting a configured user to a
+  // preferences page they don't need -- and that user still has "Run
+  // search now" nowhere else to go on this page anyway while unconfirmed.
   useEffect(() => {
     let cancelled = false;
 
@@ -623,9 +653,11 @@ export default function DashboardPage() {
         if (cancelled) return;
         if (result.ok) {
           setSearchPreferencesConfigured(result.data.configured);
+        } else {
+          setSearchPreferencesConfigured(false);
         }
       } catch {
-        // Swallow -- see the comment above this function.
+        if (!cancelled) setSearchPreferencesConfigured(false);
       }
     }
 
@@ -634,6 +666,29 @@ export default function DashboardPage() {
     return () => {
       cancelled = true;
     };
+  }, []);
+
+  // Ticket 772ab97: read-and-clear, synchronously, on mount -- not tied to
+  // the GET /preferences fetch above, and deliberately not gated on
+  // searchPreferencesConfigured ever resolving. PreferencesPage's
+  // handleSave sets FIRST_SEARCH_PREFS_SAVE_FLAG in sessionStorage right
+  // before its post-save navigate() here, ONLY when that save was the
+  // user's first-ever one. Removing it in the same breath as reading it
+  // means: a later visit never sees it again (nothing sets it without a
+  // fresh first-ever save), a page refresh right after landing doesn't
+  // replay it, and <StrictMode>'s dev-only double-effect-invocation finds
+  // nothing the second time through and leaves highlightRunSearchNow
+  // exactly as the first pass set it -- no flicker, no double-set.
+  useEffect(() => {
+    try {
+      if (window.sessionStorage.getItem(FIRST_SEARCH_PREFS_SAVE_FLAG)) {
+        window.sessionStorage.removeItem(FIRST_SEARCH_PREFS_SAVE_FLAG);
+        setHighlightRunSearchNow(true);
+      }
+    } catch {
+      // sessionStorage can throw in some privacy modes -- missing the
+      // highlight is cosmetic, not worth a page-level error over.
+    }
   }, []);
 
   // Independent of, and in parallel with, every other effect here (ticket
@@ -1217,26 +1272,54 @@ export default function DashboardPage() {
                 this gate: a configured-but-never-run user has no
                 lastSearchRun to show anyway, so there's nothing to
                 suppress there.
+
+                Ticket 772ab97: two independent, small changes on top of
+                the above. (1) `variant="default"` instead of the old
+                `variant="outline"` -- Nicole's own read was that the
+                outline treatment "blends in"; this is a modest bump to
+                the same solid/filled treatment "Save search preferences"
+                already uses elsewhere, deliberately not a louder
+                attention-grabbing style. (2) `highlightRunSearchNow`
+                drives a one-shot pulse + glow (motion.div's `animate`
+                keyframes below, plus the ring-* classes) exactly once,
+                the first time this mounts after the user's first-ever
+                preferences save (see the sessionStorage-flag effect
+                above) -- `onAnimationComplete` flips it back off itself,
+                so it cannot loop and cannot replay on a later visit. NOT
+                a continuous/looping blink on purpose: WCAG flags
+                continuously blinking content, and it reads as an error
+                state to a lot of people (see ticket 8ebc1ad's own notes).
               */}
               <div className="flex flex-col items-end gap-1">
                 {searchPreferencesConfigured === true && (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    data-testid="run-search-now-button"
-                    onClick={handleRunSearchNow}
-                    disabled={searchTriggering || searchPolling}
+                  <motion.div
+                    animate={highlightRunSearchNow ? { scale: [1, 1.08, 1] } : { scale: 1 }}
+                    transition={{ duration: 0.7, ease: "easeInOut" }}
+                    onAnimationComplete={() => setHighlightRunSearchNow(false)}
                   >
-                    {(searchTriggering || searchPolling) && (
-                      <span
-                        aria-hidden="true"
-                        data-testid="run-search-now-spinner"
-                        className="mr-2 h-3 w-3 animate-spin rounded-full border-2 border-current border-t-transparent"
-                      />
-                    )}
-                    {searchTriggering || searchPolling ? "Searching..." : "Run search now"}
-                  </Button>
+                    <Button
+                      type="button"
+                      variant="default"
+                      size="sm"
+                      data-testid="run-search-now-button"
+                      data-highlighted={highlightRunSearchNow ? "true" : undefined}
+                      onClick={handleRunSearchNow}
+                      disabled={searchTriggering || searchPolling}
+                      className={cn(
+                        highlightRunSearchNow &&
+                          "ring-2 ring-primary ring-offset-2 ring-offset-background",
+                      )}
+                    >
+                      {(searchTriggering || searchPolling) && (
+                        <span
+                          aria-hidden="true"
+                          data-testid="run-search-now-spinner"
+                          className="mr-2 h-3 w-3 animate-spin rounded-full border-2 border-current border-t-transparent"
+                        />
+                      )}
+                      {searchTriggering || searchPolling ? "Searching..." : "Run search now"}
+                    </Button>
+                  </motion.div>
                 )}
                 {/*
                   Compact by design (Nicole's explicit caveat, ticket

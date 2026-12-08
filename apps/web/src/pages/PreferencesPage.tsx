@@ -25,6 +25,21 @@ export const SUGGESTION_RETRY_DELAYS_MS: readonly number[] = [
 type SaveState = "idle" | "saving" | "error";
 
 /**
+ * sessionStorage key PreferencesPage sets right before its post-save
+ * navigate() to "/dashboard", exactly when this save was the user's
+ * FIRST-EVER one (ticket 772ab97) -- read-and-cleared once by
+ * DashboardPage on mount to drive a one-time, non-looping highlight on
+ * "Run search now". Not router state: router.tsx is deliberately ~20
+ * lines with no state-passing mechanism (see its own module comment), and
+ * building one for a single one-shot flag isn't worth it -- Nicole's own
+ * explicit "don't spend a ton of time perfecting this" on this ticket.
+ * sessionStorage also means a page refresh, a bookmark, or a second tab
+ * never resurrects the flag: it's consumed (removed) the moment
+ * DashboardPage reads it.
+ */
+export const FIRST_SEARCH_PREFS_SAVE_FLAG = "friendly-job-finder:first-search-prefs-save";
+
+/**
  * Display labels for the 8 known adapter ids. Names only -- no adapter
  * code lives in this app yet (ticket 6fd665c); this is just the
  * human-readable label for each checkbox.
@@ -83,6 +98,13 @@ export const DATA_SOURCE_LABELS: Record<DataSourceId, string> = {
  * decision once all preferences settled onto this one page, reasoning
  * there's no reason left to treat the two cases differently. A FAILED save
  * never redirects, regardless of which kind of user hit Save.
+ *
+ * `configured` (above) still distinguishes first-time from returning saves
+ * for ONE unrelated reason (ticket 772ab97): signaling DashboardPage to
+ * show a one-time highlight on "Run search now" via
+ * FIRST_SEARCH_PREFS_SAVE_FLAG in sessionStorage. This is NOT a revival of
+ * 910924a's removed isFirstTimeRef -- it never affects where or whether
+ * this redirects, only a cosmetic flag read once on the other end.
  */
 export default function PreferencesPage() {
   const [loadState, setLoadState] = useState<LoadState>("loading");
@@ -301,6 +323,24 @@ export default function PreferencesPage() {
         setSaveState("error");
         return;
       }
+      // Ticket 772ab97: `configured` here is still whatever GET
+      // /preferences answered BEFORE this call (or `true` from an earlier
+      // successful save this same visit, via the setConfigured(true)
+      // below) -- so `!configured` at this exact point means this save is
+      // the user's first-ever one. Set the flag before updating
+      // `configured`, and before the redirect: DashboardPage reads and
+      // clears it once on mount. try/catch because sessionStorage can
+      // throw in some privacy modes -- losing a cosmetic highlight isn't
+      // worth failing an already-successful save over.
+      if (!configured) {
+        try {
+          window.sessionStorage.setItem(FIRST_SEARCH_PREFS_SAVE_FLAG, "1");
+        } catch {
+          // Ignored -- see comment above.
+        }
+      }
+      setConfigured(true);
+
       // Every successful save redirects straight to the dashboard
       // (ticket 95b350a) -- no more first-time-only special case (that was
       // ticket 910924a's isFirstTimeRef, now removed entirely). Replace,
