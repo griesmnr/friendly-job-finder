@@ -795,7 +795,7 @@ function regionAfter(text: string, index: number): string | undefined {
  * zero matchers, zero nearby cities, even though "OR" was right there.
  * Fixing the region-field read so it DOES see "OR" means "Salem, OR and X"
  * now resolves to the real Salem, OR and expands to its real nearby cities
- * (measured: 0 -> 94 on the bundled dataset) -- a genuine matching
+ * (measured: 0 -> 95 on the bundled dataset) -- a genuine matching
  * correctness improvement, not a wording change. (A second, separate effect
  * of this ticket's fixes -- `regionTokenSpan` below, for the full-state-name
  * case -- changes expansion counts further still; see that function's own
@@ -1178,7 +1178,7 @@ function isNonCityToken(segment: string): boolean {
  * like "Columbus, Ohio or Indianapolis, Indiana" resolved "Indiana" as that
  * second, wholly unrelated city, adding every nearby-Pittsburgh-metro
  * matcher to the set even though the phrase never named Pittsburgh --
- * measured on the bundled dataset: 776 matchers before this fix, 396 after.
+ * measured on the bundled dataset: 779 matchers before this fix, 398 after.
  * The reviewer who found this (ticket 0ccf9be review round 1) judged the
  * drop a correctness fix, not a regression: Pittsburgh postings were never
  * something a Columbus-or-Indianapolis search should have pulled in, and
@@ -1186,7 +1186,7 @@ function isNonCityToken(segment: string): boolean {
  * like a region string. See `test/search-nearby-cities.test.ts`'s own
  * "changes real matching, not just warning text" block for this pinned as
  * a test, and `regionAfterForCallerPhrase`'s doc comment for the parallel
- * effect on phrases like "Salem, OR and X" (0 -> 94 matchers).
+ * effect on phrases like "Salem, OR and X" (0 -> 95 matchers).
  *
  * Longest key first (a full region name can be more than one word, e.g.
  * "new hampshire"), bounded by the same `MAX_REGION_WORDS` the region table
