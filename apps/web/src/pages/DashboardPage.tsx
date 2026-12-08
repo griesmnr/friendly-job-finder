@@ -76,6 +76,22 @@ const STATUS_META: Record<ApplicationStatus, { label: string; variant: BadgeProp
 const DISMISSIBLE_STATUSES: readonly ApplicationStatus[] = ["backlog", "needs_action"];
 
 /**
+ * Statuses "Apply for me" (ticket ae8519d, epic c02e645's fifth child) is
+ * offered for. Deliberately the SAME set as DISMISSIBLE_STATUSES just
+ * above, not a separately-maintained list: both buttons only make sense
+ * on a row Nicole hasn't acted on yet (backlog/needs_action -- nothing's
+ * been sent, so there's still something to either dismiss or, eventually,
+ * apply to). An "applied"/"heard_back"/etc. row has already moved past
+ * that point either way. Kept as its own named constant rather than
+ * inlining `DISMISSIBLE_STATUSES` at the call site so a future ticket that
+ * genuinely needs these two buttons' row-eligibility to diverge has an
+ * obvious, single place to split them -- see ApplicationRow's
+ * `showApplyForMe`, computed separately from (but currently identical to)
+ * `isDismissible` for exactly that reason.
+ */
+const APPLY_FOR_ME_STATUSES: readonly ApplicationStatus[] = DISMISSIBLE_STATUSES;
+
+/**
  * The signed-in dashboard: every application GET /applications reports,
  * each with its current status.
  *
@@ -931,6 +947,12 @@ export default function DashboardPage() {
                   <ApplicationRow
                     key={application.id}
                     application={application}
+                    // `=== true`, not the raw nullable value: `null` ("not
+                    // loaded yet") and `false` ("confirmed unconfigured")
+                    // must both render "Apply for me" disabled -- same
+                    // "never mistake null for a real answer" posture as
+                    // the nudge's own render condition above.
+                    applicationPreferencesConfigured={applicationPreferencesConfigured === true}
                     onMarkedNotInterested={handleMarkedNotInterested}
                     onStatusConflict={refetchApplications}
                   />
@@ -972,10 +994,21 @@ export default function DashboardPage() {
  */
 function ApplicationRow({
   application,
+  applicationPreferencesConfigured,
   onMarkedNotInterested,
   onStatusConflict,
 }: {
   application: ApplicationResponse;
+  /**
+   * Ticket ae8519d: whether GET /application-preferences's `configured`
+   * flag is true for the signed-in user -- the exact same signal 476f4a3
+   * wired up for the dashboard nudge (DashboardPage's
+   * `applicationPreferencesConfigured` state), passed down rather than
+   * re-fetched here. "Apply for me" renders disabled until this is true;
+   * it never fetches this itself, so there is exactly one
+   * GET /application-preferences call per page load, not one per row.
+   */
+  applicationPreferencesConfigured: boolean;
   onMarkedNotInterested: (applicationId: string, event: ApplicationStatusEventResponse) => void;
   /** Called on a 409 (ineligible_status) response -- see its definition in DashboardPage for why. */
   onStatusConflict: () => Promise<void>;
@@ -986,6 +1019,26 @@ function ApplicationRow({
   // status in another tab since this page loaded, etc.) must not look like
   // it succeeded.
   const [actionError, setActionError] = useState<string | null>(null);
+
+  // "Apply for me" (ticket ae8519d) is purely visual/state scaffolding --
+  // there is no apply mechanism behind it yet (a separate future epic).
+  // Clicking it while enabled shows this brief, self-dismissing message
+  // instead of doing anything else: no API call, no navigation, no status
+  // change. See the module-level comment above this file's imports for why
+  // this is a small local flag/timer rather than a shared toast system --
+  // this app doesn't have one yet (confirmed by searching the codebase),
+  // and one row's own dormant-click message doesn't need one built just
+  // for this.
+  const [showApplyForMeToast, setShowApplyForMeToast] = useState(false);
+  const applyForMeToastTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  useEffect(() => {
+    return () => {
+      if (applyForMeToastTimerRef.current !== undefined) {
+        clearTimeout(applyForMeToastTimerRef.current);
+      }
+    };
+  }, []);
 
   const status = application.currentStatus;
   // Indexing with a value JSON actually sent, not the type-level
@@ -1012,6 +1065,33 @@ function ApplicationRow({
   // sent" (a different, harder question this ticket deliberately doesn't
   // solve).
   const isDismissible = status !== null && DISMISSIBLE_STATUSES.includes(status);
+  // Ticket ae8519d: same set as `isDismissible` today (see
+  // APPLY_FOR_ME_STATUSES's doc comment above for why this is a separate
+  // constant/boolean rather than literally reusing `isDismissible`) --
+  // "Apply for me" only makes sense on a row nothing has been sent for
+  // yet.
+  const showApplyForMe = status !== null && APPLY_FOR_ME_STATUSES.includes(status);
+
+  /**
+   * Scaffolding-only click handler (ticket ae8519d): no API call, no
+   * navigation, no status change -- just a brief "coming soon" message,
+   * confirmed with Nicole as this ticket's resolved open question (see the
+   * ticket's comment #1). Only reachable while the button is enabled;
+   * while `applicationPreferencesConfigured` is false the native `disabled`
+   * attribute below means this never fires at all (standard disabled-
+   * button behavior), so this function doesn't need its own guard against
+   * being called in the disabled state.
+   */
+  function handleApplyForMe() {
+    setShowApplyForMeToast(true);
+    if (applyForMeToastTimerRef.current !== undefined) {
+      clearTimeout(applyForMeToastTimerRef.current);
+    }
+    applyForMeToastTimerRef.current = setTimeout(() => {
+      setShowApplyForMeToast(false);
+      applyForMeToastTimerRef.current = undefined;
+    }, 4000);
+  }
 
   async function handleNotInterested() {
     setIsSubmitting(true);
@@ -1066,6 +1146,23 @@ function ApplicationRow({
           <span className="text-xs text-destructive" data-testid="not-interested-error">
             {actionError}
           </span>
+        ) : null}
+        {showApplyForMeToast ? (
+          <span className="text-xs text-muted-foreground" data-testid="apply-for-me-toast">
+            Apply-bot isn't built yet -- coming soon
+          </span>
+        ) : null}
+        {showApplyForMe ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            data-testid="apply-for-me-button"
+            onClick={handleApplyForMe}
+            disabled={!applicationPreferencesConfigured}
+          >
+            Apply for me
+          </Button>
         ) : null}
         {isDismissible ? (
           <Button

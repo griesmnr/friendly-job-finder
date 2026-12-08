@@ -1421,6 +1421,147 @@ describe("DashboardPage", () => {
     });
   });
 
+  describe("'Apply for me' button (ticket ae8519d)", () => {
+    // Same reasoning/shape as the application-preferences-nudge describe's
+    // own helper above: GET /application-preferences's `configured` flag
+    // is exactly the signal this button's enabled/disabled state depends
+    // on, so every test here mocks it explicitly by URL rather than
+    // relying on the single-response-for-everything fetch mock other
+    // describe blocks in this file use.
+    function mockFetchWithConfigured(
+      body: ListApplicationsResponse,
+      configured: boolean,
+    ): ReturnType<typeof vi.fn> {
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/application-preferences")) {
+          return Promise.resolve(jsonResponse({ configured }));
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      return fetchMock;
+    }
+
+    it("renders disabled when application preferences aren't configured", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "backlog" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      mockFetchWithConfigured(body, false);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("apply-for-me-button")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("apply-for-me-button")).toBeDisabled();
+    });
+
+    it("renders enabled once application preferences are configured", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "backlog" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      mockFetchWithConfigured(body, true);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("apply-for-me-button")).not.toBeDisabled();
+      });
+    });
+
+    it("clicking while enabled shows a 'coming soon' message, without calling any API, navigating, or changing the application's status", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "backlog" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      const fetchMock = mockFetchWithConfigured(body, true);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("apply-for-me-button")).not.toBeDisabled();
+      });
+      const pathBeforeClick = window.location.pathname;
+      const callCountBeforeClick = fetchMock.mock.calls.length;
+
+      fireEvent.click(screen.getByTestId("apply-for-me-button"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("apply-for-me-toast")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("apply-for-me-toast")).toHaveTextContent(/coming soon/i);
+
+      // No navigation triggered by the click.
+      expect(window.location.pathname).toBe(pathBeforeClick);
+      // The row's own status is untouched -- still "Backlog", same button
+      // still rendered (this is a dormant no-op, not a real action).
+      expect(screen.getByText("Backlog")).toBeInTheDocument();
+      expect(screen.getByTestId("apply-for-me-button")).toBeInTheDocument();
+      // No new fetch call was made as a result of the click itself -- flush
+      // any pending microtasks first so a stray async call would have had
+      // the chance to register.
+      await act(async () => {});
+      expect(fetchMock.mock.calls.length).toBe(callCountBeforeClick);
+    });
+
+    it("clicking while disabled does nothing -- the toast never appears (standard disabled-button behavior)", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "backlog" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      mockFetchWithConfigured(body, false);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("apply-for-me-button")).toBeDisabled();
+      });
+
+      fireEvent.click(screen.getByTestId("apply-for-me-button"));
+      await act(async () => {});
+      expect(screen.queryByTestId("apply-for-me-toast")).not.toBeInTheDocument();
+    });
+
+    it("shows on backlog/needs_action rows only, mirroring where 'Not interested' already shows (not on an applied row)", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Backlog Co", role: "A", currentStatus: "backlog" }),
+          makeApplication({ id: "2", company: "Applied Co", role: "B", currentStatus: "applied" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+      mockFetchWithConfigured(body, true);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+
+      const rows = screen.getAllByTestId("application-row");
+      const rowByCompany = (company: string) =>
+        rows.find((row) => row.textContent?.includes(company));
+
+      expect(
+        within(rowByCompany("Backlog Co") as HTMLElement).queryByTestId("apply-for-me-button"),
+      ).toBeInTheDocument();
+      expect(
+        within(rowByCompany("Applied Co") as HTMLElement).queryByTestId("apply-for-me-button"),
+      ).not.toBeInTheDocument();
+    });
+  });
+
   describe("not_interested exclusion from the funnel and summary grid (ticket f1c6cc0)", () => {
     it("excludes not_interested from StatusFunnel even with a nonzero count", async () => {
       const body: ListApplicationsResponse = {
