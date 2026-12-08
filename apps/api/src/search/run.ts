@@ -203,8 +203,16 @@ interface FetchOutcome {
  * reports any cut-short fetch -- as that source's own `error` (a
  * SearchAbortedError/partialFailure description from an adapter that
  * returned partial results when told to stop, or nothing different at all
- * from an adapter that does not look at the signal and is simply abandoned
- * once ITS OWN timeout, unaffected by the abort, elapses). No new
+ * from an adapter that does not look at the signal at all). CORRECTION
+ * (ticket 79ac115): that last case used to mean "abandoned once ITS OWN
+ * timeout, unaffected by the abort, elapses" -- true when this paragraph
+ * was written, but no longer: a non-cooperating adapter (Ashby, Greenhouse,
+ * Lever, Recruitee, Workable) is now abandoned within one grace period of
+ * the sibling's abort via fetchFromSource's own `runAborted` race arm, not
+ * necessarily waiting out its full per-source timeout. The reporting
+ * decision this paragraph describes is unaffected either way: a cut-short
+ * fetch, however it was cut short, is still just that source's own `error`,
+ * with no new category. No new
  * "cancelled-due-to-run-abort" field was added, for two reasons: (1) the
  * run row this closes with already carries the real, authoritative reason
  * the WHOLE run failed in its own top-level `error` (e.g.
@@ -474,13 +482,74 @@ export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise
  * already honors SearchOptions.signal (USAJOBS, SmartRecruiters, Rippling)
  * reacts to EITHER this source's own timeout or a sibling's run-level
  * failure the same way, with no adapter-side change needed. If `runSignal`
- * fires well before this source's own timeout would have, the race below
- * resolves via `settled` (the adapter returning early, with or without a
- * partialFailure) rather than via the `after(timeoutMs - grace)` timer, so
- * this returns well short of `timeoutMs` -- that promptness is the whole
- * point of this ticket. An adapter that does NOT look at the signal is
+ * fires well before this source's own timeout would have, this returns
+ * well short of `timeoutMs` for a COOPERATING adapter.
+ *
+ * CORRECTION (ticket 79ac115, opus review of 77d1205, re-corrected after a
+ * second opus review of this ticket's own first attempt): the previous
+ * version of this paragraph said the race below "resolves via `settled`"
+ * for a cooperating adapter reacting to a sibling's abort. That stopped
+ * being accurate the moment the three-way race (below) added `runAborted`
+ * as a race arm settled directly off `runSignal`: a plain synchronous event
+ * listener always wins a race against `settled` (which needs the adapter's
+ * own promise chain to unwind through at least one more microtask), even
+ * when the adapter is about to resolve on that very same tick. So for a
+ * cooperating adapter too, the FIRST race now resolves via `runAborted`,
+ * not `settled` -- it is `settled` that this function then races a SECOND
+ * time, against `after(grace)`, to give that adapter's own promise a
+ * chance to catch up within the grace window. Whether it does determines
+ * which message gets reported (see the `runAbortedEarly` branch below): a
+ * cooperating adapter that settles within that window gets to speak for
+ * itself (its own result, or its own partialFailure message) rather than
+ * being overwritten by the generic sibling-abort message, which is
+ * reserved for a source that never responds within the grace window at
+ * all. That paragraph's last sentence used to end "An adapter that does NOT
+ * look at the signal is
  * unaffected either way, exactly as before: it is abandoned at its own
- * timeout, same as if no sibling had failed.
+ * timeout, same as if no sibling had failed." That was true when written,
+ * but 77d1205's own ticket text had WRONGLY assumed every adapter already
+ * read `SearchOptions.signal` (f62d62a actually only wired USAJOBS,
+ * SmartRecruiters and Rippling -- see f62d62a/e0a549a). Ashby, Greenhouse,
+ * Lever, Recruitee and Workable's `search(criteria)` methods don't even
+ * HAVE a second parameter, so for those five a sibling's run-level abort
+ * did nothing at all: this function kept waiting on `after(timeoutMs -
+ * grace)`, the full per-source budget, exactly as if no sibling had failed.
+ *
+ * `runAborted` below closes that gap WITHOUT touching any adapter: it's a
+ * third arm in the race, settled directly off `runSignal` (not the
+ * adapter's own promise), so this function stops WAITING on a
+ * non-cooperating adapter's call the instant a sibling fails, reusing the
+ * exact same grace-then-abandon mechanism `after(timeoutMs - grace)`
+ * already uses at its own timeout (see the two-stage race in the body
+ * below) -- the same mechanism the ticket's own reviewer suggested as the
+ * cheaper alternative to threading AbortSignal.any through five separate
+ * adapter files.
+ *
+ * APPROACH CHOSEN: engine-level ("stop waiting"), not adapter-level
+ * ("thread the signal through all five"). Adapter-level cancellation would
+ * also cancel the five adapters' underlying HTTP requests at the network
+ * level, which this approach does NOT do -- a non-cooperating adapter's
+ * `fetch` call, if one is in flight, keeps running in the background after
+ * this function has already returned, wasting that one connection until it
+ * resolves or its own request-level timeout fires inside the adapter. That
+ * is a real, deliberately accepted cost, not an oversight: it is a wasted
+ * socket, never a wasted USER-FACING WAIT, because `abandoned` (below)
+ * already guarantees nothing that stray request eventually returns is ever
+ * merged into this run, and `work.catch(() => {})` already swallows its
+ * eventual settlement so it can never surface as an unhandled rejection --
+ * exactly the same two guarantees this function already relies on for an
+ * adapter abandoned at its OWN timeout, which has the identical
+ * keep-running-in-the-background property today and always has. Weighed
+ * against that one-line cost: adapter-level cancellation would have meant
+ * five separate, repetitive edits (one per adapter file, each already
+ * hundreds of lines) to the exact same `AbortSignal.any([...])`-at-every-
+ * request pattern f62d62a established, five times the surface for a
+ * mistake, and five times the adversarial-review burden, to fix a problem
+ * that is entirely about the ENGINE's own wait loop, not about any
+ * adapter's request logic. Given the choice the ticket asks for, this is
+ * the lower-risk one: one function changed, no adapter touched, the exact
+ * mechanism already proven correct (and already reviewed) for the
+ * own-timeout case reused verbatim for the run-level case.
  */
 async function fetchFromSource(
   source: JobSource,
@@ -520,10 +589,52 @@ async function fetchFromSource(
     () => "failed" as const,
   );
 
+  // ticket 79ac115: a third race arm, settled directly off `runSignal`
+  // itself (never off the adapter's own promise), so this stops WAITING
+  // the instant a SIBLING source's pipeline hits a run-level error --
+  // regardless of whether THIS source's adapter reads `SearchOptions.signal`
+  // at all. See fetchFromSource's own doc comment above for why this,
+  // and not threading the signal through Ashby/Greenhouse/Lever/
+  // Recruitee/Workable individually, was chosen.
+  //
+  // A plain event listener, not a timer: it settles on the same tick
+  // `runSignal` fires (or synchronously-already, via the `.aborted` check
+  // below, for a sibling that failed before this source's own call even
+  // started racing) -- never later than that, so it can only ever make
+  // this function return SOONER than it otherwise would, never later.
+  // Removed in the `finally` below once this function is done with it,
+  // since `runSignal` outlives any single source's own fetchFromSource
+  // call (it's shared across the whole run) and must not accumulate one
+  // leaked listener per source call.
+  let onRunAbort: (() => void) | undefined;
+  const runAborted = new Promise<"run-aborted">((resolve) => {
+    if (runSignal.aborted) {
+      resolve("run-aborted");
+      return;
+    }
+    onRunAbort = () => resolve("run-aborted");
+    runSignal.addEventListener("abort", onRunAbort, { once: true });
+  });
+
   try {
-    let outcome = await Promise.race([settled, after(timeoutMs - grace)]);
+    let outcome = await Promise.race([settled, after(timeoutMs - grace), runAborted]);
     let timedOut = false;
-    if (outcome === "timeout") {
+    // ticket 79ac115: true for EITHER reason this function might stop
+    // waiting early -- its own timeout, or a sibling's run-level abort.
+    // Both reuse the identical grace-then-abandon shape below; only the
+    // reported `error` (further down) distinguishes which one it was.
+    let runAbortedEarly = false;
+    if (outcome === "run-aborted") {
+      runAbortedEarly = true;
+      // Also tells a COOPERATING adapter's own per-request controller to
+      // give up (redundant with `signal` already including `runSignal`
+      // via AbortSignal.any, but harmless) -- a non-cooperating adapter
+      // simply never looks at this, which is exactly the case this fix
+      // exists for; see the doc comment above on what that costs (a
+      // wasted background request, never a wasted wait).
+      controller.abort(new Error("a sibling source's pipeline hit a run-level error"));
+      outcome = await Promise.race([settled, after(grace)]);
+    } else if (outcome === "timeout") {
       timedOut = true;
       controller.abort(new Error(`source time budget of ${timeoutMs}ms is nearly spent`));
       outcome = await Promise.race([settled, after(grace)]);
@@ -531,6 +642,33 @@ async function fetchFromSource(
     abandoned = true;
     const jobs = [...collected.values()];
 
+    if (runAbortedEarly) {
+      if (outcome !== "done") {
+        // Genuinely never responded within the grace window -- the only
+        // case the generic message is for. A cooperating adapter that DID
+        // respond (below) gets to speak for itself instead.
+        return {
+          jobs: [],
+          error: "stopped early: a sibling source's pipeline hit a run-level error",
+        };
+      }
+      // Settled inside the grace window after all -- e.g. a cooperating
+      // adapter (USAJOBS/SmartRecruiters/Rippling) that reacted to the
+      // same signal. `runAborted` (a synchronous event listener) always
+      // wins the first race against `settled` (which needs the adapter's
+      // own promise chain to unwind), even for a cooperating adapter that
+      // is about to resolve on the very same tick -- so landing here is
+      // the common case for a cooperating adapter, not a rare one. Defer
+      // to whatever the adapter itself already reports, exactly as if this
+      // ticket's `runAborted` race arm had never preempted `settled`:
+      // a clean success when there's no partialFailure, or the adapter's
+      // OWN partialFailure message otherwise (same as the plain fallthrough
+      // further below uses) -- per 77d1205's own reporting decision, which
+      // this run-abort arm must not contradict by overwriting a cooperating
+      // adapter's specific message with the generic sibling-abort one.
+      if (partialFailure === undefined || partialFailure === null) return { jobs, error: null };
+      return { jobs, error: truncate(describeError(partialFailure)) };
+    }
     if (timedOut) {
       if (outcome !== "done") return { jobs: [], error: `timed out after ${timeoutMs}ms` };
       // Returned a COMPLETE result inside the grace window, i.e. within
@@ -555,6 +693,13 @@ async function fetchFromSource(
     return { jobs, error: null };
   } finally {
     for (const timer of timers) clearTimeout(timer);
+    // ticket 79ac115: `runSignal` is shared across every source's pipeline
+    // for the whole run (see runAbortController in runJobSearch above),
+    // not scoped to this one call -- an attached-but-never-fired listener
+    // left behind here would accumulate one per source call for the rest
+    // of the run's lifetime. `{ once: true }` already detaches it once
+    // fired; this detaches it in the (far more common) case it never does.
+    if (onRunAbort !== undefined) runSignal.removeEventListener("abort", onRunAbort);
   }
 }
 
