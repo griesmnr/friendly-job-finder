@@ -753,6 +753,73 @@ describe("nearbyCityExpansionWarnings -- the caller-facing, never-silent half", 
     warn.mockRestore();
   });
 
+  it("PARTIAL FAILURE, UNRECOGNIZED TEXT (ticket 9cdd004 review round 2): a multi-city phrase with one real city and one unrecognized/typo'd segment still warns about the unrecognized one -- the original 'Olympia' bug, in multi-city form", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    // "Olympai" is a typo -- not in the dataset under any spelling, unlike
+    // "Boston"/"Juneau" above, which ARE known names, just ambiguous. The
+    // old per-segment fix only caught known-but-ambiguous/wrong-region
+    // names; a totally unrecognized segment still vanished the moment
+    // "Seattle" resolved, because the main token scan just steps past an
+    // unmatched word without recording anything.
+    const matchers = compileNearbyCityMatchers("Seattle; Olympai");
+    // Seattle half still expands normally.
+    expect(matchers.length).toBeGreaterThan(0);
+    expect(matchers.some((m) => m("Bellevue, WA"))).toBe(true);
+    // The typo half must still surface a warning, not silence.
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toContain("Olympai");
+    warn.mockRestore();
+
+    const warnings = nearbyCityExpansionWarnings("Seattle; Olympai");
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("Olympai");
+  });
+
+  it("standalone, a typo still warns exactly as before (regression guard for the fix above)", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(compileNearbyCityMatchers("Olympai")).toEqual([]);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toContain("Olympai");
+    warn.mockRestore();
+    expect(nearbyCityExpansionWarnings("Olympai")).toHaveLength(1);
+  });
+
+  it("an unrecognized segment joined by 'or'/'and', not just ';', still warns", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(nearbyCityExpansionWarnings("Seattle or Notacity").join(" ")).toContain("Notacity");
+    expect(nearbyCityExpansionWarnings("Seattle and Notacity").join(" ")).toContain("Notacity");
+    expect(nearbyCityExpansionWarnings("Seattle / Notacity").join(" ")).toContain("Notacity");
+    warn.mockRestore();
+  });
+
+  it("a comma that attaches a real region is NOT treated as a segment boundary -- no new false warning for 'City, ST'", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    for (const phrase of ["Boston, MA", "Pasadena, TX", "Seattle, WA", "Vancouver, BC"]) {
+      nearbyCityExpansionWarnings(phrase);
+    }
+    // Each of these already has its own expected warning behavior pinned
+    // elsewhere in this file (clean for the first three, wrong-region for
+    // the last) -- this test only pins that the segmenter's comma handling
+    // doesn't ADD a spurious extra warning calling "MA"/"TX"/"WA"/"BC"
+    // themselves unrecognized text.
+    expect(nearbyCityExpansionWarnings("Boston, MA")).toEqual([]);
+    expect(nearbyCityExpansionWarnings("Pasadena, TX")).toEqual([]);
+    expect(nearbyCityExpansionWarnings("Seattle, WA")).toEqual([]);
+    expect(nearbyCityExpansionWarnings("Vancouver, BC")).toHaveLength(1);
+    warn.mockRestore();
+  });
+
+  it("a comma used as a genuine list separator between two bare city names still splits (no region follows it)", () => {
+    // "Seattle, Portland": the field after the comma is "Portland", not a
+    // region name, so this comma is a list separator -- both halves are
+    // real, known cities (Portland just happens to be ambiguous
+    // nationwide), so this must warn about Portland's ambiguity, not
+    // "Portland" being unrecognized text.
+    const warnings = nearbyCityExpansionWarnings("Seattle, Portland");
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("portland");
+  });
+
   it("never throws, on any input shape", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     for (const phrase of [
