@@ -1353,7 +1353,7 @@ export default function DashboardPage() {
                   data-testid="application-preferences-link"
                   className="whitespace-nowrap text-sm font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
                 >
-                  Application preferences
+                  ApplyBot preferences
                 </Link>
               </div>
               {/*
@@ -1601,9 +1601,10 @@ export default function DashboardPage() {
  * border-l-transparent -- this build has no color to use for a status it
  * doesn't know about.
  */
-function ApplicationRow({
+export function ApplicationRow({
   application,
   applicationPreferencesConfigured,
+  isApplyBotBusy = false,
   onMarkedNotInterested,
   onStatusConflict,
 }: {
@@ -1618,6 +1619,14 @@ function ApplicationRow({
    * GET /application-preferences call per page load, not one per row.
    */
   applicationPreferencesConfigured: boolean;
+  /**
+   * Ticket 143a3ec: drives ONLY the apply button's label -- "Apply with
+   * ApplyBot" when false, "Add to ApplyBot queue" when true. Defaults to
+   * false. Nothing real feeds this yet: the per-user ApplyBot queue state
+   * doesn't exist until a later ticket in epic 7dfa30b, which should wire
+   * its value in at the one call site where ApplicationRow is rendered.
+   */
+  isApplyBotBusy?: boolean;
   onMarkedNotInterested: (applicationId: string, event: ApplicationStatusEventResponse) => void;
   /** Called on a 409 (ineligible_status) response -- see its definition in DashboardPage for why. */
   onStatusConflict: () => Promise<void>;
@@ -1799,7 +1808,7 @@ function ApplicationRow({
           ) : null}
           {showApplyForMeToast ? (
             <span className="text-xs text-muted-foreground" data-testid="apply-for-me-toast">
-              Apply-bot isn't built yet -- coming soon
+              ApplyBot isn't built yet -- coming soon
             </span>
           ) : null}
           {showApplyManually ? (
@@ -1831,7 +1840,7 @@ function ApplicationRow({
               onClick={handleApplyForMe}
               disabled={!applicationPreferencesConfigured}
             >
-              Apply for me
+              {isApplyBotBusy ? "Add to ApplyBot queue" : "Apply with ApplyBot"}
             </Button>
           ) : null}
           {isDismissible ? (
@@ -1948,7 +1957,7 @@ function ApplicationPreferencesNudge({ onDismiss }: { onDismiss: () => void }) {
     <Card data-testid="application-preferences-nudge" className="mb-4">
       <CardContent className="flex flex-col items-start justify-between gap-3 py-4 sm:flex-row sm:items-center">
         <CardDescription className="text-base text-foreground">
-          Want me to apply for you? Configure your application preferences.
+          Want me to apply for you? Configure your ApplyBot preferences.
         </CardDescription>
         <div className="flex shrink-0 items-center gap-2">
           <Button
@@ -1962,7 +1971,7 @@ function ApplicationPreferencesNudge({ onDismiss }: { onDismiss: () => void }) {
           </Button>
           <Button asChild size="sm" variant="outline">
             <Link to="/application-preferences" data-testid="application-preferences-nudge-cta">
-              Application preferences
+              ApplyBot preferences
             </Link>
           </Button>
         </div>

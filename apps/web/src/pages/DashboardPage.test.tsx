@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { STATUS_ROW_ACCENT_CLASS } from "@/components/dashboard/statusVisuals";
 import { FIRST_SEARCH_PREFS_SAVE_FLAG } from "@/pages/PreferencesPage";
-import DashboardPage, { SEARCH_STATUS_POLL_DELAYS_MS } from "./DashboardPage.tsx";
+import DashboardPage, { ApplicationRow, SEARCH_STATUS_POLL_DELAYS_MS } from "./DashboardPage.tsx";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -1196,7 +1196,7 @@ describe("DashboardPage", () => {
         "/application-preferences",
       );
       expect(screen.getByTestId("application-preferences-link")).toHaveTextContent(
-        /^Application preferences$/,
+        /^ApplyBot preferences$/,
       );
 
       // The Gmail connect/disconnect control itself (ticket 3f76583)
@@ -1323,7 +1323,7 @@ describe("DashboardPage", () => {
         expect(screen.getByTestId("application-preferences-nudge")).toBeInTheDocument();
       });
       expect(
-        screen.getByText("Want me to apply for you? Configure your application preferences."),
+        screen.getByText("Want me to apply for you? Configure your ApplyBot preferences."),
       ).toBeInTheDocument();
     });
 
@@ -1469,7 +1469,7 @@ describe("DashboardPage", () => {
     });
 
     describe("'No thanks' dismissal (ticket df4a5db)", () => {
-      it("reads 'Application preferences', matching the header link's exact wording", async () => {
+      it("reads 'ApplyBot preferences', matching the header link's exact wording", async () => {
         const body: ListApplicationsResponse = {
           applications: [makeApplication({})],
           pagination: { limit: 20, offset: 0, total: 1 },
@@ -1482,7 +1482,7 @@ describe("DashboardPage", () => {
           expect(screen.getByTestId("application-preferences-nudge")).toBeInTheDocument();
         });
         expect(screen.getByTestId("application-preferences-nudge-cta")).toHaveTextContent(
-          "Application preferences",
+          "ApplyBot preferences",
         );
       });
 
@@ -2847,7 +2847,7 @@ describe("DashboardPage", () => {
     });
   });
 
-  describe("'Apply for me' button (ticket ae8519d)", () => {
+  describe("'Apply with ApplyBot' button (ticket ae8519d, relabelled 143a3ec)", () => {
     // Same reasoning/shape as the application-preferences-nudge describe's
     // own helper above: GET /application-preferences's `configured` flag
     // is exactly the signal this button's enabled/disabled state depends
@@ -2900,6 +2900,56 @@ describe("DashboardPage", () => {
       await waitFor(() => {
         expect(screen.getByTestId("apply-for-me-button")).not.toBeDisabled();
       });
+    });
+
+    it("labels the button 'Apply with ApplyBot' by default, and not the old 'Apply for me'", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "backlog" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      mockFetchWithConfigured(body, true);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("apply-for-me-button")).toHaveTextContent(
+          /^Apply with ApplyBot$/,
+        );
+      });
+      expect(screen.queryByText("Apply for me")).not.toBeInTheDocument();
+    });
+
+    it("switches the same button's label to 'Add to ApplyBot queue' when isApplyBotBusy is true, and defaults to not-busy", async () => {
+      const application = makeApplication({
+        id: "1",
+        company: "Acme",
+        role: "Engineer",
+        currentStatus: "backlog",
+      });
+      const { rerender } = render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      expect(screen.getByTestId("apply-for-me-button")).toHaveTextContent(/^Apply with ApplyBot$/);
+
+      rerender(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          isApplyBotBusy={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      expect(screen.getByTestId("apply-for-me-button")).toHaveTextContent(
+        /^Add to ApplyBot queue$/,
+      );
     });
 
     it("clicking while enabled shows a 'coming soon' message, without calling any API, navigating, or changing the application's status", async () => {
