@@ -1467,7 +1467,7 @@ function ApplicationRow({
               rel="noopener noreferrer"
               data-testid="apply-manually-button"
             >
-              Apply manually
+              Open job page
             </a>
           </Button>
         ) : null}
