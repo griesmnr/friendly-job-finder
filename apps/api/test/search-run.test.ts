@@ -1363,6 +1363,79 @@ describe("runJobSearch", () => {
     expect(elapsed).toBeLessThan(2_000);
   }, 10_000);
 
+  it("ticket dec34d8: a run-level failure that is NOT user-gone (the generic rethrow branch: a driver error with no SQLSTATE) also aborts a concurrently-running sibling's signal", async () => {
+    const user = await userWithPreferences({ dataSources: ["greenhouse", "usajobs"] });
+
+    // Same driver-level trigger shape as the "driver-level failure" test
+    // above: node-postgres calls toPostgres() while building the query, so
+    // this throws a plain Error with no `code` at all (a pool-checkout
+    // timeout looks the same). That makes it neither a user-gone error
+    // (isUserGoneError: needs 23503) nor a posting-data error
+    // (isPostingDataError: needs a 22/23/54 SQLSTATE), so it can only reach
+    // the GENERIC `throw err` branch in runOneSource -- the branch whose
+    // abort call this test exists to pin down.
+    const poolCheckoutTimeout = {
+      toPostgres() {
+        throw new Error("connection pool checkout timed out");
+      },
+    };
+    const greenhouse = staticSource("greenhouse", [
+      posting("greenhouse", {
+        title: "Software Engineer",
+        company: poolCheckoutTimeout as unknown as string,
+      }),
+    ]);
+
+    // Same gate as the user-gone abort test above: usajobs's search() has no
+    // timer, so it only settles when its own signal fires. If greenhouse's
+    // generic failure does not reach usajobs's signal, this hangs until
+    // usajobs's own (deliberately long) budget and `elapsed` lands near
+    // BUDGET_MS instead of near-instant.
+    let sawSignal: AbortSignal | undefined;
+    const usajobs: JobSource = {
+      dataSource: "usajobs",
+      search: (_criteria, options) =>
+        new Promise((resolve) => {
+          sawSignal = options?.signal;
+          options?.signal?.addEventListener("abort", () =>
+            resolve({
+              jobs: [],
+              skipped: [],
+              skipRate: 0,
+              partialFailure: new Error("aborted by a sibling source's run-level error"),
+            }),
+          );
+        }),
+    };
+
+    const BUDGET_MS = 20_000;
+    const started = Date.now();
+    const failure = await runJobSearch(user.id, {
+      sources: { greenhouse, usajobs },
+      sourceTimeoutMs: BUDGET_MS,
+    }).catch((e) => e);
+    const elapsed = Date.now() - started;
+
+    // Confirm it really is the generic path and not the user-gone one: the
+    // original error is rethrown as-is, not wrapped as SearchRunUserGoneError,
+    // and the user still exists.
+    expect(failure).toBeInstanceOf(Error);
+    expect(failure).not.toBeInstanceOf(SearchRunUserGoneError);
+    expect((failure as Error).message).toBe("connection pool checkout timed out");
+    const userRows = await pool.query("SELECT 1 FROM users WHERE id = $1", [user.id]);
+    expect(userRows.rows).toHaveLength(1);
+
+    const runs = await pool.query<{ id: string }>("SELECT id FROM search_runs WHERE user_id = $1", [
+      user.id,
+    ]);
+    const run = await findSearchRun(runs.rows[0].id);
+    expect(run?.error).toBe("run failed: connection pool checkout timed out");
+
+    expect(sawSignal).toBeInstanceOf(AbortSignal);
+    expect(sawSignal?.aborted).toBe(true);
+    expect(elapsed).toBeLessThan(2_000);
+  }, 10_000);
+
   it("ticket 77d1205: a per-posting data error does NOT trigger cross-source abort -- a concurrently-running sibling's signal is untouched", async () => {
     const user = await userWithPreferences({ dataSources: ["greenhouse", "usajobs"] });
 

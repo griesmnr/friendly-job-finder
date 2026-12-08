@@ -172,11 +172,14 @@ interface FetchOutcome {
  * where the per-source pipelines are set up below, and fetchFromSource's
  * own doc comment. A sibling source whose adapter already honors
  * SearchOptions.signal stops fetching at once instead of running on to its
- * own timeout budget, since by the time any pipeline throws a run-level
- * error, every other source's own eventual insert attempt would fail the
- * exact same way (the FK violation that detects a deleted user, or
- * whatever took the database down) -- there is nothing left for a slower
- * sibling to usefully finish fetching for. This changes WHEN a sibling's
+ * own timeout budget. For the user-deleted case this is well-founded: the
+ * user row is gone, so every sibling's next insert fails the same FK
+ * violation, and there is nothing left for it to usefully fetch. For any
+ * OTHER run-level error the abort is only an optimization that stops wasted
+ * fetch time sooner: nothing guarantees a sibling's own insert would fail
+ * the same way (a one-off error on one source need not repeat for another),
+ * and the abort never stops a sibling from writing postings it has already
+ * fetched. This changes WHEN a sibling's
  * fetch stops, never WHAT is credited to it: a sibling that had already
  * finished fetching (or finishes fast enough to race ahead of the abort)
  * keeps its own results and writes exactly as before -- e.g. the
@@ -321,10 +324,13 @@ export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise
             }
             if (!isPostingDataError(err)) {
               // Also run-level (e.g. the database connection itself is
-              // gone, or a bug in our own SQL) -- same reasoning as above:
-              // every other source's own eventual insert would fail the
-              // same way, so cut them off now instead of at their own
-              // timeout.
+              // gone, or a bug in our own SQL). Unlike the user-gone case
+              // above, nothing guarantees that a sibling's own insert would
+              // fail with this same error, so this abort is an optimization
+              // only: it stops siblings still FETCHING early, saving their
+              // wasted adapter time, and the run is failed and rethrown
+              // either way. It does not stop a sibling's pipeline from
+              // writing postings it has already fetched.
               runAbortController.abort(
                 new Error(
                   `search run ${run.id}: a sibling source's pipeline hit a run-level error`,
