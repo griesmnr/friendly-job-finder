@@ -12,6 +12,7 @@ import {
   getApplicationStatusHistory,
   getCurrentApplicationStatus,
   linkResumeToUser,
+  listApplicationsForUser,
 } from "../src/db/queries.js";
 import { truncateTestTables } from "./helpers/test-db-guard.js";
 
@@ -851,5 +852,80 @@ describe("POST /applications/:id/not-interested", () => {
     });
 
     expect(response.statusCode).toBe(403);
+  });
+});
+
+describe("schema drift guards (ticket 9758507, following f33049c's job_url finding)", () => {
+  // f33049c's review found that listApplicationsForUser's hand-written
+  // SELECT never listed job_url, even though ApplicationRow declared it
+  // and mapApplicationRow read it -- so every application's jobUrl came
+  // back `undefined` forever, and nothing noticed because
+  // `pool.query<ApplicationRow>()`'s generic is just a cast; pg never
+  // checks it against the real SQL. ticket 9758507 fixed the column list
+  // itself to come from one shared constant (APPLICATION_COLUMNS /
+  // APPLICATION_SELECT in src/db/queries.ts, `satisfies`-checked against
+  // ApplicationRow) so that direction can no longer compile silently.
+  // These two tests are the runtime backstop for what the compiler can't
+  // see: whether the actual, live database agrees.
+  //
+  // IMPORTANT: if a field is ever added to (or removed from)
+  // ApplicationRow/Application, update BOTH of these tests' expected
+  // column lists and the fixture below -- that is the maintenance cost of
+  // a hand-maintained guard, traded deliberately for not needing a bigger
+  // framework for one seven-column table.
+
+  it("keeps the applications table's real columns in sync with what the application queries assume", async () => {
+    const result = await pool.query<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns WHERE table_name = 'applications'`,
+    );
+    const actualColumns = result.rows.map((row) => row.column_name).sort();
+
+    // Mirrors APPLICATION_COLUMNS in src/db/queries.ts -- not imported
+    // from there on purpose: importing it would make this test tautological
+    // (it would always match itself) and catch nothing if the SHARED
+    // constant itself silently fell out of sync with the real schema (e.g.
+    // a migration renames or drops a column but nobody touches
+    // queries.ts). This independent, hand-written list is the actual check.
+    const expectedColumns = [
+      "id",
+      "user_id",
+      "company",
+      "role",
+      "notes",
+      "job_url",
+      "created_at",
+    ].sort();
+
+    expect(actualColumns).toEqual(expectedColumns);
+  });
+
+  it("returns every ApplicationRow field with its real value through listApplicationsForUser -- not a silently-undefined one (mutation-tested: this fails if job_url, or any other column, is dropped from the generated SELECT)", async () => {
+    const user = await createUser("drift-guard@example.com");
+    const created = await createApplication({
+      userId: user.id,
+      company: "Drift Guard Co",
+      role: "Staff Engineer",
+      notes: "some notes",
+      // A real, non-null, non-default value for every nullable field, so a
+      // query that silently drops a column reads back `undefined` --
+      // which fails a `toBe(...)` assertion against a concrete expected
+      // value, unlike a bare `toBeDefined()` which `undefined` would also
+      // dodge for the wrong reason (it would fail, which is fine), but
+      // unlike a loose check this also proves the RIGHT value made the
+      // round trip, not merely *a* value.
+      jobUrl: "https://example.com/drift-guard-job",
+    });
+
+    const page = await listApplicationsForUser(user.id, { limit: 10, offset: 0 });
+
+    expect(page.applications).toHaveLength(1);
+    const application = page.applications[0];
+    expect(application.id).toBe(created.id);
+    expect(application.userId).toBe(user.id);
+    expect(application.company).toBe("Drift Guard Co");
+    expect(application.role).toBe("Staff Engineer");
+    expect(application.notes).toBe("some notes");
+    expect(application.jobUrl).toBe("https://example.com/drift-guard-job");
+    expect(application.createdAt).toBeInstanceOf(Date);
   });
 });

@@ -42,6 +42,46 @@ interface ApplicationRow {
   created_at: Date;
 }
 
+/**
+ * Every ApplicationRow field, mapped to itself. Looks redundant (the row
+ * type IS already snake_case, matching column names 1:1) but it is the
+ * mechanism that matters: `as const satisfies Record<keyof ApplicationRow,
+ * string>` makes the compiler reject this object if it is missing a key
+ * ApplicationRow has, OR if it has a stray key ApplicationRow doesn't --
+ * the same guard APPLICATION_PREFERENCES_COLUMNS below uses for
+ * ApplicationPreferences. APPLICATION_SELECT, derived from this map, is
+ * spliced into every applications SELECT/RETURNING below instead of each
+ * writing out its own column list by hand.
+ *
+ * This is the direct fix for the bug found reviewing ticket f33049c:
+ * ApplicationRow declared job_url, mapApplicationRow read row.job_url, but
+ * listApplicationsForUser's hand-written SELECT never listed job_url --
+ * and nothing caught that, because `pool.query<ApplicationRow>()`'s
+ * generic is purely a cast; pg never checks it against the actual SQL
+ * text sent over the wire. A query missing a column someone later adds
+ * here would fail loudly instead -- `row.job_url` would be `undefined` at
+ * runtime regardless, but now there is only ONE place a maintainer can
+ * add a field to ApplicationRow without the compiler immediately
+ * complaining that this map is incomplete.
+ *
+ * This closes the "added to ApplicationRow, forgot the SELECT" direction
+ * at compile time. It does NOT by itself guarantee the live `applications`
+ * table actually has every one of these columns (a migration could still
+ * drift from this map) -- test/applications.test.ts's "schema drift
+ * guards" describe block covers that half, against a real database.
+ */
+const APPLICATION_COLUMNS = {
+  id: "id",
+  user_id: "user_id",
+  company: "company",
+  role: "role",
+  notes: "notes",
+  job_url: "job_url",
+  created_at: "created_at",
+} as const satisfies Record<keyof ApplicationRow, string>;
+
+const APPLICATION_SELECT = Object.values(APPLICATION_COLUMNS).join(", ");
+
 interface StatusEventRow {
   id: string;
   application_id: string;
@@ -483,7 +523,7 @@ export async function createApplication(input: CreateApplicationInput): Promise<
   const result = await getPool().query<ApplicationRow>(
     `INSERT INTO applications (user_id, company, role, notes, job_url)
      VALUES ($1, $2, $3, $4, $5)
-     RETURNING id, user_id, company, role, notes, job_url, created_at`,
+     RETURNING ${APPLICATION_SELECT}`,
     [input.userId, input.company, input.role, input.notes ?? null, input.jobUrl ?? null],
   );
   return mapApplicationRow(result.rows[0]);
@@ -504,7 +544,7 @@ export async function findApplicationByJobUrl(
   jobUrl: string,
 ): Promise<Application | null> {
   const result = await getPool().query<ApplicationRow>(
-    `SELECT id, user_id, company, role, notes, job_url, created_at
+    `SELECT ${APPLICATION_SELECT}
      FROM applications
      WHERE user_id = $1 AND job_url = $2
      LIMIT 1`,
@@ -558,7 +598,7 @@ export async function createApplicationFromSearch(
       `INSERT INTO applications (user_id, company, role, job_url)
        VALUES ($1, $2, $3, $4)
        ON CONFLICT (user_id, job_url) WHERE job_url IS NOT NULL DO NOTHING
-       RETURNING id, user_id, company, role, notes, job_url, created_at`,
+       RETURNING ${APPLICATION_SELECT}`,
       [input.userId, input.company, input.role, input.jobUrl],
     );
     if (inserted.rows.length === 0) {
@@ -617,7 +657,7 @@ export async function findApplicationsWithoutJobUrlByCompanyAndRole(
   role: string,
 ): Promise<Application[]> {
   const result = await getPool().query<ApplicationRow>(
-    `SELECT id, user_id, company, role, notes, job_url, created_at
+    `SELECT ${APPLICATION_SELECT}
      FROM applications
      WHERE user_id = $1
        AND job_url IS NULL
@@ -895,7 +935,7 @@ export async function listApplicationsForUser(
 ): Promise<ApplicationsPage> {
   const [rowsResult, countResult] = await Promise.all([
     getPool().query<ApplicationRow>(
-      `SELECT id, user_id, company, role, notes, job_url, created_at
+      `SELECT ${APPLICATION_SELECT}
        FROM applications
        WHERE user_id = $1
        ORDER BY created_at DESC, id DESC
