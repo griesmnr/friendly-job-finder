@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { DataSourceId } from "@friendly-job-finder/shared";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { closePool, getPool } from "../src/db/client.js";
 import {
   addStatusEvent,
@@ -13,6 +13,7 @@ import {
   toJsonbSafeText,
   upsertSearchPreferences,
 } from "../src/db/queries.js";
+import { type ScoreJobFn, type ScoredJobFields, UNSCORED } from "../src/matching/scoring.js";
 import {
   DEFAULT_SOURCE_TIMEOUT_MS,
   SearchRunUserGoneError,
@@ -1910,6 +1911,342 @@ class CountingSource implements JobSource {
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+interface ScoringRow {
+  match_score: number | null;
+  rationale: string | null;
+  level_fit: string | null;
+  level_fit_note: string | null;
+  strengths: unknown;
+  gaps: unknown;
+}
+
+async function scoringColumnsFor(applicationId: string): Promise<ScoringRow> {
+  const result = await pool.query<ScoringRow>(
+    `SELECT match_score, rationale, level_fit, level_fit_note, strengths, gaps
+     FROM applications WHERE id = $1`,
+    [applicationId],
+  );
+  return result.rows[0];
+}
+
+/**
+ * Checks strengths/gaps at the SQL level with `IS NULL`, not by comparing
+ * the JS-deserialized value (adversarial review finding, bde55f3): `pg`
+ * deserializes BOTH a true SQL NULL and a stored jsonb null value
+ * (`'null'::jsonb`, what `JSON.stringify(null)` used to produce before the
+ * fix) back to JS `null` on read, so a `scoringColumnsFor(...).strengths
+ * === null` assertion cannot tell the two apart -- exactly the gap that
+ * let saveJobScore write a jsonb null instead of a real SQL NULL
+ * undetected. This queries the raw column with `IS NULL` instead, which
+ * only a true SQL NULL satisfies.
+ */
+async function scoringJsonbColumnsAreSqlNull(
+  applicationId: string,
+): Promise<{ strengthsIsNull: boolean; gapsIsNull: boolean }> {
+  const result = await pool.query<{ strengths_is_null: boolean; gaps_is_null: boolean }>(
+    `SELECT strengths IS NULL AS strengths_is_null, gaps IS NULL AS gaps_is_null
+     FROM applications WHERE id = $1`,
+    [applicationId],
+  );
+  return {
+    strengthsIsNull: result.rows[0].strengths_is_null,
+    gapsIsNull: result.rows[0].gaps_is_null,
+  };
+}
+
+describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
+  it("a new application's scoring columns are all null (the default, no-op disabledScoreJob stub)", async () => {
+    const user = await userWithPreferences();
+    const greenhouse = staticSource("greenhouse", [
+      posting("greenhouse", {
+        title: "Software Engineer",
+        company: "Acme",
+        jobUrl: "https://gh.example/scoring-1",
+      }),
+    ]);
+
+    // No `scoreJob` in deps -- the default (disabledScoreJob) applies.
+    const outcome = await runJobSearch(user.id, { sources: { greenhouse } });
+    expect(outcome.newApplicationIds).toHaveLength(1);
+
+    expect(await scoringColumnsFor(outcome.newApplicationIds[0])).toEqual({
+      match_score: null,
+      rationale: null,
+      level_fit: null,
+      level_fit_note: null,
+      strengths: null,
+      gaps: null,
+    });
+  });
+
+  it("writes a TRUE SQL NULL for strengths/gaps when scored with UNSCORED (disabledScoreJob's own value), not a stored jsonb null (adversarial review finding, bde55f3)", async () => {
+    // `pg` deserializes BOTH a true SQL NULL and a stored jsonb null value
+    // (`'null'::jsonb`, what a naive `JSON.stringify(null)` produces) back
+    // to JS `null` on read -- so the previous test's
+    // `.toEqual({ strengths: null, ... })` assertion cannot, by itself,
+    // prove which one is actually on disk (that is exactly the gap that
+    // let this bug slip past review the first time). This test checks the
+    // raw column with `IS NULL` instead, which only a true SQL NULL
+    // satisfies.
+    //
+    // RACE-PROOFING: every scoring column already defaults to null the
+    // moment an application is inserted, so simply checking IS NULL right
+    // after creation would pass trivially whether or not saveJobScore had
+    // run at all -- it would not prove the write actually happened with
+    // the FIXED behavior, just that nothing had happened YET. A
+    // controllable `scoreJob` (never resolves until `releaseScore()` is
+    // called, same pattern as the "never waits on scoring" test below)
+    // makes the timing deterministic: a non-null SENTINEL is written
+    // first, while scoreJob's promise is provably still pending, and only
+    // AFTER that is confirmed does releaseScore() let dispatchScoring's
+    // own saveJobScore call overwrite it.
+    const user = await userWithPreferences();
+    const greenhouse = staticSource("greenhouse", [
+      posting("greenhouse", {
+        title: "Software Engineer",
+        company: "Acme",
+        jobUrl: "https://gh.example/scoring-sql-null",
+      }),
+    ]);
+
+    let releaseScore: (() => void) | undefined;
+    const scoreJob: ScoreJobFn = () =>
+      new Promise((resolve) => {
+        releaseScore = () => resolve(UNSCORED);
+      });
+
+    const outcome = await runJobSearch(user.id, { sources: { greenhouse }, scoreJob });
+    const applicationId = outcome.newApplicationIds[0];
+
+    // Sentinel, written while scoreJob is still provably unresolved --
+    // releaseScore has not been called yet, so dispatchScoring cannot have
+    // reached saveJobScore.
+    await pool.query(
+      `UPDATE applications SET strengths = '["sentinel"]'::jsonb, gaps = '["sentinel"]'::jsonb WHERE id = $1`,
+      [applicationId],
+    );
+    expect(await scoringJsonbColumnsAreSqlNull(applicationId)).toEqual({
+      strengthsIsNull: false,
+      gapsIsNull: false,
+    });
+
+    releaseScore?.();
+
+    // If saveJobScore regressed to storing a jsonb null instead of a true
+    // SQL NULL, strengthsIsNull/gapsIsNull would stay false forever (the
+    // sentinel is the only other writer of this row), and this would time
+    // out and fail -- not pass for the wrong reason.
+    await vi.waitFor(async () => {
+      expect(await scoringJsonbColumnsAreSqlNull(applicationId)).toEqual({
+        strengthsIsNull: true,
+        gapsIsNull: true,
+      });
+    });
+  });
+
+  it("dispatches a scoring task for every newly created application, using the NormalizedJob already in memory -- not re-fetched", async () => {
+    const user = await userWithPreferences({ titleInclude: ["Engineer"] });
+    const greenhouse = staticSource("greenhouse", [
+      posting("greenhouse", {
+        title: "Backend Engineer",
+        company: "Acme",
+        description: "Build APIs.",
+        jobUrl: "https://gh.example/scoring-2a",
+      }),
+      posting("greenhouse", {
+        title: "Frontend Engineer",
+        company: "Acme",
+        description: "Build UIs.",
+        jobUrl: "https://gh.example/scoring-2b",
+      }),
+    ]);
+
+    const scoredJobs: NormalizedJob[] = [];
+    const scoreJob: ScoreJobFn = async (job) => {
+      scoredJobs.push(job);
+      return UNSCORED;
+    };
+
+    const outcome = await runJobSearch(user.id, { sources: { greenhouse }, scoreJob });
+    expect(outcome.newApplicationIds).toHaveLength(2);
+
+    // Dispatched for every new application -- fire-and-forget, so give its
+    // microtasks a turn before counting.
+    await vi.waitFor(() => expect(scoredJobs).toHaveLength(2));
+    expect(scoredJobs.map((job) => job.title).sort()).toEqual([
+      "Backend Engineer",
+      "Frontend Engineer",
+    ]);
+    // The exact in-memory NormalizedJob, not a re-fetched/re-derived one:
+    // description survives, which nothing re-fetched from the database
+    // could reproduce (applications has no description column at all).
+    expect(scoredJobs.map((job) => job.description).sort()).toEqual(["Build APIs.", "Build UIs."]);
+  });
+
+  it("persists whatever scoreJob resolves with, once its detached task settles", async () => {
+    const user = await userWithPreferences({ titleInclude: ["Engineer"] });
+    const greenhouse = staticSource("greenhouse", [
+      posting("greenhouse", {
+        title: "Staff Engineer",
+        company: "Acme",
+        jobUrl: "https://gh.example/scoring-3",
+      }),
+    ]);
+
+    const scored: ScoredJobFields = {
+      matchScore: 82,
+      rationale: "Strong backend overlap; leveling is a stretch.",
+      levelFit: "underqualified",
+      levelFitNote: "This posting is written for more years than the resume shows.",
+      strengths: ["Node.js", "Postgres"],
+      gaps: ["Kubernetes"],
+    };
+    const scoreJob: ScoreJobFn = async () => scored;
+
+    const outcome = await runJobSearch(user.id, { sources: { greenhouse }, scoreJob });
+    const applicationId = outcome.newApplicationIds[0];
+
+    await vi.waitFor(async () => {
+      expect(await scoringColumnsFor(applicationId)).toEqual({
+        match_score: 82,
+        rationale: "Strong backend overlap; leveling is a stretch.",
+        level_fit: "underqualified",
+        level_fit_note: "This posting is written for more years than the resume shows.",
+        strengths: ["Node.js", "Postgres"],
+        gaps: ["Kubernetes"],
+      });
+    });
+  });
+
+  it("a scoreJob that rejects leaves the application's scoring columns null, and never rejects/throws out of runJobSearch", async () => {
+    const user = await userWithPreferences({ titleInclude: ["Engineer"] });
+    const greenhouse = staticSource("greenhouse", [
+      posting("greenhouse", {
+        title: "Data Engineer",
+        company: "Acme",
+        jobUrl: "https://gh.example/scoring-4",
+      }),
+    ]);
+    const scoreJob: ScoreJobFn = async () => {
+      throw new Error("simulated scorer outage");
+    };
+
+    const outcome = await runJobSearch(user.id, { sources: { greenhouse }, scoreJob });
+    const applicationId = outcome.newApplicationIds[0];
+
+    // Give the detached, rejecting task a turn to settle (and to prove it
+    // does NOT surface as an unhandled rejection that would fail this
+    // test/process).
+    await sleep(20);
+    expect(await scoringColumnsFor(applicationId)).toEqual({
+      match_score: null,
+      rationale: null,
+      level_fit: null,
+      level_fit_note: null,
+      strengths: null,
+      gaps: null,
+    });
+  });
+
+  it("one application's scoreJob rejecting does not block or affect a sibling application's own scoring, in the same run (non-blocking review follow-up, bde55f3)", async () => {
+    const user = await userWithPreferences({ titleInclude: ["Engineer"] });
+    const greenhouse = staticSource("greenhouse", [
+      posting("greenhouse", {
+        title: "Failing Engineer",
+        company: "Acme",
+        jobUrl: "https://gh.example/scoring-sibling-fail",
+      }),
+      posting("greenhouse", {
+        title: "Succeeding Engineer",
+        company: "Acme",
+        jobUrl: "https://gh.example/scoring-sibling-ok",
+      }),
+    ]);
+
+    const succeeded: ScoredJobFields = {
+      matchScore: 91,
+      rationale: "Great overlap.",
+      levelFit: "well_matched",
+      levelFitNote: "",
+      strengths: ["TypeScript"],
+      gaps: [],
+    };
+    // Each application gets ITS OWN dispatchScoring call (src/search/
+    // run.ts) -- this scoreJob behaves differently per job, to prove one
+    // call's rejection cannot reach into the other's.
+    const scoreJob: ScoreJobFn = async (job) => {
+      if (job.title === "Failing Engineer") {
+        throw new Error("simulated scorer outage for this one posting");
+      }
+      return succeeded;
+    };
+
+    const outcome = await runJobSearch(user.id, { sources: { greenhouse }, scoreJob });
+    expect(outcome.newApplicationIds).toHaveLength(2);
+
+    const rows = await pool.query<{ id: string; role: string }>(
+      "SELECT id, role FROM applications WHERE id = ANY($1)",
+      [outcome.newApplicationIds],
+    );
+    const failingId = rows.rows.find((row) => row.role === "Failing Engineer")?.id;
+    const succeedingId = rows.rows.find((row) => row.role === "Succeeding Engineer")?.id;
+    expect(failingId).toBeDefined();
+    expect(succeedingId).toBeDefined();
+
+    // The succeeding sibling's score lands, completely unaffected by the
+    // other one's rejection...
+    await vi.waitFor(async () => {
+      expect(await scoringColumnsFor(succeedingId as string)).toEqual({
+        match_score: 91,
+        rationale: "Great overlap.",
+        level_fit: "well_matched",
+        level_fit_note: "",
+        strengths: ["TypeScript"],
+        gaps: [],
+      });
+    });
+    // ...and the failing one's own columns simply stay null, same as the
+    // single-application rejection case above -- not left in some
+    // different, partially-written state by virtue of a sibling existing.
+    expect(await scoringColumnsFor(failingId as string)).toEqual({
+      match_score: null,
+      rationale: null,
+      level_fit: null,
+      level_fit_note: null,
+      strengths: null,
+      gaps: null,
+    });
+  });
+
+  it("the search response never waits on scoring: runJobSearch resolves while scoreJob's promise is still pending", async () => {
+    const user = await userWithPreferences({ titleInclude: ["Engineer"] });
+    const greenhouse = staticSource("greenhouse", [
+      posting("greenhouse", {
+        title: "Platform Engineer",
+        company: "Acme",
+        jobUrl: "https://gh.example/scoring-5",
+      }),
+    ]);
+
+    let releaseScore: (() => void) | undefined;
+    const scoreJob: ScoreJobFn = () =>
+      new Promise((resolve) => {
+        releaseScore = () => resolve(UNSCORED);
+      });
+
+    // If runJobSearch (or anything it awaits) ever awaited scoreJob's
+    // result directly, this would hang until the test's own timeout --
+    // releaseScore is deliberately never called before this await.
+    const outcome = await runJobSearch(user.id, { sources: { greenhouse }, scoreJob });
+
+    expect(outcome.newApplicationIds).toHaveLength(1);
+    expect(releaseScore).toBeDefined();
+
+    // Clean up the still-pending promise so it cannot leak into another test.
+    releaseScore?.();
+  });
+});
 
 describe("runJobSearch -- one adapter call per source per run (ticket e0a549a)", () => {
   it("a user with 4 saved title phrases triggers exactly ONE search() call per selected source, carrying all 4 phrases", async () => {

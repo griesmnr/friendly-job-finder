@@ -4,6 +4,7 @@ import type {
   VoluntaryDisclosures,
 } from "@friendly-job-finder/shared";
 import { openSecret, sealSecret } from "../crypto/secrets.js";
+import type { ScoredJobFields } from "../matching/scoring.js";
 import { getPool } from "./client.js";
 import type {
   Application,
@@ -623,6 +624,64 @@ export async function createApplicationFromSearch(
   } finally {
     client.release();
   }
+}
+
+/**
+ * Stores one application's match-scoring result (ticket bde55f3, epic
+ * 9e55f38). Written by application id, from src/search/run.ts's
+ * dispatchScoring, once a ScoreJobFn call for that application resolves --
+ * never on the request path that created the application, only from the
+ * detached scoring task fired after.
+ *
+ * All six columns are written together, whatever ScoredJobFields holds --
+ * including every-field-null, which is exactly what today's
+ * disabledScoreJob stub (src/matching/scoring.ts) resolves with. Writing
+ * nulls back is a harmless no-op today (the columns already default to
+ * null), but keeping ONE unconditional write, rather than special-casing
+ * "all null, skip the UPDATE", is what lets a later real scorer
+ * (dc340aa) plug in here with no change to this function or its caller.
+ *
+ * strengths/gaps are passed as JSON strings and cast, same reason as
+ * saveResumeAnalysis's suggested_titles below: pg would serialize a JS
+ * array parameter as a Postgres ARRAY literal, not valid jsonb.
+ *
+ * NULL IS HANDLED SEPARATELY FROM JSON.stringify (adversarial review
+ * finding, bde55f3): `JSON.stringify(null)` is the STRING "null", and
+ * `'null'::jsonb` is a real jsonb value -- a JSON null stored INSIDE the
+ * column -- not a SQL NULL. `strengths IS NULL` is false for a row holding
+ * that jsonb null, which breaks this ticket's own "all scoring columns
+ * null" acceptance criterion for exactly these two columns (confirmed live
+ * against a real database during review: `pg` deserializes both a jsonb
+ * null AND a true SQL NULL back to JS `null` on read, which is what let
+ * this slip past every existing test -- none of them queried the raw
+ * column with IS NULL). jsonbOrNull below passes an actual `null`
+ * parameter -- a true SQL NULL -- whenever the JS value is null, and only
+ * stringifies a real array.
+ */
+function jsonbOrNull(value: string[] | null): string | null {
+  return value === null ? null : JSON.stringify(value);
+}
+
+export async function saveJobScore(applicationId: string, score: ScoredJobFields): Promise<void> {
+  await getPool().query(
+    `UPDATE applications
+     SET match_score = $2,
+         rationale = $3,
+         level_fit = $4,
+         level_fit_note = $5,
+         strengths = $6::jsonb,
+         gaps = $7::jsonb
+     WHERE id = $1`,
+    [
+      applicationId,
+      score.matchScore,
+      score.rationale,
+      score.levelFit,
+      score.levelFitNote,
+      jsonbOrNull(score.strengths),
+      jsonbOrNull(score.gaps),
+    ],
+  );
 }
 
 /**

@@ -55,6 +55,30 @@ export function isApplicationStatus(value: string): value is ApplicationStatus {
 }
 
 /**
+ * How a candidate's seniority sits against the level a posting is written
+ * for, one of the fields a per-(user, job) Claude scoring call returns
+ * (epic 9e55f38; see apps/api/src/matching/scoring.ts). Lives here, not
+ * local to apps/api, for the same reason StatusEventSource below does:
+ * applications.level_fit (see the add-match-scoring-columns-to-applications
+ * migration) will surface on GET /applications once a later ticket in the
+ * epic adds it to ApplicationResponse, and apps/web needs a type to
+ * consume that without duplicating the enum.
+ *
+ * Ported from the reference app's own LevelFit
+ * (.reference/llm-job-search-orchestrator, ticket b182bde there) --
+ * judged by the scoring call SEPARATELY from matchScore: "well_matched"
+ * is not "a high score", it is "the posting's stated level and this
+ * candidate's level agree".
+ */
+export type LevelFit = "underqualified" | "well_matched" | "overqualified";
+
+export const LEVEL_FITS: readonly LevelFit[] = ["underqualified", "well_matched", "overqualified"];
+
+export function isLevelFit(value: string): value is LevelFit {
+  return (LEVEL_FITS as readonly string[]).includes(value);
+}
+
+/**
  * Provenance of a status event: did a person log it by hand ("manual"), did
  * it come from parsing an email ("email"), or did the app's own live job
  * search find the posting and record it ("search" -- ticket 615f83c; always

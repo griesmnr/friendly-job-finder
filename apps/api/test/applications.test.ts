@@ -886,6 +886,16 @@ describe("schema drift guards (ticket 9758507, following f33049c's job_url findi
     // constant itself silently fell out of sync with the real schema (e.g.
     // a migration renames or drops a column but nobody touches
     // queries.ts). This independent, hand-written list is the actual check.
+    //
+    // match_score/rationale/level_fit/level_fit_note/strengths/gaps
+    // (ticket bde55f3, epic 9e55f38) are REAL columns as of
+    // add-match-scoring-columns-to-applications.ts, but are deliberately
+    // NOT in ApplicationRow/APPLICATION_COLUMNS yet -- this ticket is
+    // schema + the async scoring trigger only; wiring them into
+    // ApplicationRow/Application/mapApplicationRow (and this list's
+    // sibling test below, which iterates ApplicationRow's own fields) is
+    // later work in the same epic. Listed here so this test, which reads
+    // the table's REAL columns independently of any TS type, still passes.
     const expectedColumns = [
       "id",
       "user_id",
@@ -894,6 +904,12 @@ describe("schema drift guards (ticket 9758507, following f33049c's job_url findi
       "notes",
       "job_url",
       "created_at",
+      "match_score",
+      "rationale",
+      "level_fit",
+      "level_fit_note",
+      "strengths",
+      "gaps",
     ].sort();
 
     expect(actualColumns).toEqual(expectedColumns);
