@@ -1024,11 +1024,12 @@ function ApplicationRow({
   // there is no apply mechanism behind it yet (a separate future epic).
   // Clicking it while enabled shows this brief, self-dismissing message
   // instead of doing anything else: no API call, no navigation, no status
-  // change. See the module-level comment above this file's imports for why
-  // this is a small local flag/timer rather than a shared toast system --
-  // this app doesn't have one yet (confirmed by searching the codebase),
-  // and one row's own dormant-click message doesn't need one built just
-  // for this.
+  // change. A small local flag/timer, not a shared toast system -- this
+  // app doesn't have one yet (confirmed by searching the codebase; see
+  // App.tsx's drag-drop-guard comment -- "no hint, no toast" / "a generic,
+  // page-agnostic notification affordance this layout doesn't have yet" --
+  // for the same conclusion reached independently there), and one row's
+  // own dormant-click message doesn't need one built just for this.
   const [showApplyForMeToast, setShowApplyForMeToast] = useState(false);
   const applyForMeToastTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
