@@ -60,6 +60,7 @@ const VALID_PAYLOAD = {
   titleInclude: ["Engineer"],
   nearLocations: ["Seattle, WA"],
   remoteOk: true,
+  expandNearbyCities: false,
   dataSources: ["greenhouse"],
 };
 
@@ -126,6 +127,7 @@ describe("GET /preferences", () => {
         titleInclude: [],
         nearLocations: [],
         remoteOk: false,
+        expandNearbyCities: false,
         dataSources: [],
       },
     });
@@ -175,6 +177,7 @@ describe("PUT /preferences", () => {
         titleInclude: ["Staff Engineer", "Senior Backend Engineer"],
         nearLocations: ["Seattle, WA", "Remote"],
         remoteOk: true,
+        expandNearbyCities: false,
         dataSources: ["greenhouse", "lever", "ashby"],
       },
     });
@@ -220,6 +223,7 @@ describe("PUT /preferences", () => {
         titleInclude: ["Engineer"],
         nearLocations: ["Seattle, WA"],
         remoteOk: false,
+        expandNearbyCities: false,
         dataSources: ["greenhouse"],
       },
     });
@@ -232,6 +236,7 @@ describe("PUT /preferences", () => {
         titleInclude: ["Product Manager"],
         nearLocations: ["Austin, TX"],
         remoteOk: true,
+        expandNearbyCities: false,
         dataSources: ["usajobs"],
       },
     });
@@ -286,6 +291,7 @@ describe("PUT /preferences", () => {
         titleInclude: ["Engineer"],
         nearLocations: [],
         remoteOk: true,
+        expandNearbyCities: false,
         dataSources: [],
       },
     });
@@ -315,6 +321,7 @@ describe("PUT /preferences", () => {
         titleInclude: [],
         nearLocations: [],
         remoteOk: false,
+        expandNearbyCities: false,
         dataSources: ["linkedin"],
       },
     });
@@ -336,6 +343,7 @@ describe("PUT /preferences", () => {
         titleInclude: [],
         nearLocations: [],
         remoteOk: false,
+        expandNearbyCities: false,
         dataSources: ["greenhouse", "linkedin", "lever"],
       },
     });
@@ -375,6 +383,7 @@ describe("PUT /preferences", () => {
         titleInclude: [],
         nearLocations: [],
         remoteOk: false,
+        expandNearbyCities: false,
         dataSources: "greenhouse",
       },
     });
@@ -396,6 +405,7 @@ describe("PUT /preferences", () => {
         titleInclude: "Engineer",
         nearLocations: [],
         remoteOk: false,
+        expandNearbyCities: false,
         dataSources: [],
       },
     });
@@ -417,6 +427,7 @@ describe("PUT /preferences", () => {
         titleInclude: [],
         nearLocations: ["Seattle, WA", 42],
         remoteOk: false,
+        expandNearbyCities: false,
         dataSources: [],
       },
     });
@@ -438,6 +449,7 @@ describe("PUT /preferences", () => {
         titleInclude: [],
         nearLocations: ["   "],
         remoteOk: false,
+        expandNearbyCities: false,
         dataSources: [],
       },
     });
@@ -459,6 +471,7 @@ describe("PUT /preferences", () => {
         titleInclude: [],
         nearLocations: [],
         remoteOk: "yes",
+        expandNearbyCities: false,
         dataSources: [],
       },
     });
@@ -480,6 +493,7 @@ describe("PUT /preferences", () => {
         titleInclude: ["  Engineer  "],
         nearLocations: ["  Seattle, WA  "],
         remoteOk: false,
+        expandNearbyCities: false,
         dataSources: [],
       },
     });
@@ -509,6 +523,7 @@ describe("PUT /preferences", () => {
         titleInclude: [],
         nearLocations: ["Seattle", "Seattle", "  Seattle  "],
         remoteOk: false,
+        expandNearbyCities: false,
         dataSources: [],
       },
     });
@@ -538,6 +553,7 @@ describe("PUT /preferences", () => {
         titleInclude: [],
         nearLocations: [],
         remoteOk: false,
+        expandNearbyCities: false,
         dataSources: ["lever", "lever"],
       },
     });
@@ -689,6 +705,7 @@ describe("PUT /preferences", () => {
           titleInclude: ["New Title"],
           nearLocations: ["New City"],
           remoteOk: true,
+          expandNearbyCities: false,
           // dataSources omitted entirely.
         },
       });
@@ -723,6 +740,7 @@ describe("PUT /preferences", () => {
           titleInclude: ["x".repeat(500_000)],
           nearLocations: [],
           remoteOk: false,
+          expandNearbyCities: false,
           dataSources: [],
         },
       });
@@ -744,6 +762,7 @@ describe("PUT /preferences", () => {
           titleInclude: Array.from({ length: 50_000 }, (_, i) => `Title ${i}`),
           nearLocations: [],
           remoteOk: false,
+          expandNearbyCities: false,
           dataSources: [],
         },
       });
@@ -765,6 +784,7 @@ describe("PUT /preferences", () => {
           titleInclude: ["Engineer\u0000"],
           nearLocations: [],
           remoteOk: false,
+          expandNearbyCities: false,
           dataSources: [],
         },
       });
@@ -787,6 +807,7 @@ describe("PUT /preferences", () => {
           titleInclude: Array.from({ length: 50 }, (_, i) => `Title ${i}`),
           nearLocations: ["x".repeat(200)],
           remoteOk: false,
+          expandNearbyCities: false,
           dataSources: [],
         },
       });
@@ -823,6 +844,7 @@ describe("PUT /preferences", () => {
           titleInclude: ["Nic\udc00ole Engineer"],
           nearLocations: [],
           remoteOk: false,
+          expandNearbyCities: false,
           dataSources: [],
         },
       });
@@ -859,6 +881,7 @@ describe("PUT /preferences", () => {
           titleInclude: [],
           nearLocations: ["Seattle \ud800"],
           remoteOk: false,
+          expandNearbyCities: false,
           dataSources: [],
         },
       });
@@ -923,6 +946,7 @@ describe("PUT /preferences", () => {
         titleInclude: ["Engineer"],
         nearLocations: [],
         remoteOk: true,
+        expandNearbyCities: false,
         dataSources: ["greenhouse"],
       },
     });
@@ -953,6 +977,7 @@ describe("PUT /preferences", () => {
         titleInclude: ["Alice Title"],
         nearLocations: [],
         remoteOk: false,
+        expandNearbyCities: false,
         dataSources: [],
       },
     });
@@ -990,6 +1015,7 @@ describe("PUT /preferences", () => {
         titleInclude: ["Bob's Title"],
         nearLocations: ["Bob's City"],
         remoteOk: true,
+        expandNearbyCities: false,
         dataSources: ["usajobs"],
       },
     });
@@ -1003,6 +1029,7 @@ describe("PUT /preferences", () => {
         titleInclude: ["Alice's Title"],
         nearLocations: ["Alice's City"],
         remoteOk: false,
+        expandNearbyCities: false,
         dataSources: ["greenhouse"],
       },
     });
@@ -1067,7 +1094,7 @@ describe("PUT /preferences", () => {
       expect((getResponse.json() as { expandNearbyCities: boolean }).expandNearbyCities).toBe(true);
     });
 
-    it("defaults to false when omitted entirely -- the currently-deployed web client does not send this field yet", async () => {
+    it("rejects a request omitting expandNearbyCities with a clean 400 -- ticket eb99ac9 tightens this back to required now that apps/web always sends it", async () => {
       const app = buildApp({ logger: false });
       const user = await createUser("expand-omitted@example.com");
       const token = await signInAs(user.id);
@@ -1085,16 +1112,18 @@ describe("PUT /preferences", () => {
         },
       });
 
-      expect(response.statusCode).toBe(200);
-      expect(response.json()).toEqual({
-        titleInclude: ["Engineer"],
-        nearLocations: [],
-        remoteOk: false,
-        dataSources: [],
-        expandNearbyCities: false,
-        nearbyCityWarnings: [],
-        configured: true,
+      expect(response.statusCode).toBe(400);
+      expect((response.json() as { error: string }).error).toBe("invalid_expand_nearby_cities");
+
+      // Omitting a required field must never be read as "this is fine,
+      // save it anyway, as if the row had never existed" -- same guarantee
+      // parseBody's own comment documents for the other required fields.
+      const getResponse = await app.inject({
+        method: "GET",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
       });
+      expect((getResponse.json() as { configured: boolean }).configured).toBe(false);
     });
 
     it("rejects a non-boolean expandNearbyCities with a clean 400", async () => {

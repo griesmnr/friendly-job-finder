@@ -114,6 +114,18 @@ export default function PreferencesPage() {
   const [nearLocations, setNearLocations] = useState<string[]>([]);
   const [remoteOk, setRemoteOk] = useState(false);
   const [dataSources, setDataSources] = useState<DataSourceId[]>([]);
+  // Opt-in "include nearby cities" (ticket eb99ac9, epic d62da24).
+  // UNCHECKED by default for a user who's never set it -- see
+  // DEFAULT_PREFERENCES in apps/api/src/preferences/routes.ts, which this
+  // mirrors.
+  const [expandNearbyCities, setExpandNearbyCities] = useState(false);
+  // Reasons one or more nearLocations entries could not expand, from GET/PUT
+  // /preferences' nearbyCityWarnings (epic d62da24's "NEVER SILENT"
+  // requirement). Server-computed, not derived locally -- this only ever
+  // reflects the last load or save round-trip, not live typing, since the
+  // matching engine that produces it runs on the server
+  // (apps/api/src/search/nearbyCities.ts).
+  const [nearbyCityWarnings, setNearbyCityWarnings] = useState<string[]>([]);
 
   // Resume-based title suggestions (ticket c025609). `null` while the
   // fetch is in flight; `[]` for "nothing to suggest", including every
@@ -174,6 +186,8 @@ export default function PreferencesPage() {
         setNearLocations(result.data.nearLocations);
         setRemoteOk(result.data.remoteOk);
         setDataSources(result.data.dataSources);
+        setExpandNearbyCities(result.data.expandNearbyCities);
+        setNearbyCityWarnings(result.data.nearbyCityWarnings);
         setConfigured(result.data.configured);
         setLoadState("ready");
       } catch {
@@ -313,7 +327,13 @@ export default function PreferencesPage() {
   async function handleSave() {
     setSaveState("saving");
     try {
-      const result = await savePreferences({ titleInclude, nearLocations, remoteOk, dataSources });
+      const result = await savePreferences({
+        titleInclude,
+        nearLocations,
+        remoteOk,
+        expandNearbyCities,
+        dataSources,
+      });
       if (!result.ok) {
         if (result.status === 401) {
           setLoadState("redirecting");
@@ -323,6 +343,7 @@ export default function PreferencesPage() {
         setSaveState("error");
         return;
       }
+      setNearbyCityWarnings(result.data.nearbyCityWarnings);
       // Ticket 772ab97: `configured` here is still whatever GET
       // /preferences answered BEFORE this call (or `true` from an earlier
       // successful save this same visit, via the setConfigured(true)
@@ -412,6 +433,48 @@ export default function PreferencesPage() {
                 placeholder="Type a city and press Enter"
                 testIdPrefix="city"
               />
+              {/*
+                Opt-in, UNCHECKED by default (ticket eb99ac9, epic d62da24):
+                Nicole's own call -- some searchers want "Seattle" to mean
+                the metro area, others would be annoyed to see a Kirkland
+                commute they didn't ask for. Label text matches the
+                reference app's exact wording (.reference/
+                llm-job-search-orchestrator/apps/web/src/components/
+                SearchCriteriaForm.tsx).
+              */}
+              <label className="mt-4 flex items-start gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  data-testid="expand-nearby-cities-checkbox"
+                  checked={expandNearbyCities}
+                  onChange={(event) => setExpandNearbyCities(event.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-border"
+                />
+                <span>
+                  Also include nearby cities — matches postings within 60 miles (straight-line, not
+                  driving distance)
+                </span>
+              </label>
+              {/*
+                NEVER SILENT (epic d62da24): a nearLocations phrase that
+                couldn't resolve must surface why, not just do nothing.
+                Rendered right under the checkbox that produces it, same
+                "destructive" error-text convention DashboardPage's own
+                inline errors use (e.g. its search-trigger-error).
+              */}
+              {nearbyCityWarnings.length > 0 && (
+                <ul
+                  data-testid="nearby-city-warnings"
+                  role="alert"
+                  className="mt-3 list-disc space-y-1 pl-5 text-sm text-destructive"
+                >
+                  {nearbyCityWarnings.map((warning) => (
+                    <li key={warning} data-testid="nearby-city-warning">
+                      {warning}
+                    </li>
+                  ))}
+                </ul>
+              )}
             </CardContent>
           </Card>
 

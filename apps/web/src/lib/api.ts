@@ -364,6 +364,14 @@ export interface SavePreferencesInput {
   titleInclude: string[];
   nearLocations: string[];
   remoteOk: boolean;
+  /**
+   * Opt-in "include nearby cities" (ticket eb99ac9, epic d62da24). Required,
+   * like every other field here -- see this function's own comment: PUT
+   * /preferences now rejects a request that omits it (apps/api/src/
+   * preferences/routes.ts's parseExpandNearbyCities, tightened back to
+   * required by this same ticket now that PreferencesPage always sends it).
+   */
+  expandNearbyCities: boolean;
   dataSources: DataSourceId[];
 }
 
@@ -373,7 +381,7 @@ export type SavePreferencesResult =
 
 /**
  * Saves the signed-in user's search preferences via PUT /preferences --
- * always sends the COMPLETE desired state (all 4 fields), matching the
+ * always sends the COMPLETE desired state (all 5 fields), matching the
  * route's "overwrite in full" contract (see
  * apps/api/src/db/queries.ts's upsertSearchPreferences): there is no
  * partial-update variant of this call, and PreferencesPage must not try

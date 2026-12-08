@@ -205,6 +205,108 @@ describe("PreferencesPage", () => {
     expect(screen.getByTestId("data-source-checkbox-ashby")).not.toBeChecked();
   });
 
+  // Ticket eb99ac9 (epic d62da24, child 3): the checkbox itself, its
+  // save/reload round-trip, and the NEVER-SILENT unresolved-location
+  // warning surfaced near it.
+  describe("expandNearbyCities checkbox", () => {
+    it("loads a previously-saved checked state", async () => {
+      const saved: SearchPreferencesResponse = {
+        titleInclude: [],
+        nearLocations: ["Seattle"],
+        remoteOk: false,
+        expandNearbyCities: true,
+        nearbyCityWarnings: [],
+        dataSources: [],
+        configured: true,
+      };
+      stubApi({ preferences: saved });
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      expect(screen.getByTestId("expand-nearby-cities-checkbox")).toBeChecked();
+    });
+
+    it("checking it and saving persists expandNearbyCities=true, and reloading the page reflects the saved state", async () => {
+      stubApi({ preferences: EMPTY_PREFERENCES });
+
+      const firstMount = render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("expand-nearby-cities-checkbox")).not.toBeChecked();
+
+      fireEvent.click(screen.getByTestId("expand-nearby-cities-checkbox"));
+      expect(screen.getByTestId("expand-nearby-cities-checkbox")).toBeChecked();
+
+      const saved: SearchPreferencesResponse = {
+        titleInclude: [],
+        nearLocations: [],
+        remoteOk: false,
+        expandNearbyCities: true,
+        nearbyCityWarnings: [],
+        dataSources: [],
+        configured: true,
+      };
+      const saveFetch = vi.fn().mockResolvedValue(jsonResponse(saved));
+      vi.stubGlobal("fetch", saveFetch);
+      fireEvent.click(screen.getByTestId("save-preferences-button"));
+
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/dashboard");
+      });
+
+      const [, init] = saveFetch.mock.calls[0] as [string, RequestInit];
+      expect(JSON.parse(init.body as string).expandNearbyCities).toBe(true);
+
+      // "Reloading the page" -- a genuinely fresh mount (the old one
+      // unmounted first), with GET answering what was just saved.
+      firstMount.unmount();
+      window.history.pushState({}, "", "/preferences");
+      stubApi({ preferences: saved });
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("expand-nearby-cities-checkbox")).toBeChecked();
+      });
+    });
+
+    it("NEVER SILENT: surfaces nearbyCityWarnings near the checkbox when present", async () => {
+      const saved: SearchPreferencesResponse = {
+        titleInclude: [],
+        nearLocations: ["Timbuktu"],
+        remoteOk: false,
+        expandNearbyCities: true,
+        nearbyCityWarnings: ['"Timbuktu" did not match any known city.'],
+        dataSources: [],
+        configured: true,
+      };
+      stubApi({ preferences: saved });
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      const warnings = screen.getByTestId("nearby-city-warnings");
+      expect(warnings).toBeInTheDocument();
+      expect(warnings).toHaveAttribute("role", "alert");
+      expect(warnings).toHaveTextContent('"Timbuktu" did not match any known city.');
+    });
+
+    it("renders no warning element at all when nearbyCityWarnings is empty", async () => {
+      stubApi({ preferences: EMPTY_PREFERENCES });
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      expect(screen.queryByTestId("nearby-city-warnings")).not.toBeInTheDocument();
+    });
+  });
+
   it("starts from all-empty defaults for a user who has never saved any", async () => {
     stubApi({ preferences: EMPTY_PREFERENCES });
 
@@ -216,6 +318,10 @@ describe("PreferencesPage", () => {
 
     expect(screen.queryByTestId("title-chip")).not.toBeInTheDocument();
     expect(screen.getByTestId("remote-ok-checkbox")).not.toBeChecked();
+    // Ticket eb99ac9: "include nearby cities" is opt-in, UNCHECKED by
+    // default for a user who's never set it.
+    expect(screen.getByTestId("expand-nearby-cities-checkbox")).not.toBeChecked();
+    expect(screen.queryByTestId("nearby-city-warnings")).not.toBeInTheDocument();
     for (const id of [
       "greenhouse",
       "lever",
@@ -279,6 +385,7 @@ describe("PreferencesPage", () => {
       titleInclude: ["Staff Engineer"],
       nearLocations: [],
       remoteOk: false,
+      expandNearbyCities: false,
       dataSources: [],
     });
   });
@@ -351,6 +458,7 @@ describe("PreferencesPage", () => {
       titleInclude: [],
       nearLocations: [],
       remoteOk: true,
+      expandNearbyCities: false,
       dataSources: ["usajobs"],
     });
   });
