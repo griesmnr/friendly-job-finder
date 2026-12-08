@@ -4,6 +4,7 @@ import {
   createSearchRun,
   findSearchPreferences,
   finishSearchRun,
+  userExists,
 } from "../db/queries.js";
 import type { SearchRunSourceResult, SearchRunTrigger } from "../db/types.js";
 import { type JobSource, type NormalizedJob, SourceError } from "../sources/types.js";
@@ -364,32 +365,41 @@ export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise
     error: null,
   });
   if (finished === null || finished.completedAt === null) {
-    // THE SAME CONDITION SearchRunUserGoneError ALREADY COVERS, just
-    // discovered here instead of at an insert's 23503 FK violation
-    // (ticket 01b6a85). That path only fires if some source's pipeline
-    // got as far as attempting an insert; a user deleted mid-run BEFORE
-    // any source had a match to write (e.g. every source returned zero
-    // matching postings) never attempts one, so runOneSource's catch
-    // never runs, and this close is the only other place in the whole
-    // function that can discover the user is gone.
+    // finishSearchRun's UPDATE found no open row to close. `run` got a
+    // fresh id above with completed_at NULL, and this call and the one in
+    // the catch block above are the only two closes anywhere in this
+    // function, on two mutually exclusive paths (this one only runs when
+    // that `try` did NOT throw) -- so the row was not simply already
+    // closed by this same function. Something else closed it, or deleted
+    // it, out from under this still-in-flight run.
     //
-    // Why this IS that same condition, not merely similar to it:
-    // finishSearchRun's UPDATE finds no open row to close for exactly one
-    // of two reasons -- the row was already closed, or the row no longer
-    // exists. The first is impossible here: `run` got a fresh id above
-    // with completed_at NULL, and this call and the one in the catch
-    // block above are the only two closes anywhere in this function, on
-    // two mutually exclusive paths (this one only runs when that `try`
-    // did NOT throw). So the row must be gone outright -- and
-    // search_runs.user_id is ON DELETE CASCADE (see this error's own doc
-    // comment below), so the only thing that deletes a search_run's row
-    // out from under a still-in-flight run is its user being deleted.
-    // Classifying it as SearchRunUserGoneError, rather than inventing a
-    // second "the user is gone" error type, is what lets the scheduler's
-    // existing SearchRunUserGoneError-specific handling (log at info,
-    // never a crash, free the per-user slot) cover this case for free,
-    // with no scheduler.ts change at all.
-    throw new SearchRunUserGoneError(userId, run.id);
+    // UNDER TODAY'S SCHEMA, the only thing that does that is the user
+    // being deleted (search_runs.user_id is ON DELETE CASCADE, and nothing
+    // else references search_runs or writes to completed_at -- see
+    // SearchRunUserGoneError's own doc comment below for the two
+    // discovery points this covers). But that is a fact about today's
+    // code, not a logical guarantee this function can rely on forever: the
+    // search-runs migration's own comment explicitly floats treating "a
+    // very old NULL completed_at" as a cleanup heuristic, which invites a
+    // future operator UPDATE/DELETE or a stale-run sweeper that closes a
+    // merely-slow run (sources have a 180s timeout budget) for a reason
+    // that has nothing to do with the user. Inferring "the user is gone"
+    // from this symptom alone would silently mislabel that case too (opus
+    // review, ticket 01b6a85 follow-up fix).
+    //
+    // So this VERIFIES it instead of inferring it: a direct, current-state
+    // query (userExists), not a deduction from a side effect. Only when
+    // the user is confirmed actually gone is this SearchRunUserGoneError
+    // (which the scheduler already special-cases: log at info, never a
+    // crash, free the per-user slot -- no scheduler.ts change needed). If
+    // the user still exists, this is an unexpected condition worth
+    // investigating -- something else closed or removed the row -- so it
+    // stays the old generic error, logged at warn like any other
+    // unclassified run-level failure.
+    if (!(await userExists(userId))) {
+      throw new SearchRunUserGoneError(userId, run.id);
+    }
+    throw new Error(`search run ${run.id} was no longer open when it finished`);
   }
 
   return {
@@ -650,9 +660,10 @@ function stripNul(text: string): string {
  *     ever attempts an insert (e.g. every source returns zero matching
  *     postings) -- so (1) never happens -- and is instead discovered when
  *     runJobSearch's own final finishSearchRun call finds no open row left
- *     to close. See that call site's comment for why this is provably the
- *     same "user is gone" condition rather than a different failure that
- *     happens to look similar.
+ *     to close. Unlike (1), that symptom alone does not PROVE the user is
+ *     gone (see that call site's comment for why, and for the opus review
+ *     follow-up that added a direct userExists check): this error is only
+ *     thrown there once that check confirms it.
  *
  * NOTE: search_runs.user_id is ON DELETE CASCADE, so by the time this is
  * thrown the run's own row is normally gone too and there is nothing left
