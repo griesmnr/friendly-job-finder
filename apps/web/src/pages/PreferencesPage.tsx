@@ -63,10 +63,12 @@ export const DATA_SOURCE_LABELS: Record<DataSourceId, string> = {
 /**
  * Onboarding step 3: what to search for. Pure preference capture (ticket
  * 6fd665c) -- saving here does not run any search, fetch any job, or talk
- * to any adapter. No salary field anywhere on this page: it was in the
- * ticket's original scope but removed by a follow-up comment before this
- * was built (git-bug 6fd665c) -- deferred to its own future ticket, not
- * implemented here.
+ * to any adapter. Salary was in the ticket's original scope but removed by
+ * a follow-up comment before this was built (git-bug 6fd665c) -- deferred
+ * to its own future ticket, epic 550f649, whose third child (ticket
+ * addb227) adds the minimum-salary input below. Still no actual filtering
+ * logic on this page or anywhere in apps/web -- that's epic 550f649's
+ * second child, backend-only.
  *
  * Auth gate: same pattern as DashboardPage -- there is no separate "am I
  * signed in" check. GET /preferences' own 401 is what redirects; see
@@ -126,6 +128,15 @@ export default function PreferencesPage() {
   // matching engine that produces it runs on the server
   // (apps/api/src/search/nearbyCities.ts).
   const [nearbyCityWarnings, setNearbyCityWarnings] = useState<string[]>([]);
+  // Minimum-salary threshold, whole US dollars/year, or `null` for "no
+  // minimum set" (ticket addb227, epic 550f649's child 3). `null` is the
+  // normal state for most users -- same "absence means no restriction"
+  // posture as nearLocations being empty. CRITICAL: handleSave below must
+  // send this on EVERY save, not just one triggered by editing this field
+  // -- PUT /preferences replaces the whole row, so omitting it on an
+  // unrelated save (e.g. editing cities) would silently clear a saved
+  // minimum back to null.
+  const [minAnnualSalaryUsd, setMinAnnualSalaryUsd] = useState<number | null>(null);
 
   // Resume-based title suggestions (ticket c025609). `null` while the
   // fetch is in flight; `[]` for "nothing to suggest", including every
@@ -195,6 +206,7 @@ export default function PreferencesPage() {
         // guard existed.
         setExpandNearbyCities(result.data.expandNearbyCities ?? false);
         setNearbyCityWarnings(result.data.nearbyCityWarnings ?? []);
+        setMinAnnualSalaryUsd(result.data.minAnnualSalaryUsd ?? null);
         setConfigured(result.data.configured);
         setLoadState("ready");
       } catch {
@@ -340,6 +352,11 @@ export default function PreferencesPage() {
         remoteOk,
         expandNearbyCities,
         dataSources,
+        // Sent on EVERY save, not just one that edited this field -- see
+        // this component's minAnnualSalaryUsd state comment and ticket
+        // addb227's gotcha: PUT /preferences has no partial-update variant,
+        // so this is read from already-loaded state, never omitted.
+        minAnnualSalaryUsd,
       });
       if (!result.ok) {
         if (result.status === 401) {
@@ -500,6 +517,32 @@ export default function PreferencesPage() {
                 />
                 Accept confirmed-remote roles anywhere
               </label>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-xl">Minimum salary</CardTitle>
+              <CardDescription>
+                Only excludes postings that explicitly state a lower salary. Postings with no stated
+                salary are still shown.
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <input
+                type="number"
+                inputMode="numeric"
+                min={0}
+                step={1}
+                data-testid="min-annual-salary-input"
+                value={minAnnualSalaryUsd ?? ""}
+                onChange={(event) => {
+                  const raw = event.target.value;
+                  setMinAnnualSalaryUsd(raw === "" ? null : Number(raw));
+                }}
+                placeholder="e.g. 120000"
+                className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              />
             </CardContent>
           </Card>
 

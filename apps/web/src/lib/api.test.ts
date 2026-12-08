@@ -218,6 +218,7 @@ describe("savePreferences", () => {
       remoteOk: false,
       expandNearbyCities: false,
       dataSources: ["lever" as const],
+      minAnnualSalaryUsd: 120_000,
     };
     vi.stubGlobal(
       "fetch",
@@ -247,6 +248,7 @@ describe("savePreferences", () => {
       remoteOk: false,
       expandNearbyCities: false,
       dataSources: [],
+      minAnnualSalaryUsd: null,
     });
 
     expect(result).toEqual({ ok: false, status: 401 });
@@ -261,6 +263,7 @@ describe("savePreferences", () => {
       remoteOk: false,
       expandNearbyCities: false,
       dataSources: [],
+      minAnnualSalaryUsd: null,
     });
 
     expect(result.ok).toBe(false);
