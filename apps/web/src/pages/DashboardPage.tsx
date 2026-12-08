@@ -1718,31 +1718,37 @@ function ApplicationPreferencesNudge({ onDismiss }: { onDismiss: () => void }) {
  * done. `searchPreferencesConfigured === true` swaps the copy to point at
  * "Run search now" instead (the real button lives in the header above,
  * which this same ticket makes visible exactly when this condition holds
- * -- no need to duplicate it here). Every other case (`false`, or still
- * `null` while GET /preferences is in flight) keeps the original
- * "Tell me what you're looking for" CTA unchanged -- never mistaking
- * "not loaded yet" for "confirmed unconfigured" matters less here than
- * elsewhere on this page (both outcomes render the same CTA), but the
- * explicit `=== true` check (rather than `!== false`) keeps this
- * consistent with every other tri-state check on this page.
+ * -- no need to duplicate it here).
+ *
+ * This is a genuine THREE-way branch, not `true` vs "everything else"
+ * (opus review, 8ebc1ad): `null` ("GET /preferences hasn't answered yet")
+ * renders NEITHER CTA, only the neutral title -- not the "Tell me what
+ * you're looking for" copy. GET /applications and GET /preferences fetch
+ * in parallel, and only /applications' result gates this page's loading
+ * spinner, so a configured user with zero applications can easily render
+ * EmptyState before /preferences has answered. Falling back to the
+ * "configure preferences" CTA for that `null` window would flash exactly
+ * the wrong CTA at exactly the user this ticket exists to fix -- a
+ * smaller-scale repeat of the live bug Nicole hit, and the same class of
+ * bug ticket df4a5db just fixed for the nudge-dismissed flag. Only a
+ * CONFIRMED `=== false` shows the "Tell me what you're looking for" CTA.
  */
 function EmptyState({
   searchPreferencesConfigured,
 }: {
   searchPreferencesConfigured: boolean | null;
 }) {
-  const hasSearchPreferences = searchPreferencesConfigured === true;
-
   return (
     <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.4 }}>
       <Card data-testid="dashboard-empty-state">
         <CardContent className="flex flex-col items-center gap-3 py-16 text-center">
           <CardTitle className="text-xl">Nothing to show yet</CardTitle>
-          {hasSearchPreferences ? (
+          {searchPreferencesConfigured === true && (
             <CardDescription className="max-w-sm text-base">
               No applications yet -- try running a search.
             </CardDescription>
-          ) : (
+          )}
+          {searchPreferencesConfigured === false && (
             <>
               <CardDescription className="max-w-sm text-base">
                 Once you start applying, I'll pick up status updates from your inbox and they'll
@@ -1753,6 +1759,13 @@ function EmptyState({
               </Button>
             </>
           )}
+          {/*
+            searchPreferencesConfigured === null: GET /preferences hasn't
+            answered yet. Deliberately title-only -- no description, no CTA
+            of either kind -- rather than guessing at either "confirmed
+            unconfigured" or "confirmed configured" copy for an answer that
+            isn't known yet (see this component's doc comment).
+          */}
         </CardContent>
       </Card>
     </motion.div>

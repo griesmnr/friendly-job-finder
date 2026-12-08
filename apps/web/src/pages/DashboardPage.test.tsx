@@ -112,7 +112,31 @@ describe("DashboardPage", () => {
       applications: [],
       pagination: { limit: 20, offset: 0, total: 0 },
     };
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+    // Ticket 8ebc1ad: EmptyState's CTA now also depends on GET
+    // /preferences' `configured` flag, resolved to a CONFIRMED `false`
+    // here (not left to an implicit/undefined fallback) -- the new
+    // three-way render condition treats anything other than a literal
+    // `true` or `false` as "still loading" and shows neither CTA, so this
+    // fixture must answer explicitly to keep exercising the "confirmed
+    // unconfigured" path this test is actually about.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+          return Promise.resolve(
+            jsonResponse({
+              configured: false,
+              titleInclude: [],
+              nearLocations: [],
+              remoteOk: false,
+              dataSources: [],
+            }),
+          );
+        }
+        return Promise.resolve(jsonResponse(body));
+      }),
+    );
 
     render(<DashboardPage />);
 
@@ -135,9 +159,7 @@ describe("DashboardPage", () => {
     expect(cta).toHaveAttribute("href", "/preferences");
 
     // Ticket 8ebc1ad: "Run search now" is gated on search preferences
-    // being configured -- this fixture's catch-all mock never answers
-    // GET /preferences with a real `configured` field, so it must stay
-    // hidden here same as the real "never saved preferences" case.
+    // being configured -- unconfigured here, so it must stay hidden.
     expect(screen.queryByTestId("run-search-now-button")).not.toBeInTheDocument();
   });
 
@@ -225,7 +247,7 @@ describe("DashboardPage", () => {
       expect(screen.getByText(/try running a search/i)).toBeInTheDocument();
     });
 
-    it("keeps the 'Tell me what you're looking for' CTA, and keeps 'Run search now' hidden, while GET /preferences is still resolving -- regression guard for the === true check, not a falsy/truthy check", async () => {
+    it("shows neither CTA -- not even the old 'Tell me what you're looking for' one -- while GET /preferences is still resolving (opus review, 8ebc1ad): a not-yet-loaded answer must never render as a confirmed false", async () => {
       vi.stubGlobal(
         "fetch",
         mockFetchWithSearchPreferencesConfigured(EMPTY_APPLICATIONS, "pending"),
@@ -236,7 +258,11 @@ describe("DashboardPage", () => {
       await waitFor(() => {
         expect(screen.getByTestId("dashboard-empty-state")).toBeInTheDocument();
       });
-      expect(screen.getByTestId("preferences-cta")).toBeInTheDocument();
+      // Neither CTA requires a confirmed answer that hasn't arrived yet --
+      // showing "Tell me what you're looking for" here would be exactly the
+      // flash this ticket exists to prevent, just gated on a different flag
+      // than the one Nicole hit live.
+      expect(screen.queryByTestId("preferences-cta")).not.toBeInTheDocument();
       expect(screen.queryByTestId("run-search-now-button")).not.toBeInTheDocument();
     });
 
