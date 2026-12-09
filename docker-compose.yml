@@ -5,15 +5,15 @@ services:
   # so both the plain command and the dev-profile command end up starting
   # this service, just via different paths and different guarantees (see
   # the comment on `dev` below for the start-ordering details and its
-  # limits). Referenced by `dev`'s POSTGRES_HOST above. Not previously
+  # limits). Referenced by `dev`'s POSTGRES_HOST below. Not previously
   # defined in this file even though `dev` already assumed it existed;
   # added here by the data-model ticket (d67bfbc), which needed a real
-  # Postgres to run migrations against. RabbitMQ is referenced the same way
-  # (dead RABBITMQ_* env vars on `dev` and in .env.example -- separate
-  # hygiene ticket) but was never defined as a service in this file, and per
-  # the 2026-12-09 decision in CLAUDE.md, never will be: ApplyBot's job
-  # queue is a Postgres table (`applybot_jobs`, `FOR UPDATE SKIP LOCKED`),
-  # not a message broker.
+  # Postgres to run migrations against. RabbitMQ was referenced the same
+  # way -- dead RABBITMQ_* env vars on `dev` and in .env.example, removed
+  # by hygiene ticket 6f20580 -- but was never defined as a service in this
+  # file, and per the 2026-12-09 decision in CLAUDE.md, never will be:
+  # ApplyBot's job queue is a Postgres table (`applybot_jobs`, `FOR UPDATE
+  # SKIP LOCKED`), not a message broker.
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
@@ -26,20 +26,60 @@ services:
       #
       # Deliberately no `env_file: - .env` on this service (unlike `dev`
       # below): that would inject the WHOLE .env file -- ANTHROPIC_API_KEY,
-      # GOOGLE_CLIENT_SECRET, SECRET_ENCRYPTION_KEY, RABBITMQ_DEFAULT_PASS,
-      # all of it -- into the Postgres container for no reason. These three vars are the
-      # only ones Postgres's image actually reads, so they're listed
+      # GOOGLE_CLIENT_SECRET, SECRET_ENCRYPTION_KEY, all of it -- into the
+      # Postgres container for no reason. These three vars are the only
+      # ones Postgres's image actually reads, so they're listed
       # individually instead.
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB}
     ports:
-      # Loopback only, same reasoning as `dev`'s ports above. Published on
-      # the HOST side at POSTGRES_PORT (.env.example's host-side port for
-      # code/tools connecting in -- defaults to 5432 if unset, e.g. when
-      # another local Postgres already owns 5432) but always the
-      # container's native 5432 on the right of the mapping -- that's fixed
-      # by the postgres image itself, not configurable via env.
+      # Loopback only, same reasoning as `dev`'s ports below. Published on
+      # the HOST side at POSTGRES_PORT -- defaults to 5432 if unset -- but
+      # always the container's native 5432 on the right of the mapping;
+      # that's fixed by the postgres image itself, not configurable via env.
+      #
+      # Port-clash remedy (e.g. another local Postgres already owns 5432 on
+      # your Mac): do NOT set POSTGRES_PORT in .env to work around this --
+      # see .env.example's Postgres section. `dev`'s own `environment:`
+      # block below hardcodes POSTGRES_PORT: 5432 as a literal, which
+      # outranks both `env_file:` and shell pass-through for what lands in
+      # that container -- so .env can't leak a different value in via that
+      # path. The actual override risk is apps/api/scripts/dev-env.ts's
+      # mergeDotenvOverAmbient(), which re-reads .env off disk and layers
+      # it OVER whatever's already ambient (including that hardcoded 5432)
+      # whenever `pnpm dev` runs inside `dev`. A POSTGRES_PORT set in .env
+      # to fix a HOST-side clash would still reach the app through that
+      # path and silently redirect every in-container connection to the
+      # same wrong port -- ticket 86d8cc7's bug class, latent here on PORT.
+      #
+      # Instead, prefix the port on every `docker compose` command that
+      # touches this stack (up, recreate, etc. -- not a one-time export;
+      # the published port reverts the moment you omit it), e.g.:
+      #
+      #   POSTGRES_PORT=5434 docker compose up -d
+      #
+      # A shell-prefixed value takes precedence over any `.env` file for
+      # Compose's own `${...}` substitution here, without ever being
+      # written to .env or reaching the `dev` container's environment.
+      # Picked 5434, not 5433: 5433 is already `postgres-test`'s published
+      # port (POSTGRES_TEST_PORT below), and this same `docker compose up`
+      # starts both services (neither has a profile) -- publishing on 5433
+      # here would collide with it. Any free port works; just not 5432 (the
+      # clash you're dodging) or 5433 (already taken).
+      #
+      # This only changes what's reachable from the HOST. Point host-side
+      # tools (psql, a GUI client, anything NOT running inside `dev`) at
+      # the new port explicitly -- `readPostgresConfig()` still defaults to
+      # 5432 when POSTGRES_PORT is unset on the host, which is exactly the
+      # port something else now owns. For example:
+      #
+      #   psql -h localhost -p 5434 -U jobsearch
+      #
+      # Note the flags: psql reads PGHOST/PGPORT (libpq), NOT POSTGRES_*.
+      # POSTGRES_* is the postgres Docker image's own init convention and
+      # this app's config convention -- it is not a client convention, so
+      # prefixing psql with it would silently connect to 5432 anyway.
       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
@@ -177,9 +217,6 @@ services:
       # localhost -- localhost inside this container is this container.
       POSTGRES_HOST: postgres
       POSTGRES_PORT: 5432
-      RABBITMQ_HOST: rabbitmq
-      RABBITMQ_PORT: 5672
-      RABBITMQ_MANAGEMENT_PORT: 15672
     volumes:
       - .:/workspace
     working_dir: /workspace
