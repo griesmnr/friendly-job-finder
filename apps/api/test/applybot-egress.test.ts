@@ -1,18 +1,23 @@
+import { type Socket as UdpSocket, createSocket } from "node:dgram";
 import { mkdtemp, rm } from "node:fs/promises";
 import { type Server, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { Browser } from "playwright";
+import { type Browser, type Page, chromium } from "playwright";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { SsrfBlockedError, runBrowserJob } from "../src/applybot/browser-job.js";
+import {
+  SsrfBlockedError,
+  launchFilteredChromium,
+  runBrowserJob,
+} from "../src/applybot/browser-job.js";
 import {
   EgressBlockedError,
   type Resolver,
   blockedAddressReason,
   resolvePublicAddress,
+  startEgressProxy,
 } from "../src/applybot/egress.js";
-import { launchFilteredChromium } from "../src/applybot/worker.js";
 
 // --------------------------------------------------------------------------
 // ApplyBot SSRF filtering (ticket bdc2f63), end to end through real
@@ -77,6 +82,11 @@ beforeAll(async () => {
     if (url.pathname === "/redirect" && to) {
       res.writeHead(302, { location: to });
       res.end();
+      return;
+    }
+    if (url.pathname === "/webrtc") {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(webrtcPage(Number(url.searchParams.get("stun"))));
       return;
     }
     if (url.pathname === "/img" && to) {
@@ -294,5 +304,120 @@ describe("runBrowserJob egress filtering (real Chromium)", () => {
     } finally {
       Reflect.deleteProperty(process.env, "PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK");
     }
+  });
+});
+
+// --------------------------------------------------------------------------
+// WebRTC (fable review of bdc2f63). A proxy setting does not cover WebRTC's
+// UDP, so a page could send STUN straight to an internal address. The
+// --force-webrtc-ip-handling-policy launch flag (browser-job.ts) closes
+// that. These tests count UDP packets arriving at a loopback "STUN server"
+// that a page points an RTCPeerConnection at.
+// --------------------------------------------------------------------------
+
+function webrtcPage(stunPort: number): string {
+  return `<!doctype html><title>webrtc</title><script>
+window.iceDone = false;
+const pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:127.0.0.1:${stunPort}" }] });
+pc.createDataChannel("d");
+pc.onicegatheringstatechange = () => {
+  if (pc.iceGatheringState === "complete") window.iceDone = true;
+};
+pc.createOffer().then((o) => pc.setLocalDescription(o));
+</script>`;
+}
+
+interface UdpCounter {
+  socket: UdpSocket;
+  port: number;
+  packets: number;
+}
+
+async function listenUdp(): Promise<UdpCounter> {
+  const socket = createSocket("udp4");
+  const counter: UdpCounter = { socket, port: 0, packets: 0 };
+  socket.on("message", () => {
+    counter.packets++;
+  });
+  await new Promise<void>((resolve) => socket.bind(0, "127.0.0.1", resolve));
+  counter.port = socket.address().port;
+  return counter;
+}
+
+/** Waits until ICE gathering is complete (all STUN attempts made), capped. */
+async function waitForIceGathering(page: Page): Promise<void> {
+  await page
+    .waitForFunction(() => (window as unknown as { iceDone: boolean }).iceDone, null, {
+      timeout: 10_000,
+    })
+    .catch(() => {});
+}
+
+describe("WebRTC cannot reach internal addresses around the proxy (real Chromium)", () => {
+  let stun: UdpCounter;
+  let unfiltered: Browser;
+
+  beforeAll(async () => {
+    stun = await listenUdp();
+    // Deliberately WITHOUT the WebRTC flag: the negative control below.
+    unfiltered = await chromium.launch({ headless: true });
+  });
+
+  afterAll(async () => {
+    await unfiltered?.close();
+    await new Promise<void>((resolve) => stun?.socket.close(() => resolve()));
+  });
+
+  beforeEach(() => {
+    stun.packets = 0;
+  });
+
+  it("negative control: WITHOUT the launch flag, a page's STUN request reaches a loopback UDP listener", async () => {
+    // Same setup runBrowserJob uses (a context behind the egress proxy),
+    // minus the flag. Proves the listener/page really detect the leak, so
+    // the zero in the next test means something.
+    const proxy = await startEgressProxy({ unsafeAllowedAddresses: [`127.0.0.1:${site.port}`] });
+    const context = await unfiltered.newContext({ proxy: { server: proxy.server } });
+    try {
+      const page = await context.newPage();
+      await page.goto(siteUrl(`/webrtc?stun=${stun.port}`), { waitUntil: "load" });
+      await expect.poll(() => stun.packets, { timeout: 10_000 }).toBeGreaterThan(0);
+    } finally {
+      await context.close();
+      await proxy.close();
+    }
+  }, 30_000);
+
+  it("a job's page sends 0 UDP packets to a loopback STUN server", async () => {
+    let iceDone = false;
+    const result = await runBrowserJob(
+      browser,
+      { ...ID, jobUrl: siteUrl(`/webrtc?stun=${stun.port}`) },
+      {
+        screenshotDir,
+        navigationTimeoutMs: 15_000,
+        egress: { unsafeAllowedAddresses: [`127.0.0.1:${site.port}`] },
+        beforeClose: async (_context, page) => {
+          await waitForIceGathering(page);
+          iceDone = await page.evaluate(() => (window as unknown as { iceDone: boolean }).iceDone);
+        },
+      },
+    );
+    expect(result.pageTitle).toBe("webrtc");
+    expect(stun.packets).toBe(0);
+    // And gathering finished, so every STUN attempt Chromium would make was
+    // made -- the zero is not just "it had not got round to it yet".
+    expect(iceDone).toBe(true);
+  }, 30_000);
+
+  it("runBrowserJob refuses a Browser not launched by launchFilteredChromium", async () => {
+    await expect(
+      runBrowserJob(
+        unfiltered,
+        { ...ID, jobUrl: siteUrl("/x") },
+        { screenshotDir, egress: { unsafeAllowedAddresses: [`127.0.0.1:${site.port}`] } },
+      ),
+    ).rejects.toThrow(/launchFilteredChromium/);
+    expect(site.paths).toEqual([]);
   });
 });

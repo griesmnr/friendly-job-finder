@@ -1,5 +1,5 @@
-import { type Browser, chromium } from "playwright";
-import { type BrowserJobOptions, runBrowserJob } from "./browser-job.js";
+import type { Browser } from "playwright";
+import { type BrowserJobOptions, launchFilteredChromium, runBrowserJob } from "./browser-job.js";
 import {
   type ClaimedApplyJob,
   claimNextApplyJob,
@@ -20,19 +20,6 @@ import {
 // here is imported by src/server.ts or src/app.ts.
 // --------------------------------------------------------------------------
 
-/**
- * Headless Chromium for ApplyBot. Every request a job's context makes goes
- * through that job's egress proxy (./egress.ts), except WebRTC's UDP, which
- * a proxy setting does not cover. Restricting WebRTC to proxied transport
- * closes that: STUN/TURN/ICE to an internal address is never sent directly.
- */
-export function launchFilteredChromium(): Promise<Browser> {
-  return chromium.launch({
-    headless: true,
-    args: ["--force-webrtc-ip-handling-policy=disable_non_proxied_udp"],
-  });
-}
-
 export interface WorkerLogger {
   info(obj: object, msg: string): void;
   error(obj: object, msg: string): void;
@@ -48,8 +35,6 @@ export interface ApplyBotWorkerOptions {
   /** A 'running' row older than this is treated as abandoned. Default 10 minutes. */
   staleAfterMs?: number;
   logger: WorkerLogger;
-  /** Defaults to launching headless Chromium. */
-  launchBrowser?: () => Promise<Browser>;
   /** Passed through to runBrowserJob; test-only. */
   beforeClose?: BrowserJobOptions["beforeClose"];
   /** Passed through to runBrowserJob; test-only (see ./egress.ts). */
@@ -68,7 +53,6 @@ export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWo
   const concurrency = options.concurrency ?? 2;
   const pollIntervalMs = options.pollIntervalMs ?? 1000;
   const staleAfterMs = options.staleAfterMs ?? 10 * 60_000;
-  const launchBrowser = options.launchBrowser ?? launchFilteredChromium;
   const { logger } = options;
 
   const inFlight = new Set<Promise<void>>();
@@ -82,7 +66,9 @@ export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWo
   // Relaunched if it crashed (disconnected) since the last job.
   function getBrowser(): Promise<Browser> {
     if (browserPromise === null) {
-      const launching = launchBrowser().then((browser) => {
+      // Always launchFilteredChromium (see ./browser-job.ts): runBrowserJob
+      // refuses any other browser, so there is no launcher override here.
+      const launching = launchFilteredChromium().then((browser) => {
         browser.on("disconnected", () => {
           if (browserPromise === launching) {
             browserPromise = null;

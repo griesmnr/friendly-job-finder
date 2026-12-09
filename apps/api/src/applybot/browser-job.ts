@@ -1,6 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
-import type { Browser, BrowserContext, Page } from "playwright";
+import { type Browser, type BrowserContext, type Page, chromium } from "playwright";
 import {
   EgressBlockedError,
   type EgressPolicyOptions,
@@ -104,6 +104,43 @@ export function assertNavigableUrl(jobUrl: string): URL {
   return url;
 }
 
+// --------------------------------------------------------------------------
+// WebRTC. Every request a job's context makes goes through that job's
+// egress proxy (./egress.ts) -- except WebRTC's UDP (STUN/TURN/ICE), which
+// a proxy setting does not cover: a page can send UDP straight to an
+// internal address. Chromium's launch flag below restricts WebRTC to
+// proxied transport, which closes that. It is a LAUNCH flag, so it cannot
+// be applied per context, and Playwright's Browser exposes no way to read
+// back the flags a browser was launched with.
+//
+// So it is enforced by provenance instead: launchFilteredChromium() is the
+// only way to get a Browser that runBrowserJob() will accept. It records
+// each browser it launches in a module-private WeakSet, and runBrowserJob()
+// refuses any browser not in it. A caller that launches its own Chromium
+// (and so might have dropped the flag) gets a loud error, never a job that
+// silently runs without the WebRTC protection.
+// --------------------------------------------------------------------------
+
+export const WEBRTC_POLICY_FLAG = "--force-webrtc-ip-handling-policy=disable_non_proxied_udp";
+
+const filteredBrowsers = new WeakSet<Browser>();
+
+/** Headless Chromium for ApplyBot, launched with the WebRTC policy flag. */
+export async function launchFilteredChromium(): Promise<Browser> {
+  const browser = await chromium.launch({ headless: true, args: [WEBRTC_POLICY_FLAG] });
+  filteredBrowsers.add(browser);
+  return browser;
+}
+
+function assertFilteredBrowser(browser: Browser): void {
+  if (!filteredBrowsers.has(browser)) {
+    const why = `may lack ${WEBRTC_POLICY_FLAG}, letting WebRTC send UDP around the egress proxy`;
+    throw new Error(
+      `runBrowserJob requires a Browser from launchFilteredChromium(); this one was not, so it ${why}`,
+    );
+  }
+}
+
 export async function runBrowserJob(
   browser: Browser,
   input: BrowserJobInput,
@@ -111,6 +148,7 @@ export async function runBrowserJob(
 ): Promise<ApplyJobResult> {
   const url = assertNavigableUrl(input.jobUrl);
   const screenshotPath = screenshotPathFor(options.screenshotDir, input);
+  assertFilteredBrowser(browser);
   assertLoopbackIsProxied();
 
   // Fail fast, with a clear message, on a job URL that already points
