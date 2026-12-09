@@ -20,6 +20,19 @@ import {
 // here is imported by src/server.ts or src/app.ts.
 // --------------------------------------------------------------------------
 
+/**
+ * Headless Chromium for ApplyBot. Every request a job's context makes goes
+ * through that job's egress proxy (./egress.ts), except WebRTC's UDP, which
+ * a proxy setting does not cover. Restricting WebRTC to proxied transport
+ * closes that: STUN/TURN/ICE to an internal address is never sent directly.
+ */
+export function launchFilteredChromium(): Promise<Browser> {
+  return chromium.launch({
+    headless: true,
+    args: ["--force-webrtc-ip-handling-policy=disable_non_proxied_udp"],
+  });
+}
+
 export interface WorkerLogger {
   info(obj: object, msg: string): void;
   error(obj: object, msg: string): void;
@@ -39,6 +52,8 @@ export interface ApplyBotWorkerOptions {
   launchBrowser?: () => Promise<Browser>;
   /** Passed through to runBrowserJob; test-only. */
   beforeClose?: BrowserJobOptions["beforeClose"];
+  /** Passed through to runBrowserJob; test-only (see ./egress.ts). */
+  egress?: BrowserJobOptions["egress"];
 }
 
 export interface ApplyBotWorker {
@@ -53,7 +68,7 @@ export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWo
   const concurrency = options.concurrency ?? 2;
   const pollIntervalMs = options.pollIntervalMs ?? 1000;
   const staleAfterMs = options.staleAfterMs ?? 10 * 60_000;
-  const launchBrowser = options.launchBrowser ?? (() => chromium.launch({ headless: true }));
+  const launchBrowser = options.launchBrowser ?? launchFilteredChromium;
   const { logger } = options;
 
   const inFlight = new Set<Promise<void>>();
@@ -117,6 +132,7 @@ export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWo
           screenshotDir: options.screenshotDir,
           navigationTimeoutMs: options.navigationTimeoutMs,
           beforeClose: options.beforeClose,
+          egress: options.egress,
         },
       );
       const recorded = await markApplyJobSucceeded(job.id, result);

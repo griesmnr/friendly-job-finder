@@ -1,6 +1,13 @@
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import type { Browser, BrowserContext, Page } from "playwright";
+import {
+  EgressBlockedError,
+  type EgressPolicyOptions,
+  assertLoopbackIsProxied,
+  resolvePublicAddress,
+  startEgressProxy,
+} from "./egress.js";
 import type { ApplyJobResult } from "./jobs.js";
 
 // --------------------------------------------------------------------------
@@ -38,6 +45,24 @@ export interface BrowserJobOptions {
    * (cookies, storage); production code does not pass it.
    */
   beforeClose?: (context: BrowserContext, page: Page) => Promise<void>;
+  /**
+   * Egress (SSRF) filter settings -- see ./egress.ts. Production code does
+   * not pass this; the defaults are the strict policy.
+   */
+  egress?: EgressPolicyOptions;
+}
+
+/**
+ * A job failed because its URL, a redirect, or something the page loaded
+ * tried to reach a private/loopback/link-local/metadata address. A hard
+ * failure, not "needs your input": nothing the user could answer makes an
+ * internal address a legitimate job posting.
+ */
+export class SsrfBlockedError extends Error {
+  constructor(details: string) {
+    super(`ApplyBot refused to reach an internal address: ${details}`);
+    this.name = "SsrfBlockedError";
+  }
 }
 
 // Path components come from Postgres uuid columns, but check anyway: they
@@ -61,10 +86,10 @@ export function screenshotPathFor(
 }
 
 /**
- * Only http(s). Not SSRF protection (an http URL can still point at
- * localhost, the cloud metadata address, or a private network -- see the
- * ticket's learnings note); this only stops file:, data:, javascript:,
- * chrome: and similar from ever reaching the browser.
+ * Only http(s). Not SSRF protection by itself (an http URL can still point
+ * at localhost, the cloud metadata address, or a private network) -- that
+ * is ./egress.ts's job. This only stops file:, data:, javascript:, chrome:
+ * and similar from ever reaching the browser.
  */
 export function assertNavigableUrl(jobUrl: string): URL {
   let url: URL;
@@ -86,30 +111,77 @@ export async function runBrowserJob(
 ): Promise<ApplyJobResult> {
   const url = assertNavigableUrl(input.jobUrl);
   const screenshotPath = screenshotPathFor(options.screenshotDir, input);
+  assertLoopbackIsProxied();
 
-  const context = await browser.newContext({
-    // Nothing from one job may outlive it or leak into another.
-    acceptDownloads: false,
-    serviceWorkers: "block",
-    viewport: { width: 1280, height: 800 },
-  });
+  // Fail fast, with a clear message, on a job URL that already points
+  // inside. Not the enforcement point (that is the proxy below, which sees
+  // every hop, re-resolves, and pins the address it checked) -- just the
+  // first hop checked early, before a browser context even exists.
   try {
-    const page = await context.newPage();
-    page.setDefaultTimeout(options.navigationTimeoutMs ?? 30_000);
-    const response = await page.goto(url.href, { waitUntil: "load" });
-    await mkdir(path.dirname(screenshotPath), { recursive: true });
-    await page.screenshot({ path: screenshotPath, fullPage: false });
-    const result: ApplyJobResult = {
-      screenshotPath,
-      finalUrl: page.url(),
-      pageTitle: await page.title(),
-      httpStatus: response?.status() ?? null,
-    };
-    if (options.beforeClose) {
-      await options.beforeClose(context, page);
+    await resolvePublicAddress(
+      url.hostname,
+      Number(url.port || (url.protocol === "https:" ? 443 : 80)),
+      options.egress,
+    );
+  } catch (err) {
+    if (err instanceof EgressBlockedError) {
+      throw new SsrfBlockedError(err.message);
     }
-    return result;
+    throw err;
+  }
+
+  // This job's own filtering proxy: every request its context makes --
+  // each redirect hop, subresource, fetch, frame -- goes through it.
+  const proxy = await startEgressProxy(options.egress);
+  const failIfBlocked = () => {
+    if (proxy.blocked.length > 0) {
+      throw new SsrfBlockedError(proxy.blocked.map((b) => b.message).join("; "));
+    }
+  };
+  try {
+    const context = await browser.newContext({
+      // Nothing from one job may outlive it or leak into another.
+      acceptDownloads: false,
+      serviceWorkers: "block",
+      viewport: { width: 1280, height: 800 },
+      // No bypass list: Playwright then also forces loopback through it.
+      proxy: { server: proxy.server },
+    });
+    try {
+      const page = await context.newPage();
+      page.setDefaultTimeout(options.navigationTimeoutMs ?? 30_000);
+      let response: Awaited<ReturnType<Page["goto"]>>;
+      try {
+        response = await page.goto(url.href, { waitUntil: "load" });
+      } catch (err) {
+        // A blocked https hop surfaces as ERR_TUNNEL_CONNECTION_FAILED;
+        // report the real reason.
+        failIfBlocked();
+        throw err;
+      }
+      failIfBlocked();
+      const proxyError = response?.headers()["x-applybot-egress"];
+      if (proxyError !== undefined) {
+        throw new Error(`navigation failed: ${await response?.text()}`);
+      }
+      await mkdir(path.dirname(screenshotPath), { recursive: true });
+      await page.screenshot({ path: screenshotPath, fullPage: false });
+      const result: ApplyJobResult = {
+        screenshotPath,
+        finalUrl: page.url(),
+        pageTitle: await page.title(),
+        httpStatus: response?.status() ?? null,
+      };
+      if (options.beforeClose) {
+        await options.beforeClose(context, page);
+      }
+      // Anything the page reached for while we screenshotted it counts too.
+      failIfBlocked();
+      return result;
+    } finally {
+      await context.close();
+    }
   } finally {
-    await context.close();
+    await proxy.close();
   }
 }
