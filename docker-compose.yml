@@ -5,15 +5,15 @@ services:
   # so both the plain command and the dev-profile command end up starting
   # this service, just via different paths and different guarantees (see
   # the comment on `dev` below for the start-ordering details and its
-  # limits). Referenced by `dev`'s POSTGRES_HOST above. Not previously
+  # limits). Referenced by `dev`'s POSTGRES_HOST below. Not previously
   # defined in this file even though `dev` already assumed it existed;
   # added here by the data-model ticket (d67bfbc), which needed a real
-  # Postgres to run migrations against. RabbitMQ is referenced the same way
-  # (dead RABBITMQ_* env vars on `dev` and in .env.example -- separate
-  # hygiene ticket) but was never defined as a service in this file, and per
-  # the 2026-12-09 decision in CLAUDE.md, never will be: ApplyBot's job
-  # queue is a Postgres table (`applybot_jobs`, `FOR UPDATE SKIP LOCKED`),
-  # not a message broker.
+  # Postgres to run migrations against. RabbitMQ was referenced the same
+  # way -- dead RABBITMQ_* env vars on `dev` and in .env.example, removed
+  # by hygiene ticket 6f20580 -- but was never defined as a service in this
+  # file, and per the 2026-12-09 decision in CLAUDE.md, never will be:
+  # ApplyBot's job queue is a Postgres table (`applybot_jobs`, `FOR UPDATE
+  # SKIP LOCKED`), not a message broker.
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
@@ -26,20 +26,38 @@ services:
       #
       # Deliberately no `env_file: - .env` on this service (unlike `dev`
       # below): that would inject the WHOLE .env file -- ANTHROPIC_API_KEY,
-      # GOOGLE_CLIENT_SECRET, SECRET_ENCRYPTION_KEY, RABBITMQ_DEFAULT_PASS,
-      # all of it -- into the Postgres container for no reason. These three vars are the
-      # only ones Postgres's image actually reads, so they're listed
+      # GOOGLE_CLIENT_SECRET, SECRET_ENCRYPTION_KEY, all of it -- into the
+      # Postgres container for no reason. These three vars are the only
+      # ones Postgres's image actually reads, so they're listed
       # individually instead.
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB}
     ports:
-      # Loopback only, same reasoning as `dev`'s ports above. Published on
-      # the HOST side at POSTGRES_PORT (.env.example's host-side port for
-      # code/tools connecting in -- defaults to 5432 if unset, e.g. when
-      # another local Postgres already owns 5432) but always the
-      # container's native 5432 on the right of the mapping -- that's fixed
-      # by the postgres image itself, not configurable via env.
+      # Loopback only, same reasoning as `dev`'s ports below. Published on
+      # the HOST side at POSTGRES_PORT -- defaults to 5432 if unset -- but
+      # always the container's native 5432 on the right of the mapping;
+      # that's fixed by the postgres image itself, not configurable via env.
+      #
+      # Port-clash remedy (e.g. another local Postgres already owns 5432 on
+      # your Mac): do NOT set POSTGRES_PORT in .env to work around this --
+      # see .env.example's Postgres section. .env is also loaded into the
+      # `dev` container below via `env_file:`, and mergeDotenvOverAmbient()
+      # (apps/api/scripts/dev-env.ts) layers .env OVER whatever's already
+      # ambient when `pnpm dev` runs inside that container -- including
+      # `dev`'s own POSTGRES_PORT: 5432 (its `environment:` block below,
+      # the literal the container actually uses to reach `postgres`). A
+      # POSTGRES_PORT set in .env to fix a HOST-side clash would also
+      # silently redirect every in-container connection to that same wrong
+      # port -- ticket 86d8cc7's bug class, latent here on PORT. Instead,
+      # export it only for the one `docker compose` invocation that needs a
+      # different host port, e.g.:
+      #
+      #   POSTGRES_PORT=5433 docker compose up -d
+      #
+      # A shell-exported value takes precedence over any `.env` file for
+      # Compose's own `${...}` substitution here, without ever being
+      # written to .env or reaching the `dev` container's environment.
       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
@@ -177,9 +195,6 @@ services:
       # localhost -- localhost inside this container is this container.
       POSTGRES_HOST: postgres
       POSTGRES_PORT: 5432
-      RABBITMQ_HOST: rabbitmq
-      RABBITMQ_PORT: 5672
-      RABBITMQ_MANAGEMENT_PORT: 15672
     volumes:
       - .:/workspace
     working_dir: /workspace
