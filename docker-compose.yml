@@ -84,22 +84,39 @@ services:
       retries: 15
   dev:
     # Not started by a plain `docker compose up -d` -- only postgres and
-    # rabbitmq are (the profiles list on THIS service, not on the others).
-    # Building this image compiles git-bug from source at a pinned tag
-    # (v0.10.1, see Dockerfile), which involves Go downloading its own
+    # postgres-test are (the profiles list on THIS service, not on the
+    # others). Building this image compiles git-bug from source at a pinned
+    # tag (v0.10.1, see Dockerfile), which involves Go downloading its own
     # newer toolchain (~100-150MB) on a cold cache -- no webui/Vite build is
     # involved at this tag. Still worth keeping off the default `up -d` path:
-    # gating Postgres/RabbitMQ behind any image build would be a bad first
-    # impression for a ticket that only asked for infra. Run `docker compose
-    # --profile dev up -d --build` (or `docker compose up -d --build dev`)
-    # to include it.
+    # gating Postgres behind any image build would be a bad first impression
+    # for a ticket that only asked for infra. Run `docker compose --profile
+    # dev up -d --build` (or `docker compose up -d --build dev`) to include
+    # it.
+    #
+    # depends_on below brings postgres (and postgres-test) up as part of
+    # that same command, so `--profile dev up -d --build dev` no longer
+    # requires starting Postgres yourself first -- see ticket a6f9b24. The
+    # `condition: service_healthy` on postgres means this container won't
+    # report "up" until pg_isready succeeds, so anything running inside it
+    # that connects on first boot (e.g. the ApplyBot worker) finds Postgres
+    # already reachable instead of racing it. postgres-test only needs
+    # `service_started`: it's reached solely via a manually-run `pnpm -r
+    # test` well after the container is up, and it holds nothing but
+    # throwaway fixtures, so there's no correctness reason to block this
+    # container's own readiness on postgres-test's healthcheck too.
+    depends_on:
+      postgres:
+        condition: service_healthy
+      postgres-test:
+        condition: service_started
     profiles: ["dev"]
     build:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
     ports:
-      # Loopback only -- same reasoning as postgres/rabbitmq above. Neither
+      # Loopback only -- same reasoning as postgres/postgres-test above. Neither
       # apps/api's Fastify server nor apps/web's Vite dev server is exposed
       # here by default: `docker compose --profile dev up` alone gets you a
       # shell, not a browsable app. `pnpm dev` still has to be run inside
