@@ -2,7 +2,7 @@ import { readWebAppBaseUrl } from "../auth/config.js";
 
 /**
  * Configuration and timing constants for the pre-auth resume upload step
- * (ticket 95e99a7).
+ * (ticket 95e99a7) and for resume management generally (ticket 63b9edb).
  *
  * Mirrors src/auth/config.ts's split between "what's independent of how a
  * session got created" and "the thing that created it" -- here, the cookie
@@ -12,6 +12,18 @@ import { readWebAppBaseUrl } from "../auth/config.js";
 
 /** Fastify's own default bodyLimit is 1MB; raised per-route (not globally -- see app.ts) for real resume files. */
 export const MAX_RESUME_SIZE_BYTES = 10 * 1024 * 1024;
+
+/**
+ * Epic 2876bb5 decision 1: storage is unlimited, but at most this many of
+ * a user's resumes may be SELECTED for scoring at once. Scoring is one
+ * Anthropic API call per job x resume (ticket 9e54e6e priced the 1x
+ * case), so this is a real cost control, not a UI nicety -- enforced
+ * server-side in both PUT /resumes/selected-for-scoring
+ * (src/resumes/routes.ts) and, redundantly, setSelectedResumesForScoring
+ * (src/db/queries.ts), never only in a client that could simply omit the
+ * check.
+ */
+export const MAX_SELECTED_RESUMES_FOR_SCORING = 3;
 
 /** Cookie carrying the random correlation token between an anonymous upload and the OAuth callback that links it to a user. */
 export const RESUME_TOKEN_COOKIE_NAME = "fjf_resume_token";

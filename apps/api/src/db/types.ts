@@ -154,13 +154,23 @@ export interface SearchPreferences {
  * bytea payload to travel through application code any further than the
  * one INSERT that writes it. userId is null until the Google OAuth callback
  * links this upload to a real signed-in user (see linkResumeToUser).
+ *
+ * name and selectedForScoring (ticket 63b9edb, epic 2876bb5) are both
+ * guaranteed non-null for every row, by this project's usual "the column
+ * is NOT NULL, and the one write path that can create a row always
+ * resolves a value before writing" pattern -- see the migration that
+ * added them and createAnonymousResumeUpload's own comment.
  */
 export interface Resume {
   id: string;
   userId: string | null;
+  /** User-chosen (or filename-derived default) label -- see src/resumes/name.ts. Never empty. */
+  name: string;
   fileName: string;
   contentType: string;
   fileSize: number;
+  /** Whether this resume currently counts toward the user's own 3-resume scoring cap (MAX_SELECTED_RESUMES_FOR_SCORING, src/resumes/config.ts). */
+  selectedForScoring: boolean;
   createdAt: Date;
 }
 

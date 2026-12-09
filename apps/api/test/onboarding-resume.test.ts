@@ -813,3 +813,164 @@ describe("findLatestResumeFileForUser", () => {
     expect(result?.fileBytes.equals(newerBytes)).toBe(true);
   });
 });
+
+// --------------------------------------------------------------------------
+// The optional `name` field (ticket 63b9edb, epic 2876bb5 decision 2): an
+// EXPLICITLY-sent name is validated and can fail the request; an OMITTED
+// one falls back to deriveResumeName(fileName) instead -- see
+// src/resumes/name.ts and src/resumes/routes.ts for the split. Builds its
+// own multipart body (supporting an optional `name` FIELD part, in either
+// order relative to the file part) rather than reusing multipartResumeBody
+// above, which only ever sends one file part.
+// --------------------------------------------------------------------------
+
+function multipartResumeBodyWithName(options: {
+  boundary?: string;
+  fileName?: string;
+  contentType?: string;
+  content?: string | Buffer;
+  name?: string;
+  nameFirst?: boolean;
+}): { boundary: string; payload: Buffer } {
+  const boundary = options.boundary ?? "test-boundary-name";
+  const fileName = options.fileName ?? "resume.pdf";
+  const contentType = options.contentType ?? "application/pdf";
+  const content = options.content ?? "%PDF-1.4 fake resume bytes for test purposes only";
+  const contentBuffer = typeof content === "string" ? Buffer.from(content) : content;
+  const nameFirst = options.nameFirst ?? true;
+
+  const fileSegment = Buffer.concat([
+    Buffer.from(
+      [
+        `--${boundary}`,
+        `Content-Disposition: form-data; name="resume"; filename="${fileName}"`,
+        `Content-Type: ${contentType}`,
+        "",
+        "",
+      ].join("\r\n"),
+    ),
+    contentBuffer,
+    Buffer.from("\r\n"),
+  ]);
+
+  const nameSegment =
+    options.name === undefined
+      ? Buffer.alloc(0)
+      : Buffer.from(
+          [
+            `--${boundary}`,
+            `Content-Disposition: form-data; name="name"`,
+            "",
+            `${options.name}\r\n`,
+          ].join("\r\n"),
+        );
+
+  const tail = Buffer.from(`--${boundary}--\r\n`);
+
+  const payload =
+    options.name === undefined
+      ? Buffer.concat([fileSegment, tail])
+      : nameFirst
+        ? Buffer.concat([nameSegment, fileSegment, tail])
+        : Buffer.concat([fileSegment, nameSegment, tail]);
+
+  return { boundary, payload };
+}
+
+async function uploadResumeWithName(
+  app: ReturnType<typeof buildApp>,
+  overrides: Parameters<typeof multipartResumeBodyWithName>[0] = {},
+) {
+  const { boundary, payload } = multipartResumeBodyWithName(overrides);
+  return app.inject({
+    method: "POST",
+    url: "/onboarding/resume",
+    headers: { "content-type": `multipart/form-data; boundary=${boundary}` },
+    payload,
+  });
+}
+
+describe("POST /onboarding/resume -- the optional `name` field (ticket 63b9edb)", () => {
+  it("falls back to the filename-derived default when `name` is omitted entirely", async () => {
+    const app = buildApp({ logger: false });
+
+    const response = await uploadResumeWithName(app, { fileName: "Frontend_Resume_v3.pdf" });
+
+    expect(response.statusCode).toBe(200);
+    const row = await pool.query<{ name: string }>("SELECT name FROM resumes");
+    expect(row.rows).toHaveLength(1);
+    expect(row.rows[0].name).toBe("Frontend Resume v3");
+  });
+
+  it("uses an explicitly-sent name, trimmed, when it arrives BEFORE the file part", async () => {
+    const app = buildApp({ logger: false });
+
+    const response = await uploadResumeWithName(app, {
+      fileName: "resume.pdf",
+      name: "  My Custom Resume  ",
+      nameFirst: true,
+    });
+
+    expect(response.statusCode).toBe(200);
+    const row = await pool.query<{ name: string }>("SELECT name FROM resumes");
+    expect(row.rows[0].name).toBe("My Custom Resume");
+  });
+
+  it("also honors an explicitly-sent name when it arrives AFTER the file part -- request.parts(), not request.file()'s own fields snapshot, is what makes order not matter", async () => {
+    const app = buildApp({ logger: false });
+
+    const response = await uploadResumeWithName(app, {
+      fileName: "resume.pdf",
+      name: "Sent After The File",
+      nameFirst: false,
+    });
+
+    expect(response.statusCode).toBe(200);
+    const row = await pool.query<{ name: string }>("SELECT name FROM resumes");
+    expect(row.rows[0].name).toBe("Sent After The File");
+  });
+
+  it("400s an explicitly-sent, whitespace-only name instead of silently falling back to the derived default", async () => {
+    const app = buildApp({ logger: false });
+
+    const response = await uploadResumeWithName(app, {
+      fileName: "resume.pdf",
+      name: "   ",
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json()).toEqual({
+      error: "invalid_name",
+      message: "name must not be empty.",
+    });
+    // Nothing was stored -- a bad explicit name rejects the whole upload,
+    // it does not fall back and store something else instead.
+    expect((await pool.query("SELECT id FROM resumes")).rows).toHaveLength(0);
+  });
+
+  it("400s an explicit name containing a control character", async () => {
+    const app = buildApp({ logger: false });
+
+    const response = await uploadResumeWithName(app, {
+      fileName: "resume.pdf",
+      name: "resume\u0007name",
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect((response.json() as { error: string }).error).toBe("invalid_name");
+    expect((await pool.query("SELECT id FROM resumes")).rows).toHaveLength(0);
+  });
+
+  it("400s an explicit name longer than MAX_RESUME_NAME_LENGTH", async () => {
+    const app = buildApp({ logger: false });
+
+    const response = await uploadResumeWithName(app, {
+      fileName: "resume.pdf",
+      name: "a".repeat(201),
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect((response.json() as { error: string }).error).toBe("invalid_name");
+    expect((await pool.query("SELECT id FROM resumes")).rows).toHaveLength(0);
+  });
+});

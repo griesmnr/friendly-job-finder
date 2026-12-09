@@ -1,15 +1,35 @@
 import type { FastifyInstance, FastifyReply, preHandlerAsyncHookHandler } from "fastify";
+import { requireSession } from "../auth/session.js";
 import { generateToken, hashToken } from "../auth/tokens.js";
-import { createAnonymousResumeUpload, userHasResume } from "../db/queries.js";
-import { RESUME_TOKEN_COOKIE_NAME, resumeTokenCookieOptions } from "./config.js";
+import {
+  createAnonymousResumeUpload,
+  listResumesForUser,
+  renameResume,
+  setSelectedResumesForScoring,
+  userHasResume,
+} from "../db/queries.js";
+import type { Resume } from "../db/types.js";
+import {
+  MAX_SELECTED_RESUMES_FOR_SCORING,
+  RESUME_TOKEN_COOKIE_NAME,
+  resumeTokenCookieOptions,
+} from "./config.js";
+import { validateResumeName } from "./name.js";
 
 /**
- * The pre-auth resume upload step (ticket 95e99a7) -- replaces the old
- * POST /onboarding/resume stub, which accepted and discarded the file.
+ * Resume routes: the pre-auth upload step (ticket 95e99a7) plus, as of
+ * ticket 63b9edb (epic 2876bb5 child A), the signed-in management
+ * endpoints multiple resumes need -- list, rename, and choose which ones
+ * count toward scoring.
+ *
+ *     POST /onboarding/resume                 -- pre-auth, unauthenticated
+ *     GET  /resumes                           -- requireSession
+ *     PATCH /resumes/:id                      -- requireSession
+ *     PUT  /resumes/selected-for-scoring       -- requireSession
  *
  * The upload happens BEFORE Google sign-in (see SplashPage.tsx's own
  * reasoning for why resume-first is the better onboarding order), so
- * there is no user_id yet when this route runs. What it stores is an
+ * there is no user_id yet when that route runs. What it stores is an
  * anonymous, unlinked row plus a random correlation token, handed back in
  * an HttpOnly cookie -- the same shape src/auth/routes.ts already uses for
  * the OAuth state/PKCE verifier cookies, for the same reason: the browser
@@ -21,10 +41,89 @@ import { RESUME_TOKEN_COOKIE_NAME, resumeTokenCookieOptions } from "./config.js"
  * GET /auth/google (src/auth/routes.ts) is what actually enforces "no
  * resume, no sign-in" -- this module does not gate anything on its own; it
  * only produces the state that route and the OAuth callback depend on.
+ *
+ * The three signed-in endpoints all use requireSession (src/auth/
+ * session.ts) and filter every query on the signed-in user's own id --
+ * the same per-user ownership pattern every other per-user route in this
+ * app already uses (see e.g. applications/routes.ts's not-interested
+ * route), not a new one invented here. A resume that exists but belongs
+ * to someone else answers exactly the same 404 as one that does not
+ * exist at all; see src/db/queries.ts's "Resume management" section
+ * header comment for why that's deliberate.
  */
 
 export interface OnboardingResumeResponse {
   status: "received";
+}
+
+/**
+ * The wire shape for a resume everywhere it's returned to a signed-in
+ * client -- GET /resumes, PATCH /resumes/:id, and PUT /resumes/selected-
+ * for-scoring all answer with this (the latter two the single resume they
+ * acted on, except the selection endpoint, which answers with the whole
+ * updated list -- see that route's own comment). Deliberately never
+ * includes file bytes (see Resume's own doc comment in src/db/types.ts).
+ *
+ * Not exported from @friendly-job-finder/shared: this ticket is schema +
+ * API only (no web/UI changes at all -- see the ticket's "Out" section),
+ * so there is no apps/web caller yet to share this type with. Whoever
+ * builds the splash upload UI (child B) or the preferences picker (child
+ * E) should mirror this shape into packages/shared alongside their own
+ * fetch code, the same way every other *Response type there already
+ * does for its route.
+ */
+export interface ResumeSummaryResponse {
+  id: string;
+  name: string;
+  fileName: string;
+  contentType: string;
+  fileSize: number;
+  selectedForScoring: boolean;
+  createdAt: string;
+}
+
+export interface ListResumesResponse {
+  resumes: ResumeSummaryResponse[];
+}
+
+function toResumeSummaryResponse(resume: Resume): ResumeSummaryResponse {
+  return {
+    id: resume.id,
+    name: resume.name,
+    fileName: resume.fileName,
+    contentType: resume.contentType,
+    fileSize: resume.fileSize,
+    selectedForScoring: resume.selectedForScoring,
+    createdAt: resume.createdAt.toISOString(),
+  };
+}
+
+/** Same shape/posture as every other per-route `badRequest` helper in this
+ * codebase (e.g. applications/routes.ts, preferences/routes.ts) --
+ * duplicated locally rather than imported, matching how those two don't
+ * share one either. */
+function badRequest(reply: FastifyReply, error: string, message: string): FastifyReply {
+  return reply.code(400).send({ error, message });
+}
+
+/** Same pattern as applications/routes.ts's UUID_PATTERN -- duplicated
+ * locally for the same reason that file's own copy isn't imported from
+ * anywhere else. */
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * A required JSON object body, rejecting a primitive, array, or null --
+ * same "parseBody" shape as preferences/routes.ts's own version (that
+ * file's copy is tied to its own specific field list in its error
+ * message, so it isn't reused verbatim here).
+ */
+function requireBodyObject(
+  raw: unknown,
+): { ok: true; value: Record<string, unknown> } | { ok: false; message: string } {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return { ok: false, message: "Request body must be a JSON object." };
+  }
+  return { ok: true, value: raw as Record<string, unknown> };
 }
 
 export function registerResumeRoutes(app: FastifyInstance): void {
@@ -32,16 +131,27 @@ export function registerResumeRoutes(app: FastifyInstance): void {
    * Accepts one resume file as multipart/form-data and stores it, unlinked
    * to any user. @fastify/multipart (registered in app.ts, with
    * limits.fileSize matching MAX_RESUME_SIZE_BYTES) is what turns the
-   * incoming stream into `request.file()` here; it also throws a 413
-   * (FST_REQ_FILE_TOO_LARGE) from `toBuffer()` below if the part exceeds
-   * that limit, which Fastify's default error handler maps to a 413
-   * response on its own -- no explicit catch needed for that case.
+   * incoming stream into `request.parts()` here; it also throws a 413
+   * (FST_REQ_FILE_TOO_LARGE) from a file part's `toBuffer()` below if the
+   * part exceeds that limit, which Fastify's default error handler maps
+   * to a 413 response on its own -- no explicit catch needed for that
+   * case.
    *
    * bodyLimit is still set per-route, same as the old stub: Fastify's own
    * default (1MB) applies to the whole incoming request regardless of
    * content type, independently of @fastify/multipart's own per-file
    * limit, and would reject an ordinary resume file before multipart
    * parsing ever got a look at it.
+   *
+   * Reads the whole multipart body via request.parts(), not the simpler
+   * request.file() (ticket 63b9edb, to support an optional `name` field
+   * alongside the file): a MultipartFile's own `.fields` snapshot only
+   * reflects fields that were parsed BEFORE that file part resolved, so
+   * relying on it would silently miss a `name` field the client happens
+   * to send AFTER the file part in the multipart body. Iterating
+   * request.parts() directly sees every part regardless of order.
+   * @fastify/multipart's plugin-level `files: 1` limit (app.ts) still
+   * applies no matter which API reads the stream.
    */
   app.post(
     "/onboarding/resume",
@@ -54,16 +164,51 @@ export function registerResumeRoutes(app: FastifyInstance): void {
         });
       }
 
-      const file = await request.file();
-      if (file === undefined) {
+      let fileName: string | undefined;
+      let contentType: string | undefined;
+      let fileBytes: Buffer | undefined;
+      let rawName: string | undefined;
+
+      for await (const part of request.parts()) {
+        if (part.type === "file") {
+          if (fileBytes !== undefined) {
+            // The plugin's own files:1 limit already rejects a second
+            // file part before this ever runs; this is just a defensive
+            // "keep the first" rather than silently overwriting it.
+            continue;
+          }
+          fileName = part.filename;
+          contentType = part.mimetype;
+          // Can throw @fastify/multipart's RequestFileTooLargeError
+          // (413) -- deliberately left uncaught; see this function's doc
+          // comment.
+          fileBytes = await part.toBuffer();
+        } else if (part.fieldname === "name" && typeof part.value === "string") {
+          rawName = part.value;
+        }
+      }
+
+      if (fileBytes === undefined || fileName === undefined || contentType === undefined) {
         return reply
           .code(400)
           .send({ error: "missing_file", message: "No resume file was provided." });
       }
 
-      // Can throw @fastify/multipart's RequestFileTooLargeError (413) --
-      // deliberately left uncaught; see this function's doc comment.
-      const fileBytes = await file.toBuffer();
+      // An EXPLICITLY-sent `name` field is validated and can fail the
+      // request (epic 2876bb5 decision 2's server-side half: "the server
+      // must never accept a nameless resume" covers a bad explicit name
+      // too, not just a missing one). An OMITTED field is NOT an error --
+      // that's the pre-auth-friendly half of decision 2 -- it's left
+      // undefined here and createAnonymousResumeUpload's own
+      // resolveResumeName falls back to deriveResumeName(fileName).
+      let name: string | undefined;
+      if (rawName !== undefined) {
+        const nameResult = validateResumeName(rawName);
+        if (!nameResult.ok) {
+          return badRequest(reply, "invalid_name", nameResult.message);
+        }
+        name = nameResult.value;
+      }
 
       // A fresh, unguessable token every upload -- see src/db/queries.ts's
       // linkResumeToUser for why a stable/reused token per visitor would be
@@ -76,9 +221,10 @@ export function registerResumeRoutes(app: FastifyInstance): void {
       const token = generateToken();
       await createAnonymousResumeUpload({
         correlationTokenHash: hashToken(token),
-        fileName: file.filename,
-        contentType: file.mimetype,
+        fileName,
+        contentType,
         fileBytes,
+        name,
       });
 
       // Deliberately NO resume analysis here (ticket c025609, review
@@ -92,6 +238,144 @@ export function registerResumeRoutes(app: FastifyInstance): void {
       reply.setCookie(RESUME_TOKEN_COOKIE_NAME, token, resumeTokenCookieOptions());
 
       return { status: "received" };
+    },
+  );
+
+  /**
+   * Lists the signed-in user's own resumes, most recently uploaded first.
+   * Never 404s -- a user with zero resumes (shouldn't happen past the
+   * dashboard gate, but this route isn't gated by requireResume) just
+   * gets an empty list, same "GET never fails for an unsaved/empty state"
+   * posture as GET /preferences.
+   */
+  app.get("/resumes", { preHandler: requireSession }, async (request) => {
+    const user = request.authUser as NonNullable<typeof request.authUser>;
+    const resumes = await listResumesForUser(user.id);
+    return { resumes: resumes.map(toResumeSummaryResponse) } satisfies ListResumesResponse;
+  });
+
+  /**
+   * Renames one of the signed-in user's own resumes. `name` is required
+   * in the body -- unlike the upload route, there is no "omitted falls
+   * back to a derived default" leniency here: this is an explicit user
+   * action ("rename this to X"), not a pre-auth upload trying to avoid a
+   * blocking field, so an omitted or blank name is simply rejected.
+   */
+  app.patch<{ Params: { id: string }; Body: unknown }>(
+    "/resumes/:id",
+    { preHandler: requireSession },
+    async (request, reply) => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+
+      if (!UUID_PATTERN.test(request.params.id)) {
+        return badRequest(reply, "invalid_id", "id must be a valid resume id.");
+      }
+
+      const bodyResult = requireBodyObject(request.body);
+      if (!bodyResult.ok) {
+        return badRequest(reply, "invalid_body", bodyResult.message);
+      }
+
+      const nameResult = validateResumeName(bodyResult.value.name);
+      if (!nameResult.ok) {
+        return badRequest(reply, "invalid_name", nameResult.message);
+      }
+
+      const updated = await renameResume(user.id, request.params.id, nameResult.value);
+      if (updated === null) {
+        // Deliberately the same response whether the id simply doesn't
+        // exist or belongs to a different user -- never a signal this
+        // endpoint exists under someone else's account (same posture as
+        // every other per-user lookup in this codebase; see
+        // applications/routes.ts's not-interested route for the
+        // identical comment on the identical choice).
+        return reply.code(404).send({
+          error: "resume_not_found",
+          message: "No resume with that id exists for this account.",
+        });
+      }
+
+      return toResumeSummaryResponse(updated);
+    },
+  );
+
+  /**
+   * Sets the FULL set of the signed-in user's resumes currently selected
+   * for scoring (epic 2876bb5 decision 1: at most
+   * MAX_SELECTED_RESUMES_FOR_SCORING at a time, storage unlimited). A PUT,
+   * not a PATCH: `resumeIds` is the complete desired selection, same "PUT
+   * replaces, it doesn't merge" contract as PUT /preferences -- sending
+   * `{ resumeIds: [] }` deselects everything.
+   *
+   * The cap is checked HERE (so a client sending 4+ ids gets a 400 that
+   * names the limit, per the ticket's acceptance criteria) AND, redundantly,
+   * inside setSelectedResumesForScoring itself (src/db/queries.ts) -- see
+   * that function's own comment for why both exist.
+   */
+  app.put<{ Body: unknown }>(
+    "/resumes/selected-for-scoring",
+    { preHandler: requireSession },
+    async (request, reply) => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+
+      const bodyResult = requireBodyObject(request.body);
+      if (!bodyResult.ok) {
+        return badRequest(reply, "invalid_body", bodyResult.message);
+      }
+
+      const rawIds = bodyResult.value.resumeIds;
+      if (!Array.isArray(rawIds) || rawIds.some((id) => typeof id !== "string")) {
+        return badRequest(reply, "invalid_resume_ids", "resumeIds must be an array of strings.");
+      }
+      if (rawIds.some((id: string) => !UUID_PATTERN.test(id))) {
+        return badRequest(
+          reply,
+          "invalid_resume_ids",
+          "resumeIds must contain only valid resume ids.",
+        );
+      }
+
+      // Distinct, not merely as-sent: the cap is a count of distinct
+      // resumes actually selected, not of array entries -- sending the
+      // same id 4 times selects ONE resume, not four, so it must not trip
+      // the cap below. (Postgres's own `id = ANY($1::uuid[])` in
+      // setSelectedResumesForScoring is unaffected by duplicates either
+      // way, but de-duplicating here keeps this route's own cap check,
+      // and its error message, accurate.)
+      const distinctIds = Array.from(new Set(rawIds as string[]));
+      if (distinctIds.length > MAX_SELECTED_RESUMES_FOR_SCORING) {
+        return badRequest(
+          reply,
+          "too_many_selected",
+          `At most ${MAX_SELECTED_RESUMES_FOR_SCORING} resumes may be selected for scoring at a time.`,
+        );
+      }
+
+      const result = await setSelectedResumesForScoring(user.id, distinctIds);
+      if (!result.ok) {
+        if (result.reason === "too_many_selected") {
+          // Unreachable given the identical check just above -- kept so
+          // this route still answers sensibly (rather than falling
+          // through to the 404 below) if that check is ever changed out
+          // from under this call. See setSelectedResumesForScoring's own
+          // comment for why the cap is enforced at both layers.
+          return badRequest(
+            reply,
+            "too_many_selected",
+            `At most ${MAX_SELECTED_RESUMES_FOR_SCORING} resumes may be selected for scoring at a time.`,
+          );
+        }
+        // Same "don't reveal whether it's someone else's" posture as
+        // PATCH /resumes/:id above: any id that isn't one of THIS user's
+        // own resumes -- missing entirely, or owned by someone else --
+        // answers the same 404.
+        return reply.code(404).send({
+          error: "resume_not_found",
+          message: "One or more resume ids do not exist for this account.",
+        });
+      }
+
+      return { resumes: result.resumes.map(toResumeSummaryResponse) } satisfies ListResumesResponse;
     },
   );
 }
