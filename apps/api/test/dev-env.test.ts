@@ -50,6 +50,25 @@ describe("mergeDotenvOverAmbient", () => {
     expect(overriddenKeys).toEqual([]);
   });
 
+  it("leaves an ambient POSTGRES_HOST intact when .env does not mention it (ticket 86d8cc7)", () => {
+    // Regression guard for ticket 86d8cc7: .env.example used to pin
+    // POSTGRES_HOST=localhost, which beat docker-compose.yml's correct
+    // in-container ambient value (POSTGRES_HOST=postgres, set via the
+    // `dev` service's `environment:` block) because .env wins over
+    // ambient (75235c3). The fix is to never mention POSTGRES_HOST in
+    // .env/.env.example at all -- this proves that, left unmentioned, the
+    // ambient "postgres" survives the merge untouched, same as any other
+    // key .env doesn't define.
+    const ambient = { POSTGRES_HOST: "postgres" };
+    const { env, overriddenKeys } = mergeDotenvOverAmbient(
+      "ANTHROPIC_API_KEY=sk-ant-REAL-value\n",
+      ambient,
+    );
+
+    expect(env.POSTGRES_HOST).toBe("postgres");
+    expect(overriddenKeys).toEqual([]);
+  });
+
   it("leaves a key genuinely absent from .env untouched, preserving the app's own default", () => {
     // Regression guard (ticket 75235c3 acceptance criteria): a var that
     // .env simply never mentions must NOT be forced to "" or any other
