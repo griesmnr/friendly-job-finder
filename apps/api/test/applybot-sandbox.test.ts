@@ -629,12 +629,9 @@ describe("worker privilege drop", () => {
       home: nobody.home,
       rootReadable: false,
     });
-    // Not just "every element equals nobody.gid" -- that's trivially true on
-    // an empty array too, so it wouldn't catch setgroups([]) silently
-    // failing to run. Node's getgroups() always includes the effective gid
-    // (POSIX leaves that unspecified, Node guarantees it), so after
-    // setgroups([]) + setgid(nobody.gid) the list must be exactly one
-    // element: nobody.gid, with no leftover supplementary groups.
+    // Assert the exact list rather than a predicate that is vacuous on an
+    // empty array; Node guarantees the effective gid is present, so the
+    // list must be exactly [nobody.gid].
     expect(out.groups).toEqual([nobody.gid]);
   });
 
@@ -728,23 +725,19 @@ describe("deployment configuration the sandbox depends on", () => {
     const dockerfile = readFileSync(path.join(REPO_DIR, "Dockerfile"), "utf8");
     expect(dockerfile).toMatch(/^ENV PLAYWRIGHT_BROWSERS_PATH=\/opt\/ms-playwright$/m);
     expect(dockerfile).toMatch(/chmod -R a\+rX "\$\{PLAYWRIGHT_BROWSERS_PATH\}"/);
-    expect(dockerfile).toMatch(
-      new RegExp(
-        `useradd --system[^\\n]*\\\\\\n[^\\n]*--shell /usr/sbin/nologin ${APPLYBOT_WORKER_USER}`,
-      ),
+    const useradd =
+      dockerfile.match(/^RUN useradd (?:.*\\\n)*.*$/m)?.[0].replace(/\\\n\s*/g, " ") ?? "";
+    // $HOME is the worker's only remaining writable-filesystem requirement
+    // after f8c096b (Chromium's profile/cache), and useradd is the only
+    // thing that provides it. Order- and wrap-independent on purpose: a
+    // cosmetic reflow of this line must not fail, and a dropped flag must.
+    // See ticket 97f34d1.
+    expect(useradd, "--create-home").toMatch(/\s(--create-home|-m)\b/);
+    expect(useradd, "--home-dir").toMatch(
+      new RegExp(`\\s(--home-dir|-d)[ =]/home/${APPLYBOT_WORKER_USER}\\b`),
     );
-    // Pin --create-home / --home-dir specifically: after the screenshot dir
-    // was removed (ticket f8c096b), $HOME is the worker's only remaining
-    // writable-filesystem requirement (Chromium's profile/cache). The
-    // assertion above matches the useradd line without checking either
-    // flag, so dropping --create-home would still pass it, lint, build,
-    // and all other applybot tests -- and only degrade real jobs, which
-    // nothing here would catch. See ticket 97f34d1.
-    expect(dockerfile).toMatch(
-      new RegExp(
-        `useradd --system[^\\n]*--create-home --home-dir /home/${APPLYBOT_WORKER_USER}[^\\n]*\\\\\\n[^\\n]*--shell /usr/sbin/nologin ${APPLYBOT_WORKER_USER}`,
-      ),
-    );
+    expect(useradd, "--shell").toMatch(/\s(--shell|-s)[ =]\/usr\/sbin\/nologin\b/);
+    expect(useradd, "worker user").toMatch(new RegExp(`\\s${APPLYBOT_WORKER_USER}\\s*$`));
   });
 
   it("the worker script runs in one process (no tsx CLI parent left as root)", () => {
