@@ -1,5 +1,16 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseEnv } from "node:util";
 import { describe, expect, it } from "vitest";
 import { mergeDotenvOverAmbient } from "../scripts/dev-env.js";
+
+// Same path math as apps/api/scripts/dev.ts's envPath: this file lives at
+// apps/api/test/, three levels under the repo root.
+const REPO_ROOT_ENV_EXAMPLE = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "../../../.env.example",
+);
 
 // Ticket 75235c3: found live that an already-exported ambient value for
 // ANTHROPIC_API_KEY/USAJOBS_API_KEY/USAJOBS_USER_AGENT/POSTGRES_HOST wins
@@ -50,23 +61,36 @@ describe("mergeDotenvOverAmbient", () => {
     expect(overriddenKeys).toEqual([]);
   });
 
-  it("leaves an ambient POSTGRES_HOST intact when .env does not mention it (ticket 86d8cc7)", () => {
-    // Regression guard for ticket 86d8cc7: .env.example used to pin
-    // POSTGRES_HOST=localhost, which beat docker-compose.yml's correct
-    // in-container ambient value (POSTGRES_HOST=postgres, set via the
-    // `dev` service's `environment:` block) because .env wins over
-    // ambient (75235c3). The fix is to never mention POSTGRES_HOST in
-    // .env/.env.example at all -- this proves that, left unmentioned, the
-    // ambient "postgres" survives the merge untouched, same as any other
-    // key .env doesn't define.
+  it("the committed .env.example does not pin POSTGRES_HOST/POSTGRES_PORT, and merging its real contents leaves an ambient POSTGRES_HOST=postgres intact (ticket 86d8cc7)", () => {
+    // Regression guard for ticket 86d8cc7. The previous version of this
+    // test only called mergeDotenvOverAmbient with a hand-written dotenv
+    // string that never mentioned POSTGRES_HOST -- true by construction,
+    // so it could not fail no matter what .env.example actually said, and
+    // it would have stayed green even with the bug's own line
+    // (POSTGRES_HOST=localhost) still committed. This version reads the
+    // REAL, committed .env.example off disk and merges ITS content, so a
+    // regression (re-adding POSTGRES_HOST=localhost/POSTGRES_PORT=5432 to
+    // the file) makes this fail for real.
+    //
+    // Verified to fail on the pre-fix tree: `git show main:.env.example`
+    // at this ticket's parent commit contains the uncommented
+    // "POSTGRES_HOST=localhost" / "POSTGRES_PORT=5432" lines this ticket
+    // removed -- parseEnv on that content defines POSTGRES_HOST, which
+    // fails the first assertion below, and merging it over
+    // {POSTGRES_HOST: "postgres"} overrides it to "localhost", which fails
+    // the second and third.
+    const dotenvFileContents = readFileSync(REPO_ROOT_ENV_EXAMPLE, "utf8");
+    const fileValues = parseEnv(dotenvFileContents);
+
+    expect(fileValues.POSTGRES_HOST).toBeUndefined();
+    expect(fileValues.POSTGRES_PORT).toBeUndefined();
+
     const ambient = { POSTGRES_HOST: "postgres" };
-    const { env, overriddenKeys } = mergeDotenvOverAmbient(
-      "ANTHROPIC_API_KEY=sk-ant-REAL-value\n",
-      ambient,
-    );
+    const { env, overriddenKeys } = mergeDotenvOverAmbient(dotenvFileContents, ambient);
 
     expect(env.POSTGRES_HOST).toBe("postgres");
-    expect(overriddenKeys).toEqual([]);
+    expect(overriddenKeys).not.toContain("POSTGRES_HOST");
+    expect(overriddenKeys).not.toContain("POSTGRES_PORT");
   });
 
   it("leaves a key genuinely absent from .env untouched, preserving the app's own default", () => {

@@ -17,9 +17,17 @@ export const API_ROOT = path.resolve(here, "..");
 // in-container POSTGRES_HOST=postgres) these scripts merged silently --
 // unlike scripts/dev.ts, which has warned on exactly this since 75235c3.
 // Returning overriddenKeys lets each caller warn at parity with dev.ts.
+//
+// Also warns (same as dev.ts) when .env itself is missing, rather than
+// silently falling back to the ambient environment alone -- true for
+// EVERY worktree, since .env is gitignored and lives only at the repo's
+// actual root (/workspace), not under .worktrees/<id>/.
 export function loadDotenvIntoProcessEnv(): string[] {
   const envPath = path.resolve(here, "../../../.env");
   if (!existsSync(envPath)) {
+    console.warn(
+      `[applybot] no .env found at ${envPath} -- starting with only the ambient environment.`,
+    );
     return [];
   }
   const { env, overriddenKeys } = mergeDotenvOverAmbient(
