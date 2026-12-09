@@ -41,23 +41,40 @@ services:
       #
       # Port-clash remedy (e.g. another local Postgres already owns 5432 on
       # your Mac): do NOT set POSTGRES_PORT in .env to work around this --
-      # see .env.example's Postgres section. .env is also loaded into the
-      # `dev` container below via `env_file:`, and mergeDotenvOverAmbient()
-      # (apps/api/scripts/dev-env.ts) layers .env OVER whatever's already
-      # ambient when `pnpm dev` runs inside that container -- including
-      # `dev`'s own POSTGRES_PORT: 5432 (its `environment:` block below,
-      # the literal the container actually uses to reach `postgres`). A
-      # POSTGRES_PORT set in .env to fix a HOST-side clash would also
-      # silently redirect every in-container connection to that same wrong
-      # port -- ticket 86d8cc7's bug class, latent here on PORT. Instead,
-      # export it only for the one `docker compose` invocation that needs a
-      # different host port, e.g.:
+      # see .env.example's Postgres section. `dev`'s own `environment:`
+      # block below hardcodes POSTGRES_PORT: 5432 as a literal, which
+      # outranks both `env_file:` and shell pass-through for what lands in
+      # that container -- so .env can't leak a different value in via that
+      # path. The actual override risk is apps/api/scripts/dev-env.ts's
+      # mergeDotenvOverAmbient(), which re-reads .env off disk and layers
+      # it OVER whatever's already ambient (including that hardcoded 5432)
+      # whenever `pnpm dev` runs inside `dev`. A POSTGRES_PORT set in .env
+      # to fix a HOST-side clash would still reach the app through that
+      # path and silently redirect every in-container connection to the
+      # same wrong port -- ticket 86d8cc7's bug class, latent here on PORT.
       #
-      #   POSTGRES_PORT=5433 docker compose up -d
+      # Instead, prefix the port on every `docker compose` command that
+      # touches this stack (up, recreate, etc. -- not a one-time export;
+      # the published port reverts the moment you omit it), e.g.:
       #
-      # A shell-exported value takes precedence over any `.env` file for
+      #   POSTGRES_PORT=5434 docker compose up -d
+      #
+      # A shell-prefixed value takes precedence over any `.env` file for
       # Compose's own `${...}` substitution here, without ever being
       # written to .env or reaching the `dev` container's environment.
+      # Picked 5434, not 5433: 5433 is already `postgres-test`'s published
+      # port (POSTGRES_TEST_PORT below), and this same `docker compose up`
+      # starts both services (neither has a profile) -- publishing on 5433
+      # here would collide with it. Any free port works; just not 5432 (the
+      # clash you're dodging) or 5433 (already taken).
+      #
+      # This only changes what's reachable from the HOST. Point host-side
+      # tools (psql, a GUI client, anything NOT running inside `dev`) at
+      # the new port explicitly -- `readPostgresConfig()` still defaults to
+      # 5432 when POSTGRES_PORT is unset on the host, which is exactly the
+      # port something else now owns. For example:
+      #
+      #   POSTGRES_HOST=localhost POSTGRES_PORT=5434 psql -U jobsearch
       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
