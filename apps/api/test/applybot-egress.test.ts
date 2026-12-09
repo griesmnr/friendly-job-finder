@@ -1,11 +1,8 @@
 import { type Socket as UdpSocket, createSocket } from "node:dgram";
-import { mkdtemp, rm } from "node:fs/promises";
 import { type Server, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import { type Browser, type Page, chromium } from "playwright";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   SsrfBlockedError,
   launchFilteredChromium,
@@ -69,7 +66,6 @@ async function close(counted: Counted | undefined): Promise<void> {
 let browser: Browser;
 let site: Counted;
 let internal: Counted;
-let screenshotDir: string;
 
 beforeAll(async () => {
   browser = await launchFilteredChromium({ sandbox: TEST_CHROMIUM_SANDBOX });
@@ -106,15 +102,10 @@ afterAll(async () => {
   await close(internal);
 });
 
-beforeEach(async () => {
-  screenshotDir = await mkdtemp(path.join(tmpdir(), "applybot-egress-"));
+beforeEach(() => {
   internal.connections = 0;
   internal.paths.length = 0;
   site.paths.length = 0;
-});
-
-afterEach(async () => {
-  await rm(screenshotDir, { recursive: true, force: true });
 });
 
 function siteUrl(p: string, host = "127.0.0.1"): string {
@@ -130,7 +121,6 @@ function run(jobUrl: string, resolve?: Resolver) {
     browser,
     { ...ID, jobUrl },
     {
-      screenshotDir,
       navigationTimeoutMs: 15_000,
       egress: { unsafeAllowedAddresses: [`127.0.0.1:${site.port}`], resolve },
     },
@@ -395,7 +385,6 @@ describe("WebRTC cannot reach internal addresses around the proxy (real Chromium
       browser,
       { ...ID, jobUrl: siteUrl(`/webrtc?stun=${stun.port}`) },
       {
-        screenshotDir,
         navigationTimeoutMs: 15_000,
         egress: { unsafeAllowedAddresses: [`127.0.0.1:${site.port}`] },
         beforeClose: async (_context, page) => {
@@ -416,7 +405,7 @@ describe("WebRTC cannot reach internal addresses around the proxy (real Chromium
       runBrowserJob(
         unfiltered,
         { ...ID, jobUrl: siteUrl("/x") },
-        { screenshotDir, egress: { unsafeAllowedAddresses: [`127.0.0.1:${site.port}`] } },
+        { egress: { unsafeAllowedAddresses: [`127.0.0.1:${site.port}`] } },
       ),
     ).rejects.toThrow(/launchFilteredChromium/);
     expect(site.paths).toEqual([]);

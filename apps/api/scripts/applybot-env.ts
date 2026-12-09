@@ -10,8 +10,6 @@ import { mergeDotenvOverAmbient } from "./dev-env.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
-export const API_ROOT = path.resolve(here, "..");
-
 // Ticket 86d8cc7: this used to discard overriddenKeys entirely, so when
 // .env overrode an already-correct ambient value (e.g. docker-compose.yml's
 // in-container POSTGRES_HOST=postgres) these scripts merged silently --

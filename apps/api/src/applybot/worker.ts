@@ -31,7 +31,6 @@ export interface WorkerLogger {
 }
 
 export interface ApplyBotWorkerOptions {
-  screenshotDir: string;
   /** Max browser contexts (jobs) open at once. Default 2 -- see the ticket's learnings note. */
   concurrency?: number;
   /** How long to wait after finding nothing to claim. Default 1000ms. */
@@ -124,7 +123,6 @@ export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWo
           jobUrl: job.jobUrl,
         },
         {
-          screenshotDir: options.screenshotDir,
           navigationTimeoutMs: options.navigationTimeoutMs,
           beforeClose: options.beforeClose,
           egress: options.egress,

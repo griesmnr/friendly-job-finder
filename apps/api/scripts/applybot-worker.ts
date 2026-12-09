@@ -4,10 +4,10 @@
 //   pnpm --filter @friendly-job-finder/api applybot:worker
 //
 // Polls applybot_jobs (Postgres -- see src/applybot/jobs.ts), opens each
-// claimed job's URL in its own isolated browser context, screenshots it to
-// $APPLYBOT_SCREENSHOT_DIR/<userId>/<applicationId>/<jobId>.png (default
-// apps/api/var/applybot-screenshots, gitignored), and records the outcome
-// on the row. Ctrl-C / SIGTERM lets in-flight jobs finish first.
+// claimed job's URL in its own isolated browser context, and records the
+// outcome on the row. Ctrl-C / SIGTERM lets in-flight jobs finish first.
+// (Screenshot capture, and the $APPLYBOT_SCREENSHOT_DIR it used to write
+// to, were removed by ticket f8c096b -- see src/applybot/browser-job.ts.)
 //
 // A separate process from `pnpm dev` on purpose: see src/applybot/worker.ts.
 //
@@ -23,22 +23,16 @@
 // stay root when pnpm is run as root; it shares only inherited stdio with
 // the worker. Starting the worker as `applybot` directly avoids even that.)
 // --------------------------------------------------------------------------
-import path from "node:path";
 import { launchFilteredChromium } from "../src/applybot/browser-job.js";
 import { createApplyBotWorker } from "../src/applybot/worker.js";
 import { closePool } from "../src/db/client.js";
 import {
-  API_ROOT,
   loadDotenvIntoProcessEnv,
   parseChromiumSandboxMode,
   parseConcurrency,
   warnOnOverriddenKeys,
 } from "./applybot-env.js";
-import {
-  APPLYBOT_WORKER_USER,
-  assertWritableDir,
-  dropRootPrivileges,
-} from "./applybot-privileges.js";
+import { APPLYBOT_WORKER_USER, dropRootPrivileges } from "./applybot-privileges.js";
 
 const log = (level: string) => (obj: object, msg: string) =>
   console.log(JSON.stringify({ time: new Date().toISOString(), level, msg, ...obj }));
@@ -46,14 +40,10 @@ const log = (level: string) => (obj: object, msg: string) =>
 async function main(): Promise<void> {
   warnOnOverriddenKeys(loadDotenvIntoProcessEnv());
 
-  const screenshotDir = path.resolve(
-    process.env.APPLYBOT_SCREENSHOT_DIR ?? path.join(API_ROOT, "var", "applybot-screenshots"),
-  );
   const concurrency = parseConcurrency(process.env.APPLYBOT_CONCURRENCY);
   const chromiumSandbox = parseChromiumSandboxMode(process.env.APPLYBOT_CHROMIUM_SANDBOX);
 
-  const droppedTo = dropRootPrivileges(APPLYBOT_WORKER_USER, screenshotDir);
-  assertWritableDir(screenshotDir);
+  const droppedTo = dropRootPrivileges(APPLYBOT_WORKER_USER);
   log("info")(
     { uid: process.getuid?.(), gid: process.getgid?.(), droppedFromRoot: droppedTo !== null },
     "applybot worker running unprivileged",
@@ -71,13 +61,12 @@ async function main(): Promise<void> {
   log("info")({ chromiumSandbox }, "applybot chromium preflight passed");
 
   const worker = createApplyBotWorker({
-    screenshotDir,
     concurrency,
     chromiumSandbox,
     logger: { info: log("info"), error: log("error") },
   });
   worker.start();
-  log("info")({ screenshotDir, concurrency, chromiumSandbox }, "applybot worker started");
+  log("info")({ concurrency, chromiumSandbox }, "applybot worker started");
 
   let stopping = false;
   async function shutdown(signal: NodeJS.Signals): Promise<void> {
