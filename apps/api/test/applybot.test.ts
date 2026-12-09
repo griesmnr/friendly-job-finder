@@ -8,8 +8,12 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { type Browser, type Cookie, chromium } from "playwright";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { DEFAULT_APPLYBOT_CONCURRENCY, parseConcurrency } from "../scripts/applybot-env.js";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  DEFAULT_APPLYBOT_CONCURRENCY,
+  parseConcurrency,
+  warnOnOverriddenKeys,
+} from "../scripts/applybot-env.js";
 import { assertNavigableUrl, screenshotPathFor } from "../src/applybot/browser-job.js";
 import {
   type ApplyJob,
@@ -133,6 +137,32 @@ describe("APPLYBOT_CONCURRENCY parsing", () => {
       "99999999999999999999",
     ]) {
       expect(parseConcurrency(raw), JSON.stringify(raw)).toBe(DEFAULT_APPLYBOT_CONCURRENCY);
+    }
+  });
+});
+
+describe("warnOnOverriddenKeys", () => {
+  it("stays silent when nothing was overridden", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      warnOnOverriddenKeys([]);
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("names every overridden key when warning (parity with scripts/dev.ts)", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      warnOnOverriddenKeys(["POSTGRES_HOST", "ANTHROPIC_API_KEY"]);
+      expect(warn).toHaveBeenCalledTimes(1);
+      const [message] = warn.mock.calls[0];
+      expect(message).toContain("POSTGRES_HOST");
+      expect(message).toContain("ANTHROPIC_API_KEY");
+      expect(message).toContain("75235c3");
+    } finally {
+      warn.mockRestore();
     }
   });
 });

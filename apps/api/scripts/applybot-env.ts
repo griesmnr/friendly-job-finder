@@ -12,13 +12,41 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 
 export const API_ROOT = path.resolve(here, "..");
 
-export function loadDotenvIntoProcessEnv(): void {
+// Ticket 86d8cc7: this used to discard overriddenKeys entirely, so when
+// .env overrode an already-correct ambient value (e.g. docker-compose.yml's
+// in-container POSTGRES_HOST=postgres) these scripts merged silently --
+// unlike scripts/dev.ts, which has warned on exactly this since 75235c3.
+// Returning overriddenKeys lets each caller warn at parity with dev.ts.
+//
+// Also warns (same as dev.ts) when .env itself is missing, rather than
+// silently falling back to the ambient environment alone -- true for
+// EVERY worktree, since .env is gitignored and lives only at the repo's
+// actual root (/workspace), not under .worktrees/<id>/.
+export function loadDotenvIntoProcessEnv(): string[] {
   const envPath = path.resolve(here, "../../../.env");
   if (!existsSync(envPath)) {
+    console.warn(
+      `[applybot] no .env found at ${envPath} -- starting with only the ambient environment.`,
+    );
+    return [];
+  }
+  const { env, overriddenKeys } = mergeDotenvOverAmbient(
+    readFileSync(envPath, "utf8"),
+    process.env,
+  );
+  Object.assign(process.env, env);
+  return overriddenKeys;
+}
+
+// Shared warning text, worded to match scripts/dev.ts's existing one so the
+// two are recognizably the same check.
+export function warnOnOverriddenKeys(overriddenKeys: string[]): void {
+  if (overriddenKeys.length === 0) {
     return;
   }
-  const { env } = mergeDotenvOverAmbient(readFileSync(envPath, "utf8"), process.env);
-  Object.assign(process.env, env);
+  console.warn(
+    `[applybot] .env overrode ${overriddenKeys.length} already-set ambient env var(s) that disagreed with it: ${overriddenKeys.join(", ")}. .env wins, per ticket 75235c3. If this is a surprise, something is exporting stale values into this shell/container from outside .env -- worth tracking down rather than ignoring.`,
+  );
 }
 
 // APPLYBOT_CHROMIUM_SANDBOX (ticket 88c8cc0): unset/"required" keeps

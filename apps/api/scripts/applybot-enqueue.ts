@@ -7,9 +7,9 @@
 // (scripts/applybot-worker.ts) to pick up.
 import { enqueueApplyJob } from "../src/applybot/jobs.js";
 import { closePool } from "../src/db/client.js";
-import { loadDotenvIntoProcessEnv } from "./applybot-env.js";
+import { loadDotenvIntoProcessEnv, warnOnOverriddenKeys } from "./applybot-env.js";
 
-loadDotenvIntoProcessEnv();
+warnOnOverriddenKeys(loadDotenvIntoProcessEnv());
 
 const [userId, applicationId] = process.argv.slice(2).filter((arg) => arg !== "--");
 if (!userId || !applicationId) {

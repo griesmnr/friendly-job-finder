@@ -32,6 +32,7 @@ import {
   loadDotenvIntoProcessEnv,
   parseChromiumSandboxMode,
   parseConcurrency,
+  warnOnOverriddenKeys,
 } from "./applybot-env.js";
 import {
   APPLYBOT_WORKER_USER,
@@ -43,7 +44,7 @@ const log = (level: string) => (obj: object, msg: string) =>
   console.log(JSON.stringify({ time: new Date().toISOString(), level, msg, ...obj }));
 
 async function main(): Promise<void> {
-  loadDotenvIntoProcessEnv();
+  warnOnOverriddenKeys(loadDotenvIntoProcessEnv());
 
   const screenshotDir = path.resolve(
     process.env.APPLYBOT_SCREENSHOT_DIR ?? path.join(API_ROOT, "var", "applybot-screenshots"),
