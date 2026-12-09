@@ -325,6 +325,12 @@ async function startJobServer(): Promise<JobServer> {
     const [, kind, group, expectedText, who] = url.pathname.split("/");
     const expected = Number(expectedText);
 
+    if (kind === "redirect") {
+      res.writeHead(302, { location: url.searchParams.get("to") ?? "/" });
+      res.end();
+      return;
+    }
+
     if (kind === "job") {
       const [r, g, b] = COLORS[who] ?? [128, 128, 128];
       res.writeHead(200, {
@@ -426,11 +432,17 @@ describe("applybot worker: concurrent jobs for different users are isolated", ()
   let screenshotDir: string;
   let worker: ApplyBotWorker | null = null;
   let inspectBrowser: Browser;
+  let deadPort: number;
   // What each job's own context held just before it was closed, by page URL.
   const contextState = new Map<string, { cookies: Cookie[]; owner: string | null }>();
 
   beforeAll(async () => {
     server = await startJobServer();
+    // A port nothing listens on: bind one, note it, close it.
+    const closed = createServer();
+    await new Promise<void>((resolve) => closed.listen(0, "127.0.0.1", resolve));
+    deadPort = (closed.address() as AddressInfo).port;
+    await new Promise<void>((resolve) => closed.close(() => resolve()));
     inspectBrowser = await chromium.launch({ headless: true });
   });
 
@@ -448,6 +460,12 @@ describe("applybot worker: concurrent jobs for different users are isolated", ()
       pollIntervalMs: 25,
       navigationTimeoutMs: 20_000,
       logger: { info: () => {}, error: () => {} },
+      // The job server is on loopback, which the SSRF filter (ticket
+      // bdc2f63) blocks; let exactly its port (and the dead port below)
+      // through, as test/applybot-egress.test.ts does.
+      egress: {
+        unsafeAllowedAddresses: [new URL(server.origin).host, `127.0.0.1:${deadPort}`],
+      },
       beforeClose: async (context, page) => {
         contextState.set(page.url(), {
           cookies: await context.cookies(),
@@ -538,12 +556,6 @@ describe("applybot worker: concurrent jobs for different users are isolated", ()
   }, 60_000);
 
   it("a failing job is recorded as failed and does not stop the next one", async () => {
-    // A port nothing listens on: bind one, note it, close it.
-    const closed = createServer();
-    await new Promise<void>((resolve) => closed.listen(0, "127.0.0.1", resolve));
-    const deadPort = (closed.address() as AddressInfo).port;
-    await new Promise<void>((resolve) => closed.close(() => resolve()));
-
     const bad = await makeUserWithApplication(`http://127.0.0.1:${deadPort}/gone`);
     const noUrl = await makeUserWithApplication(null);
     const badScheme = await makeUserWithApplication("file:///etc/passwd");
@@ -556,9 +568,23 @@ describe("applybot worker: concurrent jobs for different users are isolated", ()
     worker?.start();
     const failed = await waitForFinished(badJob.id);
     expect(failed.status).toBe("failed");
-    expect(failed.error).toMatch(/ERR_CONNECTION_REFUSED/);
+    // The connection is now made by the job's egress proxy, which reports
+    // the refusal itself (as a 502 the browser job turns into a failure).
+    expect(failed.error).toMatch(/ECONNREFUSED/);
     expect((await waitForFinished(noUrlJob.id)).error).toBe("application has no job URL");
     expect((await waitForFinished(schemeJob.id)).error).toMatch(/scheme file: is not allowed/);
     expect((await waitForFinished(goodJob.id)).status).toBe("succeeded");
+  }, 60_000);
+
+  it("a job whose URL redirects to an internal address fails outright (ticket bdc2f63)", async () => {
+    // Allowed job server -> 302 -> the cloud metadata address.
+    const redirecting = `${server.origin}/redirect?to=${encodeURIComponent("http://169.254.169.254/latest/meta-data/")}`;
+    const user = await makeUserWithApplication(redirecting);
+    const job = await enqueued(user.userId, user.applicationId);
+    worker?.start();
+    const done = await waitForFinished(job.id);
+    expect(done.status).toBe("failed");
+    expect(done.error).toMatch(/refused to reach an internal address.*169\.254\.169\.254/);
+    expect(done.result).toBeNull();
   }, 60_000);
 });

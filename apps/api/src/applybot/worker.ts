@@ -1,5 +1,5 @@
-import { type Browser, chromium } from "playwright";
-import { type BrowserJobOptions, runBrowserJob } from "./browser-job.js";
+import type { Browser } from "playwright";
+import { type BrowserJobOptions, launchFilteredChromium, runBrowserJob } from "./browser-job.js";
 import {
   type ClaimedApplyJob,
   claimNextApplyJob,
@@ -35,10 +35,10 @@ export interface ApplyBotWorkerOptions {
   /** A 'running' row older than this is treated as abandoned. Default 10 minutes. */
   staleAfterMs?: number;
   logger: WorkerLogger;
-  /** Defaults to launching headless Chromium. */
-  launchBrowser?: () => Promise<Browser>;
   /** Passed through to runBrowserJob; test-only. */
   beforeClose?: BrowserJobOptions["beforeClose"];
+  /** Passed through to runBrowserJob; test-only (see ./egress.ts). */
+  egress?: BrowserJobOptions["egress"];
 }
 
 export interface ApplyBotWorker {
@@ -53,7 +53,6 @@ export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWo
   const concurrency = options.concurrency ?? 2;
   const pollIntervalMs = options.pollIntervalMs ?? 1000;
   const staleAfterMs = options.staleAfterMs ?? 10 * 60_000;
-  const launchBrowser = options.launchBrowser ?? (() => chromium.launch({ headless: true }));
   const { logger } = options;
 
   const inFlight = new Set<Promise<void>>();
@@ -67,7 +66,9 @@ export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWo
   // Relaunched if it crashed (disconnected) since the last job.
   function getBrowser(): Promise<Browser> {
     if (browserPromise === null) {
-      const launching = launchBrowser().then((browser) => {
+      // Always launchFilteredChromium (see ./browser-job.ts): runBrowserJob
+      // refuses any other browser, so there is no launcher override here.
+      const launching = launchFilteredChromium().then((browser) => {
         browser.on("disconnected", () => {
           if (browserPromise === launching) {
             browserPromise = null;
@@ -117,6 +118,7 @@ export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWo
           screenshotDir: options.screenshotDir,
           navigationTimeoutMs: options.navigationTimeoutMs,
           beforeClose: options.beforeClose,
+          egress: options.egress,
         },
       );
       const recorded = await markApplyJobSucceeded(job.id, result);
