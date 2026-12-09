@@ -19,11 +19,28 @@ docker compose up -d postgres-test
 
 # One-time (or after adding a migration): migrate the TEST database, not
 # the real one -- note the overridden POSTGRES_* vars.
+#
+# Inside the dev container:
+ALLOW_TEST_DB_TRUNCATE=1 \
+POSTGRES_HOST=postgres-test POSTGRES_PORT=5432 \
+POSTGRES_USER=jobsearch_test POSTGRES_PASSWORD=jobsearch_test POSTGRES_DB=jobsearch_test \
+pnpm --filter @friendly-job-finder/api migrate:up
+
+# On the Mac host (outside Docker), use the published port instead:
+ALLOW_TEST_DB_TRUNCATE=1 \
 POSTGRES_HOST=localhost POSTGRES_PORT=5433 \
 POSTGRES_USER=jobsearch_test POSTGRES_PASSWORD=jobsearch_test POSTGRES_DB=jobsearch_test \
 pnpm --filter @friendly-job-finder/api migrate:up
 
 # Every test run: same override, plus ALLOW_TEST_DB_TRUNCATE=1.
+#
+# Inside the dev container:
+ALLOW_TEST_DB_TRUNCATE=1 \
+POSTGRES_HOST=postgres-test POSTGRES_PORT=5432 \
+POSTGRES_USER=jobsearch_test POSTGRES_PASSWORD=jobsearch_test POSTGRES_DB=jobsearch_test \
+pnpm -r test
+
+# On the Mac host (outside Docker), use the published port instead:
 ALLOW_TEST_DB_TRUNCATE=1 \
 POSTGRES_HOST=localhost POSTGRES_PORT=5433 \
 POSTGRES_USER=jobsearch_test POSTGRES_PASSWORD=jobsearch_test POSTGRES_DB=jobsearch_test \
