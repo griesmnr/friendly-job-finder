@@ -14,15 +14,28 @@ behind adversarial review, and performs the merges itself.
 
 **friendly-job-finder**: a job-application tracker and manager. Not a job
 board — it tracks application status via a connected email account, surfaces
-it on a dashboard, and will eventually run application-assistant bots
-(auto-apply, draft/send follow-up emails) in full-auto, review-before-submit,
-or manual-fallback modes. Bots are explicitly out of v1 scope.
+it on a dashboard, and runs application-assistant bots (branded "ApplyBot",
+one word) that navigate to a job posting and fill out the application,
+pausing and surfacing to the user on anything uncertain or explicitly
+disallowed by their preferences.
+
+Decided 2026-12-08/09: v1 (core tracker + live search + match scoring) is
+done and considered past. ApplyBot work has started — this was explicitly
+out of v1 scope in the original decision below this line, which Nicole has
+now superseded. Build ApplyBot for real multi-user use from the start (not
+single-user-only): Nicole intends to have friends using this within weeks,
+and that assumption is expensive to unwind later if built single-user-first.
 
 - **Language/runtime**: TypeScript on Node 22.
 - **Monorepo**: pnpm workspaces — `apps/api` (Fastify), `apps/web` (Vite +
   React), `packages/shared` for shared types/utilities. None of these exist
   yet; scaffolded via ticket.
-- **Data/infra**: Postgres, RabbitMQ (docker-compose, dev profile).
+- **Data/infra**: Postgres (docker-compose, dev profile). ApplyBot's job
+  queue is a Postgres table (`applybot_jobs`, `FOR UPDATE SKIP LOCKED`),
+  not a message broker — decided 2026-12-09 to keep deployment simple for
+  a friends-scale app on cheap hosting (Railway). RabbitMQ was never
+  actually defined in docker-compose.yml (only unused env vars existed on
+  the `dev` service) — this line previously claimed otherwise.
 - **Auth**: Google OAuth only — one consent flow grants both account
   identity and Gmail read access for status tracking (Outlook deferred).
   No separate/fallback sign-in method; a user without a Google account
