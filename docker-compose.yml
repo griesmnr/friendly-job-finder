@@ -1,11 +1,19 @@
 services:
-  # Referenced by `dev`'s POSTGRES_HOST above and started by a plain
-  # `docker compose up -d` (no profile -- unlike `dev`, which needs
-  # --profile dev). Not previously defined in this file even though `dev`
-  # already assumed it existed; added here by the data-model ticket
-  # (d67bfbc), which needed a real Postgres to run migrations against.
-  # RabbitMQ is referenced the same way but intentionally left undefined --
-  # no ticket has needed it yet.
+  # Started by a plain `docker compose up -d` (no profile on this service).
+  # Also what `dev`'s depends_on waits on before `dev` itself starts (see
+  # ticket a6f9b24) when brought up via `--profile dev up -d --build dev` --
+  # so both the plain command and the dev-profile command end up starting
+  # this service, just via different paths and different guarantees (see
+  # the comment on `dev` below for the start-ordering details and its
+  # limits). Referenced by `dev`'s POSTGRES_HOST above. Not previously
+  # defined in this file even though `dev` already assumed it existed;
+  # added here by the data-model ticket (d67bfbc), which needed a real
+  # Postgres to run migrations against. RabbitMQ is referenced the same way
+  # (dead RABBITMQ_* env vars on `dev` and in .env.example -- separate
+  # hygiene ticket) but was never defined as a service in this file, and per
+  # the 2026-12-09 decision in CLAUDE.md, never will be: ApplyBot's job
+  # queue is a Postgres table (`applybot_jobs`, `FOR UPDATE SKIP LOCKED`),
+  # not a message broker.
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
@@ -84,22 +92,59 @@ services:
       retries: 15
   dev:
     # Not started by a plain `docker compose up -d` -- only postgres and
-    # rabbitmq are (the profiles list on THIS service, not on the others).
-    # Building this image compiles git-bug from source at a pinned tag
-    # (v0.10.1, see Dockerfile), which involves Go downloading its own
+    # postgres-test are (the profiles list on THIS service, not on the
+    # others). Building this image compiles git-bug from source at a pinned
+    # tag (v0.10.1, see Dockerfile), which involves Go downloading its own
     # newer toolchain (~100-150MB) on a cold cache -- no webui/Vite build is
     # involved at this tag. Still worth keeping off the default `up -d` path:
-    # gating Postgres/RabbitMQ behind any image build would be a bad first
-    # impression for a ticket that only asked for infra. Run `docker compose
-    # --profile dev up -d --build` (or `docker compose up -d --build dev`)
-    # to include it.
+    # gating Postgres behind any image build would be a bad first impression
+    # for a ticket that only asked for infra. Run `docker compose --profile
+    # dev up -d --build` (or `docker compose up -d --build dev`) to include
+    # it.
+    #
+    # depends_on below brings postgres (and postgres-test) up as part of
+    # that same command, so `--profile dev up -d --build dev` no longer
+    # requires starting Postgres yourself first -- see ticket a6f9b24. This
+    # is start-ORDERING only, not a readiness guarantee for anything that
+    # runs later: Compose delays creating/starting `dev` until postgres
+    # reports healthy, but `dev` has no healthcheck of its own and its CMD
+    # is `sleep infinity` (no `command:` override here), so `dev` itself
+    # reports "Up" the instant it starts and nothing ever re-checks
+    # postgres's health again after that. In particular this ordering is
+    # NOT applied by `docker start dev` directly, by a daemon restart
+    # (`restart: unless-stopped` resurrects containers without re-running
+    # dependency resolution), by `--no-deps` (see below), or if postgres
+    # becomes unhealthy sometime after `dev` is already up. Nothing runs
+    # automatically when `dev` starts -- a human execs in and runs e.g.
+    # `pnpm applybot:worker` themselves, at whatever time they choose, so
+    # there was never a boot-time race to "close" here; this just makes the
+    # common case (fresh `--profile dev up -d --build dev` on an empty
+    # stack) bring Postgres up in the right order first, not a promise that
+    # Postgres is reachable at the moment anything inside `dev` tries to
+    # connect. postgres-test only needs `service_started`: it's reached
+    # solely via a manually-run `pnpm -r test` well after the container is
+    # up, and it holds nothing but throwaway fixtures, so there's no
+    # correctness reason to block this container's own start-ordering on
+    # postgres-test's healthcheck too.
+    #
+    # Escape hatch: `docker compose up -d --build --no-deps dev` skips all
+    # of the above and starts only `dev`, ignoring postgres/postgres-test
+    # entirely. Worth knowing because `dev` is this project's only tooling
+    # environment (git-bug, rtk, pnpm all live only inside it) -- without
+    # `--no-deps`, a stuck/unhealthy postgres or a `postgres-test` port
+    # collision now blocks getting a shell at all, not just the database.
+    depends_on:
+      postgres:
+        condition: service_healthy
+      postgres-test:
+        condition: service_started
     profiles: ["dev"]
     build:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
     ports:
-      # Loopback only -- same reasoning as postgres/rabbitmq above. Neither
+      # Loopback only -- same reasoning as postgres/postgres-test above. Neither
       # apps/api's Fastify server nor apps/web's Vite dev server is exposed
       # here by default: `docker compose --profile dev up` alone gets you a
       # shell, not a browsable app. `pnpm dev` still has to be run inside
