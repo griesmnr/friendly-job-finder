@@ -106,6 +106,20 @@ services:
       # that shell for either port to answer anything.
       - "127.0.0.1:3000:3000" # apps/api (Fastify)
       - "127.0.0.1:5173:5173" # apps/web (Vite)
+    # Chromium's sandbox for the ApplyBot worker (ticket 88c8cc0). Docker's
+    # default seccomp profile only lets a process create namespaces if it has
+    # CAP_SYS_ADMIN, which this container does not have and must not get. So
+    # Chromium's sandbox (an unprivileged user+PID+network namespace per
+    # renderer, plus its own seccomp filter) cannot start, and the worker
+    # refuses to run without it. docker/seccomp-chromium.json is Docker's
+    # default profile plus ONE rule allowing clone/unshare, the same thing
+    # Chromium's docs ask container users for. Not `seccomp=unconfined`, and
+    # no added capabilities. Trade-off, accepted on purpose: any process in
+    # this container can now create unprivileged user namespaces, which
+    # exposes more of the kernel to it. The path is relative to the directory
+    # `docker compose` is run from, which is the repo root.
+    security_opt:
+      - seccomp=./docker/seccomp-chromium.json
     env_file:
       - .env
     environment:

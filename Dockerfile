@@ -129,13 +129,28 @@ RUN npm install -g @anthropic-ai/claude-code
 #
 # PLAYWRIGHT_VERSION MUST equal the exact `playwright` version pinned in
 # apps/api/package.json: each Playwright release looks for its own browser
-# build under ~/.cache/ms-playwright and refuses to launch any other.
+# build under $PLAYWRIGHT_BROWSERS_PATH and refuses to launch any other.
 # test/applybot.test.ts fails if the two drift apart. The browser lands in
-# /root/.cache (the image), not /workspace (the bind mount), so it survives
-# `docker compose up` replacing /workspace with the host checkout.
+# /opt/ms-playwright (the image), not /workspace (the bind mount), so it
+# survives `docker compose up` replacing /workspace with the host checkout.
+# It is /opt, world-readable, rather than Playwright's default ~/.cache:
+# the worker runs as the non-root `applybot` user (below), which cannot
+# read /root.
 ENV PLAYWRIGHT_VERSION=1.65.2
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 RUN npx -y "playwright@${PLAYWRIGHT_VERSION}" install --with-deps --only-shell chromium \
+    && chmod -R a+rX "${PLAYWRIGHT_BROWSERS_PATH}" \
     && rm -rf /var/lib/apt/lists/* /root/.npm/_npx
+
+# --- Non-root user for the ApplyBot worker (ticket 88c8cc0) ---
+# Chromium refuses to run its sandbox as root, and the worker must not be
+# root anyway: it drives a browser that loads arbitrary third-party pages.
+# `pnpm applybot:worker` started as root drops to this user before doing
+# anything else (apps/api/scripts/applybot-privileges.ts). A system account:
+# no password, no login shell, no sudo, its own group and nothing else. Its
+# home exists only because Chromium expects a writable $HOME.
+RUN useradd --system --user-group --create-home --home-dir /home/applybot \
+        --shell /usr/sbin/nologin applybot
 
 # --- Build-time verification ---
 # Fail the build here, in CI/on this machine, rather than leaving Nicole to
@@ -148,7 +163,8 @@ RUN node --version \
     && rtk --version \
     && pg_isready --version \
     && claude --version \
-    && ls -d /root/.cache/ms-playwright/chromium_headless_shell-*
+    && ls -d /opt/ms-playwright/chromium_headless_shell-* \
+    && id applybot
 
 WORKDIR /workspace
 

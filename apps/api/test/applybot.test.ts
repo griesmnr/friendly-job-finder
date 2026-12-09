@@ -22,6 +22,7 @@ import {
 import { type ApplyBotWorker, createApplyBotWorker } from "../src/applybot/worker.js";
 import { closePool, getPool } from "../src/db/client.js";
 import { createApplication, createUser } from "../src/db/queries.js";
+import { TEST_CHROMIUM_SANDBOX } from "./helpers/chromium-sandbox-mode.js";
 import { truncateTestTables } from "./helpers/test-db-guard.js";
 
 // --------------------------------------------------------------------------
@@ -459,6 +460,7 @@ describe("applybot worker: concurrent jobs for different users are isolated", ()
       concurrency: 2,
       pollIntervalMs: 25,
       navigationTimeoutMs: 20_000,
+      chromiumSandbox: TEST_CHROMIUM_SANDBOX,
       logger: { info: () => {}, error: () => {} },
       // The job server is on loopback, which the SSRF filter (ticket
       // bdc2f63) blocks; let exactly its port (and the dead port below)

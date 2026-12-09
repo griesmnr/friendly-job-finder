@@ -1,5 +1,10 @@
 import type { Browser } from "playwright";
-import { type BrowserJobOptions, launchFilteredChromium, runBrowserJob } from "./browser-job.js";
+import {
+  type BrowserJobOptions,
+  type ChromiumSandboxMode,
+  launchFilteredChromium,
+  runBrowserJob,
+} from "./browser-job.js";
 import {
   type ClaimedApplyJob,
   claimNextApplyJob,
@@ -39,6 +44,8 @@ export interface ApplyBotWorkerOptions {
   beforeClose?: BrowserJobOptions["beforeClose"];
   /** Passed through to runBrowserJob; test-only (see ./egress.ts). */
   egress?: BrowserJobOptions["egress"];
+  /** Chromium's OS sandbox. Default "required" -- see launchFilteredChromium. */
+  chromiumSandbox?: ChromiumSandboxMode;
 }
 
 export interface ApplyBotWorker {
@@ -68,7 +75,9 @@ export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWo
     if (browserPromise === null) {
       // Always launchFilteredChromium (see ./browser-job.ts): runBrowserJob
       // refuses any other browser, so there is no launcher override here.
-      const launching = launchFilteredChromium().then((browser) => {
+      const launching = launchFilteredChromium({
+        sandbox: options.chromiumSandbox ?? "required",
+      }).then((browser) => {
         browser.on("disconnected", () => {
           if (browserPromise === launching) {
             browserPromise = null;

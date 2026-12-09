@@ -1,6 +1,12 @@
+import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { type Browser, type BrowserContext, type Page, chromium } from "playwright";
+import {
+  ChromiumSandboxError,
+  assertRenderersSandboxed,
+  readProcTable,
+} from "./chromium-sandbox.js";
 import {
   EgressBlockedError,
   type EgressPolicyOptions,
@@ -23,8 +29,9 @@ import type { ApplyJobResult } from "./jobs.js";
 // the same user start blank (the real feature may later want per-user
 // persisted state, e.g. a logged-in ATS session; that would be an explicit
 // storageState per user, never a shared live context). What contexts do
-// NOT give is OS-process isolation from a browser exploit -- see the
-// ticket's learnings note.
+// NOT give is OS-process isolation from a browser exploit; that is
+// Chromium's own sandbox, required and verified by launchFilteredChromium()
+// below (ticket 88c8cc0).
 // --------------------------------------------------------------------------
 
 export interface BrowserJobInput {
@@ -125,9 +132,108 @@ export const WEBRTC_POLICY_FLAG = "--force-webrtc-ip-handling-policy=disable_non
 
 const filteredBrowsers = new WeakSet<Browser>();
 
-/** Headless Chromium for ApplyBot, launched with the WebRTC policy flag. */
-export async function launchFilteredChromium(): Promise<Browser> {
-  const browser = await chromium.launch({ headless: true, args: [WEBRTC_POLICY_FLAG] });
+// --------------------------------------------------------------------------
+// Chromium's OS sandbox (ticket 88c8cc0). Required by default: Chromium is
+// launched WITHOUT Playwright's default --no-sandbox, and before the
+// browser is handed out (and so before it can enter filteredBrowsers) its
+// renderers are checked from /proc to really be namespaced and
+// seccomp-filtered (./chromium-sandbox.ts). If the sandbox cannot start or
+// cannot be verified, launch FAILS; it never falls back to unsandboxed.
+//
+// What the sandbox needs from the environment (all measured, see the
+// ticket): a non-root process (Chromium refuses to sandbox as root), and
+// permission to create an unprivileged user namespace, which Docker's
+// default seccomp profile denies without CAP_SYS_ADMIN. docker-compose.yml
+// runs the dev container with docker/seccomp-chromium.json for that.
+//
+// "disabled-unsafe" is the only way to get --no-sandbox, for environments
+// that cannot sandbox (the test suite runs as root). It must be asked for
+// by name; the worker script logs it loudly (APPLYBOT_CHROMIUM_SANDBOX).
+// --------------------------------------------------------------------------
+
+// Chromium's stderr, as Playwright relays it, carries terminal colour codes.
+// biome-ignore lint/suspicious/noControlCharactersInRegex: matching ESC is the point
+const ANSI_SGR = /\u001b\[[0-9;]*m/g;
+
+export type ChromiumSandboxMode = "required" | "disabled-unsafe";
+
+export interface LaunchFilteredChromiumOptions {
+  /** Default "required". */
+  sandbox?: ChromiumSandboxMode;
+}
+
+/** Thrown when the sandbox was required but could not start or be verified. */
+export class ChromiumSandboxUnavailableError extends Error {
+  constructor(details: string) {
+    super(
+      `ApplyBot requires Chromium's sandbox and it is unavailable: ${details}. Run the worker as a non-root user in a container started with docker/seccomp-chromium.json (see docker-compose.yml); APPLYBOT_CHROMIUM_SANDBOX=disabled-unsafe turns the sandbox off and is not for real use.`,
+    );
+    this.name = "ChromiumSandboxUnavailableError";
+  }
+}
+
+/**
+ * Headless Chromium for ApplyBot: launched with the WebRTC policy flag and,
+ * unless explicitly disabled, with its OS sandbox on and verified.
+ */
+export async function launchFilteredChromium(
+  options: LaunchFilteredChromiumOptions = {},
+): Promise<Browser> {
+  const sandbox = options.sandbox ?? "required";
+  if (sandbox !== "required" && sandbox !== "disabled-unsafe") {
+    throw new Error(`unknown Chromium sandbox mode ${JSON.stringify(sandbox)}`);
+  }
+  if (sandbox === "disabled-unsafe") {
+    const browser = await chromium.launch({
+      headless: true,
+      chromiumSandbox: false,
+      args: [WEBRTC_POLICY_FLAG],
+    });
+    filteredBrowsers.add(browser);
+    return browser;
+  }
+
+  if (process.getuid?.() === 0) {
+    // Chromium itself refuses ("Running as root without --no-sandbox is not
+    // supported"); say why up front instead of surfacing its stderr.
+    throw new ChromiumSandboxUnavailableError("this process is running as root");
+  }
+  // Lets the /proc check find THIS browser's process tree even when the
+  // same Node process has other Chromiums running. Chromium ignores
+  // switches it does not know.
+  const launchMarker = `--applybot-launch-id=${randomUUID()}`;
+  let browser: Browser;
+  try {
+    browser = await chromium.launch({
+      headless: true,
+      chromiumSandbox: true,
+      args: [WEBRTC_POLICY_FLAG, launchMarker],
+    });
+  } catch (err) {
+    const message = (err instanceof Error ? err.message : String(err)).replace(ANSI_SGR, "");
+    const reason = message.match(/No usable sandbox[^\n]*|Running as root[^\n]*/)?.[0];
+    throw new ChromiumSandboxUnavailableError(
+      reason ?? `Chromium failed to launch with its sandbox on (${message.split("\n")[0]})`,
+    );
+  }
+  try {
+    // Make sure a renderer exists to inspect. setContent loads nothing over
+    // the network, so this probe context needs no egress proxy.
+    const probe = await browser.newContext();
+    try {
+      const page = await probe.newPage();
+      await page.setContent("<title>applybot sandbox probe</title>");
+      assertRenderersSandboxed(await readProcTable(), launchMarker);
+    } finally {
+      await probe.close();
+    }
+  } catch (err) {
+    await browser.close().catch(() => {});
+    if (err instanceof ChromiumSandboxError) {
+      throw new ChromiumSandboxUnavailableError(err.message);
+    }
+    throw err;
+  }
   filteredBrowsers.add(browser);
   return browser;
 }
