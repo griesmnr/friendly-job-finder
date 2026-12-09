@@ -13,12 +13,16 @@
 //
 // What `applybot` needs and gets: read access to the code and node_modules
 // (world-readable already), to Playwright's browser (the Dockerfile
-// installs it world-readable under /opt/ms-playwright), and write access to
-// the screenshot directory (chowned to it below, top level only). The
-// database is reached over TCP with credentials from the environment, read
-// before the drop.
+// installs it world-readable under /opt/ms-playwright), and a writable
+// $HOME (created by useradd --create-home and already owned by it, see the
+// Dockerfile) for Chromium's profile/cache. Ticket f8c096b removed the only
+// other directory this used to need write access to -- the screenshot
+// dir -- along with the mkdir/chown that handed it over and the
+// writability check below; nothing has replaced that need. The database is
+// reached over TCP with credentials from the environment, read before the
+// drop.
 // --------------------------------------------------------------------------
-import { constants, accessSync, lchownSync, mkdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 
 export const APPLYBOT_WORKER_USER = "applybot";
 
@@ -51,11 +55,10 @@ export function isRoot(): boolean {
 }
 
 /**
- * If this process is root: make `writableDir` exist and belong to `user`,
- * then permanently become `user`. Returns the entry dropped to, or null if
- * the process was not root to begin with.
+ * If this process is root: permanently become `user`. Returns the entry
+ * dropped to, or null if the process was not root to begin with.
  */
-export function dropRootPrivileges(user: string | number, writableDir: string): PasswdEntry | null {
+export function dropRootPrivileges(user: string | number): PasswdEntry | null {
   if (!isRoot()) {
     return null;
   }
@@ -63,10 +66,6 @@ export function dropRootPrivileges(user: string | number, writableDir: string): 
   if (target.uid === 0 || target.gid === 0) {
     throw new Error(`refusing to "drop" root privileges to ${target.name}, which is uid/gid 0`);
   }
-  mkdirSync(writableDir, { recursive: true });
-  // lchown, not chown: if the path were a symlink, chown would hand its
-  // TARGET to the worker user.
-  lchownSync(writableDir, target.uid, target.gid);
 
   process.setgroups?.([]);
   process.setgid?.(target.gid);
@@ -93,16 +92,4 @@ export function dropRootPrivileges(user: string | number, writableDir: string): 
   process.env.USER = target.name;
   process.env.LOGNAME = target.name;
   return target;
-}
-
-/** Fails with a clear message if the (now unprivileged) worker cannot write here. */
-export function assertWritableDir(dir: string): void {
-  try {
-    mkdirSync(dir, { recursive: true });
-    accessSync(dir, constants.W_OK | constants.X_OK);
-  } catch {
-    throw new Error(
-      `the ApplyBot worker (uid ${process.getuid?.()}) cannot write to its screenshot directory ${dir}`,
-    );
-  }
 }

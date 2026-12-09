@@ -1,20 +1,16 @@
-/// <reference lib="dom" />
-// (DOM types: pixelAt() below runs code inside the browser page.)
 import { readFileSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { type IncomingMessage, type ServerResponse, createServer } from "node:http";
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
 import path from "node:path";
-import { type Browser, type Cookie, chromium } from "playwright";
+import { type Cookie, chromium } from "playwright";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_APPLYBOT_CONCURRENCY,
   parseConcurrency,
   warnOnOverriddenKeys,
 } from "../scripts/applybot-env.js";
-import { assertNavigableUrl, screenshotPathFor } from "../src/applybot/browser-job.js";
+import { assertNavigableUrl } from "../src/applybot/browser-job.js";
 import {
   type ApplyJob,
   claimNextApplyJob,
@@ -216,7 +212,6 @@ describe("applybot job queue", () => {
     const job = await enqueued(a.userId, a.applicationId);
     expect((await claimNextApplyJob())?.id).toBe(job.id);
     await markApplyJobSucceeded(job.id, {
-      screenshotPath: "/x.png",
       finalUrl: "https://example.com/a",
       pageTitle: "",
       httpStatus: 200,
@@ -241,7 +236,6 @@ describe("applybot job queue", () => {
     expect(await claimNextApplyJob()).toBeNull();
 
     await markApplyJobSucceeded(jobA1.id, {
-      screenshotPath: "/x.png",
       finalUrl: "https://example.com/a1",
       pageTitle: "",
       httpStatus: 200,
@@ -297,16 +291,6 @@ describe("applybot browser-job guards", () => {
       expect(() => assertNavigableUrl(bad)).toThrow();
     }
   });
-
-  it("screenshot paths are built only from uuids", () => {
-    const id = "00000000-0000-4000-8000-000000000000";
-    expect(screenshotPathFor("/shots", { jobId: id, userId: id, applicationId: id })).toBe(
-      `/shots/${id}/${id}/${id}.png`,
-    );
-    expect(() =>
-      screenshotPathFor("/shots", { jobId: id, userId: "..", applicationId: id }),
-    ).toThrow(/not a uuid/);
-  });
 });
 
 // --------------------------------------------------------------------------
@@ -317,20 +301,14 @@ describe("applybot browser-job guards", () => {
 //   - sets a cookie named after its own user (seen_<who>),
 //   - reads then writes localStorage "owner", and puts what it read in the
 //     page title,
-//   - paints the whole page one colour per user,
 //   - embeds an image (/hold/...) the server withholds until <expected>
 //     jobs of that group have ALL requested it. A page's `load` (which the
 //     worker waits for) cannot fire before that, so both jobs are provably
 //     in flight at once, and both pages' cookies and localStorage writes
-//     already happened, before either job takes its screenshot.
+//     already happened before either job's context is closed.
 // If the two jobs shared a context, each would see the other's cookie, and
 // one of them would read the other's localStorage value.
 // --------------------------------------------------------------------------
-
-const COLORS: Record<string, [number, number, number]> = {
-  a: [220, 20, 60],
-  b: [30, 144, 255],
-};
 
 interface HoldGroup {
   arrived: Set<string>;
@@ -363,14 +341,12 @@ async function startJobServer(): Promise<JobServer> {
     }
 
     if (kind === "job") {
-      const [r, g, b] = COLORS[who] ?? [128, 128, 128];
       res.writeHead(200, {
         "content-type": "text/html",
         "set-cookie": `seen_${who}=1; Path=/`,
       });
       res.end(`<!doctype html>
-<html><head><title>loading</title>
-<style>html,body{margin:0;height:100%;background:rgb(${r},${g},${b})}</style></head>
+<html><head><title>loading</title></head>
 <body>
 <script>
   const prev = localStorage.getItem("owner");
@@ -427,42 +403,9 @@ async function startJobServer(): Promise<JobServer> {
   };
 }
 
-/** Reads one pixel of a PNG by drawing it onto a canvas in a scratch page. */
-async function pixelAt(
-  browser: Browser,
-  pngPath: string,
-  x: number,
-  y: number,
-): Promise<[number, number, number]> {
-  const page = await browser.newPage();
-  try {
-    const base64 = (await readFile(pngPath)).toString("base64");
-    return await page.evaluate(
-      async ({ base64, x, y }) => {
-        const img = new Image();
-        img.src = `data:image/png;base64,${base64}`;
-        await img.decode();
-        const canvas = document.createElement("canvas");
-        canvas.width = img.width;
-        canvas.height = img.height;
-        const ctx = canvas.getContext("2d");
-        if (!ctx) throw new Error("no 2d context");
-        ctx.drawImage(img, 0, 0);
-        const [r, g, b] = ctx.getImageData(x, y, 1, 1).data;
-        return [r, g, b] as [number, number, number];
-      },
-      { base64, x, y },
-    );
-  } finally {
-    await page.close();
-  }
-}
-
 describe("applybot worker: concurrent jobs for different users are isolated", () => {
   let server: JobServer;
-  let screenshotDir: string;
   let worker: ApplyBotWorker | null = null;
-  let inspectBrowser: Browser;
   let deadPort: number;
   // What each job's own context held just before it was closed, by page URL.
   const contextState = new Map<string, { cookies: Cookie[]; owner: string | null }>();
@@ -474,19 +417,15 @@ describe("applybot worker: concurrent jobs for different users are isolated", ()
     await new Promise<void>((resolve) => closed.listen(0, "127.0.0.1", resolve));
     deadPort = (closed.address() as AddressInfo).port;
     await new Promise<void>((resolve) => closed.close(() => resolve()));
-    inspectBrowser = await chromium.launch({ headless: true });
   });
 
   afterAll(async () => {
-    await inspectBrowser?.close();
     await server?.close();
   });
 
   beforeEach(async () => {
-    screenshotDir = await mkdtemp(path.join(tmpdir(), "applybot-test-"));
     contextState.clear();
     worker = createApplyBotWorker({
-      screenshotDir,
       concurrency: 2,
       pollIntervalMs: 25,
       navigationTimeoutMs: 20_000,
@@ -510,10 +449,9 @@ describe("applybot worker: concurrent jobs for different users are isolated", ()
   afterEach(async () => {
     await worker?.stop();
     worker = null;
-    await rm(screenshotDir, { recursive: true, force: true });
   });
 
-  it("two users' jobs run at the same time, each in its own context, each with its own screenshot", async () => {
+  it("two users' jobs run at the same time, each in its own isolated context", async () => {
     const urlA = `${server.origin}/job/round1/2/a`;
     const urlB = `${server.origin}/job/round1/2/b`;
     const userA = await makeUserWithApplication(urlA);
@@ -553,20 +491,6 @@ describe("applybot worker: concurrent jobs for different users are isolated", ()
     // And the server never saw one user's cookie on the other's request.
     expect(server.cookiesByPath.get("/hold/round1/2/a")).not.toContain("seen_b");
     expect(server.cookiesByPath.get("/hold/round1/2/b")).not.toContain("seen_a");
-
-    // Screenshots: separate files under each user's own directory, and each
-    // shows its own user's page colour.
-    const shotA = doneA.result?.screenshotPath ?? "";
-    const shotB = doneB.result?.screenshotPath ?? "";
-    expect(shotA).toBe(
-      path.join(screenshotDir, userA.userId, userA.applicationId, `${jobA.id}.png`),
-    );
-    expect(shotB).toBe(
-      path.join(screenshotDir, userB.userId, userB.applicationId, `${jobB.id}.png`),
-    );
-    expect((await readFile(shotA)).subarray(1, 4).toString()).toBe("PNG");
-    expect(await pixelAt(inspectBrowser, shotA, 640, 400)).toEqual(COLORS.a);
-    expect(await pixelAt(inspectBrowser, shotB, 640, 400)).toEqual(COLORS.b);
   }, 60_000);
 
   it("a later job starts from a blank context, even for the same user", async () => {

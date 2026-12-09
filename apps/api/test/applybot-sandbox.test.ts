@@ -1,8 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { chmod, lstat, mkdtemp, open, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { open, readFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { chromium } from "playwright";
@@ -525,7 +524,6 @@ describe("Chromium's environment carries no worker secrets", () => {
 
 describe("applybot worker with the sandbox required but unavailable", () => {
   const pool = getPool();
-  let screenshotDir: string;
 
   beforeAll(async () => {
     try {
@@ -536,7 +534,6 @@ describe("applybot worker with the sandbox required but unavailable", () => {
   });
   beforeEach(async () => {
     await truncateTestTables(pool, ["users", "applications", "applybot_jobs"]);
-    screenshotDir = await mkdtemp(path.join(tmpdir(), "applybot-sandbox-test-"));
   });
   afterAll(async () => {
     await closePool();
@@ -559,7 +556,6 @@ describe("applybot worker with the sandbox required but unavailable", () => {
     expect(outcome.kind).toBe("enqueued");
     const jobId = outcome.kind === "enqueued" ? outcome.job.id : "";
     const worker = createApplyBotWorker({
-      screenshotDir,
       pollIntervalMs: 25,
       logger: { info: () => {}, error: () => {} },
       // chromiumSandbox deliberately not passed: the default is under test.
@@ -581,7 +577,6 @@ describe("applybot worker with the sandbox required but unavailable", () => {
       }
     } finally {
       await worker.stop();
-      await rm(screenshotDir, { recursive: true, force: true });
     }
   });
 });
@@ -600,23 +595,18 @@ describe("worker privilege drop", () => {
     expect(() => lookupUser("nobody-here", passwd)).toThrow(/no such user/);
   });
 
-  it("as root: drops to the target user irreversibly and hands it only the screenshot dir", async (ctx) => {
+  it("as root: drops to the target user irreversibly", async (ctx) => {
     if (!isRoot()) {
       ctx.skip();
     }
     // `nobody` stands in for `applybot` (which only the rebuilt image has):
     // the code path is the same, the user is just looked up by uid.
     const nobody = lookupUser(65534);
-    const parent = await mkdtemp(path.join(tmpdir(), "applybot-drop-"));
-    // mkdtemp makes it 0700; the real parent (apps/api/var) is traversable.
-    await chmod(parent, 0o755);
-    const shots = path.join(parent, "shots");
     const module = path.join(API_DIR, "scripts/applybot-privileges.ts");
     const script = `
-      import { dropRootPrivileges, assertWritableDir } from ${JSON.stringify(module)};
+      import { dropRootPrivileges } from ${JSON.stringify(module)};
       import { readFileSync } from "node:fs";
-      const to = dropRootPrivileges(65534, ${JSON.stringify(shots)});
-      assertWritableDir(${JSON.stringify(shots)});
+      const to = dropRootPrivileges(65534);
       let rootReadable = true;
       try { readFileSync("/etc/shadow"); } catch { rootReadable = false; }
       console.log(JSON.stringify({
@@ -624,30 +614,22 @@ describe("worker privilege drop", () => {
         egid: process.getegid(), groups: process.getgroups(), home: process.env.HOME, rootReadable,
       }));
     `;
-    try {
-      const { stdout } = await execFileAsync(
-        process.execPath,
-        ["--import", "tsx", "--input-type=module", "-e", script],
-        { cwd: API_DIR },
-      );
-      const out = JSON.parse(stdout.trim().split("\n").pop() as string);
-      expect(out).toMatchObject({
-        to: nobody.name,
-        uid: nobody.uid,
-        euid: nobody.uid,
-        gid: nobody.gid,
-        egid: nobody.gid,
-        home: nobody.home,
-        rootReadable: false,
-      });
-      expect(out.groups.every((g: number) => g === nobody.gid)).toBe(true);
-      const st = await lstat(shots);
-      expect([st.uid, st.gid]).toEqual([nobody.uid, nobody.gid]);
-      // Only the screenshot dir itself was handed over, not its parent.
-      expect((await lstat(parent)).uid).toBe(0);
-    } finally {
-      await rm(parent, { recursive: true, force: true });
-    }
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      ["--import", "tsx", "--input-type=module", "-e", script],
+      { cwd: API_DIR },
+    );
+    const out = JSON.parse(stdout.trim().split("\n").pop() as string);
+    expect(out).toMatchObject({
+      to: nobody.name,
+      uid: nobody.uid,
+      euid: nobody.uid,
+      gid: nobody.gid,
+      egid: nobody.gid,
+      home: nobody.home,
+      rootReadable: false,
+    });
+    expect(out.groups.every((g: number) => g === nobody.gid)).toBe(true);
   });
 
   it("refuses to 'drop' to a uid-0 account", async (ctx) => {
@@ -655,7 +637,7 @@ describe("worker privilege drop", () => {
       ctx.skip();
     }
     const module = path.join(API_DIR, "scripts/applybot-privileges.ts");
-    const script = `import { dropRootPrivileges } from ${JSON.stringify(module)}; dropRootPrivileges(0, "/tmp");`;
+    const script = `import { dropRootPrivileges } from ${JSON.stringify(module)}; dropRootPrivileges(0);`;
     await expect(
       execFileAsync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
         cwd: API_DIR,

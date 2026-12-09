@@ -11,7 +11,6 @@ import { getPool } from "../db/client.js";
 export type ApplyJobStatus = "queued" | "running" | "succeeded" | "failed";
 
 export interface ApplyJobResult {
-  screenshotPath: string;
   finalUrl: string;
   pageTitle: string;
   httpStatus: number | null;
