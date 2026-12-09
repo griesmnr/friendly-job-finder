@@ -107,6 +107,56 @@ function runCli(
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
+// --------------------------------------------------------------------------
+// Ticket 379e4da: timeout policy for every `it()` that calls runCli() above.
+//
+// INVESTIGATION FINDING (not a race or a leak): reproduced the reported
+// flake on purpose, rather than guessing. Started ~30-40 `yes > /dev/null &`
+// CPU burners (8-core box) to simulate this project's actual workflow --
+// several agents each running their own pg_createcluster + vitest at once
+// -- then timed a bare `tsx scripts/reset-user.ts` invocation and this
+// whole file under that load:
+//
+//   idle (no artificial load):        ~190-320ms per tsx invocation
+//   load average ~20-40 on 8 cores:  ~1.9-2.1s per tsx invocation (~10x)
+//
+// That 10x is pure process-startup cost (Node boot + tsx's on-the-fly
+// TypeScript transform) losing its CPU slice to contention, not this file or
+// reset-user.ts doing anything slower. Every case below just adds up how
+// many real tsx subprocesses (plus, for the heaviest case, how many full
+// seed/truncate/snapshot rounds) one `it()` block pays for serially, and
+// that is the whole size of the effect -- nothing scaled worse than
+// linearly, nothing hung, and the suite always finished given enough time.
+//
+// This also explains why the ad-hoc 20_000ms bump from ticket fb67794
+// (the "missing/empty/extra args" and "invoked by any spelling" cases)
+// only ever showed up as flaky rather than reliably red: under the load
+// above, re-running the 10-subprocess "any spelling" case landed at
+// 19_456ms, 19_553ms and 21_258ms (timeout) across three back-to-back
+// runs -- i.e. that bump was already sitting right on its own deadline,
+// not safely inside it.
+//
+// POLICY: every CLI-subprocess test below gets an explicit timeout (3rd
+// arg to `it`/`it.each`) sized from how many tsx subprocesses it spawns,
+// instead of relying on vitest's un-annotated 5000ms default, which was
+// never sized for a subprocess-spawning test in the first place:
+//
+//   ~2.5s of budget per tsx spawn (a generous ~1.25x over the ~2s/spawn
+//   measured above) + ~5s of fixed budget for that test's own DB seed/
+//   truncate/snapshot work under the same contention, giving every case
+//   roughly the measured worst case doubled.
+//
+// Non-CLI tests (parseResetUserArgs, resetUser() called in-process,
+// isEntryPoint) are untouched: they never fork a process, so they were
+// never a plausible source of this flake and keep vitest's default.
+// --------------------------------------------------------------------------
+const TSX_SPAWN_BUDGET_MS = 2_500;
+const PER_TEST_DB_OVERHEAD_MS = 5_000;
+/** Explicit per-test timeout: see the policy comment above runCli(). */
+function cliTimeout(subprocessSpawns: number, dbSetupRounds = 1): number {
+  return PER_TEST_DB_OVERHEAD_MS * dbSetupRounds + TSX_SPAWN_BUDGET_MS * subprocessSpawns;
+}
+
 /** Every row of every user-data table, as JSON, in a stable order. */
 async function snapshotAll(): Promise<Record<string, string[]>> {
   const snapshot: Record<string, string[]> = {};
@@ -295,140 +345,170 @@ describe("parseResetUserArgs", () => {
 });
 
 describe("reset-user CLI against a disposable database", () => {
-  it("dry run: prints the user and exact counts, exits 0, changes nothing", async () => {
-    const { targetId } = await seedTwoUsersAndAnonymousResume();
-    const before = await snapshotAll();
+  it(
+    "dry run: prints the user and exact counts, exits 0, changes nothing",
+    async () => {
+      const { targetId } = await seedTwoUsersAndAnonymousResume();
+      const before = await snapshotAll();
 
-    const { status, stdout, stderr } = runCli([TARGET]);
+      const { status, stdout, stderr } = runCli([TARGET]);
 
-    expect(stderr).toBe("");
-    expect(status).toBe(0);
-    expect(stdout).toContain("DRY RUN: nothing was changed.");
-    expect(stdout).toContain(`User: ${TARGET} (id ${targetId})`);
-    expect(stdout).toMatch(/users\s+1\n/);
-    expect(stdout).toMatch(/applications\s+3\n/);
-    expect(stdout).toMatch(/status_events\s+6\n/);
-    expect(stdout).toMatch(/resumes\s+1\n/);
-    expect(stdout).toMatch(/search_preferences\s+1\n/);
-    expect(stdout).toMatch(/search_runs\s+2\n/);
-    expect(stdout).toMatch(/application_preferences\s+1\n/);
-    expect(stdout).toMatch(/voluntary_disclosures\s+1\n/);
-    expect(stdout).toMatch(/applybot_jobs\s+3\n/);
-    expect(stdout).toMatch(/sessions\s+2\n/);
-    expect(stdout).toMatch(/google_oauth_tokens\s+1\n/);
-    expect(stdout).toContain("--confirm");
+      expect(stderr).toBe("");
+      expect(status).toBe(0);
+      expect(stdout).toContain("DRY RUN: nothing was changed.");
+      expect(stdout).toContain(`User: ${TARGET} (id ${targetId})`);
+      expect(stdout).toMatch(/users\s+1\n/);
+      expect(stdout).toMatch(/applications\s+3\n/);
+      expect(stdout).toMatch(/status_events\s+6\n/);
+      expect(stdout).toMatch(/resumes\s+1\n/);
+      expect(stdout).toMatch(/search_preferences\s+1\n/);
+      expect(stdout).toMatch(/search_runs\s+2\n/);
+      expect(stdout).toMatch(/application_preferences\s+1\n/);
+      expect(stdout).toMatch(/voluntary_disclosures\s+1\n/);
+      expect(stdout).toMatch(/applybot_jobs\s+3\n/);
+      expect(stdout).toMatch(/sessions\s+2\n/);
+      expect(stdout).toMatch(/google_oauth_tokens\s+1\n/);
+      expect(stdout).toContain("--confirm");
 
-    expect(await snapshotAll()).toEqual(before);
-  });
+      expect(await snapshotAll()).toEqual(before);
+      // One CLI subprocess (see the timeout policy comment above runCli()).
+    },
+    cliTimeout(1),
+  );
 
-  it("--confirm: deletes the target and everything it owns, leaves another user and anonymous uploads untouched", async () => {
-    const { targetId, bystanderId } = await seedTwoUsersAndAnonymousResume();
-    const bystanderBefore = await snapshotUser(bystanderId);
-    const anonBefore = await pool.query(
-      "SELECT to_jsonb(t)::text FROM resumes t WHERE user_id IS NULL",
-    );
-    // Sanity: the target really is fully populated before the run.
-    const targetBefore = await snapshotUser(targetId);
-    for (const table of TABLES) {
-      expect(targetBefore[table].length, `target has ${table} rows before`).toBeGreaterThan(0);
-    }
+  it(
+    "--confirm: deletes the target and everything it owns, leaves another user and anonymous uploads untouched",
+    async () => {
+      const { targetId, bystanderId } = await seedTwoUsersAndAnonymousResume();
+      const bystanderBefore = await snapshotUser(bystanderId);
+      const anonBefore = await pool.query(
+        "SELECT to_jsonb(t)::text FROM resumes t WHERE user_id IS NULL",
+      );
+      // Sanity: the target really is fully populated before the run.
+      const targetBefore = await snapshotUser(targetId);
+      for (const table of TABLES) {
+        expect(targetBefore[table].length, `target has ${table} rows before`).toBeGreaterThan(0);
+      }
 
-    const { status, stdout, stderr } = runCli([TARGET, "--confirm"]);
+      const { status, stdout, stderr } = runCli([TARGET, "--confirm"]);
 
-    expect(stderr).toBe("");
-    expect(status).toBe(0);
-    expect(stdout).toContain(`DELETED user ${TARGET} (id ${targetId}).`);
-    expect(stdout).toMatch(/users\s+1\n/);
-    expect(stdout).toMatch(/applications\s+3\n/);
-    expect(stdout).toMatch(/status_events\s+6\n/);
-    expect(stdout).toMatch(/resumes\s+1\n/);
-    expect(stdout).toMatch(/search_preferences\s+1\n/);
-    expect(stdout).toMatch(/search_runs\s+2\n/);
-    expect(stdout).toMatch(/application_preferences\s+1\n/);
-    expect(stdout).toMatch(/voluntary_disclosures\s+1\n/);
-    expect(stdout).toMatch(/applybot_jobs\s+3\n/);
-    expect(stdout).toMatch(/sessions\s+2\n/);
-    expect(stdout).toMatch(/google_oauth_tokens\s+1/);
+      expect(stderr).toBe("");
+      expect(status).toBe(0);
+      expect(stdout).toContain(`DELETED user ${TARGET} (id ${targetId}).`);
+      expect(stdout).toMatch(/users\s+1\n/);
+      expect(stdout).toMatch(/applications\s+3\n/);
+      expect(stdout).toMatch(/status_events\s+6\n/);
+      expect(stdout).toMatch(/resumes\s+1\n/);
+      expect(stdout).toMatch(/search_preferences\s+1\n/);
+      expect(stdout).toMatch(/search_runs\s+2\n/);
+      expect(stdout).toMatch(/application_preferences\s+1\n/);
+      expect(stdout).toMatch(/voluntary_disclosures\s+1\n/);
+      expect(stdout).toMatch(/applybot_jobs\s+3\n/);
+      expect(stdout).toMatch(/sessions\s+2\n/);
+      expect(stdout).toMatch(/google_oauth_tokens\s+1/);
 
-    // Target: every row in every table is gone.
-    const targetAfter = await snapshotUser(targetId);
-    for (const table of TABLES) {
-      expect(targetAfter[table], `target ${table} after`).toEqual([]);
-    }
-    // And nothing orphaned is left behind under the old id either.
-    const orphanEvents = await pool.query(
-      "SELECT 1 FROM status_events se LEFT JOIN applications a ON a.id = se.application_id WHERE a.id IS NULL",
-    );
-    expect(orphanEvents.rows).toEqual([]);
+      // Target: every row in every table is gone.
+      const targetAfter = await snapshotUser(targetId);
+      for (const table of TABLES) {
+        expect(targetAfter[table], `target ${table} after`).toEqual([]);
+      }
+      // And nothing orphaned is left behind under the old id either.
+      const orphanEvents = await pool.query(
+        "SELECT 1 FROM status_events se LEFT JOIN applications a ON a.id = se.application_id WHERE a.id IS NULL",
+      );
+      expect(orphanEvents.rows).toEqual([]);
 
-    // Bystander: byte-for-byte identical.
-    expect(await snapshotUser(bystanderId)).toEqual(bystanderBefore);
-    // Unlinked anonymous upload: untouched.
-    const anonAfter = await pool.query(
-      "SELECT to_jsonb(t)::text FROM resumes t WHERE user_id IS NULL",
-    );
-    expect(anonAfter.rows).toEqual(anonBefore.rows);
-    expect(anonAfter.rows).toHaveLength(1);
+      // Bystander: byte-for-byte identical.
+      expect(await snapshotUser(bystanderId)).toEqual(bystanderBefore);
+      // Unlinked anonymous upload: untouched.
+      const anonAfter = await pool.query(
+        "SELECT to_jsonb(t)::text FROM resumes t WHERE user_id IS NULL",
+      );
+      expect(anonAfter.rows).toEqual(anonBefore.rows);
+      expect(anonAfter.rows).toHaveLength(1);
 
-    // Whole-database totals match exactly "before minus the target's rows".
-    const totals = await pool.query<{ users: number; applications: number; status_events: number }>(
-      `SELECT (SELECT count(*) FROM users)::int AS users,
+      // Whole-database totals match exactly "before minus the target's rows".
+      const totals = await pool.query<{
+        users: number;
+        applications: number;
+        status_events: number;
+      }>(
+        `SELECT (SELECT count(*) FROM users)::int AS users,
               (SELECT count(*) FROM applications)::int AS applications,
               (SELECT count(*) FROM status_events)::int AS status_events`,
-    );
-    expect(totals.rows[0]).toEqual({ users: 1, applications: 2, status_events: 4 });
-  });
+      );
+      expect(totals.rows[0]).toEqual({ users: 1, applications: 2, status_events: 4 });
+      // One CLI subprocess (see the timeout policy comment above runCli()).
+    },
+    cliTimeout(1),
+  );
 
-  it("non-existent email: exits non-zero with a clear message, with or without --confirm, changes nothing", async () => {
-    await seedTwoUsersAndAnonymousResume();
-    const before = await snapshotAll();
+  it(
+    "non-existent email: exits non-zero with a clear message, with or without --confirm, changes nothing",
+    async () => {
+      await seedTwoUsersAndAnonymousResume();
+      const before = await snapshotAll();
 
-    for (const args of [["nobody@example.com"], ["nobody@example.com", "--confirm"]]) {
-      const { status, stdout, stderr } = runCli(args);
+      for (const args of [["nobody@example.com"], ["nobody@example.com", "--confirm"]]) {
+        const { status, stdout, stderr } = runCli(args);
+        expect(status).toBe(1);
+        expect(stdout).toBe("");
+        expect(stderr).toContain('No user has the email "nobody@example.com" (exact match).');
+        expect(stderr).toContain("Nothing was changed.");
+      }
+
+      expect(await snapshotAll()).toEqual(before);
+      // Two CLI subprocesses (see the timeout policy comment above runCli()).
+    },
+    cliTimeout(2),
+  );
+
+  it(
+    "matches exactly: a differently-cased/padded email is refused (with a hint), not normalised and deleted",
+    async () => {
+      await seedTwoUsersAndAnonymousResume();
+      const before = await snapshotAll();
+
+      const { status, stderr } = runCli([" Target@Example.com", "--confirm"]);
+
       expect(status).toBe(1);
-      expect(stdout).toBe("");
-      expect(stderr).toContain('No user has the email "nobody@example.com" (exact match).');
-      expect(stderr).toContain("Nothing was changed.");
-    }
+      expect(stderr).toContain('No user has the email " Target@Example.com" (exact match).');
+      expect(stderr).toContain(`A user with "${TARGET}" exists`);
+      expect(await snapshotAll()).toEqual(before);
+      // One CLI subprocess (see the timeout policy comment above runCli()).
+    },
+    cliTimeout(1),
+  );
 
-    expect(await snapshotAll()).toEqual(before);
-  });
+  it(
+    "missing, empty, extra, or misspelled arguments: exits non-zero, changes nothing",
+    async () => {
+      await seedTwoUsersAndAnonymousResume();
+      const before = await snapshotAll();
 
-  it("matches exactly: a differently-cased/padded email is refused (with a hint), not normalised and deleted", async () => {
-    await seedTwoUsersAndAnonymousResume();
-    const before = await snapshotAll();
+      for (const [args, message] of [
+        [[], /email address is required/],
+        [["--confirm"], /email address is required/],
+        [[""], /must not be empty/],
+        [["", "--confirm"], /must not be empty/],
+        [[TARGET, BYSTANDER, "--confirm"], /exactly one email/],
+        [[TARGET, "--confrim"], /Unknown option "--confrim"/],
+      ] as const) {
+        const { status, stdout, stderr } = runCli([...args]);
+        expect(status, `args ${JSON.stringify(args)}`).toBe(1);
+        expect(stdout).toBe("");
+        expect(stderr).toMatch(message);
+        expect(stderr).toContain("Usage: tsx scripts/reset-user.ts <email> [--confirm]");
+      }
 
-    const { status, stderr } = runCli([" Target@Example.com", "--confirm"]);
-
-    expect(status).toBe(1);
-    expect(stderr).toContain('No user has the email " Target@Example.com" (exact match).');
-    expect(stderr).toContain(`A user with "${TARGET}" exists`);
-    expect(await snapshotAll()).toEqual(before);
-  });
-
-  it("missing, empty, extra, or misspelled arguments: exits non-zero, changes nothing", async () => {
-    await seedTwoUsersAndAnonymousResume();
-    const before = await snapshotAll();
-
-    for (const [args, message] of [
-      [[], /email address is required/],
-      [["--confirm"], /email address is required/],
-      [[""], /must not be empty/],
-      [["", "--confirm"], /must not be empty/],
-      [[TARGET, BYSTANDER, "--confirm"], /exactly one email/],
-      [[TARGET, "--confrim"], /Unknown option "--confrim"/],
-    ] as const) {
-      const { status, stdout, stderr } = runCli([...args]);
-      expect(status, `args ${JSON.stringify(args)}`).toBe(1);
-      expect(stdout).toBe("");
-      expect(stderr).toMatch(message);
-      expect(stderr).toContain("Usage: tsx scripts/reset-user.ts <email> [--confirm]");
-    }
-
-    expect(await snapshotAll()).toEqual(before);
-    // Six CLI subprocesses each booting tsx, after seedUser; over vitest's
-    // 5s default under concurrent-agent load (see ticket 379e4da).
-  }, 20000);
+      expect(await snapshotAll()).toEqual(before);
+      // Six CLI subprocesses (see the timeout policy comment above runCli()).
+      // This is the original 20_000ms ad-hoc bump from ticket fb67794 -- the
+      // formula above happens to land on the same number, confirming it was
+      // already reasonably sized.
+    },
+    cliTimeout(6),
+  );
 });
 
 describe("resetUser safety checks", () => {
@@ -827,62 +907,74 @@ describe("isEntryPoint", () => {
 });
 
 describe("reset-user CLI invoked by any spelling tsx runs as this script", () => {
-  it("behaves exactly as via the real path, for a dry run and for --confirm (symlinks, no extension, .js extension)", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "reset-user-symlink-"));
-    try {
-      const realScript = join(API_DIR, SCRIPT);
-      symlinkSync(realScript, join(dir, "linked-file.ts"));
-      symlinkSync(join(API_DIR, "scripts"), join(dir, "linked-dir"));
-      const variants = {
-        realPath: SCRIPT,
-        symlinkedFile: join(dir, "linked-file.ts"),
-        symlinkedDirectory: join(dir, "linked-dir", "reset-user.ts"),
-        // Neither of these names an existing file: only tsx's resolver
-        // maps them to reset-user.ts. Both used to exit 0 having done
-        // nothing at all.
-        noExtension: "scripts/reset-user",
-        jsExtension: "scripts/reset-user.js",
-      };
-
-      const outputs: Record<string, unknown> = {};
-      for (const [name, script] of Object.entries(variants)) {
-        await truncateTestTables(pool, [...TABLES]);
-        const targetId = await seedUser(TARGET, 2);
-        const before = await snapshotAll();
-        const normalize = (s: string) => s.replaceAll(targetId, "<id>");
-
-        const dry = runCli([TARGET], script);
-        expect(dry.stdout, `${name} dry run`).toContain("DRY RUN: nothing was changed.");
-        expect(await snapshotAll(), `${name} dry run changed nothing`).toEqual(before);
-
-        const confirm = runCli([TARGET, "--confirm"], script);
-        expect(confirm.stdout, `${name} --confirm`).toContain(`DELETED user ${TARGET}`);
-        const after = await snapshotUser(targetId);
-        for (const table of TABLES) {
-          expect(after[table], `${name}: target ${table} after --confirm`).toEqual([]);
-        }
-
-        outputs[name] = {
-          dry: { status: dry.status, stdout: normalize(dry.stdout), stderr: dry.stderr },
-          confirm: {
-            status: confirm.status,
-            stdout: normalize(confirm.stdout),
-            stderr: confirm.stderr,
-          },
+  it(
+    "behaves exactly as via the real path, for a dry run and for --confirm (symlinks, no extension, .js extension)",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "reset-user-symlink-"));
+      try {
+        const realScript = join(API_DIR, SCRIPT);
+        symlinkSync(realScript, join(dir, "linked-file.ts"));
+        symlinkSync(join(API_DIR, "scripts"), join(dir, "linked-dir"));
+        const variants = {
+          realPath: SCRIPT,
+          symlinkedFile: join(dir, "linked-file.ts"),
+          symlinkedDirectory: join(dir, "linked-dir", "reset-user.ts"),
+          // Neither of these names an existing file: only tsx's resolver
+          // maps them to reset-user.ts. Both used to exit 0 having done
+          // nothing at all.
+          noExtension: "scripts/reset-user",
+          jsExtension: "scripts/reset-user.js",
         };
+
+        const outputs: Record<string, unknown> = {};
+        for (const [name, script] of Object.entries(variants)) {
+          await truncateTestTables(pool, [...TABLES]);
+          const targetId = await seedUser(TARGET, 2);
+          const before = await snapshotAll();
+          const normalize = (s: string) => s.replaceAll(targetId, "<id>");
+
+          const dry = runCli([TARGET], script);
+          expect(dry.stdout, `${name} dry run`).toContain("DRY RUN: nothing was changed.");
+          expect(await snapshotAll(), `${name} dry run changed nothing`).toEqual(before);
+
+          const confirm = runCli([TARGET, "--confirm"], script);
+          expect(confirm.stdout, `${name} --confirm`).toContain(`DELETED user ${TARGET}`);
+          const after = await snapshotUser(targetId);
+          for (const table of TABLES) {
+            expect(after[table], `${name}: target ${table} after --confirm`).toEqual([]);
+          }
+
+          outputs[name] = {
+            dry: { status: dry.status, stdout: normalize(dry.stdout), stderr: dry.stderr },
+            confirm: {
+              status: confirm.status,
+              stdout: normalize(confirm.stdout),
+              stderr: confirm.stderr,
+            },
+          };
+        }
+        for (const name of Object.keys(variants)) {
+          expect(outputs[name], `${name} output`).toEqual(outputs.realPath);
+        }
+        expect(outputs.realPath).toMatchObject({
+          dry: { status: 0, stderr: "" },
+          confirm: { status: 0, stderr: "" },
+        });
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
       }
-      for (const name of Object.keys(variants)) {
-        expect(outputs[name], `${name} output`).toEqual(outputs.realPath);
-      }
-      expect(outputs.realPath).toMatchObject({
-        dry: { status: 0, stderr: "" },
-        confirm: { status: 0, stderr: "" },
-      });
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-    // Ten CLI subprocesses (five spellings x dry run + --confirm) each
-    // booting tsx; 2.5-3.3s in isolation, over vitest's 5s default under
-    // concurrent-agent load (see ticket 379e4da).
-  }, 20000);
+      // Ten CLI subprocesses (five spellings x dry run + --confirm) PLUS five
+      // full truncate/seedUser/snapshotAll/snapshotUser rounds, one per
+      // spelling (see the timeout policy comment above runCli()).
+      //
+      // This is the case ticket 379e4da's own reproduction actually caught
+      // failing: the original 20_000ms ad-hoc bump from ticket fb67794 was
+      // NOT enough margin -- three back-to-back runs under artificial load
+      // landed at 19_456ms, 19_553ms and 21_258ms (the last one timing out),
+      // i.e. that bump was sitting right on its own deadline. The formula
+      // above (dbSetupRounds=5) gives this case roughly double the worst
+      // measured time instead.
+    },
+    cliTimeout(10, 5),
+  );
 });
