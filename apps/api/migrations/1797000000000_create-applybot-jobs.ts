@@ -12,7 +12,8 @@ export const shorthands: ColumnDefinitions | undefined = undefined;
  * one worker process can poll this table safely.
  *
  * This ticket is a walking skeleton: a claimed job only opens the
- * application's job_url in an isolated browser context and screenshots it.
+ * application's job_url in an isolated browser context and records where
+ * it landed (see `result` below).
  *
  * COLUMNS:
  *
@@ -28,8 +29,9 @@ export const shorthands: ColumnDefinitions | undefined = undefined;
  *  - created_at / started_at / finished_at: lifecycle timestamps. The
  *    table CHECK below keeps them consistent with status.
  *
- *  - result: jsonb, set on success (screenshot path, final URL, page
- *    title, HTTP status). error: text, set on failure.
+ *  - result: jsonb, set on success (final URL, page title, HTTP status --
+ *    see ApplyJobResult in src/applybot/jobs.ts). error: text, set on
+ *    failure.
  *
  * INDEXES, and the two invariants they enforce:
  *

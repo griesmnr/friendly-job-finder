@@ -629,7 +629,13 @@ describe("worker privilege drop", () => {
       home: nobody.home,
       rootReadable: false,
     });
-    expect(out.groups.every((g: number) => g === nobody.gid)).toBe(true);
+    // Not just "every element equals nobody.gid" -- that's trivially true on
+    // an empty array too, so it wouldn't catch setgroups([]) silently
+    // failing to run. Node's getgroups() always includes the effective gid
+    // (POSIX leaves that unspecified, Node guarantees it), so after
+    // setgroups([]) + setgid(nobody.gid) the list must be exactly one
+    // element: nobody.gid, with no leftover supplementary groups.
+    expect(out.groups).toEqual([nobody.gid]);
   });
 
   it("refuses to 'drop' to a uid-0 account", async (ctx) => {
@@ -725,6 +731,18 @@ describe("deployment configuration the sandbox depends on", () => {
     expect(dockerfile).toMatch(
       new RegExp(
         `useradd --system[^\\n]*\\\\\\n[^\\n]*--shell /usr/sbin/nologin ${APPLYBOT_WORKER_USER}`,
+      ),
+    );
+    // Pin --create-home / --home-dir specifically: after the screenshot dir
+    // was removed (ticket f8c096b), $HOME is the worker's only remaining
+    // writable-filesystem requirement (Chromium's profile/cache). The
+    // assertion above matches the useradd line without checking either
+    // flag, so dropping --create-home would still pass it, lint, build,
+    // and all other applybot tests -- and only degrade real jobs, which
+    // nothing here would catch. See ticket 97f34d1.
+    expect(dockerfile).toMatch(
+      new RegExp(
+        `useradd --system[^\\n]*--create-home --home-dir /home/${APPLYBOT_WORKER_USER}[^\\n]*\\\\\\n[^\\n]*--shell /usr/sbin/nologin ${APPLYBOT_WORKER_USER}`,
       ),
     );
   });
