@@ -161,6 +161,21 @@ export type FieldResult<T> = { ok: true; value: T } | { ok: false; message: stri
  * that route for why an OMITTED field is handled differently (falls back
  * to deriveResumeName instead of failing validation; this function is
  * never called for that case).
+ *
+ * MEASURES THE LENGTH CAP BY UNICODE CODE POINT (`Array.from(trimmed)`),
+ * NOT raw `.length` (UTF-16 code units) -- deliberately matching
+ * deriveResumeName's own truncation metric, not merely similar to it.
+ * Opus review on ticket 63b9edb found these had DRIFTED: this function
+ * used to measure `.length` while deriveResumeName truncates by code
+ * point, so a filename built mostly out of astral-plane characters (each
+ * one code point but TWO UTF-16 units) could derive to a stored name that
+ * is exactly MAX_RESUME_NAME_LENGTH code points long but 2x that many
+ * units -- a value THIS validator would then reject as too long. Concrete
+ * failure that produced: a user opens PATCH /resumes/:id's rename field,
+ * changes nothing, saves, and gets a 400 on the exact value the server
+ * itself wrote via deriveResumeName. Keeping both functions on the same
+ * unit is what makes "anything the server generates always passes the
+ * server's own validator" actually true, not just usually true.
  */
 export function validateResumeName(raw: unknown, field = "name"): FieldResult<string> {
   if (typeof raw !== "string") {
@@ -173,7 +188,7 @@ export function validateResumeName(raw: unknown, field = "name"): FieldResult<st
   if (trimmed === "") {
     return { ok: false, message: `${field} must not be empty.` };
   }
-  if (trimmed.length > MAX_RESUME_NAME_LENGTH) {
+  if (Array.from(trimmed).length > MAX_RESUME_NAME_LENGTH) {
     return { ok: false, message: `${field} must be at most ${MAX_RESUME_NAME_LENGTH} characters.` };
   }
   if (CONTROL_CHARACTER_PATTERN.test(trimmed)) {

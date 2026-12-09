@@ -145,13 +145,38 @@ export function registerResumeRoutes(app: FastifyInstance): void {
    *
    * Reads the whole multipart body via request.parts(), not the simpler
    * request.file() (ticket 63b9edb, to support an optional `name` field
-   * alongside the file): a MultipartFile's own `.fields` snapshot only
-   * reflects fields that were parsed BEFORE that file part resolved, so
-   * relying on it would silently miss a `name` field the client happens
-   * to send AFTER the file part in the multipart body. Iterating
-   * request.parts() directly sees every part regardless of order.
+   * alongside the file). CORRECTED per opus review on this ticket: an
+   * earlier version of this comment claimed MultipartFile's `.fields` is
+   * a one-time "snapshot" that only reflects parts parsed before the file
+   * part resolved -- that's not actually the mechanism. `.fields` is a
+   * live reference to the SAME object every part of the request shares,
+   * so it CAN end up with `name` populated even when `name` is sent after
+   * the file, if the rest of the body happens to already be buffered by
+   * the time anything reads `.fields`. The real failure is a TIMING RACE:
+   * `request.file()` resolves as soon as the file part's HEADERS are
+   * parsed, which can be before the bytes terminating that part (and
+   * everything after it) have even arrived over the wire -- so if the
+   * `name` field's data arrives in a LATER TCP chunk than the boundary
+   * that closes the file part, `file.fields.name` reads back `null` at
+   * the moment this code would check it, on any real network. The
+   * reviewer measured this directly: `request.file()` + `.fields.name`
+   * returns `null` at artificial inter-chunk delays of 0ms/50ms/250ms;
+   * `request.parts()`, which this code uses instead, returns the field
+   * correctly every time at every delay, because each `for await` step
+   * only advances once that part has actually fully arrived.
    * @fastify/multipart's plugin-level `files: 1` limit (app.ts) still
-   * applies no matter which API reads the stream.
+   * applies no matter which API reads the stream -- see the `continue`
+   * branch below for the (now redundant, defensive) effect of a second
+   * file part, and this ticket's test suite for the behavior change that
+   * limit now has on a request with two file parts: on `main`,
+   * request.file() only ever looks at the FIRST file part it finds and
+   * never notices a second one, so such a request answers 200 and stores
+   * the first file; here, request.parts() walks every part and so
+   * genuinely observes @fastify/multipart's own filesLimit violation,
+   * which 413s and stores nothing. Stricter, and arguably more correct
+   * (a client sending two files is almost certainly a bug on its end),
+   * but a real, deliberate behavior change worth calling out rather than
+   * leaving unflagged.
    */
   app.post(
     "/onboarding/resume",
@@ -342,7 +367,24 @@ export function registerResumeRoutes(app: FastifyInstance): void {
       // setSelectedResumesForScoring is unaffected by duplicates either
       // way, but de-duplicating here keeps this route's own cap check,
       // and its error message, accurate.)
-      const distinctIds = Array.from(new Set(rawIds as string[]));
+      //
+      // Lowercased BEFORE de-duplicating -- opus review found this
+      // missing: UUID_PATTERN is case-insensitive (`/i`), so without this,
+      // the same resume sent once in each case ("AAAA...") survives
+      // `new Set()` as two distinct strings even though Postgres's `uuid`
+      // cast normalizes case and treats them as one row. That made this
+      // check overcount: a single owned resume sent in two case spellings
+      // could spuriously 400 as "too many selected" (false positive on
+      // the cap), and two owned resumes in four case-variant spellings
+      // could spuriously 404 in setSelectedResumesForScoring's own
+      // ownership check (it compares array length against the distinct
+      // ids actually locked, which collapses by Postgres's case-
+      // insensitive uuid equality, not JS's). Only ever overcounts, never
+      // under -- so this was never a way to bypass the cap or escape
+      // ownership -- but it's a live false-rejection bug a checkbox UI
+      // (child E) would never intentionally trigger, yet could via e.g. a
+      // copy-pasted id with different casing.
+      const distinctIds = Array.from(new Set((rawIds as string[]).map((id) => id.toLowerCase())));
       if (distinctIds.length > MAX_SELECTED_RESUMES_FOR_SCORING) {
         return badRequest(
           reply,

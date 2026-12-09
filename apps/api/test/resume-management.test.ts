@@ -10,6 +10,7 @@ import {
   createUser,
   linkResumeToUser,
   listResumesForUser,
+  setSelectedResumesForScoring,
 } from "../src/db/queries.js";
 import type { Resume } from "../src/db/types.js";
 import { MAX_SELECTED_RESUMES_FOR_SCORING } from "../src/resumes/config.js";
@@ -656,5 +657,213 @@ describe("PUT /resumes/selected-for-scoring", () => {
 
     expect(response.statusCode).toBe(404);
     expect((response.json() as { error: string }).error).toBe("resume_not_found");
+  });
+
+  it("de-duplicates case-variant spellings of the SAME id before counting against the cap (opus review, ticket 63b9edb)", async () => {
+    // UUID_PATTERN (src/resumes/routes.ts) is case-insensitive (`/i`), so
+    // without lowercasing before `new Set()`, the identical resume sent
+    // in two different case spellings survived as two "distinct" ids in
+    // JS even though Postgres's `uuid` cast treats them as one row --
+    // which could spuriously trip the 3-resume cap on what is actually
+    // ONE resume selected twice. This reproduces the smallest case: a
+    // SINGLE owned resume, sent once lowercase and once uppercase, must
+    // be treated as one selection, not two, and must not 404 either (the
+    // other half of the same bug: setSelectedResumesForScoring's own
+    // ownership check compared array length against distinct-by-Postgres
+    // ids, which also undercounted the JS side's "distinct" set).
+    const app = buildApp({ logger: false });
+    const user = await createUser("case-variant-ids@example.com");
+    const token = await signInAs(user.id);
+    const resume = await createLinkedResume(user.id);
+
+    const response = await app.inject({
+      method: "PUT",
+      url: "/resumes/selected-for-scoring",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+      payload: { resumeIds: [resume.id.toLowerCase(), resume.id.toUpperCase()] },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as { resumes: { id: string; selectedForScoring: boolean }[] };
+    expect(body.resumes).toHaveLength(1);
+    expect(body.resumes[0].selectedForScoring).toBe(true);
+  });
+
+  it("de-duplicates case-variant spellings across MULTIPLE owned resumes without spuriously tripping the cap or 404ing", async () => {
+    // The scenario opus review reproduced directly: four case-variant
+    // spellings of two OWNED resumes (the same id repeated in a different
+    // case) must resolve to exactly two distinct, successfully selected
+    // resumes -- neither a false 400 "too many selected" (if the four
+    // spellings were wrongly treated as four distinct resumes) nor a
+    // false 404 (if the ownership check's distinct-id count disagreed
+    // with Postgres's own case-insensitive one).
+    const app = buildApp({ logger: false });
+    const user = await createUser("multi-case-variant-ids@example.com");
+    const token = await signInAs(user.id);
+    const r1 = await createLinkedResume(user.id, { name: "R1" });
+    const r2 = await createLinkedResume(user.id, { name: "R2" });
+
+    const response = await app.inject({
+      method: "PUT",
+      url: "/resumes/selected-for-scoring",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+      payload: {
+        resumeIds: [
+          r1.id.toLowerCase(),
+          r1.id.toUpperCase(),
+          r2.id.toLowerCase(),
+          r2.id.toUpperCase(),
+        ],
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as { resumes: { id: string; selectedForScoring: boolean }[] };
+    const byId = new Map(body.resumes.map((r) => [r.id, r.selectedForScoring]));
+    expect(byId.get(r1.id)).toBe(true);
+    expect(byId.get(r2.id)).toBe(true);
+  });
+
+  // ------------------------------------------------------------------------
+  // Concurrency regression test (opus review, ticket 63b9edb): reproduces
+  // the exact deadlock the reviewer found. setSelectedResumesForScoring
+  // used to lock only the client-ordered subset named in `resumeIds`
+  // (`SELECT ... WHERE id = ANY($1) ... FOR UPDATE`) before UPDATEing ALL
+  // of the user's rows -- so two concurrent requests naming disjoint
+  // subsets in opposite orders is a textbook lock-order inversion, and
+  // the reviewer measured it directly: four concurrent PUTs for one user
+  // with 6 resumes gave `[200, 200, 200, 500]`, the 500 being a genuine
+  // Postgres `40P01 deadlock detected`. The fix locks the user's WHOLE row
+  // set in one fixed order (`ORDER BY id`) every time -- see that
+  // function's own comment in src/db/queries.ts.
+  //
+  // Repeated several times: a lock-ordering bug is a race, not a
+  // deterministic failure. One lucky pass proves nothing either way --
+  // this needs to survive several independent attempts to mean anything.
+  // ------------------------------------------------------------------------
+  it("concurrent PUTs for the same user, naming overlapping/disjoint subsets in opposite orders, never deadlock (opus review regression test)", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("concurrent-select@example.com");
+    const token = await signInAs(user.id);
+    const resumes = await Promise.all(
+      [1, 2, 3, 4, 5, 6].map((n) => createLinkedResume(user.id, { name: `R${n}` })),
+    );
+    const ids = resumes.map((r) => r.id);
+
+    const put = (resumeIds: string[]) =>
+      app.inject({
+        method: "PUT",
+        url: "/resumes/selected-for-scoring",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        payload: { resumeIds },
+      });
+
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const responses = await Promise.all([
+        put([ids[0], ids[1], ids[2]]),
+        put([ids[3], ids[4], ids[5]]),
+        put([ids[5], ids[4], ids[3]]),
+        put([ids[2], ids[1], ids[0]]),
+      ]);
+
+      for (const response of responses) {
+        expect(response.statusCode).toBe(200);
+      }
+    }
+  }, 30_000);
+});
+
+describe("schema drift guards (ticket 63b9edb, following 9758507's pattern)", () => {
+  // Same reasoning as test/applications.test.ts's own "schema drift
+  // guards" block: RESUME_SELECT/RESUME_COLUMNS (src/db/queries.ts) ties
+  // the hand-written SELECT list to ResumeRow at COMPILE time (a
+  // `satisfies Record<keyof ResumeRow, string>` check), which closes the
+  // "added to ResumeRow, forgot the SELECT" direction -- but it says
+  // nothing about whether the REAL, live `resumes` table actually has
+  // every one of those columns, which is exactly the half of 9758507's
+  // original bug a compile-time check cannot see (a migration could drop
+  // or rename a column without anyone touching queries.ts).
+  //
+  // Opus review on ticket 63b9edb flagged that
+  // test/migrate-resume-naming.test.ts's own coverage is NOT a substitute
+  // for this: it is gated behind
+  // `it.skipIf(!isThisMigrationCurrentlyNewest())`, so it stops running
+  // the moment any LATER migration lands -- at which point RESUME_SELECT
+  // (which, as of this ticket, feeds five query functions plus
+  // mapResumeRow) would have NO ongoing runtime guard left at all. These
+  // two tests run unconditionally, same as applications.test.ts's own.
+  //
+  // IMPORTANT: if a field is ever added to (or removed from)
+  // ResumeRow/Resume, update BOTH of these tests' expected column lists.
+
+  it("keeps the resumes table's real columns in sync with what RESUME_COLUMNS/ResumeRow assume, for the fields RESUME_SELECT covers", async () => {
+    const result = await pool.query<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns WHERE table_name = 'resumes'`,
+    );
+    const actualColumns = result.rows.map((row) => row.column_name).sort();
+
+    // Mirrors RESUME_COLUMNS in src/db/queries.ts -- not imported from
+    // there on purpose (same reasoning as applications.test.ts's
+    // identical note): an independent, hand-written list is the actual
+    // check; importing the constant would make this tautological.
+    const columnsCoveredByResumeSelect = [
+      "id",
+      "user_id",
+      "name",
+      "file_name",
+      "content_type",
+      "file_size",
+      "selected_for_scoring",
+      "created_at",
+    ];
+
+    // Deliberately EXCLUDED from RESUME_SELECT/ResumeRow -- read through
+    // their own narrow, purpose-specific SELECTs instead (see
+    // src/db/queries.ts's comment on RESUME_COLUMNS for why):
+    //  - correlation_token_hash: never leaves the anonymous-upload/link
+    //    flow (createAnonymousResumeUpload,
+    //    findPendingResumeByCorrelationTokenHash, linkPendingResumeToUser).
+    //  - file_bytes: the raw file content -- never returned through
+    //    Resume/mapResumeRow at all (see Resume's own doc comment in
+    //    src/db/types.ts).
+    //  - suggested_titles / parsed_summary: resume ANALYSIS results
+    //    (ticket c025609), read through findLatestResumeAnalysisForUser /
+    //    saveResumeAnalysis / findUnanalyzedLinkedResumeFile, not through
+    //    ResumeRow.
+    const deliberatelyExcludedColumns = [
+      "correlation_token_hash",
+      "file_bytes",
+      "suggested_titles",
+      "parsed_summary",
+    ];
+
+    expect(actualColumns).toEqual(
+      [...columnsCoveredByResumeSelect, ...deliberatelyExcludedColumns].sort(),
+    );
+  });
+
+  it("returns every RESUME_SELECT field with its real value through listResumesForUser -- not a silently-undefined one (mutation-tested: fails if any column is dropped from RESUME_SELECT)", async () => {
+    const user = await createUser("resume-drift-guard@example.com");
+    const resume = await createLinkedResume(user.id, {
+      name: "Drift Guard Resume",
+      fileName: "drift-guard.pdf",
+    });
+    // A real, non-DEFAULT value for selected_for_scoring too -- its
+    // column default is false, so leaving it there would not catch a
+    // dropped column: `undefined` reads just as falsy as `false` does.
+    const selected = await setSelectedResumesForScoring(user.id, [resume.id]);
+    expect(selected.ok).toBe(true);
+
+    const [row] = await listResumesForUser(user.id);
+    expect(row).toEqual({
+      id: resume.id,
+      userId: user.id,
+      name: "Drift Guard Resume",
+      fileName: "drift-guard.pdf",
+      contentType: "application/pdf",
+      fileSize: Buffer.from("test resume bytes").length,
+      selectedForScoring: true,
+      createdAt: expect.any(Date),
+    });
   });
 });

@@ -916,7 +916,20 @@ describe("POST /onboarding/resume -- the optional `name` field (ticket 63b9edb)"
     expect(row.rows[0].name).toBe("My Custom Resume");
   });
 
-  it("also honors an explicitly-sent name when it arrives AFTER the file part -- request.parts(), not request.file()'s own fields snapshot, is what makes order not matter", async () => {
+  // KNOWN LIMITATION, flagged on opus review rather than fixed, because
+  // the gap is in the TEST, not the production code: app.inject() hands
+  // Fastify's multipart parser the entire payload Buffer in one piece,
+  // so there is no inter-chunk delay for this test to ever exercise. The
+  // real bug request.parts() fixes (see registerResumeRoutes' own doc
+  // comment above for the corrected mechanism) is a RACE -- `name`
+  // arriving in a later TCP chunk than the one closing the file part,
+  // which makes request.file() + `.fields.name` read back `null` on a
+  // real network at measured delays of 0ms/50ms/250ms. Since this test's
+  // "bytes" arrive pre-assembled, it would ALSO pass against the OLD
+  // request.file()-based implementation -- it demonstrates the feature
+  // works for a single-chunk request, which is still worth having, but
+  // it is not a regression guard for the actual race this ticket fixed.
+  it("also honors an explicitly-sent name when it arrives AFTER the file part, for a single-chunk request", async () => {
     const app = buildApp({ logger: false });
 
     const response = await uploadResumeWithName(app, {
@@ -971,6 +984,57 @@ describe("POST /onboarding/resume -- the optional `name` field (ticket 63b9edb)"
 
     expect(response.statusCode).toBe(400);
     expect((response.json() as { error: string }).error).toBe("invalid_name");
+    expect((await pool.query("SELECT id FROM resumes")).rows).toHaveLength(0);
+  });
+});
+
+// --------------------------------------------------------------------------
+// A deliberate behavior change flagged on opus review (ticket 63b9edb):
+// switching from request.file() to request.parts() (see
+// registerResumeRoutes' own doc comment for the corrected mechanism/why)
+// means a request carrying TWO file parts is now actually noticed.
+// request.file() only ever looks at the first file part it finds and
+// never reads any further, so on `main` a second file part is silently
+// ignored -- the request succeeds and stores the first file. Iterating
+// request.parts() walks every part, so it genuinely observes
+// @fastify/multipart's own plugin-level `files: 1` limit (app.ts) and
+// the request 413s instead. Stricter and arguably more correct (a client
+// sending two files under one "resume" upload is almost certainly a bug
+// on its end), but worth its own explicit regression test rather than
+// being an unflagged side effect of the request.parts() switch.
+// --------------------------------------------------------------------------
+describe("POST /onboarding/resume -- two file parts (behavior change, ticket 63b9edb)", () => {
+  it("413s a request carrying two file parts and stores nothing, instead of silently keeping only the first (main's request.file() behavior)", async () => {
+    const app = buildApp({ logger: false });
+    const boundary = "test-boundary-two-files";
+
+    const filePart = (fileName: string, content: string) =>
+      [
+        `--${boundary}`,
+        `Content-Disposition: form-data; name="resume"; filename="${fileName}"`,
+        "Content-Type: application/pdf",
+        "",
+        content,
+      ].join("\r\n");
+
+    const payload = Buffer.from(
+      [
+        filePart("first.pdf", "first file bytes"),
+        filePart("second.pdf", "second file bytes"),
+        `--${boundary}--`,
+        "",
+      ].join("\r\n"),
+    );
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/onboarding/resume",
+      headers: { "content-type": `multipart/form-data; boundary=${boundary}` },
+      payload,
+    });
+
+    expect(response.statusCode).toBe(413);
+    expect((response.json() as { code?: string }).code).toBe("FST_FILES_LIMIT");
     expect((await pool.query("SELECT id FROM resumes")).rows).toHaveLength(0);
   });
 });

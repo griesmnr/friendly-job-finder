@@ -232,4 +232,40 @@ describe("validateResumeName", () => {
   it("accepts non-ASCII text", () => {
     expect(validateResumeName("日本語のレジュメ")).toEqual({ ok: true, value: "日本語のレジュメ" });
   });
+
+  it("measures the length cap by Unicode CODE POINT, not UTF-16 code unit -- exactly MAX_RESUME_NAME_LENGTH astral-plane characters (2 units each) must still be accepted", () => {
+    // Opus review on ticket 63b9edb: this used to measure `trimmed.length`
+    // (UTF-16 units) while deriveResumeName truncates by code point, so a
+    // value with exactly MAX_RESUME_NAME_LENGTH code points built out of
+    // astral-plane characters -- 2x that many UTF-16 units -- was
+    // wrongly rejected as "too long" by THIS function even though
+    // deriveResumeName would never produce anything longer. This is the
+    // direct regression test for that drift: it accepts a string this
+    // long only if the cap is measured the same way deriveResumeName
+    // measures it.
+    const exactlyAtTheLimit = "😀".repeat(MAX_RESUME_NAME_LENGTH);
+    expect(exactlyAtTheLimit.length).toBe(MAX_RESUME_NAME_LENGTH * 2);
+    expect(validateResumeName(exactlyAtTheLimit)).toEqual({
+      ok: true,
+      value: exactlyAtTheLimit,
+    });
+  });
+
+  it("still rejects one MORE astral-plane character than the code-point cap allows", () => {
+    const oneOver = "😀".repeat(MAX_RESUME_NAME_LENGTH + 1);
+    expect(validateResumeName(oneOver)).toEqual({
+      ok: false,
+      message: `name must be at most ${MAX_RESUME_NAME_LENGTH} characters.`,
+    });
+  });
+
+  it("end-to-end: deriveResumeName's own output for a filename built entirely out of astral-plane characters always passes validateResumeName -- the server never generates a name its own validator would reject", () => {
+    // Concrete failure this guards against (opus review): a user opens
+    // PATCH /resumes/:id's rename field, changes nothing, saves the
+    // exact value the server itself derived and stored, and gets a 400
+    // on it.
+    const hugeAstralFilename = `${"😀".repeat(5000)}.pdf`;
+    const derived = deriveResumeName(hugeAstralFilename);
+    expect(validateResumeName(derived)).toEqual({ ok: true, value: derived });
+  });
 });

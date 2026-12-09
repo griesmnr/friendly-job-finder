@@ -1692,6 +1692,29 @@ export type SetSelectedResumesForScoringResult =
  * never even reachable by this function's own UPDATE, which is scoped to
  * `WHERE user_id = $1` regardless), nor can it partially apply a
  * selection it asked for.
+ *
+ * LOCKS THE USER'S WHOLE ROW SET, IN ONE FIXED ORDER (`ORDER BY id`) --
+ * NOT just the client-ordered subset named in `resumeIds`. Opus review on
+ * ticket 63b9edb reproduced a real deadlock with the earlier version,
+ * which locked only `SELECT id FROM resumes WHERE id = ANY($1) AND
+ * user_id = $2 FOR UPDATE`: four concurrent PUTs for one user with 6
+ * resumes gave `[200, 200, 200, 500]`, the 500 being a genuine Postgres
+ * `40P01 deadlock detected`. The mechanism is a textbook lock-order
+ * inversion -- request A names `[r1,r2,r3]` and locks those, then its
+ * UPDATE (`WHERE user_id = $2`, unconditionally touching every row the
+ * user owns) needs `[r4,r5,r6]` too; request B names `[r4,r5,r6]` first
+ * and needs `[r1,r2,r3]` next. Two transactions each holding what the
+ * other needs, in opposite orders, is exactly what FOR UPDATE's deadlock
+ * detector exists to catch -- and it does, by killing one of them.
+ * Locking every one of the user's rows up front, always in the same
+ * (id-ascending) order, makes that ordering impossible to invert: any two
+ * concurrent requests for the same user acquire the identical lock
+ * sequence, so neither can be waiting on a lock the other already holds
+ * while also holding one the other wants. (Different users never
+ * contend at all -- the lock set is scoped to `WHERE user_id = $1`.)
+ * See test/resume-management.test.ts's concurrency regression test,
+ * which reproduces the exact scenario above and fails under the old
+ * locking.
  */
 export async function setSelectedResumesForScoring(
   userId: string,
@@ -1705,15 +1728,14 @@ export async function setSelectedResumesForScoring(
   try {
     await client.query("BEGIN");
 
-    if (resumeIds.length > 0) {
-      const owned = await client.query<{ id: string }>(
-        "SELECT id FROM resumes WHERE id = ANY($1::uuid[]) AND user_id = $2 FOR UPDATE",
-        [resumeIds, userId],
-      );
-      if (owned.rows.length !== resumeIds.length) {
-        await client.query("ROLLBACK");
-        return { ok: false, reason: "not_found" };
-      }
+    const owned = await client.query<{ id: string }>(
+      "SELECT id FROM resumes WHERE user_id = $1 ORDER BY id FOR UPDATE",
+      [userId],
+    );
+    const ownedIds = new Set(owned.rows.map((row) => row.id));
+    if (!resumeIds.every((id) => ownedIds.has(id))) {
+      await client.query("ROLLBACK");
+      return { ok: false, reason: "not_found" };
     }
 
     await client.query(
