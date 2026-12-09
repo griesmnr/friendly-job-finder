@@ -160,7 +160,9 @@ export function registerResumeRoutes(app: FastifyInstance): void {
    * that closes the file part, `file.fields.name` reads back `null` at
    * the moment this code would check it, on any real network. The
    * reviewer measured this directly: `request.file()` + `.fields.name`
-   * returns `null` at artificial inter-chunk delays of 0ms/50ms/250ms;
+   * returns `null` once the field lands in a later TCP chunk -- measured
+   * null at 50ms and 250ms inter-chunk delays, though NOT at 0ms, where
+   * single-chunk coalescing hides the bug;
    * `request.parts()`, which this code uses instead, returns the field
    * correctly every time at every delay, because each `for await` step
    * only advances once that part has actually fully arrived.

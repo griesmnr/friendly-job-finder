@@ -924,7 +924,8 @@ describe("POST /onboarding/resume -- the optional `name` field (ticket 63b9edb)"
   // comment above for the corrected mechanism) is a RACE -- `name`
   // arriving in a later TCP chunk than the one closing the file part,
   // which makes request.file() + `.fields.name` read back `null` on a
-  // real network at measured delays of 0ms/50ms/250ms. Since this test's
+  // real network: measured null at 50ms and 250ms inter-chunk delays, but
+  // NOT at 0ms, where the payload coalesces into one chunk. Since this test's
   // "bytes" arrive pre-assembled, it would ALSO pass against the OLD
   // request.file()-based implementation -- it demonstrates the feature
   // works for a single-chunk request, which is still worth having, but
