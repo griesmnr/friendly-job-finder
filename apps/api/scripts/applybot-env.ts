@@ -5,6 +5,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { ChromiumSandboxMode } from "../src/applybot/browser-job.js";
 import { mergeDotenvOverAmbient } from "./dev-env.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -18,6 +19,23 @@ export function loadDotenvIntoProcessEnv(): void {
   }
   const { env } = mergeDotenvOverAmbient(readFileSync(envPath, "utf8"), process.env);
   Object.assign(process.env, env);
+}
+
+// APPLYBOT_CHROMIUM_SANDBOX (ticket 88c8cc0): unset/"required" keeps
+// Chromium's sandbox on (and verified); only the exact string
+// "disabled-unsafe" turns it off. Anything else is an error, not a guess:
+// a typo like "off" must not quietly mean either one.
+export function parseChromiumSandboxMode(raw: string | undefined): ChromiumSandboxMode {
+  const trimmed = raw?.trim() ?? "";
+  if (trimmed === "" || trimmed === "required") {
+    return "required";
+  }
+  if (trimmed === "disabled-unsafe") {
+    return "disabled-unsafe";
+  }
+  throw new Error(
+    `APPLYBOT_CHROMIUM_SANDBOX must be "required" (the default) or "disabled-unsafe", not ${JSON.stringify(raw)}`,
+  );
 }
 
 export const DEFAULT_APPLYBOT_CONCURRENCY = 2;

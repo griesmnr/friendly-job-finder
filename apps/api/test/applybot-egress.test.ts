@@ -18,6 +18,7 @@ import {
   resolvePublicAddress,
   startEgressProxy,
 } from "../src/applybot/egress.js";
+import { TEST_CHROMIUM_SANDBOX } from "./helpers/chromium-sandbox-mode.js";
 
 // --------------------------------------------------------------------------
 // ApplyBot SSRF filtering (ticket bdc2f63), end to end through real
@@ -71,7 +72,7 @@ let internal: Counted;
 let screenshotDir: string;
 
 beforeAll(async () => {
-  browser = await launchFilteredChromium();
+  browser = await launchFilteredChromium({ sandbox: TEST_CHROMIUM_SANDBOX });
   internal = await listen((_req, res) => {
     res.writeHead(200, { "content-type": "text/html" });
     res.end("<title>INTERNAL SECRET</title>");

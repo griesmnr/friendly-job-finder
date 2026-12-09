@@ -11,7 +11,7 @@
     "lint": "biome check .",
     "migrate:up": "tsx scripts/migrate.ts up",
     "migrate:down": "tsx scripts/migrate.ts down",
-    "applybot:worker": "tsx scripts/applybot-worker.ts",
+    "applybot:worker": "node --import tsx scripts/applybot-worker.ts",
     "applybot:enqueue": "tsx scripts/applybot-enqueue.ts"
   },
   "dependencies": {
