@@ -813,3 +813,229 @@ describe("findLatestResumeFileForUser", () => {
     expect(result?.fileBytes.equals(newerBytes)).toBe(true);
   });
 });
+
+// --------------------------------------------------------------------------
+// The optional `name` field (ticket 63b9edb, epic 2876bb5 decision 2): an
+// EXPLICITLY-sent name is validated and can fail the request; an OMITTED
+// one falls back to deriveResumeName(fileName) instead -- see
+// src/resumes/name.ts and src/resumes/routes.ts for the split. Builds its
+// own multipart body (supporting an optional `name` FIELD part, in either
+// order relative to the file part) rather than reusing multipartResumeBody
+// above, which only ever sends one file part.
+// --------------------------------------------------------------------------
+
+function multipartResumeBodyWithName(options: {
+  boundary?: string;
+  fileName?: string;
+  contentType?: string;
+  content?: string | Buffer;
+  name?: string;
+  nameFirst?: boolean;
+}): { boundary: string; payload: Buffer } {
+  const boundary = options.boundary ?? "test-boundary-name";
+  const fileName = options.fileName ?? "resume.pdf";
+  const contentType = options.contentType ?? "application/pdf";
+  const content = options.content ?? "%PDF-1.4 fake resume bytes for test purposes only";
+  const contentBuffer = typeof content === "string" ? Buffer.from(content) : content;
+  const nameFirst = options.nameFirst ?? true;
+
+  const fileSegment = Buffer.concat([
+    Buffer.from(
+      [
+        `--${boundary}`,
+        `Content-Disposition: form-data; name="resume"; filename="${fileName}"`,
+        `Content-Type: ${contentType}`,
+        "",
+        "",
+      ].join("\r\n"),
+    ),
+    contentBuffer,
+    Buffer.from("\r\n"),
+  ]);
+
+  const nameSegment =
+    options.name === undefined
+      ? Buffer.alloc(0)
+      : Buffer.from(
+          [
+            `--${boundary}`,
+            `Content-Disposition: form-data; name="name"`,
+            "",
+            `${options.name}\r\n`,
+          ].join("\r\n"),
+        );
+
+  const tail = Buffer.from(`--${boundary}--\r\n`);
+
+  const payload =
+    options.name === undefined
+      ? Buffer.concat([fileSegment, tail])
+      : nameFirst
+        ? Buffer.concat([nameSegment, fileSegment, tail])
+        : Buffer.concat([fileSegment, nameSegment, tail]);
+
+  return { boundary, payload };
+}
+
+async function uploadResumeWithName(
+  app: ReturnType<typeof buildApp>,
+  overrides: Parameters<typeof multipartResumeBodyWithName>[0] = {},
+) {
+  const { boundary, payload } = multipartResumeBodyWithName(overrides);
+  return app.inject({
+    method: "POST",
+    url: "/onboarding/resume",
+    headers: { "content-type": `multipart/form-data; boundary=${boundary}` },
+    payload,
+  });
+}
+
+describe("POST /onboarding/resume -- the optional `name` field (ticket 63b9edb)", () => {
+  it("falls back to the filename-derived default when `name` is omitted entirely", async () => {
+    const app = buildApp({ logger: false });
+
+    const response = await uploadResumeWithName(app, { fileName: "Frontend_Resume_v3.pdf" });
+
+    expect(response.statusCode).toBe(200);
+    const row = await pool.query<{ name: string }>("SELECT name FROM resumes");
+    expect(row.rows).toHaveLength(1);
+    expect(row.rows[0].name).toBe("Frontend Resume v3");
+  });
+
+  it("uses an explicitly-sent name, trimmed, when it arrives BEFORE the file part", async () => {
+    const app = buildApp({ logger: false });
+
+    const response = await uploadResumeWithName(app, {
+      fileName: "resume.pdf",
+      name: "  My Custom Resume  ",
+      nameFirst: true,
+    });
+
+    expect(response.statusCode).toBe(200);
+    const row = await pool.query<{ name: string }>("SELECT name FROM resumes");
+    expect(row.rows[0].name).toBe("My Custom Resume");
+  });
+
+  // KNOWN LIMITATION, flagged on opus review rather than fixed, because
+  // the gap is in the TEST, not the production code: app.inject() hands
+  // Fastify's multipart parser the entire payload Buffer in one piece,
+  // so there is no inter-chunk delay for this test to ever exercise. The
+  // real bug request.parts() fixes (see registerResumeRoutes' own doc
+  // comment above for the corrected mechanism) is a RACE -- `name`
+  // arriving in a later TCP chunk than the one closing the file part,
+  // which makes request.file() + `.fields.name` read back `null` on a
+  // real network: measured null at 50ms and 250ms inter-chunk delays, but
+  // NOT at 0ms, where the payload coalesces into one chunk. Since this test's
+  // "bytes" arrive pre-assembled, it would ALSO pass against the OLD
+  // request.file()-based implementation -- it demonstrates the feature
+  // works for a single-chunk request, which is still worth having, but
+  // it is not a regression guard for the actual race this ticket fixed.
+  it("also honors an explicitly-sent name when it arrives AFTER the file part, for a single-chunk request", async () => {
+    const app = buildApp({ logger: false });
+
+    const response = await uploadResumeWithName(app, {
+      fileName: "resume.pdf",
+      name: "Sent After The File",
+      nameFirst: false,
+    });
+
+    expect(response.statusCode).toBe(200);
+    const row = await pool.query<{ name: string }>("SELECT name FROM resumes");
+    expect(row.rows[0].name).toBe("Sent After The File");
+  });
+
+  it("400s an explicitly-sent, whitespace-only name instead of silently falling back to the derived default", async () => {
+    const app = buildApp({ logger: false });
+
+    const response = await uploadResumeWithName(app, {
+      fileName: "resume.pdf",
+      name: "   ",
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json()).toEqual({
+      error: "invalid_name",
+      message: "name must not be empty.",
+    });
+    // Nothing was stored -- a bad explicit name rejects the whole upload,
+    // it does not fall back and store something else instead.
+    expect((await pool.query("SELECT id FROM resumes")).rows).toHaveLength(0);
+  });
+
+  it("400s an explicit name containing a control character", async () => {
+    const app = buildApp({ logger: false });
+
+    const response = await uploadResumeWithName(app, {
+      fileName: "resume.pdf",
+      name: "resume\u0007name",
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect((response.json() as { error: string }).error).toBe("invalid_name");
+    expect((await pool.query("SELECT id FROM resumes")).rows).toHaveLength(0);
+  });
+
+  it("400s an explicit name longer than MAX_RESUME_NAME_LENGTH", async () => {
+    const app = buildApp({ logger: false });
+
+    const response = await uploadResumeWithName(app, {
+      fileName: "resume.pdf",
+      name: "a".repeat(201),
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect((response.json() as { error: string }).error).toBe("invalid_name");
+    expect((await pool.query("SELECT id FROM resumes")).rows).toHaveLength(0);
+  });
+});
+
+// --------------------------------------------------------------------------
+// A deliberate behavior change flagged on opus review (ticket 63b9edb):
+// switching from request.file() to request.parts() (see
+// registerResumeRoutes' own doc comment for the corrected mechanism/why)
+// means a request carrying TWO file parts is now actually noticed.
+// request.file() only ever looks at the first file part it finds and
+// never reads any further, so on `main` a second file part is silently
+// ignored -- the request succeeds and stores the first file. Iterating
+// request.parts() walks every part, so it genuinely observes
+// @fastify/multipart's own plugin-level `files: 1` limit (app.ts) and
+// the request 413s instead. Stricter and arguably more correct (a client
+// sending two files under one "resume" upload is almost certainly a bug
+// on its end), but worth its own explicit regression test rather than
+// being an unflagged side effect of the request.parts() switch.
+// --------------------------------------------------------------------------
+describe("POST /onboarding/resume -- two file parts (behavior change, ticket 63b9edb)", () => {
+  it("413s a request carrying two file parts and stores nothing, instead of silently keeping only the first (main's request.file() behavior)", async () => {
+    const app = buildApp({ logger: false });
+    const boundary = "test-boundary-two-files";
+
+    const filePart = (fileName: string, content: string) =>
+      [
+        `--${boundary}`,
+        `Content-Disposition: form-data; name="resume"; filename="${fileName}"`,
+        "Content-Type: application/pdf",
+        "",
+        content,
+      ].join("\r\n");
+
+    const payload = Buffer.from(
+      [
+        filePart("first.pdf", "first file bytes"),
+        filePart("second.pdf", "second file bytes"),
+        `--${boundary}--`,
+        "",
+      ].join("\r\n"),
+    );
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/onboarding/resume",
+      headers: { "content-type": `multipart/form-data; boundary=${boundary}` },
+      payload,
+    });
+
+    expect(response.statusCode).toBe(413);
+    expect((response.json() as { code?: string }).code).toBe("FST_FILES_LIMIT");
+    expect((await pool.query("SELECT id FROM resumes")).rows).toHaveLength(0);
+  });
+});

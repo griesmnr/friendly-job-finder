@@ -6,6 +6,8 @@ import type {
 } from "@friendly-job-finder/shared";
 import { openSecret, sealSecret } from "../crypto/secrets.js";
 import type { ScoredJobFields } from "../matching/scoring.js";
+import { MAX_SELECTED_RESUMES_FOR_SCORING } from "../resumes/config.js";
+import { resolveResumeName } from "../resumes/name.js";
 import { getPool } from "./client.js";
 import type {
   Application,
@@ -133,11 +135,43 @@ interface SessionRow {
 interface ResumeRow {
   id: string;
   user_id: string | null;
+  name: string;
   file_name: string;
   content_type: string;
   file_size: number;
+  selected_for_scoring: boolean;
   created_at: Date;
 }
+
+/**
+ * Every ResumeRow field, mapped to itself -- same `satisfies
+ * Record<keyof ResumeRow, string>` mechanism as APPLICATION_COLUMNS above
+ * (see that constant's own comment for the full "why" -- in short: it
+ * makes a hand-written SELECT/RETURNING list that drifts from ResumeRow
+ * fail to COMPILE, instead of silently returning `undefined` for a column
+ * a maintainer added to one but forgot on the other). Added by ticket
+ * 63b9edb specifically because it just added two columns and did not want
+ * to repeat f33049c's "SELECT list forgot a real column" bug for the
+ * resumes table.
+ *
+ * Deliberately excludes suggested_titles/parsed_summary/file_bytes: those
+ * are read through their own narrow, purpose-specific SELECTs
+ * (findUnanalyzedLinkedResumeFile, findLatestResumeAnalysisForUser,
+ * findLatestResumeFileForUser below), never through ResumeRow/
+ * mapResumeRow -- same as before this ticket.
+ */
+const RESUME_COLUMNS = {
+  id: "id",
+  user_id: "user_id",
+  name: "name",
+  file_name: "file_name",
+  content_type: "content_type",
+  file_size: "file_size",
+  selected_for_scoring: "selected_for_scoring",
+  created_at: "created_at",
+} as const satisfies Record<keyof ResumeRow, string>;
+
+const RESUME_SELECT = Object.values(RESUME_COLUMNS).join(", ");
 
 interface SearchPreferencesRow {
   user_id: string;
@@ -221,9 +255,11 @@ function mapResumeRow(row: ResumeRow): Resume {
   return {
     id: row.id,
     userId: row.user_id,
+    name: row.name,
     fileName: row.file_name,
     contentType: row.content_type,
     fileSize: row.file_size,
+    selectedForScoring: row.selected_for_scoring,
     createdAt: row.created_at,
   };
 }
@@ -1269,6 +1305,19 @@ export interface CreateAnonymousResumeUploadInput {
   fileName: string;
   contentType: string;
   fileBytes: Buffer;
+  /**
+   * Optional (ticket 63b9edb): the caller's chosen name, already trimmed
+   * and validated if it came from an HTTP request -- see
+   * src/resumes/routes.ts, which validates an EXPLICITLY-sent `name`
+   * field itself (and 400s a malformed one) before ever calling in here.
+   * Omitted, or blank, falls back to resolveResumeName's
+   * deriveResumeName(fileName) default -- see that function's own
+   * comment for why that fallback lives at THIS layer rather than only
+   * at the route layer: it is what makes "a resume row can never be
+   * nameless" hold for every caller of this function, not just the one
+   * that remembers to pass a name.
+   */
+  name?: string;
 }
 
 /**
@@ -1280,16 +1329,30 @@ export interface CreateAnonymousResumeUploadInput {
 export async function createAnonymousResumeUpload(
   input: CreateAnonymousResumeUploadInput,
 ): Promise<Resume> {
+  const name = resolveResumeName(input.name, input.fileName);
+  // Belt-and-suspenders, not the primary mechanism (see the parameter's
+  // own doc comment above): resolveResumeName/deriveResumeName are
+  // written to always return a non-empty string, but `name` is this
+  // table's one NOT NULL invariant this whole ticket exists to protect,
+  // so a regression in either helper fails LOUDLY here rather than
+  // silently reaching a raw Postgres NOT NULL violation (or, worse, not
+  // reaching one at all because some future refactor of this function
+  // skips resolveResumeName entirely).
+  if (name.trim() === "") {
+    throw new Error("createAnonymousResumeUpload: resolved resume name must not be empty");
+  }
+
   const result = await getPool().query<ResumeRow>(
-    `INSERT INTO resumes (correlation_token_hash, file_name, content_type, file_size, file_bytes)
-     VALUES ($1, $2, $3, $4, $5)
-     RETURNING id, user_id, file_name, content_type, file_size, created_at`,
+    `INSERT INTO resumes (correlation_token_hash, file_name, content_type, file_size, file_bytes, name)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     RETURNING ${RESUME_SELECT}`,
     [
       input.correlationTokenHash,
       input.fileName,
       input.contentType,
       input.fileBytes.length,
       input.fileBytes,
+      name,
     ],
   );
   return mapResumeRow(result.rows[0]);
@@ -1318,7 +1381,7 @@ export async function findPendingResumeByCorrelationTokenHash(
   correlationTokenHash: string,
 ): Promise<Resume | null> {
   const result = await getPool().query<ResumeRow>(
-    `SELECT id, user_id, file_name, content_type, file_size, created_at
+    `SELECT ${RESUME_SELECT}
      FROM resumes
      WHERE correlation_token_hash = $1 AND user_id IS NULL`,
     [correlationTokenHash],
@@ -1535,6 +1598,163 @@ export async function findLatestResumeFileForUser(
   );
   if (result.rows.length === 0) return null;
   return { resumeId: result.rows[0].id, fileBytes: result.rows[0].file_bytes };
+}
+
+// --------------------------------------------------------------------------
+// Resume management (ticket 63b9edb, epic 2876bb5 child A): list/rename/
+// select-for-scoring, for a SIGNED-IN user's own resumes. Every function
+// below takes `userId` and filters on it in the SQL itself -- the same
+// per-user ownership pattern every other per-user lookup in this file
+// already uses (see e.g. markApplicationNotInterested's `WHERE id = $1
+// AND user_id = $2`), not a new one invented for this ticket. A resume
+// that exists but belongs to someone else is indistinguishable, at this
+// layer, from one that does not exist at all -- src/resumes/routes.ts
+// maps both to the same 404, same posture as every other per-resource
+// route in this app.
+// --------------------------------------------------------------------------
+
+/**
+ * A signed-in user's own resumes, most recently uploaded first -- same
+ * ordering convention as listApplicationsForUser. Never includes another
+ * user's rows, and never includes file_bytes (see Resume's own doc
+ * comment in ./types.ts for why that never leaves this module at all).
+ */
+export async function listResumesForUser(userId: string): Promise<Resume[]> {
+  const result = await getPool().query<ResumeRow>(
+    `SELECT ${RESUME_SELECT}
+     FROM resumes
+     WHERE user_id = $1
+     ORDER BY created_at DESC, id DESC`,
+    [userId],
+  );
+  return result.rows.map(mapResumeRow);
+}
+
+/**
+ * Renames one of `userId`'s own resumes. `name` is trusted here to already
+ * be validated (non-empty after trimming, well-formed Unicode, within the
+ * length cap, no control characters) -- see validateResumeName in
+ * src/resumes/name.ts, which PATCH /resumes/:id runs before ever calling
+ * this -- same trust boundary as every other write in this file (routes
+ * validate, queries persist).
+ *
+ * Returns null if no resume with that id exists for THIS user -- whether
+ * because the id doesn't exist at all, or because it belongs to someone
+ * else, is deliberately indistinguishable here (see this section's header
+ * comment).
+ */
+export async function renameResume(
+  userId: string,
+  resumeId: string,
+  name: string,
+): Promise<Resume | null> {
+  if (name.trim() === "") {
+    // Same belt-and-suspenders posture as createAnonymousResumeUpload's
+    // own guard -- should be unreachable given the route's validation,
+    // but a resume's name must never silently go blank through this path
+    // either.
+    throw new Error("renameResume: name must not be empty");
+  }
+  const result = await getPool().query<ResumeRow>(
+    `UPDATE resumes SET name = $3
+     WHERE id = $1 AND user_id = $2
+     RETURNING ${RESUME_SELECT}`,
+    [resumeId, userId, name],
+  );
+  return result.rows.length > 0 ? mapResumeRow(result.rows[0]) : null;
+}
+
+export type SetSelectedResumesForScoringResult =
+  | { ok: true; resumes: Resume[] }
+  | { ok: false; reason: "not_found" }
+  | { ok: false; reason: "too_many_selected"; count: number };
+
+/**
+ * Sets the FULL set of `userId`'s resumes currently selected for scoring
+ * -- a full replace (every id in `resumeIds` ends up selected, every other
+ * resume this user owns ends up NOT selected), not a merge/append. Mirrors
+ * PUT /preferences's own "PUT replaces, it doesn't merge" contract.
+ *
+ * Enforces epic 2876bb5 decision 1 (at most 3 resumes selected for scoring
+ * at a time) AGAIN here, redundantly with PUT /resumes/selected-for-
+ * scoring's own check in src/resumes/routes.ts -- same reasoning as
+ * createAnonymousResumeUpload's name guard above: the route is the
+ * primary enforcement (it's what can shape a clear 400 naming "3"), this
+ * is the backstop that makes the cap hold for any OTHER caller too,
+ * present or future, not just the one HTTP route that exists today. Takes
+ * `resumeIds` already de-duplicated by the caller -- see the route for
+ * why de-duplication happens before the cap check, not after.
+ *
+ * Ownership is verified BEFORE anything is written: if any id in
+ * `resumeIds` does not exist, or exists but belongs to a different user,
+ * the whole call fails with `not_found` and nothing is changed -- a
+ * client can never cause another user's resume to become selected (it is
+ * never even reachable by this function's own UPDATE, which is scoped to
+ * `WHERE user_id = $1` regardless), nor can it partially apply a
+ * selection it asked for.
+ *
+ * LOCKS THE USER'S WHOLE ROW SET, IN ONE FIXED ORDER (`ORDER BY id`) --
+ * NOT just the client-ordered subset named in `resumeIds`. Opus review on
+ * ticket 63b9edb reproduced a real deadlock with the earlier version,
+ * which locked only `SELECT id FROM resumes WHERE id = ANY($1) AND
+ * user_id = $2 FOR UPDATE`: four concurrent PUTs for one user with 6
+ * resumes gave `[200, 200, 200, 500]`, the 500 being a genuine Postgres
+ * `40P01 deadlock detected`. The mechanism is a textbook lock-order
+ * inversion -- request A names `[r1,r2,r3]` and locks those, then its
+ * UPDATE (`WHERE user_id = $2`, unconditionally touching every row the
+ * user owns) needs `[r4,r5,r6]` too; request B names `[r4,r5,r6]` first
+ * and needs `[r1,r2,r3]` next. Two transactions each holding what the
+ * other needs, in opposite orders, is exactly what FOR UPDATE's deadlock
+ * detector exists to catch -- and it does, by killing one of them.
+ * Locking every one of the user's rows up front, always in the same
+ * (id-ascending) order, makes that ordering impossible to invert: any two
+ * concurrent requests for the same user acquire the identical lock
+ * sequence, so neither can be waiting on a lock the other already holds
+ * while also holding one the other wants. (Different users never
+ * contend at all -- the lock set is scoped to `WHERE user_id = $1`.)
+ * See test/resume-management.test.ts's concurrency regression test,
+ * which reproduces the exact scenario above and fails under the old
+ * locking.
+ */
+export async function setSelectedResumesForScoring(
+  userId: string,
+  resumeIds: string[],
+): Promise<SetSelectedResumesForScoringResult> {
+  if (resumeIds.length > MAX_SELECTED_RESUMES_FOR_SCORING) {
+    return { ok: false, reason: "too_many_selected", count: resumeIds.length };
+  }
+
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+
+    const owned = await client.query<{ id: string }>(
+      "SELECT id FROM resumes WHERE user_id = $1 ORDER BY id FOR UPDATE",
+      [userId],
+    );
+    const ownedIds = new Set(owned.rows.map((row) => row.id));
+    if (!resumeIds.every((id) => ownedIds.has(id))) {
+      await client.query("ROLLBACK");
+      return { ok: false, reason: "not_found" };
+    }
+
+    await client.query(
+      "UPDATE resumes SET selected_for_scoring = (id = ANY($1::uuid[])) WHERE user_id = $2",
+      [resumeIds, userId],
+    );
+
+    const result = await client.query<ResumeRow>(
+      `SELECT ${RESUME_SELECT} FROM resumes WHERE user_id = $1 ORDER BY created_at DESC, id DESC`,
+      [userId],
+    );
+    await client.query("COMMIT");
+    return { ok: true, resumes: result.rows.map(mapResumeRow) };
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 // --------------------------------------------------------------------------
