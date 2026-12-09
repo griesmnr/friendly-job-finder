@@ -9,7 +9,8 @@
       "**/node_modules/**",
       "**/.worktrees/**",
       "**/coverage/**",
-      "**/.reference/**"
+      "**/.reference/**",
+      "docker/seccomp-chromium.json"
     ]
   },
   "formatter": {

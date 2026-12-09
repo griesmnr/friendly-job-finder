@@ -2,11 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { type Browser, type BrowserContext, type Page, chromium } from "playwright";
-import {
-  ChromiumSandboxError,
-  assertRenderersSandboxed,
-  readProcTable,
-} from "./chromium-sandbox.js";
+import { ChromiumSandboxError, verifyRenderersSandboxed } from "./chromium-sandbox.js";
 import {
   EgressBlockedError,
   type EgressPolicyOptions,
@@ -155,6 +151,65 @@ const filteredBrowsers = new WeakSet<Browser>();
 // biome-ignore lint/suspicious/noControlCharactersInRegex: matching ESC is the point
 const ANSI_SGR = /\u001b\[[0-9;]*m/g;
 
+// --------------------------------------------------------------------------
+// Chromium's ENVIRONMENT (ticket 88c8cc0 review). Playwright passes the
+// launching process's whole environment to Chromium unless given `env`, and
+// every Chromium process (renderers included) inherits it. The worker's
+// environment is .env: database credentials, OAuth client secret, Anthropic
+// API key. A renderer exploit could read those from its own memory and send
+// them out with ordinary page traffic, no sandbox escape needed.
+//
+// So Chromium gets an ALLOWLIST, never "everything minus known secrets".
+// Each entry is something Chromium or a library it loads reads:
+//   HOME, XDG_*      profile/cache/config dirs, fontconfig cache, NSS db
+//   PATH             helpers Chromium may exec (it re-execs itself by path)
+//   TMPDIR           temp files and shared-memory fallbacks
+//   TZ               the page-visible timezone (otherwise /etc/localtime)
+//   LANG, LANGUAGE, LC_*   locale (Playwright passes --lang separately)
+//   FONTCONFIG_*     font lookup, if the deployment overrides it
+// Deliberately absent: DISPLAY/WAYLAND_* (headless), and http(s)_proxy /
+// no_proxy (Chromium on Linux honours those; ApplyBot's proxy is set per
+// context, and proxy URLs can carry credentials). Playwright's Chromium
+// launcher adds nothing to `env` itself (its amendEnvironment is identity).
+// --------------------------------------------------------------------------
+
+const CHROMIUM_ENV_ALLOWLIST = [
+  "HOME",
+  "PATH",
+  "TMPDIR",
+  "TZ",
+  "LANG",
+  "LANGUAGE",
+  "LC_ALL",
+  "LC_CTYPE",
+  "LC_MESSAGES",
+  "LC_NUMERIC",
+  "LC_TIME",
+  "LC_COLLATE",
+  "LC_MONETARY",
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_DATA_HOME",
+  "XDG_DATA_DIRS",
+  "XDG_RUNTIME_DIR",
+  "FONTCONFIG_FILE",
+  "FONTCONFIG_PATH",
+] as const;
+
+/** The environment Chromium is launched with: only allowlisted variables. */
+export function chromiumEnvironment(
+  source: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const name of CHROMIUM_ENV_ALLOWLIST) {
+    const value = source[name];
+    if (value !== undefined) {
+      env[name] = value;
+    }
+  }
+  return env;
+}
+
 export type ChromiumSandboxMode = "required" | "disabled-unsafe";
 
 export interface LaunchFilteredChromiumOptions {
@@ -188,6 +243,7 @@ export async function launchFilteredChromium(
       headless: true,
       chromiumSandbox: false,
       args: [WEBRTC_POLICY_FLAG],
+      env: chromiumEnvironment(),
     });
     filteredBrowsers.add(browser);
     return browser;
@@ -208,6 +264,7 @@ export async function launchFilteredChromium(
       headless: true,
       chromiumSandbox: true,
       args: [WEBRTC_POLICY_FLAG, launchMarker],
+      env: chromiumEnvironment(),
     });
   } catch (err) {
     const message = (err instanceof Error ? err.message : String(err)).replace(ANSI_SGR, "");
@@ -223,7 +280,9 @@ export async function launchFilteredChromium(
     try {
       const page = await probe.newPage();
       await page.setContent("<title>applybot sandbox probe</title>");
-      assertRenderersSandboxed(await readProcTable(), launchMarker);
+      // Retries only while a renderer is still installing its seccomp
+      // filter; see verifyRenderersSandboxed.
+      await verifyRenderersSandboxed(launchMarker);
     } finally {
       await probe.close();
     }

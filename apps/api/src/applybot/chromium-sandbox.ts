@@ -46,9 +46,16 @@ export interface ProcInfo {
 }
 
 export class ChromiumSandboxError extends Error {
-  constructor(details: string) {
+  /**
+   * True only when every problem found is one a renderer that is still
+   * starting up would show (see verifyRenderersSandboxed); a re-read of
+   * /proc may then pass. Anything else is permanent and never retried.
+   */
+  readonly transient: boolean;
+  constructor(details: string, options: { transient?: boolean } = {}) {
     super(`Chromium's sandbox is not active: ${details}`);
     this.name = "ChromiumSandboxError";
+    this.transient = options.transient ?? false;
   }
 }
 
@@ -142,27 +149,94 @@ export function assertRenderersSandboxed(procs: ProcInfo[], launchMarker: string
 
   const renderers = descendants.filter((p) => /(^|[\0 ])--type=renderer([\0 ]|$)/.test(p.cmdline));
   if (renderers.length === 0) {
-    throw new ChromiumSandboxError("no renderer process found under the browser to inspect");
+    // Retryable: says nothing good about any renderer, so a later pass
+    // still has to find and judge one.
+    throw new ChromiumSandboxError("no renderer process found under the browser to inspect", {
+      transient: true,
+    });
   }
+  // Permanent failures anywhere win over transient ones, so a bad renderer
+  // is never retried just because another one is still starting.
+  let transientFailure: ChromiumSandboxError | null = null;
   for (const r of renderers) {
-    const problems: string[] = [];
+    const permanent: string[] = [];
+    const startup: string[] = [];
     if (/(^|[\0 ])--no-sandbox([\0 =]|$)/.test(r.cmdline)) {
-      problems.push("launched with --no-sandbox");
+      permanent.push("launched with --no-sandbox");
     }
     if (r.pidNamespaceDepth <= browser.pidNamespaceDepth) {
-      problems.push("not in its own PID namespace (no namespace/SUID sandbox)");
+      // Not a startup state: the zygote forks each renderer straight into
+      // its new PID namespace, before the renderer exists under that name.
+      permanent.push("not in its own PID namespace (no namespace/SUID sandbox)");
     }
+    // The renderer installs its own seccomp filter (after setting
+    // NoNewPrivs) early in its startup, a little AFTER it has rewritten its
+    // argv to --type=renderer. A renderer caught in that window looks
+    // unfiltered; that is the only state a retry is allowed to wait out.
     if (r.seccompMode !== 2 || r.seccompFilters <= browser.seccompFilters) {
-      problems.push(
+      startup.push(
         `no Chromium seccomp-bpf filter (Seccomp ${r.seccompMode}, ${r.seccompFilters} filter(s) vs the browser's ${browser.seccompFilters})`,
       );
     }
     if (!r.noNewPrivs) {
-      problems.push("NoNewPrivs not set");
+      startup.push("NoNewPrivs not set");
     }
-    if (problems.length > 0) {
-      throw new ChromiumSandboxError(`renderer pid ${r.pid}: ${problems.join("; ")}`);
+    if (permanent.length > 0) {
+      throw new ChromiumSandboxError(
+        `renderer pid ${r.pid}: ${[...permanent, ...startup].join("; ")}`,
+      );
+    }
+    if (startup.length > 0 && transientFailure === null) {
+      transientFailure = new ChromiumSandboxError(`renderer pid ${r.pid}: ${startup.join("; ")}`, {
+        transient: true,
+      });
     }
   }
+  if (transientFailure !== null) {
+    throw transientFailure;
+  }
   return renderers.length;
+}
+
+export interface VerifyRenderersOptions {
+  /** Total /proc reads, first included. Default 5. */
+  attempts?: number;
+  /** Pause between reads. Default 100 ms. */
+  delayMs?: number;
+  /** For tests. Default readProcTable. */
+  readProcs?: () => Promise<ProcInfo[]>;
+}
+
+/**
+ * assertRenderersSandboxed against the live /proc, re-reading it a few times
+ * (default 5 reads, 100 ms apart: under half a second) ONLY while the sole
+ * problems are a renderer not having installed its seccomp filter yet, or
+ * no renderer being visible yet. Any other failure throws at once.
+ *
+ * Why this cannot let an unsandboxed renderer through: seccomp filters and
+ * NoNewPrivs can only ever be added to a process, never removed, and a
+ * renderer's PID namespace is fixed at fork. So a renderer that passes on a
+ * later read really is filtered; one that never gets a filter fails every
+ * read and the last one throws. Every read re-judges EVERY renderer then
+ * present, so the verdict that passes is about one complete snapshot. The
+ * window only bounds how long a slow start is tolerated; it does not make a
+ * bad renderer look good, however long it is.
+ */
+export async function verifyRenderersSandboxed(
+  launchMarker: string,
+  options: VerifyRenderersOptions = {},
+): Promise<number> {
+  const attempts = Math.max(1, options.attempts ?? 5);
+  const delayMs = options.delayMs ?? 100;
+  const readProcs = options.readProcs ?? (() => readProcTable());
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return assertRenderersSandboxed(await readProcs(), launchMarker);
+    } catch (err) {
+      if (!(err instanceof ChromiumSandboxError) || !err.transient || attempt >= attempts) {
+        throw err;
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+  }
 }

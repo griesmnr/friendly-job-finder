@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { chmod, lstat, mkdtemp, rm } from "node:fs/promises";
+import { chmod, lstat, mkdtemp, open, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -12,6 +12,7 @@ import { APPLYBOT_WORKER_USER, isRoot, lookupUser } from "../scripts/applybot-pr
 import {
   ChromiumSandboxUnavailableError,
   WEBRTC_POLICY_FLAG,
+  chromiumEnvironment,
   launchFilteredChromium,
 } from "../src/applybot/browser-job.js";
 import {
@@ -20,11 +21,13 @@ import {
   assertRenderersSandboxed,
   parseProcStatus,
   readProcTable,
+  verifyRenderersSandboxed,
 } from "../src/applybot/chromium-sandbox.js";
 import { enqueueApplyJob, findApplyJob } from "../src/applybot/jobs.js";
 import { createApplyBotWorker } from "../src/applybot/worker.js";
 import { closePool, getPool } from "../src/db/client.js";
 import { createApplication, createUser } from "../src/db/queries.js";
+import { TEST_CHROMIUM_SANDBOX } from "./helpers/chromium-sandbox-mode.js";
 import { truncateTestTables } from "./helpers/test-db-guard.js";
 
 // --------------------------------------------------------------------------
@@ -182,6 +185,100 @@ describe("chromium sandbox verifier (/proc logic)", () => {
     );
   });
 
+  it("classifies only a not-yet-filtered renderer (or none visible yet) as transient", () => {
+    const transient = (fn: () => unknown) => {
+      try {
+        fn();
+      } catch (err) {
+        return (err as ChromiumSandboxError).transient;
+      }
+      throw new Error("expected a ChromiumSandboxError");
+    };
+    // Mid-startup: argv already says renderer, seccomp/NoNewPrivs not yet set.
+    const starting = { filters: 1, nnp: 0 as const };
+    expect(
+      transient(() => assertRenderersSandboxed(sandboxedTable({ renderer: starting }), MARKER)),
+    ).toBe(true);
+    const none = sandboxedTable().filter((p) => p.pid !== 220);
+    expect(transient(() => assertRenderersSandboxed(none, MARKER))).toBe(true);
+    // Never transient: no PID namespace (fixed at fork), --no-sandbox, or
+    // not being able to identify the browser.
+    for (const renderer of [{ nspid: "220" }, { nspid: "220", filters: 1, nnp: 0 as const }]) {
+      expect(transient(() => assertRenderersSandboxed(sandboxedTable({ renderer }), MARKER))).toBe(
+        false,
+      );
+    }
+    const flagged = sandboxedTable();
+    (flagged[3] as ProcInfo).cmdline += " --no-sandbox";
+    expect(transient(() => assertRenderersSandboxed(flagged, MARKER))).toBe(false);
+    expect(transient(() => assertRenderersSandboxed(sandboxedTable(), "--other"))).toBe(false);
+    // A starting renderer next to a permanently bad one: permanent wins,
+    // whichever comes first.
+    const mixed = [
+      ...sandboxedTable({ renderer: starting }),
+      proc(240, status({ ppid: 210, nspid: "240" }), `${EXE} --type=renderer`),
+    ];
+    expect(transient(() => assertRenderersSandboxed(mixed, MARKER))).toBe(false);
+  });
+
+  it("verifyRenderersSandboxed waits out a renderer installing its filter, then passes", async () => {
+    const reads = [
+      sandboxedTable({ renderer: { filters: 1, nnp: 0 } }),
+      sandboxedTable({ renderer: { filters: 1 } }),
+      sandboxedTable(),
+    ];
+    let calls = 0;
+    const n = await verifyRenderersSandboxed(MARKER, {
+      delayMs: 1,
+      readProcs: async () => reads[calls++] as ProcInfo[],
+    });
+    expect(n).toBe(1);
+    expect(calls).toBe(3);
+  });
+
+  it("verifyRenderersSandboxed gives up after its attempts on a renderer that never gets a filter", async () => {
+    let calls = 0;
+    const verdict = verifyRenderersSandboxed(MARKER, {
+      attempts: 4,
+      delayMs: 1,
+      readProcs: async () => {
+        calls++;
+        return sandboxedTable({ renderer: { filters: 1 } });
+      },
+    });
+    await expect(verdict).rejects.toThrow(/no Chromium seccomp-bpf filter/);
+    expect(calls).toBe(4);
+  });
+
+  it("verifyRenderersSandboxed never retries a permanent failure", async () => {
+    let calls = 0;
+    const verdict = verifyRenderersSandboxed(MARKER, {
+      delayMs: 1,
+      readProcs: async () => {
+        calls++;
+        // Would pass on a later read if it were retried.
+        return calls === 1 ? sandboxedTable({ renderer: { nspid: "220" } }) : sandboxedTable();
+      },
+    });
+    await expect(verdict).rejects.toThrow(/not in its own PID namespace/);
+    expect(calls).toBe(1);
+  });
+
+  it("verifyRenderersSandboxed's default window is short (under a second)", async () => {
+    let calls = 0;
+    const started = Date.now();
+    await expect(
+      verifyRenderersSandboxed(MARKER, {
+        readProcs: async () => {
+          calls++;
+          return sandboxedTable({ renderer: { filters: 1 } });
+        },
+      }),
+    ).rejects.toThrow(ChromiumSandboxError);
+    expect(calls).toBe(5);
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+
   it("rejects a REAL unsandboxed Chromium on this machine, even with --no-sandbox hidden", async () => {
     const marker = `--applybot-launch-id=${randomUUID()}`;
     const browser = await chromium.launch({ headless: true, args: [marker] });
@@ -264,6 +361,166 @@ describe("launchFilteredChromium sandbox modes", () => {
       expect(() => parseChromiumSandboxMode(raw), raw).toThrow(/APPLYBOT_CHROMIUM_SANDBOX/);
     }
   });
+});
+
+// --------------------------------------------------------------------------
+// Chromium's environment (88c8cc0 review): the worker's .env secrets must
+// not reach any Chromium process, renderers above all. Checked from the
+// kernel's side: /proc/<pid>/environ of the browser process (what it was
+// exec'd with) and, for renderers, every readable byte of their memory
+// (renderers overwrite their own /proc environ area with their rewritten
+// argv, so environ alone would prove nothing about them).
+// A positive control first shows the same probe DOES find the secret when
+// Chromium inherits the environment, so a pass is not vacuous.
+// --------------------------------------------------------------------------
+
+/** Every process under this Node process (Playwright spawns Chromium here). */
+async function chromiumDescendants(): Promise<ProcInfo[]> {
+  const procs = await readProcTable();
+  const out: ProcInfo[] = [];
+  const queue = [process.pid];
+  while (queue.length > 0) {
+    const pid = queue.shift() as number;
+    for (const p of procs) {
+      if (p.ppid === pid) {
+        out.push(p);
+        queue.push(p.pid);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * null only when the kernel refuses (a sandboxed, non-dumpable renderer, as
+ * seen by a non-root reader). The suite runs as root, which can read all.
+ */
+async function environOf(pid: number): Promise<string | null> {
+  try {
+    return await readFile(`/proc/${pid}/environ`, "latin1");
+  } catch (err) {
+    if (!isRoot() && ["EACCES", "EPERM"].includes((err as NodeJS.ErrnoException).code ?? "")) {
+      return null;
+    }
+    throw err;
+  }
+}
+
+/** True if `needle` appears anywhere in the process's readable memory. */
+async function memoryContains(pid: number, needle: string): Promise<boolean> {
+  const maps = await readFile(`/proc/${pid}/maps`, "utf8");
+  const target = Buffer.from(needle, "latin1");
+  const mem = await open(`/proc/${pid}/mem`, "r");
+  try {
+    for (const line of maps.split("\n")) {
+      const m = line.match(/^([0-9a-f]+)-([0-9a-f]+) (r)/);
+      if (!m) continue;
+      const start = Number.parseInt(m[1] as string, 16);
+      const end = Number.parseInt(m[2] as string, 16);
+      const CHUNK = 8 * 1024 * 1024;
+      for (let at = start; at < end; at += CHUNK) {
+        // Overlap chunks by needle length so a match across a boundary counts.
+        const len = Math.min(CHUNK + target.length, end - at);
+        const buf = Buffer.alloc(len);
+        try {
+          const { bytesRead } = await mem.read(buf, 0, len, at);
+          if (buf.subarray(0, bytesRead).includes(target)) return true;
+        } catch {
+          break; // unreadable region (guard pages, vvar)
+        }
+      }
+    }
+  } finally {
+    await mem.close();
+  }
+  return false;
+}
+
+describe("Chromium's environment carries no worker secrets", () => {
+  it("chromiumEnvironment passes only allowlisted variables", () => {
+    const env = chromiumEnvironment({
+      HOME: "/home/applybot",
+      PATH: "/usr/bin",
+      LANG: "C.UTF-8",
+      DATABASE_URL: "postgres://u:p@db/x",
+      ANTHROPIC_API_KEY: "sk-ant-x",
+      GOOGLE_CLIENT_SECRET: "x",
+      http_proxy: "http://user:pass@proxy:3128",
+      HTTPS_PROXY: "http://user:pass@proxy:3128",
+      DISPLAY: ":0",
+      APPLYBOT_CHROMIUM_SANDBOX: "disabled-unsafe",
+    });
+    expect(env).toEqual({ HOME: "/home/applybot", PATH: "/usr/bin", LANG: "C.UTF-8" });
+  });
+
+  it("a secret in the worker's environment is in NO Chromium process's environ or renderer memory", async () => {
+    const name = "APPLYBOT_TEST_FAKE_SECRET";
+    const secret = `fake-secret-${randomUUID()}`;
+    process.env[name] = secret;
+    const envNames = (environ: string) =>
+      environ
+        .split("\0")
+        .filter(Boolean)
+        .map((kv) => kv.slice(0, kv.indexOf("=")));
+    try {
+      // Positive control: plain Playwright (inherits process.env) leaks it,
+      // and these probes see the leak.
+      const leaky = await chromium.launch({ headless: true });
+      try {
+        await (await leaky.newPage()).setContent("<title>x</title>");
+        const procs = await chromiumDescendants();
+        const browserProc = procs.find((p) => p.ppid === process.pid) as ProcInfo;
+        expect(await environOf(browserProc.pid)).toContain(`${name}=${secret}`);
+        const renderers = procs.filter((p) => p.cmdline.includes("--type=renderer"));
+        expect(renderers.length).toBeGreaterThan(0);
+        for (const r of renderers) {
+          expect(await memoryContains(r.pid, secret), `renderer ${r.pid} memory`).toBe(true);
+        }
+      } finally {
+        await leaky.close();
+      }
+
+      const browser = await launchFilteredChromium({ sandbox: TEST_CHROMIUM_SANDBOX });
+      try {
+        const page = await browser.newPage();
+        await page.setContent("<title>x</title>");
+        // Chromium still works with the minimal environment.
+        expect(await page.title()).toBe("x");
+        const procs = await chromiumDescendants();
+        const renderers = procs.filter((p) => p.cmdline.includes("--type=renderer"));
+        expect(renderers.length).toBeGreaterThan(0);
+        // The browser process (direct child of this one) was exec'd with
+        // exactly the environment Playwright passed; its children copy it.
+        // Its /proc environ is intact (child processes overwrite theirs when
+        // they rewrite argv, which is why renderers are checked by memory).
+        const browserProc = procs.find((p) => p.ppid === process.pid) as ProcInfo;
+        const browserEnviron = (await environOf(browserProc.pid)) as string;
+        expect(browserEnviron).not.toContain(secret);
+        for (const n of envNames(browserEnviron)) {
+          // Nothing beyond the allowlist at all (no DATABASE_URL, ...).
+          expect(Object.keys(chromiumEnvironment({ [n]: "x" })), n).toEqual([n]);
+        }
+        for (const p of procs) {
+          const environ = await environOf(p.pid);
+          if (environ !== null) {
+            expect(environ, `pid ${p.pid} environ`).not.toContain(secret);
+          }
+        }
+        // The point of the fix: a compromised renderer finds nothing to
+        // steal in its own address space. (Needs root to read a sandboxed
+        // renderer's memory; the suite runs as root.)
+        if (isRoot()) {
+          for (const r of renderers) {
+            expect(await memoryContains(r.pid, secret), `renderer ${r.pid} memory`).toBe(false);
+          }
+        }
+      } finally {
+        await browser.close();
+      }
+    } finally {
+      delete process.env[name];
+    }
+  }, 60_000);
 });
 
 describe("applybot worker with the sandbox required but unavailable", () => {
@@ -419,20 +676,55 @@ describe("deployment configuration the sandbox depends on", () => {
     expect(config).not.toMatch(/unconfined|privileged:|cap_add|SYS_ADMIN/);
   });
 
-  it("the seccomp profile is Docker's default-deny profile plus only clone/unshare", () => {
+  it("the seccomp profile is Docker's default-deny profile plus only user/PID/net namespaces", () => {
     const profile = JSON.parse(
       readFileSync(path.join(REPO_DIR, "docker/seccomp-chromium.json"), "utf8"),
     );
     expect(profile.defaultAction).toBe("SCMP_ACT_ERRNO");
-    const unconditional = profile.syscalls.filter(
-      (r: { action: string; args?: unknown; includes?: unknown; names: string[] }) =>
+    type Rule = {
+      action: string;
+      names: string[];
+      args?: { index: number; value: number; valueTwo?: number; op: string }[];
+      includes?: { caps?: string[]; arches?: string[] };
+      excludes?: { caps?: string[]; arches?: string[] };
+    };
+    // Rules allowing clone/unshare to anyone WITHOUT CAP_SYS_ADMIN.
+    const forUnprivileged = (profile.syscalls as Rule[]).filter(
+      (r) =>
         r.action === "SCMP_ACT_ALLOW" &&
         (r.names.includes("clone") || r.names.includes("unshare")) &&
-        !r.args &&
-        (!r.includes || Object.keys(r.includes).length === 0),
+        !r.includes?.caps,
     );
-    expect(unconditional).toHaveLength(1);
-    expect(unconditional[0].names.sort()).toEqual(["clone", "unshare"]);
+    // None is unconditional: each one masks the flags argument.
+    for (const r of forUnprivileged) {
+      expect(r.args, JSON.stringify(r)).toHaveLength(1);
+      expect(r.args?.[0]?.op).toBe("SCMP_CMP_MASKED_EQ");
+      expect(r.args?.[0]?.valueTwo ?? 0).toBe(0);
+    }
+    const CLONE_NEWNS = 0x00020000;
+    const CLONE_NEWCGROUP = 0x02000000;
+    const CLONE_NEWUTS = 0x04000000;
+    const CLONE_NEWIPC = 0x08000000;
+    const CLONE_NEWUSER = 0x10000000;
+    const CLONE_NEWPID = 0x20000000;
+    const CLONE_NEWNET = 0x40000000;
+    const CLONE_NEWTIME = 0x00000080;
+    const deniedNs = CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC;
+    const allowedNs = CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET;
+    // Docker's own rule (namespaces denied altogether) plus ours.
+    const dockerMask = deniedNs | allowedNs;
+    const masks = (name: string) =>
+      forUnprivileged
+        .filter((r) => r.names.includes(name))
+        .map((r) => r.args?.[0]?.value as number);
+    // Whichever rule matches, a denied namespace flag is never allowed, and
+    // ours lets user/PID/net through.
+    for (const mask of [...masks("clone"), ...masks("unshare")]) {
+      expect(mask & deniedNs, mask.toString(16)).toBe(deniedNs);
+    }
+    expect(masks("clone").sort()).toEqual([deniedNs, deniedNs, dockerMask, dockerMask].sort());
+    expect(masks("unshare")).toEqual([deniedNs | CLONE_NEWTIME]);
+    expect(allowedNs & deniedNs).toBe(0);
     // Everything else Docker gates on CAP_SYS_ADMIN (mount, setns, bpf, ...)
     // stays gated.
     for (const name of ["mount", "setns", "bpf", "umount2"]) {

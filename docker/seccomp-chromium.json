@@ -1249,11 +1249,57 @@
 		},
 		{
 			"names": [
-				"clone",
+				"clone"
+			],
+			"action": "SCMP_ACT_ALLOW",
+			"args": [
+				{
+					"index": 0,
+					"value": 235012096,
+					"op": "SCMP_CMP_MASKED_EQ"
+				}
+			],
+			"comment": "ApplyBot (ticket 88c8cc0): Chromium's sandbox creates unprivileged user, PID and network namespaces via clone/unshare. Moby's default only allows namespace flags with CAP_SYS_ADMIN, which this container does not (and must not) have. These three rules are the ONLY change from moby/profiles seccomp/default.json @ 9ee3204f0d0cfa19ca2c6a7b0fcf5a2b353954ae. They allow CLONE_NEWUSER|CLONE_NEWPID|CLONE_NEWNET and nothing else new: the flag argument masked with CLONE_NEWNS|CLONE_NEWCGROUP|CLONE_NEWUTS|CLONE_NEWIPC (235012096), plus CLONE_NEWTIME for unshare (235012224), must be 0.",
+			"excludes": {
+				"arches": [
+					"s390",
+					"s390x"
+				]
+			}
+		},
+		{
+			"names": [
+				"clone"
+			],
+			"action": "SCMP_ACT_ALLOW",
+			"args": [
+				{
+					"index": 1,
+					"value": 235012096,
+					"op": "SCMP_CMP_MASKED_EQ"
+				}
+			],
+			"comment": "ApplyBot (ticket 88c8cc0): as above; s390 parameter ordering for clone is different",
+			"includes": {
+				"arches": [
+					"s390",
+					"s390x"
+				]
+			}
+		},
+		{
+			"names": [
 				"unshare"
 			],
 			"action": "SCMP_ACT_ALLOW",
-			"comment": "ApplyBot (ticket 88c8cc0): Chromium's sandbox creates an unprivileged user+PID+network namespace via clone/unshare. Moby's default only allows namespace flags with CAP_SYS_ADMIN, which this container does not (and must not) have. This is the ONLY change from moby/profiles seccomp/default.json @ 9ee3204f0d0cfa19ca2c6a7b0fcf5a2b353954ae."
+			"args": [
+				{
+					"index": 0,
+					"value": 235012224,
+					"op": "SCMP_CMP_MASKED_EQ"
+				}
+			],
+			"comment": "ApplyBot (ticket 88c8cc0): as above"
 		}
 	]
 }

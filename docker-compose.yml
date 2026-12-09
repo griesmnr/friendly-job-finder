@@ -112,11 +112,12 @@ services:
     # Chromium's sandbox (an unprivileged user+PID+network namespace per
     # renderer, plus its own seccomp filter) cannot start, and the worker
     # refuses to run without it. docker/seccomp-chromium.json is Docker's
-    # default profile plus ONE rule allowing clone/unshare, the same thing
-    # Chromium's docs ask container users for. Not `seccomp=unconfined`, and
-    # no added capabilities. Trade-off, accepted on purpose: any process in
-    # this container can now create unprivileged user namespaces, which
-    # exposes more of the kernel to it. The path is relative to the directory
+    # default profile plus rules letting clone/unshare create user, PID and
+    # network namespaces ONLY (mount/UTS/IPC/cgroup/time namespaces stay
+    # denied). Not `seccomp=unconfined`, and no added capabilities.
+    # Trade-off, accepted on purpose: any process in this container can now
+    # create unprivileged user+PID+network namespaces, which exposes more of
+    # the kernel to it. The path is relative to the directory
     # `docker compose` is run from, which is the repo root.
     security_opt:
       - seccomp=./docker/seccomp-chromium.json
