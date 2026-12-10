@@ -61,34 +61,6 @@ export function ResumeScoreBars({
     return null;
   }
 
-  // Ticket 36edbc2 (epic 2876bb5's post-merge feedback): the bars arrived
-  // with no label at all, so Nicole -- the first real user, seeing her
-  // own card with exactly one resume checked -- could not tell what they
-  // measured. Her resume is named "Latest Impact"; next to a bare
-  // percentage that reads as plausibly as an attribute of the JOB as of
-  // her resume's match against it.
-  //
-  // DESIGN TENSION, resolved here rather than ignored (see the ticket):
-  // Nicole's literal ask was a label on EVERY card (option a). But the
-  // dashboard is a scanning surface, and a label repeated at 50+ cards is
-  // vertical noise she has not yet seen, because she only has one resume
-  // today. The thing the label actually fixes -- "what is this bar" --
-  // stops being a question the moment a SECOND named, checked resume
-  // shows up on the same card: two labeled bars are self-evidently a
-  // comparison, the same way the epic's own reasoning (decision 8) notes
-  // that a single bar has "nothing to compare against" while multiple
-  // bars carry that cue for free. So this renders the label ONLY while
-  // exactly one resume is checked (option c, progressive disclosure) --
-  // it covers every acceptance criterion here (which is itself scoped to
-  // the one-resume case) and costs zero extra lines once a user is
-  // checking 2-3 resumes, which is the normal case the comparison layout
-  // exists for. Report this choice to Nicole explicitly: this is a
-  // judgment call against her literal request, made because the ticket
-  // itself invited weighing the tradeoff rather than picking (a) by
-  // default, and it is trivially reverted to "always show" (drop the
-  // `=== 1` guard) if she'd rather have the per-card label every time.
-  const showSingleResumeLabel = resumeScores.length === 1;
-
   // The checked resume whose bar brightens to gold (epic decision 12).
   // `resumeScores` arrives newest-upload-first (see shared's
   // ApplicationResponse.resumeScores doc comment) and apps/api's own
@@ -111,23 +83,30 @@ export function ResumeScoreBars({
     <div data-testid="resume-score-bars" className="mt-1.5 flex min-w-0 flex-col gap-1">
       {/*
         Ticket 36edbc2: the "resume(s)" device is Nicole's own idea, kept
-        verbatim -- it does double duty, explaining today's single bar
-        AND advertising that more than one resume can be scored against
+        verbatim -- it does double duty, explaining a single checked
+        resume AND advertising that more than one can be scored against
         the same job (epic 2876bb5). Deliberately quieter than either the
         resume name (11px) or the score (11.5px) text in the rows below:
-        this is scaffolding for a first encounter, not a permanent fixture
-        competing with the data it's labeling, which is also why it is
-        gone entirely once there is a second checked resume (see
-        `showSingleResumeLabel` above).
+        this labels the section, it doesn't compete with the data in it.
+        Rendered unconditionally -- on every card, regardless of how many
+        resumes are checked -- per the PM's explicit ruling over the
+        implementation's own first-cut "only while exactly one checked"
+        (progressive disclosure): the "(s)" construction exists
+        specifically to read correctly in both the singular and plural
+        case in one string, so hiding it in the plural case would make
+        that device dead weight; and a card whose shape changes the
+        moment a second resume gets checked removes the label from
+        exactly the user who is still learning what the bars mean. The
+        vertical-noise-at-50-cards cost this adds is real and was flagged
+        to Nicole for her to judge against the rendered result, not
+        decided for her here.
       */}
-      {showSingleResumeLabel ? (
-        <p
-          data-testid="resume-score-label"
-          className="text-[10px] uppercase tracking-wide text-muted-foreground"
-        >
-          How well did your resume(s) score against this job?
-        </p>
-      ) : null}
+      <p
+        data-testid="resume-score-label"
+        className="text-[10px] uppercase tracking-wide text-muted-foreground"
+      >
+        How well did your resume(s) score against this job?
+      </p>
       {/*
         ONE shared grid for every row -- see BAR_GRID_COLUMNS' own comment
         for why this, not a grid-per-row, is what makes track widths

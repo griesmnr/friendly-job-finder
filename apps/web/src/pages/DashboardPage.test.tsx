@@ -2257,7 +2257,7 @@ describe("DashboardPage", () => {
       expect(label.textContent?.toLowerCase()).toContain("job");
     });
 
-    it("does NOT render the per-card label once a second checked resume is present -- the comparison is self-evident with two named bars (ticket 36edbc2's noise tradeoff)", async () => {
+    it("also renders the label on a card with TWO checked resumes -- the PM's explicit ruling over this ticket's first-cut 'only while exactly one checked' guard, kept so the 'resume(s)' wording never goes dead in the plural case and the card's shape never changes out from under a user who is still learning what the bars mean", async () => {
       const body: ListApplicationsResponse = {
         applications: [
           makeApplication({
@@ -2281,7 +2281,8 @@ describe("DashboardPage", () => {
         expect(screen.getAllByTestId("application-row")).toHaveLength(1);
       });
 
-      expect(screen.queryByTestId("resume-score-label")).not.toBeInTheDocument();
+      const label = screen.getByTestId("resume-score-label");
+      expect(label.textContent).toContain("resume(s)");
     });
 
     it("renders the bar track and fill thinner than the mockup's original 9px, with a radius scaled to match (ticket 36edbc2) -- never shrinking the name/score text alongside it", async () => {
