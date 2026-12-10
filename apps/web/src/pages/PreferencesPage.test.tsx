@@ -472,7 +472,10 @@ describe("PreferencesPage", () => {
         expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
       });
 
-      expect(screen.getByTestId("min-annual-salary-input")).toHaveValue(120_000);
+      // ticket 575d166: the field is `type="text"` now (dropping
+      // `type="number"`'s $1-at-a-time spinner), and a previously-saved
+      // value is shown formatted with commas once loaded.
+      expect(screen.getByTestId("min-annual-salary-input")).toHaveValue("120,000");
     });
 
     it("starts blank for a user who has never set a minimum", async () => {
@@ -483,7 +486,7 @@ describe("PreferencesPage", () => {
         expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
       });
 
-      expect(screen.getByTestId("min-annual-salary-input")).toHaveValue(null);
+      expect(screen.getByTestId("min-annual-salary-input")).toHaveValue("");
     });
 
     it("setting a minimum salary and saving persists it, and reloading the page reflects the saved state", async () => {
@@ -521,7 +524,7 @@ describe("PreferencesPage", () => {
       stubApi({ preferences: saved });
       render(<PreferencesPage />);
       await waitFor(() => {
-        expect(screen.getByTestId("min-annual-salary-input")).toHaveValue(120_000);
+        expect(screen.getByTestId("min-annual-salary-input")).toHaveValue("120,000");
       });
     });
 
@@ -537,12 +540,12 @@ describe("PreferencesPage", () => {
       await waitFor(() => {
         expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
       });
-      expect(screen.getByTestId("min-annual-salary-input")).toHaveValue(120_000);
+      expect(screen.getByTestId("min-annual-salary-input")).toHaveValue("120,000");
 
       fireEvent.change(screen.getByTestId("min-annual-salary-input"), {
         target: { value: "" },
       });
-      expect(screen.getByTestId("min-annual-salary-input")).toHaveValue(null);
+      expect(screen.getByTestId("min-annual-salary-input")).toHaveValue("");
 
       const cleared: SearchPreferencesResponse = {
         ...EMPTY_PREFERENCES,
@@ -578,7 +581,7 @@ describe("PreferencesPage", () => {
       await waitFor(() => {
         expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
       });
-      expect(screen.getByTestId("min-annual-salary-input")).toHaveValue(120_000);
+      expect(screen.getByTestId("min-annual-salary-input")).toHaveValue("120,000");
 
       // Edit a completely unrelated field -- never touch the salary input.
       const cityInput = screen.getByTestId("city-chip-input");
@@ -605,6 +608,357 @@ describe("PreferencesPage", () => {
       // 120000, not null/undefined, even though this save never touched
       // the salary field.
       expect(body.minAnnualSalaryUsd).toBe(120_000);
+    });
+
+    // THE regression ticket 575d166 exists to fix. With the old
+    // `type="number"` field, the BROWSER sanitized a value containing "$"
+    // or "," down to the empty string before any app code ran, and the
+    // old handler treated "" as "no minimum" -- silently saving null for
+    // a user who typed a real number the way people actually write
+    // salaries. Asserted against the PUT body, not just the input's
+    // display value, per the ticket's own acceptance criterion.
+    it("typing '$120,000' saves a minimum of 120000, not null", async () => {
+      stubApi({ preferences: EMPTY_PREFERENCES });
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      fireEvent.change(screen.getByTestId("min-annual-salary-input"), {
+        target: { value: "$120,000" },
+      });
+
+      // Valid input -- no visible error, unlike the letters/negative case
+      // below.
+      expect(screen.queryByTestId("min-annual-salary-error")).not.toBeInTheDocument();
+
+      const saved: SearchPreferencesResponse = {
+        ...EMPTY_PREFERENCES,
+        minAnnualSalaryUsd: 120_000,
+        configured: true,
+      };
+      const saveFetch = vi.fn().mockResolvedValue(jsonResponse(saved));
+      vi.stubGlobal("fetch", saveFetch);
+      fireEvent.click(screen.getByTestId("save-preferences-button"));
+
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/dashboard");
+      });
+
+      const [, init] = saveFetch.mock.calls[0] as [string, RequestInit];
+      // The actual regression: this must be 120000. On the pre-fix
+      // `type="number"` field, event.target.value is "" for this input
+      // (the browser itself discards "$" and ","), so the old handler
+      // sends null here instead.
+      expect(JSON.parse(init.body as string).minAnnualSalaryUsd).toBe(120_000);
+    });
+
+    it("'120 000' (space-separated) also saves a minimum of 120000", async () => {
+      stubApi({ preferences: EMPTY_PREFERENCES });
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      fireEvent.change(screen.getByTestId("min-annual-salary-input"), {
+        target: { value: "120 000" },
+      });
+      expect(screen.queryByTestId("min-annual-salary-error")).not.toBeInTheDocument();
+
+      const saved: SearchPreferencesResponse = {
+        ...EMPTY_PREFERENCES,
+        minAnnualSalaryUsd: 120_000,
+        configured: true,
+      };
+      const saveFetch = vi.fn().mockResolvedValue(jsonResponse(saved));
+      vi.stubGlobal("fetch", saveFetch);
+      fireEvent.click(screen.getByTestId("save-preferences-button"));
+
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/dashboard");
+      });
+
+      const [, init] = saveFetch.mock.calls[0] as [string, RequestInit];
+      expect(JSON.parse(init.body as string).minAnnualSalaryUsd).toBe(120_000);
+    });
+
+    // Review fix 2 on ticket 575d166: a visible error alone wasn't
+    // enough -- the old Save button was only `disabled={saveState ===
+    // "saving"}`, so a user who typed bad input (error shown) could
+    // still click Save, which PUT the stale minAnnualSalaryUsd (null,
+    // for this never-saved user) and redirected to /dashboard,
+    // destroying the error with no lasting feedback. Both the button's
+    // `disabled` and handleSave's own guard must block this.
+    it("disables Save while the minimum-salary field has a visible error, and a click does nothing", async () => {
+      stubApi({ preferences: EMPTY_PREFERENCES });
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      fireEvent.change(screen.getByTestId("min-annual-salary-input"), {
+        target: { value: "abc" },
+      });
+
+      expect(screen.getByTestId("min-annual-salary-error")).toBeInTheDocument();
+      expect(screen.getByTestId("save-preferences-button")).toBeDisabled();
+
+      const saveFetch = vi.fn().mockResolvedValue(jsonResponse(EMPTY_PREFERENCES));
+      vi.stubGlobal("fetch", saveFetch);
+      fireEvent.click(screen.getByTestId("save-preferences-button"));
+
+      // Nothing happens: no PUT, no redirect. A disabled native button
+      // doesn't fire its click handler, and handleSave's own guard
+      // backs that up.
+      expect(saveFetch).not.toHaveBeenCalled();
+      expect(window.location.pathname).toBe("/preferences");
+    });
+
+    it("keeps invalid text visible (not silently reformatted) while disabled, and re-enables Save once fixed", async () => {
+      const saved: SearchPreferencesResponse = {
+        ...EMPTY_PREFERENCES,
+        minAnnualSalaryUsd: 120_000,
+        configured: true,
+      };
+      stubApi({ preferences: saved });
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      fireEvent.change(screen.getByTestId("min-annual-salary-input"), {
+        target: { value: "abc" },
+      });
+      expect(screen.getByTestId("min-annual-salary-error")).toBeInTheDocument();
+      // The typed text stays visible -- this is NOT silently reset back
+      // to the old formatted value just because it's invalid.
+      expect(screen.getByTestId("min-annual-salary-input")).toHaveValue("abc");
+
+      // Fixing the typo (clearing back to the empty string, the one
+      // always-legitimate value) clears the error and re-enables Save.
+      fireEvent.change(screen.getByTestId("min-annual-salary-input"), {
+        target: { value: "" },
+      });
+      expect(screen.queryByTestId("min-annual-salary-error")).not.toBeInTheDocument();
+      expect(screen.getByTestId("save-preferences-button")).not.toBeDisabled();
+    });
+
+    // THE exact regression review fix 1 flags: "120.000" is a European
+    // thousands separator, not a decimal point. apps/api requires an
+    // integer, so parsing it as 120 (a $120 "minimum", i.e. no filter at
+    // all) would be the ticket's own silent-null defect in a new shape.
+    // Any decimal point is rejected outright -- there is no legitimate
+    // decimal minimum salary.
+    it("rejects '120.000' (a European thousands separator, not a decimal point) rather than silently saving 120", async () => {
+      stubApi({ preferences: EMPTY_PREFERENCES });
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      fireEvent.change(screen.getByTestId("min-annual-salary-input"), {
+        target: { value: "120.000" },
+      });
+
+      expect(screen.getByTestId("min-annual-salary-error")).toBeInTheDocument();
+      expect(screen.getByTestId("save-preferences-button")).toBeDisabled();
+    });
+
+    // Review fix 3's fractional-cents case: apps/api's own check is
+    // `Number.isInteger`, so "120000.50" must be rejected client-side
+    // too, not sent in a PUT the server will 400 on (which, since PUT
+    // /preferences is whole-document, would also block saving every
+    // OTHER field in this same request).
+    it("rejects fractional cents like '120000.50'", async () => {
+      stubApi({ preferences: EMPTY_PREFERENCES });
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      fireEvent.change(screen.getByTestId("min-annual-salary-input"), {
+        target: { value: "120000.50" },
+      });
+
+      expect(screen.getByTestId("min-annual-salary-error")).toBeInTheDocument();
+    });
+
+    it("rejects a negative value visibly", async () => {
+      stubApi({ preferences: EMPTY_PREFERENCES });
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      fireEvent.change(screen.getByTestId("min-annual-salary-input"), {
+        target: { value: "-120000" },
+      });
+
+      expect(screen.getByTestId("min-annual-salary-error")).toBeInTheDocument();
+    });
+
+    it("rejects a decimal point regardless of which side of the number it falls on", async () => {
+      stubApi({ preferences: EMPTY_PREFERENCES });
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      const input = screen.getByTestId("min-annual-salary-input");
+
+      // Trailing fractional part.
+      fireEvent.change(input, { target: { value: "120000.5" } });
+      expect(screen.getByTestId("min-annual-salary-error")).toBeInTheDocument();
+
+      // European thousands grouping (a "." in the middle/start).
+      fireEvent.change(input, { target: { value: "1.200.000" } });
+      expect(screen.getByTestId("min-annual-salary-error")).toBeInTheDocument();
+    });
+
+    // Review fix 3's cap case: apps/api rejects anything above
+    // MAX_ANNUAL_SALARY_USD (10,000,000). Digits-only input can still
+    // exceed that (e.g. a stray extra zero), and the same whole-document
+    // PUT concern applies -- this must be caught client-side with a
+    // specific message, not sent to 400.
+    it("rejects an amount above the server's 10,000,000 cap", async () => {
+      stubApi({ preferences: EMPTY_PREFERENCES });
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      fireEvent.change(screen.getByTestId("min-annual-salary-input"), {
+        target: { value: "999999999999999999999" },
+      });
+
+      expect(screen.getByTestId("min-annual-salary-error")).toBeInTheDocument();
+      expect(screen.getByTestId("min-annual-salary-error")).toHaveTextContent("10,000,000");
+    });
+
+    it("has no stepper/spinner affordance -- the input is text, not number", async () => {
+      stubApi();
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      const input = screen.getByTestId("min-annual-salary-input") as HTMLInputElement;
+      // Nicole's complaint was literally this attribute: type="number" is
+      // what asks the browser for the $1-at-a-time up/down arrows. Also
+      // confirms inputMode="numeric" survives the type change, so mobile
+      // keyboards still show the numeric keypad (ticket 575d166's mobile
+      // note).
+      expect(input.type).toBe("text");
+      expect(input.inputMode).toBe("numeric");
+    });
+
+    // Mutation coverage (review fix 5): deleting aria-invalid entirely
+    // still passed the suite before this test existed.
+    it("sets aria-invalid only while the field has a visible error", async () => {
+      stubApi({ preferences: EMPTY_PREFERENCES });
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      const input = screen.getByTestId("min-annual-salary-input");
+      expect(input).toHaveAttribute("aria-invalid", "false");
+
+      fireEvent.change(input, { target: { value: "abc" } });
+      expect(input).toHaveAttribute("aria-invalid", "true");
+
+      fireEvent.change(input, { target: { value: "120000" } });
+      expect(input).toHaveAttribute("aria-invalid", "false");
+    });
+
+    // Mutation coverage (review fix 5): deleting the onBlur reformat
+    // body entirely still passed the suite before this test existed --
+    // the "nice to have" from the ticket had no direct coverage.
+    it("reformats a valid value with commas once the field loses focus", async () => {
+      stubApi({ preferences: EMPTY_PREFERENCES });
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      const input = screen.getByTestId("min-annual-salary-input");
+      fireEvent.change(input, { target: { value: "120000" } });
+      expect(input).toHaveValue("120000");
+
+      fireEvent.blur(input);
+      expect(input).toHaveValue("120,000");
+    });
+
+    // Mutation coverage (review fix 5): making onBlur reformat
+    // UNCONDITIONALLY (even while invalid) also passed the suite before
+    // this test existed -- that's the "where did my typing go" failure,
+    // silently replacing an in-progress invalid draft with the last
+    // good value the instant the field loses focus.
+    it("does NOT reformat or discard an invalid draft on blur", async () => {
+      const saved: SearchPreferencesResponse = {
+        ...EMPTY_PREFERENCES,
+        minAnnualSalaryUsd: 120_000,
+        configured: true,
+      };
+      stubApi({ preferences: saved });
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      const input = screen.getByTestId("min-annual-salary-input");
+      fireEvent.change(input, { target: { value: "abc" } });
+      expect(screen.getByTestId("min-annual-salary-error")).toBeInTheDocument();
+
+      fireEvent.blur(input);
+
+      // Still "abc" -- not reformatted, and not silently reverted to
+      // "120,000" (the last good value) either.
+      expect(input).toHaveValue("abc");
+      expect(screen.getByTestId("min-annual-salary-error")).toBeInTheDocument();
+    });
+
+    // Fix5's explicit ask: the "clear an invalid draft back to the
+    // always-legitimate empty value, then save" path works, but had no
+    // test guarding it.
+    it("clearing an invalid draft back to empty saves null", async () => {
+      stubApi({ preferences: EMPTY_PREFERENCES });
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      const input = screen.getByTestId("min-annual-salary-input");
+      fireEvent.change(input, { target: { value: "abc" } });
+      expect(screen.getByTestId("min-annual-salary-error")).toBeInTheDocument();
+
+      fireEvent.change(input, { target: { value: "" } });
+      expect(screen.queryByTestId("min-annual-salary-error")).not.toBeInTheDocument();
+
+      const saveFetch = vi.fn().mockResolvedValue(jsonResponse(EMPTY_PREFERENCES));
+      vi.stubGlobal("fetch", saveFetch);
+      fireEvent.click(screen.getByTestId("save-preferences-button"));
+
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/dashboard");
+      });
+
+      const [, init] = saveFetch.mock.calls[0] as [string, RequestInit];
+      expect(JSON.parse(init.body as string).minAnnualSalaryUsd).toBeNull();
     });
   });
 
