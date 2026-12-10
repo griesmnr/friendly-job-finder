@@ -29,6 +29,7 @@ right convention to start; nothing here depends on it.
 - [10. Dependencies on Nicole's decisions](#10-dependencies-on-nicoles-decisions)
 - [11. The child-ticket plan](#11-the-child-ticket-plan)
 - [12. Things in the ticket I think are wrong](#12-things-in-the-ticket-i-think-are-wrong)
+- [13. Review record](#13-review-record) — what `fable` changed, and what it verified clean
 
 ---
 
@@ -80,13 +81,23 @@ ApplyBot stops, leaves the application unsent, and asks you.
    essay, a "why do you want to work here", or any other question that
    wants you to say something in your own words. Those are you, not a bot.
 2. **Agree to anything on your behalf.** It will not tick a box that says
-   you've read a privacy notice, that you agree to terms, that you certify
-   your answers are true and complete, or that you consent to a background
-   check or a credit check — unless you already told ApplyBot yes to that
-   exact question, in your preferences.
+   you've read a privacy notice, that you agree to terms, or that you
+   certify your answers are true and complete. The one consent it can give
+   is the background check, and only if you've already said yes to that in
+   your preferences — and if a form bundles anything extra into that same
+   box ("a background check **and a drug screen**", "**and contacting my
+   current employer**"), it treats that as a question you haven't answered
+   and asks you.
 3. **Answer a question you haven't answered.** If a form asks something
-   that isn't in your ApplyBot preferences, it does not guess, and it does
-   not reason from something nearby. It asks you.
+   that isn't in your ApplyBot preferences, it does not guess and it does
+   not invent. There is one narrow thing it *does* do, and it's worth
+   knowing about: it will answer a differently-worded version of a question
+   you did answer. If you said you'll travel up to 40% and a form asks
+   "can you travel up to 25%?", it answers yes; if the form asks for 60%,
+   it answers no. If you said you have 8 years of experience and the form
+   offers "5–10 years", it picks that. What it will not do is answer a
+   *different* question from the one you answered — and whenever it has to
+   do any of this interpreting, it shows you what it decided.
 4. **Answer the voluntary diversity questions you left blank.** Race,
    gender, pronouns, veteran status, disability status, sexual
    orientation, age, anything like them: if you filled it in, it uses your
@@ -94,28 +105,39 @@ ApplyBot stops, leaves the application unsent, and asks you.
    "prefer not to say" for you either — leaving it blank and declining are
    different answers, and that choice is yours.
 5. **Name a salary number you didn't set.** It only ever asks for the
-   amount your own settings tell it to ask for. If you haven't yet chosen
-   what to ask for, it does not pick something sensible-looking on your
-   behalf. And if the job posting doesn't show a pay range for it to work
-   from, it does not invent one. Either way it asks you first. Not
+   amount you chose on your ApplyBot preferences page. If you haven't yet
+   chosen what to ask for, it does not pick something sensible-looking on
+   your behalf. And if the job posting doesn't show a pay range for it to
+   work from, it does not invent one. Either way it asks you first. Not
    choosing is never read as "anything is fine".
-6. **Change your eligibility answers to suit the job.** It will never say
+6. **Tell an employer the lowest you'd accept.** That number is for
+   ApplyBot to know, so it never applies somewhere beneath it. It is not an
+   opening offer, and ApplyBot will not put it in a box on a form — if a
+   form asks for your minimum, that's a question it brings to you.
+7. **Give out anything you never gave it.** There are things ApplyBot
+   simply doesn't have, and doesn't want: your date of birth, your Social
+   Security number or any government ID number, your driver's licence, your
+   street address, your salary history, and your references' names and
+   phone numbers. If a form asks for any of those, ApplyBot stops and asks
+   you — and the reason it can't get this wrong is that it has nowhere to
+   get them from.
+8. **Change your eligibility answers to suit the job.** It will never say
    you're authorised to work somewhere, or that you don't need
    sponsorship, or that you have a clearance or a licence, unless that's
    what you told it.
-7. **Claim experience you don't have.** It will not invent years of
+9. **Claim experience you don't have.** It will not invent years of
    experience, a degree, a certification, or a skill rating you didn't
    enter.
-8. **Opt you in to anything.** Newsletters, job alerts, texts, WhatsApp,
-   marketing: off unless you turned them on.
-9. **Get past a "prove you're human" check.** If a form has one, ApplyBot
-   does not try to solve it and does not pay anyone to solve it. It stops.
-10. **Log in as you anywhere.** If an application needs an account on the
+10. **Opt you in to anything.** Newsletters, job alerts, texts, WhatsApp,
+    marketing: off unless you turned them on.
+11. **Get past a "prove you're human" check.** If a form has one, ApplyBot
+    does not try to solve it and does not pay anyone to solve it. It stops.
+12. **Log in as you anywhere.** If an application needs an account on the
     employer's or the job site's own system, ApplyBot stops. It never
     types a password.
-11. **Pay anything, or enter payment details.** No card numbers, ever, for
+13. **Pay anything, or enter payment details.** No card numbers, ever, for
     any reason.
-12. **Send a second application to the same job.** If it ever isn't
+14. **Send a second application to the same job.** If it ever isn't
     certain whether your application went through, it stops and asks you
     instead of trying again. One uncertain application beats two real
     ones.
@@ -134,9 +156,14 @@ a failure.
 
 I read three real, public application forms on 2026-12-10 — read-only HTTP
 GETs and one headless render, no form filled, nothing submitted, no account
-created. Throwaway scripts; deleted. The numbers below are what the rest of
-this document argues from, because every option in Q1 sounds plausible in
-the abstract and only one of them survives contact with these pages.
+created. The probe scripts and captured pages were written to the session
+scratchpad, never to this repo, and deleted afterwards; one temporary file
+briefly existed in the worktree so it could resolve `playwright` and was
+removed in the same step. (An earlier draft said "throwaway scripts;
+deleted", which was true but implied they had been in the repo.) The
+numbers below are what the rest of this document argues from, because every
+option in Q1 sounds plausible in the abstract and only one of them survives
+contact with these pages.
 
 ### 2.1 The three forms
 
@@ -170,9 +197,14 @@ the abstract and only one of them survives contact with these pages.
 - Six optional demographic comboboxes, including **sexual orientation,
   transgender identity and chronic condition** — three categories our
   `voluntary_disclosures` table does not have.
-- Submit control: `<button type="submit">Submit application</button>`.
-  The surrounding `<form method="get">` posts via `fetch`, so **submission
-  is not a form navigation** and cannot be detected as one.
+- Submit control: `<button type="submit">Submit application</button>`,
+  inside a `<form method="get" action="/vercel/jobs/6231864004">`. A
+  `method="get"` form cannot be how an application is submitted, so the
+  real submission must go out from JavaScript — **inferred from the
+  markup, not observed on the wire**: I did not render Greenhouse or watch
+  its network. The consequence for §5.4 is that on Greenhouse there is
+  probably no navigation to observe; it is **not** a general claim, and
+  Lever below is the counter-example.
 - Bot checks present in the page: an invisible reCAPTCHA key and a
   `<div class="application--turnstile">` container with a Turnstile site
   key (`use_cloudflare_turnstile: false` for this board, but the machinery
@@ -184,10 +216,17 @@ the abstract and only one of them survives contact with these pages.
   `phone`, `location`, `org`, `urls[LinkedIn]`, `urls[GitHub]`,
   `urls[Twitter]`, `urls[Portfolio]`, and `input[type=file][name=resume]`
   (`data-qa="input-resume"`).
-- EEO is three plain `<select>`s: `eeo[gender]`, `eeo[race]`, `eeo[veteran]`.
+- EEO as three plain `<select>`s — `eeo[gender]`, `eeo[race]`,
+  `eeo[veteran]` — **on the posting I fetched.** The review fetched a
+  different Lever posting and found them absent, so **EEO is per-posting
+  configuration, not a vendor-wide shape.** That is the more useful fact:
+  an adapter must not assume any particular section exists.
 - Pronouns are a checkbox group **plus** a free-text custom field.
 - `h-captcha-response` hidden input, with hCaptcha wired into the submit
   button's own handler (`hcaptchaSubmitBtn`, `hcaptchaTokenExpired`).
+- A classic `<form method="POST" enctype="multipart/form-data">`: unlike
+  Greenhouse, Lever's submit **is** a real form POST, so a 302/303 to a
+  thank-you page is its normal success shape. §5.4 has to handle both.
 - Page weight: 736 KB of HTML.
 
 **Ashby** (`jobs.ashbyhq.com/Ashby/<id>/application`), **client-rendered**:
@@ -229,13 +268,19 @@ the abstract and only one of them survives contact with these pages.
    required fields were unanswerable from any preferences page that could
    have been designed in advance. This is the single most important fact in
    this document and it drives §7's recommendation.
-5. **The stored `job_url` is not reliably the apply form.** Greenhouse's
-   `absolute_url` is sometimes the *employer's own* site with `?gh_jid=`
-   (measured: `databricks.com/company/careers/...?gh_jid=`,
-   `boards.greenhouse.io/figma/...?gh_jid=`), which embeds the board.
-   Resolving posting → apply form is a real step that can cross origins,
-   and the ticket's "the same vendors host the application forms" is true
-   of the form but not of the URL we stored.
+5. **The stored `job_url` is not reliably the apply form, and getting to
+   the form can cross hosts.** Greenhouse's `absolute_url` varies by board:
+   `job-boards.greenhouse.io/vercel/jobs/<id>` (the apply form itself),
+   `boards.greenhouse.io/figma/jobs/<id>?gh_jid=<id>` (a *different*
+   Greenhouse host — still a cross-host hop, which is the point), and
+   `databricks.com/company/careers/...?gh_jid=<id>` (the **employer's own**
+   site, embedding the board). Only the Databricks shape supports
+   "employer's own site"; an earlier draft cited Figma for that too and was
+   wrong. Resolving posting → apply form is a real step that can change
+   host, and the ticket's "the same vendors host the application forms" is
+   true of the form but imprecise about the URL we stored. It also matters
+   for §5.4: on an embedded board the submit POST goes to the **ATS's**
+   origin, not the page's.
 
 ---
 
@@ -307,10 +352,23 @@ form.
 ### The decision
 
 A hybrid, but the interesting part is not "hybrid" — it is **which layer is
-allowed to produce a value**, and the answer is *none of them*.
+allowed to produce a value**, and the answer is *none of them, with one
+named exception*.
 
 > **The rule that makes this safe: the identification layer chooses a
 > preference key, never a value. Values come only from the database.**
+>
+> **The one exception, stated here rather than buried: booleans have a
+> polarity, and the polarity is a choice between the only two possible
+> values.** "Do you have the right to work without sponsorship?" is
+> `requiresSponsorship` *negated*, and nothing in the schema records that a
+> question can be phrased the other way round. So for boolean controls the
+> mapping output carries `polarity: "direct" | "negated"`, and for those
+> controls the identification layer really is choosing between two values.
+> That is a weaker guarantee than the rule above and it applies to the most
+> consequential fields we have (work authorisation, sponsorship,
+> citizenship, non-compete). It is bounded in §3.1 by requiring layers 3
+> and 4 to agree on polarity, and by Ask on disagreement.
 
 Concretely, the pipeline is four layers, and each one may only *narrow*:
 
@@ -319,25 +377,38 @@ Concretely, the pipeline is four layers, and each one may only *narrow*:
    vendor's destination policy (§7.3). Resolving posting → apply form may
    cross origins and is subject to the existing egress filter unchanged.
 2. **Inventory extraction** (adapter-assisted, generic fallback). Produces
-   a flat, text-only list of controls from the **rendered** DOM: tag, input
-   type, id, name, `autocomplete`, requiredness, the label text, the option
+   a flat, text-only list of controls from the **rendered** DOM: a
+   `controlId`, tag, input type, the page's `id` and `name` **as data, not
+   as identity**, `autocomplete`, requiredness, the label text, the option
    list for selects/radios/comboboxes, `accept` for file inputs,
    `maxlength`. Nothing else. No HTML, no scripts, no page prose.
    Measured size: **~500–650 tokens** for a real form (Greenhouse 511,
    Ashby 640) versus 21k–184k for the raw page.
+
+   > **`controlId` is the extractor's own handle — never the page's `id`.**
+   > Duplicate `id`s are legal in practice and common in embedded boards
+   > and multi-section forms, and a selector that resolves to the wrong
+   > one of two is **not** caught by read-back verification: read-back
+   > checks "what I typed is in the element I typed into", not "that
+   > element is the one the plan meant". So the extractor assigns an
+   > opaque id and keeps the live `ElementHandle`/`Locator` (or a
+   > positional path it can re-resolve and re-verify as unique) alongside
+   > it, and every later step addresses the control by that handle.
+   > Binding for children #4 and #5.
 3. **Structural mapping** (adapter rules, then generic heuristics). Claims
    a control only when the vendor rule *and* a semantic check on the label
-   both agree. This is an **allowlist**: a control it does not claim stays
-   unclaimed. Measured coverage: the 8 core identity fields plus the file
-   input plus the EEO controls on Lever, on all three forms, for free.
-4. **Semantic mapping of the residue** (one LLM call, only if anything is
-   left). Input: the distilled inventory of **unclaimed** controls plus a
-   rendered list of the user's available preference keys and their
+   agree — see §3.1, which defines what "agree" means and why the obvious
+   reading of it is not good enough. This is an **allowlist**: a control it
+   does not claim stays unclaimed. Measured coverage: the ~8 core identity
+   fields plus the file input, on all three forms, for free.
+4. **Semantic mapping** (one LLM call per form). Input: the distilled
+   inventory of **every** control — not only the unclaimed ones; see §3.1 —
+   plus a rendered list of the user's available preference keys and their
    human-readable questions. Output: constrained by a JSON schema to
-   `{controlId, action: "fill" | "ask" | "skip", preferenceKey?}` —
-   `preferenceKey` must be one of the keys we sent, validated after the
-   call. **No free text is ever accepted from the model and put in a
-   form.**
+   `{controlId, action: "fill" | "ask" | "skip", preferenceKey?, polarity?}`,
+   where `controlId` must be one we sent, `preferenceKey` must be one of
+   the keys we sent, and both are validated after the call. **No free text
+   is ever accepted from the model and put in a form.**
 
 Layer 4's output is then re-checked against the never-answer rules (§1,
 encoded in code at §6's detection table) before it can become a fill. A
@@ -346,12 +417,26 @@ model that says "fill the privacy-notice acknowledgement from
 
 **Why this beats (b) on the injection risk specifically**, which is the
 reason to do it this way rather than the cost: the worst thing a hostile
-page can achieve is (i) an unnecessary pause, or (ii) the wrong *stored*
-value in the wrong *stored* field. It cannot cause arbitrary text to be
-typed into an employer's form, because there is no code path from model
-output to a form value. That is a structural property, not a prompting
-one — the same discipline as the submit boundary being a claim predicate
-rather than an `if`.
+page can achieve is (i) an unnecessary pause, (ii) the wrong *stored* value
+in the wrong *stored* field, or (iii) a flipped boolean polarity, bounded by
+the agreement rule. It cannot cause arbitrary text to be typed into an
+employer's form, because there is no code path from model output to a form
+value. That is a structural property, not a prompting one — the same
+discipline as the submit boundary being a claim predicate rather than an
+`if`.
+
+One threat the rest of this document would otherwise leave unnamed:
+**once a resume file is attached, page JavaScript can read it and send it
+anywhere.** `setInputFiles` puts a real `File` on a control in a page we do
+not control; `FileReader` plus `fetch` is all it takes. This is mostly the
+pre-existing risk of a scam posting — the same risk a human running applies
+by hand — and the egress filter does not help, because an exfiltration POST
+to an ordinary public host is indistinguishable from the form's own
+submission. Its only real mitigations are the two this design already has
+for other reasons: **not attaching anything in the plan-only path (§5.1,
+Fix 3) and the destination policy (§7.3)**. Worth saying out loud because
+`resumeUploadConsent` is a blanket grant, so the user has consented once
+and will not be asked again.
 
 ### 3.1 The hybrid's failure mode
 
@@ -365,27 +450,71 @@ layer 4 never sees that control, the user is never asked, and a phone
 number goes in the wrong box. The heuristic layer is *more* dangerous than
 the LLM layer precisely because it is confident and silent.
 
-Three mitigations, all cheap, all required of child #2 and #4:
+Three mitigations, all required of children #2 and #4:
 
-- **Agreement, not precedence.** An adapter rule may claim a control only
-  if a semantic check on the label *also* passes. `#phone` labelled
-  "Emergency contact phone" is not claimed by the phone rule; it falls
-  through to layer 4 and then to the user.
+- **Agreement, not precedence — and "agree" has to mean something.** The
+  first draft of this said an adapter rule may claim a control only if "a
+  semantic check on the label also passes". That is not a mitigation if the
+  semantic check is another vocabulary: it is heuristics agreeing with
+  heuristics, which moves the failure rather than shrinking it. The two
+  checks are correlated — they read the same label with the same word list
+  — so they fail together on exactly the inputs that matter.
+
+  **So layer 4 sees the whole inventory, not the residue, and no control is
+  filled unless layers 3 and 4 independently agree** on the preference key
+  and (for booleans) the polarity. Disagreement is Ask. A control only
+  layer 3 claims is Ask. A control only layer 4 claims is Ask for the
+  never-answer categories and fill otherwise, because for a question with
+  no structural signal at all the model is the only reader there is.
+
+  This is a real change of shape from the "residue only" version and it
+  costs money: **$0.017 per application instead of $0.0083** (§3.2). Taking
+  the more expensive option is the right call and is also the consistency
+  test for §3.2's own argument — a document that says cost should not
+  decide this cannot then keep a weaker safety property to save
+  nine-tenths of a cent. At 60 applications a month the whole difference is
+  about fifty cents.
+
+  What it buys, concretely: `#phone` labelled "Emergency contact phone" is
+  claimed by layer 3's phone rule, *not* claimed as `phone` by layer 4
+  (which reads the label and has no `emergencyContactPhone` key to name),
+  and therefore Asked. Under the residue design layer 4 never saw it.
 - **Read-back verification.** After filling, every value is read back from
-  the element it was written to and compared to the plan. A mismatch is a
+  the handle it was written to and compared to the plan. A mismatch is a
   hard stop before the boundary. This also catches typeahead comboboxes
-  that silently discarded the typed text.
+  that silently discarded the typed text. **What it does not catch** is a
+  handle that resolved to the wrong element — it verifies the write, not
+  the target — which is why `controlId` is the extractor's own handle
+  (§3's layer 2) and why uniqueness is asserted at extraction time, not
+  inferred later.
 - **Fixtures as a drift alarm.** Each adapter is pinned to a captured
   fixture of that vendor's real form (§9). A manually-run re-capture script
   diffs live against committed; a diff is a ticket. This is the only
   honest answer to "how do we find out Greenhouse redesigned" — we look,
   on purpose, rather than hoping.
 
-**Secondary failure mode: the residue is the whole form.** On a vendor with
-no adapter, layers 1–3 contribute almost nothing and the design degenerates
-to (b)-with-a-distilled-inventory. That is acceptable (the inventory is
-still ~600 tokens, not 184k) but it means per-vendor coverage is the thing
-that makes ApplyBot good, and there is no shortcut to writing it.
+**Secondary failure mode: nothing to agree with.** On a vendor with no
+adapter, layer 3 claims almost nothing, so almost every control is
+"layer 4 only" and the agreement rule has no second opinion to offer. The
+design degenerates to (b)-with-a-distilled-inventory plus the never-answer
+rule table. That is acceptable — the inventory is still ~600 tokens, not
+184k, and the rule table is unconditional — but it means **per-vendor
+coverage is what makes ApplyBot good**, and there is no shortcut to writing
+it. It also means the quality metric to watch is not "did it fill the form"
+but "how many controls had two independent readings".
+
+**Third failure mode: boolean polarity** (§3's named exception). Both
+layers decide "negated" from the label's phrasing, and a missed negation on
+work authorisation or sponsorship is the worst single error this system can
+make — it is a false statement to an employer about the user's legal status.
+Agreement bounds it; it does not eliminate it. The alternative considered
+was to Ask on every inverted phrasing, which is safer and which I rejected
+because inverted phrasings are common enough ("right to work without
+sponsorship", "do you NOT require…") that it would pause most
+applications on a question the user has already answered. **If Nicole would
+rather have the pauses, that is a reasonable call and it is a one-line
+change to the rule table** — flagging it as hers rather than deciding it
+silently.
 
 ### 3.2 Cost per application — arithmetic, with assumptions
 
@@ -405,6 +534,9 @@ Assumptions, stated so they can be disagreed with:
 - Output ≈ **1,200 tokens** for a whole-form mapping and **400 tokens** for
   a residue-only mapping, at `effort: "medium"` with adaptive thinking (the
   same setting scoring uses, for the same reason).
+- The inventory sent to layer 4 is **800 tokens**, not the 511/640 measured:
+  the measured figures are the control list alone, and the sent payload adds
+  the `controlId`s and a little framing.
 - Prompt caching's 5-minute TTL will usually **miss**, because applications
   arrive minutes-to-hours apart, not in a burst like a search run does. I
   price the miss.
@@ -416,39 +548,51 @@ Assumptions, stated so they can be disagreed with:
 | (b) raw DOM, Lever | 184,000 | 1,200 | **$0.380** |
 | (b) raw DOM, measured average | 79,800 | 1,200 | **$0.172** |
 | LLM on the whole distilled inventory | 1,500 cache-write + 800 | 1,200 | **$0.017** |
-| **Chosen: LLM on the residue only** | 1,500 cache-write + 250 | 400 | **$0.0083** |
-| Chosen, when layers 1–3 claim everything | — | — | **$0.00** |
+| Rejected: LLM on the residue only | 1,500 cache-write + 250 | 400 | $0.0083 |
 | (a) heuristics only / (c) adapters only | — | — | **$0.00** |
+
+The chosen row is the **whole**-inventory one, which is the more expensive
+of the two LLM shapes. §3.1 explains why: the residue-only version has no
+second reading of the controls layer 3 claims, and that is where the design
+fails. The call is unconditional under the chosen shape — there is no
+"layers 1–3 claimed everything, skip it" case any more, because the point
+of the call is the second opinion.
 
 Per-month, at the scale Nicole described (friends testing; say 3 users ×
 20 applications/month = 60 applications):
 
-- chosen hybrid: **~$0.50/month**, and less as adapter coverage grows
-- whole-inventory LLM: ~$1.00/month
+- **chosen: ~$1.00/month**
+- residue-only, rejected: ~$0.50/month
 - raw DOM: ~$10/month (and ~$23 if they all happen to be Lever)
 
-**Honest conclusion on cost: it does not decide this.** Ten dollars a month
-is not a real constraint for this app, and any answer that said "we chose
-the cheap one" would be dressing up the real reason. The decision is made
-on injection surface first and silent-failure modes second; the 20×
-cost difference is a tiebreaker and a nice property to have when
-`cc203ca` starts attributing spend per feature.
+**Honest conclusion on cost: it does not decide this, and this design pays
+to prove it.** Ten dollars a month is not a real constraint for this app,
+and any answer that said "we chose the cheap one" would be dressing up the
+real reason — so when the safety argument and the cheap option pointed in
+different directions (§3.1), the safety argument won and the chosen option
+is twice the price of the one I first wrote down. The decision is made on
+injection surface first and silent-failure modes second. The remaining 10×
+gap to the raw-DOM option is a nice property to have when `cc203ca` starts
+attributing spend per feature, not a reason.
 
 What `cc203ca` needs from this design: form mapping should be labelled as
 its **own** feature (`applybot_field_mapping`), separate from scoring and
 resume analysis, and the call must record `usage` at the call site like
-every other. Because the residue call is conditional, the useful metric is
-**cost per application** and **share of applications that needed a call at
-all** — that second number is the one that tells Nicole whether adapter
-coverage is paying off.
+every other. The useful metrics are **cost per application** and **share of
+controls that got two independent readings** — that second number is the one
+that tells Nicole whether adapter coverage is paying off, and under the
+chosen shape it replaces "share of applications that needed a call", since
+every application needs one.
 
 If cost ever does matter, the lever is the model, not the design: a
 Haiku-tier model on a classification-shaped task with a schema-constrained
 output would roughly halve it at the published Haiku 4.5 rates ($1/$5).
-Note `CLAUDE.md` records a Haiku 4.5 → 5.5 move on 2026-12-09 that "cut
-input price 10x while the newer tokenizer raised token counts ~30%" —
-**re-derive that from the live pricing page before putting it in any
-arithmetic**; I have not verified it and this document does not rely on it.
+Note **ticket `cc203ca`'s own body** (not `CLAUDE.md`, which an earlier
+draft of this document mis-attributed it to) records a Haiku 4.5 → 5.5 move
+on 2026-12-09 that "cut input price 10x while the newer tokenizer raised
+token counts ~30%" — **re-derive that from the live pricing page before
+putting it in any arithmetic**; I have not verified it and no figure in the
+table above depends on it.
 
 ---
 
@@ -479,7 +623,7 @@ design depends on it completely.
 | `officeDaysOk` | "Able to work from the office N days/week?" | **Auto** for yes/no. **Ask** when it asks for a specific number of days. |
 | `maxTravelPercent` | "Able to travel up to X%?" | **Auto** when the form's X ≤ stored max → yes; when X > stored max → **no**, which is also an Auto answer, and is the honest one. **Ask** when it asks the user to state a percentage and the control is an enum whose buckets straddle the stored value. |
 | `salaryAsk` (`range_bottom` \| `range_midpoint` \| `range_top` \| `fixed_amount` \| **NULL**) + `fixedSalaryAskUsd` | "Salary expectation", "Desired compensation", "Expected rate" | **Auto** when `salaryAsk = 'fixed_amount'` (use `fixedSalaryAskUsd`, which the DB's biconditional CHECK guarantees is present), or when `salaryAsk` is range-relative **and a range was actually parsed from this posting**. **Ask** in every other case — see §4.4, which works the NULL case through in full. |
-| `minAnnualSalaryUsd` | "Minimum acceptable salary", "What is the lowest you would accept" | **Auto.** A walk-away **floor**, *not* the ask — never reuse it as the ask, and never use the ask as the floor (a2830b9 is explicit: a user can sensibly have a floor of 100k and ask for 140k). Independently, a floor of NULL is **never** read as 0. |
+| `minAnnualSalaryUsd` | "Minimum acceptable salary", "What is the lowest you would accept" | **Ask. Never auto** — see below. A walk-away **floor**, *not* the ask; never reuse it as the ask and never use the ask as the floor (a2830b9 is explicit: a user can sensibly have a floor of 100k and ask for 140k). A floor of NULL is **never** read as 0. |
 | `optIn*` (4 booleans, default false) | Newsletter / job-alert / SMS / WhatsApp checkboxes | **Auto, and always to the stored value**, which is `false` unless turned on. Never ticked by default, never ticked because the form pre-ticked it — a pre-ticked opt-in whose stored value is `false` is **actively unticked**. |
 | `hasOutsideBusiness`, `hasNonCompete`, `hasGovernmentTiesOrConflicts` | "Do you have a non-compete?", "outside business interests?", "government ties / conflicts?" | **Auto** for the plain yes/no. **Ask** whenever the control also demands an explanation ("if yes, describe") — the description is free text, which is in the never list. |
 | `backgroundCheckConsent` | "Do you consent to a background check?" | **Auto only when `true`.** When `false` or unset, **Ask** — because a form that requires consent and gets "no" is an application that fails, and the user should decide that rather than discover it. Never auto-`true`. |
@@ -490,6 +634,18 @@ design depends on it completely.
 | `resumeUploadConsent` | gates the file upload | **Not a form field.** If `false`, the resume is not attached, and a form that requires one **Asks**. |
 | `voluntary_disclosures.*` (race, gender, veteran, disability, pronouns) | EEO / self-identification sections | **Auto only on an exact option match**: the form must offer an option that means the same thing as the stored value. If the stored value is `NULL`, **leave blank** — never "decline to answer", which is a different answer. If the form's taxonomy has no matching option (measured: Ashby's "Hispanic or Latine", "Neurodivergent"; Vercel's sexual-orientation and transgender questions, which we do not store at all), **leave blank**. If such a question is *required*, **Ask**. |
 | — (nothing stored) | Cover letter, "why us", any essay, any attestation, any password, any payment field, any question not above | **Never auto.** Required → Ask. Optional → Blank. |
+
+**Why the floor is Ask-only, added after review.** It is the one value in
+the table where §3's "worst case is the wrong stored value in the wrong
+stored field" is not benign. Typed into a "desired salary" control, a
+walk-away floor costs the user real money in a negotiation they never knew
+had started — and never-list item 5 does not catch it, because the floor
+*is* a number they set. §4.1's rule against reusing the floor as the ask is
+vocabulary, i.e. a heuristic, i.e. the thing §3.1 says fails silently on
+exactly the inputs that matter. **Disclosing a negotiating floor is a
+decision, not a fill.** The cost is a pause on the minority of forms that
+ask for a minimum rather than an expectation; the alternative is a silent,
+invisible, permanent loss for that user on that job.
 
 ### 4.2 What happens to a field with no stored answer
 
@@ -578,12 +734,17 @@ Answers to the four questions raised, in order:
    answer must pause: nothing may submit a form with a guessed number or an
    empty required box. Under `prep_only` the honest behaviour is to **record
    the question but not treat it as a blocker** — the deliverable there is a
-   reviewed plan the user completes themselves, and "ApplyBot filled
-   everything except the pay box, which it left for you, and here's why" is
-   a good outcome. In the plan: `prep_only` finishes `succeeded` with its
-   `ask` entries rendered as *"left for you"*; `submit_on_behalf` turns any
-   `ask` entry into a pause. One rule, two renderings — and that is the
-   general shape of the mode difference (§7.2), not a salary special case.
+   plan the user completes themselves, and "ApplyBot worked out every answer
+   except the pay one, and here's why" is a good outcome. In the plan:
+   `prep_only` finishes `succeeded` with its `ask` entries rendered as
+   *"left for you"*; `submit_on_behalf` turns any `ask` entry into a pause.
+   One rule, two renderings — and that is the general shape of the mode
+   difference (§7.2), not a salary special case.
+
+   *Phrasing corrected after review: an earlier draft said "ApplyBot filled
+   everything except the pay box", which describes a held session that v1
+   `prep_only` does not have — it never fills anything at all (§5.0). The
+   rule is unchanged; the sentence was describing the wrong product.*
 3. **Is "no range in the posting" different from "the user hasn't chosen"?**
    Yes, and they get different reasons, different copy and different fixes.
    The first is about this posting and is fixed by naming a number for this
@@ -626,49 +787,95 @@ lowest you'd accept", "what ApplyBot asks for"), never name a field.
 
 The existing boundary (`c71be74`) splits `ApplyBotSubmission` into
 `prepare` (retriable) and `submit` (once, ever). The worker commits
-`phase='submitting'` and *awaits the commit* before calling `submit`. This
-section says what goes in each half, finds a hole that pause-and-resume
-opens in the existing guarantee, and designs the submission test.
+`phase='submitting'` and *awaits the commit* before calling `submit`.
 
-### 5.1 What goes in `prepare`
+This section **splits the retriable half in two** — `plan` and `fill` — for
+a reason that only became visible once §7.2 was written, says what goes in
+each of the three, strengthens the existing boundary against the new
+pause-and-resume path, and designs the submission test.
 
-Everything the employer never sees. All of it is replayable from a blank
-browser context, because that is what a retry is.
+### 5.0 Why `prepare` has to become `plan` + `fill`
 
-1. Resolve posting → apply form (may cross origins; egress filter
-   unchanged). Identify the vendor.
-2. Consult the destination policy (§7.3). `never` → stop here, not a
+`prepare` as first written was ten steps, of which steps 1–5 produce the
+fill plan and steps 6–10 type the user's data into the page. §7.2 then says
+v1 `prep_only` was to be handed `{prepare}` and deliver *the plan* to the
+user.
+
+Those two statements together are a bug, and it is a privacy bug, not a
+correctness one: under `prep_only` the deliverable exists at step 4, and
+steps 6–10 would then type the user's name, phone, email, work-authorisation
+answers and city into a third-party page, attach their resume, and throw all
+of it away when the context closes. **Nothing is gained and everything is
+exposed.** §5.1's old framing — "everything the employer never sees" — is
+also false the moment a vendor autosaves drafts or fires field-level
+telemetry, and §5.4 explicitly assumes same-origin non-submit requests
+exist, so the document was relying on both readings at once.
+
+So the retriable half is two steps with a seam between them:
+
+| | `plan` | `fill` | `submit` |
+| --- | --- | --- | --- |
+| Employer-visible side effects | none beyond an ordinary page view | possible (drafts, telemetry) | the application |
+| User data typed into the page | **none** | all of it | — |
+| Retriable | freely | freely | **never** |
+| Phase while running | `navigating` | `filling` | `submitting` |
+| `prep_only` runs it | yes | **no** | no |
+| `submit_on_behalf` runs it | yes | yes | yes |
+
+A happy side effect: `phase='filling'` now means what its name says. Under
+`prep_only` the job never advances past `navigating`, because nothing is
+ever filled — so `markApplyJobFilling` stops being a step every job takes
+whether or not it fills anything.
+
+### 5.1 What goes in `plan` and `fill`
+
+**`plan` — no user data reaches the page.** Reading a public posting and its
+public apply form is what any visitor does.
+
+1. Resolve posting → apply form (may change host; egress filter unchanged).
+   Identify the vendor.
+2. Consult the destination policy (§7.3). `never` → stop here; not a
    submission question.
-3. Extract the field inventory from the rendered DOM.
+3. Extract the field inventory from the rendered DOM (§3 layer 2 — the
+   `controlId` handles are established here, with uniqueness asserted).
 4. Build the **fill plan**: every control → `fill(preferenceKey, value)` |
-   `ask(question)` | `skip(question)`. Run the never-answer rule table over
-   it. Choose the resume (§8).
-5. If the plan contains any `ask`, **pause** (§6.6). Do not fill, do not
-   cross anything.
-6. Fill: set values, set the resume file from `resumes.file_bytes` as an
-   in-memory Buffer via `setInputFiles` (no disk write, consistent with
-   `f8c096b`).
-7. **Read back** every filled value from the element it was written to and
+   `ask(question)` | `skip(question)`, via §3's layers 3 and 4 and their
+   agreement rule. Run the never-answer rule table over it. Choose the
+   resume (§8) but **do not attach it**.
+5. Locate the submit control and resolve it **uniquely**. If it cannot be
+   uniquely resolved, or the only forward control is a Next/Continue
+   (§6.5), pause. **This is where the single-click guarantee is
+   established** — `submit` never searches for a button. Also record the
+   vendor's expected submit endpoint (§5.4 requires it).
+
+`plan`'s output is durable and is the whole deliverable of `prep_only`.
+
+**`fill` — the user's data goes into the page. Only ever reached when
+something will actually be submitted.**
+
+6. If the plan contains any `ask`, **pause** (§6.8) and do not fill. (Under
+   `prep_only` this branch is unreachable because `fill` is never called;
+   the asks are simply listed for the user.)
+7. Fill: set values by `controlId` handle; attach the resume from
+   `resumes.file_bytes` as an in-memory Buffer via `setInputFiles` (no disk
+   write, consistent with `f8c096b`; see §3's resume-exfiltration note).
+8. **Read back** every filled value from the handle it was written to and
    compare to the plan. Any mismatch → stop, pre-submit, with the plan and
    the mismatch recorded.
-8. Locate the submit control and resolve it **uniquely**. If it cannot be
-   uniquely resolved, or if the only forward control is a Next/Continue
-   (§6.5), pause. **This is where the single-click guarantee is
-   established** — `submit` does not search for a button.
 9. Pre-submit validation sweep: no control the form marks required is still
    empty; no validation error is rendered. A failure here is pre-submit and
-   retriable/askable, which is the whole reason to do it before the
-   boundary rather than discover it after.
-10. Install the submission observer (§5.4) — the response listener must
-    already be attached before the click, and attaching it is not an
-    irreversible act, so it belongs here.
+   askable, which is the whole reason to do it before the boundary rather
+   than discover it after.
+10. Install the submission observer (§5.4). The response listener must be
+    attached before the click, and attaching it is not an irreversible act,
+    so it belongs on this side of the boundary.
 
 ### 5.2 What goes in `submit`
 
 Exactly one irreversible action and then observation. Nothing else:
 
 ```
-click(the control resolved in prepare step 8)
+click(the control resolved in plan step 5)
 await the observer's verdict, bounded by a timeout
 ```
 
@@ -676,47 +883,76 @@ Explicitly forbidden inside `submit`: locating a control, filling a field,
 a second click, a retry, a reload, any navigation we initiate, any
 "if that didn't work, try…". Every one of those is a second application
 risk. If `submit` needs any of them, the design is wrong and the work
-belongs in `prepare`.
+belongs in `plan` or `fill`.
 
-### 5.3 The hole that pause-and-resume opens, and how to close it
+### 5.3 Pause-and-resume adds a second code-guarded requeue path, and the schema should stop guarding by discipline
+
+*Corrected after review. An earlier draft of this section said
+pause-and-resume "opens a hole", implying there was none. There was
+already one, guarded by code.*
 
 Today the structural guarantee is the CHECK
 `status <> 'queued' OR phase = 'queued'` plus the claim predicate's
 `phase = ANY(PRE_SUBMIT_PHASES)`. Together they make "a claimable row past
-the boundary" unrepresentable — **as long as nothing legitimately writes
-`status='queued', phase='queued'` onto an existing row.**
+the boundary" unrepresentable — **as long as nothing writes
+`status='queued', phase='queued'` onto an existing row that should not have
+it.**
 
-Pause-and-resume needs exactly that write: the user answers the question and
-the job goes back on the queue. The moment that code path exists, a bug in
-it (or a well-meant "retry this job" operator script) can resurrect a row
-that already crossed the boundary, because resetting `phase` to `'queued'`
-satisfies the CHECK. The guarantee degrades from *unrepresentable* to
-*guarded by the correctness of the resume path*.
+Something already does. `recoverAbandonedApplyJobs` writes exactly that
+pair, under a `CASE a.action WHEN 'requeue' THEN ...` guard that is correct
+today: the `requeue` action is only chosen for `phase = ANY($2)` rows. So
+the current protection against resurrecting a submitted row is **the
+correctness of that `CASE`**, not the schema.
 
-**Close it the same way `c71be74` closed the first one — in the schema:**
+Pause-and-resume adds a *second* such path — the user answers the question
+and the job goes back on the queue — and a third is an obvious future
+operator script ("retry this job"). Each one is one `CASE` or one `WHERE`
+away from resurrecting a row that already crossed the boundary, because
+resetting `phase` to `'queued'` satisfies the CHECK. One code-guarded path
+reviewed by `fable` is a defensible risk; three written at different times
+by different agents is not.
+
+**Move the guarantee into the schema, the way `c71be74` did for the first
+one.** This strictly improves all three paths, including the existing
+sweep, rather than only covering the new one:
 
 ```sql
 ALTER TABLE applybot_jobs ADD COLUMN submit_attempted_at timestamptz;
--- written in the same UPDATE as phase='submitting'
+-- written in the same UPDATE as phase='submitting', by beginApplyJobSubmit
 ALTER TABLE applybot_jobs ADD CONSTRAINT applybot_jobs_submitted_never_requeued
   CHECK (submit_attempted_at IS NULL OR status <> 'queued');
+-- and, so the column cannot drift from the phase by discipline:
+ALTER TABLE applybot_jobs ADD CONSTRAINT applybot_jobs_submit_attempt_matches_phase
+  CHECK ((submit_attempted_at IS NOT NULL) = (phase IN ('submitting', 'submitted')));
 ```
 
 A row that has ever attempted a submit can then never be `queued` again, by
 any code, whatever it does to `phase`. The claim predicate's existing phase
 filter stays as the belt to this braces, exactly as the current CHECK is the
-backstop to the predicate. `beginApplyJobSubmit` becomes the only writer of
-`submit_attempted_at`, set in the same statement as the phase step, so the
-column cannot drift from the phase.
+backstop to the predicate. `beginApplyJobSubmit` is the only writer of
+`submit_attempted_at`, set in the same statement as the phase step.
 
-Two more things the resume path needs, both structural:
+The second CHECK is what keeps "only writer, same statement" from being a
+convention: with it, a write that sets the phase and forgets the column (or
+sets the column and forgets the phase) is rejected rather than merely
+wrong. Note it has a consequence to handle in the migration — the
+`'requeue'` branch of the recovery sweep must now clear
+`submit_attempted_at` alongside `phase`, which it can always do safely
+because that branch only ever fires on pre-submit rows where the column is
+already NULL.
+
+Four more things the resume path needs:
 
 - **A pre-submit pause must be distinguishable from an unknown submit, and
-  the distinction must not be a string.** Reuse what already exists:
-  `needs_human` **with a pre-submit `phase`** means "paused, waiting for an
-  answer, safe to resume"; `needs_human` with a boundary phase means "never
-  resume". `isPastSubmitBoundary` already answers this and already fails
-  closed. The resume operation's predicate is therefore
+  the distinction must not be a string.** `needs_human` today means **two**
+  things, not one — "I may have submitted and I do not know"
+  (`UNKNOWN_SUBMIT_REASON`) and "it did submit but I could not record it"
+  (`SUBMITTED_NOT_RECORDED_REASON`), told apart by phase. A pre-submit
+  pause becomes a third, told apart the same way: `needs_human` **with a
+  pre-submit `phase`** means "paused, waiting for an answer, safe to
+  resume"; with a boundary phase it means "never resume".
+  `isPastSubmitBoundary` already answers this and already fails closed. The
+  resume operation's predicate is therefore
   `WHERE status='needs_human' AND phase = ANY(PRE_SUBMIT_PHASES) AND submit_attempted_at IS NULL`.
 - **Resume must not be an enqueue.** `ACTIVE_STATUSES` includes
   `needs_human`, so `enqueueApplyJob` already refuses to create a second
@@ -724,74 +960,177 @@ Two more things the resume path needs, both structural:
   change — it is the thing stopping the user from double-applying by
   clicking the button again. Resume updates the *existing* row, preserving
   the one-active-per-application index.
+- **Resume must not consume an attempt.** `attempts` is incremented by
+  `claimNextApplyJob` and bounded by `MAX_APPLY_JOB_ATTEMPTS = 3`, and it
+  exists to stop a posting that kills the worker from cycling forever. A
+  pause is not a failure: a user who answers two questions in two rounds
+  would otherwise have one claim left before the queue gives up on their
+  application, which is absurd. So resume decrements, or (cleaner) the
+  resume write resets `attempts` to its pre-pause value, or `attempts` gets
+  a sibling column counting only *crash* claims. Child #3 picks one; the
+  test that matters is **three pause/resume cycles followed by a normal
+  run.**
+- **The questions and the plan are a new PII store, and need an owner and a
+  retention answer.** Both tables are scoped by `user_id` with
+  `ON DELETE CASCADE` to `users`, like every other table here, and every
+  read is scoped to the requesting user — the plan contains the user's
+  name, phone, email, eligibility answers and chosen resume, so a
+  job-id-only lookup would be a cross-user read. Retention is the question
+  `f47450a` closed for screenshots and this re-opens in a column: a plan
+  for a finished application has no further use, and keeping it forever
+  turns ApplyBot into a second copy of the user's PII indexed by employer.
+  Recommendation for child #3, flagged for Nicole rather than decided:
+  **keep the plan while the job is live or waiting on a human, and reduce
+  it to the questions-and-answers on terminal success.** `reset-user.ts`
+  must clear both.
 
 ### 5.4 The test for "has this actually submitted?"
 
-The requirement is asymmetric: a false "not submitted" means a second real
-application; a false "submitted" means an unnecessary question. So the test
-must be conservative toward "assume submitted".
+*Substantially rewritten after review. The first version of this section
+got the asymmetry backwards in both directions and created the one verdict
+its own opening paragraph said must not exist. Both errors are described
+below rather than quietly removed, because each one is a trap the next
+implementer could fall into again.*
 
-**The design decision that makes this tractable: there is no verdict
-"definitely not submitted" in the state space at or after the boundary.**
-The existing schema already refuses to express it — `recordApplyJobError`
-maps anything at/past the boundary to `needs_human`, and the recovery
-sweep's `ELSE` branch is `unknown-submit`, not `submitted`, on purpose. We
-do not need a reliable "did it submit" test. We need a reliable "**did it
-definitely submit**" test, and everything that is not a definite yes is
-`needs_human`. That removes the dangerous failure from the design rather
-than trying to be accurate enough to avoid it.
+### The verdict space, and why it has exactly two members
 
-Evidence, strongest first:
+**At or after the boundary there are exactly two verdicts: *definitely
+submitted*, and `needs_human`.** There is no "definitely not submitted",
+there is no `failed`, and nothing may be inferred from the absence of
+evidence in either direction.
 
-1. **The submit request's response status.** Before the click, attach a
-   `page.on("response")` listener recording every **non-GET** request to
-   the ATS's own origin. After the click:
-   - exactly one such request, **2xx** → *definitely submitted*. Phase
-     `submitted`, then `succeeded`.
-   - exactly one such request, **4xx/5xx**, *and* the apply form is still
-     rendered with no confirmation → the server received and rejected it.
-     This is the only safe negative, and it is safe because in a
-     single-click design there was no earlier submit for a 4xx to be a
-     duplicate-detection response to. Pre-submit-style `failed`, with the
-     response body recorded; **not** auto-retried (`failed` is terminal
-     today and should stay terminal here).
-   - anything else — zero requests observed, more than one, a request that
-     never completed, the listener fired after the timeout → **unknown** →
-     `needs_human` with `UNKNOWN_SUBMIT_REASON`.
-2. **A vendor confirmation assertion** (adapter-provided: a confirmation
-   URL, or a known "Thanks for applying" DOM assertion). Corroboration
-   only, and strictly one-directional: its presence upgrades confidence,
-   its **absence is never evidence of non-submission**. A vendor changing
-   its confirmation copy must not be able to produce a duplicate
-   application.
-3. **Timeout.** Always unknown. Never a negative.
+Why `failed` in particular is forbidden here, which is the error the first
+draft made: `failed` reads as terminal, and it *is* terminal for the
+worker — but it is **not** terminal for the application.
+`ACTIVE_STATUSES = ["queued", "running", "needs_human"]` excludes it, and so
+does the `applybot_jobs_one_active_per_application` partial index. A
+`failed` job therefore leaves "Apply with ApplyBot" clickable, and the next
+click inserts a fresh job and submits again.
 
-Why the network observation and not a DOM assertion as the primary: measured
-on Greenhouse, the submit control is a `type="submit"` inside a
-`method="get"` form that posts via `fetch` — there is no navigation to
-observe, and the post-submit DOM is a client-rendered state change that a
-redesign can alter at will. The HTTP response is the thing the employer's
-server actually produced.
+The path that makes that real, not theoretical: Lever and Greenhouse sit
+behind Cloudflare. The POST reaches the origin, the origin stores the
+application, the response is slow, and the **edge** returns 502/504/524.
+The first draft's rule called that "received and rejected — safely not
+submitted". The user re-applies. The employer gets two applications from
+one person. That is precisely the outcome `c71be74` and never-list item 12
+exist to prevent, and only the two-verdict reading makes item 12 true as
+written.
 
-Two ordering rules that are as load-bearing as the boundary commit itself,
-and belong in the same comment block in `worker.ts`:
+A second reason, downstream, that confirms the rule rather than merely
+supporting it: writing `failed` onto a `phase='submitting'` row is not
+something the existing code can do. `recordApplyJobError` decides the
+terminal status *in SQL from the phase*, and its whole point is that
+at-or-past-boundary becomes `needs_human`. So child #8 would have had to
+add a new writer that bypasses that mapping — building the one thing
+`c71be74` exists to make unnecessary. **When a design needs a new way to
+write a status, that is the signal to re-read the design, not to write the
+writer.**
 
-- The listener is attached in `prepare`. Attaching it after the click loses
-  the response; attaching it inside `submit` before the click is also
-  correct but puts avoidable code on the irreversible side.
+So a genuinely rejected submit costs the user one question. An edge timeout
+on a stored application costs them a duplicate application. The rule prices
+those correctly.
+
+### The positive verdict, and why "one 2xx" is not enough
+
+The first draft also said a false positive was merely "an unnecessary
+question". That is exactly wrong: a false positive produces **no** question
+and a silently lost application — the user believes they applied and never
+finds out. There is no cheap side to this asymmetry. Both wrong verdicts are
+expensive, in opposite ways, which is why *unknown* has to be the default
+and both verdicts have to be hard to reach.
+
+"Exactly one non-GET to the ATS origin returned 2xx" is satisfied by
+telemetry, a draft autosave, a captcha token exchange, or an analytics
+beacon. If page-side validation blocks the real submit while a telemetry
+POST returns 200, the first draft recorded `succeeded`. So the positive
+verdict needs **three** conditions, all of them:
+
+1. **The request matches the vendor's declared submit endpoint** — URL
+   pattern **and** origin, named by the adapter and recorded in `plan`
+   step 5. Anything that does not match is not evidence of anything. Note
+   the origin is the **ATS's**, not the page's: on an embedded board such
+   as `databricks.com/...?gh_jid=`, the submit POST goes to Greenhouse.
+   A vendor with no declared endpoint can never reach the positive verdict,
+   which is the correct default for a vendor we have not studied.
+2. **The response is 2xx, or a 3xx on that matched endpoint.** The 3xx case
+   is not a concession — Lever's form is a classic
+   `method="POST" enctype="multipart/form-data"`, so **a 302/303 to a
+   thank-you page is its normal success shape.** Without it the test could
+   never say yes on one of our three vendors; with it, "accepted and
+   redirected" is a first-class success. A 3xx that is *not* on the matched
+   endpoint is unknown, like everything else unmatched.
+3. **The form is gone, or a confirmation is shown.** A 2xx with validation
+   errors still on screen is *unknown*, not success. This is the condition
+   that telemetry cannot fake.
+
+Anything else — no matching request, more than one matching request, a
+matching request that never completed, 4xx/5xx, a matched 2xx with the form
+still rendered, or a timeout — is **unknown**, and unknown is `needs_human`.
+
+### Reasons, so the three needs_human cases ask different questions
+
+The existing two strings stay as they are. A 4xx/5xx needs a third, because
+"I do not know" is true but unhelpful when we know more than that:
+
+> *"The employer's server answered <status>. ApplyBot did not retry, and
+> does not know whether your application went through — check before you
+> try again."*
+
+It is still `needs_human`, so the one-active index still blocks re-enqueue
+until the user resolves it. The only thing the extra reason changes is what
+the user is told, which is the difference between a useful question and a
+shrug.
+
+### Why the network observation leads, and its limit
+
+The HTTP response is what the employer's server actually produced; the
+post-submit DOM is a client-rendered state a redesign can alter at will. On
+Greenhouse specifically there may be no navigation to observe at all
+(§2.1 — inferred from a `method="get"` form, not watched on the wire). But
+**the DOM check is not optional**, because it is condition 3 and it is the
+only one telemetry cannot satisfy. Network for *what the server said*, DOM
+for *whether the form is still asking*.
+
+A vendor confirmation assertion (a known confirmation URL or a "Thanks for
+applying" marker) satisfies condition 3 most strongly, but remains strictly
+one-directional: **its absence is never evidence of non-submission.** A
+vendor changing its confirmation copy must not be able to produce a
+duplicate application; under the two-verdict rule it cannot, because the
+worst it can do is force an unknown.
+
+Two ordering rules as load-bearing as the boundary commit itself, and they
+belong in the same comment block in `worker.ts`:
+
+- The listener is attached in `fill` (§5.1 step 10), before the boundary
+  commits. Attaching it after the click loses the response; attaching it
+  inside `submit` is also correct but puts avoidable code on the
+  irreversible side.
 - The click is the **last** statement that can cause an outbound request.
-  Anything after it only reads.
+  Everything after it only reads.
 
-### 5.5 `prep_only` must not be able to reach the boundary
+### 5.5 `prep_only` must not be able to fill *or* submit
 
-The cleanest expression of `submission_mode = 'prep_only'` is not "call
-`submit` but make it a no-op". It is: **the worker is never handed a
-`submit` function at all.** `ApplyBotSubmission` becomes a union —
-`{ prepare }` or `{ prepare, submit }` — and `fillAndSubmit` only calls
-`beginApplyJobSubmit` on the second shape. A prep-only job then cannot
-cross the boundary because there is nothing to call, in the same spirit as
-`stepPhase` being private so that `'submitting'` is reachable only through
-`beginApplyJobSubmit`.
+The cleanest expression of `submission_mode = 'prep_only'` is not "call the
+later steps but make them no-ops". It is: **the worker is never handed the
+functions at all.** `ApplyBotSubmission` becomes a union:
+
+```ts
+type ApplyBotSubmission =
+  | { plan: (page, job) => Promise<FillPlan> }                       // prep_only
+  | { plan: ...; fill: (page, job, plan) => Promise<void>; submit: ... }
+```
+
+and the worker calls `markApplyJobFilling` only on the second shape and
+`beginApplyJobSubmit` only after `fill` returns. A prep-only job then
+cannot cross the boundary, and cannot type the user's data into the page
+either, because in both cases there is nothing to call. Same spirit as
+`stepPhase` being private so `'submitting'` is reachable only through
+`beginApplyJobSubmit` — the capability is absent, not declined.
+
+Worth stating because it is the whole value of the union: **a bug in the
+fill code cannot leak a prep-only user's PII into an employer's page, and a
+bug in the submit code cannot submit a prep-only user's application.**
+Neither function is present to be called.
 
 ---
 
@@ -799,8 +1138,8 @@ cross the boundary because there is nothing to call, in the same spirit as
 
 A pause is only as good as its detection; an undetectable uncertainty is an
 unsafe one. Each row below is a rule child #2/#4 must implement, with the
-signal it reads. Everything here happens in `prepare`, strictly before the
-boundary.
+signal it reads. Everything here happens in `plan` or `fill`, strictly
+before the boundary.
 
 ### 6.1 A required field with no stored answer
 
@@ -990,38 +1329,48 @@ modes that cannot be honoured is worse than having two that can.
 
 | | `prep_only` (default) | `submit_on_behalf` |
 | --- | --- | --- |
-| Worker is handed | `{ prepare }` only | `{ prepare, submit }` |
+| Worker is handed | `{ plan }` only | `{ plan, fill, submit }` |
+| **Types the user's data into the page** | **No** — structurally (§5.5) | Yes |
+| Attaches the resume | **No** | Yes |
 | Can reach the boundary | **No** — structurally (§5.5) | Yes, once |
 | Pause rules | all of §6 | all of §6 |
 | Visible bot check | pause | pause |
 | Invisible bot check | n/a (never submits) | destination policy; default pause (§6.3) |
 | Multi-page | pause | pause |
-| Ends as | `succeeded`, with a fill plan and "ready for you to send" | `succeeded` / `needs_human` / `failed` per §5.4 |
+| Highest phase reached | `navigating` | `submitted` |
+| Ends as | `succeeded`, with a plan and the questions it could not answer | `succeeded` / `needs_human` per §5.4 |
 
 **The honest problem with `prep_only`, which this design must not paper
 over.** Nicole's mental model of it is "fill it and let me confirm". But
 each job gets a fresh `BrowserContext`, nothing is written to disk
-(`f8c096b`), and the context closes when the job ends — so *the filled form
-does not survive the job*. "Filled and waiting for you to press Submit" is
+(`f8c096b`), and the context closes when the job ends — so *a filled form
+cannot survive the job*. "Filled and waiting for you to press Submit" is
 only real if something holds the session open, and that something is
 `389767f` (live view + take control), which is `owner:nicole` and unsplit.
 
-Designing around that rather than waiting on it:
+This is also what forced §5.0's split. Filling a form whose state is about
+to be discarded is not a partial version of the feature — it is PII exposure
+with no deliverable. So:
 
-- **v1 `prep_only` = a reviewed plan, not a held session.** ApplyBot
-  resolves the form, builds and validates the plan against the real form
-  (so the user learns about every required question *before* they sit down),
-  and the dashboard shows: the apply link, every answer it would have
-  given, and every question it could not answer. The user applies in their
-  own browser. Weaker than Nicole imagined, honest, and it touches nothing
-  of `389767f`.
-- **When `389767f` lands**, the same plan becomes the thing shown next to a
-  live session that is already filled, and the user presses Submit in the
-  live view. Nothing in the plan's shape has to change — which is why the
-  plan is the durable artifact rather than the browser state.
-- This should be said to Nicole plainly: *the "fill it and let me confirm"
-  experience she wants needs the live-view ticket; until then prep_only is
-  a dry run that tells her what the form will ask.*
+- **v1 `prep_only` = a reviewed plan, and it never touches the form.**
+  ApplyBot resolves the apply form, reads it, builds and validates the plan
+  against the real control list (so the user learns about every required
+  question *before* they sit down), and the dashboard shows: the apply
+  link, every answer it *would* have given, and every question it could not
+  answer. The user applies in their own browser. Weaker than Nicole
+  imagined, honest, and it touches nothing of `389767f`.
+- **When `389767f` lands**, `prep_only` can be upgraded to
+  `{ plan, fill }` — fill becomes worth running because a held session
+  makes the filled state the deliverable — and the user presses Submit in
+  the live view. Nothing in the plan's shape changes, which is why the plan
+  and not the browser state is the durable artifact. **That upgrade is the
+  moment `fill` becomes reachable without a submit, and it should be
+  reviewed as such rather than treated as a config change.**
+- Say this to Nicole plainly: *the "fill it and let me confirm" experience
+  needs the live-view ticket. Until then prep_only is a dry run that tells
+  you exactly what the form will ask, and deliberately does not type
+  anything into the employer's page.* The second half is a feature, and is
+  the easier half to explain.
 
 ### 7.3 The destination policy seam (this is where `e8ee08b` plugs in)
 
@@ -1032,9 +1381,10 @@ all. Build the seam now, leave the table nearly empty:
 destinationPolicy(url, vendor) -> "automate" | "prepare_only" | "never"
 ```
 
-Consulted in `prepare` step 2, before anything is filled. Defaults until
-`e8ee08b` is decided, chosen so that every default is the cautious one and
-her decision only ever *loosens* them:
+Consulted in `plan` step 2 — before the form is read in detail, and long
+before anything is filled. Defaults until `e8ee08b` is decided, chosen so
+that every default is the cautious one and her decision only ever *loosens*
+them:
 
 - `never` — USAJOBS (login wall, §6.4), and any destination whose terms we
   know prohibit automated submission.
@@ -1134,10 +1484,17 @@ POST across the whole sequence.
 A manually-run operator script in the style of `verify-scoring.ts`:
 `scripts/applybot-inspect-form.ts <url>` opens a real posting through the
 real worker machinery, extracts the inventory, prints the fill plan and the
-questions it would ask — and **fills nothing and clicks nothing**. Read-only
-by construction: it is handed a `prepare` that stops after the plan. That
-is how a human finds out Greenhouse redesigned, and it is also the fastest
-way to debug a user's "it asked me something weird" report.
+questions it would ask — and **fills nothing and clicks nothing**.
+
+Read-only **by construction, not by care**: it is handed `{ plan }`, the
+same shape `prep_only` gets (§5.5), so there is no `fill` and no `submit`
+to call. This is the second place the §5.0 split pays for itself — the
+first draft described this script as "a `prepare` that stops after the
+plan", which is a discipline, and then described `prep_only` as filling the
+form, which is a contradiction. One union type removes both.
+
+That is how a human finds out Greenhouse redesigned, and it is also the
+fastest way to debug a user's "it asked me something weird" report.
 
 Database discipline, non-negotiable: every test runs against `jobsearch_test`
 with `ALLOW_TEST_DB_TRUNCATE=1` per the README; `test-db-guard.ts` is
@@ -1193,13 +1550,13 @@ predecessor merges.
 | # | Title | One-line scope | `difficulty:` / `model:` | Files |
 | --- | --- | --- | --- | --- |
 | **1** | ApplyBot: local application-form fixtures and a recording fixture server | A loopback fixture server plus captured Greenhouse/Lever/Ashby form fixtures and the §9.1 edge-case pages; records what it received; no product code. | `moderate` / `sonnet` | `apps/api/test/fixtures/applybot-forms/**` (new), `apps/api/test/helpers/applybot-form-fixture.ts` (new), `apps/api/scripts/capture-applybot-fixture.ts` (new) |
-| **2** | ApplyBot: the fill plan — field inventory → preference mapping, pure, no browser | Pure functions: inventory in, plan out (`fill`/`ask`/`skip`). Encodes §1's never-answer rules, §4.1's table and §4.4's salary cases as code, including the §4.2 scoping principle (walk the inventory, never the preference model). Ships with hand-written inventory JSON so it does not wait on #1. | `hard` / `opus` (safety-critical rules) | `apps/api/src/applybot/fields/**` (new), `packages/shared/src/index.ts` (plan + question types), `apps/api/test/applybot-fill-plan.test.ts` (new) |
-| **3** | ApplyBot: a pre-submit pause is a resumable state, and a submitted job is unrequeueable | Migration adding `submit_attempted_at` + the §5.3 CHECK, `applybot_job_questions`, and the resume operation whose predicate is pre-submit-only; `jobs.ts` changes. | `hard` / `opus` | new `apps/api/migrations/*`, `apps/api/src/applybot/jobs.ts`, `apps/api/test/applybot-*.test.ts`, `apps/api/test/migrate-*.test.ts` |
-| **4** | ApplyBot: read the field inventory from the rendered DOM, per ATS | Vendor resolution from URL + DOM fingerprint, posting→apply-form resolution, the generic inventory reader, adapters for Greenhouse/Lever/Ashby, and the `destinationPolicy` seam with cautious defaults. | `hard` / `opus` | `apps/api/src/applybot/ats/**` (new), `apps/api/src/applybot/fields/inventory.ts`, tests against #1's fixtures |
-| **5** | ApplyBot: `prepare` fills the form and verifies it, and cannot submit | Implements `ApplyBotSubmission.prepare`: fill, read back, resume attach, validation sweep, submit-control resolution; makes `submission` a `{prepare}`-or-`{prepare,submit}` union so `prep_only` cannot reach the boundary. | `hard` / `opus` | `apps/api/src/applybot/submission/**` (new), `apps/api/src/applybot/worker.ts`, tests |
+| **2** | ApplyBot: the fill plan — field inventory → preference mapping, pure, no browser | Pure functions: inventory in, plan out (`fill`/`ask`/`skip`). Encodes §1's never-answer rules, §4.1's table and §4.4's salary cases as code, including the §4.2 scoping principle (walk the inventory, never the preference model) and §3.1's **layer-3/layer-4 agreement** rule over the whole inventory. Ships with hand-written inventory JSON so it does not wait on #1. | `hard` / `opus` (safety-critical rules) | `apps/api/src/applybot/fields/**` (new), `packages/shared/src/index.ts` (plan + question types), `apps/api/test/applybot-fill-plan.test.ts` (new) |
+| **3** | ApplyBot: a pre-submit pause is a resumable state, and a submitted job is unrequeueable | Migration adding `submit_attempted_at` + **both** §5.3 CHECKs, the plan and `applybot_job_questions` tables, and the resume operation whose predicate is pre-submit-only; `jobs.ts` changes. See §11.3 for its seven binding details. | `hard` / `opus` | new `apps/api/migrations/1797500000000_*` **or later**, `apps/api/src/applybot/jobs.ts`, `apps/api/test/applybot-pause-resume.test.ts` (new), `apps/api/test/migrate-applybot-pause-resume.test.ts` (new), `apps/api/scripts/reset-user.ts` |
+| **4** | ApplyBot: read the field inventory from the rendered DOM, per ATS | Vendor resolution from URL + DOM fingerprint, posting→apply-form resolution, the generic inventory reader with **extractor-owned `controlId` handles and asserted uniqueness** (§3 layer 2), each adapter's **declared submit endpoint** (§5.4 condition 1), adapters for Greenhouse/Lever/Ashby, and the `destinationPolicy` seam with cautious defaults. | `hard` / `opus` | `apps/api/src/applybot/ats/**` (new), `apps/api/src/applybot/fields/inventory.ts`, tests against #1's fixtures |
+| **5** | ApplyBot: split the retriable half into `plan` and `fill`; `prep_only` does neither-but-plan | Implements §5.1's `plan` (resolve, inventory, plan, submit-control resolution — **no user data reaches the page**) and `fill` (set values, attach resume, read back, validation sweep, install the observer). Makes `ApplyBotSubmission` the §5.5 union so `prep_only` can neither fill nor submit, and `prep_only` ships end to end on `plan` alone. | `hard` / `opus` | `apps/api/src/applybot/submission/**` (new), `apps/api/src/applybot/worker.ts`, tests |
 | **6** | ApplyBot: surface the questions, collect the answers, resume the job | API routes + dashboard UI for "needs your input": the questions, the fill plan, answer collection, resume. Stores answers in the shape a later answer bank can read (§4.3), builds no matching. | `moderate` / `sonnet` | `apps/api/src/applybot/routes.ts` (new), `apps/web/src/pages/DashboardPage.tsx`, `apps/web/src/components/**`, `packages/shared` |
 | **7** | ApplyBot: the enqueue route, and wire up the "Apply with ApplyBot" button | One POST route calling `enqueueApplyJob`, mapping its four outcomes to real responses; the dormant button (`ae8519d`) becomes live. Per-user queue state drives the button text. | `easy` / `sonnet` | `apps/api/src/applybot/routes.ts`, `apps/web/src/pages/DashboardPage.tsx` |
-| **8** | ApplyBot: cross the submit boundary once, and prove whether it submitted | `submit` as a single click plus the §5.4 evidence test; `submit_on_behalf` wiring; the crash tests from §9.3. | `hard` / `opus` | `apps/api/src/applybot/submission/submit.ts`, `apps/api/src/applybot/worker.ts`, `apps/api/test/applybot-crash-retry.test.ts` |
+| **8** | ApplyBot: cross the submit boundary once, prove whether it submitted, and let the user resolve an unknown | `submit` as a single click plus the §5.4 three-condition evidence test and its three `needs_human` reasons; `submit_on_behalf` wiring; the crash tests from §9.3. **Plus the post-boundary resolution flow** — "it did submit" / "it did not" — which nothing else in this plan covers (§11.4). | `hard` / `opus` | `apps/api/src/applybot/submission/submit.ts`, `apps/api/src/applybot/worker.ts`, `apps/api/src/applybot/routes.ts`, `apps/web/src/pages/DashboardPage.tsx`, `apps/api/test/applybot-crash-retry.test.ts` |
 | **9** | ApplyBot: the destination policy table and its user-facing disclosure | Populates §7.3's table from `e8ee08b`'s decision, plus per-domain rate limiting and the preferences-page disclosure. | `moderate` / `sonnet` | `apps/api/src/applybot/ats/policy.ts`, `apps/web/src/pages/ApplicationPreferencesPage.tsx` |
 
 ### 11.1 Parallel vs. serial, and on which files
@@ -1234,6 +1591,12 @@ predecessor merges.
   both of which #5 creates. **#8 and #5 must never be in flight together**;
   they are the two halves of the same boundary and a merge conflict there is
   the worst possible place for one.
+- **#8 after #6, or serialize them** — #8 now carries the post-boundary
+  resolution UI (§11.4), so both touch `apps/web/src/pages/DashboardPage.tsx`
+  and `apps/api/src/applybot/routes.ts`. #7 touches both files too. Three
+  children on one page is the collision this project has already hit; #6 →
+  #7 → #8 in that order on the web file, or #7 pulled forward before #6
+  starts.
 - **#3 is the sole writer of `jobs.ts`** in this sequence. Anything else
   needing a `jobs.ts` change waits for it, including the three open
   follow-ups (`e48ef3d`, `12ab682`) if they touch that file.
@@ -1270,6 +1633,86 @@ Things I deliberately did **not** make tickets:
   *will* be necessary for `prep_only` to feel like what Nicole imagined, but
   that is her call and it is not on this critical path.
 
+### 11.3 Child #3's binding details
+
+Seven things, all of them cheap and all of them the kind of thing that is
+expensive to retrofit. Added after review.
+
+1. **Migration timestamp ≥ `1797500000000`.** `a2830b9` takes
+   `1797400000000`.
+2. **Both CHECKs**, not just the requeue one — `submit_attempted_at IS NULL
+   OR status <> 'queued'` *and*
+   `(submit_attempted_at IS NOT NULL) = (phase IN ('submitting','submitted'))`.
+   The second is what stops the column drifting from the phase by
+   discipline (§5.3).
+3. **The sweep's `requeue` branch must clear `submit_attempted_at`**
+   alongside `phase`, or CHECK #2 rejects a legitimate requeue. Always
+   safe: that branch only fires on pre-submit rows where the column is
+   already NULL.
+4. **Resume must not consume an attempt** (§5.3). Test: three pause/resume
+   cycles then a normal run, against `MAX_APPLY_JOB_ATTEMPTS = 3`.
+5. **Prove the predicate alone holds.** Mirror
+   `applybot-crash-retry.test.ts`'s trick of dropping the constraint and
+   showing the claim predicate still refuses the row — the constraint and
+   the predicate must each be independently load-bearing, which is the only
+   way to know neither has quietly become decorative.
+6. **Name the test files distinctly from #2's.** `applybot-*.test.ts` is a
+   glob two children would both match; `applybot-pause-resume.test.ts` and
+   `migrate-applybot-pause-resume.test.ts` are unambiguous.
+7. **Scope and retention for the new PII** (§5.3): `user_id` +
+   `ON DELETE CASCADE`, every read scoped to the requesting user, a stated
+   retention rule, and `reset-user.ts` clearing both tables. The fill plan
+   is a second copy of the user's identity data indexed by employer, which
+   is the question `f47450a` closed for screenshots and this re-opens in a
+   column — so it needs an answer in the ticket, not after it.
+
+### 11.4 The gap this plan had: resolving a post-boundary `needs_human`
+
+Found by review, and it is a real hole rather than a refinement. `c71be74`
+deliberately deferred the "It submitted" / "Try again" UI to "a later
+ticket", #6 is **pre**-submit questions only, and the one-active-per-
+application index counts `needs_human`. So an unknown-submit job **blocks
+that application forever** until someone resolves it, and nothing in the
+nine as first written resolved it.
+
+Folded into **#8** rather than made #10, because it is inseparable from the
+boundary's own semantics: the thing the user is being asked depends on which
+of the three `needs_human` reasons produced the row, and "Try again" is the
+most dangerous button in the product — it must be able to requeue only a
+row the schema still permits to be queued, which after §5.3 means **never**
+for a post-boundary row. The honest shape of the two choices:
+
+- **"It submitted"** → terminal `succeeded`, application marked applied. No
+  browser, no queue, no risk.
+- **"It did not submit"** → **not** a requeue of that job.
+  `submit_attempted_at` makes that unrepresentable and should stay that way.
+  It closes the old job as `failed` with the user's own account of what
+  happened, which clears the one-active index and lets the ordinary
+  "Apply with ApplyBot" button enqueue a **fresh** job. The user, who can
+  see their inbox and the employer's portal, is the only party with the
+  evidence to make that call — which is exactly why the bot is not allowed
+  to.
+
+Both of those write a terminal status onto a `phase='submitting'` row, which
+is the very thing §5.4 calls a red flag ("when a design needs a new way to
+write a status, re-read the design"). The distinction is **authority, and it
+has to be visible in the code, not just in this paragraph**: a new writer is
+forbidden on the *worker's* path because there the bot would be inferring an
+outcome it cannot know. Here the user is asserting one they can. So the
+resolution is a single, explicitly named function —
+`resolveApplyJobAfterSubmit(jobId, userId, outcome, note)` — which takes a
+`userId` and whose predicate is `status='needs_human' AND
+submit_attempted_at IS NOT NULL`, i.e. **the exact complement of the resume
+path's predicate**, and which lives nowhere near `recordApplyJobError`. Two
+functions, two predicates that cannot both match a row, neither reachable
+from the worker loop. Both existing CHECKs are satisfied unchanged (the
+phase is untouched, the status is not `'queued'`, and `error` carries the
+user's note, which `applybot_jobs_error_explains_status` requires).
+
+If #8 looks too big at dispatch time, **this is the clean seam to split
+on** — the API + UI half separates from the worker half without either
+losing its argument.
+
 ---
 
 ## 12. Things in the ticket I think are wrong
@@ -1287,26 +1730,34 @@ re-scoping over building on a bad premise.
    **Confirmed mid-task** by the coordinator's own follow-up, which supplied
    the implemented field names — so this is now a settled correction rather
    than my reading of two tickets.
-2. **"The same vendors host the application forms."** True of the form,
-   false of the URL we stored. Greenhouse's `absolute_url` is sometimes the
-   employer's own careers page with `?gh_jid=` (measured: Databricks,
-   Figma), so posting→apply-form resolution is a real step that can cross
-   origins. §3's layer 1 exists because of this.
-3. **"An LLM reading the DOM" as an option.** Technically an option, but it
-   is also the worst available prompt-injection posture, and the epic
-   already flags injection as a must-design-for. The option worth arguing
-   is "an LLM reading a distilled, text-only inventory and returning a
-   preference key, never a value" — which is a different thing with
-   different costs (20× cheaper, measured) and a different threat model.
-   The ticket's framing nudges toward the dangerous version.
+2. **"The same vendors host the application forms."** *Adjudicated:
+   imprecise rather than wrong.* True of the form; imprecise about the URL
+   we stored, which varies by board — the apply form itself, a different
+   Greenhouse host, or (Databricks only, of the two examples I first gave)
+   the employer's own careers page. §2.2 item 5 has the corrected version.
+   Either way posting→apply-form resolution is a real step that can change
+   host, which is why §3's layer 1 exists and why §5.4 pins the submit
+   endpoint's origin to the **ATS**, not the page.
+3. ~~**"An LLM reading the DOM" as an option."**~~ *Withdrawn. The review
+   ruled against me and I think correctly.* The ticket asked for options
+   argued with their failure modes, and listing the dangerous one with its
+   failure mode is what that means — my own layer 4 is still an LLM reading
+   a projection of the DOM, so the objection was to a framing, not to an
+   option. The §3 analysis of why raw HTML is the wrong input stands on its
+   own; the claim that the ticket "nudged toward danger" does not, and is
+   removed.
 4. **Q4 assumes a pause state that does not exist.** `needs_human` today
-   means exactly one thing — "I may have submitted and I don't know" — and
-   is deliberately terminal and un-re-enqueueable. A pre-submit pause is
-   the opposite: safe, resumable, and the common case. That is a schema
-   change (§5.3), not a code change, and it also opens a hole in the
-   existing boundary guarantee that needs closing in the same migration.
-   This is the most consequential thing in the ticket that was not visible
-   from the ticket.
+   means two things — "I may have submitted and I don't know" and "it did
+   submit but I couldn't record it" — both post-boundary, both deliberately
+   terminal and un-re-enqueueable. (An earlier draft of this item said "one
+   thing"; corrected.) A pre-submit pause is a third and is the opposite in
+   every way: safe, resumable, and the common case. That is a schema change
+   (§5.3), not a code change, and it also turns a single reviewed
+   code-guarded requeue path into three, which is the argument for moving
+   the guarantee into a constraint. **And nothing resolves a post-boundary
+   `needs_human` today, which means an unknown submit blocks that
+   application forever** (§11.4). Those are the two most consequential
+   things in the ticket that were not visible from the ticket.
 5. **The preference model is narrower than real forms.**
    `voluntary_disclosures` has five columns; measured forms ask about
    sexual orientation, transgender identity, age band, neurodivergence,
@@ -1318,3 +1769,65 @@ re-scoping over building on a bad premise.
    screenshot-polling as the plan; both are superseded by its own later
    comments. Worth an edit so the next reader does not design against the
    top of the ticket.
+
+---
+
+## 13. Review record
+
+`fable` reviewed this document on 2026-12-10 and returned **MERGE WITH
+FIXES**. Recorded here because nine children inherit the result and the
+next reader should know which parts have been attacked and survived.
+
+**Three fixes applied, each of which changed the design rather than the
+prose:**
+
+1. **§5.4's "one safe negative" is gone.** It classified a 4xx/5xx as
+   "received and rejected → `failed`", and `failed` is excluded from
+   `ACTIVE_STATUSES` and from the one-active-per-application index — so the
+   next button click would have submitted again. Cloudflare returning a
+   502/504/524 over a stored application makes that a real path, not a
+   theoretical one. At or after the boundary there are now exactly two
+   verdicts.
+2. **§5.4's positive verdict needed three conditions, not one.** "Exactly
+   one 2xx" is satisfiable by telemetry. It now requires a match against
+   the adapter's declared submit endpoint *and origin*, a 2xx-or-matched-3xx
+   (Lever's real success shape), and the form being gone or a confirmation
+   shown. The asymmetry argument was also backwards: a false positive is a
+   silently lost application, not an unnecessary question.
+3. **§5.0's `plan` / `fill` split.** `prep_only` as specified filled the
+   form and discarded it — pure PII exposure with no deliverable, and the
+   deliverable (the plan) existed five steps earlier. The retriable half is
+   now two steps with a union type between them, which also made §9.4's
+   inspect script read-only by construction instead of by care.
+
+**Also folded in:** `minAnnualSalaryUsd` became Ask-only (§4.1); boolean
+polarity is named as the one exception to "never a value" and bounded by
+agreement (§3, §3.1); `controlId` is the extractor's handle, never the
+page's `id` (§3 layer 2); "agreement, not precedence" was undefined and is
+now layer 4 over the **whole** inventory at twice the cost (§3.1, §3.2);
+the resume-exfiltration threat is named (§3); seven never-answer-list gaps
+closed (§1 items 2, 3, 5, 6, 7); and §11.3/§11.4 carry child #3's binding
+details and the post-boundary-resolution gap.
+
+**Verified clean by the review, no action needed** — worth recording so
+nobody re-litigates it:
+
+- `unsafeAllowedAddresses` is reachable only via `EgressPolicyOptions` ←
+  `BrowserJobOptions.egress` ← `ApplyBotWorkerOptions.egress`, and
+  `scripts/applybot-worker.ts` passes no `egress`. **Production has no path
+  to it and this design adds none.**
+- Ashby's client-rendering generalises across `/Ashby`, `/notion` and
+  `/ramp`, so "rendering is mandatory" (§2.2) is not one board's quirk.
+- Greenhouse's 34 inputs with zero `name` attributes, the `#question_<id>`
+  pattern, 13 `aria-required` controls and the Turnstile markup all
+  re-verified independently.
+- Every figure in §3.2 recomputes exactly, and nothing in the table depends
+  on the unverified Haiku 5.5 pricing line.
+- The `submit_attempted_at` CHECK was attacked and no wedge was found.
+
+**Of my six objections to the ticket (§12):** two upheld (the four-way
+conflation; the missing pause state — called the best catch in the
+document), one corrected to "imprecise rather than wrong", one upheld and
+scheduled (the stale epic body), one withdrawn (the "nudged toward danger"
+framing), and the preference-model-narrower-than-reality point stands as a
+thing for Nicole rather than a defect.
