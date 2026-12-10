@@ -2248,13 +2248,14 @@ describe("DashboardPage", () => {
       });
 
       const label = screen.getByTestId("resume-score-label");
-      // The "resume(s)" device is Nicole's own wording, kept verbatim --
-      // it explains today's single bar and advertises that more than one
-      // resume can be scored, in one phrase.
-      expect(label.textContent).toContain("resume(s)");
-      // Not the job's quality, not a popularity/salary figure -- the
-      // label must tie the number to THIS resume against THIS job.
-      expect(label.textContent?.toLowerCase()).toContain("job");
+      // The exact string, not a loose substring match -- opus review:
+      // a mutation to "Bananas resume(s) wombat job plz" passed every
+      // `toContain` assertion here, 120/120. The wording is Nicole's own,
+      // dictated verbatim, and is the one thing this ticket shipped that
+      // a loose match left unpinned. `uppercase` is CSS-only, so
+      // `textContent` is the sentence-case source string, not what's
+      // visually rendered.
+      expect(label.textContent).toBe("How well did your resume(s) score against this job?");
     });
 
     it("also renders the label on a card with TWO checked resumes -- the PM's explicit ruling over this ticket's first-cut 'only while exactly one checked' guard, kept so the 'resume(s)' wording never goes dead in the plural case and the card's shape never changes out from under a user who is still learning what the bars mean", async () => {
