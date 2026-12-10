@@ -1,20 +1,4 @@
-/**
- * Same control-character pattern as preferences/routes.ts's
- * CONTROL_CHARACTER_PATTERN (ticket d76418e's existing validation
- * approach) -- a LOCAL copy, not an import, because this module is
- * imported from src/db/queries.ts (createAnonymousResumeUpload resolves a
- * default name at the query layer; see resolveResumeName below), and
- * preferences/routes.ts itself imports FROM src/db/queries.ts. Importing
- * the shared constant here instead would create a genuine import cycle
- * (queries.ts -> this module -> preferences/routes.ts -> queries.ts) --
- * risky for a top-level `const` whose VALUE (not just its binding) this
- * module's own top level depends on (CONTROL_CHARACTERS_GLOBAL below).
- * Same pattern, same semantics, deliberately duplicated rather than
- * imported.
- */
-const CONTROL_CHARACTER_PATTERN = new RegExp(
-  `[${String.fromCharCode(0)}-${String.fromCharCode(0x1f)}${String.fromCharCode(0x7f)}]`,
-);
+import { CONTROL_CHARACTER_PATTERN } from "../validation/constants.js";
 
 /**
  * Resume naming (ticket 63b9edb, epic 2876bb5 decision 2): a resume MUST
@@ -36,10 +20,26 @@ const CONTROL_CHARACTER_PATTERN = new RegExp(
  * Longest resume name this app will store. A sane-column-limit cap, not a
  * Postgres constraint (the `name` column is a plain `text`, unlimited) --
  * same "generous but not unbounded" posture as MAX_ENTRY_LENGTH in
- * src/preferences/routes.ts (200). Applies to both validateResumeName
- * (which REJECTS a too-long explicit name) and deriveResumeName (which
- * TRUNCATES instead -- see that function's own comment for why rejecting
- * isn't an option there).
+ * src/validation/constants.ts (200, the same number, but a DELIBERATELY
+ * SEPARATE constant/metric -- see below). Applies to both
+ * validateResumeName (which REJECTS a too-long explicit name) and
+ * deriveResumeName (which TRUNCATES instead -- see that function's own
+ * comment for why rejecting isn't an option there).
+ *
+ * NOT unified with MAX_ENTRY_LENGTH (ticket f24cbd3 decision): this
+ * constant is measured and enforced by Unicode CODE POINT
+ * (`Array.from(x).length`, both here and in validateResumeName/
+ * deriveResumeName below), while MAX_ENTRY_LENGTH is measured by UTF-16
+ * code unit (plain `.length`). They happen to share the value 200 today,
+ * but that is coincidence, not a reason to merge them into one constant
+ * -- deriveResumeName can SERVER-GENERATE a name and validateResumeName
+ * must then accept it, so those two must agree with EACH OTHER on the
+ * metric (see validateResumeName's own comment for the concrete bug this
+ * fixed in ticket 63b9edb); nothing requires this field to agree with
+ * MAX_ENTRY_LENGTH's call sites, and doing so would silently change
+ * either this invariant or the preferences-field limit for astral-plane
+ * input. See src/validation/constants.ts's MAX_ENTRY_LENGTH doc for the
+ * mirror of this reasoning.
  */
 export const MAX_RESUME_NAME_LENGTH = 200;
 
@@ -50,7 +50,7 @@ export const MAX_RESUME_NAME_LENGTH = 200;
  */
 const FALLBACK_RESUME_NAME = "Resume";
 
-/** A global copy of CONTROL_CHARACTER_PATTERN: the shared constant has no
+/** A global copy of CONTROL_CHARACTER_PATTERN: the imported constant has no
  * /g flag (every other caller uses it with .test(), which doesn't need
  * one), but deriveResumeName needs to strip every occurrence, not just
  * the first. */

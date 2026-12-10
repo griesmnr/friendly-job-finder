@@ -2,8 +2,8 @@ import type Anthropic from "@anthropic-ai/sdk";
 import type { FastifyBaseLogger, FastifyInstance } from "fastify";
 import { findUnanalyzedLinkedResumeFile, saveResumeAnalysis } from "../db/queries.js";
 import type { AnthropicMessagesClient } from "../integrations/anthropic/client.js";
-import { CONTROL_CHARACTER_PATTERN, MAX_ENTRY_LENGTH } from "../preferences/routes.js";
 import { drainWithTimeout } from "../shutdown-drain.js";
+import { CONTROL_CHARACTER_PATTERN, MAX_ENTRY_LENGTH } from "../validation/constants.js";
 
 /**
  * Resume analysis (ticket c025609, design e2887a7): ONE Anthropic API call

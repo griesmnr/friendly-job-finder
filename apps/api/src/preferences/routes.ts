@@ -14,6 +14,7 @@ import {
 } from "../db/queries.js";
 import type { ResumeAnalysisScheduler } from "../resumes/analysis.js";
 import { nearbyCityExpansionWarnings } from "../search/nearbyCities.js";
+import { CONTROL_CHARACTER_PATTERN, MAX_ENTRY_LENGTH } from "../validation/constants.js";
 
 // GET/PUT /preferences: the "search helper" half of onboarding step 3
 // (ticket 6fd665c). Pure preference capture -- no search execution, no
@@ -43,20 +44,20 @@ const DEFAULT_PREFERENCES: Omit<SearchPreferencesResponse, "configured"> = {
 };
 
 /**
- * Per-entry and per-array caps for titleInclude/nearLocations/dataSources.
+ * Per-array cap for titleInclude/nearLocations/dataSources (MAX_ENTRY_LENGTH,
+ * the per-entry cap, moved to src/validation/constants.ts in ticket f24cbd3
+ * -- see that module for why).
  *
- * Both exist for the same reason: round-4 adversarial review on this
- * ticket got a 200 back for a single 500,000-character title and for a
- * 50,000-entry array -- there was no limit at all before this. These
- * numbers are deliberately generous rather than tight (nobody's real list
- * of target cities or job titles comes close), but they cap how much one
- * request can force this app to store and echo back on every later GET.
- * dataSources is also capped by MAX_ENTRIES_PER_LIST even though
- * DATA_SOURCE_IDS only has 8 members -- isDataSourceId rejects anything
- * else anyway, so this specific cap is mostly belt-and-suspenders there,
- * but it keeps one rule instead of a special case per field.
+ * Round-4 adversarial review on this ticket got a 200 back for a
+ * 50,000-entry array -- there was no limit at all before this. This number
+ * is deliberately generous rather than tight (nobody's real list of target
+ * cities or job titles comes close), but it caps how much one request can
+ * force this app to store and echo back on every later GET. dataSources is
+ * also capped by MAX_ENTRIES_PER_LIST even though DATA_SOURCE_IDS only has
+ * 8 members -- isDataSourceId rejects anything else anyway, so this
+ * specific cap is mostly belt-and-suspenders there, but it keeps one rule
+ * instead of a special case per field.
  */
-export const MAX_ENTRY_LENGTH = 200;
 const MAX_ENTRIES_PER_LIST = 50;
 
 /**
@@ -70,22 +71,10 @@ const MAX_ENTRIES_PER_LIST = 50;
  * (max ~2.1 billion) -- without this cap, a value JS can represent but
  * Postgres cannot would fail the INSERT/UPDATE and leak a raw "integer out
  * of range" error as a 500, the same class of bug this file's other
- * caps/CONTROL_CHARACTER_PATTERN checks exist to avoid.
+ * caps/CONTROL_CHARACTER_PATTERN (now src/validation/constants.ts) checks
+ * exist to avoid.
  */
 const MAX_ANNUAL_SALARY_USD = 10_000_000;
-
-/**
- * C0 control characters (U+0000-U+001F) and DEL (U+007F) -- most notably
- * the null byte, U+0000. Round-4 review sent a literal null byte in a
- * title and got back a raw Postgres encoding error ("invalid byte
- * sequence for encoding "UTF8": 0x00") as a 500, because
- * nothing rejected it before the INSERT reached the database. This is
- * checked explicitly so that case (and other invisible/control bytes that
- * have no business in a job title or city name) becomes a clean 400
- * instead of a leaked database error.
- */
-// biome-ignore lint/suspicious/noControlCharactersInRegex: the control characters are the point of this pattern.
-export const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/;
 
 type FieldResult<T> = { ok: true; value: T } | { ok: false; message: string };
 
