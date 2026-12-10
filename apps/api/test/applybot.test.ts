@@ -13,11 +13,12 @@ import {
 import { assertNavigableUrl } from "../src/applybot/browser-job.js";
 import {
   type ApplyJob,
+  type ClaimedApplyJob,
   claimNextApplyJob,
   enqueueApplyJob,
-  failStaleRunningApplyJobs,
   findApplyJob,
   markApplyJobSucceeded,
+  recoverAbandonedApplyJobs,
 } from "../src/applybot/jobs.js";
 import { type ApplyBotWorker, createApplyBotWorker } from "../src/applybot/worker.js";
 import { closePool, getPool } from "../src/db/client.js";
@@ -93,6 +94,24 @@ async function enqueued(userId: string, applicationId: string): Promise<ApplyJob
     throw new Error(`expected enqueued, got ${outcome.kind}`);
   }
   return outcome.job;
+}
+
+/** Claims, insisting that something was claimable. */
+async function claimOne(): Promise<ClaimedApplyJob> {
+  const claimed = await claimNextApplyJob();
+  if (claimed === null) {
+    throw new Error("expected a claimable job, got none");
+  }
+  return claimed;
+}
+
+/** Finishes a claimed job the way the worker would, lease and all. */
+async function succeed(job: ClaimedApplyJob): Promise<boolean> {
+  return markApplyJobSucceeded(job.id, job.leaseId, {
+    finalUrl: job.jobUrl ?? "https://example.com/",
+    pageTitle: "",
+    httpStatus: 200,
+  });
 }
 
 async function waitForFinished(jobId: string, timeoutMs = 30_000): Promise<ApplyJob> {
@@ -210,12 +229,9 @@ describe("applybot job queue", () => {
   it("can enqueue the same application again once its previous job finished", async () => {
     const a = await makeUserWithApplication("https://example.com/a");
     const job = await enqueued(a.userId, a.applicationId);
-    expect((await claimNextApplyJob())?.id).toBe(job.id);
-    await markApplyJobSucceeded(job.id, {
-      finalUrl: "https://example.com/a",
-      pageTitle: "",
-      httpStatus: 200,
-    });
+    const claimed = await claimOne();
+    expect(claimed.id).toBe(job.id);
+    expect(await succeed(claimed)).toBe(true);
     expect((await enqueueApplyJob(a.userId, a.applicationId)).kind).toBe("enqueued");
   });
 
@@ -227,19 +243,15 @@ describe("applybot job queue", () => {
     const jobA2 = await enqueued(a.userId, a2);
     const jobB1 = await enqueued(b.userId, b.applicationId);
 
-    const first = await claimNextApplyJob();
-    const second = await claimNextApplyJob();
-    expect(first?.id).toBe(jobA1.id);
-    expect(first?.jobUrl).toBe("https://example.com/a1");
+    const first = await claimOne();
+    const second = await claimOne();
+    expect(first.id).toBe(jobA1.id);
+    expect(first.jobUrl).toBe("https://example.com/a1");
     // A is busy, so B's (newer) job goes next, not A's second one.
-    expect(second?.id).toBe(jobB1.id);
+    expect(second.id).toBe(jobB1.id);
     expect(await claimNextApplyJob()).toBeNull();
 
-    await markApplyJobSucceeded(jobA1.id, {
-      finalUrl: "https://example.com/a1",
-      pageTitle: "",
-      httpStatus: 200,
-    });
+    expect(await succeed(first)).toBe(true);
     expect((await claimNextApplyJob())?.id).toBe(jobA2.id);
   });
 
@@ -262,25 +274,46 @@ describe("applybot job queue", () => {
     expect(running.rows.every((row) => row.n === 1)).toBe(true);
   });
 
-  it("fails jobs left running past the stale threshold, which frees that user's queue", async () => {
+  it("requeues a pre-submit job whose worker went silent, which frees that user's queue", async () => {
     const a = await makeUserWithApplication("https://example.com/a1");
     const a2 = await addApplication(a.userId, "https://example.com/a2");
     const stuck = await enqueued(a.userId, a.applicationId);
-    const next = await enqueued(a.userId, a2);
-    expect((await claimNextApplyJob())?.id).toBe(stuck.id);
+    await enqueued(a.userId, a2);
+    const claimed = await claimOne();
+    expect(claimed.id).toBe(stuck.id);
+    expect(claimed.attempt).toBe(1);
     expect(await claimNextApplyJob()).toBeNull(); // blocked behind the stuck one
 
-    expect(await failStaleRunningApplyJobs(60_000)).toBe(0); // not old enough yet
+    expect(await recoverAbandonedApplyJobs(60_000)).toEqual({
+      requeued: 0,
+      needsHuman: 0,
+      failed: 0,
+    }); // its heartbeat is current
     await pool.query(
-      "UPDATE applybot_jobs SET started_at = now() - interval '2 minutes' WHERE id = $1",
+      "UPDATE applybot_jobs SET heartbeat_at = now() - interval '2 minutes' WHERE id = $1",
       [stuck.id],
     );
-    expect(await failStaleRunningApplyJobs(60_000)).toBe(1);
+    expect(await recoverAbandonedApplyJobs(60_000)).toEqual({
+      requeued: 1,
+      needsHuman: 0,
+      failed: 0,
+    });
 
-    const reaped = await findApplyJob(stuck.id);
-    expect(reaped?.status).toBe("failed");
-    expect(reaped?.error).toMatch(/abandoned/);
-    expect((await claimNextApplyJob())?.id).toBe(next.id);
+    const recovered = await findApplyJob(stuck.id);
+    expect(recovered?.status).toBe("queued");
+    expect(recovered?.phase).toBe("queued");
+    expect(recovered?.leaseId).toBeNull();
+    expect(recovered?.error).toBeNull();
+    expect(recovered?.attempts).toBe(1);
+    // The user's queue moves again, and the recovered job is the oldest so
+    // it goes first -- with a NEW lease, which invalidates the dead
+    // worker's.
+    const retried = await claimOne();
+    expect(retried.id).toBe(stuck.id);
+    expect(retried.attempt).toBe(2);
+    expect(retried.leaseId).not.toBe(claimed.leaseId);
+    // And the dead worker's own writes are now refused.
+    expect(await succeed(claimed)).toBe(false);
   });
 });
 

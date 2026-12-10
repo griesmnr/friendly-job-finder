@@ -1,4 +1,4 @@
-import type { Browser } from "playwright";
+import type { Browser, Page } from "playwright";
 import {
   type BrowserJobOptions,
   type ChromiumSandboxMode,
@@ -7,10 +7,14 @@ import {
 } from "./browser-job.js";
 import {
   type ClaimedApplyJob,
+  beginApplyJobSubmit,
   claimNextApplyJob,
-  failStaleRunningApplyJobs,
-  markApplyJobFailed,
+  heartbeatApplyJobs,
+  markApplyJobFilling,
+  markApplyJobSubmitted,
   markApplyJobSucceeded,
+  recordApplyJobError,
+  recoverAbandonedApplyJobs,
 } from "./jobs.js";
 
 // --------------------------------------------------------------------------
@@ -23,11 +27,64 @@ import {
 // `tsx watch` restarting the API on every save must not kill in-flight
 // browser jobs, and the API keeps zero new startup dependencies. Nothing
 // here is imported by src/server.ts or src/app.ts.
+//
+// Because it is its own process it can also be SIGKILLed, which is what
+// ticket c71be74 is about: nothing in this file runs on the way out, so the
+// crash story lives entirely in the ROW (see src/applybot/jobs.ts's
+// header). What this file owns is the ORDERING -- the submit boundary is
+// committed before anything irreversible happens -- and the two periodic
+// duties that make the row's story readable afterwards: a heartbeat while a
+// job is in flight, and a recovery sweep for jobs whose owner went silent.
 // --------------------------------------------------------------------------
 
 export interface WorkerLogger {
   info(obj: object, msg: string): void;
   error(obj: object, msg: string): void;
+}
+
+/**
+ * Real form-filling, split at the one place it matters.
+ *
+ * `prepare` is everything the employer never sees: reading the posting,
+ * filling fields, attaching a resume. It may run any number of times for
+ * one job, because a crash in it is retried from a blank browser context.
+ *
+ * `submit` is the irreversible act. It runs ONCE per job for the lifetime
+ * of that job, ever: the worker commits phase 'submitting' to the database
+ * and waits for that commit before calling it, and no recovery path ever
+ * returns a job at or past that phase to the claimable set. If `submit`
+ * throws, or the process dies inside it, the job becomes 'needs_human' --
+ * never a retry (Nicole's decision, design record b3d1f62: a
+ * double-submitted application is unrecoverable and embarrassing with a
+ * real employer).
+ *
+ * The split is the enforcement. A single "fill and submit this form" step
+ * would leave the boundary to a comment inside somebody's implementation;
+ * here the only way to reach the irreversible half is through the worker
+ * code below, which cannot be entered without a committed boundary.
+ *
+ * Nothing passes this in production yet -- no form-filling exists (see the
+ * epic, 7dfa30b), so ApplyBot physically cannot submit to an employer.
+ * Building the boundary first is the cheapest and safest order.
+ */
+export interface ApplyBotSubmission {
+  prepare(page: Page, job: ClaimedApplyJob): Promise<void>;
+  submit(page: Page, job: ClaimedApplyJob): Promise<void>;
+}
+
+/**
+ * This worker no longer owns the job -- its lease was cleared, which only
+ * the recovery sweep does, and only after deciding this worker was dead.
+ * Thrown rather than ignored so the job's remaining steps (above all a
+ * submit) do not run: whoever holds the lease now is responsible for it.
+ */
+export class ApplyJobLeaseLostError extends Error {
+  constructor(jobId: string, at: string) {
+    super(
+      `applybot job ${jobId} was recovered by another worker while this one was ${at}; abandoning it without submitting`,
+    );
+    this.name = "ApplyJobLeaseLostError";
+  }
 }
 
 export interface ApplyBotWorkerOptions {
@@ -36,9 +93,27 @@ export interface ApplyBotWorkerOptions {
   /** How long to wait after finding nothing to claim. Default 1000ms. */
   pollIntervalMs?: number;
   navigationTimeoutMs?: number;
-  /** A 'running' row older than this is treated as abandoned. Default 10 minutes. */
-  staleAfterMs?: number;
+  /**
+   * A 'running' row whose heartbeat is older than this is treated as
+   * abandoned by the recovery sweep. Default 90s.
+   *
+   * Measured from the heartbeat, so this is "how long a worker may be
+   * silent", not "how long a job may take" -- a job that legitimately
+   * spends ten minutes on a form keeps its claim as long as its process is
+   * alive. Must be comfortably more than heartbeatIntervalMs (checked
+   * below), or a worker would reap its own live jobs.
+   */
+  abandonedAfterMs?: number;
+  /** How often to look for abandoned jobs. Default 30s. */
+  recoverySweepIntervalMs?: number;
+  /** How often to refresh in-flight jobs' heartbeats. Default 5s. */
+  heartbeatIntervalMs?: number;
   logger: WorkerLogger;
+  /**
+   * The form-filling and submission step. Production passes nothing today;
+   * see ApplyBotSubmission.
+   */
+  submission?: ApplyBotSubmission;
   /** Passed through to runBrowserJob; test-only. */
   beforeClose?: BrowserJobOptions["beforeClose"];
   /** Passed through to runBrowserJob; test-only (see ./egress.ts). */
@@ -53,20 +128,43 @@ export interface ApplyBotWorker {
   stop(): Promise<void>;
 }
 
-const STALE_SWEEP_INTERVAL_MS = 60_000;
+const DEFAULT_ABANDONED_AFTER_MS = 90_000;
+const DEFAULT_RECOVERY_SWEEP_INTERVAL_MS = 30_000;
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 5_000;
+
+/**
+ * The heartbeat has to get at least this many chances to land inside one
+ * abandoned-after window. Two would mean a single missed update (a slow
+ * query, a GC pause) is enough to have a live worker's job taken away from
+ * it, and the recovery that follows would requeue a job whose browser is
+ * still open on the posting.
+ */
+const MIN_HEARTBEATS_PER_WINDOW = 3;
 
 export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWorker {
   const concurrency = options.concurrency ?? 2;
   const pollIntervalMs = options.pollIntervalMs ?? 1000;
-  const staleAfterMs = options.staleAfterMs ?? 10 * 60_000;
-  const { logger } = options;
+  const abandonedAfterMs = options.abandonedAfterMs ?? DEFAULT_ABANDONED_AFTER_MS;
+  const recoverySweepIntervalMs =
+    options.recoverySweepIntervalMs ?? DEFAULT_RECOVERY_SWEEP_INTERVAL_MS;
+  const heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
+  const { logger, submission } = options;
+
+  if (abandonedAfterMs < heartbeatIntervalMs * MIN_HEARTBEATS_PER_WINDOW) {
+    throw new Error(
+      `applybot worker misconfigured: abandonedAfterMs (${abandonedAfterMs}) must be at least ${MIN_HEARTBEATS_PER_WINDOW}x heartbeatIntervalMs (${heartbeatIntervalMs}), or this worker would declare its own live jobs abandoned and requeue them while it is still running them`,
+    );
+  }
 
   const inFlight = new Set<Promise<void>>();
+  /** Leases of the jobs this worker currently owns, by job id. */
+  const heldLeases = new Map<string, string>();
   let stopping = false;
   let loopPromise: Promise<void> | null = null;
   let wake: (() => void) | null = null;
   let browserPromise: Promise<Browser> | null = null;
-  let lastStaleSweep = 0;
+  let lastRecoverySweep = 0;
+  let heartbeatTimer: NodeJS.Timeout | null = null;
 
   // One Chromium process shared by all jobs; each job gets its own context.
   // Relaunched if it crashed (disconnected) since the last job.
@@ -106,9 +204,78 @@ export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWo
     });
   }
 
+  /**
+   * Keeps every job this worker owns marked alive, in one statement. The
+   * recovery sweep reads nothing else to decide a worker died, so this is
+   * the only thing standing between a slow job and being requeued under
+   * its own feet -- and the only thing that makes a SIGKILL detectable in
+   * seconds rather than minutes, since a killed process simply stops
+   * sending these.
+   */
+  async function beat(): Promise<void> {
+    const leases = [...heldLeases.values()];
+    if (leases.length === 0) {
+      return;
+    }
+    try {
+      const alive = await heartbeatApplyJobs(leases);
+      if (alive < leases.length) {
+        // Not fatal here: each job's own next write presents its lease and
+        // fails, which is where it is handled. Worth saying loudly though,
+        // because it means this worker looked dead.
+        logger.error(
+          { held: leases.length, stillOwned: alive },
+          "applybot heartbeat: a job this worker was running is no longer its own",
+        );
+      }
+    } catch (err) {
+      logger.error({ err }, "applybot heartbeat failed");
+    }
+  }
+
+  /**
+   * The pre-submit / at-submit split, in the one order that survives
+   * SIGKILL.
+   *
+   * Every step checks the lease, so a worker the sweep already gave up on
+   * stops here instead of submitting an application the new owner is also
+   * about to submit. And beginApplyJobSubmit is AWAITED -- committed --
+   * before submission.submit runs, so there is no instant where the form is
+   * on its way to an employer while the row still reads pre-submit. Reverse
+   * those two and this whole ticket is undone.
+   */
+  async function fillAndSubmit(
+    page: Page,
+    job: ClaimedApplyJob,
+    step: ApplyBotSubmission,
+  ): Promise<void> {
+    if (!(await markApplyJobFilling(job.id, job.leaseId))) {
+      throw new ApplyJobLeaseLostError(job.id, "filling the form");
+    }
+    await step.prepare(page, job);
+
+    if (!(await beginApplyJobSubmit(job.id, job.leaseId))) {
+      throw new ApplyJobLeaseLostError(job.id, "about to submit");
+    }
+    // ---- THE SUBMIT BOUNDARY. The row now says 'submitting' on disk. ----
+    await step.submit(page, job);
+    if (!(await markApplyJobSubmitted(job.id, job.leaseId))) {
+      // The submit DID happen. Nothing to do but let the sweep's
+      // 'submitting' branch surface it to the user; this worker has no
+      // right to write to the row any more.
+      throw new ApplyJobLeaseLostError(job.id, "recording a completed submission");
+    }
+  }
+
   async function execute(job: ClaimedApplyJob): Promise<void> {
     const started = Date.now();
-    const logContext = { jobId: job.id, userId: job.userId, applicationId: job.applicationId };
+    const logContext = {
+      jobId: job.id,
+      userId: job.userId,
+      applicationId: job.applicationId,
+      attempt: job.attempt,
+    };
+    heldLeases.set(job.id, job.leaseId);
     try {
       if (job.jobUrl === null) {
         throw new Error("application has no job URL");
@@ -126,35 +293,43 @@ export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWo
           navigationTimeoutMs: options.navigationTimeoutMs,
           beforeClose: options.beforeClose,
           egress: options.egress,
+          onPageReady:
+            submission === undefined ? undefined : (page) => fillAndSubmit(page, job, submission),
         },
       );
-      const recorded = await markApplyJobSucceeded(job.id, result);
+      const recorded = await markApplyJobSucceeded(job.id, job.leaseId, result);
       logger.info(
         { ...logContext, ...result, durationMs: Date.now() - started, recorded },
         "applybot job succeeded",
       );
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      let outcome: string;
       try {
-        await markApplyJobFailed(job.id, message);
+        outcome = await recordApplyJobError(job.id, job.leaseId, message);
       } catch (markErr) {
+        outcome = "unrecorded";
         logger.error({ ...logContext, err: markErr }, "applybot could not record job failure");
       }
       logger.error(
-        { ...logContext, error: message, durationMs: Date.now() - started },
-        "applybot job failed",
+        { ...logContext, error: message, outcome, durationMs: Date.now() - started },
+        outcome === "needs_human"
+          ? "applybot job stopped at or after the submit boundary; needs the user"
+          : "applybot job failed",
       );
+    } finally {
+      heldLeases.delete(job.id);
     }
   }
 
-  async function sweepStaleIfDue(): Promise<void> {
-    if (Date.now() - lastStaleSweep < STALE_SWEEP_INTERVAL_MS) {
+  async function sweepAbandonedIfDue(): Promise<void> {
+    if (Date.now() - lastRecoverySweep < recoverySweepIntervalMs) {
       return;
     }
-    lastStaleSweep = Date.now();
-    const reaped = await failStaleRunningApplyJobs(staleAfterMs);
-    if (reaped > 0) {
-      logger.info({ reaped, staleAfterMs }, "applybot failed stale running jobs");
+    lastRecoverySweep = Date.now();
+    const recovered = await recoverAbandonedApplyJobs(abandonedAfterMs);
+    if (recovered.requeued + recovered.needsHuman + recovered.failed > 0) {
+      logger.info({ ...recovered, abandonedAfterMs }, "applybot recovered abandoned jobs");
     }
   }
 
@@ -166,7 +341,7 @@ export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWo
       }
       let job: ClaimedApplyJob | null;
       try {
-        await sweepStaleIfDue();
+        await sweepAbandonedIfDue();
         job = await claimNextApplyJob();
       } catch (err) {
         logger.error({ err }, "applybot could not poll the job queue");
@@ -191,13 +366,24 @@ export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWo
       }
       stopping = false;
       loopPromise = loop();
+      heartbeatTimer = setInterval(() => void beat(), heartbeatIntervalMs);
+      // Never the reason the process stays alive.
+      heartbeatTimer.unref?.();
     },
     async stop() {
       stopping = true;
       wake?.();
       await loopPromise;
       loopPromise = null;
+      // In-flight jobs finish first and keep heartbeating while they do --
+      // stopping the heartbeat here would let ANOTHER worker's recovery
+      // sweep declare a job abandoned that this one is still running, and
+      // requeue it under a live browser.
       await Promise.all(inFlight);
+      if (heartbeatTimer !== null) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
       if (browserPromise !== null) {
         const browser = await browserPromise.catch(() => null);
         browserPromise = null;
