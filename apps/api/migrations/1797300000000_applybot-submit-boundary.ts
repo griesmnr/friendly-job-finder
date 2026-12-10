@@ -14,31 +14,47 @@ export const shorthands: ColumnDefinitions | undefined = undefined;
  * "ask the human" always beats "guess".
  *
  * WHY A REAL COLUMN AND NOT `result`'s jsonb (the ticket asks for the
- * argument):
+ * argument). The decision rests on reasons 1 and 2 below; reason 3 is
+ * weaker than this comment first claimed, and is kept, corrected, because
+ * the correction is part of the record:
  *
- *  1. The claim predicate has to read it. Jobs are claimed with
- *     `SELECT ... FOR UPDATE SKIP LOCKED` (src/applybot/jobs.ts) and the
- *     ticket requires a past-boundary job to be unselectable by THAT query,
- *     not merely rejected afterwards by application code. A jsonb path can
- *     appear in a predicate, but `result->>'phase' <> 'submitting'`
- *     evaluates to NULL -- not true -- on every row whose `result` is NULL,
- *     which is every row that has not finished. That three-valued-logic
- *     trap is exactly the kind of bug that would silently make the boundary
- *     a no-op while every test still passed. A NOT NULL text column with a
- *     CHECK has no such state.
+ *  1. `result` has the opposite lifecycle, and is actively in the way. It
+ *     is the OUTCOME (final URL, title, HTTP status): written once, only on
+ *     success, and -- see claimNextApplyJob -- reset to NULL on every
+ *     claim, because a retry's outcome is not the previous attempt's.
+ *     Progress is the opposite: written repeatedly WHILE the job runs, and
+ *     it has to survive on rows that never produce a result at all --
+ *     crashed ones, which are the only rows this ticket cares about. A
+ *     phase kept in `result` would be erased by the claim that starts the
+ *     attempt it describes.
  *
- *  2. `result` has the opposite lifecycle. It is the OUTCOME (final URL,
- *     title, HTTP status), written once, only on success. Progress has to
- *     be written repeatedly WHILE the job runs and has to survive on rows
- *     that never produce a result at all -- crashed ones, which are the
- *     only rows this ticket cares about. Sharing one column would make
- *     every phase write a read-modify-write of outcome data.
- *
- *  3. The invariant has to be a constraint, not a convention. The
+ *  2. The invariant has to be a constraint, not a convention. The
  *     load-bearing one below -- `status = 'queued'` implies a pre-submit
  *     phase -- makes "a claimable job that already started submitting"
- *     unrepresentable. A CHECK over a jsonb path is legal and unreadable;
- *     over a text column it is one line a reviewer can check by eye.
+ *     unrepresentable, which is what lets the claim predicate be a filter
+ *     rather than the only line of defence. A CHECK over a jsonb path is
+ *     legal and unreadable; over a text column it is one line a reviewer
+ *     can check by eye, and five different attempts to write that row by
+ *     hand all came back 23514.
+ *
+ *  3. The claim predicate has to read it, and a jsonb path drags
+ *     three-valued logic into the one predicate in this system that must
+ *     not be gotten wrong. `result->>'phase' <> 'submitting'` is NULL --
+ *     not true -- on every row whose `result` is NULL, which is every row
+ *     that has not finished.
+ *
+ *     What that costs, precisely: a NULL predicate makes WHERE DROP the
+ *     row, so the mis-spelling does not open the boundary, it CLOSES the
+ *     queue -- no job is ever claimed again. That is a loud failure, not a
+ *     silent one. (An earlier version of this paragraph said the opposite,
+ *     "silently make the boundary a no-op while every test still passed";
+ *     c71be74's review checked it against a real Postgres and the fact was
+ *     right while the direction was backwards. Corrected in place rather
+ *     than deleted, so the argument on file is the one that survived
+ *     checking.) The real cost is that the CORRECT spelling is then a
+ *     coalesce, or an IS DISTINCT FROM, that every future reader of the
+ *     most safety-critical clause in this system has to re-derive. A NOT
+ *     NULL text column has no NULL case to reason about at all.
  *
  *  4. It costs one additive migration on a table with a handful of rows.
  *

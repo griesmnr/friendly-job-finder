@@ -525,8 +525,16 @@ export async function recoverAbandonedApplyJobs(
               CASE
                 WHEN phase = ANY ($2::text[]) AND attempts < $3 THEN 'requeue'
                 WHEN phase = ANY ($2::text[]) THEN 'give-up'
-                WHEN phase = 'submitting' THEN 'unknown-submit'
-                ELSE 'submitted-not-recorded'
+                -- 'submitted' named explicitly and 'unknown-submit' as
+                -- the fallback, not the other way round: a phase added
+                -- later and forgotten here must fall into "I do not know
+                -- whether this submitted", never into the message that
+                -- tells the user it definitely did. Unreachable today (the
+                -- phase CHECK admits no other value), but failing closed in
+                -- the MESSAGE matters as much as in the behaviour, since
+                -- the message is what the user acts on.
+                WHEN phase = 'submitted' THEN 'submitted-not-recorded'
+                ELSE 'unknown-submit'
               END AS action
        FROM applybot_jobs
        WHERE status = 'running'

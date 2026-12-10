@@ -34,7 +34,8 @@ import {
 // header). What this file owns is the ORDERING -- the submit boundary is
 // committed before anything irreversible happens -- and the two periodic
 // duties that make the row's story readable afterwards: a heartbeat while a
-// job is in flight, and a recovery sweep for jobs whose owner went silent.
+// job is in flight, and a recovery sweep for jobs whose owner went silent
+// -- both on a timer, so neither is starved by a worker that is busy.
 // --------------------------------------------------------------------------
 
 export interface WorkerLogger {
@@ -102,6 +103,16 @@ export interface ApplyBotWorkerOptions {
    * spends ten minutes on a form keeps its claim as long as its process is
    * alive. Must be comfortably more than heartbeatIntervalMs (checked
    * below), or a worker would reap its own live jobs.
+   *
+   * DEPLOYMENT NOTE (surfaced by c71be74's review): the sweep applies the
+   * SWEEPING worker's value, not the owner's. Workers in one deployment
+   * must therefore share these settings -- a worker configured with a
+   * short window will declare a slower-beating worker's LIVE jobs
+   * abandoned and requeue them, and the guard below only protects a worker
+   * from itself. The owner's lease still stops it from crossing the submit
+   * boundary afterwards, so the worst case is two browsers filling one
+   * form, not two submissions; it is still not something to configure by
+   * accident.
    */
   abandonedAfterMs?: number;
   /** How often to look for abandoned jobs. Default 30s. */
@@ -164,7 +175,15 @@ export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWo
   let wake: (() => void) | null = null;
   let browserPromise: Promise<Browser> | null = null;
   let lastRecoverySweep = 0;
-  let heartbeatTimer: NodeJS.Timeout | null = null;
+  let sweeping = false;
+  /**
+   * Drives BOTH periodic duties -- the heartbeat every tick, the recovery
+   * sweep when it is due. One timer rather than two because they are the
+   * same kind of thing (work that must happen whether or not this worker
+   * is busy) and because the heartbeat interval is necessarily the shorter
+   * of the two.
+   */
+  let upkeepTimer: NodeJS.Timeout | null = null;
 
   // One Chromium process shared by all jobs; each job gets its own context.
   // Relaunched if it crashed (disconnected) since the last job.
@@ -322,14 +341,39 @@ export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWo
     }
   }
 
+  /**
+   * Recovers jobs whose owner went silent. Driven by the timer below, NOT
+   * by the claim loop, and that is the whole point: the loop parks on
+   * `Promise.race(inFlight)` while this worker is at capacity, so a worker
+   * holding `concurrency` wedged jobs would never sweep at all. It is
+   * exactly then that a sweep is needed -- a one-worker deployment (which
+   * is what friends-scale on Railway is) with both slots hung would
+   * otherwise never surface them, and surfacing them is user-visible: a
+   * crash at the boundary only becomes "it crashed while submitting and I
+   * do not know if it went through" when a sweep runs.
+   *
+   * Found by c71be74's review, which mutated the heartbeat away and
+   * watched the test pass anyway -- because the sweep that should have
+   * caught it was starved by the very job it was meant to recover.
+   *
+   * Never throws: it runs on a timer, so an escaping rejection would be
+   * unhandled rather than caught by the loop's own handler.
+   */
   async function sweepAbandonedIfDue(): Promise<void> {
-    if (Date.now() - lastRecoverySweep < recoverySweepIntervalMs) {
+    if (sweeping || Date.now() - lastRecoverySweep < recoverySweepIntervalMs) {
       return;
     }
+    sweeping = true;
     lastRecoverySweep = Date.now();
-    const recovered = await recoverAbandonedApplyJobs(abandonedAfterMs);
-    if (recovered.requeued + recovered.needsHuman + recovered.failed > 0) {
-      logger.info({ ...recovered, abandonedAfterMs }, "applybot recovered abandoned jobs");
+    try {
+      const recovered = await recoverAbandonedApplyJobs(abandonedAfterMs);
+      if (recovered.requeued + recovered.needsHuman + recovered.failed > 0) {
+        logger.info({ ...recovered, abandonedAfterMs }, "applybot recovered abandoned jobs");
+      }
+    } catch (err) {
+      logger.error({ err }, "applybot could not sweep for abandoned jobs");
+    } finally {
+      sweeping = false;
     }
   }
 
@@ -341,7 +385,6 @@ export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWo
       }
       let job: ClaimedApplyJob | null;
       try {
-        await sweepAbandonedIfDue();
         job = await claimNextApplyJob();
       } catch (err) {
         logger.error({ err }, "applybot could not poll the job queue");
@@ -366,9 +409,12 @@ export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWo
       }
       stopping = false;
       loopPromise = loop();
-      heartbeatTimer = setInterval(() => void beat(), heartbeatIntervalMs);
+      upkeepTimer = setInterval(() => {
+        void beat();
+        void sweepAbandonedIfDue();
+      }, heartbeatIntervalMs);
       // Never the reason the process stays alive.
-      heartbeatTimer.unref?.();
+      upkeepTimer.unref?.();
     },
     async stop() {
       stopping = true;
@@ -380,9 +426,9 @@ export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWo
       // sweep declare a job abandoned that this one is still running, and
       // requeue it under a live browser.
       await Promise.all(inFlight);
-      if (heartbeatTimer !== null) {
-        clearInterval(heartbeatTimer);
-        heartbeatTimer = null;
+      if (upkeepTimer !== null) {
+        clearInterval(upkeepTimer);
+        upkeepTimer = null;
       }
       if (browserPromise !== null) {
         const browser = await browserPromise.catch(() => null);
