@@ -118,6 +118,22 @@ export const shorthands: ColumnDefinitions | undefined = undefined;
  * score across checked resumes" (epic decision 3), which is also keyed by
  * application_id.
  *
+ * NO PARTIAL INDEX on `resumes (user_id) WHERE selected_for_scoring`.
+ * Ticket 2b94cb8's comment required this be evaluated and written down
+ * either way rather than left unconsidered; the answer is no, and the case
+ * is stronger here than it was when ticket 63b9edb's review first deferred
+ * the question. Three reasons. The dashboard join
+ * (`r.user_id = a.user_id AND r.selected_for_scoring`) touches ONE user's
+ * resumes once per request -- at most a handful of rows, already reachable
+ * through the existing `resumes_user_id_index` with a cheap filter on top.
+ * The ORDER BY subquery reaches `resumes` BY PRIMARY KEY
+ * (`r.id = s.resume_id`), where an index on the flag cannot help at all.
+ * And child D's "which resumes are selected?" runs once per SEARCH RUN,
+ * not once per job, so the fan-out does not change the arithmetic. Revisit
+ * only if a single user ever accumulates hundreds of resumes -- the cap on
+ * SELECTED resumes is 3 (epic decision 1), but storage is unlimited, so
+ * that is the shape to watch for.
+ *
  * ONE extra index, on resume_id alone: Postgres does NOT automatically
  * index the referencing side of a foreign key, and `resume_id` is not the
  * PK's leading column, so without it every `DELETE FROM resumes` (and
