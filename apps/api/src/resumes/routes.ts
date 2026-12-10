@@ -15,6 +15,7 @@ import {
   userHasResume,
 } from "../db/queries.js";
 import type { Resume } from "../db/types.js";
+import type { ResumeAnalysisScheduler } from "./analysis.js";
 import {
   MAX_RESUME_SIZE_BYTES,
   MAX_SELECTED_RESUMES_FOR_SCORING,
@@ -135,7 +136,28 @@ function requireBodyObject(
   return { ok: true, value: raw as Record<string, unknown> };
 }
 
-export function registerResumeRoutes(app: FastifyInstance): void {
+export interface ResumeRouteOptions {
+  /**
+   * Starts background title/summary analysis for a resume this module has
+   * just created (ticket fcd575c). Only the `schedule` half is needed
+   * here -- `isAnalyzing` belongs to GET /preferences/suggested-titles --
+   * so this is the same narrow `Pick<...>` shape
+   * PreferencesRouteOptions.resumeAnalysis uses, for the same reason: the
+   * declared dependency is exactly what the module calls, and nothing
+   * else.
+   *
+   * REQUIRED, not optional-with-a-no-op-default. src/app.ts builds
+   * exactly one scheduler and hands that same instance to all three
+   * registrations that need it (registerAuthRoutes,
+   * registerPreferencesRoutes, and this one); making this optional would
+   * let a future registration silently forget it and reintroduce this
+   * ticket's bug -- an uploaded resume that is never analyzed, with no
+   * error and no failing test anywhere.
+   */
+  resumeAnalysis: Pick<ResumeAnalysisScheduler, "schedule">;
+}
+
+export function registerResumeRoutes(app: FastifyInstance, options: ResumeRouteOptions): void {
   /**
    * Accepts one resume file as multipart/form-data and stores it, unlinked
    * to any user. @fastify/multipart (registered in app.ts, with
@@ -370,19 +392,42 @@ export function registerResumeRoutes(app: FastifyInstance): void {
    * createResumeForUser's own comment on why decision 9's "first resume is
    * selected by default" is a link-time rule that cannot apply here.
    *
-   * DELIBERATELY NO RESUME ANALYSIS / TITLE SUGGESTIONS, flagged rather
-   * than quietly omitted. Epic 2876bb5 decision 5 says a second resume
-   * should run the suggestion pass and offer any NEW titles as
-   * suggestions. The existing pipeline does NOT key off a resumes INSERT:
-   * the only caller of ResumeAnalysisScheduler.schedule() is the Google
-   * OAuth callback (src/auth/routes.ts), fired on the id
-   * linkPendingResumeToUser returns, and the scheduler is not even in
-   * scope in this module (app.ts hands it to registerAuthRoutes alone).
-   * So a resume added here is stored, listed and scorable, but
-   * un-analyzed -- decision 5 needs its own ticket (wiring the scheduler
-   * into this route and deciding what "offer NEW titles" means against
-   * f1e686b's "cleared stays cleared"), not a silent expansion of this
-   * one.
+   * RESUME ANALYSIS IS SCHEDULED HERE (ticket fcd575c, epic 2876bb5
+   * decision 5). This route previously, deliberately, did not: the
+   * pipeline keyed off nothing but the Google OAuth callback's
+   * linkPendingResumeToUser, so every resume added through this route was
+   * stored, listed and scorable but never parsed -- suggested_titles and
+   * parsed_summary stayed null forever, and no new title chip ever
+   * appeared for a second resume. That gap is what fcd575c fixes, and
+   * `options.resumeAnalysis` is the whole mechanism: the SAME scheduler
+   * instance src/app.ts hands the OAuth callback, not a second one, so
+   * its in-flight map (which also backs GET
+   * /preferences/suggested-titles' `pending` flag, and which app.close()
+   * drains) covers resumes from both paths.
+   *
+   * AFTER the row exists and AFTER the last thing that can reject, and
+   * fire-and-forget. `schedule()` is synchronous, returns immediately,
+   * and never throws or rejects -- every analysis failure (no API key,
+   * not a PDF, unreadable document, API outage, timeout, malformed
+   * reply) is logged inside it and leaves both columns null; see
+   * src/resumes/analysis.ts. So a downstream Anthropic failure cannot
+   * turn a successful upload into a 500, and the response below does not
+   * wait for one Claude call over a PDF. The resume is stored, listed and
+   * selectable either way; an un-analyzed resume simply contributes no
+   * title suggestions, which is exactly what every resume uploaded through
+   * this route did before this ticket.
+   *
+   * COST: one Anthropic call per successful authenticated upload, the
+   * same per-resume price the sign-in path already pays. Safe HERE and
+   * not on the sibling pre-auth route for the reason that route's own
+   * analysis comment gives (src/resumes/analysis.ts's WHEN section):
+   * POST /onboarding/resume is unauthenticated, so analyzing there would
+   * let anyone spend money in a loop with no account. This route is
+   * behind requireSession, so an abuser needs a completed Google sign-in
+   * first, and the per-resume dedupe guards in
+   * createResumeAnalysisScheduler (an in-flight map keyed by resume id,
+   * plus findUnanalyzedLinkedResumeFile's "both columns still null"
+   * filter) mean one resume is never paid for twice.
    *
    * THE MULTIPART STREAM IS FULLY DRAINED BEFORE ANY VALIDATION CAN
    * REJECT. The `for await` loop below runs to completion first and every
@@ -466,6 +511,11 @@ export function registerResumeRoutes(app: FastifyInstance): void {
         fileBytes,
         name: nameResult.value,
       });
+
+      // Fire-and-forget, deliberately not awaited and deliberately not
+      // wrapped in a try/catch: see this route's doc comment, and
+      // ResumeAnalysisScheduler.schedule()'s own contract.
+      options.resumeAnalysis.schedule(resume.id);
 
       // 200, not 201: no route in this app answers 201, including the
       // sibling POST /onboarding/resume that also creates a resumes row,

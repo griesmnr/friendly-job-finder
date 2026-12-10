@@ -8,11 +8,11 @@ import {
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { requireSession } from "../auth/session.js";
 import {
-  findLatestResumeAnalysisForUser,
+  findResumeTitleSuggestionsForUser,
   findSearchPreferences,
   upsertSearchPreferences,
 } from "../db/queries.js";
-import type { ResumeAnalysisScheduler } from "../resumes/analysis.js";
+import { MAX_SUGGESTED_TITLES, type ResumeAnalysisScheduler } from "../resumes/analysis.js";
 import { nearbyCityExpansionWarnings } from "../search/nearbyCities.js";
 import { CONTROL_CHARACTER_PATTERN, MAX_ENTRY_LENGTH } from "../validation/constants.js";
 
@@ -59,6 +59,42 @@ const DEFAULT_PREFERENCES: Omit<SearchPreferencesResponse, "configured"> = {
  * instead of a special case per field.
  */
 const MAX_ENTRIES_PER_LIST = 50;
+
+/**
+ * How many title suggestions GET /preferences/suggested-titles will offer
+ * at once, now that it answers with the UNION across every analyzed
+ * resume rather than one resume's stored list (ticket fcd575c, epic
+ * 2876bb5 decision 5 -- see findResumeTitleSuggestionsForUser in
+ * src/db/queries.ts for the union's own reasoning and ordering).
+ *
+ * A CAP IS REQUIRED HERE, not a nicety. src/resumes/analysis.ts's
+ * sanitizeTitles/mergeTitleSuggestions already cap each RESUME's stored
+ * list at MAX_SUGGESTED_TITLES (8) on the way in, but nothing caps how
+ * many resumes one user may upload -- so
+ * the union itself is unbounded, and an unbounded answer is one the
+ * client cannot even save: apps/web pre-fills these straight into the
+ * title chips, and PUT /preferences rejects a titleInclude of more than
+ * MAX_ENTRIES_PER_LIST (50) entries. Seven resumes with no titles in
+ * common would hand the user a chip field that 400s on save.
+ *
+ * TWICE MAX_SUGGESTED_TITLES, deliberately expressed as that product so
+ * it tracks:
+ *  - LARGER than one resume's worth, because a cap of exactly
+ *    MAX_SUGGESTED_TITLES would be reached by a single resume whose
+ *    analysis returned a full slate, and then a second resume's
+ *    genuinely new title could never be offered at all -- which is the
+ *    specific thing decision 5 asks for. Two full resumes' worth fit
+ *    with nothing dropped, which is the scenario this ticket exists for.
+ *  - FAR BELOW MAX_ENTRIES_PER_LIST, so a fully pre-filled field is
+ *    always saveable and still leaves the user plenty of room to add
+ *    their own titles alongside ours.
+ *
+ * When the cap DOES bind (three or more resumes with little overlap),
+ * findResumeTitleSuggestionsForUser's oldest-resume-first order decides
+ * who loses: the titles already on the user's screen are kept and the
+ * newest resume's surplus is dropped, rather than the reverse.
+ */
+const MAX_UNION_SUGGESTED_TITLES = MAX_SUGGESTED_TITLES * 2;
 
 /**
  * Generous upper bound on `minAnnualSalaryUsd`. Reused as-is from
@@ -397,24 +433,41 @@ export function registerPreferencesRoutes(
   });
 
   /**
-   * Title suggestions inferred from the signed-in user's most recent
-   * resume (ticket c025609; produced by src/resumes/analysis.ts once the
-   * resume is linked at sign-in). A separate route rather than a new field
-   * on GET /preferences so that the preferences page can render the moment
-   * GET /preferences answers and fill the title chips in afterwards --
-   * this must never become something the whole page waits on.
+   * Title suggestions inferred from the signed-in user's resumes (ticket
+   * c025609; produced by src/resumes/analysis.ts, which now runs both at
+   * sign-in and on an authenticated POST /resumes -- ticket fcd575c). A
+   * separate route rather than a new field on GET /preferences so that the
+   * preferences page can render the moment GET /preferences answers and
+   * fill the title chips in afterwards -- this must never become
+   * something the whole page waits on.
    *
    * Answers immediately with whatever is already stored. It never starts,
    * retries or waits for analysis.
    *
-   * `pending` is true exactly when the latest resume has no stored result
-   * yet AND its analysis is running in this process right now
-   * (ResumeAnalysisScheduler.isAnalyzing). That is the case for a
-   * first-time user: the callback starts analysis and redirects straight
-   * here, well before one Claude call over a PDF can finish -- so without
-   * `pending` the page could not tell "not yet" from "nothing to
-   * suggest", and would show blank chips (review finding). The page
-   * re-asks, for a bounded time, while this is true.
+   * THE UNION ACROSS EVERY ANALYZED RESUME, capped at
+   * MAX_UNION_SUGGESTED_TITLES -- not one resume's list (ticket fcd575c,
+   * epic 2876bb5 decision 5). Until that ticket this read exactly the
+   * NEWEST resume, which, once resumes could accumulate, meant adding an
+   * un-analyzed second resume BLANKED the chips a user's analyzed first
+   * resume had already produced. See findResumeTitleSuggestionsForUser in
+   * src/db/queries.ts for the full reasoning, the ordering, and why a
+   * union rather than "the latest analyzed resume".
+   *
+   * `pending` is true exactly when some resume of this user's has no
+   * stored result yet AND that resume's analysis is running in this
+   * process right now (ResumeAnalysisScheduler.isAnalyzing). That is the
+   * case for a first-time user: the callback starts analysis and
+   * redirects straight here, well before one Claude call over a PDF can
+   * finish -- so without `pending` the page could not tell "not yet" from
+   * "nothing to suggest", and would show blank chips (review finding).
+   * The page re-asks, for a bounded time, while this is true. With more
+   * than one resume it means "at least one analysis is still running",
+   * and it can now be true ALONGSIDE a non-empty suggestedTitles: an
+   * older resume's titles are already here while a newly added resume's
+   * analysis is still in flight. apps/web only keeps re-asking while the
+   * titles are still EMPTY (see PreferencesPage.tsx's loadSuggestions),
+   * so that combination is a stable, finished answer for it, not a reason
+   * to poll.
    *
    * Deliberately the in-process tracker and not a time-based guess ("null
    * and linked within the last N seconds"): with one API process it is
@@ -432,23 +485,34 @@ export function registerPreferencesRoutes(
    * at all once GET /preferences' `configured` is true, rather than this
    * route also having to look up search_preferences and short-circuit
    * itself. This route stays what it already was: an honest, stateless
-   * answer to "what does the latest resume analysis say", independent of
+   * answer to "what do this user's resume analyses say", independent of
    * whether search preferences were ever saved. One consumer (the
    * preferences page) already has the `configured` signal and controls
    * whether it asks; duplicating that check here would just be a second
    * place for the same decision to go stale.
+   *
+   * AND THAT IS ALSO WHY THE UNION CANNOT RESURRECT A CLEARED TITLE, a
+   * question ticket fcd575c had to settle before widening this answer.
+   * f1e686b stores NOTHING per title: there is no "titles this user
+   * dismissed" list anywhere in the schema, per-user or per-resume. Its
+   * rule is the coarse one above -- a saved search_preferences row exists
+   * at all, so suggestions are never offered again, whatever they are.
+   * Suggestions therefore only ever reach a user with no saved row, for
+   * whom "a title they have cleared" does not yet exist as stored state.
+   * A union across resumes widens WHICH titles a never-configured user is
+   * offered; it cannot re-offer a cleared one, because the moment a
+   * clear is saved this route stops being asked at all.
    */
   app.get("/preferences/suggested-titles", { preHandler: requireSession }, async (request) => {
     const user = request.authUser as NonNullable<typeof request.authUser>;
 
-    const latest = await findLatestResumeAnalysisForUser(user.id);
-    const response: SuggestedTitlesResponse =
-      latest === null
-        ? { suggestedTitles: [], pending: false }
-        : {
-            suggestedTitles: latest.suggestedTitles,
-            pending: !latest.analyzed && options.resumeAnalysis.isAnalyzing(latest.resumeId),
-          };
+    const { suggestedTitles, unanalyzedResumeIds } = await findResumeTitleSuggestionsForUser(
+      user.id,
+    );
+    const response: SuggestedTitlesResponse = {
+      suggestedTitles: suggestedTitles.slice(0, MAX_UNION_SUGGESTED_TITLES),
+      pending: unanalyzedResumeIds.some((resumeId) => options.resumeAnalysis.isAnalyzing(resumeId)),
+    };
     return response;
   });
 

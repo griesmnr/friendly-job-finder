@@ -272,9 +272,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   // Registering routes inside their own register() is what sequences
   // "plugins above boot" before "these routes get defined".
   // Resume analysis (ticket c025609) is started from the OAuth callback,
-  // when a resume is linked to a signed-in user -- never from the
-  // anonymous upload route. Created on the root instance so its onClose
-  // hook (which drains in-flight analyses) runs on app.close().
+  // when a resume is linked to a signed-in user, and from POST /resumes,
+  // when a signed-in user uploads another one (ticket fcd575c) -- never
+  // from the anonymous pre-auth upload route. Created on the root
+  // instance so its onClose hook (which drains in-flight analyses) runs
+  // on app.close().
   const resumeAnalysis = createResumeAnalysisScheduler(
     app,
     options.resumeAnalyzer ?? disabledResumeAnalyzer,
@@ -298,7 +300,13 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   // AFTER this call -- that's fine, since requireResume is a plain
   // imported function, not something this registration has to run first
   // to make available.
-  registerResumeRoutes(app);
+  // `resumeAnalysis` goes to a THIRD registration as of ticket fcd575c:
+  // POST /resumes (the authenticated upload, ticket 0c56e1f) schedules
+  // analysis for the resume it creates, the same way the OAuth callback
+  // does for the one it links. The SAME instance, not a second one -- the
+  // in-flight map that backs GET /preferences/suggested-titles' `pending`
+  // flag and app.close()'s drain has to cover resumes from both paths.
+  registerResumeRoutes(app, { resumeAnalysis });
   // Live search (ticket 395fabc, epic c8d2314). Created on the root
   // instance, same reasoning as resumeAnalysis above: its onClose hook
   // (draining any in-flight search) must run on app.close(). Same lack of

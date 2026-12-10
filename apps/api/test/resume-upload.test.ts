@@ -1,5 +1,5 @@
 import net from "node:net";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildApp } from "../src/app.js";
 import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
 import { generateToken, hashToken } from "../src/auth/tokens.js";
@@ -10,8 +10,14 @@ import {
   createUser,
   findPendingResumeByCorrelationTokenHash,
   linkResumeToUser,
+  saveResumeAnalysis,
   setSelectedResumesForScoring,
 } from "../src/db/queries.js";
+import type {
+  ResumeAnalysisInput,
+  ResumeAnalysisOutcome,
+  ResumeAnalyzer,
+} from "../src/resumes/analysis.js";
 import { MAX_RESUME_SIZE_BYTES, MAX_SELECTED_RESUMES_FOR_SCORING } from "../src/resumes/config.js";
 import { MAX_RESUME_NAME_LENGTH } from "../src/resumes/name.js";
 import { truncateTestTables } from "./helpers/test-db-guard.js";
@@ -958,5 +964,344 @@ describe("POST /resumes -- the multipart stream is drained on every rejection pa
     expect(outcome.first.statusCode).toBe(415);
     expect(outcome.second.statusCode).toBe(200);
     expect(await allResumeRows()).toHaveLength(0);
+  });
+});
+
+// --------------------------------------------------------------------------
+// RESUME ANALYSIS IS SCHEDULED FROM THIS ROUTE -- ticket fcd575c, epic
+// 2876bb5 decision 5.
+//
+// Before that ticket this route deliberately did not analyze, and said so
+// in a comment: ResumeAnalysisScheduler.schedule() had exactly ONE caller,
+// the Google OAuth callback (src/auth/routes.ts), fired on the id
+// linkPendingResumeToUser returns. Nothing keyed off a resumes INSERT, and
+// the scheduler was not even in scope in src/resumes/routes.ts. So the
+// first resume (uploaded pre-auth, linked at sign-in) was analyzed and
+// every resume added afterwards through this route was stored, listed and
+// selectable but never parsed -- suggested_titles and parsed_summary stayed
+// null forever, and the "new title chips from a second resume" Nicole asked
+// for never appeared.
+//
+// NO TEST HERE MAY MAKE A LIVE ANTHROPIC CALL. Every one injects its own
+// ResumeAnalyzer; test/setup/no-live-anthropic.ts is the backstop that
+// makes a real request throw rather than quietly spend money.
+// --------------------------------------------------------------------------
+
+/** Records every analysis it is handed and answers with `titles`. */
+function recordingAnalyzer(titles: string[]): {
+  analyzer: ResumeAnalyzer;
+  inputs: ResumeAnalysisInput[];
+} {
+  const inputs: ResumeAnalysisInput[] = [];
+  return {
+    inputs,
+    analyzer: {
+      async analyze(input) {
+        inputs.push(input);
+        return { status: "analyzed", analysis: { suggestedTitles: titles, summary: "summary" } };
+      },
+    },
+  };
+}
+
+/** The analysis columns of one resume row, read directly. */
+async function analysisColumnsOf(
+  resumeId: string,
+): Promise<{ suggested_titles: unknown; parsed_summary: string | null }> {
+  const result = await pool.query<{ suggested_titles: unknown; parsed_summary: string | null }>(
+    "SELECT suggested_titles, parsed_summary FROM resumes WHERE id = $1",
+    [resumeId],
+  );
+  expect(result.rows).toHaveLength(1);
+  return result.rows[0];
+}
+
+describe("POST /resumes -- resume analysis (ticket fcd575c)", () => {
+  it("schedules analysis for the resume it just created -- that resume's OWN id, with its own bytes", async () => {
+    const lines: string[] = [];
+    const { analyzer, inputs } = recordingAnalyzer(["Platform Engineer"]);
+    const app = buildApp({
+      logDestination: { write: (line) => lines.push(line) },
+      resumeAnalyzer: analyzer,
+    });
+    const user = await createUser("analyze-me@example.com");
+    const session = await signInAs(user.id);
+    // An OLDER resume this user already has, which must not be re-analyzed
+    // by this upload (it has no stored result, so it is a real candidate
+    // for a wrongly-scheduled pass).
+    const existingId = await createLinkedResume(user.id, "Resume 1");
+
+    const uploaded = "%PDF-1.4 the second resume's very own bytes";
+    const response = await postResume(app, {
+      sessionToken: session,
+      body: resumeUploadBody({ name: "Resume 2", content: uploaded }),
+    });
+    expect(response.statusCode).toBe(200);
+    const createdId = (response.json() as { id: string }).id;
+
+    // app.close() drains whatever the scheduler has in flight, which is
+    // this suite's deterministic "analysis has settled" point (see
+    // createResumeAnalysisScheduler's onClose hook).
+    await app.close();
+
+    // Exactly one analysis, of exactly the bytes this request uploaded.
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0].contentType).toBe("application/pdf");
+    expect(inputs[0].fileBytes.toString()).toBe(uploaded);
+
+    // Scheduled with the NEW resume's id, proven at the row the result
+    // landed on rather than by inspection: the scheduler loads and stores
+    // strictly by the id it was handed.
+    const created = await analysisColumnsOf(createdId);
+    expect(created.suggested_titles).toEqual(["Platform Engineer"]);
+    expect(created.parsed_summary).toBe("summary");
+
+    // ...and NOT with the pre-existing resume's id.
+    const existing = await analysisColumnsOf(existingId);
+    expect(existing.suggested_titles).toBeNull();
+    expect(existing.parsed_summary).toBeNull();
+
+    // The scheduler's own log line names the id it was given -- the most
+    // direct available assertion that schedule() received this id.
+    const stored = lines.filter((line) => line.includes("resume analysis stored"));
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).toContain(createdId);
+    expect(stored[0]).not.toContain(existingId);
+  });
+
+  it("ANALYSIS FAILURE DOES NOT FAIL THE UPLOAD: still 200, the resume still exists, and GET /resumes still lists it", async () => {
+    const failingAnalyzer: ResumeAnalyzer = {
+      analyze() {
+        return Promise.reject(new Error("simulated Anthropic outage"));
+      },
+    };
+    const app = buildApp({ logger: false, resumeAnalyzer: failingAnalyzer });
+    const user = await createUser("analysis-fails@example.com");
+    const session = await signInAs(user.id);
+
+    const response = await postResume(app, {
+      sessionToken: session,
+      body: resumeUploadBody({ name: "Resume 2" }),
+    });
+
+    // The whole point: a downstream paid API call falling over must not
+    // turn a stored upload into a 500. That would be a worse bug than the
+    // one this ticket fixes.
+    expect(response.statusCode).toBe(200);
+    const createdId = (response.json() as { id: string }).id;
+
+    const listed = await app.inject({
+      method: "GET",
+      url: "/resumes",
+      cookies: { [SESSION_COOKIE_NAME]: session },
+    });
+    await app.close();
+
+    expect(listed.statusCode).toBe(200);
+    const resumes = (listed.json() as { resumes: Array<{ id: string; name: string }> }).resumes;
+    expect(resumes.map((resume) => resume.id)).toEqual([createdId]);
+    expect(resumes[0].name).toBe("Resume 2");
+
+    // Stored, listed, selectable -- just un-analyzed, which is exactly the
+    // "log and leave null" outcome src/resumes/analysis.ts promises for
+    // every failure mode.
+    const columns = await analysisColumnsOf(createdId);
+    expect(columns.suggested_titles).toBeNull();
+    expect(columns.parsed_summary).toBeNull();
+  });
+
+  it("does not make the upload WAIT for analysis: the 200 lands while the analyzer is still running", async () => {
+    let release: (outcome: ResumeAnalysisOutcome) => void = () => {};
+    let started = false;
+    const slowAnalyzer: ResumeAnalyzer = {
+      analyze() {
+        started = true;
+        return new Promise((resolve) => {
+          release = resolve;
+        });
+      },
+    };
+    const app = buildApp({ logger: false, resumeAnalyzer: slowAnalyzer });
+    const user = await createUser("slow-analysis@example.com");
+    const session = await signInAs(user.id);
+
+    const response = await postResume(app, {
+      sessionToken: session,
+      body: resumeUploadBody({ name: "Resume 2" }),
+    });
+    expect(response.statusCode).toBe(200);
+    const createdId = (response.json() as { id: string }).id;
+
+    // Answered already, with the analysis demonstrably still in flight.
+    await vi.waitFor(() => expect(started).toBe(true));
+    expect((await analysisColumnsOf(createdId)).suggested_titles).toBeNull();
+
+    release({ status: "analyzed", analysis: { suggestedTitles: ["Data Engineer"], summary: "s" } });
+    await app.close();
+
+    expect((await analysisColumnsOf(createdId)).suggested_titles).toEqual(["Data Engineer"]);
+  });
+
+  it("stores nothing and analyzes nothing when the analyzer is disabled (no API key) -- the upload is unaffected", async () => {
+    // buildApp's default analyzer, i.e. production with no key configured.
+    const app = buildApp({ logger: false });
+    const user = await createUser("no-key@example.com");
+    const session = await signInAs(user.id);
+
+    const response = await postResume(app, {
+      sessionToken: session,
+      body: resumeUploadBody({ name: "Resume 2" }),
+    });
+    expect(response.statusCode).toBe(200);
+    const createdId = (response.json() as { id: string }).id;
+    await app.close();
+
+    const columns = await analysisColumnsOf(createdId);
+    expect(columns.suggested_titles).toBeNull();
+    expect(columns.parsed_summary).toBeNull();
+  });
+
+  const rejectedRequests: Array<[string, { authenticated: boolean; body: Buffer }]> = [
+    [
+      "an unauthenticated request",
+      { authenticated: false, body: resumeUploadBody({ name: "Resume 2" }) },
+    ],
+    [
+      "a request with no file part",
+      { authenticated: true, body: multipartBody([{ fieldName: "name", content: "X" }]) },
+    ],
+    ["a request with no name field", { authenticated: true, body: resumeUploadBody({}) }],
+    ["a blank name", { authenticated: true, body: resumeUploadBody({ name: "   " }) }],
+  ];
+
+  it.each(rejectedRequests)(
+    "schedules NOTHING for %s -- no resume row, no paid call",
+    async (_label, options) => {
+      const { analyzer, inputs } = recordingAnalyzer(["Should Never Run"]);
+      const app = buildApp({ logger: false, resumeAnalyzer: analyzer });
+      const user = await createUser("rejected-upload@example.com");
+      const session = await signInAs(user.id);
+
+      const response = await postResume(app, {
+        ...(options.authenticated ? { sessionToken: session } : {}),
+        body: options.body,
+      });
+      await app.close();
+
+      expect(response.statusCode).not.toBe(200);
+      expect(await allResumeRows()).toHaveLength(0);
+      expect(inputs).toEqual([]);
+    },
+  );
+});
+
+describe("GET /preferences/suggested-titles after POST /resumes (ticket fcd575c, end to end)", () => {
+  async function suggestions(app: ReturnType<typeof buildApp>, sessionToken: string) {
+    const response = await app.inject({
+      method: "GET",
+      url: "/preferences/suggested-titles",
+      cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+    });
+    expect(response.statusCode).toBe(200);
+    return response.json() as { suggestedTitles: string[]; pending: boolean };
+  }
+
+  it("keeps the FIRST resume's chips while a newly uploaded second resume is still being analyzed, then ADDS its new title", async () => {
+    let release: (outcome: ResumeAnalysisOutcome) => void = () => {};
+    let started = false;
+    const slowAnalyzer: ResumeAnalyzer = {
+      analyze() {
+        started = true;
+        return new Promise((resolve) => {
+          release = resolve;
+        });
+      },
+    };
+    const app = buildApp({ logger: false, resumeAnalyzer: slowAnalyzer });
+    const user = await createUser("two-states@example.com");
+    const session = await signInAs(user.id);
+
+    // Resume 1: already analyzed, exactly as the OAuth callback leaves it
+    // for a first-time user.
+    const firstId = await createLinkedResume(user.id, "Resume 1");
+    await saveResumeAnalysis(firstId, {
+      suggestedTitles: ["Software Engineer", "Backend Engineer"],
+      summary: "first",
+    });
+    expect(await suggestions(app, session)).toEqual({
+      suggestedTitles: ["Software Engineer", "Backend Engineer"],
+      pending: false,
+    });
+
+    // Resume 2 arrives through the authenticated route. Two resumes, two
+    // different analysis states -- the fixture this regression needs, and
+    // the one nothing tested before this ticket.
+    const response = await postResume(app, {
+      sessionToken: session,
+      body: resumeUploadBody({ name: "Resume 2" }),
+    });
+    expect(response.statusCode).toBe(200);
+    await vi.waitFor(() => expect(started).toBe(true));
+
+    // THE REGRESSION, in the direction that broke: the chips the user can
+    // already see must NOT disappear just because the newest resume has no
+    // analysis yet. On main this answered { suggestedTitles: [] }.
+    expect(await suggestions(app, session)).toEqual({
+      suggestedTitles: ["Software Engineer", "Backend Engineer"],
+      pending: true,
+    });
+
+    // And in the other direction: a genuinely NEW title IS offered once
+    // the second analysis lands, appended rather than replacing, while the
+    // repeat ("Backend Engineer") changes nothing.
+    release({
+      status: "analyzed",
+      analysis: {
+        suggestedTitles: ["Backend Engineer", "Platform Engineer"],
+        summary: "second",
+      },
+    });
+    await vi.waitFor(async () => {
+      expect(await suggestions(app, session)).toEqual({
+        suggestedTitles: ["Software Engineer", "Backend Engineer", "Platform Engineer"],
+        pending: false,
+      });
+    });
+    await app.close();
+  });
+
+  it("keeps the first resume's chips even when the second resume's analysis FAILS outright", async () => {
+    const failingAnalyzer: ResumeAnalyzer = {
+      analyze() {
+        return Promise.reject(new Error("simulated Anthropic outage"));
+      },
+    };
+    const app = buildApp({ logger: false, resumeAnalyzer: failingAnalyzer });
+    const user = await createUser("second-fails@example.com");
+    const session = await signInAs(user.id);
+
+    const firstId = await createLinkedResume(user.id, "Resume 1");
+    await saveResumeAnalysis(firstId, {
+      suggestedTitles: ["Software Engineer"],
+      summary: "first",
+    });
+
+    const response = await postResume(app, {
+      sessionToken: session,
+      body: resumeUploadBody({ name: "Resume 2" }),
+    });
+    expect(response.statusCode).toBe(200);
+
+    // A permanently un-analyzed resume is the steady state after any
+    // failure, and it still must not blank what the user already has.
+    // Asserted once the failure has SETTLED (pending back to false), not
+    // after app.close(), which would make the route unreachable.
+    await vi.waitFor(async () => {
+      expect(await suggestions(app, session)).toEqual({
+        suggestedTitles: ["Software Engineer"],
+        pending: false,
+      });
+    });
+    await app.close();
   });
 });

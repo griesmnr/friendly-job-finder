@@ -17,14 +17,23 @@ import { CONTROL_CHARACTER_PATTERN, MAX_ENTRY_LENGTH } from "../validation/const
  *       GUIDANCE comment below), and
  *   (b) a distilled summary, stored for a future job-matching feature.
  *
- * WHEN: once per resume, at the moment it is linked to a signed-in user
- * in the Google OAuth callback (src/auth/routes.ts) -- NOT at upload time.
- * The upload route is unauthenticated and unrate-limited, so analyzing
- * there would let anyone trigger paid API calls in a loop with no account
- * (review finding on this ticket). Linking requires a completed Google
- * sign-in and happens at most once per resume (see
- * linkPendingResumeToUser), and abandoned anonymous uploads are never
- * analyzed at all.
+ * WHEN: once per resume, from either of the TWO places a resume becomes
+ * a signed-in user's (ticket fcd575c widened this from one):
+ *
+ *   - the Google OAuth callback (src/auth/routes.ts), on the id
+ *     linkPendingResumeToUser returns -- the pre-auth upload being linked
+ *     to the account that just signed in, and
+ *   - POST /resumes (src/resumes/routes.ts), on the row it inserts -- the
+ *     authenticated upload, ticket 0c56e1f.
+ *
+ * NEVER from POST /onboarding/resume, the PRE-AUTH upload route. That one
+ * is unauthenticated and unrate-limited, so analyzing there would let
+ * anyone trigger paid API calls in a loop with no account (review finding
+ * on ticket c025609) -- and abandoned anonymous uploads are never
+ * analyzed at all, which is the point. Both callers above require a
+ * completed Google sign-in, and each resume reaches one of them at most
+ * once (see linkPendingResumeToUser for the link path's atomic UPDATE,
+ * and createResumeAnalysisScheduler's DUPLICATE-CALL GUARDS for the rest).
  *
  * Both land on the resumes row (suggested_titles, parsed_summary). Every
  * failure -- no key configured, not a PDF, unreadable document, API error,
@@ -618,12 +627,14 @@ function describeError(err: unknown): Record<string, unknown> {
   return { errorName: typeof err };
 }
 
-/** Starts background analysis for a just-linked resume, and says what is running. */
+/** Starts background analysis for a newly linked or newly uploaded resume, and says what is running. */
 export interface ResumeAnalysisScheduler {
   /**
    * Fire-and-forget: returns immediately, never throws, never rejects.
-   * Call it only with an id linkPendingResumeToUser just returned. A
-   * second call for a resume that is already being analyzed in this
+   * Call it only with the id of a resume that is already LINKED to a
+   * signed-in user and has just become so -- one linkPendingResumeToUser
+   * returned, or one createResumeForUser just inserted (ticket fcd575c).
+   * A second call for a resume that is already being analyzed in this
    * process is a no-op.
    */
   schedule(resumeId: string): void;
@@ -673,12 +684,16 @@ export interface ResumeAnalysisScheduler {
 export const RESUME_ANALYSIS_DRAIN_TIMEOUT_MS = 8_000;
 
 /**
- * Builds the scheduler the OAuth callback uses (wired in src/app.ts).
+ * Builds the scheduler the OAuth callback and POST /resumes both use
+ * (one instance, wired to all three registrations in src/app.ts).
  *
  * DUPLICATE-CALL GUARDS, in order:
- *  1. linkPendingResumeToUser hands out a given resume id at most once
- *     (atomic UPDATE), and that is the only production caller of
- *     schedule().
+ *  1. Each production caller of schedule() hands over a given resume id
+ *     at most once: linkPendingResumeToUser's atomic UPDATE returns an id
+ *     only the first time it links that row, and POST /resumes
+ *     (src/resumes/routes.ts, ticket fcd575c) schedules the id of a row
+ *     createResumeForUser has just INSERTed, which by construction no
+ *     other request has seen.
  *  2. `inFlight` below is keyed by resume id and is checked-and-claimed
  *     SYNCHRONOUSLY in schedule(), before any await -- so two schedule()
  *     calls for the same resume in this process can never both reach the
@@ -690,8 +705,9 @@ export const RESUME_ANALYSIS_DRAIN_TIMEOUT_MS = 8_000;
  *     resume later (sequentially) costs nothing.
  * Scope: guard 2 is per process. Several API processes could each
  * analyze the same resume only if each were handed its id, which guard 1
- * rules out today; a multi-process deployment that adds another caller
- * would want a DB-level claim instead.
+ * rules out today; a multi-process deployment, or a third caller that
+ * can schedule a resume someone else may also schedule, would want a
+ * DB-level claim instead.
  *
  * The same map is what lets the suggestions endpoint report `pending`,
  * and what app.close() drains (onClose hook): a graceful shutdown lets an
