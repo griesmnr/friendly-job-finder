@@ -205,10 +205,12 @@ describe("PreferencesPage", () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
-    // Undoes any vi.stubEnv("VITE_ADD_RESUME_ENABLED", "1") from the
-    // add-a-resume tests below (review fix F1) -- without this, that flag
-    // would leak into every later test in this file instead of only the
-    // ones that explicitly opted in.
+    // Kept as plain hygiene now that nothing in this file stubs an env
+    // var: ticket 7dff538's add-a-resume tests used to opt in with
+    // vi.stubEnv("VITE_ADD_RESUME_ENABLED", "1") because the form was
+    // gated behind that flag, and ticket 0c56e1f removed both the flag and
+    // the stubs when it landed POST /resumes. Any future vi.stubEnv in
+    // this file is still undone here rather than leaking into later tests.
     vi.unstubAllEnvs();
     window.history.pushState({}, "", "/");
     // Tests in this file share one jsdom window (vitest's "jsdom"
@@ -1707,20 +1709,25 @@ describe("PreferencesPage", () => {
       expect(screen.getByTestId("resume-checkbox-r1")).not.toBeChecked();
     });
 
-    it("renders no Add-a-resume form by default (ticket 0c56e1f, the backend route, hasn't landed -- review fix F1)", async () => {
+    it("renders the Add-a-resume form with no flag or opt-in of any kind (ticket 0c56e1f landed POST /resumes)", async () => {
+      // The inverse of this file's previous assertion, which required the
+      // form to be ABSENT by default: it was gated behind
+      // VITE_ADD_RESUME_ENABLED (ticket 7dff538, review fix F1) only
+      // because POST /resumes did not exist yet and every real click would
+      // have 404'd. Ticket 0c56e1f built that route, so the gate -- and
+      // the per-test vi.stubEnv opt-ins the tests below used to need --
+      // are gone. Deliberately sets no env var at all, which is what makes
+      // this a real regression guard against the flag (or any successor
+      // to it) coming back and hiding the form from real users again.
       stubResumeApi({ initialResumes: [] });
       await renderResumesReady();
 
-      expect(screen.queryByTestId("add-resume-submit")).not.toBeInTheDocument();
-      expect(screen.queryByTestId("add-resume-name-input")).not.toBeInTheDocument();
-      expect(screen.queryByTestId("add-resume-file-input")).not.toBeInTheDocument();
+      expect(screen.getByTestId("add-resume-name-input")).toBeInTheDocument();
+      expect(screen.getByTestId("add-resume-file-input")).toBeInTheDocument();
+      expect(screen.getByTestId("add-resume-submit")).toBeInTheDocument();
     });
 
     it("blocks adding a resume with an empty name in the UI, before any request", async () => {
-      // Opts into the still-under-flag Add form (review fix F1) so this
-      // test can keep exercising it -- see ADD_RESUME_ENABLED's own doc
-      // comment in PreferencesPage.tsx.
-      vi.stubEnv("VITE_ADD_RESUME_ENABLED", "1");
       const api = stubResumeApi({ initialResumes: [] });
       await renderResumesReady();
 
@@ -1750,8 +1757,6 @@ describe("PreferencesPage", () => {
     });
 
     it("adds resumes repeatedly (4, to exercise the unlimited-storage/3-selection-cap distinction) and defaults each new name to the next number", async () => {
-      // See the previous test's comment -- same opt-in (review fix F1).
-      vi.stubEnv("VITE_ADD_RESUME_ENABLED", "1");
       stubResumeApi({ initialResumes: [] });
       await renderResumesReady();
 
