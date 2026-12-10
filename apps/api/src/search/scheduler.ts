@@ -287,6 +287,16 @@ export const SEARCH_RUN_DRAIN_TIMEOUT_MS = 8_000;
  * DEFAULT_SCORING_CONCURRENCY slots, plus one fast local `saveJobScore`
  * UPDATE each.
  *
+ * SIZED FOR 1x, AND THE FAN-OUT TRIPLED THE QUEUE. This budget was chosen
+ * when one application meant one scoring call. At roughly 4.5s per call
+ * and 10 concurrency slots, 8s drains on the order of 20 calls -- which
+ * was ~20 new jobs at one resume and is ~7 at three. The accepted gap
+ * (pairs still queued when the budget expires stay unscored, with no
+ * automatic recovery) is correspondingly wider now. Deliberately not
+ * raised here: a longer drain pushes against the real SIGKILL grace
+ * window, which is what ff08ead and 6b2d058 bounded. The fix for the
+ * lost pairs is a re-score pass, not a bigger budget.
+ *
  * Deliberately much shorter than ANTHROPIC_REQUEST_TIMEOUT_MS (90s, see
  * src/integrations/anthropic/client.ts) -- a scoreJob call that is still
  * waiting on the Anthropic HTTP request ITSELF when shutdown begins is

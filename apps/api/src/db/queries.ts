@@ -2022,14 +2022,25 @@ export async function findLatestResumeAnalysisForUser(
  * state would quietly buy a 4x Anthropic bill per search run; with it the
  * worst case stays the predictable 3x decision 1 promised.
  *
- * THE VISIBLE CONSEQUENCE, stated rather than hidden: in that
- * four-checked state the fourth resume is never scored, so
- * listResumeScoresForApplications (which does NOT limit -- it returns one
- * entry per checked resume) renders it as a permanently pending bar until
- * the user's next preferences save brings the checked set back under the
- * cap. That is strictly better than silently paying for a fourth score,
- * and it is self-healing the moment the user saves, which is the same
- * posture f4cfe8d's own note takes.
+ * THE VISIBLE CONSEQUENCE, stated rather than hidden -- and note WHICH
+ * resume loses out, because it is not the obvious one. The LIMIT keeps the
+ * NEWEST three (ORDER BY created_at DESC, id DESC above), and in f4cfe8d's
+ * race the accidentally auto-selected resume IS the newest -- it is the
+ * upload that just linked. So the resume dropped from scoring is the
+ * user's OLDEST DELIBERATELY CHECKED one, not the accidental fourth.
+ * listResumeScoresForApplications does NOT limit (it returns one entry per
+ * checked resume), so that resume renders as a pending bar.
+ *
+ * AND IT IS NOT FULLY SELF-HEALING, which an earlier version of this
+ * comment claimed. The user's next preferences save heals the DISPLAY --
+ * the checked set comes back under the cap, so the pending bar goes away.
+ * It does not heal the DATA: nothing re-scores an existing application
+ * (only newly created ones dispatch), so if the dropped resume is still
+ * checked after that save, every application created during the race
+ * window keeps a permanently pending bar for it. A re-score pass for
+ * (application, checked resume) pairs with no row would close that; see
+ * the follow-up ticket filed alongside this one. Still strictly better
+ * than silently paying for a fourth score.
  *
  * NO FILTER ON ANALYSIS STATE, same as the query this replaces: scoring
  * and title-suggestion analysis read the same bytes for two unrelated
