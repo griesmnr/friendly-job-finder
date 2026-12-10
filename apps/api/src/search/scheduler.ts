@@ -1,6 +1,6 @@
 import type { DataSourceId } from "@friendly-job-finder/shared";
 import type { FastifyInstance } from "fastify";
-import { findLatestResumeFileForUser } from "../db/queries.js";
+import { findSelectedResumeFilesForUser } from "../db/queries.js";
 import type { SearchRunTrigger } from "../db/types.js";
 import type { AnthropicMessagesClient } from "../integrations/anthropic/client.js";
 import {
@@ -11,7 +11,12 @@ import {
 import { createScoreJob } from "../matching/scoring.js";
 import { drainWithTimeout } from "../shutdown-drain.js";
 import type { JobSource } from "../sources/types.js";
-import { type JobSearchDeps, SearchRunUserGoneError, runJobSearch } from "./run.js";
+import {
+  type JobSearchDeps,
+  type ScoringTarget,
+  SearchRunUserGoneError,
+  runJobSearch,
+} from "./run.js";
 
 /**
  * Live search scheduling (ticket 395fabc, epic c8d2314): the per-user "is
@@ -75,8 +80,8 @@ export interface SearchSchedulerDeps {
    * Match-scoring wiring (ticket ef3d963, epic 9e55f38's scope-gap
    * comment). `null` (the default everywhere except production -- see
    * src/app.ts's BuildAppOptions) means scoring stays off: run() below
-   * never fetches a resume and leaves runJobSearch's JobSearchDeps.scoring
-   * unset, so nothing is scored at all -- the same "feature present but
+   * never fetches a resume and hands runJobSearch's JobSearchDeps.scoring
+   * an empty list, so nothing is scored at all -- the same "feature present but
    * nothing configured yet" contract searchSources={} and resumeAnalyzer's
    * disabledResumeAnalyzer default already use. src/server.ts is the one
    * place that passes the real, ANTHROPIC_API_KEY-backed client -- the
@@ -84,8 +89,9 @@ export interface SearchSchedulerDeps {
    * mirroring that file's disabledResumeAnalyzer-vs-
    * createClaudeResumeAnalyzer decision pattern exactly, just one level
    * further out (a client, not an already-built analyzer/scorer),
-   * because a scorer additionally needs THIS user's resume bytes, fetched
-   * fresh per search -- see buildScoreJob below.
+   * because a scorer additionally needs THIS user's resume bytes -- one
+   * scorer per CHECKED resume, fetched fresh per search -- see
+   * buildScoringTargets below.
    */
   anthropicClient: AnthropicMessagesClient | null;
   /**
@@ -118,74 +124,98 @@ function describeResumeFetchError(err: unknown): Record<string, unknown> {
 
 /**
  * Builds this search run's JobSearchDeps.scoring (ticket ef3d963, reshaped
- * by 2b94cb8): `undefined` when scoring isn't configured or this user has
- * no linked resume to score against -- so no scorer runs and no score row
- * is written -- otherwise the REAL Claude-backed scorer (dc340aa's
- * createScoreJob, bound to THIS user's current resume bytes -- fetched
- * fresh here, never cached across runs, since a user can replace their
- * resume between searches) wrapped in ef3d963's bounded-concurrency batch
- * runner (createBoundedScoreJob) before it is ever handed to runJobSearch.
+ * by 2b94cb8, FANNED OUT by epic 2876bb5 child D / ticket de908d2): one
+ * entry per resume this user has CHECKED for scoring, each a REAL
+ * Claude-backed scorer (dc340aa's createScoreJob, bound to THAT resume's
+ * bytes) already wrapped in ef3d963's bounded-concurrency batch runner
+ * (createBoundedScoreJob) before it is ever handed to runJobSearch.
+ *
+ * AN EMPTY LIST IS A FIRST-CLASS, EXPECTED OUTCOME, returned whenever
+ * there is nothing legitimate to score: scoring isn't configured on this
+ * server at all (`anthropicClient === null`), the resume fetch failed, or
+ * -- the case that is NORMAL rather than exceptional -- this user has ZERO
+ * checked resumes. Every brand-new user is in that state until the OAuth
+ * callback links their first upload and auto-checks it (ticket 2d37e3f,
+ * epic decision 9), and any user who unchecks everything in preferences is
+ * back in it. runJobSearch dispatches nothing for an empty list, so this
+ * costs zero Anthropic calls and raises nothing -- see
+ * JobSearchDeps.scoring.
+ *
+ * THE RESUMES ARE THE CHECKED SET, WHICH IS THIS TICKET'S WHOLE POINT.
+ * Before this, the scorer was bound to findLatestResumeFileForUser --
+ * whichever resume was uploaded most recently, REGARDLESS of selection --
+ * while the dashboard only ever displays scores for CHECKED resumes (epic
+ * decision 3). Once a user has more than one resume those are routinely
+ * different rows, so a score could be computed, paid for, and never shown.
+ * findSelectedResumeFilesForUser (src/db/queries.ts) reads exactly the set
+ * the dashboard reads, and also applies epic decision 1's cap of 3 -- see
+ * its own doc comment for why the cap belongs on the read that spends the
+ * money, not only on the writes that set the flag.
+ *
+ * FETCHED FRESH PER RUN, never cached across runs: a user can upload,
+ * delete, check and uncheck resumes between two searches, and the next
+ * search must score what they have checked NOW.
  *
  * `limiter` is passed in, NOT constructed here, and that is load-bearing
- * (review fix, round 2): createSearchScheduler below builds exactly ONE
- * ScoringConcurrencyLimiter for the lifetime of the process and passes the
- * SAME instance into every call to this function, across every user and
- * every run -- see createScoringConcurrencyLimiter's own doc comment in
- * src/matching/scoreBatch.ts for why a fresh limiter per run (this
- * function's first version) silently multiplied the real in-flight cap by
- * however many runs happened to overlap.
+ * -- MORE so under fan-out, not less. createSearchScheduler below builds
+ * exactly ONE ScoringConcurrencyLimiter for the lifetime of the process
+ * and passes the SAME instance into every call to this function, across
+ * every user and every run; every scorer in the list this function returns
+ * is wrapped in that same one, so all of a run's (job x resume) calls --
+ * up to 3x as many as before this ticket -- queue against a single
+ * process-wide pool of slots. See createScoringConcurrencyLimiter's own
+ * doc comment in src/matching/scoreBatch.ts for why a fresh limiter per
+ * run (this function's first version) silently multiplied the real
+ * in-flight cap by however many runs happened to overlap, and note that
+ * building one per RESUME here would reintroduce exactly that bug a second
+ * way.
  *
- * THAT ORDERING IS THE WHOLE POINT OF THIS TICKET, NOT AN IMPLEMENTATION
- * DETAIL: there is no code path here, or anywhere else JobSearchDeps.scoring
- * is set, that plugs createScoreJob's REAL network-calling function straight
+ * THAT ORDERING IS STILL THE WHOLE POINT, NOT AN IMPLEMENTATION DETAIL:
+ * there is no code path here, or anywhere else JobSearchDeps.scoring is
+ * set, that plugs createScoreJob's REAL network-calling function straight
  * into a search run without first passing it through createBoundedScoreJob
  * -- see src/matching/scoreBatch.ts's own header comment and
- * src/matching/scoring.ts's module doc comment (point 2) for the unbounded-
- * concurrency hazard that ordering exists to close off.
+ * src/matching/scoring.ts's module doc comment (point 2) for the
+ * unbounded-concurrency hazard that ordering exists to close off.
  *
  * NEVER THROWS: a failure fetching this user's resume bytes (a dropped
  * connection, not this function's problem to solve) is logged and treated
- * exactly like "no resume on file" -- this search run's postings must not
+ * exactly like "no resumes checked" -- this search run's postings must not
  * fail, or even be delayed, because scoring's own setup step had a bad day.
  * Mirrors fetchFromSource/dispatchScoring's own "isolate, never propagate"
- * posture in src/search/run.ts for the identical reason.
+ * posture in src/search/run.ts for the identical reason. It is all-or-
+ * nothing per RUN, not per resume, because the fetch is one query for the
+ * whole checked set: there is no partial result to salvage.
  */
-async function buildScoreJob(
+async function buildScoringTargets(
   app: FastifyInstance,
   userId: string,
   anthropicClient: AnthropicMessagesClient | null,
   limiter: ScoringConcurrencyLimiter,
-): Promise<JobSearchDeps["scoring"]> {
-  if (anthropicClient === null) return undefined;
+): Promise<readonly ScoringTarget[]> {
+  if (anthropicClient === null) return [];
 
-  let resume: { resumeId: string; fileBytes: Buffer } | null;
+  let resumes: Array<{ resumeId: string; fileBytes: Buffer }>;
   try {
-    resume = await findLatestResumeFileForUser(userId);
+    resumes = await findSelectedResumeFilesForUser(userId);
   } catch (err) {
     app.log.warn(
       { userId, ...describeResumeFetchError(err) },
       "failed to fetch resume bytes for match-scoring; scoring is disabled for this search run only",
     );
-    return undefined;
+    return [];
   }
-  if (resume === null) return undefined;
 
-  // Ticket 2b94cb8: the resume id travels WITH the scorer, because that is
-  // what the resulting score is now keyed by -- see JobSearchDeps.scoring.
-  // `undefined` above, rather than disabledScoreJob, is how "no scoring
-  // this run" is expressed now: there is no resume to attribute a score
-  // to, so there is nothing for a stub scorer to do either.
-  //
-  // STILL findLatestResumeFileForUser, NOT the user's CHECKED resumes
-  // (resumes.selected_for_scoring): the fan-out over the checked set is
-  // epic 2876bb5 child D. Consequence worth knowing until that lands --
-  // the resume this run scores against may not be one the user has
-  // checked, and the dashboard only shows scores for CHECKED resumes
-  // (epic decision 3), so such a score is stored and not displayed.
-  return {
+  // Ticket 2b94cb8: the resume id travels WITH its own scorer, because
+  // that is what the resulting score is keyed by -- and under the fan-out
+  // (child D) it is also what keeps three scorers built from three
+  // different resumes' bytes from being attributed to each other. See
+  // JobSearchDeps.scoring in ./run.ts for why this is one object per pair
+  // rather than two parallel lists.
+  return resumes.map((resume) => ({
     scoreJob: createBoundedScoreJob(createScoreJob(anthropicClient, resume.fileBytes), limiter),
     resumeId: resume.resumeId,
-  };
+  }));
 }
 
 /** Loggable facts about a failure -- class name and HTTP status only, same
@@ -320,7 +350,19 @@ export function createSearchScheduler(
     // STEP 2 (ticket ecb327a): scoring is fire-and-forget and deliberately
     // outlives the search run that dispatched it -- so a run finishing
     // (step 1 above) does NOT mean its own dispatched scoring calls have
-    // finished scoring AND writing their results yet. Without this, a
+    // finished scoring AND writing their results yet.
+    //
+    // ONE TRACKED PROMISE PER (APPLICATION, RESUME) PAIR since the fan-out
+    // (epic 2876bb5 child D), not one per application: run.ts dispatches
+    // each pair separately and reports each separately through
+    // onScoringDispatched, so this drain waits for ALL THREE of an
+    // application's resumes, not for whichever one happened to be dispatched
+    // first. A shutdown therefore cannot leave two of an application's
+    // three scores silently abandoned while believing it drained "that
+    // application" -- and if the bounded wait below DOES expire mid-fan-out,
+    // the pairs that never landed are represented by the ABSENCE of their
+    // rows, which the dashboard renders as pending (see dispatchScoring's
+    // own doc comment in ./run.ts). Without this, a
     // deploy/restart landing in exactly that window tears down the DB
     // connection mid-write, and the application just silently never gets a
     // score. Bounded by SCORING_DRAIN_TIMEOUT_MS so a genuinely stuck
@@ -331,13 +373,17 @@ export function createSearchScheduler(
 
   // ONE limiter for the lifetime of this scheduler (hence this process),
   // constructed OUTSIDE run() below and shared by every call to
-  // buildScoreJob -- across every user and every run, including two runs
-  // that overlap because scoring (fire-and-forget, outliving the run that
-  // started it) is still draining from an earlier run when a later one
-  // starts. See createScoringConcurrencyLimiter's own doc comment in
+  // buildScoringTargets -- and therefore by every scorer in every list it
+  // returns: across every user, every run, and (since epic 2876bb5 child
+  // D) every CHECKED RESUME within a run, including two runs that overlap
+  // because scoring (fire-and-forget, outliving the run that started it)
+  // is still draining from an earlier run when a later one starts. See
+  // createScoringConcurrencyLimiter's own doc comment in
   // src/matching/scoreBatch.ts: a limiter built fresh per run, inside
   // run(), would let the real in-flight cap multiply by however many runs
-  // happen to overlap -- exactly the hazard this ticket exists to close.
+  // happen to overlap -- exactly the hazard ticket ef3d963 closed, which
+  // the fan-out makes up to 3x easier to hit and so worth restating here
+  // rather than relaxing.
   const scoringLimiter = createScoringConcurrencyLimiter();
 
   /**
@@ -348,7 +394,7 @@ export function createSearchScheduler(
   async function run(userId: string, triggeredBy: SearchRunTrigger): Promise<void> {
     const startedAt = Date.now();
     try {
-      const scoring = await buildScoreJob(app, userId, deps.anthropicClient, scoringLimiter);
+      const scoring = await buildScoringTargets(app, userId, deps.anthropicClient, scoringLimiter);
       const outcome = await runJobSearch(userId, {
         sources: deps.sources,
         triggeredBy,

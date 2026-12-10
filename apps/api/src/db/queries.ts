@@ -230,7 +230,7 @@ interface ResumeRow {
  * Deliberately excludes suggested_titles/parsed_summary/file_bytes: those
  * are read through their own narrow, purpose-specific SELECTs
  * (findUnanalyzedLinkedResumeFile, findLatestResumeAnalysisForUser,
- * findLatestResumeFileForUser below), never through ResumeRow/
+ * findSelectedResumeFilesForUser below), never through ResumeRow/
  * mapResumeRow -- same as before this ticket.
  */
 const RESUME_COLUMNS = {
@@ -1988,36 +1988,76 @@ export async function findLatestResumeAnalysisForUser(
 }
 
 /**
- * The bytes a search run needs to score against (ticket ef3d963, epic
- * 9e55f38): a signed-in user's MOST RECENT linked resume's raw file bytes,
- * or null if they have no linked resume -- same "most recent by
- * created_at" choice as findLatestResumeAnalysisForUser above, for the
- * identical reason (a user who replaced their resume should be scored
- * against the one they actually have on file now, not an older one that
- * happens to still carry analysis results).
+ * EVERY RESUME A SEARCH RUN MUST SCORE AGAINST -- epic 2876bb5 child D
+ * (ticket de908d2), the fan-out's one new read: the raw file bytes of each
+ * resume this user has CHECKED for scoring (`selected_for_scoring`), newest
+ * upload first, as an array that is EMPTY when nothing is checked.
  *
- * UNLIKE findUnanalyzedLinkedResumeFile, this does NOT filter on analysis
- * state at all -- scoring and title-suggestion analysis are two independent
- * features reading the same bytes for two different purposes, and whether
- * suggested_titles/parsed_summary have been filled in yet says nothing
- * about whether the PDF itself is usable for scoring. createScoreJob's own
- * looksLikePdf check (src/matching/scoring.ts) is what actually decides
- * whether these bytes are scoreable; this query's only job is "find the
- * right row".
+ * REPLACES findLatestResumeFileForUser, and that replacement IS this
+ * ticket. The scheduler used to bind "whichever resume was uploaded most
+ * recently", regardless of selection, while the dashboard only ever
+ * displays scores for CHECKED resumes (decision 3, see
+ * BEST_CHECKED_MATCH_SCORE_SQL and listResumeScoresForApplications above).
+ * So on main before this ticket a score could be computed, paid for, and
+ * then never shown -- the most recent upload and the checked one are
+ * routinely different rows once a user has more than one resume. Reading
+ * exactly the set the dashboard reads is what closes that gap, and it is
+ * why there is no "latest resume" query left in this file for a future
+ * caller to pick up by mistake.
+ *
+ * SAME ORDERING as listResumesForUser / listResumeScoresForApplications
+ * (`created_at DESC, id DESC`), so the resumes a run scores arrive in the
+ * same order the dashboard draws their bars in, and -- with the LIMIT below
+ * -- the same run scores the same three resumes every time rather than a
+ * set that reshuffles per query plan.
+ *
+ * HARD-LIMITED TO MAX_SELECTED_RESUMES_FOR_SCORING (3, epic decision 1),
+ * which is a COST control at the one place cost is actually spent, not a
+ * duplicate of a validation rule. The cap is already enforced twice on the
+ * write path (PUT /resumes/selected-for-scoring and
+ * setSelectedResumesForScoring below), but linkPendingResumeToUser's own
+ * doc comment documents a measured, still-open race (ticket f4cfe8d) that
+ * can leave a user with FOUR checked resumes: auto-select's `NOT EXISTS`
+ * snapshot predates a concurrent PUT's commit. Without this LIMIT that
+ * state would quietly buy a 4x Anthropic bill per search run; with it the
+ * worst case stays the predictable 3x decision 1 promised.
+ *
+ * THE VISIBLE CONSEQUENCE, stated rather than hidden: in that
+ * four-checked state the fourth resume is never scored, so
+ * listResumeScoresForApplications (which does NOT limit -- it returns one
+ * entry per checked resume) renders it as a permanently pending bar until
+ * the user's next preferences save brings the checked set back under the
+ * cap. That is strictly better than silently paying for a fourth score,
+ * and it is self-healing the moment the user saves, which is the same
+ * posture f4cfe8d's own note takes.
+ *
+ * NO FILTER ON ANALYSIS STATE, same as the query this replaces: scoring
+ * and title-suggestion analysis read the same bytes for two unrelated
+ * purposes. createScoreJob's own looksLikePdf check
+ * (src/matching/scoring.ts) is what decides whether a given resume's bytes
+ * are scoreable at all; this query's only job is "find the right rows".
+ *
+ * NO PARTIAL INDEX on `resumes (user_id) WHERE selected_for_scoring`,
+ * re-confirmed here now that this ticket's access pattern exists for real
+ * rather than in prospect: this runs ONCE PER SEARCH RUN, not once per job
+ * or once per (job, resume) pair, and it reads one user's handful of rows
+ * through the existing `resumes_user_id_index`. See
+ * migrations/1797200000000_create-application-resume-scores.ts's INDEXES
+ * section, which evaluated and declined it with exactly this access
+ * pattern in mind.
  */
-export async function findLatestResumeFileForUser(
+export async function findSelectedResumeFilesForUser(
   userId: string,
-): Promise<{ resumeId: string; fileBytes: Buffer } | null> {
+): Promise<Array<{ resumeId: string; fileBytes: Buffer }>> {
   const result = await getPool().query<{ id: string; file_bytes: Buffer }>(
     `SELECT id, file_bytes
      FROM resumes
-     WHERE user_id = $1
+     WHERE user_id = $1 AND selected_for_scoring
      ORDER BY created_at DESC, id DESC
-     LIMIT 1`,
-    [userId],
+     LIMIT $2`,
+    [userId, MAX_SELECTED_RESUMES_FOR_SCORING],
   );
-  if (result.rows.length === 0) return null;
-  return { resumeId: result.rows[0].id, fileBytes: result.rows[0].file_bytes };
+  return result.rows.map((row) => ({ resumeId: row.id, fileBytes: row.file_bytes }));
 }
 
 // --------------------------------------------------------------------------
