@@ -607,3 +607,68 @@ export interface VoluntaryDisclosures {
   disabilityStatus: DisabilityStatusOption | null;
   pronouns: PronounOption | null;
 }
+
+// --------------------------------------------------------------------------
+// Resumes (epic 2876bb5). These three moved here from
+// apps/api/src/resumes/routes.ts by ticket 7dff538 (epic child E) -- see
+// that ticket and the epic's "REQUIREMENT FOR CHILDREN B AND E" comment.
+// Child A (63b9edb) deliberately defined them LOCALLY in routes.ts instead
+// of here, because that ticket had no web caller and no permission to
+// touch apps/web; the epic flagged that whichever of child B (splash
+// upload) or child E (preferences picker) landed first would need a real
+// web caller for these shapes and MUST move them here rather than
+// re-declare them, to avoid the exact drift every other *Response type in
+// apps/web/src/lib/api.ts already avoids by importing from this package.
+// Child E landed the move.
+// --------------------------------------------------------------------------
+
+/**
+ * The wire shape for a resume everywhere it's returned to a signed-in
+ * client -- GET /resumes, PATCH /resumes/:id (the single resume acted on),
+ * and PUT /resumes/selected-for-scoring (the whole updated list -- see
+ * ListResumesResponse). Deliberately never includes file bytes (see
+ * Resume's own doc comment in apps/api/src/db/types.ts). The field set is
+ * unchanged from child A's original local declaration -- this move is a
+ * relocation, not a redesign.
+ */
+export interface ResumeSummaryResponse {
+  id: string;
+  name: string;
+  fileName: string;
+  contentType: string;
+  fileSize: number;
+  selectedForScoring: boolean;
+  createdAt: string;
+}
+
+/** The wire contract for GET /resumes and the 200 body of PUT /resumes/selected-for-scoring. */
+export interface ListResumesResponse {
+  resumes: ResumeSummaryResponse[];
+}
+
+/**
+ * The 200 body of POST /onboarding/resume, the pre-auth upload step
+ * (ticket 95e99a7). Folded into this move per the 7dff538 ticket's
+ * decision-2-revision comment (carried over from the 7d905d5 review): left
+ * alone, it would have become a third response contract living only in
+ * apps/api while every sibling type here is shared with apps/web.
+ */
+export interface OnboardingResumeResponse {
+  status: "received";
+}
+
+/**
+ * Epic 2876bb5 decision 1: storage is unlimited, but at most this many of
+ * a user's resumes may be SELECTED for scoring at once -- a real cost
+ * control (scoring is one Anthropic call per job x resume), not a UI
+ * nicety. Moved here from apps/api/src/resumes/config.ts (ticket 7dff538's
+ * review fix, F2): that file re-exports it so its existing importers
+ * (src/resumes/routes.ts, src/db/queries.ts) are unaffected, and
+ * apps/web/src/pages/PreferencesPage.tsx imports it too, so the server's
+ * enforced cap and the UI's disabled-checkbox cap can never drift apart --
+ * the exact drift this epic's REQUIREMENT FOR CHILDREN B AND E comment
+ * warned about for the *Response types above, just as true for this
+ * number (worse, even: a drift here means either a real cost overrun or
+ * a UI that blocks a selection the server would have allowed).
+ */
+export const MAX_SELECTED_RESUMES_FOR_SCORING = 3;

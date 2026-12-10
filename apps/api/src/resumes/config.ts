@@ -1,3 +1,4 @@
+import { MAX_SELECTED_RESUMES_FOR_SCORING } from "@friendly-job-finder/shared";
 import { readWebAppBaseUrl } from "../auth/config.js";
 
 /**
@@ -22,8 +23,18 @@ export const MAX_RESUME_SIZE_BYTES = 10 * 1024 * 1024;
  * (src/resumes/routes.ts) and, redundantly, setSelectedResumesForScoring
  * (src/db/queries.ts), never only in a client that could simply omit the
  * check.
+ *
+ * Lives in @friendly-job-finder/shared (ticket 7dff538's review fix, F2)
+ * and is just re-exported here -- this is the COST-CONTROL number, so a
+ * server/client drift here is worse than the *Response type drift the
+ * epic worried about: raise the server cap and apps/web's checkbox UI
+ * would keep disabling at the old, stale number; lower it and a user
+ * clicks a checkbox the server was always going to reject. Re-exported
+ * (not just imported where used) so every existing `from "./config.js"`
+ * import in this app -- src/resumes/routes.ts, src/db/queries.ts -- keeps
+ * working unchanged.
  */
-export const MAX_SELECTED_RESUMES_FOR_SCORING = 3;
+export { MAX_SELECTED_RESUMES_FOR_SCORING };
 
 /** Cookie carrying the random correlation token between an anonymous upload and the OAuth callback that links it to a user. */
 export const RESUME_TOKEN_COOKIE_NAME = "fjf_resume_token";

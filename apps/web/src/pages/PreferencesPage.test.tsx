@@ -1,4 +1,4 @@
-import type { SearchPreferencesResponse } from "@friendly-job-finder/shared";
+import type { ResumeSummaryResponse, SearchPreferencesResponse } from "@friendly-job-finder/shared";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import PreferencesPage, {
@@ -79,6 +79,125 @@ function stubApi(
   return fetchMock;
 }
 
+const RESUMES_URL = "/api/resumes";
+const SELECTED_FOR_SCORING_URL = "/api/resumes/selected-for-scoring";
+
+function makeResume(overrides: Partial<ResumeSummaryResponse> = {}): ResumeSummaryResponse {
+  return {
+    id: "resume-1",
+    name: "Resume 1",
+    fileName: "resume.pdf",
+    contentType: "application/pdf",
+    fileSize: 12_345,
+    selectedForScoring: false,
+    createdAt: "2026-12-01T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+/**
+ * A fetch mock for the resume-management tests below: unlike stubApi
+ * above (whose single response shape is enough for every OTHER test in
+ * this file, which never render the resume section's own interactions),
+ * this one actually tracks mutable server-side state across calls --
+ * GET /resumes, PUT /resumes/selected-for-scoring (full-replace) and
+ * PATCH /resumes/:id all read and write the same closured array, the way
+ * apps/api's real Postgres-backed routes do, so a test can toggle a
+ * checkbox and then "reload" (render a fresh PreferencesPage against the
+ * same mock) and see the persisted result -- not just a mocked echo.
+ *
+ * POST /resumes (the "Add a resume" multipart upload) is emulated too,
+ * even though apps/api has no such route yet -- see addResume's own doc
+ * comment in lib/api.ts for why that's a real, flagged gap, not an
+ * oversight. This test is deliberately exercising PreferencesPage's OWN
+ * client-side logic (list update, cap enforcement, required-name
+ * blocking) against the contract that function calls, not making any
+ * claim about apps/api today.
+ */
+function stubResumeApi(
+  options: {
+    preferences?: SearchPreferencesResponse;
+    initialResumes?: ResumeSummaryResponse[];
+  } = {},
+) {
+  const preferences = options.preferences ?? EMPTY_PREFERENCES;
+  let resumeState: ResumeSummaryResponse[] = options.initialResumes ?? [];
+  let nextSerial = resumeState.length + 1;
+  const selectedForScoringCalls: string[][] = [];
+
+  const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+    const method = (init?.method ?? "GET").toUpperCase();
+
+    if (url === SUGGESTIONS_URL) {
+      return Promise.resolve(jsonResponse({ suggestedTitles: [] }));
+    }
+
+    if (url === RESUMES_URL && method === "GET") {
+      return Promise.resolve(jsonResponse({ resumes: resumeState }));
+    }
+
+    if (url === RESUMES_URL && method === "POST") {
+      const body = init?.body as FormData;
+      const name = String(body.get("name") ?? "");
+      const file = body.get("resume") as File | null;
+      const created = makeResume({
+        id: `resume-${nextSerial++}`,
+        name,
+        fileName: file?.name ?? "upload.pdf",
+        contentType: file?.type || "application/pdf",
+        fileSize: file?.size ?? 0,
+        selectedForScoring: false,
+        createdAt: new Date().toISOString(),
+      });
+      resumeState = [created, ...resumeState];
+      return Promise.resolve(jsonResponse(created, 201));
+    }
+
+    if (url === SELECTED_FOR_SCORING_URL && method === "PUT") {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { resumeIds: string[] };
+      selectedForScoringCalls.push(body.resumeIds);
+      if (body.resumeIds.length > 3) {
+        return Promise.resolve(
+          jsonResponse(
+            {
+              error: "too_many_selected",
+              message: "At most 3 resumes may be selected for scoring at a time.",
+            },
+            400,
+          ),
+        );
+      }
+      resumeState = resumeState.map((resume) => ({
+        ...resume,
+        selectedForScoring: body.resumeIds.includes(resume.id),
+      }));
+      return Promise.resolve(jsonResponse({ resumes: resumeState }));
+    }
+
+    const renameMatch = /^\/api\/resumes\/([^/]+)$/.exec(url);
+    if (renameMatch && method === "PATCH") {
+      const id = renameMatch[1];
+      const body = JSON.parse(String(init?.body ?? "{}")) as { name: string };
+      resumeState = resumeState.map((resume) =>
+        resume.id === id ? { ...resume, name: body.name } : resume,
+      );
+      const updated = resumeState.find((resume) => resume.id === id);
+      return updated
+        ? Promise.resolve(jsonResponse(updated))
+        : Promise.resolve(jsonResponse({ error: "resume_not_found" }, 404));
+    }
+
+    return Promise.resolve(jsonResponse(preferences));
+  });
+
+  vi.stubGlobal("fetch", fetchMock);
+  return {
+    fetchMock,
+    getResumeState: () => resumeState,
+    getSelectedForScoringCalls: () => selectedForScoringCalls,
+  };
+}
+
 describe("PreferencesPage", () => {
   beforeEach(() => {
     window.history.pushState({}, "", "/preferences");
@@ -86,6 +205,11 @@ describe("PreferencesPage", () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+    // Undoes any vi.stubEnv("VITE_ADD_RESUME_ENABLED", "1") from the
+    // add-a-resume tests below (review fix F1) -- without this, that flag
+    // would leak into every later test in this file instead of only the
+    // ones that explicitly opted in.
+    vi.unstubAllEnvs();
     window.history.pushState({}, "", "/");
     // Tests in this file share one jsdom window (vitest's "jsdom"
     // environment resets per FILE, not per `it`) -- clear this one key so
@@ -1230,8 +1354,13 @@ describe("PreferencesPage", () => {
       expect(follows(screen.getByTestId("remote-ok-checkbox"), titleCard)).toBe(true);
       expect(follows(screen.getByTestId("data-source-checkbox-usajobs"), titleCard)).toBe(true);
       expect(follows(titleCard, screen.getByTestId("save-preferences-button"))).toBe(true);
-      // Nothing else between the title card and the save row.
-      expect(titleCard.nextElementSibling).toContainElement(
+      // Ticket 7dff538: the resume-selection card is the one thing between
+      // the title card and the save row now (it's a separate resource
+      // from SearchPreferencesResponse -- see ResumeLoadState's own doc
+      // comment in PreferencesPage.tsx for why it isn't folded into the
+      // same Save button) -- nothing else is unaccounted for.
+      expect(titleCard.nextElementSibling).toBe(screen.getByTestId("resume-selection-card"));
+      expect(screen.getByTestId("resume-selection-card").nextElementSibling).toContainElement(
         screen.getByTestId("save-preferences-button"),
       );
     });
@@ -1427,6 +1556,281 @@ describe("PreferencesPage", () => {
       await advance(BOUND_MS);
 
       expect(api.suggestionCalls()).toBeLessThanOrEqual(1);
+    });
+  });
+
+  // --------------------------------------------------------------------
+  // Resume selection picker + "Add a resume" (ticket 7dff538, epic
+  // 2876bb5 child E). See stubResumeApi's own doc comment above for how
+  // these tests simulate the (real) GET/PATCH/PUT resume endpoints and
+  // the (not-yet-real, flagged) POST /resumes "add a resume" endpoint.
+  // --------------------------------------------------------------------
+  describe("resume selection and add-a-resume (ticket 7dff538)", () => {
+    async function renderResumesReady() {
+      const mounted = render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId("resume-list-loading")).not.toBeInTheDocument();
+      });
+      return mounted;
+    }
+
+    it('renders the exact heading "Search with and score match against which resumes?"', async () => {
+      stubResumeApi({ initialResumes: [makeResume()] });
+      await renderResumesReady();
+
+      // Epic 2876bb5 decision 7: this wording is deliberate and must NOT
+      // be reworded to "Score match against..." even though only scoring
+      // is actually affected -- see the component's own doc comment.
+      expect(screen.getByTestId("resume-selection-heading")).toHaveTextContent(
+        "Search with and score match against which resumes?",
+      );
+    });
+
+    it("renders zero checked boxes for a user with resumes but none selected, rather than faking a checked box", async () => {
+      stubResumeApi({
+        initialResumes: [
+          makeResume({ id: "r1", name: "Resume 1", selectedForScoring: false }),
+          makeResume({ id: "r2", name: "Resume 2", selectedForScoring: false }),
+        ],
+      });
+      await renderResumesReady();
+
+      expect(screen.getByTestId("resume-checkbox-r1")).not.toBeChecked();
+      expect(screen.getByTestId("resume-checkbox-r2")).not.toBeChecked();
+      expect(screen.queryByTestId("resume-selection-cap-reason")).not.toBeInTheDocument();
+    });
+
+    it("saves a checkbox toggle through PUT /resumes/selected-for-scoring as a full-replace set, and the check persists across a reload", async () => {
+      const api = stubResumeApi({
+        initialResumes: [
+          makeResume({ id: "r1", name: "Resume 1", selectedForScoring: false }),
+          makeResume({ id: "r2", name: "Resume 2", selectedForScoring: true }),
+        ],
+      });
+      const firstMount = await renderResumesReady();
+
+      fireEvent.click(screen.getByTestId("resume-checkbox-r1"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-checkbox-r1")).toBeChecked();
+      });
+      // Full-replace: the already-selected r2 must still be sent, not
+      // just the one id that was clicked.
+      expect(api.getSelectedForScoringCalls().at(-1)).toEqual(expect.arrayContaining(["r1", "r2"]));
+      expect(api.getSelectedForScoringCalls().at(-1)).toHaveLength(2);
+
+      // "Reloading the page" -- a genuinely fresh mount (the old one
+      // unmounted first), against the same (mutated) mock server state,
+      // same pattern as the existing expandNearbyCities reload test above.
+      firstMount.unmount();
+      await renderResumesReady();
+      expect(screen.getByTestId("resume-checkbox-r1")).toBeChecked();
+    });
+
+    it("disables a 4th checkbox at the cap of 3 with a visible reason, and unchecking one re-enables it", async () => {
+      stubResumeApi({
+        initialResumes: [
+          makeResume({ id: "r1", name: "Resume 1", selectedForScoring: true }),
+          makeResume({ id: "r2", name: "Resume 2", selectedForScoring: true }),
+          makeResume({ id: "r3", name: "Resume 3", selectedForScoring: true }),
+          makeResume({ id: "r4", name: "Resume 4", selectedForScoring: false }),
+        ],
+      });
+      await renderResumesReady();
+
+      expect(screen.getByTestId("resume-checkbox-r4")).toBeDisabled();
+      expect(screen.getByTestId("resume-selection-cap-reason")).toHaveTextContent(
+        "3 of 3 selected",
+      );
+      // Checked boxes stay enabled, so the user can uncheck one.
+      expect(screen.getByTestId("resume-checkbox-r1")).not.toBeDisabled();
+
+      fireEvent.click(screen.getByTestId("resume-checkbox-r1"));
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-checkbox-r1")).not.toBeChecked();
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-checkbox-r4")).not.toBeDisabled();
+      });
+      expect(screen.queryByTestId("resume-selection-cap-reason")).not.toBeInTheDocument();
+    });
+
+    it("surfaces a server-side too_many_selected rejection rather than swallowing it", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((url: string, init?: RequestInit) => {
+          if (url === SUGGESTIONS_URL) {
+            return Promise.resolve(jsonResponse({ suggestedTitles: [] }));
+          }
+          if (url === RESUMES_URL && (init?.method ?? "GET") === "GET") {
+            return Promise.resolve(
+              jsonResponse({
+                resumes: [
+                  makeResume({ id: "r1", selectedForScoring: false }),
+                  makeResume({ id: "r2", selectedForScoring: false }),
+                ],
+              }),
+            );
+          }
+          if (url === SELECTED_FOR_SCORING_URL) {
+            // Simulates a race against another tab/session: the server's
+            // own count disagrees with what this client believes, and
+            // rejects even though this UI's own cap check saw only 1
+            // selection and allowed the click through.
+            return Promise.resolve(
+              jsonResponse(
+                {
+                  error: "too_many_selected",
+                  message: "At most 3 resumes may be selected for scoring at a time.",
+                },
+                400,
+              ),
+            );
+          }
+          return Promise.resolve(jsonResponse(EMPTY_PREFERENCES));
+        }),
+      );
+      await renderResumesReady();
+
+      fireEvent.click(screen.getByTestId("resume-checkbox-r1"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-selection-error")).toHaveTextContent(
+          "At most 3 resumes may be selected for scoring at a time.",
+        );
+      });
+      // The checkbox must not show as checked -- it was never persisted.
+      expect(screen.getByTestId("resume-checkbox-r1")).not.toBeChecked();
+    });
+
+    it("renders no Add-a-resume form by default (ticket 0c56e1f, the backend route, hasn't landed -- review fix F1)", async () => {
+      stubResumeApi({ initialResumes: [] });
+      await renderResumesReady();
+
+      expect(screen.queryByTestId("add-resume-submit")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("add-resume-name-input")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("add-resume-file-input")).not.toBeInTheDocument();
+    });
+
+    it("blocks adding a resume with an empty name in the UI, before any request", async () => {
+      // Opts into the still-under-flag Add form (review fix F1) so this
+      // test can keep exercising it -- see ADD_RESUME_ENABLED's own doc
+      // comment in PreferencesPage.tsx.
+      vi.stubEnv("VITE_ADD_RESUME_ENABLED", "1");
+      const api = stubResumeApi({ initialResumes: [] });
+      await renderResumesReady();
+
+      const nameInput = screen.getByTestId("add-resume-name-input") as HTMLInputElement;
+      // Defaulted to "Resume 1" (epic 2876bb5 decision 2's revision) --
+      // clear it to exercise the empty-name block.
+      expect(nameInput.value).toBe("Resume 1");
+      fireEvent.change(nameInput, { target: { value: "" } });
+
+      const file = new File(["%PDF-1.4"], "resume.pdf", { type: "application/pdf" });
+      fireEvent.change(screen.getByTestId("add-resume-file-input"), {
+        target: { files: [file] },
+      });
+
+      expect(screen.getByTestId("add-resume-submit")).toBeDisabled();
+
+      const postCallsBefore = api.fetchMock.mock.calls.filter(
+        ([url, init]) =>
+          url === RESUMES_URL && (init as RequestInit | undefined)?.method === "POST",
+      ).length;
+      fireEvent.click(screen.getByTestId("add-resume-submit"));
+      const postCallsAfter = api.fetchMock.mock.calls.filter(
+        ([url, init]) =>
+          url === RESUMES_URL && (init as RequestInit | undefined)?.method === "POST",
+      ).length;
+      expect(postCallsAfter).toBe(postCallsBefore);
+    });
+
+    it("adds resumes repeatedly (4, to exercise the unlimited-storage/3-selection-cap distinction) and defaults each new name to the next number", async () => {
+      // See the previous test's comment -- same opt-in (review fix F1).
+      vi.stubEnv("VITE_ADD_RESUME_ENABLED", "1");
+      stubResumeApi({ initialResumes: [] });
+      await renderResumesReady();
+
+      // Awaits the NEXT default name specifically (review fix F6), not
+      // just "became non-empty" -- the field is never actually "" at
+      // this point (handleAddResume sets a fresh default immediately
+      // after a successful add), so that weaker assertion resolved on
+      // the very first tick and sequenced nothing: with four adds fired
+      // back-to-back off a loop with no real await, this was effectively
+      // the only thing serializing them, while asserting nothing the
+      // test's own title claims.
+      async function addOneResume(expectedNextName: string) {
+        const nameInput = screen.getByTestId("add-resume-name-input") as HTMLInputElement;
+        const file = new File(["%PDF-1.4"], "resume.pdf", { type: "application/pdf" });
+        fireEvent.change(screen.getByTestId("add-resume-file-input"), {
+          target: { files: [file] },
+        });
+        fireEvent.click(screen.getByTestId("add-resume-submit"));
+        await waitFor(() => {
+          expect(nameInput.value).toBe(expectedNextName);
+        });
+      }
+
+      expect((screen.getByTestId("add-resume-name-input") as HTMLInputElement).value).toBe(
+        "Resume 1",
+      );
+
+      for (let i = 0; i < 4; i += 1) {
+        await addOneResume(`Resume ${i + 2}`);
+      }
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId(/^resume-row-/)).toHaveLength(4);
+      });
+      // Storage is unlimited -- all 4 exist -- but NONE are auto-selected.
+      // Ticket 2d37e3f (merged as a76ab2e) auto-selects a user's FIRST
+      // resume at OAuth LINK time only -- it doesn't apply here at all,
+      // since every resume in this test is added through an already
+      // signed-in "Add a resume" flow, nowhere near that code path. The
+      // cap only bites selection, never storage.
+      for (const checkbox of screen.getAllByTestId(/^resume-checkbox-/)) {
+        expect(checkbox).not.toBeChecked();
+        expect(checkbox).not.toBeDisabled();
+      }
+      expect((screen.getByTestId("add-resume-name-input") as HTMLInputElement).value).toBe(
+        "Resume 5",
+      );
+    });
+
+    it("renames a resume via PATCH /resumes/:id and shows the new name immediately, with no reload", async () => {
+      stubResumeApi({ initialResumes: [makeResume({ id: "r1", name: "Resume 1" })] });
+      await renderResumesReady();
+
+      expect(screen.getByTestId("resume-name-r1")).toHaveTextContent("Resume 1");
+
+      fireEvent.click(screen.getByTestId("resume-rename-button-r1"));
+      fireEvent.change(screen.getByTestId("resume-rename-input-r1"), {
+        target: { value: "Backend-focused resume" },
+      });
+      fireEvent.click(screen.getByTestId("resume-rename-save-r1"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-name-r1")).toHaveTextContent("Backend-focused resume");
+      });
+      // No full page reload happened -- the save button from the rest of
+      // the form is still the same mounted instance.
+      expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+    });
+
+    it("blocks renaming to an empty name in the UI", async () => {
+      stubResumeApi({ initialResumes: [makeResume({ id: "r1", name: "Resume 1" })] });
+      await renderResumesReady();
+
+      fireEvent.click(screen.getByTestId("resume-rename-button-r1"));
+      fireEvent.change(screen.getByTestId("resume-rename-input-r1"), {
+        target: { value: "   " },
+      });
+
+      expect(screen.getByTestId("resume-rename-save-r1")).toBeDisabled();
     });
   });
 });
