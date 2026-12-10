@@ -103,7 +103,7 @@ export function ResumeScoreBars({
       */}
       <p
         data-testid="resume-score-label"
-        className="text-[10px] uppercase tracking-wide text-muted-foreground"
+        className="text-center text-[10px] uppercase tracking-wide text-muted-foreground"
       >
         How well did your resume(s) score against this job?
       </p>
@@ -141,7 +141,30 @@ export function ResumeScoreBars({
         data-testid="resume-score-rationale-toggle"
         aria-expanded={rationaleOpen}
         onClick={() => setRationaleOpen((value) => !value)}
-        className="mt-0.5 self-start text-left text-[11px] text-muted-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        /*
+         * Ticket 845838f: Nicole asked to centre this toggle, but its text
+         * CHANGES on click ("Why these scores" -> "Hide resume rationale"),
+         * so a plain `self-start`-less centred box would recentre itself
+         * around a wider string and visibly jump sideways out from under
+         * the user's cursor at the exact moment they click it.
+         *
+         * Fix: `self-center` (override the flex-col parent's default
+         * `align-items: stretch`, same role `self-start` played before) so
+         * the box hugs its content and centres horizontally, PLUS a fixed
+         * `min-w-[107px]` so that content-hugged width never changes
+         * between the two strings -- only the text inside swaps.
+         *
+         * 107px = ceil(106.3125px), "Hide resume rationale" (the longer of
+         * the two strings) measured as the actual rendered width of this
+         * exact button (`getBoundingClientRect().width`, Chromium,
+         * `text-[11px]` with this app's real compiled Tailwind, no custom
+         * font-family) -- not a guessed `ch` value, which would be wrong
+         * here since the two strings differ in character WIDTHS as well as
+         * count (e.g. "i" vs "h"). "Why these scores" measures 85.25px at
+         * the same font, so 107px comfortably fits both with zero clipping
+         * and the shorter string centres inside the reserved space.
+         */
+        className="mt-0.5 min-w-[107px] self-center text-center text-[11px] text-muted-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
       >
         {rationaleOpen ? "Hide resume rationale" : "Why these scores"}
       </button>

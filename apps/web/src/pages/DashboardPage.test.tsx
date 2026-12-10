@@ -2139,6 +2139,103 @@ describe("DashboardPage", () => {
       });
     });
 
+    it("centres the score-bar label and the rationale toggle, reserves the toggle's longer string's width so it holds its horizontal position across both button states, and leaves the rationale prose and bar-grid cells left/right-aligned as before -- ticket 845838f", async () => {
+      // Ticket 845838f: Nicole asked to centre exactly two elements
+      // (`resume-score-label`, `resume-score-rationale-toggle`) and
+      // explicitly NOT the rationale prose or anything in the bar grid.
+      // jsdom does no layout, so it cannot see the pixel claim that
+      // matters most here (the toggle's `getBoundingClientRect().left`
+      // staying put across the text swap) -- that was verified by
+      // rendering the real component in Chromium with real compiled
+      // Tailwind (`left` was 118 before the click, 118 after opening,
+      // and 118 after closing again; width was a constant 107px in all
+      // three states). This test only pins the CLASS-LEVEL mechanism
+      // (`text-center` on the label, `min-w-[107px] self-center
+      // text-center` on the toggle, present and unchanged across both of
+      // the toggle's text states) and the exclusions, not the pixels.
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Centered Co",
+            role: "A",
+            resumeScores: [
+              makeResumeScore({
+                resumeId: "r1",
+                resumeName: "Senior Frontend",
+                matchScore: 91,
+                rationale: "Strong backend overlap; missing recent Kubernetes experience.",
+              }),
+              makeResumeScore({ resumeId: "r2", resumeName: "Eng Manager", matchScore: 64 }),
+            ],
+            bestMatchScore: 91,
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+
+      // IN: the two elements Nicole asked to centre.
+      expect(screen.getByTestId("resume-score-label")).toHaveClass("text-center");
+
+      const toggle = screen.getByTestId("resume-score-rationale-toggle");
+      expect(toggle).toHaveClass("text-center");
+      expect(toggle).toHaveClass("self-center");
+      expect(toggle).not.toHaveClass("self-start");
+      expect(toggle).not.toHaveClass("text-left");
+      // The width-reservation mechanism this ticket's hazard requires:
+      // a fixed min-width sized to the longer of the two strings, so the
+      // box's content-hugged width -- and therefore its centred
+      // position -- cannot change when the text inside it swaps.
+      expect(toggle).toHaveClass("min-w-[107px]");
+      expect(toggle.textContent).toBe("Why these scores");
+
+      // Every interaction property the button had before must survive:
+      // aria-expanded, the hover underline, and the focus-visible ring.
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      expect(toggle).toHaveClass("hover:underline");
+      expect(toggle).toHaveClass("focus-visible:ring-1");
+      expect(toggle).toHaveClass("focus-visible:ring-ring");
+
+      fireEvent.click(toggle);
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-score-rationale")).toBeInTheDocument();
+      });
+
+      // Same element, same classes (including the same min-width), just
+      // different text -- the reservation does not depend on which
+      // string is currently rendered.
+      expect(toggle.textContent).toBe("Hide resume rationale");
+      expect(toggle).toHaveClass("min-w-[107px]");
+      expect(toggle).toHaveClass("text-center");
+      expect(toggle).toHaveClass("self-center");
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+
+      // OUT: the rationale prose stays left-aligned (no text-center) --
+      // the longest text on the card, and the thing Nicole was most
+      // explicit about NOT centring.
+      for (const row of screen.getAllByTestId("resume-score-rationale-row")) {
+        expect(row).not.toHaveClass("text-center");
+      }
+
+      // OUT: the bar grid is untouched by this ticket -- names stay
+      // left-aligned, scores stay right-aligned (never centred).
+      for (const nameLabel of screen.getAllByTestId("resume-name-label")) {
+        expect(nameLabel).toHaveClass("text-left");
+        expect(nameLabel).not.toHaveClass("text-center");
+      }
+      for (const number of screen.getAllByTestId("resume-score-bar-number")) {
+        expect(number).toHaveClass("text-right");
+        expect(number).not.toHaveClass("text-center");
+      }
+    });
+
     it("has no rationale disclosure at all for an application with no checked resumes", async () => {
       const body: ListApplicationsResponse = {
         applications: [
