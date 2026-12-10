@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type {
   ApplicationPreferences,
   ApplicationStatus,
@@ -2083,6 +2084,107 @@ export async function findSelectedResumeFilesForUser(
 // maps both to the same 404, same posture as every other per-resource
 // route in this app.
 // --------------------------------------------------------------------------
+
+export interface CreateResumeForUserInput {
+  /** The SIGNED-IN user this resume belongs to, taken from the session -- never from the request body. */
+  userId: string;
+  fileName: string;
+  contentType: string;
+  fileBytes: Buffer;
+  /**
+   * Required, and already trimmed and validated by the caller --
+   * validateResumeName in src/resumes/name.ts, which POST /resumes runs
+   * before ever calling in here. Deliberately NOT optional, unlike
+   * createAnonymousResumeUploadInput's own `name`: that function's
+   * fallback exists for callers with no session and no opinion (mostly
+   * test fixtures), whereas every caller of this one has a session, which
+   * is exactly what makes a required name cheap (epic 2876bb5 decision 2
+   * as revised -- no filename inference anywhere, and numbering like
+   * "Resume 2" is the client's job, not this layer's).
+   */
+  name: string;
+}
+
+/**
+ * What goes in resumes.correlation_token_hash for a resume uploaded by an
+ * ALREADY-SIGNED-IN user (POST /resumes, ticket 0c56e1f). There is no
+ * correlation token on that path at all: the column exists to carry an
+ * anonymous upload across the trip to Google's consent screen (see the
+ * create-resumes migration's header comment), and a signed-in upload has
+ * nothing to correlate -- it knows its user_id at INSERT time.
+ *
+ * The column is NOT NULL and UNIQUE, so the row still needs a value.
+ * Deliberately a per-row random sentinel rather than either of the two
+ * alternatives:
+ *
+ *  - NOT a migration making the column nullable. That is a schema change
+ *    against a live dev database for a column whose only reader
+ *    (findPendingResumeByCorrelationTokenHash) already filters
+ *    `user_id IS NULL` and so can never see these rows anyway. The
+ *    ticket's own scope is "a new insert that writes user_id", not a
+ *    schema change.
+ *  - NOT hashToken(generateToken()). That would also be unguessable, but
+ *    it would be INDISTINGUISHABLE from a real pending-upload hash. This
+ *    value's "authenticated-upload:" prefix is not valid SHA-256 hex, so
+ *    no value a client can put in the fjf_resume_token cookie can ever
+ *    hash to it -- the row is unreachable through the pre-auth linking
+ *    path by CONSTRUCTION, not merely because that path's queries also
+ *    require `user_id IS NULL`. Two independent reasons, and the stored
+ *    value says plainly in `psql` which path created the row.
+ *
+ * randomUUID() (not a constant) because the column is UNIQUE: a fixed
+ * sentinel would let exactly one signed-in upload ever succeed, and the
+ * second would fail on the unique index.
+ */
+function authenticatedUploadCorrelationValue(): string {
+  return `authenticated-upload:${randomUUID()}`;
+}
+
+/**
+ * Stores a resume for an ALREADY-SIGNED-IN user: the authenticated
+ * counterpart to createAnonymousResumeUpload (ticket 0c56e1f, epic
+ * 2876bb5). `user_id` is written at INSERT time, so there is no pending
+ * row, no correlation cookie and no later linking step -- the resume is
+ * owned by `userId` from the moment it exists, and shows up in that
+ * user's own GET /resumes immediately.
+ *
+ * `selected_for_scoring` is left to the column default (false): a newly
+ * added resume arrives UNSELECTED, deliberately. Selection is explicit,
+ * via setSelectedResumesForScoring below, which is where the 3-resume cap
+ * (epic 2876bb5 decision 1) lives -- auto-selecting here would have to
+ * either silently exceed that cap or silently deselect something the user
+ * chose. Ticket 2d37e3f's "a user's FIRST resume is selected by default"
+ * (decision 9) is a LINK-TIME rule in the OAuth callback
+ * (linkPendingResumeToUser) and deliberately does not apply here: a user
+ * reaching this function already has a session, and therefore already
+ * went through that flow.
+ */
+export async function createResumeForUser(input: CreateResumeForUserInput): Promise<Resume> {
+  if (input.name.trim() === "") {
+    // Same belt-and-suspenders posture as createAnonymousResumeUpload's
+    // and renameResume's own guards: unreachable given POST /resumes'
+    // validation, but `name` is this table's one NOT NULL invariant and a
+    // regression upstream must fail loudly here rather than store a blank
+    // name.
+    throw new Error("createResumeForUser: name must not be empty");
+  }
+
+  const result = await getPool().query<ResumeRow>(
+    `INSERT INTO resumes (correlation_token_hash, user_id, file_name, content_type, file_size, file_bytes, name)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)
+     RETURNING ${RESUME_SELECT}`,
+    [
+      authenticatedUploadCorrelationValue(),
+      input.userId,
+      input.fileName,
+      input.contentType,
+      input.fileBytes.length,
+      input.fileBytes,
+      input.name.trim(),
+    ],
+  );
+  return mapResumeRow(result.rows[0]);
+}
 
 /**
  * A signed-in user's own resumes, most recently uploaded first -- same

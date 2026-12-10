@@ -8,6 +8,7 @@ import { requireSession } from "../auth/session.js";
 import { generateToken, hashToken } from "../auth/tokens.js";
 import {
   createAnonymousResumeUpload,
+  createResumeForUser,
   listResumesForUser,
   renameResume,
   setSelectedResumesForScoring,
@@ -15,6 +16,7 @@ import {
 } from "../db/queries.js";
 import type { Resume } from "../db/types.js";
 import {
+  MAX_RESUME_SIZE_BYTES,
   MAX_SELECTED_RESUMES_FOR_SCORING,
   RESUME_TOKEN_COOKIE_NAME,
   resumeTokenCookieOptions,
@@ -29,6 +31,7 @@ import { validateResumeName } from "./name.js";
  *
  *     POST /onboarding/resume                 -- pre-auth, unauthenticated
  *     GET  /resumes                           -- requireSession
+ *     POST /resumes                           -- requireSession
  *     PATCH /resumes/:id                      -- requireSession
  *     PUT  /resumes/selected-for-scoring       -- requireSession
  *
@@ -47,7 +50,15 @@ import { validateResumeName } from "./name.js";
  * resume, no sign-in" -- this module does not gate anything on its own; it
  * only produces the state that route and the OAuth callback depend on.
  *
- * The three signed-in endpoints all use requireSession (src/auth/
+ * POST /resumes (ticket 0c56e1f) is the AUTHENTICATED upload, added later
+ * than the rest: child A shipped list/rename/select and child E shipped
+ * the "Add a resume" UI, but until this route existed the only upload
+ * endpoint in the app was the pre-auth one above, which cannot attach an
+ * upload to an existing session. It shares that route's multipart
+ * handling, 10MB limit and drain-before-validate shape, and nothing else
+ * -- no correlation token, no cookie, no linking step.
+ *
+ * The four signed-in endpoints all use requireSession (src/auth/
  * session.ts) and filter every query on the signed-in user's own id --
  * the same per-user ownership pattern every other per-user route in this
  * app already uses (see e.g. applications/routes.ts's not-interested
@@ -270,6 +281,198 @@ export function registerResumeRoutes(app: FastifyInstance): void {
       reply.setCookie(RESUME_TOKEN_COOKIE_NAME, token, resumeTokenCookieOptions());
 
       return { status: "received" };
+    },
+  );
+
+  /**
+   * Uploads an ADDITIONAL resume for an already-signed-in user (ticket
+   * 0c56e1f, epic 2876bb5) -- the backend "Add a resume" in search
+   * preferences (apps/web's PreferencesPage) has always called. Multipart,
+   * one file part named `resume`, plus a REQUIRED `name` field, and the
+   * created resume comes back in exactly the same ResumeSummaryResponse
+   * shape as a GET /resumes entry.
+   *
+   * SAME multipart machinery as POST /onboarding/resume above, deliberately
+   * reused rather than re-invented: @fastify/multipart as registered in
+   * app.ts (`limits: { fileSize: MAX_RESUME_SIZE_BYTES, files: 1 }`),
+   * request.parts() rather than request.file() (see that route's doc
+   * comment for the measured TCP-chunk race that makes request.file() read
+   * `name` back as null), and validateResumeName from ./name.js.
+   *
+   * WHAT ACTUALLY BOUNDS THIS REQUEST, measured rather than assumed (an
+   * earlier version of this comment claimed the 10MB cap was "whichever of
+   * bodyLimit (whole request) or the plugin's fileSize (one part) trips
+   * first", which is wrong -- fable review on ticket 0c56e1f caught it and
+   * demonstrated the hole, and the numbers below are from re-measuring it
+   * here):
+   *
+   *  - fileSize (10MB, MAX_RESUME_SIZE_BYTES, app.ts): per FILE. An 11MB
+   *    file answers 413 FST_REQ_FILE_TOO_LARGE and stores nothing. This is
+   *    the one limit that does what the ticket asked for, and the only
+   *    part of the old claim that was true.
+   *  - files: 1 (app.ts): a second file part answers 413 FST_FILES_LIMIT.
+   *  - parts: 1000 (@fastify/multipart's own default, not set by this app):
+   *    1,100 parts answers 413 FST_PARTS_LIMIT.
+   *  - fieldSize: busboy's 1MB default (also not set by this app) -- and it
+   *    does NOT reject. busboy TRUNCATES an over-long field value and
+   *    @fastify/multipart passes the truncation through on the part
+   *    (`valueTruncated`) without erroring for a non-JSON field, so a
+   *    1,200,000-byte field answers 200. Harmless for `name` specifically,
+   *    which validateResumeName caps at 200 characters either way.
+   *  - `bodyLimit` is a NO-OP on the multipart path. Fastify only enforces
+   *    it in rawBody() for string/buffer content-type parsers
+   *    (fastify/lib/content-type-parser.js); @fastify/multipart's parser is
+   *    a pass-through, so nothing ever compares the whole body against it.
+   *    Measured: a 15,001,243-byte body -- fifteen 1,000,000-byte junk
+   *    fields plus a tiny file -- answers 200. It is kept here anyway,
+   *    matching the sibling route, because it is NOT dead for a
+   *    non-multipart POST to this URL (Fastify's JSON parser does go
+   *    through rawBody); it simply bounds nothing on the path that reaches
+   *    the upload logic below.
+   *
+   * So the TOTAL body size of a multipart upload is effectively unbounded
+   * here (~1000 parts x ~1MB of field value each), and no comment should
+   * claim otherwise. Deliberately NOT fixed on this ticket: the identical
+   * hole exists on POST /onboarding/resume above, where it matters more
+   * because that route is UNAUTHENTICATED, and ticket 87295d9 owns
+   * hardening it for both. That route's own doc comment, app.ts's
+   * registration comment and config.ts's MAX_RESUME_SIZE_BYTES comment all
+   * still carry the same wrong bodyLimit claim this one did -- left to
+   * 87295d9 rather than half-corrected from here. (The 10MB number itself
+   * is MAX_RESUME_SIZE_BYTES on this route rather than the sibling's
+   * inlined `10 * 1024 * 1024` literal; unifying that literal is ticket
+   * 81686fc's.)
+   *
+   * OWNERSHIP comes from the session and ONLY from the session:
+   * `request.authUser.id`, set by requireSession, is handed to
+   * createResumeForUser as the row's user_id. There is deliberately no
+   * `userId`/`user_id` field read off the multipart body -- a client
+   * cannot name the account a resume lands in, and any such field it
+   * sends is ignored like any other unknown part. Same per-user ownership
+   * pattern as the three routes below, not a new mechanism.
+   *
+   * NAME IS REQUIRED here, unlike the pre-auth route. That route's
+   * leniency (an omitted `name` falling back to the literal "Resume 1")
+   * exists to keep a blocking field off the splash page, the app's
+   * conversion step -- epic 2876bb5 decision 2 as revised. Neither half
+   * of that reasoning applies once there is a session, so an omitted,
+   * empty or whitespace-only name is simply rejected, same posture as
+   * PATCH /resumes/:id. Default-name NUMBERING ("Resume 2", "Resume 3",
+   * ...) is the client's job and stays there (apps/web computes it from
+   * the list it already has); this route validates and stores what it is
+   * given and infers nothing from the filename.
+   *
+   * THE NEW RESUME ARRIVES UNSELECTED. Selection is explicit, through PUT
+   * /resumes/selected-for-scoring below, which is where the cap of 3
+   * (epic 2876bb5 decision 1) is enforced -- so auto-selecting here is not
+   * merely out of scope, it is unimplementable without either breaking
+   * that cap or silently deselecting a resume the user chose. See
+   * createResumeForUser's own comment on why decision 9's "first resume is
+   * selected by default" is a link-time rule that cannot apply here.
+   *
+   * DELIBERATELY NO RESUME ANALYSIS / TITLE SUGGESTIONS, flagged rather
+   * than quietly omitted. Epic 2876bb5 decision 5 says a second resume
+   * should run the suggestion pass and offer any NEW titles as
+   * suggestions. The existing pipeline does NOT key off a resumes INSERT:
+   * the only caller of ResumeAnalysisScheduler.schedule() is the Google
+   * OAuth callback (src/auth/routes.ts), fired on the id
+   * linkPendingResumeToUser returns, and the scheduler is not even in
+   * scope in this module (app.ts hands it to registerAuthRoutes alone).
+   * So a resume added here is stored, listed and scorable, but
+   * un-analyzed -- decision 5 needs its own ticket (wiring the scheduler
+   * into this route and deciding what "offer NEW titles" means against
+   * f1e686b's "cleared stays cleared"), not a silent expansion of this
+   * one.
+   *
+   * THE MULTIPART STREAM IS FULLY DRAINED BEFORE ANY VALIDATION CAN
+   * REJECT. The `for await` loop below runs to completion first and every
+   * rejection happens AFTER it, so a bad name or a missing file part
+   * never abandons a half-read upload -- the same property the 7d905d5
+   * review verified on the pre-auth route, and the reason validation is
+   * not folded into the loop where an early `return` would read more
+   * naturally. The two checks that necessarily precede the body are
+   * requireSession's 401 and the isMultipart() 415; both answer before
+   * any part is parsed (and so never leave busboy holding a paused file
+   * stream), and Node's own http server dumps the unread remainder once
+   * the response finishes, which keeps the connection reusable -- see
+   * test/resume-upload.test.ts, which asserts exactly that over a real
+   * socket for every rejection path, rather than by inspection.
+   */
+  app.post(
+    "/resumes",
+    { preHandler: requireSession, bodyLimit: MAX_RESUME_SIZE_BYTES },
+    async (request, reply): Promise<ResumeSummaryResponse | FastifyReply> => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+
+      if (!request.isMultipart()) {
+        return reply.code(415).send({
+          error: "unsupported_media_type",
+          message: "Expected a multipart/form-data upload.",
+        });
+      }
+
+      let fileName: string | undefined;
+      let contentType: string | undefined;
+      let fileBytes: Buffer | undefined;
+      let rawName: string | undefined;
+
+      for await (const part of request.parts()) {
+        if (part.type === "file") {
+          if (fileBytes !== undefined) {
+            // Unreachable while app.ts keeps `files: 1` (the plugin 413s a
+            // second file part before this runs) -- defensive "keep the
+            // first" rather than silently overwriting it, same as the
+            // pre-auth route.
+            continue;
+          }
+          fileName = part.filename;
+          contentType = part.mimetype;
+          // Can throw @fastify/multipart's RequestFileTooLargeError, which
+          // Fastify's default error handler maps to 413 -- deliberately
+          // left uncaught, same as the pre-auth route.
+          fileBytes = await part.toBuffer();
+        } else if (part.fieldname === "name" && typeof part.value === "string") {
+          rawName = part.value;
+        }
+        // Any other field (including a `userId` a client might try) is
+        // read off the wire and ignored -- see this route's doc comment.
+      }
+
+      if (fileBytes === undefined || fileName === undefined || contentType === undefined) {
+        return reply
+          .code(400)
+          .send({ error: "missing_file", message: "No resume file was provided." });
+      }
+
+      // Omitted gets its own error code and message rather than falling
+      // through to validateResumeName's "name must be a string.", which
+      // is accurate but unhelpful for a field that simply was not sent.
+      if (rawName === undefined) {
+        return badRequest(
+          reply,
+          "missing_name",
+          "A name is required. Send a `name` field alongside the file.",
+        );
+      }
+      const nameResult = validateResumeName(rawName);
+      if (!nameResult.ok) {
+        return badRequest(reply, "invalid_name", nameResult.message);
+      }
+
+      const resume = await createResumeForUser({
+        userId: user.id,
+        fileName,
+        contentType,
+        fileBytes,
+        name: nameResult.value,
+      });
+
+      // 200, not 201: no route in this app answers 201, including the
+      // sibling POST /onboarding/resume that also creates a resumes row,
+      // and apps/web's addResume only checks response.ok. Consistency with
+      // the existing surface over REST purism, same call every other POST
+      // here already made.
+      return toResumeSummaryResponse(resume);
     },
   );
 
