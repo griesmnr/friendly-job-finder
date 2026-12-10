@@ -8,8 +8,10 @@ import {
   createUser,
   findLatestResumeFileForUser,
   findPendingResumeByCorrelationTokenHash,
+  linkPendingResumeToUser,
   linkResumeToUser,
   saveResumeAnalysis,
+  setSelectedResumesForScoring,
 } from "../src/db/queries.js";
 import type { AnthropicMessagesClient } from "../src/integrations/anthropic/client.js";
 import {
@@ -375,6 +377,243 @@ describe("linkResumeToUser", () => {
     const linked = await linkResumeToUser("no-such-hash-exists", user.id);
 
     expect(linked).toBe(false);
+  });
+});
+
+// --------------------------------------------------------------------------
+// AUTO-SELECTING A USER'S FIRST RESUME FOR SCORING (ticket 2d37e3f, epic
+// 2876bb5 decision 9). Nicole, verbatim: "The first resume will be there
+// the first time with it checked."
+//
+// Tested at the query layer here, because linkPendingResumeToUser's UPDATE
+// is where the rule lives; test/auth.test.ts covers the same rule through
+// the real HTTP sign-in flow, including the two paths that must NOT
+// auto-select (8749d39's re-grant and 3d76870's leftover cookie).
+// --------------------------------------------------------------------------
+
+describe("auto-selecting a user's first resume for scoring (ticket 2d37e3f)", () => {
+  /** An anonymous (user_id NULL) upload under `hash`, as the splash page makes. */
+  async function pendingUpload(hash: string, name: string): Promise<string> {
+    const created = await createAnonymousResumeUpload({
+      correlationTokenHash: hash,
+      fileName: `${name}.pdf`,
+      contentType: "application/pdf",
+      fileBytes: Buffer.from("%PDF-1.4 auto-select test"),
+      name,
+    });
+    return created.id;
+  }
+
+  /** The correlation hashes of this user's CHECKED resumes, sorted. */
+  async function checkedHashes(userId: string): Promise<string[]> {
+    const rows = await pool.query<{ correlation_token_hash: string }>(
+      `SELECT correlation_token_hash
+         FROM resumes
+        WHERE user_id = $1 AND selected_for_scoring
+        ORDER BY correlation_token_hash`,
+      [userId],
+    );
+    return rows.rows.map((row) => row.correlation_token_hash);
+  }
+
+  /** Every resume this user owns: correlation hash -> selected_for_scoring. */
+  async function selectionByHash(userId: string): Promise<Map<string, boolean>> {
+    const rows = await pool.query<{
+      correlation_token_hash: string;
+      selected_for_scoring: boolean;
+    }>("SELECT correlation_token_hash, selected_for_scoring FROM resumes WHERE user_id = $1", [
+      userId,
+    ]);
+    return new Map(rows.rows.map((row) => [row.correlation_token_hash, row.selected_for_scoring]));
+  }
+
+  it("checks a brand-new user's FIRST resume as it links it", async () => {
+    const user = await createUser("first-resume-checked@example.com");
+    const resumeId = await pendingUpload("auto-select-first", "Resume 1");
+
+    expect(await linkPendingResumeToUser("auto-select-first", user.id)).toBe(resumeId);
+
+    expect(await checkedHashes(user.id)).toEqual(["auto-select-first"]);
+  });
+
+  it("does NOT check a second resume once the user already has one checked", async () => {
+    const user = await createUser("second-resume-unchecked@example.com");
+    await pendingUpload("auto-select-one", "Resume 1");
+    await pendingUpload("auto-select-two", "Resume 2");
+
+    expect(await linkPendingResumeToUser("auto-select-one", user.id)).not.toBeNull();
+    expect(await linkPendingResumeToUser("auto-select-two", user.id)).not.toBeNull();
+
+    // Both linked; only the first is checked.
+    expect(await selectionByHash(user.id)).toEqual(
+      new Map([
+        ["auto-select-one", true],
+        ["auto-select-two", false],
+      ]),
+    );
+  });
+
+  it("never pushes the checked count above the 3-resume cap (epic 2876bb5 decision 1)", async () => {
+    const user = await createUser("cap-respected@example.com");
+    const ids: string[] = [];
+    for (const n of [1, 2, 3]) {
+      ids.push(await pendingUpload(`auto-select-cap-${n}`, `Resume ${n}`));
+      expect(await linkPendingResumeToUser(`auto-select-cap-${n}`, user.id)).not.toBeNull();
+    }
+    expect((await setSelectedResumesForScoring(user.id, ids)).ok).toBe(true);
+
+    await pendingUpload("auto-select-cap-4", "Resume 4");
+    expect(await linkPendingResumeToUser("auto-select-cap-4", user.id)).not.toBeNull();
+
+    expect(await checkedHashes(user.id)).toHaveLength(3);
+    expect((await selectionByHash(user.id)).get("auto-select-cap-4")).toBe(false);
+  });
+
+  it("repairs a user who HAS resumes but none checked -- the next linked one gets checked", async () => {
+    // The self-healing half of the NOT EXISTS condition: anyone who
+    // onboarded before this ticket, or who unchecked everything in
+    // preferences, would otherwise have a permanently unscored dashboard.
+    const user = await createUser("self-healing@example.com");
+    await pendingUpload("auto-select-stale", "Resume 1");
+    expect(await linkPendingResumeToUser("auto-select-stale", user.id)).not.toBeNull();
+    expect((await setSelectedResumesForScoring(user.id, [])).ok).toBe(true);
+    expect(await checkedHashes(user.id)).toEqual([]);
+
+    await pendingUpload("auto-select-repair", "Resume 2");
+    expect(await linkPendingResumeToUser("auto-select-repair", user.id)).not.toBeNull();
+
+    expect(await checkedHashes(user.id)).toEqual(["auto-select-repair"]);
+  });
+
+  it("checks NOTHING when the hash matches no pending upload (the 8749d39 re-grant shape, at the query layer)", async () => {
+    const user = await createUser("nothing-linked@example.com");
+    await pendingUpload("auto-select-owned", "Resume 1");
+    expect(await linkPendingResumeToUser("auto-select-owned", user.id)).not.toBeNull();
+    expect((await setSelectedResumesForScoring(user.id, [])).ok).toBe(true);
+    const before = await selectionByHash(user.id);
+
+    expect(await linkPendingResumeToUser("auto-select-no-such-hash", user.id)).toBeNull();
+
+    // A call that links nothing must not quietly check something else.
+    expect(await selectionByHash(user.id)).toEqual(before);
+    expect(await checkedHashes(user.id)).toEqual([]);
+  });
+
+  it("cannot check a resume onto the WRONG user when an already-linked hash is replayed (ticket 3d76870, tested with a real second user)", async () => {
+    const userA = await createUser("replay-owner@example.com");
+    const userB = await createUser("replay-other@example.com");
+    const resumeId = await pendingUpload("auto-select-replayed", "Resume 1");
+    expect(await linkPendingResumeToUser("auto-select-replayed", userA.id)).toBe(resumeId);
+    expect(await checkedHashes(userA.id)).toEqual(["auto-select-replayed"]);
+
+    // User B presents the same (retained, stolen or guessed) hash.
+    expect(await linkPendingResumeToUser("auto-select-replayed", userB.id)).toBeNull();
+
+    // A's resume is untouched -- still A's, still checked for A.
+    const row = await pool.query<{ user_id: string; selected_for_scoring: boolean }>(
+      "SELECT user_id, selected_for_scoring FROM resumes WHERE correlation_token_hash = $1",
+      ["auto-select-replayed"],
+    );
+    expect(row.rows[0].user_id).toBe(userA.id);
+    expect(row.rows[0].selected_for_scoring).toBe(true);
+    // And B gained nothing at all.
+    expect(await selectionByHash(userB.id)).toEqual(new Map());
+  });
+
+  it("WAITS on the user's row: a concurrent callback that commits a checked resume first wins, and the second links WITHOUT checking", async () => {
+    // The deterministic half of the concurrency requirement, and a
+    // mutation test for the lock itself. A plain single-statement
+    // `selected_for_scoring = NOT EXISTS (...)` is NOT enough under READ
+    // COMMITTED: each statement evaluates its subquery against its own
+    // snapshot, so two callbacks for the same user with different
+    // correlation tokens both see "nothing checked" and both check one
+    // (measured against a real Postgres: two of two). The lock below is
+    // what prevents it -- remove it from linkPendingResumeToUser and the
+    // "still waiting" assertion fails immediately.
+    const user = await createUser("concurrent-callbacks@example.com");
+    await pendingUpload("auto-select-race-a", "Resume A");
+    await pendingUpload("auto-select-race-b", "Resume B");
+
+    const blocker = await pool.connect();
+    try {
+      await blocker.query("BEGIN");
+      // Stands in for the OTHER callback's transaction, holding exactly the
+      // lock linkPendingResumeToUser takes.
+      await blocker.query("SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE", [user.id]);
+
+      let resolvedId: string | null | undefined;
+      let failure: unknown;
+      const pending = linkPendingResumeToUser("auto-select-race-a", user.id);
+      pending.then(
+        (id) => {
+          resolvedId = id;
+        },
+        (err) => {
+          failure = err;
+        },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(failure).toBeUndefined();
+      expect(resolvedId).toBeUndefined();
+
+      // The other callback links ITS upload, checks it, and commits.
+      await blocker.query(
+        `UPDATE resumes SET user_id = $1, selected_for_scoring = true
+          WHERE correlation_token_hash = $2 AND user_id IS NULL`,
+        [user.id, "auto-select-race-b"],
+      );
+      await blocker.query("COMMIT");
+
+      expect(await pending).not.toBeNull();
+    } finally {
+      await blocker.query("ROLLBACK").catch(() => {});
+      blocker.release();
+    }
+
+    // Exactly one checked resume, and it is the one that committed first.
+    expect(await selectionByHash(user.id)).toEqual(
+      new Map([
+        ["auto-select-race-a", false],
+        ["auto-select-race-b", true],
+      ]),
+    );
+  });
+
+  it("two genuinely concurrent callbacks for one user check exactly ONE resume between them", async () => {
+    // The same requirement without any orchestration: two real
+    // linkPendingResumeToUser calls in flight at once, on their own pooled
+    // connections. Repeated, because an unserialised version only loses
+    // the race some of the time -- and loses it often enough that five
+    // rounds catch it (verified: it fails on the first round).
+    for (const round of [1, 2, 3, 4, 5]) {
+      const user = await createUser(`concurrent-round-${round}@example.com`);
+      const hashes = [`auto-select-parallel-${round}-a`, `auto-select-parallel-${round}-b`];
+      await Promise.all(hashes.map((hash, i) => pendingUpload(hash, `Resume ${i + 1}`)));
+
+      const linked = await Promise.all(
+        hashes.map((hash) => linkPendingResumeToUser(hash, user.id)),
+      );
+
+      // Both uploads are linked...
+      expect(linked.every((id) => id !== null)).toBe(true);
+      // ...and exactly one of them is checked.
+      expect(await checkedHashes(user.id)).toHaveLength(1);
+    }
+  });
+
+  it("does not serialise DIFFERENT users against each other: each gets their own first resume checked", async () => {
+    const userA = await createUser("parallel-user-a@example.com");
+    const userB = await createUser("parallel-user-b@example.com");
+    await pendingUpload("auto-select-user-a", "Resume 1");
+    await pendingUpload("auto-select-user-b", "Resume 1");
+
+    await Promise.all([
+      linkPendingResumeToUser("auto-select-user-a", userA.id),
+      linkPendingResumeToUser("auto-select-user-b", userB.id),
+    ]);
+
+    expect(await checkedHashes(userA.id)).toEqual(["auto-select-user-a"]);
+    expect(await checkedHashes(userB.id)).toEqual(["auto-select-user-b"]);
   });
 });
 

@@ -311,6 +311,13 @@ describe("listResumeScoresForApplications (ticket 2b94cb8)", () => {
   it("returns an empty map for no application ids, and omits applications with no checked resumes rather than inventing entries", async () => {
     const user = await createUser("empty-cases@example.com");
     await linkedResume(user.id, "Never Checked");
+    // Unchecked EXPLICITLY (ticket 2d37e3f): linking a user's first resume
+    // now checks it, so "has resumes, none checked" is no longer the state
+    // a fresh link leaves behind -- it is the state a user reaches by
+    // unchecking everything in preferences. That is the state this case is
+    // about, so it is now set up deliberately instead of relied on as the
+    // default.
+    expect((await setSelectedResumesForScoring(user.id, [])).ok).toBe(true);
     const application = await createApplication({
       userId: user.id,
       company: "Nothing Checked Co",
@@ -318,8 +325,6 @@ describe("listResumeScoresForApplications (ticket 2b94cb8)", () => {
     });
 
     expect(await listResumeScoresForApplications(user.id, [])).toEqual(new Map());
-    // Nothing checked -- which is what a brand-new user looks like today,
-    // until ticket 2d37e3f auto-selects their first resume.
     expect(await listResumeScoresForApplications(user.id, [application.id])).toEqual(new Map());
   });
 

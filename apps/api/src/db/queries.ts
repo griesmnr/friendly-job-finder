@@ -1698,6 +1698,11 @@ export async function findPendingResumeByCorrelationTokenHash(
  * OAuth callback knows who that is. Returns true if a row was actually
  * linked.
  *
+ * Linking is also the moment a user's FIRST resume gets checked for
+ * scoring (ticket 2d37e3f) -- see linkPendingResumeToUser below, which
+ * this delegates to, for why that rule lives in the link UPDATE and
+ * nowhere else.
+ *
  * `AND user_id IS NULL` is the important clause, for two reasons:
  *
  *  1. Idempotency/safety against a forged or replayed cookie value. The
@@ -1731,18 +1736,129 @@ export async function linkResumeToUser(
  * AT MOST ONCE, ever: a replayed or retried callback, or two concurrent
  * callbacks for the same cookie, get null. That is what makes "one
  * analysis per linked resume" hold without any extra locking.
+ *
+ * ----------------------------------------------------------------------
+ * AUTO-SELECTING A USER'S FIRST RESUME FOR SCORING (ticket 2d37e3f, epic
+ * 2876bb5 decision 9). Nicole, verbatim: "The first resume will be there
+ * the first time with it checked." Without it a brand-new user has zero
+ * resumes selected, listResumeScoresForApplications (above) returns an
+ * empty set for every application, and the dashboard shows no match
+ * scores at all -- in exactly the new-user flow she walks most often.
+ *
+ * WHY HERE, and not at insert time. createAnonymousResumeUpload inserts a
+ * resume with `user_id` NULL during the pre-auth splash upload; the row
+ * only gains a user in the Google OAuth callback, through this function.
+ * So "is this the user's FIRST resume?" is not merely awkward at insert
+ * time, it is unanswerable -- there is no user to count resumes for. This
+ * is the first moment the question has a meaning.
+ *
+ * WHY `NOT EXISTS` RATHER THAN "is this their only resume". It makes the
+ * rule idempotent and self-healing: a user who has resumes but none
+ * selected (anyone who onboarded before this ticket, or who unchecked
+ * everything) gets their next linked resume checked, instead of being
+ * stuck with a permanently unscored dashboard.
+ *
+ * ON THE 3-RESUME CAP (decision 1), stated precisely rather than
+ * generously: this condition respects the cap SERIALLY -- with nothing
+ * else writing at the same time it can only ever take a user's checked
+ * count from 0 to 1, never add a fourth. It does NOT guarantee the cap
+ * under concurrency, and that was measured, not assumed. This transaction
+ * is serialised only against other calls to THIS function (they contend
+ * on the users row); setSelectedResumesForScoring below locks resumes
+ * rows only, so the two are not serialised against each other. A user who
+ * has 3 resumes with none checked, saves a PUT checking all three, and at
+ * the same moment completes a sign-in that links a 4th upload can end up
+ * with four checked -- this UPDATE's `NOT EXISTS` snapshot predates the
+ * PUT's commit. The adversarial review's stress test hit it in 146 of 150
+ * rounds once arranged for. It takes the same user in two browsers and a
+ * millisecond coincidence, starting from zero checked, and the user's next
+ * save puts it right -- so it is recorded here rather than fixed here:
+ * ticket f4cfe8d gives setSelectedResumesForScoring the same users-row
+ * lock, which makes users-then-resumes the universal lock order in this
+ * file and closes this window.
+ *
+ * WHY IT INHERITS THE AUTH PATH'S TWO EXISTING PROTECTIONS instead of
+ * re-checking anything itself:
+ *  - Ticket 3d76870: the callback calls this ONLY with the resume token
+ *    the gate validated for THIS attempt. A leftover cookie on the
+ *    already-signed-in ("session") path never reaches here, so nothing
+ *    can be auto-selected onto an account the cookie was not for.
+ *  - Ticket 8749d39: a re-grant/reconnect has `attemptResumeToken ===
+ *    null`, so this function is not called at all -- nothing links, and
+ *    the condition below never runs.
+ * Both are pinned by HTTP-level tests in test/auth.test.ts rather than
+ * left as reasoning: those two bugs shipped once already.
+ *
+ * WHY A TRANSACTION AND A LOCK, when the ticket's recommended shape was a
+ * single statement. A single statement is NOT enough, measured rather
+ * than reasoned about: under Postgres's default READ COMMITTED, each
+ * statement evaluates its subqueries against one snapshot taken when the
+ * statement starts, so two callbacks for the SAME user carrying DIFFERENT
+ * correlation tokens (two browsers, two pre-auth uploads, one Google
+ * account) both see "nothing selected yet" and both set
+ * selected_for_scoring -- reproduced against a real Postgres, two
+ * selected rows out of two. They do not contend on a row lock, because
+ * each one's UPDATE matches a different resume, and neither row is
+ * visible to the other as belonging to this user yet (both are still
+ * `user_id IS NULL` in the other's snapshot). The only row both
+ * transactions have in common is the USERS row, so that is what
+ * serialises them: the second callback blocks on the lock, and its UPDATE
+ * -- a new statement, therefore a new snapshot -- then sees the first
+ * one's committed selection and leaves selected_for_scoring false.
+ *
+ * FOR NO KEY UPDATE, not FOR UPDATE: it self-conflicts (which is the
+ * mutual exclusion wanted here) but does not conflict with the FOR KEY
+ * SHARE lock any insert/update of a row REFERENCING this user takes to
+ * validate its foreign key. FOR UPDATE would block unrelated concurrent
+ * writes that merely point at the same user (a resume insert, an
+ * application insert) for the length of this transaction, for no benefit.
+ *
+ * On lock ordering, since setSelectedResumesForScoring below documents a
+ * real deadlock in this same table: this transaction takes the users row
+ * FIRST and only then a resumes row, and the resumes row it takes is
+ * always a still-unlinked one (`user_id IS NULL`), which is the one kind
+ * of row setSelectedResumesForScoring's `WHERE user_id = $1` lock set can
+ * never contain. So there is no pair of transactions holding what the
+ * other wants: nothing else in this file locks a users row at all.
+ * (Separately, and NOT involving this transaction: the adversarial review
+ * of ticket 2d37e3f found a pre-existing same-user deadlock between two
+ * concurrent setSelectedResumesForScoring calls, reproducible on main
+ * with this function absent from the cycle. Also ticket f4cfe8d.)
+ * ----------------------------------------------------------------------
  */
 export async function linkPendingResumeToUser(
   correlationTokenHash: string,
   userId: string,
 ): Promise<string | null> {
-  const result = await getPool().query<{ id: string }>(
-    `UPDATE resumes SET user_id = $1
-     WHERE correlation_token_hash = $2 AND user_id IS NULL
-     RETURNING id`,
-    [userId, correlationTokenHash],
-  );
-  return result.rows.length > 0 ? result.rows[0].id : null;
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    // Serialises concurrent callbacks for THIS user, and only this user --
+    // see the "WHY A TRANSACTION AND A LOCK" note above. Deliberately not
+    // conditional on anything: a missing users row (the FK would reject the
+    // UPDATE below anyway) simply locks nothing.
+    await client.query("SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE", [userId]);
+    const result = await client.query<{ id: string }>(
+      `UPDATE resumes
+          SET user_id = $1,
+              selected_for_scoring = NOT EXISTS (
+                SELECT 1 FROM resumes already
+                WHERE already.user_id = $1 AND already.selected_for_scoring
+              )
+        WHERE correlation_token_hash = $2 AND user_id IS NULL
+        RETURNING id`,
+      [userId, correlationTokenHash],
+    );
+    await client.query("COMMIT");
+    return result.rows.length > 0 ? result.rows[0].id : null;
+  } catch (err) {
+    // Same posture as createApplicationFromSearch above: a failed ROLLBACK
+    // (connection already gone) must not mask the original error.
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 /**

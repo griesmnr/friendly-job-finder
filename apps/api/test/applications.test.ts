@@ -94,11 +94,13 @@ async function signInAs(userId: string): Promise<string> {
  * dashboard only surfaces scores for CHECKED resumes (epic 2876bb5
  * decision 3), so a test about scores has to say which resume is checked.
  *
- * signInAs deliberately does NOT do this itself: `selected_for_scoring`
- * defaults to false and nothing auto-selects a first resume yet (ticket
- * 2d37e3f), so "signed in with a resume, nothing checked" is the state a
- * brand-new real user is in today, and the tests that do not call this
- * helper are exercising exactly that state.
+ * Idempotent since ticket 2d37e3f, which checks a user's FIRST resume as
+ * it links it: signInAs links exactly one resume, so that resume is
+ * already checked by the time this runs, and this re-asserts the same
+ * single-resume checked set rather than changing anything. It is kept, and
+ * kept explicit at every call site that cares, because "which resume is
+ * checked" is the premise those tests rest on -- it should be stated by
+ * the test, not inherited from whatever the link path happens to do.
  */
 async function checkResumeForScoring(userId: string): Promise<string> {
   const resumes = await listResumesForUser(userId);

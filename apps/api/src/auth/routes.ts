@@ -627,6 +627,13 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
       // "session" path the gate never ran, so attemptResumeToken is null and
       // any resume cookie in the browser is left alone: not linked, and not
       // cleared either, since it was never this attempt's to consume.
+      //
+      // Ticket 2d37e3f: linking is ALSO where a user's first resume gets
+      // checked for scoring (epic 2876bb5 decision 9) -- it happens inside
+      // linkPendingResumeToUser's own UPDATE, so it is reached only on this
+      // same `gated`-path-with-a-validated-cookie branch and inherits both
+      // guards above unchanged. Nothing to do here; see that function's
+      // comment for why it cannot live at upload time.
       if (attemptResumeToken !== null) {
         const linkedResumeId = await linkPendingResumeToUser(
           hashToken(attemptResumeToken),
