@@ -28,24 +28,23 @@ export const shorthands: ColumnDefinitions | undefined = undefined;
  * `jobsearch` database immediately before writing it and got 0 (Nicole's
  * dev database was freshly migrated on 2026-12-09, per the ticket). If
  * that read had come back nonzero, the right fix would have been
- * deriving a name from each row's existing file_name (the same
- * deriveResumeName() helper the upload route now uses for every NEW row,
- * via src/resumes/name.ts) in a one-time UPDATE before this ADD COLUMN --
+ * deriving a name from each row's existing file_name (a backfill approach
+ * the epic decided against, see comment #4 cited above) in a one-time UPDATE
+ * before this ADD COLUMN --
  * NOT a default value baked into the schema, and NOT skipping the
  * verification and hoping. See src/resumes/name.ts for that helper and
  * src/db/queries.ts's createAnonymousResumeUpload for how it's applied
  * going forward.
  *
  * Every write path is covered without a column default:
- *  - createAnonymousResumeUpload (the only INSERT into this table) always
- *    resolves a name before writing -- an explicitly-given, validated one,
- *    or deriveResumeName(file_name) as a prefilled default -- via
- *    resolveResumeName(). See that function's doc comment for why this is
- *    the LOWER-LAYER backstop (every caller gets a non-null name,
- *    including a future one that forgets to pass it), not the only
- *    enforcement: POST /onboarding/resume (the one HTTP caller today)
- *    validates an explicitly-sent name itself and 400s a malformed one
- *    before this column ever sees it.
+ *  - createAnonymousResumeUpload (the only INSERT into this table)
+ *    receives an explicitly-provided name from its caller, validated via
+ *    validateResumeName (src/resumes/name.ts). POST /onboarding/resume
+ *    (the one HTTP caller today) assigns the literal "Resume 1" as a
+ *    default for pre-auth uploads (unauthenticated resumés cannot be
+ *    numbered yet, see src/resumes/routes.ts for why), or validates an
+ *    explicitly-sent name itself and 400s a malformed one before this
+ *    column ever sees it.
  *
  * -----------------------------------------------------------------------
  * `selected_for_scoring` boolean NOT NULL DEFAULT false -- decision 1: at

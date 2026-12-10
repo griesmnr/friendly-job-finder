@@ -2,12 +2,12 @@
 // imports -- that is the entire point of its existence. These two
 // constants used to live in src/preferences/routes.ts, a route module
 // that itself imports ../db/queries.js. Three other modules
-// (resumes/analysis.ts, application-preferences/routes.ts and, before this
-// ticket, resumes/name.ts) needed these same constants but could not
-// safely import them from a route module: anything the db layer also
-// depends on (directly, or transitively through resumes/name.ts, which
-// db/queries.ts imports for resolveResumeName) creates a genuine import
-// cycle back through that route module to db/queries.ts.
+// (resumes/analysis.ts, application-preferences/routes.ts and
+// resumes/name.ts) needed these same constants but could not safely import
+// them from a route module: anything the db layer also depends on
+// (directly, or transitively through resumes/name.ts, which imports
+// CONTROL_CHARACTER_PATTERN from here for validateResumeName) creates a
+// genuine import cycle back through that route module to db/queries.ts.
 //
 // Ticket 63b9edb hit this first and worked around it with a local,
 // duplicated copy of the control-character pattern in resumes/name.ts
@@ -56,15 +56,14 @@ export const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/;
  * Measured in UTF-16 code units (plain `.length`), NOT Unicode code
  * points. This is deliberately a DIFFERENT metric from
  * src/resumes/name.ts's MAX_RESUME_NAME_LENGTH, which measures code
- * points (`Array.from(x).length`) -- see that file for why: a resume name
- * can be SERVER-GENERATED (deriveResumeName truncates by code point) and
- * then re-validated against the same limit, so deriving and validating
- * must agree on the metric or the server can produce a value its own
- * validator rejects. None of this constant's current call sites have
- * that generate-then-validate requirement, so there is no forcing reason
- * to switch metrics here, and doing so would silently tighten this cap
- * for any astral-plane (surrogate-pair) input already in the field it
- * applies to. Kept as its own distinct constant/metric rather than
- * unified with MAX_RESUME_NAME_LENGTH for that reason (ticket f24cbd3).
+ * points (`Array.from(x).length`). The difference is a deliberate design
+ * choice: code points are the better unit for a user-facing name length
+ * (a 200-emoji name is 200 characters as far as the user is concerned),
+ * while UTF-16 code units work fine for backend validation of free-text
+ * fields. Unifying them would silently tighten this cap for any
+ * astral-plane (surrogate-pair) input already in fields that use it
+ * (preferences entries, suggested titles, personal info), and there is no
+ * forcing reason to do so. Kept as its own distinct constant/metric rather
+ * than unified with MAX_RESUME_NAME_LENGTH for that reason (ticket f24cbd3).
  */
 export const MAX_ENTRY_LENGTH = 200;
