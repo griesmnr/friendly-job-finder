@@ -4,11 +4,15 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
+  APPLY_JOB_PHASES,
   MAX_APPLY_JOB_ATTEMPTS,
+  PRE_SUBMIT_PHASES,
+  SUBMIT_BOUNDARY_PHASES,
   beginApplyJobSubmit,
   claimNextApplyJob,
   enqueueApplyJob,
   findApplyJob,
+  isPastSubmitBoundary,
   markApplyJobFilling,
   markApplyJobSubmitted,
   markApplyJobSucceeded,
@@ -562,6 +566,48 @@ describe("two worker processes running at the same time", () => {
 // ==========================================================================
 // The boundary in the claim predicate and in the schema.
 // ==========================================================================
+
+describe("the boundary this code draws is the boundary the database draws", () => {
+  // The migration inlines its own copies of these lists, because a
+  // migration has to be self-contained -- it must keep applying years from
+  // now whatever src/ has become. That is the right call and it is also
+  // exactly how two sources of truth drift apart, so this is the test that
+  // notices.
+  it("agrees with the database about which phases exist", async () => {
+    const check = await pool.query<{ def: string }>(
+      "SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname = 'applybot_jobs_phase_check'",
+    );
+    const inDatabase = new Set(
+      (check.rows[0].def.match(/'[a-z_]+'/g) ?? []).map((q) => q.slice(1, -1)),
+    );
+    expect([...inDatabase].sort()).toEqual([...APPLY_JOB_PHASES].sort());
+  });
+
+  it("agrees with the one-active-per-application index about which statuses block a re-enqueue", async () => {
+    // enqueueApplyJob's ON CONFLICT names this index's predicate verbatim;
+    // if they drift, enqueue throws instead of returning the existing job.
+    const index = await pool.query<{ indexdef: string }>(
+      "SELECT indexdef FROM pg_indexes WHERE indexname = 'applybot_jobs_one_active_per_application'",
+    );
+    const inDatabase = new Set(
+      (index.rows[0].indexdef.match(/'[a-z_]+'/g) ?? []).map((q) => q.slice(1, -1)),
+    );
+    expect([...inDatabase].sort()).toEqual(["needs_human", "queued", "running"]);
+  });
+
+  it("puts the boundary between 'filling' and 'submitting', and fails closed on anything new", () => {
+    for (const phase of PRE_SUBMIT_PHASES) {
+      expect(isPastSubmitBoundary(phase), phase).toBe(false);
+    }
+    for (const phase of SUBMIT_BOUNDARY_PHASES) {
+      expect(isPastSubmitBoundary(phase), phase).toBe(true);
+    }
+    // A phase someone adds later, without revisiting this decision, is
+    // treated as past the boundary: the cost of wrongly asking the user is
+    // a question, the cost of wrongly retrying is a second application.
+    expect(isPastSubmitBoundary("reviewing-confirmation-page")).toBe(true);
+  });
+});
 
 describe("the submit boundary is enforced by the claim query itself", () => {
   const CONSTRAINT = "applybot_jobs_queued_is_pre_submit";

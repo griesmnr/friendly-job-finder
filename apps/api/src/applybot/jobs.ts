@@ -74,7 +74,6 @@ export const SUBMIT_BOUNDARY_PHASES = ["submitting", "submitted"] as const;
 export const APPLY_JOB_PHASES = [...PRE_SUBMIT_PHASES, ...SUBMIT_BOUNDARY_PHASES] as const;
 
 export type ApplyJobPhase = (typeof APPLY_JOB_PHASES)[number];
-export type PreSubmitPhase = (typeof PRE_SUBMIT_PHASES)[number];
 
 /**
  * True for 'submitting' and 'submitted'. Written as "not in the pre-submit
