@@ -13,7 +13,9 @@ import type { ApplyJobResult } from "./jobs.js";
 // --------------------------------------------------------------------------
 // One ApplyBot job's browser work (ticket fb67794, walking skeleton): open
 // the job URL in a FRESH browser context, then close the context. No form
-// filling, no preference reading -- that is later epic work. (Screenshot
+// filling, no preference reading -- that is later epic work; `onPageReady`
+// below is the seam it will arrive through, and ticket c71be74 has already
+// built the crash-safe submit boundary that will guard it. (Screenshot
 // capture was removed by ticket f8c096b: screenshots stopped being the
 // live-view mechanism once 389767f shipped a real CDP screencast, and
 // Nicole declined a separate persisted-record use case for them.)
@@ -52,6 +54,21 @@ export interface BrowserJobOptions {
    * not pass this; the defaults are the strict policy.
    */
   egress?: EgressPolicyOptions;
+  /**
+   * Called with the job's page once navigation has succeeded, before the
+   * result is read and before the context is closed. This is the seam real
+   * form-filling and submission will run in; today nothing is passed in
+   * production, which is why ApplyBot physically cannot submit anything to
+   * an employer yet.
+   *
+   * The worker (../applybot/worker.ts) is the only caller that passes it,
+   * and it passes a wrapper that writes the durable submit boundary around
+   * the irreversible step -- ticket c71be74. Anything this callback reaches
+   * for still goes through this job's egress proxy, and the blocked-request
+   * check below runs again after it returns, so the SSRF guarantees of
+   * ticket bdc2f63 cover this step too.
+   */
+  onPageReady?: (page: Page) => Promise<void>;
 }
 
 /**
@@ -344,6 +361,12 @@ export async function runBrowserJob(
       const proxyError = response?.headers()["x-applybot-egress"];
       if (proxyError !== undefined) {
         throw new Error(`navigation failed: ${await response?.text()}`);
+      }
+      if (options.onPageReady) {
+        await options.onPageReady(page);
+        // The form-filling/submission step is page traffic too: anything it
+        // reached for that the egress filter blocked fails the job.
+        failIfBlocked();
       }
       const result: ApplyJobResult = {
         finalUrl: page.url(),

@@ -1,0 +1,127 @@
+// --------------------------------------------------------------------------
+// A REAL ApplyBot worker in a REAL separate process, for the crash-safety
+// tests of ticket c71be74 (test/applybot-crash-retry.test.ts).
+//
+// Why a child process at all: the acceptance criteria are about SIGKILL,
+// and SIGKILL is the one failure an in-process test cannot simulate. There
+// is no exception to catch, no `finally`, no rejected promise -- the
+// process simply stops between two statements. A mocked "throw" proves
+// nothing about that, and this project has already rejected two tests that
+// could not fail (86d8cc7, 7d905d5), so the kills here are real kills of a
+// real process running the real src/applybot/worker.ts against a real
+// Postgres and a real Chromium.
+//
+// Everything this script adds on top of createApplyBotWorker() is
+// behaviour the test needs to OBSERVE and to AIM A KILL AT -- it does not
+// reimplement any of the mechanism under test:
+//
+//   - `hangIn` makes the worker stop responding at a chosen step, so the
+//     test can kill it at a known, named phase ("filling" = before the
+//     boundary, "submit" = at it) instead of hoping the kill lands in the
+//     right microsecond.
+//   - `hangOnAttempt` makes only the FIRST attempt hang, so the retry that
+//     follows a pre-submit kill can run to completion and be checked.
+//   - each step pings the test's HTTP server as its first action, which is
+//     how the test knows the process really got there. Pinging FIRST
+//     matters: the worker commits the phase before calling the step, so if
+//     anyone ever reorders that to act-then-record, the ping arrives while
+//     the row still reads the old phase and the test fails.
+//
+// Usage: node --import tsx test/helpers/applybot-worker-child.ts '<json>'
+// Postgres config comes from the inherited environment (the test process
+// is already pointed at postgres-test); this script deliberately does NOT
+// load .env, so it can never wander onto the real database.
+// --------------------------------------------------------------------------
+import type { Page } from "playwright";
+import type { ClaimedApplyJob } from "../../src/applybot/jobs.js";
+import { type ApplyBotSubmission, createApplyBotWorker } from "../../src/applybot/worker.js";
+import { closePool } from "../../src/db/client.js";
+import { TEST_CHROMIUM_SANDBOX } from "./chromium-sandbox-mode.js";
+
+export interface WorkerChildConfig {
+  /** Host:port pairs the SSRF filter may reach (the test's own HTTP server). */
+  allowedAddresses: string[];
+  pollIntervalMs: number;
+  heartbeatIntervalMs: number;
+  abandonedAfterMs: number;
+  recoverySweepIntervalMs: number;
+  concurrency?: number;
+  /**
+   * Omit for a worker with no submission step at all -- i.e. exactly what
+   * production runs today, which cannot submit anything.
+   */
+  submission?: {
+    /** `${origin}` of the test's HTTP server, for the step pings. */
+    pingOrigin: string;
+    /** Which step stops responding forever, so the test can SIGKILL it there. */
+    hangIn: "filling" | "submit" | "none";
+    /** Only this attempt hangs; later attempts run straight through. */
+    hangOnAttempt: number;
+  };
+}
+
+async function ping(origin: string, path: string): Promise<void> {
+  try {
+    await fetch(`${origin}${path}`);
+  } catch {
+    // The test may have torn the server down already; never the reason a
+    // step fails.
+  }
+}
+
+function never(): Promise<never> {
+  return new Promise<never>(() => {});
+}
+
+function buildSubmission(config: WorkerChildConfig): ApplyBotSubmission | undefined {
+  const spec = config.submission;
+  if (spec === undefined) {
+    return undefined;
+  }
+  const step = async (name: "filling" | "submit", job: ClaimedApplyJob): Promise<void> => {
+    await ping(spec.pingOrigin, `/step/${name}/${job.id}/${job.attempt}`);
+    if (spec.hangIn === name && job.attempt === spec.hangOnAttempt) {
+      await never();
+    }
+  };
+  return {
+    prepare: (_page: Page, job: ClaimedApplyJob) => step("filling", job),
+    submit: (_page: Page, job: ClaimedApplyJob) => step("submit", job),
+  };
+}
+
+const config = JSON.parse(process.argv[2]) as WorkerChildConfig;
+
+const worker = createApplyBotWorker({
+  concurrency: config.concurrency ?? 1,
+  pollIntervalMs: config.pollIntervalMs,
+  heartbeatIntervalMs: config.heartbeatIntervalMs,
+  abandonedAfterMs: config.abandonedAfterMs,
+  recoverySweepIntervalMs: config.recoverySweepIntervalMs,
+  navigationTimeoutMs: 20_000,
+  // Same reason as every other applybot test: the suite runs as root and
+  // Chromium cannot sandbox as root (ticket 88c8cc0). The DEFAULT is still
+  // "required" and is covered by test/applybot-sandbox.test.ts; nothing
+  // here changes it.
+  chromiumSandbox: TEST_CHROMIUM_SANDBOX,
+  egress: { unsafeAllowedAddresses: config.allowedAddresses },
+  submission: buildSubmission(config),
+  logger: {
+    info: (obj, msg) => console.log(JSON.stringify({ level: "info", msg, ...obj })),
+    error: (obj, msg) => console.error(JSON.stringify({ level: "error", msg, ...obj })),
+  },
+});
+
+worker.start();
+console.log(JSON.stringify({ level: "info", msg: "child worker started", pid: process.pid }));
+
+// SIGTERM is the graceful path (used to clean up workers a test did not
+// kill). SIGKILL, which is what the crash tests send, arrives here not at
+// all -- that is the point.
+process.on("SIGTERM", () => {
+  void (async () => {
+    await worker.stop();
+    await closePool();
+    process.exit(0);
+  })();
+});
