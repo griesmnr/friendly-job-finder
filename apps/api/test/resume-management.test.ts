@@ -621,11 +621,14 @@ describe("PUT /resumes/selected-for-scoring", () => {
     const userB = await createUser("select-attacker@example.com");
     const tokenB = await signInAs(userB.id);
     const resumeA = await createLinkedResume(userA.id, { name: "A's Resume" });
-    // A's own first resume, so ticket 2d37e3f checked it at link time. What
-    // matters here is that B's request cannot CHANGE it, in either
-    // direction, so the before-state is snapshotted rather than assumed.
+    // UNSELECTED on purpose. Ticket 2d37e3f checks a user's first resume as
+    // it links it, but `false` is the attack-sensitive state here: what B is
+    // attempting is to make A's resume selected, so starting from `true`
+    // would make a cross-user write indistinguishable from a blocked one at
+    // the database level, and the assertion below could no longer fail.
+    expect((await setSelectedResumesForScoring(userA.id, [])).ok).toBe(true);
     const before = await selectionById(userA.id);
-    expect(before.get(resumeA.id)).toBe(true);
+    expect(before.get(resumeA.id)).toBe(false);
 
     const response = await app.inject({
       method: "PUT",
@@ -649,11 +652,17 @@ describe("PUT /resumes/selected-for-scoring", () => {
     const tokenB = await signInAs(userB.id);
     const resumeA = await createLinkedResume(userA.id, { name: "A's Resume" });
     const resumeB = await createLinkedResume(userB.id, { name: "B's Resume" });
-    // Each is its own owner's first resume, so each was checked at link
-    // time (ticket 2d37e3f). The point of this case is that a rejected
-    // mixed request leaves BOTH exactly as they were.
+    // Both UNSELECTED on purpose, for the reason given in the test above:
+    // `false` is the state a leaked cross-user write would visibly change,
+    // and ticket 2d37e3f would otherwise leave each owner's first resume
+    // already selected. B's own resume starts unselected too, so "the
+    // whole request was rejected" means something for B's half as well.
+    expect((await setSelectedResumesForScoring(userA.id, [])).ok).toBe(true);
+    expect((await setSelectedResumesForScoring(userB.id, [])).ok).toBe(true);
     const beforeA = await selectionById(userA.id);
     const beforeB = await selectionById(userB.id);
+    expect(beforeA.get(resumeA.id)).toBe(false);
+    expect(beforeB.get(resumeB.id)).toBe(false);
 
     const response = await app.inject({
       method: "PUT",
@@ -666,8 +675,6 @@ describe("PUT /resumes/selected-for-scoring", () => {
 
     expect(await selectionById(userA.id)).toEqual(beforeA);
     expect(await selectionById(userB.id)).toEqual(beforeB);
-    expect(beforeA.get(resumeA.id)).toBe(true);
-    expect(beforeB.get(resumeB.id)).toBe(true);
   });
 
   it("404s a well-formed but entirely nonexistent resume id", async () => {

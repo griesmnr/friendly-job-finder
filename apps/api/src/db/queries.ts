@@ -1743,9 +1743,26 @@ export async function linkResumeToUser(
  * rule idempotent and self-healing: a user who has resumes but none
  * selected (anyone who onboarded before this ticket, or who unchecked
  * everything) gets their next linked resume checked, instead of being
- * stuck with a permanently unscored dashboard. It also respects the
- * 3-resume cap (decision 1) for free -- it can only ever take the count
- * from 0 to 1, never add a fourth.
+ * stuck with a permanently unscored dashboard.
+ *
+ * ON THE 3-RESUME CAP (decision 1), stated precisely rather than
+ * generously: this condition respects the cap SERIALLY -- with nothing
+ * else writing at the same time it can only ever take a user's checked
+ * count from 0 to 1, never add a fourth. It does NOT guarantee the cap
+ * under concurrency, and that was measured, not assumed. This transaction
+ * is serialised only against other calls to THIS function (they contend
+ * on the users row); setSelectedResumesForScoring below locks resumes
+ * rows only, so the two are not serialised against each other. A user who
+ * has 3 resumes with none checked, saves a PUT checking all three, and at
+ * the same moment completes a sign-in that links a 4th upload can end up
+ * with four checked -- this UPDATE's `NOT EXISTS` snapshot predates the
+ * PUT's commit. The adversarial review's stress test hit it in 146 of 150
+ * rounds once arranged for. It takes the same user in two browsers and a
+ * millisecond coincidence, starting from zero checked, and the user's next
+ * save puts it right -- so it is recorded here rather than fixed here:
+ * ticket f4cfe8d gives setSelectedResumesForScoring the same users-row
+ * lock, which makes users-then-resumes the universal lock order in this
+ * file and closes this window.
  *
  * WHY IT INHERITS THE AUTH PATH'S TWO EXISTING PROTECTIONS instead of
  * re-checking anything itself:
@@ -1790,6 +1807,10 @@ export async function linkResumeToUser(
  * of row setSelectedResumesForScoring's `WHERE user_id = $1` lock set can
  * never contain. So there is no pair of transactions holding what the
  * other wants: nothing else in this file locks a users row at all.
+ * (Separately, and NOT involving this transaction: the adversarial review
+ * of ticket 2d37e3f found a pre-existing same-user deadlock between two
+ * concurrent setSelectedResumesForScoring calls, reproducible on main
+ * with this function absent from the cycle. Also ticket f4cfe8d.)
  * ----------------------------------------------------------------------
  */
 export async function linkPendingResumeToUser(
