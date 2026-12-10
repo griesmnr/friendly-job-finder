@@ -1,6 +1,7 @@
 import {
   APPLICATION_STATUSES,
   type ApplicationResponse,
+  type ApplicationResumeScoreResponse,
   type ApplicationStatusEventResponse,
   type ListApplicationsResponse,
   type SearchRunSummaryResponse,
@@ -21,7 +22,51 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-function makeApplication(overrides: Partial<ApplicationResponse>): ApplicationResponse {
+/** A single resumeScores entry, defaulting to "checked but not yet scored" (all nulls). */
+function makeResumeScore(
+  overrides: Partial<ApplicationResumeScoreResponse> = {},
+): ApplicationResumeScoreResponse {
+  return {
+    resumeId: "resume-1",
+    resumeName: "Resume",
+    matchScore: null,
+    rationale: null,
+    levelFit: null,
+    levelFitNote: null,
+    strengths: null,
+    gaps: null,
+    scoredAt: null,
+    ...overrides,
+  };
+}
+
+/**
+ * Ticket 5326e01 removed the six flat match-scoring fields
+ * (matchScore/rationale/levelFit/levelFitNote/strengths/gaps) that used to
+ * live directly on ApplicationResponse -- they now live only inside each
+ * `resumeScores` entry (see that type in packages/shared). Most of this
+ * file's fixtures care about exactly one checked resume, so this helper
+ * keeps accepting the old `matchScore`/`rationale` shorthand and builds
+ * the one-entry `resumeScores` array (plus the matching `bestMatchScore`)
+ * from it, rather than making every call site spell out the full array --
+ * a test convenience, not the real wire shape.
+ *
+ * `resumeScores`/`bestMatchScore` can still be passed explicitly (and win
+ * over the shorthand) for tests that need more than one checked resume.
+ * With neither the shorthand nor an explicit override, the default is "no
+ * checked resumes" (an empty array, matching ApplicationResponse's own
+ * documented default for a user with nothing checked) -- ResumeScoreBars
+ * renders nothing at all for that case, same as before this ticket's
+ * badge/rationale UI existed.
+ */
+function makeApplication(
+  overrides: Partial<ApplicationResponse> & {
+    matchScore?: number | null;
+    rationale?: string | null;
+  } = {},
+): ApplicationResponse {
+  const { matchScore, rationale, resumeScores, bestMatchScore, ...rest } = overrides;
+  const usesShorthand = matchScore !== undefined;
   return {
     id: "app-1",
     company: "Acme Co",
@@ -34,16 +79,13 @@ function makeApplication(overrides: Partial<ApplicationResponse>): ApplicationRe
     createdAt: "2026-01-01T00:00:00.000Z",
     currentStatus: "applied",
     statusHistory: [],
-    // Match-scoring fields (ticket 12f2508, epic 9e55f38): null by
-    // default, same "not yet scored" posture as jobUrl's own default
-    // above -- tests for scoring behavior override these explicitly.
-    matchScore: null,
-    rationale: null,
-    levelFit: null,
-    levelFitNote: null,
-    strengths: null,
-    gaps: null,
-    ...overrides,
+    resumeScores:
+      resumeScores ??
+      (usesShorthand
+        ? [makeResumeScore({ matchScore: matchScore ?? null, rationale: rationale ?? null })]
+        : []),
+    bestMatchScore: bestMatchScore ?? (usesShorthand ? (matchScore ?? null) : null),
+    ...rest,
   };
 }
 
@@ -1893,8 +1935,8 @@ describe("DashboardPage", () => {
     });
   });
 
-  describe("match-score tri-state rendering (ticket 12f2508)", () => {
-    it("renders a 'Scoring...' pending badge, not a blank/zero value, for an application with a null matchScore", async () => {
+  describe("resume score bars (ticket 5326e01, epic 2876bb5 child F)", () => {
+    it("renders a 'Scoring...' pending bar, not a blank/zero value, for a checked resume with a null matchScore", async () => {
       const body: ListApplicationsResponse = {
         applications: [
           makeApplication({ id: "1", company: "Pending Co", role: "A", matchScore: null }),
@@ -1909,13 +1951,13 @@ describe("DashboardPage", () => {
         expect(screen.getAllByTestId("application-row")).toHaveLength(1);
       });
 
-      expect(screen.getByTestId("match-score-pending")).toBeInTheDocument();
-      expect(screen.queryByTestId("match-score-badge")).not.toBeInTheDocument();
-      expect(screen.getByTestId("match-score-pending").textContent).toBe("Scoring...");
-      expect(screen.getByTestId("match-score-pending").textContent).not.toContain("0");
+      expect(screen.getByTestId("resume-score-bar-number").textContent).toBe("Scoring...");
+      expect(screen.getByTestId("resume-score-bar-number").textContent).not.toContain("0");
+      // Not the winner -- there is no real score to win with.
+      expect(screen.getByTestId("resume-score-bar-row")).toHaveAttribute("data-best", "false");
     });
 
-    it("renders the real score -- including a real 0 -- not a pending badge, for an application with a non-null matchScore", async () => {
+    it("renders the real score -- including a real 0 -- as the winning (gold) bar, not a pending one, for a checked resume with a non-null matchScore", async () => {
       const body: ListApplicationsResponse = {
         applications: [
           makeApplication({ id: "1", company: "Zero Score Co", role: "A", matchScore: 0 }),
@@ -1930,20 +1972,19 @@ describe("DashboardPage", () => {
         expect(screen.getAllByTestId("application-row")).toHaveLength(1);
       });
 
-      expect(screen.queryByTestId("match-score-pending")).not.toBeInTheDocument();
-      expect(screen.getByTestId("match-score-badge")).toBeInTheDocument();
-      expect(screen.getByTestId("match-score-badge").textContent).toBe("0% match");
+      expect(screen.getByTestId("resume-score-bar-number").textContent).toBe("0%");
+      expect(screen.getByTestId("resume-score-bar-row")).toHaveAttribute("data-best", "true");
     });
 
-    it("keeps the rationale hidden until the match-score badge is clicked, then shows it, then hides it again", async () => {
+    it("renders no bars at all for an application with no checked resumes", async () => {
       const body: ListApplicationsResponse = {
         applications: [
           makeApplication({
             id: "1",
-            company: "Scored Co",
+            company: "Nothing Checked Co",
             role: "A",
-            matchScore: 87,
-            rationale: "Strong backend overlap; missing recent Kubernetes experience.",
+            resumeScores: [],
+            bestMatchScore: null,
           }),
         ],
         pagination: { limit: 20, offset: 0, total: 1 },
@@ -1956,28 +1997,22 @@ describe("DashboardPage", () => {
         expect(screen.getAllByTestId("application-row")).toHaveLength(1);
       });
 
-      expect(screen.queryByTestId("match-rationale")).not.toBeInTheDocument();
-
-      fireEvent.click(screen.getByTestId("match-score-toggle"));
-
-      await waitFor(() => {
-        expect(screen.getByTestId("match-rationale")).toBeInTheDocument();
-      });
-      expect(screen.getByTestId("match-rationale").textContent).toBe(
-        "Strong backend overlap; missing recent Kubernetes experience.",
-      );
-
-      fireEvent.click(screen.getByTestId("match-score-toggle"));
-
-      await waitFor(() => {
-        expect(screen.queryByTestId("match-rationale")).not.toBeInTheDocument();
-      });
+      expect(screen.queryByTestId("resume-score-bars")).not.toBeInTheDocument();
     });
 
-    it("has no way to expand a rationale for a pending (unscored) row -- there is no score to click", async () => {
+    it("highlights the CHECKED resume whose score equals bestMatchScore gold, and renders every other bar muted -- epic decision 12", async () => {
       const body: ListApplicationsResponse = {
         applications: [
-          makeApplication({ id: "1", company: "Pending Co", role: "A", matchScore: null }),
+          makeApplication({
+            id: "1",
+            company: "Two Resumes Co",
+            role: "A",
+            resumeScores: [
+              makeResumeScore({ resumeId: "r1", resumeName: "Senior Frontend", matchScore: 91 }),
+              makeResumeScore({ resumeId: "r2", resumeName: "Eng Manager", matchScore: 64 }),
+            ],
+            bestMatchScore: 91,
+          }),
         ],
         pagination: { limit: 20, offset: 0, total: 1 },
       };
@@ -1989,20 +2024,148 @@ describe("DashboardPage", () => {
         expect(screen.getAllByTestId("application-row")).toHaveLength(1);
       });
 
-      expect(screen.queryByTestId("match-score-toggle")).not.toBeInTheDocument();
-      expect(screen.queryByTestId("match-rationale")).not.toBeInTheDocument();
+      const rows = screen.getAllByTestId("resume-score-bar-row");
+      expect(rows).toHaveLength(2);
+      const [winnerRow, loserRow] = rows;
+      expect(winnerRow).toHaveAttribute("data-best", "true");
+      expect(loserRow).toHaveAttribute("data-best", "false");
     });
-  });
 
-  describe("row footprint stability (ticket 12f2508)", () => {
-    it("renders a scored row's default (collapsed) DOM with the same row padding/structure as a pending row -- the rationale is absent, not merely hidden, until expanded", async () => {
+    it("keeps the rationale for every checked resume hidden until the disclosure is opened, then shows all of them, then hides them again", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Scored Co",
+            role: "A",
+            resumeScores: [
+              makeResumeScore({
+                resumeId: "r1",
+                resumeName: "Senior Frontend",
+                matchScore: 87,
+                rationale: "Strong backend overlap; missing recent Kubernetes experience.",
+              }),
+              makeResumeScore({ resumeId: "r2", resumeName: "Eng Manager", matchScore: null }),
+            ],
+            bestMatchScore: 87,
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+
+      expect(screen.queryByTestId("resume-score-rationale")).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByTestId("resume-score-rationale-toggle"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-score-rationale")).toBeInTheDocument();
+      });
+      // BOTH checked resumes' rationale show, not just the winner's (epic
+      // decision 10) -- the pending one reads "Scoring...", same wording
+      // as its bar, never blank or "no rationale".
+      const rationaleRows = screen.getAllByTestId("resume-score-rationale-row");
+      expect(rationaleRows).toHaveLength(2);
+      expect(rationaleRows[0].textContent).toBe(
+        "Senior Frontend: Strong backend overlap; missing recent Kubernetes experience.",
+      );
+      expect(rationaleRows[1].textContent).toBe("Eng Manager: Scoring...");
+
+      fireEvent.click(screen.getByTestId("resume-score-rationale-toggle"));
+
+      await waitFor(() => {
+        expect(screen.queryByTestId("resume-score-rationale")).not.toBeInTheDocument();
+      });
+    });
+
+    it("has no rationale disclosure at all for an application with no checked resumes", async () => {
       const body: ListApplicationsResponse = {
         applications: [
           makeApplication({
             id: "1",
             company: "Pending Co",
             role: "A",
-            matchScore: null,
+            resumeScores: [],
+            bestMatchScore: null,
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+
+      expect(screen.queryByTestId("resume-score-rationale-toggle")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("resume-score-rationale")).not.toBeInTheDocument();
+    });
+
+    it("truncates a resume name's visible text (ch-based width) while the title attribute AND a tap both still carry the full name -- epic decision 11 plus the PM's touch caveat", async () => {
+      const longName = "Senior Full-stack Platform Engineering Resume";
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Long Name Co",
+            role: "A",
+            resumeScores: [
+              makeResumeScore({ resumeId: "r1", resumeName: longName, matchScore: 50 }),
+            ],
+            bestMatchScore: 50,
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+
+      const label = screen.getByTestId("resume-name-label");
+      // Hover: the native title attribute always carries the full name,
+      // regardless of how the visible text truncates via CSS.
+      expect(label).toHaveAttribute("title", longName);
+      expect(screen.queryByTestId("resume-name-full")).not.toBeInTheDocument();
+
+      // Tap (fireEvent.click fires for a touch tap just as for a mouse
+      // click): reveals the full name even though hover doesn't exist on
+      // a phone.
+      fireEvent.click(label);
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-name-full")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("resume-name-full").textContent).toBe(longName);
+
+      // Tapping again hides it.
+      fireEvent.click(label);
+      await waitFor(() => {
+        expect(screen.queryByTestId("resume-name-full")).not.toBeInTheDocument();
+      });
+    });
+  });
+
+  describe("row footprint stability (ticket 12f2508, Bars UI ticket 5326e01)", () => {
+    it("renders a scored row's default (collapsed) DOM with the same row padding/structure as a row with nothing checked -- the rationale is absent, not merely hidden, until expanded", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Pending Co",
+            role: "A",
+            resumeScores: [],
+            bestMatchScore: null,
           }),
           makeApplication({
             id: "2",
@@ -2027,31 +2190,30 @@ describe("DashboardPage", () => {
       const scoredRow = rows.find((row) => row.textContent?.includes("Scored Co")) as HTMLElement;
 
       // Both rows keep the exact same row-level padding/layout classes --
-      // adding the match-score badge/toggle did not change the row
-      // container's own box model. Both fixtures share the same
-      // (unoverridden) currentStatus, so their outer className should be
-      // byte-identical -- the only difference between the two rows is
-      // which badge renders INSIDE the row, not the row container itself.
+      // adding the bars block did not change the row container's own box
+      // model. Both fixtures share the same (unoverridden) currentStatus,
+      // so their outer className should be byte-identical -- the only
+      // difference between the two rows is whether a bars block renders
+      // INSIDE the row, not the row container itself.
       expect(pendingRow.className).toContain("py-2");
       expect(pendingRow.className).toContain("pl-3");
       expect(pendingRow.className).toContain("pr-2");
       expect(scoredRow.className).toBe(pendingRow.className);
-      // Neither row renders the rationale paragraph by default -- the
-      // scored row's rationale is collapsed, not merely visually hidden:
-      // the node itself doesn't exist until the badge is clicked (see the
-      // tri-state describe block above for that interaction).
-      expect(within(pendingRow).queryByTestId("match-rationale")).not.toBeInTheDocument();
-      expect(within(scoredRow).queryByTestId("match-rationale")).not.toBeInTheDocument();
-      // Exactly one direct child wrapping the company/role/buttons/badges
-      // row -- the only structural addition versus the pre-ticket markup
-      // is this one wrapping div (replacing the row's own former
-      // items-center/justify-between classes, now moved onto it), which
-      // adds no padding/margin of its own and so no height.
-      expect(scoredRow.children).toHaveLength(1);
+      // Neither row renders the rationale disclosure's content by
+      // default -- the scored row's rationale is collapsed, not merely
+      // visually hidden: the node itself doesn't exist until the toggle
+      // is clicked (see the describe block above for that interaction).
+      expect(within(pendingRow).queryByTestId("resume-score-rationale")).not.toBeInTheDocument();
+      expect(within(scoredRow).queryByTestId("resume-score-rationale")).not.toBeInTheDocument();
+      // The row with NOTHING checked renders exactly one child (the top
+      // company/role/buttons/badges row) -- ResumeScoreBars returns null
+      // for an empty resumeScores, so no second child is added at all.
+      // The scored row gets a second child, the bars block.
       expect(pendingRow.children).toHaveLength(1);
+      expect(scoredRow.children).toHaveLength(2);
     });
 
-    it("only grows the clicked row's own DOM when its rationale is expanded -- sibling rows are unaffected", async () => {
+    it("only grows the clicked row's own DOM when its rationale disclosure is expanded -- sibling rows are unaffected", async () => {
       const body: ListApplicationsResponse = {
         applications: [
           makeApplication({
@@ -2083,14 +2245,18 @@ describe("DashboardPage", () => {
       const rowOne = rows.find((row) => row.textContent?.includes("Scored Co One")) as HTMLElement;
       const rowTwo = rows.find((row) => row.textContent?.includes("Scored Co Two")) as HTMLElement;
 
-      fireEvent.click(within(rowOne).getByTestId("match-score-toggle"));
+      fireEvent.click(within(rowOne).getByTestId("resume-score-rationale-toggle"));
 
       await waitFor(() => {
-        expect(within(rowOne).getByTestId("match-rationale")).toBeInTheDocument();
+        expect(within(rowOne).getByTestId("resume-score-rationale")).toBeInTheDocument();
       });
-      expect(within(rowTwo).queryByTestId("match-rationale")).not.toBeInTheDocument();
+      expect(within(rowTwo).queryByTestId("resume-score-rationale")).not.toBeInTheDocument();
+      // Both rows still have exactly the same two top-level children
+      // (top row + bars block) -- the rationale disclosure grows INSIDE
+      // the bars block (a child of the second child), not a new direct
+      // child of the row itself.
       expect(rowOne.children).toHaveLength(2);
-      expect(rowTwo.children).toHaveLength(1);
+      expect(rowTwo.children).toHaveLength(2);
     });
   });
 
