@@ -8,7 +8,7 @@ import {
   userExists,
 } from "../db/queries.js";
 import type { SearchRunSourceResult, SearchRunTrigger } from "../db/types.js";
-import { type ScoreJobFn, disabledScoreJob } from "../matching/scoring.js";
+import type { ScoreJobFn } from "../matching/scoring.js";
 import { type JobSource, type NormalizedJob, SourceError } from "../sources/types.js";
 import { compileJobMatcher } from "./filter.js";
 
@@ -73,22 +73,40 @@ export interface JobSearchDeps {
   /** Per-source overall time budget; see DEFAULT_SOURCE_TIMEOUT_MS. */
   sourceTimeoutMs?: number;
   /**
-   * Match-scoring trigger (ticket bde55f3, epic 9e55f38). Called once per
-   * NEWLY CREATED application, with the NormalizedJob already in memory --
-   * never re-fetched. Defaults to src/matching/scoring.ts's
-   * disabledScoreJob, the same "feature present but nothing configured
-   * yet" contract `sources` above (default `{}`) and
-   * src/resumes/analysis.ts's disabledResumeAnalyzer default already use,
-   * so every existing test and every caller that does not think about this
-   * gets "no scoring happens" rather than a surprise live call.
+   * Match-scoring trigger (ticket bde55f3, epic 9e55f38), and -- as of
+   * ticket 2b94cb8 -- THE RESUME IT SCORES AGAINST, inseparably.
    *
-   * NEVER AWAITED by runOneSource below (see dispatchScoring): dc340aa's
-   * real Claude-backed scorer, or ef3d963's bounded-concurrency batch
+   * `scoreJob` is called once per NEWLY CREATED application, with the
+   * NormalizedJob already in memory, never re-fetched. `resumeId` is the
+   * resume whose bytes that scorer was built from (see buildScoreJob in
+   * ./scheduler.ts), and is what the resulting score is stored under:
+   * scores are now keyed by (application_id, resume_id), so a score with
+   * no resume has nowhere to go.
+   *
+   * ONE OPTIONAL OBJECT, not two optional fields, deliberately: that makes
+   * "a scorer with no resume" -- which would spend a real Anthropic call
+   * and then have nothing to attribute the answer to -- unrepresentable
+   * rather than merely discouraged. Omitting it entirely is the "feature
+   * present but nothing configured yet" default `sources` (default `{}`)
+   * and src/resumes/analysis.ts's disabledResumeAnalyzer already use: no
+   * scorer is called at all and no score row is written, which is what
+   * every caller that does not think about scoring wants.
+   *
+   * NEVER AWAITED by runOneSource below (see dispatchScoring): a real
+   * Claude-backed scorer (dc340aa), or ef3d963's bounded-concurrency batch
    * runner wrapping it, can take real wall-clock time without the search
    * HTTP response waiting on it even a millisecond longer than it does
    * today.
+   *
+   * ONE RESUME PER RUN, STILL (epic 2876bb5 child D owns the fan-out):
+   * when scoring runs against the user's 3 checked resumes instead of one,
+   * this becomes a list and dispatchScoring loops -- saveJobScore already
+   * takes the pair, so the persistence layer needs no further change.
    */
-  scoreJob?: ScoreJobFn;
+  scoring?: {
+    scoreJob: ScoreJobFn;
+    resumeId: string;
+  };
   /**
    * Shutdown-drain hook (ticket ecb327a). Called synchronously, once per
    * dispatchScoring() call below -- i.e. once per newly-created
@@ -272,7 +290,7 @@ interface FetchOutcome {
 export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise<SearchRunResult> {
   const triggeredBy = deps.triggeredBy ?? "manual";
   const timeoutMs = deps.sourceTimeoutMs ?? DEFAULT_SOURCE_TIMEOUT_MS;
-  const scoreJob = deps.scoreJob ?? disabledScoreJob;
+  const scoring = deps.scoring;
   const onScoringDispatched = deps.onScoringDispatched;
   let run: Awaited<ReturnType<typeof createSearchRun>>;
   try {
@@ -428,8 +446,21 @@ export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise
             // nothing about the "never awaited" guarantee above; it only
             // lets a caller (src/search/scheduler.ts) know this call
             // exists, to drain it on shutdown.
-            const scoringTask = dispatchScoring(created.id, job, scoreJob);
-            onScoringDispatched?.(scoringTask);
+            //
+            // Nothing is dispatched at all when `deps.scoring` is absent
+            // (ticket 2b94cb8): with no resume to score against there is
+            // no pair to store a score under, so calling a scorer could
+            // only spend a real API call and throw the answer away. See
+            // JobSearchDeps.scoring.
+            if (scoring !== undefined) {
+              const scoringTask = dispatchScoring(
+                created.id,
+                scoring.resumeId,
+                job,
+                scoring.scoreJob,
+              );
+              onScoringDispatched?.(scoringTask);
+            }
           }
         }
       };
@@ -917,22 +948,28 @@ function stripNul(text: string): string {
  * process. `scoreJob` is also untrusted injected code (today,
  * disabledScoreJob; later, a real implementation) that this function does
  * not assume is well-behaved. A failure -- scoreJob rejecting, or the
- * UPDATE itself failing (e.g. the application was deleted in the meantime)
- * -- just means the application's scoring columns stay in whatever state
- * they were already in (null, same as every application starts), exactly
- * as if no scoring had been attempted. There is no logger threaded this
- * deep into run.ts to report the failure to (same as fetchFromSource's
- * `work.catch(() => {})` above); a later ticket that wants that visibility
- * can add it alongside whatever logging context it brings.
+ * write itself failing (e.g. the application or the resume was deleted in
+ * the meantime, which is now a foreign-key violation rather than an UPDATE
+ * matching no rows) -- just leaves this (application, resume) pair with no
+ * score row, exactly as if no scoring had been attempted. There is no
+ * logger threaded this deep into run.ts to report the failure to (same as
+ * fetchFromSource's `work.catch(() => {})` above); a later ticket that
+ * wants that visibility can add it alongside whatever logging context it
+ * brings.
+ *
+ * `resumeId` (ticket 2b94cb8) is the resume `scoreJob` was built from.
+ * saveJobScore stores the result under the (application, resume) PAIR, so
+ * this is not optional plumbing: it is half the key.
  */
 async function dispatchScoring(
   applicationId: string,
+  resumeId: string,
   job: NormalizedJob,
   scoreJob: ScoreJobFn,
 ): Promise<void> {
   try {
     const score = await scoreJob(job);
-    await saveJobScore(applicationId, score);
+    await saveJobScore(applicationId, resumeId, score);
   } catch {
     // Swallowed deliberately -- see this function's own doc comment.
   }

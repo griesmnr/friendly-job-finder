@@ -297,9 +297,11 @@ export class ScoringError extends Error {
  * analogue for: matchScore must be an in-range integer and levelFit must be
  * a real LevelFit, because unlike resume analysis's free-form title
  * strings, these two feed a database CHECK constraint (match_score,
- * level_fit -- see migrations/1796800000006_add-match-scoring-columns-to-
- * applications.ts) that would otherwise fail saveJobScore's UPDATE with a
- * raw Postgres error instead of a clear, logged ScoringError.
+ * level_fit on application_resume_scores -- see migrations/1797200000000_
+ * create-application-resume-scores.ts, which ticket 2b94cb8 moved them to
+ * from the six columns 1796800000006 put on `applications`) that would
+ * otherwise fail saveJobScore's write with a raw Postgres error instead of
+ * a clear, logged ScoringError.
  */
 export function parseScoringResponse(
   response: Anthropic.Beta.Messages.BetaMessage,

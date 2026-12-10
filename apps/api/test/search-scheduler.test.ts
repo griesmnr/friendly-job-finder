@@ -44,6 +44,7 @@ beforeEach(async () => {
     "search_preferences",
     "search_runs",
     "resumes",
+    "application_resume_scores",
   ]);
 });
 
@@ -635,9 +636,17 @@ function manyPostings(dataSource: NormalizedJob["dataSource"], count: number): N
   return Array.from({ length: count }, () => posting(dataSource));
 }
 
+/** How many of this user's applications have a stored score (ticket
+ * 2b94cb8: scores live in application_resume_scores, one row per
+ * (application, resume) pair -- buildScoreJob binds ONE resume per run, so
+ * counting distinct applications is the same number these tests always
+ * asserted). */
 async function scoredCountFor(userId: string): Promise<number> {
   const rows = await pool.query<{ count: string }>(
-    "SELECT count(*) FROM applications WHERE user_id = $1 AND match_score IS NOT NULL",
+    `SELECT count(DISTINCT ars.application_id)
+     FROM application_resume_scores ars
+     JOIN applications a ON a.id = ars.application_id
+     WHERE a.user_id = $1`,
     [userId],
   );
   return Number(rows.rows[0].count);

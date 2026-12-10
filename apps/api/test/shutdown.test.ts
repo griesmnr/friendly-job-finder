@@ -50,6 +50,7 @@ beforeEach(async () => {
     "search_preferences",
     "search_runs",
     "resumes",
+    "application_resume_scores",
   ]);
 });
 
@@ -171,9 +172,15 @@ async function userWithLinkedResume(email: string) {
   return user;
 }
 
+/** How many of this user's applications have a stored score (ticket
+ * 2b94cb8: one row per (application, resume) pair, so this counts DISTINCT
+ * applications rather than rows). */
 async function scoredCountFor(userId: string): Promise<number> {
   const rows = await pool.query<{ count: string }>(
-    "SELECT count(*) FROM applications WHERE user_id = $1 AND match_score IS NOT NULL",
+    `SELECT count(DISTINCT ars.application_id)
+     FROM application_resume_scores ars
+     JOIN applications a ON a.id = ars.application_id
+     WHERE a.user_id = $1`,
     [userId],
   );
   return Number(rows.rows[0].count);
@@ -231,7 +238,9 @@ describe("createShutdownHandler", () => {
       const text = args[0];
       const resultPromise = (originalQuery as (...a: unknown[]) => Promise<unknown>)(...args);
       return resultPromise.then((value) => {
-        if (typeof text === "string" && text.includes("SET match_score")) {
+        // The scoring write is now an upsert INTO application_resume_scores
+        // (ticket 2b94cb8), not an `UPDATE applications SET match_score`.
+        if (typeof text === "string" && text.includes("INSERT INTO application_resume_scores")) {
           scoringWriteCompleted = true;
         }
         return value;

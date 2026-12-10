@@ -11,6 +11,7 @@ import { resolveResumeName } from "../resumes/name.js";
 import { getPool } from "./client.js";
 import type {
   Application,
+  ApplicationResumeScore,
   GoogleConnection,
   GoogleTokens,
   Resume,
@@ -44,12 +45,8 @@ interface ApplicationRow {
   notes: string | null;
   job_url: string | null;
   created_at: Date;
-  match_score: number | null;
-  rationale: string | null;
-  level_fit: string | null;
-  level_fit_note: string | null;
-  strengths: string[] | null;
-  gaps: string[] | null;
+  // The six match-scoring columns are GONE from this table as of ticket
+  // 2b94cb8 -- see ApplicationResumeScoreRow below.
 }
 
 /**
@@ -88,22 +85,99 @@ const APPLICATION_COLUMNS = {
   notes: "notes",
   job_url: "job_url",
   created_at: "created_at",
-  // Match-scoring columns (ticket 12f2508, epic 9e55f38 child 4 of 5):
-  // wired into ApplicationRow/Application/mapApplicationRow so GET
-  // /applications can surface them to the dashboard, same APPLICATION_SELECT
-  // single-source-of-truth mechanism this map's own doc comment describes --
-  // previously real columns (bde55f3) that this map deliberately left out
-  // (see test/applications.test.ts's schema drift guards, which that ticket
-  // updated and this one updates again).
+  // The six match-scoring columns (bde55f3, wired in here by 12f2508) were
+  // DROPPED from `applications` by ticket 2b94cb8 and are not listed here
+  // any more. They live in application_resume_scores, one row per
+  // (application, resume) pair, read through
+  // APPLICATION_RESUME_SCORE_COLUMNS below.
+} as const satisfies Record<keyof ApplicationRow, string>;
+
+const APPLICATION_SELECT = Object.values(APPLICATION_COLUMNS).join(", ");
+
+/**
+ * One application_resume_scores row, as Postgres returns it (ticket
+ * 2b94cb8, epic 2876bb5 child C). EVERY FIELD IS NON-NULLABLE, matching
+ * the table: a row here IS a score, and "not scored" is the absence of a
+ * row, not a row full of nulls (see the create-application-resume-scores
+ * migration's header for the full argument). The reading side's nullable
+ * shape -- one entry per CHECKED resume, scored or not -- is
+ * ApplicationResumeScore in ./types.js, built by the LEFT JOIN in
+ * listResumeScoresForApplications below.
+ */
+interface ApplicationResumeScoreRow {
+  application_id: string;
+  resume_id: string;
+  match_score: number;
+  rationale: string;
+  level_fit: string;
+  level_fit_note: string;
+  strengths: string[];
+  gaps: string[];
+  scored_at: Date;
+}
+
+/**
+ * Every ApplicationResumeScoreRow field, mapped to its column -- the same
+ * `satisfies Record<keyof ..., string>` guard APPLICATION_COLUMNS and
+ * RESUME_COLUMNS use, for the same reason (see APPLICATION_COLUMNS's own
+ * comment: it makes a hand-written SELECT/RETURNING list that drifts from
+ * the Row type fail to COMPILE rather than silently returning `undefined`).
+ * Ticket 9758507 asked for this pattern on the applications queries; this
+ * ticket extends it to the new table rather than leaving its queries
+ * unguarded.
+ *
+ * As 9758507's own guard could not, this says nothing about whether the
+ * REAL table has these columns -- test/application-resume-scores.test.ts's
+ * "schema drift guards" block is the runtime half, querying
+ * information_schema against a live database, exactly as
+ * test/applications.test.ts and test/resume-management.test.ts already do
+ * for their tables (a `satisfies` check ties the SELECT list to the Row
+ * TYPE, which is not the same thing as the table -- the distinction
+ * 63b9edb's review insisted on).
+ */
+const APPLICATION_RESUME_SCORE_COLUMNS = {
+  application_id: "application_id",
+  resume_id: "resume_id",
   match_score: "match_score",
   rationale: "rationale",
   level_fit: "level_fit",
   level_fit_note: "level_fit_note",
   strengths: "strengths",
   gaps: "gaps",
-} as const satisfies Record<keyof ApplicationRow, string>;
+  scored_at: "scored_at",
+} as const satisfies Record<keyof ApplicationResumeScoreRow, string>;
 
-const APPLICATION_SELECT = Object.values(APPLICATION_COLUMNS).join(", ");
+/**
+ * The score VALUE columns only -- everything except the
+ * (application_id, resume_id) key -- each qualified with `alias`.
+ *
+ * Built by destructuring the map above with a rest spread, NOT by a
+ * hand-written second list and NOT by a `filter` on string keys: a new
+ * column added to ApplicationResumeScoreRow must be added to
+ * APPLICATION_RESUME_SCORE_COLUMNS (the `satisfies` above forces that) and
+ * then appears here automatically. The key columns are excluded because
+ * the one query that needs these reads the pair from the LEFT JOIN's OUTER
+ * side (the application and the resume), where they are never null, rather
+ * than from the score row, where they are null for an unscored pair.
+ */
+function scoreValueColumns(alias: string): string {
+  const { application_id: _a, resume_id: _r, ...values } = APPLICATION_RESUME_SCORE_COLUMNS;
+  return Object.values(values)
+    .map((column) => `${alias}.${column}`)
+    .join(", ");
+}
+
+/** ApplicationResumeScoreRow's value columns as the LEFT JOIN sees them:
+ * every one null together when the pair has no score row. */
+type JoinedScoreRow = {
+  application_id: string;
+  resume_id: string;
+  resume_name: string;
+} & {
+  [K in Exclude<keyof ApplicationResumeScoreRow, "application_id" | "resume_id">]:
+    | ApplicationResumeScoreRow[K]
+    | null;
+};
 
 interface StatusEventRow {
   id: string;
@@ -209,24 +283,39 @@ function mapApplicationRow(row: ApplicationRow): Application {
     notes: row.notes,
     jobUrl: row.job_url,
     createdAt: row.created_at,
+  };
+}
+
+/**
+ * One (checked resume, this application's score) pair. `row` comes from
+ * listResumeScoresForApplications's LEFT JOIN, so resume_id/resume_name
+ * are always real and every score field is null together when the pair
+ * has no score row yet -- see ApplicationResumeScore's doc comment in
+ * ./types.js for that contract.
+ */
+function mapJoinedScoreRow(row: JoinedScoreRow): ApplicationResumeScore {
+  return {
+    resumeId: row.resume_id,
+    resumeName: row.resume_name,
     matchScore: row.match_score,
     rationale: row.rationale,
-    // The level_fit column is a plain `text` CHECK-constrained to
-    // LEVEL_FITS (see add-match-scoring-columns-to-applications.ts) -- the
-    // CHECK is the actual enforcement; this cast just tells TS what that
-    // constraint already guarantees about a non-null value, same posture
-    // as mapStatusEventRow's `status as ApplicationStatus` above.
+    // level_fit is a plain `text` CHECK-constrained to the frozen
+    // LEVEL_FITS list (see the create-application-resume-scores
+    // migration) -- the CHECK is the actual enforcement; this cast only
+    // tells TS what that constraint already guarantees about a non-null
+    // value, same posture as mapStatusEventRow's `status as
+    // ApplicationStatus` above.
     levelFit: row.level_fit as LevelFit | null,
     levelFitNote: row.level_fit_note,
-    // strengths/gaps are jsonb columns -- pg already parses jsonb into a
-    // real JS array (or null) on read, no JSON.parse needed here. See
-    // saveJobScore's own comment below for the write-side null/jsonb-null
-    // distinction; reading back a row the write side wrote gives either a
-    // true SQL NULL or an array, never a JSON "null" that could confuse
-    // this with a SQL NULL -- `pg` collapses both to JS `null`, which is
-    // exactly the "not yet scored" signal this type wants.
+    // strengths/gaps are jsonb -- pg parses jsonb into a real JS array on
+    // read, no JSON.parse needed. Unlike the old nullable columns on
+    // `applications`, a stored value here can never be a jsonb `null`
+    // masquerading as a SQL NULL (the columns are NOT NULL and
+    // saveJobScore only ever writes a real array), so a null here means
+    // exactly one thing: the LEFT JOIN found no score row.
     strengths: row.strengths,
     gaps: row.gaps,
+    scoredAt: row.scored_at,
   };
 }
 
@@ -705,61 +794,232 @@ export async function createApplicationFromSearch(
 }
 
 /**
- * Stores one application's match-scoring result (ticket bde55f3, epic
- * 9e55f38). Written by application id, from src/search/run.ts's
- * dispatchScoring, once a ScoreJobFn call for that application resolves --
- * never on the request path that created the application, only from the
- * detached scoring task fired after.
- *
- * All six columns are written together, whatever ScoredJobFields holds --
- * including every-field-null, which is exactly what today's
- * disabledScoreJob stub (src/matching/scoring.ts) resolves with. Writing
- * nulls back is a harmless no-op today (the columns already default to
- * null), but keeping ONE unconditional write, rather than special-casing
- * "all null, skip the UPDATE", is what lets a later real scorer
- * (dc340aa) plug in here with no change to this function or its caller.
- *
- * strengths/gaps are passed as JSON strings and cast, same reason as
- * saveResumeAnalysis's suggested_titles below: pg would serialize a JS
- * array parameter as a Postgres ARRAY literal, not valid jsonb.
- *
- * NULL IS HANDLED SEPARATELY FROM JSON.stringify (adversarial review
- * finding, bde55f3): `JSON.stringify(null)` is the STRING "null", and
- * `'null'::jsonb` is a real jsonb value -- a JSON null stored INSIDE the
- * column -- not a SQL NULL. `strengths IS NULL` is false for a row holding
- * that jsonb null, which breaks this ticket's own "all scoring columns
- * null" acceptance criterion for exactly these two columns (confirmed live
- * against a real database during review: `pg` deserializes both a jsonb
- * null AND a true SQL NULL back to JS `null` on read, which is what let
- * this slip past every existing test -- none of them queried the raw
- * column with IS NULL). jsonbOrNull below passes an actual `null`
- * parameter -- a true SQL NULL -- whenever the JS value is null, and only
- * stringifies a real array.
+ * Whether a ScoredJobFields holds a real, complete score. ScoredJobFields
+ * documents "there is no partial-credit shape where, say, matchScore is set
+ * but levelFit is null" (src/matching/scoring.ts) -- this is the runtime
+ * check of that contract, at the one boundary where it stops being a
+ * convention and starts being a NOT NULL column.
  */
-function jsonbOrNull(value: string[] | null): string | null {
-  return value === null ? null : JSON.stringify(value);
+function isCompleteScore(score: ScoredJobFields): boolean {
+  return (
+    score.matchScore !== null &&
+    score.rationale !== null &&
+    score.levelFit !== null &&
+    score.levelFitNote !== null &&
+    score.strengths !== null &&
+    score.gaps !== null
+  );
 }
 
-export async function saveJobScore(applicationId: string, score: ScoredJobFields): Promise<void> {
+function isEmptyScore(score: ScoredJobFields): boolean {
+  return (
+    score.matchScore === null &&
+    score.rationale === null &&
+    score.levelFit === null &&
+    score.levelFitNote === null &&
+    score.strengths === null &&
+    score.gaps === null
+  );
+}
+
+/**
+ * Stores ONE (application, resume) pair's match-scoring result -- ticket
+ * 2b94cb8, epic 2876bb5 child C. Called from src/search/run.ts's
+ * dispatchScoring once a ScoreJobFn call resolves, never on the request
+ * path that created the application, only from the detached scoring task
+ * fired after it.
+ *
+ * `resumeId` IS NEW TO THIS FUNCTION, and is the whole point of the
+ * ticket: a score is no longer a property of an application (six nullable
+ * columns on `applications`, migration 1796800000006) but of the PAIR, so
+ * the same job can carry one score per resume the user scores it against
+ * and the dashboard can say which resume fits best. The caller passes the
+ * resume its `scoreJob` was built from -- see JobSearchDeps.scoreJobResumeId
+ * in src/search/run.ts.
+ *
+ * UPSERT, NOT APPEND: ON CONFLICT on the (application_id, resume_id)
+ * primary key overwrites in place and refreshes scored_at. Re-scoring a
+ * pair replaces that pair's score; it never accumulates a history (the
+ * ticket's own "one score per pair, not an append-only log").
+ *
+ * AN ALL-NULL SCORE WRITES NOTHING, and that is deliberate. UNSCORED
+ * (src/matching/scoring.ts) -- every field null -- is what today's
+ * disabledScoreJob stub resolves with, and what a real scorer resolves
+ * with when it gives up (e.g. the stored resume bytes are not a PDF). The
+ * old columns' "write six nulls over six nulls" was already a no-op by its
+ * own admission; with a child table, "not scored" is the ABSENCE of a row,
+ * so the equivalent of that no-op is to insert nothing at all. Writing a
+ * row of nulls instead would need every one of these columns to be
+ * nullable and would give readers a second, redundant way to spell
+ * "pending" (see the migration header).
+ *
+ * A PARTIALLY-null score THROWS, rather than being silently dropped or
+ * silently half-written. Nothing produces one today (parseScoringResponse
+ * validates all six, and the two "gave up" paths return all-null), but
+ * ScoredJobFields's TYPE permits it, and the alternatives are both worse:
+ * writing it is impossible (NOT NULL columns would raise a raw 23502 from
+ * Postgres), and skipping it quietly would discard a real, paid-for
+ * Anthropic result with no trace. dispatchScoring swallows this the same
+ * way it swallows any other failure, leaving the pair unscored -- but the
+ * error names the problem for whoever is reading a stack trace.
+ *
+ * strengths/gaps are passed as JSON strings and cast to jsonb, same reason
+ * as saveResumeAnalysis's suggested_titles below: pg would serialize a JS
+ * array parameter as a Postgres ARRAY literal, not valid jsonb. The old
+ * jsonbOrNull helper and the "a jsonb `null` is not a SQL NULL" hazard it
+ * existed for (adversarial review finding on bde55f3) are both gone with
+ * the nullable columns: these two columns are NOT NULL, so there is no
+ * null branch left to get wrong.
+ *
+ * A VANISHED application OR resume raises a foreign-key violation (23503),
+ * not a silent no-op -- the old UPDATE simply matched zero rows if the
+ * application had been deleted mid-scoring. Either way the score is lost
+ * and dispatchScoring moves on; the difference is only that this one is
+ * loud enough to see in a stack trace.
+ */
+export async function saveJobScore(
+  applicationId: string,
+  resumeId: string,
+  score: ScoredJobFields,
+): Promise<void> {
+  if (isEmptyScore(score)) return;
+  if (!isCompleteScore(score)) {
+    throw new Error(
+      "saveJobScore: a ScoredJobFields must be either entirely null (UNSCORED, which stores nothing) or entirely populated; refusing to store a partial score",
+    );
+  }
   await getPool().query(
-    `UPDATE applications
-     SET match_score = $2,
-         rationale = $3,
-         level_fit = $4,
-         level_fit_note = $5,
-         strengths = $6::jsonb,
-         gaps = $7::jsonb
-     WHERE id = $1`,
+    `INSERT INTO application_resume_scores
+       (application_id, resume_id, match_score, rationale, level_fit, level_fit_note, strengths, gaps)
+     VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb)
+     ON CONFLICT (application_id, resume_id) DO UPDATE
+       SET match_score = EXCLUDED.match_score,
+           rationale = EXCLUDED.rationale,
+           level_fit = EXCLUDED.level_fit,
+           level_fit_note = EXCLUDED.level_fit_note,
+           strengths = EXCLUDED.strengths,
+           gaps = EXCLUDED.gaps,
+           scored_at = now()`,
     [
       applicationId,
+      resumeId,
       score.matchScore,
       score.rationale,
       score.levelFit,
       score.levelFitNote,
-      jsonbOrNull(score.strengths),
-      jsonbOrNull(score.gaps),
+      JSON.stringify(score.strengths),
+      JSON.stringify(score.gaps),
     ],
   );
+}
+
+/**
+ * "BEST SCORE ACROSS THE USER'S CHECKED RESUMES", as SQL -- epic 2876bb5
+ * decision 3, the dashboard's sort key: a job ranks by its strongest
+ * resume match, which is also what surfaces which resume fits best.
+ *
+ * A correlated subquery, not a JOIN, so it can drop straight into an ORDER
+ * BY without changing the row set or forcing every column in
+ * APPLICATION_SELECT to be table-qualified.
+ *
+ * `max()` over zero rows is NULL, which is exactly the "pending/unscored"
+ * signal -- and `DESC NULLS LAST` at the use site is what makes pending
+ * sink BELOW every real score INCLUDING 0. Postgres's default for DESC is
+ * NULLS FIRST, so omitting `NULLS LAST` would float every unscored
+ * application to the top: the null-vs-zero distinction ticket 12f2508
+ * established (matchScore's valid range includes 0, so a falsy check
+ * would wrongly conflate a real 0 with "not scored") expressed in SQL
+ * rather than in a comparator.
+ *
+ * SCOPED TO CHECKED RESUMES ONLY (`r.selected_for_scoring`), per decision
+ * 3's wording, and to resumes belonging to THIS application's own owner
+ * (`r.user_id = applications.user_id`). The second condition is belt and
+ * braces -- a score row can only be created for a pair the scoring path
+ * built from one user's own resume -- but it means no conceivable bad row
+ * in application_resume_scores could make one user's resume influence
+ * another user's ordering.
+ *
+ * THIS IS THE FIRST READ OF `selected_for_scoring` ANYWHERE IN THE APP
+ * (63b9edb added the column and its write path; its reviewer grepped and
+ * found no readers). Which makes epic decision 9 / ticket 2d37e3f (a
+ * user's first resume is auto-selected at link time) load-bearing from
+ * here on: with nothing checked, this subquery is NULL for every row and
+ * the dashboard has no scores to show.
+ */
+const BEST_CHECKED_MATCH_SCORE_SQL = `(
+  SELECT max(s.match_score)
+  FROM application_resume_scores s
+  JOIN resumes r ON r.id = s.resume_id
+  WHERE s.application_id = applications.id
+    AND r.user_id = applications.user_id
+    AND r.selected_for_scoring
+)`;
+
+/**
+ * Every CHECKED resume's score for each of `applicationIds`, keyed by
+ * application id -- the dashboard's per-resume score payload (ticket
+ * 2b94cb8; child F renders it as one bar per resume, epic decision 8).
+ *
+ * ONE QUERY FOR THE WHOLE PAGE, not one per application: GET /applications
+ * already pays one getApplicationStatusHistory per row, and this ticket
+ * declined to add a second N+1 next to it.
+ *
+ * A LEFT JOIN FROM THE CHECKED RESUMES, not from the score rows. The
+ * result therefore has one entry per (application, checked resume) pair
+ * whether or not it has ever been scored -- a checked-but-unscored resume
+ * comes back with every score field null (see ApplicationResumeScore's
+ * contract) so the UI can draw a pending bar for it. Driving the query the
+ * other way (from existing scores) would make "checked but not yet scored"
+ * indistinguishable from "not checked", and the caller would need a second
+ * round trip to GET /resumes to tell them apart -- which the ticket's
+ * acceptance criteria rule out.
+ *
+ * SCORES FOR UNCHECKED RESUMES ARE NOT RETURNED AT ALL, and are not
+ * deleted either: unchecking a resume hides its scores, re-checking it
+ * brings them straight back (`WHERE r.selected_for_scoring`). That follows
+ * decision 3's "across checked resumes" and decision 8's "one bar per
+ * checked resume" -- the wire shape is exactly the checked set, so the UI
+ * never has to filter.
+ *
+ * USER-SCOPED IN THE SQL (`a.user_id = $1`, plus `r.user_id = a.user_id`),
+ * not filtered afterwards -- the same posture as listApplicationsForUser.
+ * An application id belonging to someone else simply yields no entries
+ * rather than leaking that user's resume names.
+ *
+ * ORDER within each application: the user's own resume order, newest
+ * upload first (`r.created_at DESC, r.id DESC`), matching
+ * listResumesForUser -- NOT score order. A resume's bar must not jump
+ * around from card to card, which is the same reasoning behind epic
+ * decision 12's "one bar colour, identity carried by the label".
+ */
+export async function listResumeScoresForApplications(
+  userId: string,
+  applicationIds: readonly string[],
+): Promise<Map<string, ApplicationResumeScore[]>> {
+  const byApplication = new Map<string, ApplicationResumeScore[]>();
+  if (applicationIds.length === 0) return byApplication;
+
+  const result = await getPool().query<JoinedScoreRow>(
+    `SELECT a.id AS application_id, r.id AS resume_id, r.name AS resume_name,
+            ${scoreValueColumns("s")}
+     FROM applications a
+     JOIN resumes r ON r.user_id = a.user_id AND r.selected_for_scoring
+     LEFT JOIN application_resume_scores s
+       ON s.application_id = a.id AND s.resume_id = r.id
+     WHERE a.user_id = $1 AND a.id = ANY($2::uuid[])
+     ORDER BY a.id, r.created_at DESC, r.id DESC`,
+    [userId, [...applicationIds]],
+  );
+
+  for (const row of result.rows) {
+    const scores = byApplication.get(row.application_id);
+    if (scores === undefined) {
+      byApplication.set(row.application_id, [mapJoinedScoreRow(row)]);
+    } else {
+      scores.push(mapJoinedScoreRow(row));
+    }
+  }
+  return byApplication;
 }
 
 /**
@@ -1040,9 +1300,26 @@ export async function getApplicationStatusHistory(applicationId: string): Promis
   return result.rows.map(mapStatusEventRow);
 }
 
+/**
+ * How listApplicationsForUser orders a page (ticket 2b94cb8).
+ *
+ *  - "recent": newest-created first. The behaviour before this ticket, and
+ *    still the default, so no existing caller changes meaning.
+ *  - "best_match": epic 2876bb5 decision 3 -- best score across the user's
+ *    CHECKED resumes first, pending/unscored last. See
+ *    BEST_CHECKED_MATCH_SCORE_SQL for the expression and for why
+ *    `NULLS LAST` (not a falsy check) is what keeps a real score of 0
+ *    above "not scored".
+ */
+export type ApplicationSortOrder = "recent" | "best_match";
+
+export const APPLICATION_SORT_ORDERS: readonly ApplicationSortOrder[] = ["recent", "best_match"];
+
 export interface ListApplicationsForUserOptions {
   limit: number;
   offset: number;
+  /** Defaults to "recent" -- the ordering this function had before ticket 2b94cb8. */
+  sort?: ApplicationSortOrder;
 }
 
 export interface ApplicationsPage {
@@ -1065,17 +1342,31 @@ export interface ApplicationsPage {
  *
  * The count query runs unpaginated (ignores limit/offset) so callers can
  * build "page X of Y" / "N total" without a second round trip later.
+ *
+ * `options.sort` (ticket 2b94cb8) adds "best_match" -- epic 2876bb5
+ * decision 3's "best score across checked resumes" -- IN SQL, which is the
+ * point: the dashboard's existing best-match sort (ticket 12f2508) runs in
+ * the browser over whatever page it happens to be holding, so it cannot
+ * order rows it has not fetched. `created_at DESC, id DESC` stays the
+ * tiebreaker underneath it, so applications with equal (or no) scores keep
+ * a stable total order rather than drifting between pages as the plan
+ * varies -- and SORTING IS THE ONLY DIFFERENCE between the two modes: the
+ * row set and the count are identical.
  */
 export async function listApplicationsForUser(
   userId: string,
   options: ListApplicationsForUserOptions,
 ): Promise<ApplicationsPage> {
+  const orderBy =
+    (options.sort ?? "recent") === "best_match"
+      ? `${BEST_CHECKED_MATCH_SCORE_SQL} DESC NULLS LAST, created_at DESC, id DESC`
+      : "created_at DESC, id DESC";
   const [rowsResult, countResult] = await Promise.all([
     getPool().query<ApplicationRow>(
       `SELECT ${APPLICATION_SELECT}
        FROM applications
        WHERE user_id = $1
-       ORDER BY created_at DESC, id DESC
+       ORDER BY ${orderBy}
        LIMIT $2 OFFSET $3`,
       [userId, options.limit, options.offset],
     ),

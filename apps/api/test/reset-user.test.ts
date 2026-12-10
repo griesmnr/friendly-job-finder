@@ -28,7 +28,10 @@ import {
   deleteVoluntaryDisclosures,
   finishSearchRun,
   linkResumeToUser,
+  listResumesForUser,
+  saveJobScore,
   saveResumeAnalysis,
+  setSelectedResumesForScoring,
   upsertApplicationPreferences,
   upsertSearchPreferences,
   upsertVoluntaryDisclosures,
@@ -61,6 +64,7 @@ const TABLES = [
   "users",
   "applications",
   "status_events",
+  "application_resume_scores",
   "resumes",
   "search_preferences",
   "search_runs",
@@ -178,6 +182,11 @@ async function snapshotUser(userId: string): Promise<Record<string, string[]>> {
     status_events: `SELECT to_jsonb(se)::text AS row FROM status_events se
                     JOIN applications a ON a.id = se.application_id
                     WHERE a.user_id = $1 ORDER BY 1`,
+    // No user_id of its own -- reached through applications, like
+    // status_events (ticket 2b94cb8).
+    application_resume_scores: `SELECT to_jsonb(ars)::text AS row FROM application_resume_scores ars
+                    JOIN applications a ON a.id = ars.application_id
+                    WHERE a.user_id = $1 ORDER BY 1`,
     resumes: "SELECT to_jsonb(t)::text AS row FROM resumes t WHERE user_id = $1 ORDER BY 1",
     search_preferences:
       "SELECT to_jsonb(t)::text AS row FROM search_preferences t WHERE user_id = $1 ORDER BY 1",
@@ -235,6 +244,23 @@ async function seedUser(email: string, applicationCount: number): Promise<string
     fileBytes: Buffer.from(`%PDF-1.4 ${email}`),
   });
   expect(await linkResumeToUser(resumeHash, user.id)).toBe(true);
+  // One per-resume match score per application (ticket 2b94cb8), so every
+  // table in TABLES really has rows for a seeded user -- which the
+  // "--confirm deletes everything" test asserts before it deletes.
+  const [seededResume] = await listResumesForUser(user.id);
+  expect((await setSelectedResumesForScoring(user.id, [seededResume.id])).ok).toBe(true);
+  for (const application of (
+    await pool.query<{ id: string }>("SELECT id FROM applications WHERE user_id = $1", [user.id])
+  ).rows) {
+    await saveJobScore(application.id, seededResume.id, {
+      matchScore: 55,
+      rationale: "Seeded score.",
+      levelFit: "well_matched",
+      levelFitNote: "",
+      strengths: ["Seeding"],
+      gaps: [],
+    });
+  }
   await upsertSearchPreferences({
     userId: user.id,
     titleInclude: ["Engineer"],
@@ -360,6 +386,7 @@ describe("reset-user CLI against a disposable database", () => {
       expect(stdout).toMatch(/users\s+1\n/);
       expect(stdout).toMatch(/applications\s+3\n/);
       expect(stdout).toMatch(/status_events\s+6\n/);
+      expect(stdout).toMatch(/application_resume_scores\s+3\n/);
       expect(stdout).toMatch(/resumes\s+1\n/);
       expect(stdout).toMatch(/search_preferences\s+1\n/);
       expect(stdout).toMatch(/search_runs\s+2\n/);
@@ -398,6 +425,7 @@ describe("reset-user CLI against a disposable database", () => {
       expect(stdout).toMatch(/users\s+1\n/);
       expect(stdout).toMatch(/applications\s+3\n/);
       expect(stdout).toMatch(/status_events\s+6\n/);
+      expect(stdout).toMatch(/application_resume_scores\s+3\n/);
       expect(stdout).toMatch(/resumes\s+1\n/);
       expect(stdout).toMatch(/search_preferences\s+1\n/);
       expect(stdout).toMatch(/search_runs\s+2\n/);
@@ -516,7 +544,7 @@ describe("resetUser safety checks", () => {
     await seedUser(TARGET, 1);
     const result = await resetUser(pool, TARGET, { confirm: false });
     expect(result.mode).toBe("dry-run");
-    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(11);
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(13);
     // search_runs (ticket 615f83c) is known, so the guard does not refuse
     // with "Unexpected: search_runs.user_id -> users", and its rows are
     // counted.
@@ -533,6 +561,16 @@ describe("resetUser safety checks", () => {
     expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain("applybot_jobs.user_id -> users");
     expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain("applybot_jobs.application_id -> applications");
     expect(result.counts.applybotJobs).toBe(1);
+    // And application_resume_scores (ticket 2b94cb8) -- the one table here
+    // with NO user_id, reaching the user through BOTH of its parents, so
+    // both FKs have to be declared or the guard refuses to run at all.
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain(
+      "application_resume_scores.application_id -> applications",
+    );
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain(
+      "application_resume_scores.resume_id -> resumes",
+    );
+    expect(result.counts.applicationResumeScores).toBe(1);
   });
 
   it.each(["search_runs", "application_preferences", "voluntary_disclosures", "applybot_jobs"])(
@@ -709,6 +747,26 @@ describe("resetUser --confirm under concurrent writes: printed counts are exactl
         );
         return async () =>
           (await pool.query("DELETE FROM status_events WHERE id = $1", [id])).rowCount;
+      },
+      after: { ok: true, value: 0 }, // already gone: the reset deleted it
+    },
+    {
+      name: "application_resume_scores: DELETE of one of the user's per-resume match scores",
+      table: "application_resume_scores",
+      count: "applicationResumeScores",
+      prepare: async (targetId) => {
+        const id = await oneId(
+          `SELECT ars.application_id AS id FROM application_resume_scores ars
+           JOIN applications a ON a.id = ars.application_id
+           WHERE a.user_id = $1 ORDER BY ars.application_id LIMIT 1`,
+          targetId,
+        );
+        return async () =>
+          (
+            await pool.query("DELETE FROM application_resume_scores WHERE application_id = $1", [
+              id,
+            ])
+          ).rowCount;
       },
       after: { ok: true, value: 0 }, // already gone: the reset deleted it
     },

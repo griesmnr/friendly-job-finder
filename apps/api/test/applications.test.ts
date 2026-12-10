@@ -13,7 +13,10 @@ import {
   getCurrentApplicationStatus,
   linkResumeToUser,
   listApplicationsForUser,
+  listResumeScoresForApplications,
+  listResumesForUser,
   saveJobScore,
+  setSelectedResumesForScoring,
 } from "../src/db/queries.js";
 import { truncateTestTables } from "./helpers/test-db-guard.js";
 
@@ -47,6 +50,7 @@ beforeEach(async () => {
     "google_oauth_tokens",
     "sessions",
     "resumes",
+    "application_resume_scores",
   ]);
 });
 
@@ -82,6 +86,28 @@ async function signInAs(userId: string): Promise<string> {
   });
   await linkResumeToUser(`test-resume-for-${userId}`, userId);
   return token;
+}
+
+/**
+ * Checks the resume signInAs linked for scoring, and returns its id --
+ * ticket 2b94cb8. Scores are keyed by (application, resume), and the
+ * dashboard only surfaces scores for CHECKED resumes (epic 2876bb5
+ * decision 3), so a test about scores has to say which resume is checked.
+ *
+ * signInAs deliberately does NOT do this itself: `selected_for_scoring`
+ * defaults to false and nothing auto-selects a first resume yet (ticket
+ * 2d37e3f), so "signed in with a resume, nothing checked" is the state a
+ * brand-new real user is in today, and the tests that do not call this
+ * helper are exercising exactly that state.
+ */
+async function checkResumeForScoring(userId: string): Promise<string> {
+  const resumes = await listResumesForUser(userId);
+  if (resumes.length !== 1) {
+    throw new Error(`checkResumeForScoring: expected exactly 1 resume, got ${resumes.length}`);
+  }
+  const result = await setSelectedResumesForScoring(userId, [resumes[0].id]);
+  if (!result.ok) throw new Error(`checkResumeForScoring: ${result.reason}`);
+  return resumes[0].id;
 }
 
 describe("GET /applications", () => {
@@ -222,27 +248,28 @@ describe("GET /applications", () => {
     expect(returnedWithoutUrl?.jobUrl).toBeNull();
   });
 
-  it("returns all six match-scoring fields for a scored application, and all six null for one that hasn't been scored yet (ticket 12f2508)", async () => {
-    // This is the dashboard-UI ticket's own wiring: GET /applications
-    // previously never returned match_score/rationale/level_fit/
-    // level_fit_note/strengths/gaps at all (see this file's "schema drift
-    // guards" describe block -- they were real columns, deliberately left
-    // off ApplicationRow/APPLICATION_COLUMNS until this ticket). Checks
-    // both halves of the "not yet scored" contract: a genuinely scored row
-    // round-trips every field, and an unscored row comes back with real
-    // SQL NULLs (never 0, an empty string, or an empty array -- any of
-    // which would misreport "pending" as "scored with a zero/empty
-    // result").
+  it("returns all six match-scoring fields for a scored application, and all six null for one that hasn't been scored yet (ticket 12f2508, re-keyed to a resume by 2b94cb8)", async () => {
+    // Ticket 12f2508 wired these six fields onto GET /applications. Ticket
+    // 2b94cb8 moved the underlying storage to application_resume_scores,
+    // one row per (application, resume) pair, and made the six FLAT fields
+    // derived from the best-scoring CHECKED resume -- so this test keeps
+    // asserting exactly the same wire contract (which apps/web still reads
+    // today) over the new storage. Checks both halves of the "not yet
+    // scored" contract: a genuinely scored row round-trips every field,
+    // and an unscored row comes back with real nulls (never 0, an empty
+    // string, or an empty array -- any of which would misreport "pending"
+    // as "scored with a zero/empty result").
     const app = buildApp({ logger: false });
     const user = await createUser("scored-apps@example.com");
     const token = await signInAs(user.id);
+    const resumeId = await checkResumeForScoring(user.id);
 
     const scored = await createApplication({
       userId: user.id,
       company: "Scored Co",
       role: "Senior Engineer",
     });
-    await saveJobScore(scored.id, {
+    await saveJobScore(scored.id, resumeId, {
       matchScore: 87,
       rationale: "Strong backend overlap; missing recent Kubernetes experience.",
       levelFit: "well_matched",
@@ -294,6 +321,303 @@ describe("GET /applications", () => {
     expect(returnedUnscored?.levelFitNote).toBeNull();
     expect(returnedUnscored?.strengths).toBeNull();
     expect(returnedUnscored?.gaps).toBeNull();
+  });
+
+  it("returns one resumeScores entry per CHECKED resume -- scored and not-yet-scored -- plus bestMatchScore (ticket 2b94cb8)", async () => {
+    // The payload child F (the Bars card) renders without a second round
+    // trip: the checked set, each resume's display name, and each score.
+    const app = buildApp({ logger: false });
+    const user = await createUser("resume-scores@example.com");
+    const token = await signInAs(user.id);
+    const firstResumeId = await checkResumeForScoring(user.id);
+    const second = await createAnonymousResumeUpload({
+      correlationTokenHash: `second-resume-${user.id}`,
+      fileName: "Backend_Resume.pdf",
+      contentType: "application/pdf",
+      fileBytes: Buffer.from("second resume bytes"),
+      name: "Backend Resume",
+    });
+    await linkResumeToUser(`second-resume-${user.id}`, user.id);
+    const selected = await setSelectedResumesForScoring(user.id, [firstResumeId, second.id]);
+    expect(selected.ok).toBe(true);
+
+    const application = await createApplication({
+      userId: user.id,
+      company: "Two Resumes Co",
+      role: "Staff Engineer",
+    });
+    // Only the SECOND resume is scored; the first stays checked-but-pending.
+    await saveJobScore(application.id, second.id, {
+      matchScore: 0,
+      rationale: "Nothing in common.",
+      levelFit: "underqualified",
+      levelFitNote: "Well below the posting's stated level.",
+      strengths: [],
+      gaps: ["Everything"],
+    });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as {
+      applications: Array<{
+        id: string;
+        matchScore: number | null;
+        bestMatchScore: number | null;
+        resumeScores: Array<{
+          resumeId: string;
+          resumeName: string;
+          matchScore: number | null;
+          rationale: string | null;
+          levelFit: string | null;
+          levelFitNote: string | null;
+          strengths: string[] | null;
+          gaps: string[] | null;
+          scoredAt: string | null;
+        }>;
+      }>;
+    };
+    const returned = body.applications.find((a) => a.id === application.id);
+    expect(returned?.resumeScores).toHaveLength(2);
+
+    // Newest upload first, matching listResumesForUser's own order -- a
+    // resume's bar must not move from card to card.
+    const [newest, oldest] = returned?.resumeScores ?? [];
+    expect(newest.resumeId).toBe(second.id);
+    expect(newest.resumeName).toBe("Backend Resume");
+    // A REAL ZERO, not null: the whole null-vs-zero distinction ticket
+    // 12f2508 established. `toBe(0)` fails if 0 were ever collapsed to
+    // null (or to undefined by a dropped column).
+    expect(newest.matchScore).toBe(0);
+    expect(newest.rationale).toBe("Nothing in common.");
+    expect(newest.levelFit).toBe("underqualified");
+    expect(newest.levelFitNote).toBe("Well below the posting's stated level.");
+    expect(newest.strengths).toEqual([]);
+    expect(newest.gaps).toEqual(["Everything"]);
+    expect(typeof newest.scoredAt).toBe("string");
+
+    // Checked but never scored: every score field null TOGETHER, and the
+    // entry is still present so the UI can draw a pending bar for it.
+    expect(oldest.resumeId).toBe(firstResumeId);
+    expect(oldest.matchScore).toBeNull();
+    expect(oldest.rationale).toBeNull();
+    expect(oldest.levelFit).toBeNull();
+    expect(oldest.levelFitNote).toBeNull();
+    expect(oldest.strengths).toBeNull();
+    expect(oldest.gaps).toBeNull();
+    expect(oldest.scoredAt).toBeNull();
+
+    // The winner is the best REAL score, so a lone 0 wins over a pending
+    // resume rather than losing to it.
+    expect(returned?.bestMatchScore).toBe(0);
+    expect(returned?.matchScore).toBe(0);
+  });
+
+  it("omits scores for a resume the user has UNCHECKED, without deleting them -- re-checking brings them back (ticket 2b94cb8)", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("unchecked-resume@example.com");
+    const token = await signInAs(user.id);
+    const resumeId = await checkResumeForScoring(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Unchecked Co",
+      role: "Engineer",
+    });
+    await saveJobScore(application.id, resumeId, {
+      matchScore: 71,
+      rationale: "Decent overlap.",
+      levelFit: "well_matched",
+      levelFitNote: "",
+      strengths: ["TypeScript"],
+      gaps: [],
+    });
+
+    const read = async (): Promise<{ matchScore: number | null; resumeScores: unknown[] }> => {
+      const response = await app.inject({
+        method: "GET",
+        url: "/applications",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+      });
+      const body = response.json() as {
+        applications: Array<{ matchScore: number | null; resumeScores: unknown[] }>;
+      };
+      return body.applications[0];
+    };
+
+    expect(await read()).toMatchObject({ matchScore: 71 });
+
+    // Uncheck everything: the score is hidden...
+    expect((await setSelectedResumesForScoring(user.id, [])).ok).toBe(true);
+    expect(await read()).toMatchObject({ matchScore: null, resumeScores: [] });
+    // ...but still on disk, which is what makes re-checking non-destructive.
+    const stillStored = await pool.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM application_resume_scores WHERE application_id = $1",
+      [application.id],
+    );
+    expect(stillStored.rows[0].n).toBe(1);
+
+    expect((await setSelectedResumesForScoring(user.id, [resumeId])).ok).toBe(true);
+    expect(await read()).toMatchObject({ matchScore: 71 });
+  });
+
+  it("sort=best_match orders by best CHECKED-resume score, sinking unscored BELOW a real zero (epic 2876bb5 decision 3)", async () => {
+    // The null-vs-zero rule, in SQL: `DESC NULLS LAST`, not a falsy check.
+    // Postgres's default for DESC is NULLS FIRST, so this test fails loudly
+    // if that clause is ever dropped -- the unscored application would
+    // float to the top instead of sinking below the zero-scored one.
+    const app = buildApp({ logger: false });
+    const user = await createUser("sort-best-match@example.com");
+    const token = await signInAs(user.id);
+    const resumeId = await checkResumeForScoring(user.id);
+
+    const zero = await createApplication({ userId: user.id, company: "Zero Co", role: "Eng" });
+    const high = await createApplication({ userId: user.id, company: "High Co", role: "Eng" });
+    const pending = await createApplication({
+      userId: user.id,
+      company: "Pending Co",
+      role: "Eng",
+    });
+    const score = (applicationId: string, matchScore: number): Promise<void> =>
+      saveJobScore(applicationId, resumeId, {
+        matchScore,
+        rationale: "r",
+        levelFit: "well_matched",
+        levelFitNote: "",
+        strengths: [],
+        gaps: [],
+      });
+    await score(zero.id, 0);
+    await score(high.id, 93);
+
+    const ids = async (sort: string): Promise<string[]> => {
+      const response = await app.inject({
+        method: "GET",
+        url: `/applications?sort=${sort}`,
+        cookies: { [SESSION_COOKIE_NAME]: token },
+      });
+      expect(response.statusCode).toBe(200);
+      return (response.json() as { applications: Array<{ id: string }> }).applications.map(
+        (a) => a.id,
+      );
+    };
+
+    expect(await ids("best_match")).toEqual([high.id, zero.id, pending.id]);
+    // The default is unchanged: newest-created first.
+    expect(await ids("recent")).toEqual([pending.id, high.id, zero.id]);
+    const defaultOrder = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+    expect(
+      (defaultOrder.json() as { applications: Array<{ id: string }> }).applications.map(
+        (a) => a.id,
+      ),
+    ).toEqual([pending.id, high.id, zero.id]);
+  });
+
+  it("sort=best_match ignores scores for UNCHECKED resumes when ordering (epic 2876bb5 decision 3 says 'across checked resumes')", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("sort-unchecked@example.com");
+    const token = await signInAs(user.id);
+    const resumeId = await checkResumeForScoring(user.id);
+    const unchecked = await createAnonymousResumeUpload({
+      correlationTokenHash: `unchecked-resume-${user.id}`,
+      fileName: "old.pdf",
+      contentType: "application/pdf",
+      fileBytes: Buffer.from("old resume bytes"),
+      name: "Old Resume",
+    });
+    await linkResumeToUser(`unchecked-resume-${user.id}`, user.id);
+    // Only `resumeId` stays checked; `unchecked` does not.
+    expect((await setSelectedResumesForScoring(user.id, [resumeId])).ok).toBe(true);
+
+    const viaChecked = await createApplication({
+      userId: user.id,
+      company: "Checked Co",
+      role: "Eng",
+    });
+    const viaUnchecked = await createApplication({
+      userId: user.id,
+      company: "Unchecked Co",
+      role: "Eng",
+    });
+    const fields = {
+      rationale: "r",
+      levelFit: "well_matched" as const,
+      levelFitNote: "",
+      strengths: [],
+      gaps: [],
+    };
+    await saveJobScore(viaChecked.id, resumeId, { matchScore: 10, ...fields });
+    // A 99 that must NOT count: it belongs to a resume the user unchecked.
+    await saveJobScore(viaUnchecked.id, unchecked.id, { matchScore: 99, ...fields });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applications?sort=best_match",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+    expect(
+      (response.json() as { applications: Array<{ id: string }> }).applications.map((a) => a.id),
+    ).toEqual([viaChecked.id, viaUnchecked.id]);
+  });
+
+  it("400s on an unrecognised sort rather than silently falling back (ticket 2b94cb8)", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("bad-sort@example.com");
+    const token = await signInAs(user.id);
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applications?sort=bestmatch",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json()).toMatchObject({ error: "invalid_sort" });
+    expect((response.json() as { message: string }).message).toContain("best_match");
+  });
+
+  it("never returns another user's resume scores, even for an application id that is not theirs (ticket 2b94cb8)", async () => {
+    const userA = await createUser("scores-alice@example.com");
+    const userB = await createUser("scores-bob@example.com");
+    await signInAs(userA.id);
+    await signInAs(userB.id);
+    const resumeA = await checkResumeForScoring(userA.id);
+    const resumeB = await checkResumeForScoring(userB.id);
+
+    const applicationA = await createApplication({
+      userId: userA.id,
+      company: "Alice Co",
+      role: "Eng",
+    });
+    const applicationB = await createApplication({
+      userId: userB.id,
+      company: "Bob Co",
+      role: "Eng",
+    });
+    const fields = {
+      rationale: "r",
+      levelFit: "well_matched" as const,
+      levelFitNote: "",
+      strengths: [],
+      gaps: [],
+    };
+    await saveJobScore(applicationA.id, resumeA, { matchScore: 40, ...fields });
+    await saveJobScore(applicationB.id, resumeB, { matchScore: 50, ...fields });
+
+    // Bob asks for BOTH application ids, including Alice's.
+    const scores = await listResumeScoresForApplications(userB.id, [
+      applicationA.id,
+      applicationB.id,
+    ]);
+    expect([...scores.keys()]).toEqual([applicationB.id]);
+    expect(scores.get(applicationB.id)?.[0].resumeId).toBe(resumeB);
   });
 
   it("returns null currentStatus and empty history for an application with no status events yet", async () => {
@@ -947,7 +1271,9 @@ describe("schema drift guards (ticket 9758507, following f33049c's job_url findi
   // ApplicationRow/Application, update BOTH of these tests' expected
   // column lists and the fixture below -- that is the maintenance cost of
   // a hand-maintained guard, traded deliberately for not needing a bigger
-  // framework for this table (13 columns as of ticket 12f2508).
+  // framework for this table (7 columns as of ticket 2b94cb8, which moved
+  // the six match-scoring columns out to their own table -- guarded the
+  // same way in test/application-resume-scores.test.ts).
 
   it("keeps the applications table's real columns in sync with what the application queries assume", async () => {
     const result = await pool.query<{ column_name: string }>(
@@ -963,11 +1289,12 @@ describe("schema drift guards (ticket 9758507, following f33049c's job_url findi
     // queries.ts). This independent, hand-written list is the actual check.
     //
     // match_score/rationale/level_fit/level_fit_note/strengths/gaps
-    // (ticket bde55f3, epic 9e55f38) are REAL columns as of
-    // add-match-scoring-columns-to-applications.ts, and as of ticket
-    // 12f2508 (epic 9e55f38, child 4 of 5) are now also wired into
-    // ApplicationRow/APPLICATION_COLUMNS/Application/mapApplicationRow so
-    // GET /applications can surface them to the dashboard.
+    // (ticket bde55f3, epic 9e55f38) WERE real columns here, and are NOT
+    // any more: ticket 2b94cb8 dropped all six and moved scoring into
+    // application_resume_scores, keyed by (application_id, resume_id). This
+    // list is the independent, hand-written assertion that they really are
+    // gone from the live table -- `toEqual` (not a subset check) means a
+    // migration that left one behind fails here.
     const expectedColumns = [
       "id",
       "user_id",
@@ -976,12 +1303,6 @@ describe("schema drift guards (ticket 9758507, following f33049c's job_url findi
       "notes",
       "job_url",
       "created_at",
-      "match_score",
-      "rationale",
-      "level_fit",
-      "level_fit_note",
-      "strengths",
-      "gaps",
     ].sort();
 
     expect(actualColumns).toEqual(expectedColumns);
@@ -1003,19 +1324,6 @@ describe("schema drift guards (ticket 9758507, following f33049c's job_url findi
       // round trip, not merely *a* value.
       jobUrl: "https://example.com/drift-guard-job",
     });
-    // Same "real, non-null value for every nullable field" reasoning for
-    // the six match-scoring columns (ticket 12f2508 wired these into
-    // ApplicationRow/mapApplicationRow): a dropped column here reads back
-    // `undefined`, not `null`, so `toBe(87)`/`toEqual([...])` below catch
-    // it the same way the jobUrl assertion already does.
-    await saveJobScore(created.id, {
-      matchScore: 87,
-      rationale: "Strong overlap on core requirements.",
-      levelFit: "well_matched",
-      levelFitNote: "Matches the posting's stated level.",
-      strengths: ["TypeScript"],
-      gaps: ["GraphQL"],
-    });
 
     const page = await listApplicationsForUser(user.id, { limit: 10, offset: 0 });
 
@@ -1028,11 +1336,18 @@ describe("schema drift guards (ticket 9758507, following f33049c's job_url findi
     expect(application.notes).toBe("some notes");
     expect(application.jobUrl).toBe("https://example.com/drift-guard-job");
     expect(application.createdAt).toBeInstanceOf(Date);
-    expect(application.matchScore).toBe(87);
-    expect(application.rationale).toBe("Strong overlap on core requirements.");
-    expect(application.levelFit).toBe("well_matched");
-    expect(application.levelFitNote).toBe("Matches the posting's stated level.");
-    expect(application.strengths).toEqual(["TypeScript"]);
-    expect(application.gaps).toEqual(["GraphQL"]);
+    // And nothing else: an Application is EXACTLY these seven fields as of
+    // ticket 2b94cb8. `toEqual` on the whole object is what would catch a
+    // stale match-scoring field left on the type and quietly read back as
+    // `undefined` from a table that no longer has the column.
+    expect(application).toEqual({
+      id: created.id,
+      userId: user.id,
+      company: "Drift Guard Co",
+      role: "Staff Engineer",
+      notes: "some notes",
+      jobUrl: "https://example.com/drift-guard-job",
+      createdAt: application.createdAt,
+    });
   });
 });

@@ -36,20 +36,50 @@ export interface Application {
    */
   jobUrl: string | null;
   createdAt: Date;
-  /**
-   * Match-scoring result (ticket bde55f3/dc340aa/ef3d963, epic 9e55f38),
-   * mirroring ScoredJobFields in src/matching/scoring.ts and the
-   * add-match-scoring-columns-to-applications migration one-for-one. All
-   * six null together until a scoring call for this application resolves
-   * (see saveJobScore) -- treat null as "not yet scored," never as 0/falsy;
-   * matchScore's valid range (0-100) includes 0.
-   */
+  // NO MATCH-SCORING FIELDS HERE ANY MORE (ticket 2b94cb8, epic 2876bb5).
+  // matchScore/rationale/levelFit/levelFitNote/strengths/gaps used to live
+  // on this type, mirroring six nullable columns on `applications`. They
+  // now live in their own table, one row per (application, resume) pair --
+  // see ApplicationResumeScore below and the
+  // create-application-resume-scores migration. An application has N
+  // scores, one per resume the user has checked for scoring, not one.
+}
+
+/**
+ * One of the user's CHECKED resumes (resumes.selected_for_scoring) paired
+ * with this application's score against it -- ticket 2b94cb8, epic
+ * 2876bb5's structural change.
+ *
+ * READ THE NULL CONTRACT CAREFULLY, it is the whole point of this type:
+ *
+ *  - An entry EXISTS for every resume the user currently has checked,
+ *    whether or not that pair has ever been scored. That is what lets the
+ *    dashboard render one bar per checked resume (epic decision 8: Bars)
+ *    including the not-yet-scored ones, without a second round trip to
+ *    find out what the checked set even is.
+ *  - All six score fields (and scoredAt) are null TOGETHER when this pair
+ *    has no row in application_resume_scores yet: scoring has not run, or
+ *    it ran and gave up. That is "pending", and it is the ONLY null state
+ *    -- the table's own columns are all NOT NULL, so a stored score is
+ *    never partially null (see the migration's header).
+ *  - NEVER treat matchScore as falsy-means-unscored. 0 is a real,
+ *    valid score (the range is 0-100), and `!matchScore` would conflate a
+ *    genuine 0 with pending -- the exact distinction ticket 12f2508
+ *    established for the dashboard's sort and badge, preserved here.
+ */
+export interface ApplicationResumeScore {
+  resumeId: string;
+  /** The user's own label for this resume (resumes.name, ticket 63b9edb). */
+  resumeName: string;
+  /** 0-100, or null when this pair is not scored yet. */
   matchScore: number | null;
   rationale: string | null;
   levelFit: LevelFit | null;
   levelFitNote: string | null;
   strengths: string[] | null;
   gaps: string[] | null;
+  /** When this score was produced; null when this pair is not scored yet. */
+  scoredAt: Date | null;
 }
 
 /**

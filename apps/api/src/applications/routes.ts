@@ -1,15 +1,20 @@
 import type {
   ApplicationResponse,
   ApplicationStatusEventResponse,
+  LevelFit,
   ListApplicationsResponse,
 } from "@friendly-job-finder/shared";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { requireSession } from "../auth/session.js";
 import {
+  APPLICATION_SORT_ORDERS,
+  type ApplicationSortOrder,
   getApplicationStatusHistory,
   listApplicationsForUser,
+  listResumeScoresForApplications,
   markApplicationNotInterested,
 } from "../db/queries.js";
+import type { ApplicationResumeScore } from "../db/types.js";
 import { requireResume } from "../resumes/routes.js";
 
 // The response types (ApplicationResponse, ApplicationStatusEventResponse,
@@ -17,10 +22,107 @@ import { requireResume } from "../resumes/routes.js";
 // here -- apps/web depends only on @friendly-job-finder/shared, not on
 // apps/api, so the wire contract has to live where apps/web can actually
 // import it. See that package's src/index.ts for the documented shape.
+//
+// THE TWO TYPES THIS TICKET (2b94cb8) ADDS ARE DECLARED LOCALLY, BELOW,
+// rather than in packages/shared, for exactly the reason ticket 63b9edb
+// declared ResumeSummaryResponse/ListResumesResponse locally and the epic
+// then blessed: `packages/shared` is a parallel-agent conflict surface and
+// is owned, for this epic, by child E (7dff538). The moment a web caller
+// needs these shapes -- child F, the Bars card -- whoever lands first
+// MOVES them into packages/shared and imports them back here, rather than
+// re-declaring them on the web side. See epic 2876bb5's "REQUIREMENT FOR
+// CHILDREN B AND E" comment for the same rule applied to the resume types;
+// the field set below is the one child F should move verbatim.
 
 interface ListApplicationsQuery {
   limit?: string;
   offset?: string;
+  sort?: string;
+}
+
+/**
+ * One checked resume's score for one application, on the wire (ticket
+ * 2b94cb8, epic 2876bb5). Mirrors ApplicationResumeScore in
+ * src/db/types.ts field for field, with Date serialised as an ISO string
+ * like every other timestamp in this response.
+ *
+ * ONE ENTRY PER RESUME THE USER HAS CHECKED FOR SCORING, scored or not --
+ * see `resumeScores` on ApplicationWithResumeScoresResponse below for the
+ * contract and why it is shaped for child F's Bars layout.
+ */
+export interface ApplicationResumeScoreResponse {
+  resumeId: string;
+  /** The user's own label for the resume (resumes.name). May need truncating to fit a bar -- epic decision 11. */
+  resumeName: string;
+  /** 0-100, or null when this resume has not scored this job yet. NEVER read as falsy: 0 is a real score. */
+  matchScore: number | null;
+  rationale: string | null;
+  levelFit: LevelFit | null;
+  levelFitNote: string | null;
+  strengths: string[] | null;
+  gaps: string[] | null;
+  /** ISO 8601, or null when this pair is not scored yet. */
+  scoredAt: string | null;
+}
+
+/**
+ * GET /applications's per-application shape as of ticket 2b94cb8: shared's
+ * ApplicationResponse plus the per-resume scores.
+ *
+ * `extends ApplicationResponse` rather than replacing it, which deserves
+ * its reasons stated, because a reader will ask why the six flat
+ * match-scoring fields are still here when the columns behind them are
+ * gone:
+ *
+ *  1. They are still on the wire, with the SAME meaning they always had at
+ *     this level -- "this job's match score" -- now DERIVED from the best
+ *     score across the user's checked resumes (epic decision 3: a job
+ *     ranks by its strongest resume match). All six come from the SAME
+ *     winning resume, so ApplicationResponse's documented "null iff
+ *     matchScore is null" contract still holds exactly.
+ *  2. apps/web's DashboardPage.tsx reads `matchScore`/`rationale` today
+ *     and is owned by child F, not by this ticket. Dropping the fields
+ *     here would not even be a COMPILE error over there (shared's type is
+ *     unchanged); it would be a silent runtime change, with
+ *     `matchScore === null` -- the check ticket 12f2508 was careful to
+ *     write as `!== null` -- becoming `undefined !== null`, i.e. every
+ *     application rendering as scored with an `undefined% match` badge.
+ *     Keeping them populated is what makes this ticket's wire change
+ *     purely ADDITIVE for the existing dashboard.
+ *
+ * Child F should read `resumeScores` and can then retire the flat six.
+ */
+interface ApplicationWithResumeScoresResponse extends ApplicationResponse {
+  /**
+   * EXACTLY the resumes the user currently has checked for scoring
+   * (resumes.selected_for_scoring, at most 3 -- epic decision 1), newest
+   * upload first, each with this job's score against it or nulls if that
+   * pair has not been scored yet.
+   *
+   * No second round trip is needed to render the Bars card: the checked
+   * set, each resume's display name, and each score all arrive here. An
+   * empty array means the user has nothing checked -- which, until ticket
+   * 2d37e3f auto-selects a new user's first resume, is what a brand-new
+   * account looks like.
+   *
+   * A score for a resume the user has since UNCHECKED is not included
+   * (and not deleted -- re-checking brings it back). See
+   * listResumeScoresForApplications in src/db/queries.ts.
+   */
+  resumeScores: ApplicationResumeScoreResponse[];
+  /**
+   * The highest matchScore among `resumeScores`, or null if none of them
+   * is scored -- epic decision 3's sort key, and the score the flat
+   * `matchScore` field above also carries. Provided so a client does not
+   * have to re-derive "which bar wins" (epic decision 12: the winning
+   * resume's bar is the one that brightens to gold).
+   */
+  bestMatchScore: number | null;
+}
+
+interface ListApplicationsWithResumeScoresResponse
+  extends Omit<ListApplicationsResponse, "applications"> {
+  applications: ApplicationWithResumeScoresResponse[];
 }
 
 /**
@@ -97,6 +199,61 @@ function badRequest(reply: FastifyReply, error: string, message: string): Fastif
   return reply.code(400).send({ error, message });
 }
 
+/**
+ * `sort` validation (ticket 2b94cb8). Same posture as parseLimit/
+ * parseOffset above: an unrecognised value is a client bug and gets an
+ * explicit 400 naming the accepted values, not a silent fallback to the
+ * default. Omitted means "recent", the ordering this endpoint has always
+ * had.
+ */
+function parseSort(
+  raw: string | undefined,
+): { ok: true; value: ApplicationSortOrder } | { ok: false; message: string } {
+  if (raw === undefined || raw === "") return { ok: true, value: "recent" };
+  const match = APPLICATION_SORT_ORDERS.find((order) => order === raw);
+  if (match === undefined) {
+    return { ok: false, message: `sort must be one of: ${APPLICATION_SORT_ORDERS.join(", ")}.` };
+  }
+  return { ok: true, value: match };
+}
+
+/**
+ * The best-scoring entry among a page row's checked resumes, or null when
+ * none of them has a score yet -- epic 2876bb5 decision 3's winner.
+ *
+ * `matchScore !== null`, NEVER a falsy check: 0 is a valid score, so
+ * `score.matchScore &&` would silently treat a genuine zero as unscored --
+ * the precise distinction ticket 12f2508 established on the web side and
+ * BEST_CHECKED_MATCH_SCORE_SQL's `NULLS LAST` expresses in SQL.
+ *
+ * FIRST ONE WINS on a tie, and the input order is the user's own resume
+ * order (newest upload first, see listResumeScoresForApplications), so the
+ * winner is stable across requests rather than depending on how Postgres
+ * happened to return rows.
+ */
+function bestScore(scores: readonly ApplicationResumeScore[]): ApplicationResumeScore | null {
+  let best: ApplicationResumeScore | null = null;
+  for (const score of scores) {
+    if (score.matchScore === null) continue;
+    if (best === null || score.matchScore > (best.matchScore as number)) best = score;
+  }
+  return best;
+}
+
+function toResumeScoreResponse(score: ApplicationResumeScore): ApplicationResumeScoreResponse {
+  return {
+    resumeId: score.resumeId,
+    resumeName: score.resumeName,
+    matchScore: score.matchScore,
+    rationale: score.rationale,
+    levelFit: score.levelFit,
+    levelFitNote: score.levelFitNote,
+    strengths: score.strengths,
+    gaps: score.gaps,
+    scoredAt: score.scoredAt?.toISOString() ?? null,
+  };
+}
+
 // applications.id is a `uuid` column (see create-applications migration) --
 // checked here, before ever reaching Postgres, so a malformed id 400s with
 // a clear error instead of Postgres's own "invalid input syntax for type
@@ -107,9 +264,11 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 
 export function registerApplicationRoutes(app: FastifyInstance): void {
   /**
-   * The authenticated user's applications, newest-created first, each with
-   * its current status and a short recent history. Requires a valid
-   * session -- requireSession answers 401 before this handler ever runs
+   * The authenticated user's applications, newest-created first (or
+   * best-match first with `?sort=best_match` -- epic 2876bb5 decision 3,
+   * ticket 2b94cb8), each with its current status, a short recent history,
+   * and one score entry per resume the user has checked for scoring.
+   * Requires a valid session -- requireSession answers 401 before this handler ever runs
    * for an unauthenticated request -- AND a linked resume: requireResume
    * (src/resumes/routes.ts) answers 403 `resume_required` for a signed-in
    * user who has none.
@@ -140,10 +299,30 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
       if (!offsetResult.ok) {
         return badRequest(reply, "invalid_offset", offsetResult.message);
       }
+      const sortResult = parseSort(request.query.sort);
+      if (!sortResult.ok) {
+        return badRequest(reply, "invalid_sort", sortResult.message);
+      }
       const limit = limitResult.value;
       const offset = offsetResult.value;
+      const sort = sortResult.value;
 
-      const { applications, total } = await listApplicationsForUser(user.id, { limit, offset });
+      const { applications, total } = await listApplicationsForUser(user.id, {
+        limit,
+        offset,
+        sort,
+      });
+
+      // ONE query for every per-resume score on this page (ticket
+      // 2b94cb8), not one per application: see
+      // listResumeScoresForApplications. Deliberately not folded into the
+      // page query itself -- joining the checked resumes there would
+      // multiply the row set by the number of checked resumes and make
+      // LIMIT/OFFSET mean something other than "applications".
+      const scoresByApplication = await listResumeScoresForApplications(
+        user.id,
+        applications.map((application) => application.id),
+      );
 
       // One getApplicationStatusHistory call per application. Fine at this
       // scale (bounded by `limit`, at most MAX_LIMIT per page) -- a single
@@ -151,9 +330,18 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
       // page would save round trips but is not worth the complexity until a
       // real page-load latency problem shows up.
       const applicationResponses = await Promise.all(
-        applications.map(async (application): Promise<ApplicationResponse> => {
+        applications.map(async (application): Promise<ApplicationWithResumeScoresResponse> => {
           const fullHistory = await getApplicationStatusHistory(application.id);
           const latest = fullHistory.at(-1) ?? null;
+          const resumeScores = scoresByApplication.get(application.id) ?? [];
+          // Epic decision 3: a job's headline score IS its strongest
+          // checked-resume match. All six flat fields come from that one
+          // winning resume, never mixed across resumes, which is what
+          // keeps shared ApplicationResponse's "null iff matchScore is
+          // null" contract true -- see
+          // ApplicationWithResumeScoresResponse's own doc comment for why
+          // the flat six are still here at all.
+          const winner = bestScore(resumeScores);
           return {
             id: application.id,
             company: application.company,
@@ -162,16 +350,14 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
             jobUrl: application.jobUrl,
             createdAt: application.createdAt.toISOString(),
             currentStatus: latest?.status ?? null,
-            // Match-scoring fields (ticket 12f2508, epic 9e55f38 child 4 of
-            // 5) -- passed straight through from the Application the query
-            // layer already loaded; see Application's own doc comment in
-            // src/db/types.ts for the all-six-null-together contract.
-            matchScore: application.matchScore,
-            rationale: application.rationale,
-            levelFit: application.levelFit,
-            levelFitNote: application.levelFitNote,
-            strengths: application.strengths,
-            gaps: application.gaps,
+            matchScore: winner?.matchScore ?? null,
+            rationale: winner?.rationale ?? null,
+            levelFit: winner?.levelFit ?? null,
+            levelFitNote: winner?.levelFitNote ?? null,
+            strengths: winner?.strengths ?? null,
+            gaps: winner?.gaps ?? null,
+            bestMatchScore: winner?.matchScore ?? null,
+            resumeScores: resumeScores.map(toResumeScoreResponse),
             statusHistory: fullHistory.slice(-STATUS_HISTORY_LIMIT).map((event) => ({
               id: event.id,
               status: event.status,
@@ -186,7 +372,7 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
       return {
         applications: applicationResponses,
         pagination: { limit, offset, total },
-      } satisfies ListApplicationsResponse;
+      } satisfies ListApplicationsWithResumeScoresResponse;
     },
   );
 
