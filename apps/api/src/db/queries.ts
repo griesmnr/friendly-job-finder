@@ -230,7 +230,7 @@ interface ResumeRow {
  *
  * Deliberately excludes suggested_titles/parsed_summary/file_bytes: those
  * are read through their own narrow, purpose-specific SELECTs
- * (findUnanalyzedLinkedResumeFile, findLatestResumeAnalysisForUser,
+ * (findUnanalyzedLinkedResumeFile, findResumeTitleSuggestionsForUser,
  * findSelectedResumeFilesForUser below), never through ResumeRow/
  * mapResumeRow -- same as before this ticket.
  */
@@ -1572,7 +1572,7 @@ export async function findSearchRun(runId: string): Promise<SearchRun | null> {
  * Deliberately does NOT report whether a run is in flight right now --
  * GET /search/status answers that from the in-process SearchScheduler
  * (src/search/scheduler.ts), the same choice and reasoning as
- * findLatestResumeAnalysisForUser/ResumeAnalysisScheduler above: a run
+ * findResumeTitleSuggestionsForUser/ResumeAnalysisScheduler above: a run
  * abandoned mid-flight by a process restart is exactly as dead as the
  * process that started it, and a DB-only "is completed_at still null"
  * check would report it as eternally running instead.
@@ -1940,31 +1940,66 @@ export async function saveResumeAnalysis(
 }
 
 /**
- * Analysis state of this user's MOST RECENT linked resume, or null if they
- * have no linked resume. A pure read of whatever is already stored -- it
- * never triggers or waits on analysis, which is what lets GET
- * /preferences/suggested-titles answer immediately.
+ * TITLE SUGGESTIONS ACROSS EVERY ONE OF THIS USER'S LINKED RESUMES --
+ * ticket fcd575c, epic 2876bb5 decision 5. A pure read of whatever is
+ * already stored: it never triggers or waits on analysis, which is what
+ * lets GET /preferences/suggested-titles answer immediately.
  *
- *  - resumeId: so the route can ask the scheduler whether this resume's
- *    analysis is still running (the `pending` flag).
- *  - analyzed: whether analysis has stored a result (either column set).
- *    False means "never ran, still running, failed, unreadable or
- *    skipped" -- only the in-process scheduler can tell "still running"
- *    apart from the rest.
- *  - suggestedTitles: the stored titles, or [] when there are none.
- *    jsonb is parsed by pg already; anything that is not an array of
- *    strings (a row written outside saveResumeAnalysis) is treated as no
- *    titles rather than trusted.
+ *  - suggestedTitles: the UNION of every analyzed resume's stored titles,
+ *    deduped (exact, case-sensitive -- the same posture
+ *    preferences/routes.ts's parseStringList takes for the user's own
+ *    chips), in OLDEST-RESUME-FIRST order. Uncapped here; the route caps
+ *    how many it will actually offer (MAX_UNION_SUGGESTED_TITLES).
+ *  - unanalyzedResumeIds: the ids of this user's resumes with no stored
+ *    result, so the route can ask the scheduler whether any of them is
+ *    still running (the `pending` flag). Oldest first, same order.
  *
- * Most recent by created_at, not "most recent that has suggestions": if
- * the newest resume failed analysis, falling back to an older resume's
- * titles would pre-fill chips describing a resume the user has since
- * replaced. (Today one sign-in links exactly one upload, so this mostly
- * matters once multi-resume management, ticket 2876bb5, exists.)
+ * REPLACES findLatestResumeAnalysisForUser, AND THAT REPLACEMENT IS THE
+ * SECOND HALF OF THIS TICKET. The old query read exactly one row --
+ * `ORDER BY created_at DESC, id DESC LIMIT 1` -- and justified it with
+ * "if the newest resume failed analysis, falling back to an older
+ * resume's titles would pre-fill chips describing a resume the user has
+ * since replaced". That reasoning was written when one sign-in linked
+ * exactly one upload and a second resume meant a REPLACEMENT. Once
+ * POST /resumes exists (ticket 0c56e1f), resumes ACCUMULATE, and the
+ * same single-row read became a regression with a measured, user-visible
+ * consequence: a first-time user whose first resume HAS been analyzed,
+ * who then adds a second one, got `{suggestedTitles: [], pending: false}`
+ * back -- the chips from the analyzed first resume DISAPPEARED, because
+ * the newest row was the only one consulted and it has not been analyzed
+ * yet. Not "no new chips": existing chips vanished.
+ *
+ * WHY A UNION rather than "the latest ANALYZED resume" (the other
+ * candidate fix). Nicole's decision 5, in her words: "on a second resume
+ * we should run the chips thing again. And any new ones that come, we
+ * should add them [...] I bet most of them will be the same." ADD, not
+ * replace -- and "most will be the same" is why the common case has to
+ * look deliberate: a second resume that produces the same titles changes
+ * this answer not at all, because the dedupe absorbs it. "Latest
+ * analyzed" would instead swap one resume's titles out for another's the
+ * moment the second analysis landed, which is the one thing she asked it
+ * not to do.
+ *
+ * OLDEST FIRST, not newest first, for exactly that reason: a newly
+ * analyzed resume's genuinely new titles APPEND to the end, and the
+ * titles already on the user's screen keep their position. Newest-first
+ * would reshuffle the whole chip field every time an analysis landed,
+ * which reads as a replacement even when nothing was removed.
+ *
+ * NO "analyzed" FILTER IN SQL. Every row for this user is read and
+ * classified in JS, because both halves of the answer are needed: the
+ * analyzed rows supply the titles, and the UNANALYZED ones are exactly
+ * what `pending` is computed from. One query, not two.
+ *
+ * A MALFORMED STORED VALUE (not an array of strings -- only reachable
+ * for a row written outside saveResumeAnalysis) contributes NO titles,
+ * but its resume still counts as ANALYZED, not pending: something was
+ * stored, so nothing is coming. Same judgement the function this
+ * replaces made.
  */
-export async function findLatestResumeAnalysisForUser(
+export async function findResumeTitleSuggestionsForUser(
   userId: string,
-): Promise<{ resumeId: string; analyzed: boolean; suggestedTitles: string[] } | null> {
+): Promise<{ suggestedTitles: string[]; unanalyzedResumeIds: string[] }> {
   const result = await getPool().query<{
     id: string;
     suggested_titles: unknown;
@@ -1973,19 +2008,26 @@ export async function findLatestResumeAnalysisForUser(
     `SELECT id, suggested_titles, parsed_summary IS NOT NULL AS has_summary
      FROM resumes
      WHERE user_id = $1
-     ORDER BY created_at DESC, id DESC
-     LIMIT 1`,
+     ORDER BY created_at ASC, id ASC`,
     [userId],
   );
-  if (result.rows.length === 0) return null;
-  const row = result.rows[0];
-  const titles = row.suggested_titles;
-  const validTitles = Array.isArray(titles) && titles.every((title) => typeof title === "string");
-  return {
-    resumeId: row.id,
-    analyzed: titles !== null || row.has_summary,
-    suggestedTitles: validTitles ? (titles as string[]) : [],
-  };
+
+  const suggestedTitles: string[] = [];
+  const unanalyzedResumeIds: string[] = [];
+  for (const row of result.rows) {
+    const titles = row.suggested_titles;
+    if (titles === null && !row.has_summary) {
+      unanalyzedResumeIds.push(row.id);
+      continue;
+    }
+    if (!Array.isArray(titles) || !titles.every((title) => typeof title === "string")) {
+      continue;
+    }
+    for (const title of titles as string[]) {
+      if (!suggestedTitles.includes(title)) suggestedTitles.push(title);
+    }
+  }
+  return { suggestedTitles, unanalyzedResumeIds };
 }
 
 /**

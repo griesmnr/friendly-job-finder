@@ -645,12 +645,18 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
             "signed in with no resume linked -- the resume correlation cookie matched no pending upload at callback time",
           );
         } else {
-          // Title suggestions (ticket c025609). Started here, and only
-          // here: this is the first point the upload belongs to a real,
+          // Title suggestions (ticket c025609). Started here for the
+          // PRE-AUTH upload: this is the first point it belongs to a real,
           // Google-authenticated user, and linkPendingResumeToUser returns
           // an id for a given resume at most once, so a replayed or retried
           // callback cannot trigger a second paid call. Not awaited --
           // sign-in neither waits for nor can fail because of it.
+          //
+          // No longer the ONLY schedule() call site, which this comment
+          // used to claim: POST /resumes schedules its own insert the same
+          // way (ticket fcd575c). Unchanged by that ticket -- the two
+          // paths cover disjoint resumes, share one scheduler instance,
+          // and neither can schedule a resume the other also will.
           options.resumeAnalysis.schedule(linkedResumeId);
         }
         // Consumed either way: a resume cookie has no further use once this

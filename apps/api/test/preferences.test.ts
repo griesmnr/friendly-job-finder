@@ -10,6 +10,7 @@ import {
   linkResumeToUser,
   saveResumeAnalysis,
 } from "../src/db/queries.js";
+import { MAX_SUGGESTED_TITLES } from "../src/resumes/analysis.js";
 import { truncateTestTables } from "./helpers/test-db-guard.js";
 
 // --------------------------------------------------------------------------
@@ -1558,7 +1559,24 @@ describe("GET /preferences/suggested-titles", () => {
     });
   });
 
-  it("uses the MOST RECENT resume, even when that one has no suggestions and an older one does", async () => {
+  // ------------------------------------------------------------------
+  // TWO RESUMES IN TWO DIFFERENT ANALYSIS STATES -- ticket fcd575c, epic
+  // 2876bb5 decision 5. This block replaces a single test that asserted
+  // the OPPOSITE ("uses the MOST RECENT resume, even when that one has no
+  // suggestions and an older one does", expecting `[]`), because that
+  // behaviour turned into a user-visible regression the moment POST
+  // /resumes (ticket 0c56e1f) let resumes accumulate instead of one
+  // sign-in linking exactly one upload: a first-time user whose first
+  // resume HAD been analyzed, who then added a second one, watched their
+  // existing chips DISAPPEAR -- not "no new chips", the ones already
+  // there vanished, because the newest row was the only one consulted and
+  // nothing had analyzed it yet.
+  //
+  // The fixture every test below needs is deliberately the awkward one:
+  // two resumes for one user, in two DIFFERENT analysis states, which no
+  // test needed before this ticket.
+  // ------------------------------------------------------------------
+  it("still answers the ANALYZED resume's titles when a NEWER resume has not been analyzed yet (ticket fcd575c -- adding a second resume used to BLANK the chips)", async () => {
     const app = buildApp({ logger: false });
     const user = await createUser("two@example.com");
     await linkedResume(user.id, {
@@ -1568,7 +1586,106 @@ describe("GET /preferences/suggested-titles", () => {
     await linkedResume(user.id, { createdAt: "2026-02-01T00:00:00Z" });
 
     const response = await getSuggestedTitles(app, await signInAs(user.id));
-    expect(response.json()).toEqual({ suggestedTitles: [], pending: false });
+    expect(response.json()).toEqual({ suggestedTitles: ["Old Title"], pending: false });
+  });
+
+  it("unions titles across every analyzed resume, oldest resume first, deduping exact repeats", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("union@example.com");
+    await linkedResume(user.id, {
+      createdAt: "2026-01-01T00:00:00Z",
+      suggestedTitles: ["Software Engineer", "Backend Engineer"],
+    });
+    await linkedResume(user.id, {
+      createdAt: "2026-02-01T00:00:00Z",
+      // "Backend Engineer" repeats -- Nicole's own prediction for the
+      // common case ("I bet most of them will be the same"), which must
+      // change this answer not at all.
+      suggestedTitles: ["Backend Engineer", "Platform Engineer"],
+    });
+
+    const response = await getSuggestedTitles(app, await signInAs(user.id));
+    expect(response.json()).toEqual({
+      // The genuinely NEW title is OFFERED, and APPENDED -- the two
+      // titles already on the user's screen keep their place rather than
+      // being replaced or reshuffled by the newer resume.
+      suggestedTitles: ["Software Engineer", "Backend Engineer", "Platform Engineer"],
+      pending: false,
+    });
+  });
+
+  it("changes nothing at all when a second resume's titles fully repeat the first's (the predicted common case)", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("same-again@example.com");
+    await linkedResume(user.id, {
+      createdAt: "2026-01-01T00:00:00Z",
+      suggestedTitles: ["Software Engineer", "Backend Engineer"],
+    });
+    await linkedResume(user.id, {
+      createdAt: "2026-02-01T00:00:00Z",
+      suggestedTitles: ["Backend Engineer", "Software Engineer"],
+    });
+
+    const response = await getSuggestedTitles(app, await signInAs(user.id));
+    expect(response.json()).toEqual({
+      suggestedTitles: ["Software Engineer", "Backend Engineer"],
+      pending: false,
+    });
+  });
+
+  it("skips an unanalyzed resume sitting BETWEEN two analyzed ones without blanking or reordering either", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("middle@example.com");
+    await linkedResume(user.id, {
+      createdAt: "2026-01-01T00:00:00Z",
+      suggestedTitles: ["First Title"],
+    });
+    await linkedResume(user.id, { createdAt: "2026-02-01T00:00:00Z" });
+    await linkedResume(user.id, {
+      createdAt: "2026-03-01T00:00:00Z",
+      suggestedTitles: ["Third Title"],
+    });
+
+    const response = await getSuggestedTitles(app, await signInAs(user.id));
+    expect(response.json()).toEqual({
+      suggestedTitles: ["First Title", "Third Title"],
+      pending: false,
+    });
+  });
+
+  it("caps the union at twice MAX_SUGGESTED_TITLES, keeping the OLDEST resumes' titles", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("capped@example.com");
+    // Three resumes with a full, entirely non-overlapping slate each --
+    // 24 unique titles, which is both over the cap and (unlike the cap)
+    // over PUT /preferences' own 50-entry titleInclude limit once a few
+    // more resumes exist. See MAX_UNION_SUGGESTED_TITLES in
+    // src/preferences/routes.ts for why an uncapped answer is one the
+    // client cannot even save.
+    const slate = (prefix: string) =>
+      Array.from({ length: MAX_SUGGESTED_TITLES }, (_, i) => `${prefix} ${i + 1}`);
+    await linkedResume(user.id, {
+      createdAt: "2026-01-01T00:00:00Z",
+      suggestedTitles: slate("Oldest"),
+    });
+    await linkedResume(user.id, {
+      createdAt: "2026-02-01T00:00:00Z",
+      suggestedTitles: slate("Middle"),
+    });
+    await linkedResume(user.id, {
+      createdAt: "2026-03-01T00:00:00Z",
+      suggestedTitles: slate("Newest"),
+    });
+
+    const response = await getSuggestedTitles(app, await signInAs(user.id));
+    const body = response.json() as { suggestedTitles: string[]; pending: boolean };
+    expect(body.suggestedTitles).toHaveLength(MAX_SUGGESTED_TITLES * 2);
+    expect(body.suggestedTitles).toEqual([...slate("Oldest"), ...slate("Middle")]);
+    // Two full resumes' worth fit with nothing dropped, which is this
+    // ticket's own scenario; the third resume's surplus is what the cap
+    // drops, not the titles already on the user's screen.
+    expect(body.suggestedTitles).not.toContain("Newest 1");
+    expect(body.pending).toBe(false);
   });
 
   it("never returns another user's suggestions", async () => {
@@ -1609,6 +1726,99 @@ describe("GET /preferences/suggested-titles", () => {
 
     const response = await getSuggestedTitles(app, await signInAs(user.id));
     expect(response.json()).toEqual({ suggestedTitles: [], pending: false });
+  });
+
+  it("a malformed stored value on ONE resume contributes no titles, does not hide a sibling resume's, and is not reported as pending", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("weird-sibling@example.com");
+    const malformedId = await linkedResume(user.id, { createdAt: "2026-01-01T00:00:00Z" });
+    await pool.query(`UPDATE resumes SET suggested_titles = '{"a": 1}'::jsonb WHERE id = $1`, [
+      malformedId,
+    ]);
+    await linkedResume(user.id, {
+      createdAt: "2026-02-01T00:00:00Z",
+      suggestedTitles: ["Real Title"],
+    });
+
+    const response = await getSuggestedTitles(app, await signInAs(user.id));
+    // `pending: false` is the load-bearing half: SOMETHING was stored on
+    // the malformed row, so nothing is coming for it -- it must not be
+    // counted among the resumes still awaiting analysis.
+    expect(response.json()).toEqual({ suggestedTitles: ["Real Title"], pending: false });
+  });
+
+  it("answers the union HONESTLY for a user who has already saved preferences -- the never-re-offer gate (ticket f1e686b) is the CLIENT's, not this route's", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("configured-and-asking@example.com");
+    const token = await signInAs(user.id);
+    await linkedResume(user.id, {
+      createdAt: "2026-01-01T00:00:00Z",
+      suggestedTitles: ["Cleared Title"],
+    });
+    await app.inject({
+      method: "PUT",
+      url: "/preferences",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+      payload: {
+        titleInclude: [],
+        nearLocations: [],
+        remoteOk: false,
+        expandNearbyCities: false,
+        dataSources: [],
+      },
+    });
+
+    // Deliberately NOT short-circuited to [] here. apps/web stops ASKING
+    // once GET /preferences' `configured` is true (asserted in
+    // apps/web/src/pages/PreferencesPage.test.tsx), which is where
+    // f1e686b chose to enforce this; see this route's own doc comment for
+    // why duplicating that decision here would just be a second place for
+    // it to go stale. Pinned as a test so a future reader doesn't mistake
+    // this answer for a leak and "fix" it twice.
+    const response = await getSuggestedTitles(app, token);
+    expect(response.json()).toEqual({ suggestedTitles: ["Cleared Title"], pending: false });
+  });
+
+  it("adding and analyzing a NEW resume never writes to search_preferences, so a cleared title stays cleared (ticket f1e686b)", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("cleared-then-new-resume@example.com");
+    const token = await signInAs(user.id);
+    await linkedResume(user.id, {
+      createdAt: "2026-01-01T00:00:00Z",
+      suggestedTitles: ["Dismissed Title"],
+    });
+    // The user clears every chip and saves -- "cleared stays cleared".
+    await app.inject({
+      method: "PUT",
+      url: "/preferences",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+      payload: {
+        titleInclude: [],
+        nearLocations: [],
+        remoteOk: false,
+        expandNearbyCities: false,
+        dataSources: [],
+      },
+    });
+
+    // A second resume arrives and its analysis produces the SAME title
+    // they dismissed, plus a new one.
+    await linkedResume(user.id, {
+      createdAt: "2026-02-01T00:00:00Z",
+      suggestedTitles: ["Dismissed Title", "Brand New Title"],
+    });
+
+    const preferences = await app.inject({
+      method: "GET",
+      url: "/preferences",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+    const body = preferences.json() as { titleInclude: string[]; configured: boolean };
+    // Neither title is anywhere near the user's saved preferences, and
+    // `configured` stays true -- which is exactly what keeps the client
+    // from ever asking for suggestions again.
+    expect(body.titleInclude).toEqual([]);
+    expect(body.configured).toBe(true);
   });
 
   it("does not change GET /preferences' response shape", async () => {
