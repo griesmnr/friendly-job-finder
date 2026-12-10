@@ -112,6 +112,34 @@ export interface ApplicationStatusEventResponse {
   rawNote: string | null;
 }
 
+/**
+ * One checked resume's score for one application, on the wire (epic
+ * 2876bb5). Moved here from apps/api/src/applications/routes.ts by ticket
+ * 5326e01 (child F, the Bars dashboard card) -- see that ticket's comment
+ * on ApplicationResponse's `resumeScores` field below for why this had to
+ * live where apps/web can import it, and the epic's "REQUIREMENT FOR
+ * CHILDREN B AND E" note (recorded against ResumeSummaryResponse/
+ * ListResumesResponse) for the same rule applied earlier to the resume
+ * types.
+ *
+ * ONE ENTRY PER RESUME THE USER HAS CHECKED FOR SCORING, scored or not --
+ * see ApplicationResponse.resumeScores for the contract.
+ */
+export interface ApplicationResumeScoreResponse {
+  resumeId: string;
+  /** The user's own label for the resume (resumes.name). May need truncating to fit a bar -- epic decision 11. */
+  resumeName: string;
+  /** 0-100, or null when this resume has not scored this job yet. NEVER read as falsy: 0 is a real score. */
+  matchScore: number | null;
+  rationale: string | null;
+  levelFit: LevelFit | null;
+  levelFitNote: string | null;
+  strengths: string[] | null;
+  gaps: string[] | null;
+  /** ISO 8601, or null when this pair is not scored yet. */
+  scoredAt: string | null;
+}
+
 export interface ApplicationResponse {
   id: string;
   company: string;
@@ -137,33 +165,39 @@ export interface ApplicationResponse {
    */
   statusHistory: ApplicationStatusEventResponse[];
   /**
-   * Match-scoring fields (epic 9e55f38; see apps/api/src/matching/scoring.ts's
-   * ScoredJobFields, which this mirrors field-for-field) -- all six null
-   * together until a scoring call for this application resolves (or forever,
-   * if scoring stays disabled, or an application predates the scoring
-   * columns -- see the add-match-scoring-columns-to-applications migration).
-   * `null` here means "not yet scored," a genuine pending state -- NEVER
-   * treat it as 0/falsy: matchScore's own valid range includes 0, and a
-   * plain-falsy check would render a real low score the same as "pending."
-   * Ticket 12f2508 (epic 9e55f38, child 4 of 5) is the first consumer of
-   * these on the wire; its own DashboardPage.tsx renders matchScore and
-   * rationale, but deliberately does not render levelFit/levelFitNote/
-   * strengths/gaps in v1 (see that ticket's PR notes) -- they are still
-   * included here rather than dropped from the response, since the backend
-   * already computes them and a later ticket may want them without another
-   * API change.
+   * EXACTLY the resumes the user currently has checked for scoring
+   * (resumes.selected_for_scoring, at most 3 -- epic decision 1), newest
+   * upload first, each with this job's score against it or nulls if that
+   * pair has not been scored yet.
+   *
+   * No second round trip is needed to render the Bars card (ticket
+   * 5326e01): the checked set, each resume's display name, and each score
+   * all arrive here. An empty array means the user has nothing checked.
+   *
+   * A score for a resume the user has since UNCHECKED is not included
+   * (and not deleted -- re-checking brings it back). See
+   * listResumeScoresForApplications in apps/api/src/db/queries.ts.
+   *
+   * THE SIX FLAT MATCH-SCORING FIELDS THIS TYPE USED TO CARRY (matchScore,
+   * rationale, levelFit, levelFitNote, strengths, gaps -- epic 9e55f38,
+   * ticket 12f2508) ARE GONE as of ticket 5326e01. Ticket 2b94cb8 kept them
+   * as a derived compatibility shim (the winning checked resume's values)
+   * specifically so apps/web's existing reader kept working until this
+   * ticket, which owns apps/web, could update every reader to
+   * `resumeScores`/`bestMatchScore` instead and retire the shim. There is
+   * no remaining consumer of the flat six.
    */
-  matchScore: number | null;
-  /** One or two sentences: what lines up, what is missing. Null iff matchScore is null. */
-  rationale: string | null;
-  /** Judged separately from matchScore -- see LevelFit's own doc comment. Null iff matchScore is null. */
-  levelFit: LevelFit | null;
-  /** One short plain-language sentence on how level fit affects the candidate's odds. Null iff matchScore is null. */
-  levelFitNote: string | null;
-  /** Discrete strengths a screener would notice. Null iff matchScore is null. */
-  strengths: string[] | null;
-  /** Discrete gaps a screener would raise. Null iff matchScore is null. */
-  gaps: string[] | null;
+  resumeScores: ApplicationResumeScoreResponse[];
+  /**
+   * The highest matchScore among `resumeScores`, or null if none of them
+   * is scored -- epic decision 3's sort key (`GET /applications?sort=
+   * best_match`), and the value the Bars card (ticket 5326e01) uses to
+   * decide which bar brightens to gold (epic decision 12). NEVER a falsy
+   * check: 0 is a real, winning score. This used to be byte-identical to
+   * the flat `matchScore` field removed above; now that that field is
+   * gone, this is the one place that value lives.
+   */
+  bestMatchScore: number | null;
 }
 
 export interface ApplicationsPagination {

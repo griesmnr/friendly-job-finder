@@ -10,6 +10,7 @@ import {
 import { motion } from "framer-motion";
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { ResumeScoreBars } from "@/components/dashboard/ResumeScoreBars";
 import {
   StatusFilterPills,
   type StatusFilterValue,
@@ -48,19 +49,30 @@ type LoadState = "loading" | "redirecting" | "error" | "loaded";
 type SortOrder = "score" | "recent";
 
 /**
- * Orders two applications by matchScore, best (highest) first, for the
- * "score" SortOrder. `null` (ticket 12f2508: not yet scored, or scoring
- * stayed disabled/failed -- see ApplicationResponse's own doc comment in
- * packages/shared) always sinks below every real score, including 0 --
- * matchScore's valid range is 0-100, so a plain falsy/missing check would
- * wrongly treat a real low score the same as "pending." Two pending rows,
- * or two equal real scores, compare equal here -- Array.prototype.sort has
- * been a stable sort since ES2019 (true in Node 22 and every evergreen
- * browser this app targets), so ties keep their relative order from
- * whatever the caller's own comparison (e.g. backlog-first) already gave
- * them, rather than this function having to re-derive a tiebreaker.
+ * Orders two applications by bestMatchScore, best (highest) first, for the
+ * "score" SortOrder. `null` (no checked resume has scored this job yet, or
+ * scoring stayed disabled/failed -- see ApplicationResponse's own doc
+ * comment in packages/shared) always sinks below every real score,
+ * including 0 -- matchScore's valid range is 0-100, so a plain
+ * falsy/missing check would wrongly treat a real low score the same as
+ * "pending." Two pending rows, or two equal real scores, compare equal
+ * here -- Array.prototype.sort has been a stable sort since ES2019 (true
+ * in Node 22 and every evergreen browser this app targets), so ties keep
+ * their relative order from whatever the caller's own comparison (e.g.
+ * backlog-first) already gave them, rather than this function having to
+ * re-derive a tiebreaker.
+ *
+ * This mirrors (does not reimplement) GET /applications?sort=best_match's
+ * own `max() ... NULLS LAST` ordering (epic 2876bb5 decision 3) -- the
+ * page fetches every application once with `listApplications()` and keeps
+ * the "Best match"/"Newest" toggle instant by re-sorting the already-
+ * fetched list client-side rather than refetching, so this comparator has
+ * to exist; what it must NOT do, per ticket 5326e01, is re-derive "which
+ * score is best" itself. It reads `bestMatchScore`, which the server
+ * already computed as the max across the user's checked resumes -- it
+ * does not scan `resumeScores` to find that max on its own.
  */
-function compareByMatchScore(a: number | null, b: number | null): number {
+function compareByBestMatchScore(a: number | null, b: number | null): number {
   if (a === null && b === null) return 0;
   if (a === null) return 1;
   if (b === null) return -1;
@@ -1248,7 +1260,7 @@ export default function DashboardPage() {
         // the FYI group. "recent" skips this and keeps the groups in
         // whatever order they already had (today's pre-ticket behavior).
         if (sortOrder === "score") {
-          return compareByMatchScore(a.matchScore, b.matchScore);
+          return compareByBestMatchScore(a.bestMatchScore, b.bestMatchScore);
         }
         return 0;
       });
@@ -1638,14 +1650,6 @@ export function ApplicationRow({
   // it succeeded.
   const [actionError, setActionError] = useState<string | null>(null);
 
-  // Ticket 12f2508: the rationale is collapsed by default on every row --
-  // clicking the match-score badge reveals it. Collapsed is the row's
-  // normal, loaded state, so this starting as `false` is what keeps the
-  // row's default footprint unchanged from before this ticket (see the
-  // rationale <p> below, which simply isn't rendered at all while this is
-  // false -- not hidden via CSS, not present-but-empty).
-  const [showRationale, setShowRationale] = useState(false);
-
   // "Apply for me" (ticket ae8519d) is purely visual/state scaffolding --
   // there is no apply mechanism behind it yet (a separate future epic).
   // Clicking it while enabled shows this brief, self-dismissing message
@@ -1776,14 +1780,6 @@ export function ApplicationRow({
     onMarkedNotInterested(application.id, result.data);
   }
 
-  // Ticket 12f2508: `=== null`, never a plain falsy check -- matchScore's
-  // valid range (0-100) includes 0, a real low score that a falsy check
-  // would wrongly render as "pending" (same tri-state bug class already
-  // caught twice this session on applicationPreferencesConfigured/
-  // searchPreferencesConfigured; see ApplicationResponse's own doc comment
-  // in packages/shared for why null specifically means "not yet scored").
-  const isScored = application.matchScore !== null;
-
   return (
     <motion.div
       variants={{ hidden: { opacity: 0, y: 6 }, visible: { opacity: 1, y: 0 } }}
@@ -1855,63 +1851,6 @@ export function ApplicationRow({
               {isSubmitting ? "Updating..." : "Not interested"}
             </Button>
           ) : null}
-          {/*
-            Ticket 12f2508: match score + rationale, without growing the
-            row -- both the pending badge and the scored badge are the SAME
-            compact pill size Badge already renders for every status, just
-            another pill in this same shrink-0 row. The rationale itself is
-            NOT rendered here at all (see the <p> below, outside this row)
-            unless showRationale is true, so clicking the scored badge is
-            the only thing that can grow this row's height, and only for
-            that one row.
-          */}
-          {isScored ? (
-            <button
-              type="button"
-              data-testid="match-score-toggle"
-              aria-expanded={showRationale}
-              aria-label={`${application.matchScore}% match -- ${showRationale ? "hide" : "show"} rationale`}
-              onClick={() => setShowRationale((value) => !value)}
-              // inline-flex, not the default inline: a plain <button> is an
-              // inline element whose own line box can add up to ~1px of
-              // extra row height versus a sibling non-interactive Badge
-              // (<span>), on a row with no OTHER button rendered next to it
-              // -- review finding on this ticket. inline-flex matches how
-              // every other actual <button> on this row (Apply for me,
-              // Not interested, etc., all shadcn Button components) already
-              // renders, so this one no longer stands out from them.
-              className="inline-flex rounded-full focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              <Badge
-                variant="default"
-                data-testid="match-score-badge"
-                className="cursor-pointer select-none shrink-0"
-              >
-                {application.matchScore}% match
-              </Badge>
-            </button>
-          ) : (
-            // Confirmed-null, not "not loaded yet" -- by the time this row
-            // renders, the applications page-level fetch has already
-            // resolved (DashboardPage's `state === "loading"` check returns
-            // before any row ever mounts), so a null matchScore here is a
-            // real signal from the server: this application genuinely
-            // hasn't been scored yet, not a value still in flight.
-            //
-            // "Scoring..." -- deliberately reverted from "Not scored"
-            // (ticket e740af9, Nicole's call): she always has scoring
-            // enabled and resets her account rather than keeping legacy
-            // unscored rows, so the permanently-unscored case does not
-            // apply to her real usage. Known tradeoff, accepted: a
-            // permanently-failed scoring call would also show this forever.
-            <Badge
-              variant="default"
-              data-testid="match-score-pending"
-              className="opacity-60 shrink-0"
-            >
-              Scoring...
-            </Badge>
-          )}
           <Badge
             variant={meta?.variant ?? "default"}
             data-testid="status-badge"
@@ -1921,11 +1860,17 @@ export function ApplicationRow({
           </Badge>
         </div>
       </div>
-      {showRationale && isScored ? (
-        <p data-testid="match-rationale" className="mt-1 text-xs text-muted-foreground">
-          {application.rationale ?? "No rationale available for this score."}
-        </p>
-      ) : null}
+      {/*
+        Ticket 5326e01 (epic 2876bb5, child F): one bar per checked resume
+        replaces the single match-score badge/rationale pill that used to
+        sit in the button row above. ResumeScoreBars renders nothing at
+        all for an application with no checked resumes, so a row with none
+        keeps exactly the single-child footprint it always had.
+      */}
+      <ResumeScoreBars
+        resumeScores={application.resumeScores}
+        bestMatchScore={application.bestMatchScore}
+      />
     </motion.div>
   );
 }

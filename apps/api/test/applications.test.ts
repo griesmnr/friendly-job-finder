@@ -250,17 +250,19 @@ describe("GET /applications", () => {
     expect(returnedWithoutUrl?.jobUrl).toBeNull();
   });
 
-  it("returns all six match-scoring fields for a scored application, and all six null for one that hasn't been scored yet (ticket 12f2508, re-keyed to a resume by 2b94cb8)", async () => {
-    // Ticket 12f2508 wired these six fields onto GET /applications. Ticket
-    // 2b94cb8 moved the underlying storage to application_resume_scores,
-    // one row per (application, resume) pair, and made the six FLAT fields
-    // derived from the best-scoring CHECKED resume -- so this test keeps
-    // asserting exactly the same wire contract (which apps/web still reads
-    // today) over the new storage. Checks both halves of the "not yet
-    // scored" contract: a genuinely scored row round-trips every field,
-    // and an unscored row comes back with real nulls (never 0, an empty
-    // string, or an empty array -- any of which would misreport "pending"
-    // as "scored with a zero/empty result").
+  it("returns all six per-resume score fields for a scored application, and all six null for one that hasn't been scored yet (ticket 12f2508; re-keyed to a resume by 2b94cb8; flat shim removed by 5326e01)", async () => {
+    // Ticket 12f2508 wired these six fields onto GET /applications, flat
+    // on the application itself. Ticket 2b94cb8 moved the underlying
+    // storage to application_resume_scores, one row per (application,
+    // resume) pair, and kept the six fields flat (derived from the
+    // best-scoring CHECKED resume) as a compatibility shim for apps/web.
+    // Ticket 5326e01 (child F, the Bars card) removed that shim -- the six
+    // fields now live ONLY inside each `resumeScores` entry, never flat on
+    // the application. Checks both halves of the "not yet scored" contract
+    // there: a genuinely scored resume round-trips every field, and an
+    // unscored one comes back with real nulls (never 0, an empty string,
+    // or an empty array -- any of which would misreport "pending" as
+    // "scored with a zero/empty result").
     const app = buildApp({ logger: false });
     const user = await createUser("scored-apps@example.com");
     const token = await signInAs(user.id);
@@ -295,34 +297,85 @@ describe("GET /applications", () => {
     const body = response.json() as {
       applications: Array<{
         id: string;
-        matchScore: number | null;
-        rationale: string | null;
-        levelFit: string | null;
-        levelFitNote: string | null;
-        strengths: string[] | null;
-        gaps: string[] | null;
+        resumeScores: Array<{
+          matchScore: number | null;
+          rationale: string | null;
+          levelFit: string | null;
+          levelFitNote: string | null;
+          strengths: string[] | null;
+          gaps: string[] | null;
+        }>;
       }>;
     };
     const returnedScored = body.applications.find((a) => a.id === scored.id);
     const returnedUnscored = body.applications.find((a) => a.id === unscored.id);
+    const scoredEntry = returnedScored?.resumeScores[0];
+    const unscoredEntry = returnedUnscored?.resumeScores[0];
 
-    expect(returnedScored?.matchScore).toBe(87);
-    expect(returnedScored?.rationale).toBe(
+    expect(returnedScored?.resumeScores).toHaveLength(1);
+    expect(scoredEntry?.matchScore).toBe(87);
+    expect(scoredEntry?.rationale).toBe(
       "Strong backend overlap; missing recent Kubernetes experience.",
     );
-    expect(returnedScored?.levelFit).toBe("well_matched");
-    expect(returnedScored?.levelFitNote).toBe(
-      "Posting's level matches this candidate's experience.",
-    );
-    expect(returnedScored?.strengths).toEqual(["Node.js", "Postgres"]);
-    expect(returnedScored?.gaps).toEqual(["Kubernetes"]);
+    expect(scoredEntry?.levelFit).toBe("well_matched");
+    expect(scoredEntry?.levelFitNote).toBe("Posting's level matches this candidate's experience.");
+    expect(scoredEntry?.strengths).toEqual(["Node.js", "Postgres"]);
+    expect(scoredEntry?.gaps).toEqual(["Kubernetes"]);
 
-    expect(returnedUnscored?.matchScore).toBeNull();
-    expect(returnedUnscored?.rationale).toBeNull();
-    expect(returnedUnscored?.levelFit).toBeNull();
-    expect(returnedUnscored?.levelFitNote).toBeNull();
-    expect(returnedUnscored?.strengths).toBeNull();
-    expect(returnedUnscored?.gaps).toBeNull();
+    expect(returnedUnscored?.resumeScores).toHaveLength(1);
+    expect(unscoredEntry?.matchScore).toBeNull();
+    expect(unscoredEntry?.rationale).toBeNull();
+    expect(unscoredEntry?.levelFit).toBeNull();
+    expect(unscoredEntry?.levelFitNote).toBeNull();
+    expect(unscoredEntry?.strengths).toBeNull();
+    expect(unscoredEntry?.gaps).toBeNull();
+  });
+
+  it("does NOT carry the six flat match-scoring fields anywhere on the top-level application (ticket 5326e01 shim removal)", async () => {
+    // The entire premise of removing the shim was that dropping it would
+    // NOT be a compile error in apps/web (shared's ApplicationResponse
+    // type changed along with it) -- TypeScript can't catch a missing
+    // reader here, so the absence itself needs a runtime assertion, not
+    // just the type change (opus review, "worth taking"). `as unknown`
+    // deliberately widens past this test file's own narrower response
+    // types elsewhere so `toHaveProperty`/`not.toHaveProperty` can check
+    // the REAL wire object, not a shape TypeScript already narrowed away.
+    const app = buildApp({ logger: false });
+    const user = await createUser("shim-removed@example.com");
+    const token = await signInAs(user.id);
+    const resumeId = await checkResumeForScoring(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Shim Co",
+      role: "Engineer",
+    });
+    await saveJobScore(application.id, resumeId, {
+      matchScore: 87,
+      rationale: "r",
+      levelFit: "well_matched",
+      levelFitNote: "",
+      strengths: [],
+      gaps: [],
+    });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as { applications: unknown[] };
+    const returned = body.applications[0] as Record<string, unknown>;
+
+    expect(returned).toHaveProperty("bestMatchScore");
+    expect(returned).toHaveProperty("resumeScores");
+    expect(returned).not.toHaveProperty("matchScore");
+    expect(returned).not.toHaveProperty("rationale");
+    expect(returned).not.toHaveProperty("levelFit");
+    expect(returned).not.toHaveProperty("levelFitNote");
+    expect(returned).not.toHaveProperty("strengths");
+    expect(returned).not.toHaveProperty("gaps");
   });
 
   it("returns one resumeScores entry per CHECKED resume -- scored and not-yet-scored -- plus bestMatchScore (ticket 2b94cb8)", async () => {
@@ -368,7 +421,6 @@ describe("GET /applications", () => {
     const body = response.json() as {
       applications: Array<{
         id: string;
-        matchScore: number | null;
         bestMatchScore: number | null;
         resumeScores: Array<{
           resumeId: string;
@@ -416,7 +468,6 @@ describe("GET /applications", () => {
     // The winner is the best REAL score, so a lone 0 wins over a pending
     // resume rather than losing to it.
     expect(returned?.bestMatchScore).toBe(0);
-    expect(returned?.matchScore).toBe(0);
   });
 
   it("omits scores for a resume the user has UNCHECKED, without deleting them -- re-checking brings them back (ticket 2b94cb8)", async () => {
@@ -438,23 +489,23 @@ describe("GET /applications", () => {
       gaps: [],
     });
 
-    const read = async (): Promise<{ matchScore: number | null; resumeScores: unknown[] }> => {
+    const read = async (): Promise<{ bestMatchScore: number | null; resumeScores: unknown[] }> => {
       const response = await app.inject({
         method: "GET",
         url: "/applications",
         cookies: { [SESSION_COOKIE_NAME]: token },
       });
       const body = response.json() as {
-        applications: Array<{ matchScore: number | null; resumeScores: unknown[] }>;
+        applications: Array<{ bestMatchScore: number | null; resumeScores: unknown[] }>;
       };
       return body.applications[0];
     };
 
-    expect(await read()).toMatchObject({ matchScore: 71 });
+    expect(await read()).toMatchObject({ bestMatchScore: 71 });
 
     // Uncheck everything: the score is hidden...
     expect((await setSelectedResumesForScoring(user.id, [])).ok).toBe(true);
-    expect(await read()).toMatchObject({ matchScore: null, resumeScores: [] });
+    expect(await read()).toMatchObject({ bestMatchScore: null, resumeScores: [] });
     // ...but still on disk, which is what makes re-checking non-destructive.
     const stillStored = await pool.query<{ n: number }>(
       "SELECT count(*)::int AS n FROM application_resume_scores WHERE application_id = $1",
@@ -463,7 +514,7 @@ describe("GET /applications", () => {
     expect(stillStored.rows[0].n).toBe(1);
 
     expect((await setSelectedResumesForScoring(user.id, [resumeId])).ok).toBe(true);
-    expect(await read()).toMatchObject({ matchScore: 71 });
+    expect(await read()).toMatchObject({ bestMatchScore: 71 });
   });
 
   it("sort=best_match orders by best CHECKED-resume score, sinking unscored BELOW a real zero (epic 2876bb5 decision 3)", async () => {
@@ -584,7 +635,7 @@ describe("GET /applications", () => {
     });
     expect(response.statusCode).toBe(200);
     const body = response.json() as {
-      applications: Array<{ id: string; matchScore: number | null; resumeScores: unknown[] }>;
+      applications: Array<{ id: string; bestMatchScore: number | null; resumeScores: unknown[] }>;
     };
     expect(body.applications.map((a) => a.id)).toEqual([partial.id, allZero.id, pending.id]);
 
@@ -593,9 +644,9 @@ describe("GET /applications", () => {
     // and the three on `pending`, which is how a partially scored
     // application is represented rather than hidden.
     const byId = new Map(body.applications.map((a) => [a.id, a]));
-    expect(byId.get(allZero.id)).toMatchObject({ matchScore: 0 });
-    expect(byId.get(partial.id)).toMatchObject({ matchScore: 5 });
-    expect(byId.get(pending.id)).toMatchObject({ matchScore: null });
+    expect(byId.get(allZero.id)).toMatchObject({ bestMatchScore: 0 });
+    expect(byId.get(partial.id)).toMatchObject({ bestMatchScore: 5 });
+    expect(byId.get(pending.id)).toMatchObject({ bestMatchScore: null });
     for (const application of body.applications) {
       expect(application.resumeScores).toHaveLength(3);
     }
