@@ -1,11 +1,19 @@
-import type { DataSourceId } from "@friendly-job-finder/shared";
+import type { DataSourceId, ResumeSummaryResponse } from "@friendly-job-finder/shared";
 import { DATA_SOURCE_IDS } from "@friendly-job-finder/shared";
-import { type KeyboardEvent, useEffect, useRef, useState } from "react";
+import { type ChangeEvent, type KeyboardEvent, useEffect, useRef, useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { getPreferences, getSuggestedTitles, savePreferences } from "@/lib/api";
+import {
+  addResume,
+  getPreferences,
+  getSuggestedTitles,
+  listResumes,
+  renameResume,
+  savePreferences,
+  saveSelectedResumesForScoring,
+} from "@/lib/api";
 import { Link, navigate } from "@/lib/router";
 
 type LoadState = "loading" | "redirecting" | "error" | "ready";
@@ -23,6 +31,34 @@ export const SUGGESTION_RETRY_DELAYS_MS: readonly number[] = [
   1000, 2000, 3000, 5000, 5000, 8000, 8000, 10000,
 ];
 type SaveState = "idle" | "saving" | "error";
+
+/**
+ * Resume management (ticket 7dff538, epic 2876bb5 child E). Separate
+ * load/save state from the rest of this page's `loadState`/`saveState`:
+ * resumes are a different resource (apps/api/src/resumes/routes.ts), not
+ * part of SearchPreferencesResponse, and each checkbox/rename below saves
+ * itself immediately rather than waiting for the page's own "Save search
+ * preferences" button -- that button only ever calls savePreferences
+ * (titles/cities/remote/salary/sources), and must keep doing exactly
+ * that; folding resume selection into it would mean an unrelated edit
+ * (e.g. typing a city) could never accidentally touch resume selection,
+ * but it would ALSO mean checking a resume box silently does nothing
+ * until the user happens to click a button whose label never mentions
+ * resumes at all.
+ */
+type ResumeLoadState = "loading" | "error" | "ready";
+
+/**
+ * Mirrors apps/api/src/resumes/config.ts's MAX_SELECTED_RESUMES_FOR_SCORING
+ * (epic 2876bb5 decision 1). Duplicated rather than imported because that
+ * constant lives in apps/api only, not @friendly-job-finder/shared -- the
+ * same "enforce the real limit at both the client AND the server, each
+ * failing closed on its own" posture PUT /resumes/selected-for-scoring's
+ * own comment already documents for its two server-side checks. If this
+ * value is ever moved to shared, this duplicate should be replaced with
+ * that import rather than kept as a second source of truth.
+ */
+const MAX_SELECTED_RESUMES_FOR_SCORING = 3;
 
 /**
  * sessionStorage key PreferencesPage sets right before its post-save
@@ -138,6 +174,37 @@ export default function PreferencesPage() {
   // minimum back to null.
   const [minAnnualSalaryUsd, setMinAnnualSalaryUsd] = useState<number | null>(null);
 
+  // Resume selection/management (ticket 7dff538). See ResumeLoadState's
+  // comment above for why this is tracked separately from the rest of
+  // this page's load/save state.
+  const [resumeLoadState, setResumeLoadState] = useState<ResumeLoadState>("loading");
+  const [resumes, setResumes] = useState<ResumeSummaryResponse[]>([]);
+  // Non-null only while a PUT /resumes/selected-for-scoring is in flight or
+  // has just failed -- distinct from resumeLoadState, which only covers
+  // the initial GET /resumes.
+  const [resumeSelectionError, setResumeSelectionError] = useState<string | null>(null);
+  const [resumeSelectionSaving, setResumeSelectionSaving] = useState(false);
+  // Which resume (by id), if any, currently has its rename input open.
+  const [renamingResumeId, setRenamingResumeId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [renameSaving, setRenameSaving] = useState(false);
+  const [renameError, setRenameError] = useState<string | null>(null);
+  // "Add a resume" form state. Name defaults to the next number (epic
+  // 2876bb5 decision 2's revision -- "Resume 1", "Resume 2", ... with no
+  // filename inference) once resumes have loaded; see the effect below.
+  // The user can edit or clear it, but clearing it disables the submit
+  // button -- the empty-name block this ticket requires happens in the
+  // UI, before any request, not just as a server-side rejection.
+  const [addResumeName, setAddResumeName] = useState("");
+  const [addResumeFile, setAddResumeFile] = useState<File | null>(null);
+  const [addResumeSaving, setAddResumeSaving] = useState(false);
+  const [addResumeError, setAddResumeError] = useState<string | null>(null);
+  const addResumeFileInputRef = useRef<HTMLInputElement | null>(null);
+  // The default-name effect below must only ever set an initial value,
+  // never stomp on whatever the user is actively typing -- it runs once,
+  // the first time resumes finish loading.
+  const addResumeNameDefaultedRef = useRef(false);
+
   // Resume-based title suggestions (ticket c025609). `null` while the
   // fetch is in flight; `[]` for "nothing to suggest", including every
   // failure -- a failed suggestion fetch is never an error state, the
@@ -220,6 +287,53 @@ export default function PreferencesPage() {
       cancelled = true;
     };
   }, []);
+
+  // Loads the signed-in user's resumes (ticket 7dff538). Deliberately a
+  // SEPARATE fetch/effect from GET /preferences above, since it's a
+  // different resource -- see ResumeLoadState's comment. Does not itself
+  // redirect on 401: GET /preferences' own 401 handler above already owns
+  // that redirect, and in the ordinary case both requests race from the
+  // same signed-in-or-not session, so letting this one just report
+  // "error" on 401 (never crashing the rest of the page) is enough.
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadResumes() {
+      const result = await listResumes();
+      if (cancelled) return;
+      if (!result.ok) {
+        setResumeLoadState("error");
+        return;
+      }
+      // `?? []`, and not just `result.data.resumes` directly: same posture
+      // as the nearbyCityWarnings/minAnnualSalaryUsd guards above --
+      // result.data is only `as`-cast to ListResumesResponse at the fetch
+      // boundary (lib/api.ts), never actually validated against it, so a
+      // real server (or a test mock stubbed for an unrelated response
+      // shape) answering without a `resumes` array must not crash this
+      // page or the resume section below it.
+      setResumes(Array.isArray(result.data?.resumes) ? result.data.resumes : []);
+      setResumeLoadState("ready");
+    }
+
+    loadResumes();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Defaults the "Add a resume" name field to the next number once
+  // resumes have loaded -- epic 2876bb5 decision 2's revision. Runs at
+  // most once per page visit (addResumeNameDefaultedRef), so it never
+  // overwrites a name the user already typed, including after a
+  // successful add (handleAddResume sets the NEXT default directly,
+  // rather than letting this effect re-fire).
+  useEffect(() => {
+    if (resumeLoadState !== "ready" || addResumeNameDefaultedRef.current) return;
+    addResumeNameDefaultedRef.current = true;
+    setAddResumeName(`Resume ${resumes.length + 1}`);
+  }, [resumeLoadState, resumes]);
 
   // Waits for GET /preferences to answer (loadState === "ready") before
   // ever calling GET /preferences/suggested-titles -- NOT fetched in
@@ -341,6 +455,140 @@ export default function PreferencesPage() {
     setDataSources((current) =>
       current.includes(id) ? current.filter((value) => value !== id) : [...current, id],
     );
+  }
+
+  const selectedResumeCount = resumes.filter((resume) => resume.selectedForScoring).length;
+  const atResumeSelectionCap = selectedResumeCount >= MAX_SELECTED_RESUMES_FOR_SCORING;
+
+  /**
+   * Checks or unchecks one resume for scoring. Saves IMMEDIATELY via
+   * PUT /resumes/selected-for-scoring (ticket 7dff538) -- see
+   * ResumeLoadState's comment for why this doesn't wait for the page's
+   * own "Save search preferences" button.
+   *
+   * Sends the FULL next desired set, computed from the current loaded
+   * resumes list plus or minus the one id that changed -- never just the
+   * one id that was clicked -- matching PUT /resumes/selected-for-
+   * scoring's full-replace contract (saveSelectedResumesForScoring's own
+   * comment in lib/api.ts).
+   *
+   * Optimistic-free on purpose: this flips the checkbox only once the
+   * server confirms, by setting `resumes` from the response rather than
+   * from local state, so a failed save (including a too_many_selected
+   * race against another tab) never leaves a checkbox showing a
+   * selection that was never actually persisted -- the exact "render
+   * honestly, don't fake a checked box" requirement this ticket calls
+   * out for the zero-selected case applies here too.
+   */
+  async function toggleResumeSelected(resumeId: string, checked: boolean) {
+    const currentlySelected = resumes.filter((r) => r.selectedForScoring).map((r) => r.id);
+    const nextSelected = checked
+      ? [...currentlySelected, resumeId]
+      : currentlySelected.filter((id) => id !== resumeId);
+
+    setResumeSelectionSaving(true);
+    setResumeSelectionError(null);
+    const result = await saveSelectedResumesForScoring(nextSelected);
+    setResumeSelectionSaving(false);
+
+    if (!result.ok) {
+      setResumeSelectionError(
+        result.tooManySelected
+          ? (result.message ??
+              `At most ${MAX_SELECTED_RESUMES_FOR_SCORING} resumes may be selected for scoring at a time.`)
+          : "Something went wrong saving your resume selection. Mind trying again?",
+      );
+      return;
+    }
+
+    setResumes(result.data.resumes);
+  }
+
+  function startRenameResume(resume: ResumeSummaryResponse) {
+    setRenamingResumeId(resume.id);
+    setRenameDraft(resume.name);
+    setRenameError(null);
+  }
+
+  function cancelRenameResume() {
+    setRenamingResumeId(null);
+    setRenameDraft("");
+    setRenameError(null);
+  }
+
+  /**
+   * Saves a rename via PATCH /resumes/:id. Blocks client-side on an empty
+   * (post-trim) name, same posture as "Add a resume" below -- there is a
+   * session here and no conversion step to protect, so blocking is fine
+   * (epic 2876bb5 decision 2's revision).
+   */
+  async function saveRenameResume(resumeId: string) {
+    const trimmed = renameDraft.trim();
+    if (trimmed === "") {
+      setRenameError("Name is required.");
+      return;
+    }
+
+    setRenameSaving(true);
+    setRenameError(null);
+    const result = await renameResume(resumeId, trimmed);
+    setRenameSaving(false);
+
+    if (!result.ok) {
+      setRenameError("Something went wrong renaming this resume. Mind trying again?");
+      return;
+    }
+
+    // Updates the one renamed resume IN PLACE -- no reload, and no
+    // re-fetch of the whole list -- so the new name shows immediately
+    // (acceptance criterion: "Renaming shows the new name without a
+    // reload").
+    setResumes((current) =>
+      current.map((resume) => (resume.id === resumeId ? result.data : resume)),
+    );
+    setRenamingResumeId(null);
+    setRenameDraft("");
+  }
+
+  function handleAddResumeFileChange(event: ChangeEvent<HTMLInputElement>) {
+    setAddResumeFile(event.target.files?.[0] ?? null);
+  }
+
+  /**
+   * Uploads a new resume via POST /resumes (ticket 7dff538's "Add a
+   * resume" -- see addResume's own doc comment in lib/api.ts for the
+   * important caveat that this route does not exist in apps/api yet).
+   * Repeatable without limit on storage -- only SELECTION is capped at 3.
+   *
+   * The submit button is already disabled while the name is blank or no
+   * file is chosen (see the JSX below), so this re-checks only as a
+   * second line of defense, never as the primary enforcement -- same
+   * "disabled attribute is the UX reflection, not the real gate" posture
+   * SplashPage.tsx documents for its own Sign-in button.
+   */
+  async function handleAddResume() {
+    const trimmedName = addResumeName.trim();
+    if (trimmedName === "" || addResumeFile === null) return;
+
+    setAddResumeSaving(true);
+    setAddResumeError(null);
+    const result = await addResume(addResumeFile, trimmedName);
+    setAddResumeSaving(false);
+
+    if (!result.ok) {
+      setAddResumeError("Something went wrong adding this resume. Mind trying again?");
+      return;
+    }
+
+    const nextResumes = [result.data, ...resumes];
+    setResumes(nextResumes);
+    setAddResumeFile(null);
+    if (addResumeFileInputRef.current) {
+      addResumeFileInputRef.current.value = "";
+    }
+    // Next default name accounts for the resume just added, same "Resume
+    // N" numbering as the initial default above.
+    setAddResumeName(`Resume ${nextResumes.length + 1}`);
   }
 
   async function handleSave() {
@@ -610,6 +858,224 @@ export default function PreferencesPage() {
                 >
                   Started from your resume. Remove anything that doesn't fit, or add your own.
                 </p>
+              )}
+            </CardContent>
+          </Card>
+
+          {/*
+            Ticket 7dff538 (epic 2876bb5 child E). HEADING IS EXACT, per
+            the ticket and epic decision 7 -- do not reword it to "Score
+            match against...": behind the scenes only scoring is affected,
+            but title chips above are themselves derived from resumes, so
+            search genuinely is resume-driven, one hop removed. Nicole's
+            own words: "users don't know that resumes aren't factored
+            in... I don't think that matters."
+
+            Saves itself (see toggleResumeSelected/saveRenameResume/
+            handleAddResume above) rather than waiting for this page's own
+            Save button -- see ResumeLoadState's doc comment for why.
+          */}
+          <Card data-testid="resume-selection-card">
+            <CardHeader>
+              <CardTitle className="text-xl" data-testid="resume-selection-heading">
+                Search with and score match against which resumes?
+              </CardTitle>
+              <CardDescription>
+                Up to {MAX_SELECTED_RESUMES_FOR_SCORING} at a time -- checked resumes are what I
+                score job matches against.
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              {resumeLoadState === "loading" && (
+                <output
+                  data-testid="resume-list-loading"
+                  className="block text-sm text-muted-foreground"
+                >
+                  Loading your resumes...
+                </output>
+              )}
+
+              {resumeLoadState === "error" && (
+                <p data-testid="resume-list-error" className="text-sm text-destructive">
+                  Something went wrong loading your resumes. Mind trying again?
+                </p>
+              )}
+
+              {resumeLoadState === "ready" && (
+                <>
+                  {/*
+                    A user may genuinely have resumes with NONE selected
+                    (ticket 2d37e3f, which auto-selects the first resume
+                    at link time, is in review and not yet merged) --
+                    rendered exactly as GET /resumes answers, nothing
+                    pre-checked client-side. See this ticket's own "state
+                    to handle honestly rather than fake" requirement.
+                  */}
+                  {resumes.length === 0 ? (
+                    <p data-testid="resume-list-empty" className="text-sm text-muted-foreground">
+                      No resumes yet -- add one below.
+                    </p>
+                  ) : (
+                    <ul className="flex flex-col gap-2" data-testid="resume-list">
+                      {resumes.map((resume) => {
+                        const disabledByCap = !resume.selectedForScoring && atResumeSelectionCap;
+                        const isRenaming = renamingResumeId === resume.id;
+                        return (
+                          <li
+                            key={resume.id}
+                            data-testid={`resume-row-${resume.id}`}
+                            className="flex items-center gap-2 text-sm"
+                          >
+                            <input
+                              type="checkbox"
+                              data-testid={`resume-checkbox-${resume.id}`}
+                              checked={resume.selectedForScoring}
+                              disabled={disabledByCap || resumeSelectionSaving}
+                              onChange={(event) =>
+                                toggleResumeSelected(resume.id, event.target.checked)
+                              }
+                              className="h-4 w-4 rounded border-border"
+                            />
+                            {isRenaming ? (
+                              <>
+                                <input
+                                  type="text"
+                                  data-testid={`resume-rename-input-${resume.id}`}
+                                  value={renameDraft}
+                                  onChange={(event) => setRenameDraft(event.target.value)}
+                                  className="flex-1 rounded-md border border-border bg-background px-2 py-1 text-sm"
+                                />
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  data-testid={`resume-rename-save-${resume.id}`}
+                                  onClick={() => saveRenameResume(resume.id)}
+                                  disabled={renameSaving || renameDraft.trim() === ""}
+                                >
+                                  Save
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  data-testid={`resume-rename-cancel-${resume.id}`}
+                                  onClick={cancelRenameResume}
+                                  disabled={renameSaving}
+                                >
+                                  Cancel
+                                </Button>
+                              </>
+                            ) : (
+                              <>
+                                <span className="flex-1" data-testid={`resume-name-${resume.id}`}>
+                                  {resume.name}
+                                </span>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  data-testid={`resume-rename-button-${resume.id}`}
+                                  onClick={() => startRenameResume(resume)}
+                                >
+                                  Rename
+                                </Button>
+                              </>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+
+                  {renameError && (
+                    <p
+                      role="alert"
+                      data-testid="resume-rename-error"
+                      className="mt-2 text-sm text-destructive"
+                    >
+                      {renameError}
+                    </p>
+                  )}
+
+                  {/*
+                    Cap of 3, enforced in the UI (disabled checkboxes
+                    above) AND the server (epic 2876bb5 decision 1) --
+                    this is the "visible reason" the ticket requires.
+                  */}
+                  {atResumeSelectionCap && (
+                    <p
+                      data-testid="resume-selection-cap-reason"
+                      className="mt-3 text-sm text-muted-foreground"
+                    >
+                      {MAX_SELECTED_RESUMES_FOR_SCORING} of {MAX_SELECTED_RESUMES_FOR_SCORING}{" "}
+                      selected — uncheck one to add another.
+                    </p>
+                  )}
+
+                  {/*
+                    Surfaces too_many_selected (a race against another
+                    tab/session -- the UI's own disabled state already
+                    prevents the ordinary path) rather than swallowing it,
+                    per this ticket's explicit instruction.
+                  */}
+                  {resumeSelectionError && (
+                    <p
+                      role="alert"
+                      data-testid="resume-selection-error"
+                      className="mt-3 text-sm text-destructive"
+                    >
+                      {resumeSelectionError}
+                    </p>
+                  )}
+
+                  {/*
+                    "Add a resume": upload + a REQUIRED name, repeatable
+                    without limit (storage is unlimited -- only selection
+                    above is capped). Unlike the pre-auth splash upload,
+                    blocking on an empty name is fine here -- there is a
+                    session and no conversion step to protect.
+                  */}
+                  <div className="mt-6 border-t border-border pt-4">
+                    <p className="mb-2 text-sm font-medium">Add a resume</p>
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                      <input
+                        type="text"
+                        data-testid="add-resume-name-input"
+                        value={addResumeName}
+                        onChange={(event) => setAddResumeName(event.target.value)}
+                        placeholder="Name this resume"
+                        className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm sm:w-48"
+                      />
+                      <input
+                        type="file"
+                        data-testid="add-resume-file-input"
+                        accept=".pdf,.doc,.docx"
+                        ref={addResumeFileInputRef}
+                        onChange={handleAddResumeFileChange}
+                        className="text-sm"
+                      />
+                      <Button
+                        type="button"
+                        data-testid="add-resume-submit"
+                        onClick={handleAddResume}
+                        disabled={
+                          addResumeSaving || addResumeName.trim() === "" || addResumeFile === null
+                        }
+                      >
+                        {addResumeSaving ? "Adding..." : "Add resume"}
+                      </Button>
+                    </div>
+                    {addResumeError && (
+                      <p
+                        role="alert"
+                        data-testid="add-resume-error"
+                        className="mt-2 text-sm text-destructive"
+                      >
+                        {addResumeError}
+                      </p>
+                    )}
+                  </div>
+                </>
               )}
             </CardContent>
           </Card>

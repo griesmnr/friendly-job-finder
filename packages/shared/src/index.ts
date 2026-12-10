@@ -607,3 +607,52 @@ export interface VoluntaryDisclosures {
   disabilityStatus: DisabilityStatusOption | null;
   pronouns: PronounOption | null;
 }
+
+// --------------------------------------------------------------------------
+// Resumes (epic 2876bb5). These three moved here from
+// apps/api/src/resumes/routes.ts by ticket 7dff538 (epic child E) -- see
+// that ticket and the epic's "REQUIREMENT FOR CHILDREN B AND E" comment.
+// Child A (63b9edb) deliberately defined them LOCALLY in routes.ts instead
+// of here, because that ticket had no web caller and no permission to
+// touch apps/web; the epic flagged that whichever of child B (splash
+// upload) or child E (preferences picker) landed first would need a real
+// web caller for these shapes and MUST move them here rather than
+// re-declare them, to avoid the exact drift every other *Response type in
+// apps/web/src/lib/api.ts already avoids by importing from this package.
+// Child E landed the move.
+// --------------------------------------------------------------------------
+
+/**
+ * The wire shape for a resume everywhere it's returned to a signed-in
+ * client -- GET /resumes, PATCH /resumes/:id (the single resume acted on),
+ * and PUT /resumes/selected-for-scoring (the whole updated list -- see
+ * ListResumesResponse). Deliberately never includes file bytes (see
+ * Resume's own doc comment in apps/api/src/db/types.ts). The field set is
+ * unchanged from child A's original local declaration -- this move is a
+ * relocation, not a redesign.
+ */
+export interface ResumeSummaryResponse {
+  id: string;
+  name: string;
+  fileName: string;
+  contentType: string;
+  fileSize: number;
+  selectedForScoring: boolean;
+  createdAt: string;
+}
+
+/** The wire contract for GET /resumes and the 200 body of PUT /resumes/selected-for-scoring. */
+export interface ListResumesResponse {
+  resumes: ResumeSummaryResponse[];
+}
+
+/**
+ * The 200 body of POST /onboarding/resume, the pre-auth upload step
+ * (ticket 95e99a7). Folded into this move per the 7dff538 ticket's
+ * decision-2-revision comment (carried over from the 7d905d5 review): left
+ * alone, it would have become a third response contract living only in
+ * apps/api while every sibling type here is shared with apps/web.
+ */
+export interface OnboardingResumeResponse {
+  status: "received";
+}

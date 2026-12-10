@@ -1,3 +1,8 @@
+import type {
+  ListResumesResponse,
+  OnboardingResumeResponse,
+  ResumeSummaryResponse,
+} from "@friendly-job-finder/shared";
 import type { FastifyInstance, FastifyReply, preHandlerAsyncHookHandler } from "fastify";
 import { requireSession } from "../auth/session.js";
 import { generateToken, hashToken } from "../auth/tokens.js";
@@ -52,9 +57,10 @@ import { validateResumeName } from "./name.js";
  * header comment for why that's deliberate.
  */
 
-export interface OnboardingResumeResponse {
-  status: "received";
-}
+// OnboardingResumeResponse, ResumeSummaryResponse and ListResumesResponse
+// used to be declared locally here. Ticket 7dff538 (epic child E) moved
+// all three into @friendly-job-finder/shared -- see this module's import
+// above and that package's own doc comment on each type for why.
 
 /**
  * The default name for a resume uploaded through THIS route when `name`
@@ -77,36 +83,6 @@ export interface OnboardingResumeResponse {
  * not the real default this route promises its users.
  */
 const DEFAULT_FIRST_RESUME_NAME = "Resume 1";
-
-/**
- * The wire shape for a resume everywhere it's returned to a signed-in
- * client -- GET /resumes, PATCH /resumes/:id, and PUT /resumes/selected-
- * for-scoring all answer with this (the latter two the single resume they
- * acted on, except the selection endpoint, which answers with the whole
- * updated list -- see that route's own comment). Deliberately never
- * includes file bytes (see Resume's own doc comment in src/db/types.ts).
- *
- * Not exported from @friendly-job-finder/shared: this ticket is schema +
- * API only (no web/UI changes at all -- see the ticket's "Out" section),
- * so there is no apps/web caller yet to share this type with. Whoever
- * builds the splash upload UI (child B) or the preferences picker (child
- * E) should mirror this shape into packages/shared alongside their own
- * fetch code, the same way every other *Response type there already
- * does for its route.
- */
-export interface ResumeSummaryResponse {
-  id: string;
-  name: string;
-  fileName: string;
-  contentType: string;
-  fileSize: number;
-  selectedForScoring: boolean;
-  createdAt: string;
-}
-
-export interface ListResumesResponse {
-  resumes: ResumeSummaryResponse[];
-}
 
 function toResumeSummaryResponse(resume: Resume): ResumeSummaryResponse {
   return {

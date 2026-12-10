@@ -5,6 +5,8 @@ import type {
   ApplicationStatusEventResponse,
   DataSourceId,
   ListApplicationsResponse,
+  ListResumesResponse,
+  ResumeSummaryResponse,
   SearchPreferencesResponse,
   SearchStatusResponse,
   SuggestedTitlesResponse,
@@ -674,4 +676,211 @@ export async function uploadResume(file: File): Promise<UploadResumeResult> {
   });
 
   return { ok: response.ok, status: response.status };
+}
+
+// --------------------------------------------------------------------------
+// Resume management (ticket 7dff538, epic 2876bb5 child E) -- the client
+// for the signed-in resume endpoints in apps/api/src/resumes/routes.ts:
+// GET /resumes, PATCH /resumes/:id and PUT /resumes/selected-for-scoring.
+// ResumeSummaryResponse/ListResumesResponse now live in
+// @friendly-job-finder/shared (this ticket moved them out of routes.ts --
+// see that file and the shared package's own doc comments) specifically so
+// this module could import them instead of re-declaring them, the same
+// posture every other *Response type here already has.
+//
+// Same never-rejects, discriminated-result contract as every other call in
+// this module -- see listApplications' comment for the two failure modes
+// (fetch itself rejecting; a 200 whose body isn't valid JSON) both folded
+// into `{ ok: false, status: 0 }`.
+// --------------------------------------------------------------------------
+
+export type ListResumesResult =
+  | { ok: true; data: ListResumesResponse }
+  | { ok: false; status: number };
+
+/**
+ * Fetches the signed-in user's own resumes from GET /resumes, most
+ * recently uploaded first. Never 404s (see that route's own comment) --
+ * a user with zero resumes just gets `{ resumes: [] }`.
+ */
+export async function listResumes(): Promise<ListResumesResult> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}/resumes`);
+  } catch {
+    return { ok: false, status: 0 };
+  }
+
+  if (!response.ok) {
+    return { ok: false, status: response.status };
+  }
+
+  try {
+    const data = (await response.json()) as ListResumesResponse;
+    return { ok: true, data };
+  } catch {
+    return { ok: false, status: 0 };
+  }
+}
+
+export type RenameResumeResult =
+  | { ok: true; data: ResumeSummaryResponse }
+  | { ok: false; status: number };
+
+/**
+ * Renames one of the signed-in user's own resumes via PATCH /resumes/:id
+ * (epic 2876bb5 decision 2's revision -- "give them the option to
+ * rename"). `name` is required server-side with no omitted-falls-back-to-
+ * a-default leniency (unlike the pre-auth upload route), matching this
+ * being an explicit user action, not onboarding -- PreferencesPage is
+ * expected to validate non-empty client-side too, before ever calling
+ * this, same as it already does for Save elsewhere on this page.
+ */
+export async function renameResume(resumeId: string, name: string): Promise<RenameResumeResult> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}/resumes/${encodeURIComponent(resumeId)}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name }),
+    });
+  } catch {
+    return { ok: false, status: 0 };
+  }
+
+  if (!response.ok) {
+    return { ok: false, status: response.status };
+  }
+
+  try {
+    const data = (await response.json()) as ResumeSummaryResponse;
+    return { ok: true, data };
+  } catch {
+    return { ok: false, status: 0 };
+  }
+}
+
+export type SaveSelectedResumesForScoringResult =
+  | { ok: true; data: ListResumesResponse }
+  | {
+      ok: false;
+      status: number;
+      /**
+       * True on a 400 whose `error` is `too_many_selected` -- apps/api's
+       * PUT /resumes/selected-for-scoring answers this when the desired
+       * set exceeds MAX_SELECTED_RESUMES_FOR_SCORING (3, epic 2876bb5
+       * decision 1), naming the limit in `message`. PreferencesPage's own
+       * UI already disables a 4th checkbox, so this is defense-in-depth
+       * (a stale tab, a race between two tabs) rather than the expected
+       * path -- but it's surfaced rather than swallowed, per the ticket's
+       * explicit "surface it if it ever fires".
+       */
+      tooManySelected: boolean;
+      message?: string;
+    };
+
+/**
+ * Sets the FULL set of the signed-in user's resumes selected for scoring
+ * via PUT /resumes/selected-for-scoring (epic 2876bb5 decision 1). A PUT,
+ * not a PATCH -- `resumeIds` must be the complete desired selection, same
+ * "send the whole state, not a delta" contract as savePreferences above;
+ * PreferencesPage must compute the full next set (current selection plus
+ * or minus the one checkbox that changed) before calling this, never send
+ * just the one id that was clicked.
+ */
+export async function saveSelectedResumesForScoring(
+  resumeIds: string[],
+): Promise<SaveSelectedResumesForScoringResult> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}/resumes/selected-for-scoring`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ resumeIds }),
+    });
+  } catch {
+    return { ok: false, status: 0, tooManySelected: false };
+  }
+
+  if (!response.ok) {
+    if (response.status === 400) {
+      try {
+        const body = (await response.json()) as { error?: string; message?: string } | null;
+        return {
+          ok: false,
+          status: 400,
+          tooManySelected: body?.error === "too_many_selected",
+          message: typeof body?.message === "string" ? body.message : undefined,
+        };
+      } catch {
+        return { ok: false, status: 400, tooManySelected: false };
+      }
+    }
+    return { ok: false, status: response.status, tooManySelected: false };
+  }
+
+  try {
+    const data = (await response.json()) as ListResumesResponse;
+    return { ok: true, data };
+  } catch {
+    return { ok: false, status: 0, tooManySelected: false };
+  }
+}
+
+export type AddResumeResult =
+  | { ok: true; data: ResumeSummaryResponse }
+  | { ok: false; status: number };
+
+/**
+ * Uploads an additional resume for the signed-in user, with a REQUIRED
+ * name, via POST /resumes -- the "Add a resume" affordance in search
+ * preferences (ticket 7dff538). Repeatable without limit on STORAGE (the
+ * cap of 3 in saveSelectedResumesForScoring above is on SELECTION, a
+ * separate thing -- epic 2876bb5 decision 1).
+ *
+ * IMPORTANT, FLAGGED RATHER THAN HIDDEN: as of this ticket, apps/api has
+ * no authenticated resume-upload route. Child A (63b9edb) shipped only
+ * GET /resumes, PATCH /resumes/:id and PUT /resumes/selected-for-scoring;
+ * the only existing upload endpoint, POST /onboarding/resume, is the
+ * pre-auth/anonymous-correlation-cookie route (see apps/api/src/resumes/
+ * routes.ts) and has no session-authenticated path to link a fresh
+ * upload to an already-signed-in user -- calling it from here would
+ * create a resume row that never appears in this user's GET /resumes.
+ * Building the real POST /resumes this function calls needs changes to
+ * apps/api/src/resumes/routes.ts beyond the type-import diff this ticket
+ * was scoped to, and very likely to apps/api/src/db/queries.ts (an
+ * insert path that writes `user_id` directly, which createAnonymousResume
+ * Upload deliberately doesn't do) -- both out of this ticket's permitted
+ * files. This function is written and tested against the contract the
+ * rest of this ticket's UI needs, so the feature is wired end-to-end the
+ * moment that route exists; until then, a real call 404s and surfaces as
+ * an ordinary `{ ok: false, status: 404 }`, same as any other missing
+ * route -- not a silent, faked success. See this ticket's PM report for
+ * the explicit call-out.
+ */
+export async function addResume(file: File, name: string): Promise<AddResumeResult> {
+  const formData = new FormData();
+  formData.append("resume", file);
+  formData.append("name", name);
+
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}/resumes`, {
+      method: "POST",
+      body: formData,
+    });
+  } catch {
+    return { ok: false, status: 0 };
+  }
+
+  if (!response.ok) {
+    return { ok: false, status: response.status };
+  }
+
+  try {
+    const data = (await response.json()) as ResumeSummaryResponse;
+    return { ok: true, data };
+  } catch {
+    return { ok: false, status: 0 };
+  }
 }
