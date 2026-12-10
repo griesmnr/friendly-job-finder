@@ -324,19 +324,24 @@ describe("schema drift guards", () => {
     expect(allowedInDb).toEqual([...APPLICATION_STATUSES].sort());
   });
 
-  it("keeps applications' level_fit CHECK constraint in sync with packages/shared's LEVEL_FITS", async () => {
-    // Same reasoning as the status_events test above, for
-    // applications_level_fit_check (ticket bde55f3, epic 9e55f38,
-    // add-match-scoring-columns-to-applications migration). Only one
-    // migration has ever written this constraint so far -- no widen/narrow
-    // history yet, unlike status_events_status_check -- but the same
-    // "constant could drift from the constraint with no new migration to
-    // catch it" risk applies from day one.
+  it("keeps application_resume_scores' level_fit CHECK constraint in sync with packages/shared's LEVEL_FITS", async () => {
+    // Same reasoning as the status_events test above. This guard was
+    // written for applications_level_fit_check (ticket bde55f3, epic
+    // 9e55f38); ticket 2b94cb8 dropped that column and re-created the
+    // constraint on application_resume_scores, so the guard follows it
+    // there -- the risk it exists for is unchanged and, if anything,
+    // sharper now: the new migration FREEZES the allowed list as a literal
+    // (rather than interpolating packages/shared's LEVEL_FITS the way
+    // 1796800000006 actually did, against its own stated intent), so this
+    // test is the only thing that would notice the frozen literal and the
+    // shared constant drifting apart. If LEVEL_FITS ever changes, the fix
+    // is a NEW migration that drops and re-adds this CHECK, never an edit
+    // to an applied one.
     const result = await pool.query<{ definition: string }>(
       `SELECT pg_get_constraintdef(oid) AS definition
        FROM pg_constraint
-       WHERE conrelid = 'applications'::regclass
-         AND conname = 'applications_level_fit_check'`,
+       WHERE conrelid = 'application_resume_scores'::regclass
+         AND conname = 'application_resume_scores_level_fit_check'`,
     );
 
     expect(result.rows).toHaveLength(1);

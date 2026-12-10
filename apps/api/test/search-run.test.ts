@@ -6,10 +6,12 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { closePool, getPool } from "../src/db/client.js";
 import {
   addStatusEvent,
+  createAnonymousResumeUpload,
   createApplication,
   createUser,
   findSearchRun,
   getApplicationStatusHistory,
+  linkResumeToUser,
   toJsonbSafeText,
   upsertSearchPreferences,
 } from "../src/db/queries.js";
@@ -58,6 +60,8 @@ beforeEach(async () => {
     "status_events",
     "search_preferences",
     "search_runs",
+    "resumes",
+    "application_resume_scores",
   ]);
 });
 
@@ -1914,51 +1918,75 @@ class CountingSource implements JobSource {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/**
+ * One application_resume_scores row, read raw (ticket 2b94cb8 moved these
+ * six values off `applications` and into their own table, keyed by
+ * (application_id, resume_id)).
+ */
 interface ScoringRow {
-  match_score: number | null;
-  rationale: string | null;
-  level_fit: string | null;
-  level_fit_note: string | null;
+  resume_id: string;
+  match_score: number;
+  rationale: string;
+  level_fit: string;
+  level_fit_note: string;
   strengths: unknown;
   gaps: unknown;
 }
 
-async function scoringColumnsFor(applicationId: string): Promise<ScoringRow> {
+/**
+ * This application's stored score, or NULL when it has none.
+ *
+ * "Not scored" is now the ABSENCE OF A ROW, not a row of six nulls -- the
+ * table's columns are all NOT NULL (see the
+ * create-application-resume-scores migration). So every assertion below
+ * that used to read `{ match_score: null, ... }` reads `toBeNull()`
+ * instead, and it is a STRONGER check: a row of nulls could not even be
+ * written now, whereas before this ticket "all six null" was
+ * indistinguishable from "saveJobScore wrote nulls over nulls".
+ *
+ * This also retires the dedicated "writes a TRUE SQL NULL for
+ * strengths/gaps, not a stored jsonb null" test (adversarial review
+ * finding on bde55f3): the hazard it guarded -- `JSON.stringify(null)`
+ * producing the string "null", stored as a real jsonb null that
+ * `strengths IS NULL` does not match -- cannot occur against NOT NULL
+ * columns that saveJobScore only ever writes real arrays into. The
+ * "UNSCORED stores nothing at all" test below is its replacement.
+ *
+ * Asserts there is at most one row: every test here runs with exactly one
+ * resume checked, so more than one would mean scores are accumulating per
+ * scoring attempt instead of being upserted per pair.
+ */
+async function scoringColumnsFor(applicationId: string): Promise<ScoringRow | null> {
   const result = await pool.query<ScoringRow>(
-    `SELECT match_score, rationale, level_fit, level_fit_note, strengths, gaps
-     FROM applications WHERE id = $1`,
+    `SELECT resume_id, match_score, rationale, level_fit, level_fit_note, strengths, gaps
+     FROM application_resume_scores WHERE application_id = $1`,
     [applicationId],
   );
-  return result.rows[0];
+  expect(result.rows.length).toBeLessThanOrEqual(1);
+  return result.rows[0] ?? null;
 }
 
 /**
- * Checks strengths/gaps at the SQL level with `IS NULL`, not by comparing
- * the JS-deserialized value (adversarial review finding, bde55f3): `pg`
- * deserializes BOTH a true SQL NULL and a stored jsonb null value
- * (`'null'::jsonb`, what `JSON.stringify(null)` used to produce before the
- * fix) back to JS `null` on read, so a `scoringColumnsFor(...).strengths
- * === null` assertion cannot tell the two apart -- exactly the gap that
- * let saveJobScore write a jsonb null instead of a real SQL NULL
- * undetected. This queries the raw column with `IS NULL` instead, which
- * only a true SQL NULL satisfies.
+ * A linked resume for `userId`, returning its id -- what a score is keyed
+ * by. Scoring is not even dispatched without one (JobSearchDeps.scoring),
+ * so every scoring test needs this.
  */
-async function scoringJsonbColumnsAreSqlNull(
-  applicationId: string,
-): Promise<{ strengthsIsNull: boolean; gapsIsNull: boolean }> {
-  const result = await pool.query<{ strengths_is_null: boolean; gaps_is_null: boolean }>(
-    `SELECT strengths IS NULL AS strengths_is_null, gaps IS NULL AS gaps_is_null
-     FROM applications WHERE id = $1`,
-    [applicationId],
-  );
-  return {
-    strengthsIsNull: result.rows[0].strengths_is_null,
-    gapsIsNull: result.rows[0].gaps_is_null,
-  };
+let resumeCounter = 0;
+async function linkedResumeFor(userId: string): Promise<string> {
+  resumeCounter++;
+  const correlationTokenHash = `search-run-resume-${resumeCounter}-${userId}`;
+  const resume = await createAnonymousResumeUpload({
+    correlationTokenHash,
+    fileName: "resume.pdf",
+    contentType: "application/pdf",
+    fileBytes: Buffer.from("%PDF-1.4 search-run test resume"),
+  });
+  expect(await linkResumeToUser(correlationTokenHash, userId)).toBe(true);
+  return resume.id;
 }
 
 describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
-  it("a new application's scoring columns are all null (the default, no-op disabledScoreJob stub)", async () => {
+  it("a new application has NO score row at all when scoring is not configured (no `scoring` in deps)", async () => {
     const user = await userWithPreferences();
     const greenhouse = staticSource("greenhouse", [
       posting("greenhouse", {
@@ -1968,42 +1996,37 @@ describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
       }),
     ]);
 
-    // No `scoreJob` in deps -- the default (disabledScoreJob) applies.
+    // No `scoring` in deps -- nothing is dispatched at all (ticket
+    // 2b94cb8: with no resume there is no pair to store a score under, so
+    // calling a scorer could only spend an API call and discard the
+    // answer).
     const outcome = await runJobSearch(user.id, { sources: { greenhouse } });
     expect(outcome.newApplicationIds).toHaveLength(1);
 
-    expect(await scoringColumnsFor(outcome.newApplicationIds[0])).toEqual({
-      match_score: null,
-      rationale: null,
-      level_fit: null,
-      level_fit_note: null,
-      strengths: null,
-      gaps: null,
-    });
+    expect(await scoringColumnsFor(outcome.newApplicationIds[0])).toBeNull();
   });
 
-  it("writes a TRUE SQL NULL for strengths/gaps when scored with UNSCORED (disabledScoreJob's own value), not a stored jsonb null (adversarial review finding, bde55f3)", async () => {
-    // `pg` deserializes BOTH a true SQL NULL and a stored jsonb null value
-    // (`'null'::jsonb`, what a naive `JSON.stringify(null)` produces) back
-    // to JS `null` on read -- so the previous test's
-    // `.toEqual({ strengths: null, ... })` assertion cannot, by itself,
-    // prove which one is actually on disk (that is exactly the gap that
-    // let this bug slip past review the first time). This test checks the
-    // raw column with `IS NULL` instead, which only a true SQL NULL
-    // satisfies.
+  it("stores NOTHING when scoreJob resolves with UNSCORED -- 'not scored' is the absence of a row (ticket 2b94cb8)", async () => {
+    // Replaces bde55f3's "writes a TRUE SQL NULL for strengths/gaps, not a
+    // stored jsonb null" test, whose hazard no longer exists: the score
+    // columns are NOT NULL and saveJobScore only ever writes real arrays
+    // into them (see scoringColumnsFor's own comment). What needs proving
+    // now is the opposite shape -- that an all-null ScoredJobFields (what
+    // disabledScoreJob, and a real scorer that gave up, both resolve with)
+    // leaves no row behind rather than inserting a meaningless one.
     //
-    // RACE-PROOFING: every scoring column already defaults to null the
-    // moment an application is inserted, so simply checking IS NULL right
-    // after creation would pass trivially whether or not saveJobScore had
-    // run at all -- it would not prove the write actually happened with
-    // the FIXED behavior, just that nothing had happened YET. A
-    // controllable `scoreJob` (never resolves until `releaseScore()` is
-    // called, same pattern as the "never waits on scoring" test below)
-    // makes the timing deterministic: a non-null SENTINEL is written
-    // first, while scoreJob's promise is provably still pending, and only
-    // AFTER that is confirmed does releaseScore() let dispatchScoring's
-    // own saveJobScore call overwrite it.
+    // RACE-PROOFING, same technique and same reason as the test it
+    // replaces: "no row exists" is also true BEFORE scoring runs at all,
+    // so simply checking it right after the run would pass whether or not
+    // saveJobScore was ever reached. A sentinel row is written first,
+    // while scoreJob's promise is provably still pending, and the
+    // assertion is that the sentinel SURVIVES -- which can only be true if
+    // saveJobScore ran and deliberately wrote nothing. (A version of
+    // saveJobScore that upserted a row of nulls would have failed its NOT
+    // NULL columns, and one that upserted zeros would have replaced the
+    // sentinel: both fail here.)
     const user = await userWithPreferences();
+    const resumeId = await linkedResumeFor(user.id);
     const greenhouse = staticSource("greenhouse", [
       posting("greenhouse", {
         title: "Software Engineer",
@@ -2018,32 +2041,28 @@ describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
         releaseScore = () => resolve(UNSCORED);
       });
 
-    const outcome = await runJobSearch(user.id, { sources: { greenhouse }, scoreJob });
-    const applicationId = outcome.newApplicationIds[0];
-
-    // Sentinel, written while scoreJob is still provably unresolved --
-    // releaseScore has not been called yet, so dispatchScoring cannot have
-    // reached saveJobScore.
-    await pool.query(
-      `UPDATE applications SET strengths = '["sentinel"]'::jsonb, gaps = '["sentinel"]'::jsonb WHERE id = $1`,
-      [applicationId],
-    );
-    expect(await scoringJsonbColumnsAreSqlNull(applicationId)).toEqual({
-      strengthsIsNull: false,
-      gapsIsNull: false,
+    const dispatched: Array<Promise<void>> = [];
+    const outcome = await runJobSearch(user.id, {
+      sources: { greenhouse },
+      scoring: { scoreJob, resumeId },
+      onScoringDispatched: (task) => dispatched.push(task),
     });
+    const applicationId = outcome.newApplicationIds[0];
+    expect(dispatched).toHaveLength(1);
+
+    await pool.query(
+      `INSERT INTO application_resume_scores
+         (application_id, resume_id, match_score, rationale, level_fit, level_fit_note, strengths, gaps)
+       VALUES ($1, $2, 7, 'sentinel', 'well_matched', '', '["sentinel"]'::jsonb, '[]'::jsonb)`,
+      [applicationId, resumeId],
+    );
 
     releaseScore?.();
+    await dispatched[0];
 
-    // If saveJobScore regressed to storing a jsonb null instead of a true
-    // SQL NULL, strengthsIsNull/gapsIsNull would stay false forever (the
-    // sentinel is the only other writer of this row), and this would time
-    // out and fail -- not pass for the wrong reason.
-    await vi.waitFor(async () => {
-      expect(await scoringJsonbColumnsAreSqlNull(applicationId)).toEqual({
-        strengthsIsNull: true,
-        gapsIsNull: true,
-      });
+    expect(await scoringColumnsFor(applicationId)).toMatchObject({
+      match_score: 7,
+      rationale: "sentinel",
     });
   });
 
@@ -2070,7 +2089,10 @@ describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
       return UNSCORED;
     };
 
-    const outcome = await runJobSearch(user.id, { sources: { greenhouse }, scoreJob });
+    const outcome = await runJobSearch(user.id, {
+      sources: { greenhouse },
+      scoring: { scoreJob, resumeId: await linkedResumeFor(user.id) },
+    });
     expect(outcome.newApplicationIds).toHaveLength(2);
 
     // Dispatched for every new application -- fire-and-forget, so give its
@@ -2106,11 +2128,16 @@ describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
     };
     const scoreJob: ScoreJobFn = async () => scored;
 
-    const outcome = await runJobSearch(user.id, { sources: { greenhouse }, scoreJob });
+    const resumeId = await linkedResumeFor(user.id);
+    const outcome = await runJobSearch(user.id, {
+      sources: { greenhouse },
+      scoring: { scoreJob, resumeId },
+    });
     const applicationId = outcome.newApplicationIds[0];
 
     await vi.waitFor(async () => {
       expect(await scoringColumnsFor(applicationId)).toEqual({
+        resume_id: resumeId,
         match_score: 82,
         rationale: "Strong backend overlap; leveling is a stretch.",
         level_fit: "underqualified",
@@ -2134,21 +2161,17 @@ describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
       throw new Error("simulated scorer outage");
     };
 
-    const outcome = await runJobSearch(user.id, { sources: { greenhouse }, scoreJob });
+    const outcome = await runJobSearch(user.id, {
+      sources: { greenhouse },
+      scoring: { scoreJob, resumeId: await linkedResumeFor(user.id) },
+    });
     const applicationId = outcome.newApplicationIds[0];
 
     // Give the detached, rejecting task a turn to settle (and to prove it
     // does NOT surface as an unhandled rejection that would fail this
     // test/process).
     await sleep(20);
-    expect(await scoringColumnsFor(applicationId)).toEqual({
-      match_score: null,
-      rationale: null,
-      level_fit: null,
-      level_fit_note: null,
-      strengths: null,
-      gaps: null,
-    });
+    expect(await scoringColumnsFor(applicationId)).toBeNull();
   });
 
   it("one application's scoreJob rejecting does not block or affect a sibling application's own scoring, in the same run (non-blocking review follow-up, bde55f3)", async () => {
@@ -2184,7 +2207,11 @@ describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
       return succeeded;
     };
 
-    const outcome = await runJobSearch(user.id, { sources: { greenhouse }, scoreJob });
+    const resumeId = await linkedResumeFor(user.id);
+    const outcome = await runJobSearch(user.id, {
+      sources: { greenhouse },
+      scoring: { scoreJob, resumeId },
+    });
     expect(outcome.newApplicationIds).toHaveLength(2);
 
     const rows = await pool.query<{ id: string; role: string }>(
@@ -2200,6 +2227,7 @@ describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
     // other one's rejection...
     await vi.waitFor(async () => {
       expect(await scoringColumnsFor(succeedingId as string)).toEqual({
+        resume_id: resumeId,
         match_score: 91,
         rationale: "Great overlap.",
         level_fit: "well_matched",
@@ -2208,17 +2236,10 @@ describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
         gaps: [],
       });
     });
-    // ...and the failing one's own columns simply stay null, same as the
+    // ...and the failing one simply has no score row, same as the
     // single-application rejection case above -- not left in some
     // different, partially-written state by virtue of a sibling existing.
-    expect(await scoringColumnsFor(failingId as string)).toEqual({
-      match_score: null,
-      rationale: null,
-      level_fit: null,
-      level_fit_note: null,
-      strengths: null,
-      gaps: null,
-    });
+    expect(await scoringColumnsFor(failingId as string)).toBeNull();
   });
 
   it("the search response never waits on scoring: runJobSearch resolves while scoreJob's promise is still pending", async () => {
@@ -2240,7 +2261,10 @@ describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
     // If runJobSearch (or anything it awaits) ever awaited scoreJob's
     // result directly, this would hang until the test's own timeout --
     // releaseScore is deliberately never called before this await.
-    const outcome = await runJobSearch(user.id, { sources: { greenhouse }, scoreJob });
+    const outcome = await runJobSearch(user.id, {
+      sources: { greenhouse },
+      scoring: { scoreJob, resumeId: await linkedResumeFor(user.id) },
+    });
 
     expect(outcome.newApplicationIds).toHaveLength(1);
     expect(releaseScore).toBeDefined();
@@ -2278,9 +2302,10 @@ describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
       });
 
     const dispatched: Array<Promise<void>> = [];
+    const resumeId = await linkedResumeFor(user.id);
     const outcome = await runJobSearch(user.id, {
       sources: { greenhouse },
-      scoreJob,
+      scoring: { scoreJob, resumeId },
       onScoringDispatched: (task) => dispatched.push(task),
     });
 
@@ -2296,14 +2321,7 @@ describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
     // written yet.
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(settled).toBe(false);
-    expect(await scoringColumnsFor(applicationId)).toEqual({
-      match_score: null,
-      rationale: null,
-      level_fit: null,
-      level_fit_note: null,
-      strengths: null,
-      gaps: null,
-    });
+    expect(await scoringColumnsFor(applicationId)).toBeNull();
 
     releaseScore?.();
 
@@ -2317,6 +2335,7 @@ describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
       expect(settled).toBe(true);
     });
     expect(await scoringColumnsFor(applicationId)).toEqual({
+      resume_id: resumeId,
       match_score: 61,
       rationale: "Reasonable overlap.",
       level_fit: "well_matched",

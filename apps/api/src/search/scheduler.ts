@@ -8,10 +8,10 @@ import {
   createBoundedScoreJob,
   createScoringConcurrencyLimiter,
 } from "../matching/scoreBatch.js";
-import { type ScoreJobFn, createScoreJob, disabledScoreJob } from "../matching/scoring.js";
+import { createScoreJob } from "../matching/scoring.js";
 import { drainWithTimeout } from "../shutdown-drain.js";
 import type { JobSource } from "../sources/types.js";
-import { SearchRunUserGoneError, runJobSearch } from "./run.js";
+import { type JobSearchDeps, SearchRunUserGoneError, runJobSearch } from "./run.js";
 
 /**
  * Live search scheduling (ticket 395fabc, epic c8d2314): the per-user "is
@@ -75,9 +75,9 @@ export interface SearchSchedulerDeps {
    * Match-scoring wiring (ticket ef3d963, epic 9e55f38's scope-gap
    * comment). `null` (the default everywhere except production -- see
    * src/app.ts's BuildAppOptions) means scoring stays off: run() below
-   * never fetches a resume and passes runJobSearch the untouched
-   * disabledScoreJob default, the same "feature present but nothing
-   * configured yet" contract searchSources={} and resumeAnalyzer's
+   * never fetches a resume and leaves runJobSearch's JobSearchDeps.scoring
+   * unset, so nothing is scored at all -- the same "feature present but
+   * nothing configured yet" contract searchSources={} and resumeAnalyzer's
    * disabledResumeAnalyzer default already use. src/server.ts is the one
    * place that passes the real, ANTHROPIC_API_KEY-backed client -- the
    * SAME client instance createClaudeResumeAnalyzer is built from there,
@@ -117,9 +117,10 @@ function describeResumeFetchError(err: unknown): Record<string, unknown> {
 }
 
 /**
- * Builds this search run's ScoreJobFn (ticket ef3d963): `disabledScoreJob`
- * when scoring isn't configured or this user has no linked resume to score
- * against, otherwise the REAL Claude-backed scorer (dc340aa's
+ * Builds this search run's JobSearchDeps.scoring (ticket ef3d963, reshaped
+ * by 2b94cb8): `undefined` when scoring isn't configured or this user has
+ * no linked resume to score against -- so no scorer runs and no score row
+ * is written -- otherwise the REAL Claude-backed scorer (dc340aa's
  * createScoreJob, bound to THIS user's current resume bytes -- fetched
  * fresh here, never cached across runs, since a user can replace their
  * resume between searches) wrapped in ef3d963's bounded-concurrency batch
@@ -135,7 +136,7 @@ function describeResumeFetchError(err: unknown): Record<string, unknown> {
  * however many runs happened to overlap.
  *
  * THAT ORDERING IS THE WHOLE POINT OF THIS TICKET, NOT AN IMPLEMENTATION
- * DETAIL: there is no code path here, or anywhere else JobSearchDeps.scoreJob
+ * DETAIL: there is no code path here, or anywhere else JobSearchDeps.scoring
  * is set, that plugs createScoreJob's REAL network-calling function straight
  * into a search run without first passing it through createBoundedScoreJob
  * -- see src/matching/scoreBatch.ts's own header comment and
@@ -154,8 +155,8 @@ async function buildScoreJob(
   userId: string,
   anthropicClient: AnthropicMessagesClient | null,
   limiter: ScoringConcurrencyLimiter,
-): Promise<ScoreJobFn> {
-  if (anthropicClient === null) return disabledScoreJob;
+): Promise<JobSearchDeps["scoring"]> {
+  if (anthropicClient === null) return undefined;
 
   let resume: { resumeId: string; fileBytes: Buffer } | null;
   try {
@@ -165,11 +166,26 @@ async function buildScoreJob(
       { userId, ...describeResumeFetchError(err) },
       "failed to fetch resume bytes for match-scoring; scoring is disabled for this search run only",
     );
-    return disabledScoreJob;
+    return undefined;
   }
-  if (resume === null) return disabledScoreJob;
+  if (resume === null) return undefined;
 
-  return createBoundedScoreJob(createScoreJob(anthropicClient, resume.fileBytes), limiter);
+  // Ticket 2b94cb8: the resume id travels WITH the scorer, because that is
+  // what the resulting score is now keyed by -- see JobSearchDeps.scoring.
+  // `undefined` above, rather than disabledScoreJob, is how "no scoring
+  // this run" is expressed now: there is no resume to attribute a score
+  // to, so there is nothing for a stub scorer to do either.
+  //
+  // STILL findLatestResumeFileForUser, NOT the user's CHECKED resumes
+  // (resumes.selected_for_scoring): the fan-out over the checked set is
+  // epic 2876bb5 child D. Consequence worth knowing until that lands --
+  // the resume this run scores against may not be one the user has
+  // checked, and the dashboard only shows scores for CHECKED resumes
+  // (epic decision 3), so such a score is stored and not displayed.
+  return {
+    scoreJob: createBoundedScoreJob(createScoreJob(anthropicClient, resume.fileBytes), limiter),
+    resumeId: resume.resumeId,
+  };
 }
 
 /** Loggable facts about a failure -- class name and HTTP status only, same
@@ -332,11 +348,11 @@ export function createSearchScheduler(
   async function run(userId: string, triggeredBy: SearchRunTrigger): Promise<void> {
     const startedAt = Date.now();
     try {
-      const scoreJob = await buildScoreJob(app, userId, deps.anthropicClient, scoringLimiter);
+      const scoring = await buildScoreJob(app, userId, deps.anthropicClient, scoringLimiter);
       const outcome = await runJobSearch(userId, {
         sources: deps.sources,
         triggeredBy,
-        scoreJob,
+        scoring,
         // Ticket ecb327a: registers each dispatched scoring call's promise
         // in scoringInFlight (this scheduler's own scope, not run()'s --
         // see that Set's own comment) so the onClose hook above can drain

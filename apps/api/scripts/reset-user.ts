@@ -43,6 +43,17 @@
 //   voluntary_disclosures.user_id   -> users CASCADE (..._create-voluntary-disclosures.ts)
 //   applybot_jobs.user_id           -> users CASCADE (..._create-applybot-jobs.ts)
 //   applybot_jobs.application_id    -> applications CASCADE (same migration)
+//   application_resume_scores.application_id -> applications CASCADE
+//                                       (..._create-application-resume-scores.ts)
+//   application_resume_scores.resume_id      -> resumes CASCADE (same migration)
+//
+// application_resume_scores (ticket 2b94cb8) is the one table here that
+// reaches the user through TWO parents and has no user_id of its own: a
+// match score belongs to an (application, resume) pair, both of which are
+// the user's. Deleting the user cascades into applications and resumes, and
+// each of those cascades into this table -- so a score row is removed by
+// either path, and both FKs have to be declared below or
+// assertExpectedForeignKeys refuses to run at all.
 //
 // (magic_link_tokens also cascaded but was dropped by
 // 1796316189146_drop-magic-link-tokens.ts.) Anonymous resume uploads that
@@ -132,6 +143,8 @@ export function parseResetUserArgs(argv: readonly string[]): ResetUserArgs {
 export interface UserDataCounts {
   applications: number;
   statusEvents: number;
+  /** Per-resume match scores (ticket 2b94cb8) -- reached via applications, like statusEvents. */
+  applicationResumeScores: number;
   resumes: number;
   searchPreferences: number;
   searchRuns: number;
@@ -156,6 +169,8 @@ export interface ResetUserResult {
  */
 export const EXPECTED_CASCADE_FOREIGN_KEYS: readonly string[] = [
   "application_preferences.user_id -> users",
+  "application_resume_scores.application_id -> applications",
+  "application_resume_scores.resume_id -> resumes",
   "applybot_jobs.application_id -> applications",
   "applybot_jobs.user_id -> users",
   "applications.user_id -> users",
@@ -172,6 +187,7 @@ const USER_DATA_TABLES = [
   "users",
   "applications",
   "status_events",
+  "application_resume_scores",
   "resumes",
   "search_preferences",
   "search_runs",
@@ -255,12 +271,39 @@ async function lockUserData(client: PoolClient, userId: string): Promise<void> {
   ]) {
     await client.query(`SELECT 1 FROM ${table} WHERE user_id = $1 FOR UPDATE`, [userId]);
   }
+
+  // application_resume_scores (ticket 2b94cb8) has no user_id of its own --
+  // same situation as status_events above, so it is locked through its
+  // applications parent the same way. One row lock covers it even though
+  // this table has TWO parents: every score row the delete will remove has
+  // an application_id belonging to this user, because a score's resume and
+  // its application always share an owner (see
+  // listResumeScoresForApplications's own `r.user_id = a.user_id`).
+  //
+  // LOCKED LAST, AFTER BOTH ITS PARENTS, and that ordering is deliberate:
+  // an app-side INSERT into this table (saveJobScore) makes Postgres take
+  // FOR KEY SHARE on the referenced applications row AND the referenced
+  // resumes row. With both parents already locked FOR UPDATE above, such an
+  // insert blocks on a parent while holding nothing this transaction still
+  // needs. Locking the child BEFORE `resumes` would instead leave a window
+  // where that insert could hold the resumes row's KEY SHARE and wait on
+  // the applications row, while this transaction waits on the resumes row
+  // -- a lock-order inversion, i.e. a deadlock, of exactly the shape ticket
+  // 63b9edb's review found in setSelectedResumesForScoring.
+  await client.query(
+    `SELECT 1 FROM application_resume_scores ars
+       JOIN applications a ON a.id = ars.application_id
+       WHERE a.user_id = $1
+       FOR UPDATE OF ars`,
+    [userId],
+  );
 }
 
 async function countUserData(client: PoolClient, userId: string): Promise<UserDataCounts> {
   const result = await client.query<{
     applications: number;
     status_events: number;
+    application_resume_scores: number;
     resumes: number;
     search_preferences: number;
     search_runs: number;
@@ -275,6 +318,9 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
        (SELECT count(*) FROM status_events se
           JOIN applications a ON a.id = se.application_id
           WHERE a.user_id = $1)::int AS status_events,
+       (SELECT count(*) FROM application_resume_scores ars
+          JOIN applications a ON a.id = ars.application_id
+          WHERE a.user_id = $1)::int AS application_resume_scores,
        (SELECT count(*) FROM resumes WHERE user_id = $1)::int AS resumes,
        (SELECT count(*) FROM search_preferences WHERE user_id = $1)::int AS search_preferences,
        (SELECT count(*) FROM search_runs WHERE user_id = $1)::int AS search_runs,
@@ -289,6 +335,7 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
   return {
     applications: row.applications,
     statusEvents: row.status_events,
+    applicationResumeScores: row.application_resume_scores,
     resumes: row.resumes,
     searchPreferences: row.search_preferences,
     searchRuns: row.search_runs,
@@ -412,6 +459,7 @@ export function formatResult(result: ResetUserResult): string {
     ["users", 1],
     ["applications", counts.applications],
     ["status_events", counts.statusEvents],
+    ["application_resume_scores", counts.applicationResumeScores],
     ["resumes", counts.resumes],
     ["search_preferences", counts.searchPreferences],
     ["search_runs", counts.searchRuns],
