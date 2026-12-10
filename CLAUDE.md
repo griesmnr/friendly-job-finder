@@ -163,6 +163,37 @@ Test failures, review rejections and abandoned work are reported plainly, with t
 
 **Always prefix commands with `rtk`**. If RTK has a dedicated filter, it uses it. If not, it passes through unchanged. This means RTK is always safe to use.
 
+### Exception: never use `rtk git log -p` to search history for content
+
+`rtk git log -p` **discards diff bodies.** Measured on this repo, 2026-12-10:
+`rtk git log -p --all` emitted **1,798 bytes** where raw `git log -p --all`
+emitted **12,999,040**. So any `rtk git log -p ... | grep` that finds nothing
+has proven nothing, and the absence of output reads exactly like a clean
+result.
+
+This produced a real false negative: a branch had a third party's live API
+key and a recruiter's personal id committed in a fixture, the PM verified
+removal with `rtk git log -p --all | grep`, got zero, and reported to Nicole
+that the values were gone. They were still in the branch. The adversarial
+review caught it by using raw git.
+
+**For any question of the form "does this value exist anywhere in history",
+use raw git, not `rtk`:**
+
+    git cat-file --batch-all-objects --batch | grep -F -f needles.txt
+    git log -p --all | grep -F -f needles.txt
+
+The first is stronger: it walks every object in the object database whether
+reachable from a ref or not, so it also catches dangling blobs an amended
+commit left behind. Pair it with `grep -rn` over the working tree, since a
+value can be absent from history and present in the current source — which
+is exactly how the same secret came back a second time, re-committed into
+the test file written to prove it had been removed.
+
+Lint, test and build filters are unaffected; this is specifically about
+using a token-reducing filter as a search tool. A filter whose job is to
+drop output is the wrong instrument for proving an absence.
+
 **Important**: Even in command chains with `&&`, use `rtk`:
 ```bash
 # ❌ Wrong
