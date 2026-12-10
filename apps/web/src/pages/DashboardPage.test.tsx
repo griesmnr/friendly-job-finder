@@ -1951,8 +1951,13 @@ describe("DashboardPage", () => {
         expect(screen.getAllByTestId("application-row")).toHaveLength(1);
       });
 
-      expect(screen.getByTestId("resume-score-bar-number").textContent).toBe("Scoring...");
-      expect(screen.getByTestId("resume-score-bar-number").textContent).not.toContain("0");
+      // A pending bar has no track/number pair at all (opus review,
+      // Blocker 1 fix) -- it renders one spanning cell with the literal
+      // pending wording instead, so there's no magnitude column for "0"
+      // to ever leak into.
+      expect(screen.queryByTestId("resume-score-bar-number")).not.toBeInTheDocument();
+      expect(screen.getByTestId("resume-score-bar-pending").textContent).toBe("Scoring...");
+      expect(screen.getByTestId("resume-score-bar-pending").textContent).not.toContain("0");
       // Not the winner -- there is no real score to win with.
       expect(screen.getByTestId("resume-score-bar-row")).toHaveAttribute("data-best", "false");
     });
@@ -1974,6 +1979,10 @@ describe("DashboardPage", () => {
 
       expect(screen.getByTestId("resume-score-bar-number").textContent).toBe("0%");
       expect(screen.getByTestId("resume-score-bar-row")).toHaveAttribute("data-best", "true");
+      // The winning fill is gold, not merely marked `data-best` (opus
+      // review, M9: a build that painted EVERY bar gold passed every
+      // test here before this line existed).
+      expect(screen.getByTestId("resume-score-bar-fill")).toHaveClass("bg-[#caa569]");
     });
 
     it("renders no bars at all for an application with no checked resumes", async () => {
@@ -2029,6 +2038,52 @@ describe("DashboardPage", () => {
       const [winnerRow, loserRow] = rows;
       expect(winnerRow).toHaveAttribute("data-best", "true");
       expect(loserRow).toHaveAttribute("data-best", "false");
+
+      // The actual visual payload of decision 12 -- NOT just the
+      // test-only `data-best` marker (opus review, M9): the winning fill
+      // is the app's gold, every other fill is the single muted hue, and
+      // nothing paints every bar the same color.
+      const fills = screen.getAllByTestId("resume-score-bar-fill");
+      expect(fills[0]).toHaveClass("bg-[#caa569]");
+      expect(fills[0]).not.toHaveClass("bg-[#5d574f]");
+      expect(fills[1]).toHaveClass("bg-[#5d574f]");
+      expect(fills[1]).not.toHaveClass("bg-[#caa569]");
+    });
+
+    it("picks the FIRST resume as the winner on a tied score, matching apps/api's bestScore() tie-break -- not merely whichever `find` happens to land on last (epic decision 12)", async () => {
+      // Without a fixture where two checked resumes are genuinely tied at
+      // the top, ResumeScoreBars' own "first match wins" comment (see its
+      // winnerId derivation) is unguarded: Array.prototype.find already
+      // returns the first match, so this only fails if that call is ever
+      // changed to something order-insensitive (opus review, M6).
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Tied Co",
+            role: "A",
+            resumeScores: [
+              makeResumeScore({ resumeId: "newest", resumeName: "Newest Resume", matchScore: 80 }),
+              makeResumeScore({ resumeId: "oldest", resumeName: "Oldest Resume", matchScore: 80 }),
+            ],
+            bestMatchScore: 80,
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+
+      const rows = screen.getAllByTestId("resume-score-bar-row");
+      expect(rows).toHaveLength(2);
+      const [newestRow, oldestRow] = rows;
+      expect(newestRow).toHaveAttribute("data-best", "true");
+      expect(oldestRow).toHaveAttribute("data-best", "false");
     });
 
     it("keeps the rationale for every checked resume hidden until the disclosure is opened, then shows all of them, then hides them again", async () => {
@@ -2109,7 +2164,15 @@ describe("DashboardPage", () => {
       expect(screen.queryByTestId("resume-score-rationale")).not.toBeInTheDocument();
     });
 
-    it("truncates a resume name's visible text (ch-based width) while the title attribute AND a tap both still carry the full name -- epic decision 11 plus the PM's touch caveat", async () => {
+    it("carries the full resume name via the title attribute AND a tap, with the tap tooltip properly wired to aria-controls -- epic decision 11 plus the PM's touch caveat", async () => {
+      // NOTE on scope: this is jsdom, which does not lay out or clip text
+      // -- it cannot verify that the name's VISIBLE text actually
+      // truncates via CSS at a given width. That part (confirmed correct
+      // against the real compiled Tailwind in Chromium by the opus
+      // review, at both 375px and 1280px) is NOT re-asserted here; this
+      // test covers only what jsdom actually can: the two full-name
+      // affordances (hover's title, tap's revealed tooltip) and the
+      // aria-controls wiring between them.
       const longName = "Senior Full-stack Platform Engineering Resume";
       const body: ListApplicationsResponse = {
         applications: [
@@ -2137,22 +2200,71 @@ describe("DashboardPage", () => {
       // Hover: the native title attribute always carries the full name,
       // regardless of how the visible text truncates via CSS.
       expect(label).toHaveAttribute("title", longName);
-      expect(screen.queryByTestId("resume-name-full")).not.toBeInTheDocument();
+      // The tooltip element exists in the DOM from the start (so
+      // aria-controls below always references something real) but is
+      // not VISIBLE until tapped -- `hidden`, not conditionally mounted.
+      expect(screen.getByTestId("resume-name-full")).not.toBeVisible();
+      expect(label).toHaveAttribute("aria-controls", screen.getByTestId("resume-name-full").id);
+      expect(label).toHaveAttribute("aria-expanded", "false");
 
       // Tap (fireEvent.click fires for a touch tap just as for a mouse
       // click): reveals the full name even though hover doesn't exist on
       // a phone.
       fireEvent.click(label);
       await waitFor(() => {
-        expect(screen.getByTestId("resume-name-full")).toBeInTheDocument();
+        expect(screen.getByTestId("resume-name-full")).toBeVisible();
       });
       expect(screen.getByTestId("resume-name-full").textContent).toBe(longName);
+      expect(label).toHaveAttribute("aria-expanded", "true");
 
       // Tapping again hides it.
       fireEvent.click(label);
       await waitFor(() => {
-        expect(screen.queryByTestId("resume-name-full")).not.toBeInTheDocument();
+        expect(screen.getByTestId("resume-name-full")).not.toBeVisible();
       });
+    });
+
+    it("keeps only ONE resume's tap-tooltip open at a time -- opening a second row's closes whichever was already open", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Two Resumes Co",
+            role: "A",
+            resumeScores: [
+              makeResumeScore({ resumeId: "r1", resumeName: "Senior Frontend", matchScore: 91 }),
+              makeResumeScore({ resumeId: "r2", resumeName: "Eng Manager", matchScore: 64 }),
+            ],
+            bestMatchScore: 91,
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+
+      const [firstLabel, secondLabel] = screen.getAllByTestId("resume-name-label");
+      const [firstTooltip, secondTooltip] = screen.getAllByTestId("resume-name-full");
+
+      fireEvent.click(firstLabel);
+      await waitFor(() => {
+        expect(firstTooltip).toBeVisible();
+      });
+      expect(secondTooltip).not.toBeVisible();
+
+      // Opening the SECOND row's tooltip closes the first -- never both
+      // open together (opus review, Required 3: measured two overlapping
+      // 26px-tall absolute popovers when this was per-row state).
+      fireEvent.click(secondLabel);
+      await waitFor(() => {
+        expect(secondTooltip).toBeVisible();
+      });
+      expect(firstTooltip).not.toBeVisible();
     });
   });
 

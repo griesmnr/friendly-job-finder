@@ -331,6 +331,53 @@ describe("GET /applications", () => {
     expect(unscoredEntry?.gaps).toBeNull();
   });
 
+  it("does NOT carry the six flat match-scoring fields anywhere on the top-level application (ticket 5326e01 shim removal)", async () => {
+    // The entire premise of removing the shim was that dropping it would
+    // NOT be a compile error in apps/web (shared's ApplicationResponse
+    // type changed along with it) -- TypeScript can't catch a missing
+    // reader here, so the absence itself needs a runtime assertion, not
+    // just the type change (opus review, "worth taking"). `as unknown`
+    // deliberately widens past this test file's own narrower response
+    // types elsewhere so `toHaveProperty`/`not.toHaveProperty` can check
+    // the REAL wire object, not a shape TypeScript already narrowed away.
+    const app = buildApp({ logger: false });
+    const user = await createUser("shim-removed@example.com");
+    const token = await signInAs(user.id);
+    const resumeId = await checkResumeForScoring(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Shim Co",
+      role: "Engineer",
+    });
+    await saveJobScore(application.id, resumeId, {
+      matchScore: 87,
+      rationale: "r",
+      levelFit: "well_matched",
+      levelFitNote: "",
+      strengths: [],
+      gaps: [],
+    });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as { applications: unknown[] };
+    const returned = body.applications[0] as Record<string, unknown>;
+
+    expect(returned).toHaveProperty("bestMatchScore");
+    expect(returned).toHaveProperty("resumeScores");
+    expect(returned).not.toHaveProperty("matchScore");
+    expect(returned).not.toHaveProperty("rationale");
+    expect(returned).not.toHaveProperty("levelFit");
+    expect(returned).not.toHaveProperty("levelFitNote");
+    expect(returned).not.toHaveProperty("strengths");
+    expect(returned).not.toHaveProperty("gaps");
+  });
+
   it("returns one resumeScores entry per CHECKED resume -- scored and not-yet-scored -- plus bestMatchScore (ticket 2b94cb8)", async () => {
     // The payload child F (the Bars card) renders without a second round
     // trip: the checked set, each resume's display name, and each score.
