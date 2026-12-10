@@ -597,6 +597,35 @@ export default function PreferencesPage() {
     setAddResumeSaving(false);
 
     if (!result.ok) {
+      if (result.status === 401) {
+        // The session is gone, so there is nothing to retry on this page.
+        // Same handling as handleSave's own 401 below and as the GET
+        // /preferences load above -- replace, not push, for the same
+        // reason they give.
+        setLoadState("redirecting");
+        navigate("/", { replace: true });
+        return;
+      }
+      if (result.status === 413) {
+        // A 413 can NEVER succeed on a retry of the same file, so it must
+        // not fall through to the generic "Mind trying again?" below
+        // (fable review on ticket 0c56e1f): readBadRequestMessage in
+        // lib/api.ts parses a message out of a 400 body only, so a 12MB
+        // PDF used to tell the user to try the identical file again. Copy
+        // and limit deliberately match SplashPage.tsx's own over-size
+        // message for the pre-auth upload, so the two upload paths say the
+        // same thing; apps/api enforces it as MAX_RESUME_SIZE_BYTES
+        // (resumes/config.ts), per FILE.
+        //
+        // Deliberately NOT also pre-checking addResumeFile.size before
+        // uploading, which is what SplashPage does on its own path: that
+        // would save a doomed round trip but produce the same outcome and
+        // the same message, and this fix is scoped to the misleading one.
+        setAddResumeError(
+          `${addResumeFile.name} is over 10MB — try a smaller file, or a plain-text export of it.`,
+        );
+        return;
+      }
       // Same F3 fix as saveRenameResume above: surface the server's own
       // 400 message when there is one, instead of always inviting a
       // retry of input the server already rejected.

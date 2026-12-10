@@ -294,17 +294,54 @@ export function registerResumeRoutes(app: FastifyInstance): void {
    *
    * SAME multipart machinery as POST /onboarding/resume above, deliberately
    * reused rather than re-invented: @fastify/multipart as registered in
-   * app.ts (`limits: { fileSize: MAX_RESUME_SIZE_BYTES, files: 1 }`), the
-   * per-route `bodyLimit` that stops Fastify's 1MB default from rejecting
-   * an ordinary resume before multipart parsing sees it, request.parts()
-   * rather than request.file() (see that route's doc comment for the
-   * measured TCP-chunk race that makes request.file() read `name` back as
-   * null), and validateResumeName from ./name.js. The 10MB limit here is
-   * MAX_RESUME_SIZE_BYTES itself rather than the sibling route's inlined
-   * `10 * 1024 * 1024` literal -- same number today (that literal is
-   * ticket 81686fc's to unify), so the two routes reject an oversize file
-   * identically: whichever of bodyLimit (whole request) or the plugin's
-   * fileSize (one part) trips first answers 413.
+   * app.ts (`limits: { fileSize: MAX_RESUME_SIZE_BYTES, files: 1 }`),
+   * request.parts() rather than request.file() (see that route's doc
+   * comment for the measured TCP-chunk race that makes request.file() read
+   * `name` back as null), and validateResumeName from ./name.js.
+   *
+   * WHAT ACTUALLY BOUNDS THIS REQUEST, measured rather than assumed (an
+   * earlier version of this comment claimed the 10MB cap was "whichever of
+   * bodyLimit (whole request) or the plugin's fileSize (one part) trips
+   * first", which is wrong -- fable review on ticket 0c56e1f caught it and
+   * demonstrated the hole, and the numbers below are from re-measuring it
+   * here):
+   *
+   *  - fileSize (10MB, MAX_RESUME_SIZE_BYTES, app.ts): per FILE. An 11MB
+   *    file answers 413 FST_REQ_FILE_TOO_LARGE and stores nothing. This is
+   *    the one limit that does what the ticket asked for, and the only
+   *    part of the old claim that was true.
+   *  - files: 1 (app.ts): a second file part answers 413 FST_FILES_LIMIT.
+   *  - parts: 1000 (@fastify/multipart's own default, not set by this app):
+   *    1,100 parts answers 413 FST_PARTS_LIMIT.
+   *  - fieldSize: busboy's 1MB default (also not set by this app) -- and it
+   *    does NOT reject. busboy TRUNCATES an over-long field value and
+   *    @fastify/multipart passes the truncation through on the part
+   *    (`valueTruncated`) without erroring for a non-JSON field, so a
+   *    1,200,000-byte field answers 200. Harmless for `name` specifically,
+   *    which validateResumeName caps at 200 characters either way.
+   *  - `bodyLimit` is a NO-OP on the multipart path. Fastify only enforces
+   *    it in rawBody() for string/buffer content-type parsers
+   *    (fastify/lib/content-type-parser.js); @fastify/multipart's parser is
+   *    a pass-through, so nothing ever compares the whole body against it.
+   *    Measured: a 15,001,243-byte body -- fifteen 1,000,000-byte junk
+   *    fields plus a tiny file -- answers 200. It is kept here anyway,
+   *    matching the sibling route, because it is NOT dead for a
+   *    non-multipart POST to this URL (Fastify's JSON parser does go
+   *    through rawBody); it simply bounds nothing on the path that reaches
+   *    the upload logic below.
+   *
+   * So the TOTAL body size of a multipart upload is effectively unbounded
+   * here (~1000 parts x ~1MB of field value each), and no comment should
+   * claim otherwise. Deliberately NOT fixed on this ticket: the identical
+   * hole exists on POST /onboarding/resume above, where it matters more
+   * because that route is UNAUTHENTICATED, and ticket 87295d9 owns
+   * hardening it for both. That route's own doc comment, app.ts's
+   * registration comment and config.ts's MAX_RESUME_SIZE_BYTES comment all
+   * still carry the same wrong bodyLimit claim this one did -- left to
+   * 87295d9 rather than half-corrected from here. (The 10MB number itself
+   * is MAX_RESUME_SIZE_BYTES on this route rather than the sibling's
+   * inlined `10 * 1024 * 1024` literal; unifying that literal is ticket
+   * 81686fc's.)
    *
    * OWNERSHIP comes from the session and ONLY from the session:
    * `request.authUser.id`, set by requireSession, is handed to
