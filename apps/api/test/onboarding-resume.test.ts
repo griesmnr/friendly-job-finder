@@ -815,13 +815,16 @@ describe("findLatestResumeFileForUser", () => {
 });
 
 // --------------------------------------------------------------------------
-// The optional `name` field (ticket 63b9edb, epic 2876bb5 decision 2): an
-// EXPLICITLY-sent name is validated and can fail the request; an OMITTED
-// one falls back to deriveResumeName(fileName) instead -- see
-// src/resumes/name.ts and src/resumes/routes.ts for the split. Builds its
-// own multipart body (supporting an optional `name` FIELD part, in either
-// order relative to the file part) rather than reusing multipartResumeBody
-// above, which only ever sends one file part.
+// The optional `name` field (epic 2876bb5 decision 2, REVISED 2026-12-09):
+// an EXPLICITLY-sent name is validated and can fail the request; an
+// OMITTED one defaults to the literal "Resume 1" (src/resumes/routes.ts's
+// DEFAULT_FIRST_RESUME_NAME) -- NOT anything derived from the filename.
+// The original decision derived a default from the filename
+// (deriveResumeName); that was rejected on review (ticket 7d905d5) and
+// superseded -- see src/resumes/name.ts's doc comment for the full
+// history. Builds its own multipart body (supporting an optional `name`
+// FIELD part, in either order relative to the file part) rather than
+// reusing multipartResumeBody above, which only ever sends one file part.
 // --------------------------------------------------------------------------
 
 function multipartResumeBodyWithName(options: {
@@ -890,8 +893,8 @@ async function uploadResumeWithName(
   });
 }
 
-describe("POST /onboarding/resume -- the optional `name` field (ticket 63b9edb)", () => {
-  it("falls back to the filename-derived default when `name` is omitted entirely", async () => {
+describe("POST /onboarding/resume -- the optional `name` field (epic 2876bb5 decision 2, revised)", () => {
+  it("falls back to the literal 'Resume 1' when `name` is omitted entirely, regardless of the filename", async () => {
     const app = buildApp({ logger: false });
 
     const response = await uploadResumeWithName(app, { fileName: "Frontend_Resume_v3.pdf" });
@@ -899,7 +902,9 @@ describe("POST /onboarding/resume -- the optional `name` field (ticket 63b9edb)"
     expect(response.statusCode).toBe(200);
     const row = await pool.query<{ name: string }>("SELECT name FROM resumes");
     expect(row.rows).toHaveLength(1);
-    expect(row.rows[0].name).toBe("Frontend Resume v3");
+    // Deliberately NOT anything derived from "Frontend_Resume_v3.pdf" --
+    // proves there is no filename inference left anywhere on this path.
+    expect(row.rows[0].name).toBe("Resume 1");
   });
 
   it("uses an explicitly-sent name, trimmed, when it arrives BEFORE the file part", async () => {
