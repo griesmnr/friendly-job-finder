@@ -1,0 +1,25 @@
+<!doctype html>
+<!--
+  Design §6.3: an INVISIBLE challenge -- the response field exists in the
+  DOM whether or not a challenge is ever shown to this session, and
+  that's the whole problem: presence is reliably detectable, but whether
+  it will CHALLENGE this particular submit is not knowable in advance.
+  Unlike captcha-visible.html, nothing here has a non-zero rendered size;
+  the `g-recaptcha-response` textarea is the only trace, exactly as
+  measured on Ashby and Greenhouse
+  (docs/applybot-form-filling.md §2.1, §6.3).
+-->
+<html lang="en">
+<head><meta charset="utf-8"><title>Edge case: invisible captcha</title></head>
+<body>
+  <form id="application-form" method="POST">
+    <label for="full_name">Full Name</label>
+    <input id="full_name" type="text">
+
+    <textarea name="g-recaptcha-response" id="g-recaptcha-response-100000"
+              style="width:0;height:0;display:none" tabindex="-1" aria-hidden="true"></textarea>
+
+    <button type="submit">Submit application</button>
+  </form>
+</body>
+</html>

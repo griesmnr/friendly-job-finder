@@ -1,0 +1,32 @@
+<!doctype html>
+<!--
+  Design §6.3: a VISIBLE, rendered challenge widget -- "always pause,
+  unconditionally" (the never-list's "prove you're human" item). No real
+  captcha vendor script is loaded here (this fixture must not make a
+  third-party call, and must not depend on one to prove the point): the
+  widget container is given explicit non-zero width/height, which is
+  exactly the signal the design's detection rule reads ("rendered with
+  non-zero size") -- a test driving this fixture with a real browser can
+  assert the element's boundingBox() is non-zero without any captcha
+  vendor ever being reachable.
+
+  The response field name (`h-captcha-response`) matches the real hCaptcha
+  shape measured on Lever (docs/applybot-form-filling.md §2.1, §6.3).
+-->
+<html lang="en">
+<head><meta charset="utf-8"><title>Edge case: visible captcha</title></head>
+<body>
+  <form id="application-form" method="POST">
+    <label for="full_name">Full Name</label>
+    <input id="full_name" type="text">
+
+    <div class="h-captcha" data-sitekey="not-a-real-sitekey" style="width:304px;height:78px;display:block">
+      <div role="presentation" aria-label="I'm not a robot verification widget"
+           style="width:300px;height:74px;border:1px solid #ccc"></div>
+    </div>
+    <input type="hidden" name="h-captcha-response" value="">
+
+    <button type="submit">Submit application</button>
+  </form>
+</body>
+</html>

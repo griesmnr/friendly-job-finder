@@ -1,0 +1,20 @@
+<!doctype html>
+<!--
+  Design §6.6: a file-upload control whose `accept` excludes the stored
+  resume's type. Measured real value on Greenhouse is
+  `accept=".pdf,.doc,.docx,.txt,.rtf"` (docs/applybot-form-filling.md
+  §2.1/§6.6); this fixture narrows it further, to `.pdf` only, so a test
+  resume stored as e.g. `.docx` deterministically mismatches and the rule
+  ("check resumes.content_type and file_name's extension against `accept`
+  BEFORE uploading, pause on mismatch") has something real to fire on.
+-->
+<html lang="en">
+<head><meta charset="utf-8"><title>Edge case: narrow file accept</title></head>
+<body>
+  <form id="application-form" method="POST" enctype="multipart/form-data">
+    <label for="resume">Resume/CV*</label>
+    <input id="resume" name="resume" type="file" accept=".pdf" required aria-required="true">
+    <button type="submit">Submit application</button>
+  </form>
+</body>
+</html>
