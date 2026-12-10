@@ -15,6 +15,7 @@ import {
   createUser,
   findUserByEmail,
   linkResumeToUser,
+  setSelectedResumesForScoring,
   upsertSearchPreferences,
 } from "../src/db/queries.js";
 // Imported as a namespace too (alongside the named imports above) because
@@ -1159,6 +1160,130 @@ describe("GET /auth/google/callback -- leftover resume cookies (ticket 3d76870)"
     expect(await resumeOwner(resumeToken)).toBeNull();
     expect((await pool.query("SELECT id FROM users")).rows).toHaveLength(0);
   });
+
+  // ------------------------------------------------------------------
+  // Ticket 2d37e3f auto-checks a user's FIRST resume for scoring, and it
+  // does so inside linkPendingResumeToUser's own UPDATE -- so it is
+  // reachable ONLY where that function is called, which is the "gated"
+  // path with a cookie this attempt's gate validated. These are the two
+  // paths where it must therefore do nothing at all. Nested here, not in
+  // their own top-level block, because they need this describe's session /
+  // leftover-cookie helpers and they are testing exactly the two bugs this
+  // describe exists for.
+  // ------------------------------------------------------------------
+  describe("auto-checking the first resume for scoring (ticket 2d37e3f)", () => {
+    /** How many of this user's resumes are checked for scoring. */
+    async function checkedCount(userId: string): Promise<number> {
+      const result = await pool.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM resumes WHERE user_id = $1 AND selected_for_scoring",
+        [userId],
+      );
+      return result.rows[0].n;
+    }
+
+    /**
+     * Puts a user who already HAS a resume into the "nothing checked"
+     * state, the way someone who unchecked everything in preferences would
+     * be. Explicit, because giveExistingResume goes through the real link
+     * path, which now checks a first resume as it links it -- the whole
+     * point of these two tests is that NOTHING re-checks it behind the
+     * user's back on a path that links nothing.
+     */
+    async function uncheckEverything(userId: string): Promise<void> {
+      expect((await setSelectedResumesForScoring(userId, [])).ok).toBe(true);
+      expect(await checkedCount(userId)).toBe(0);
+    }
+
+    it("a re-grant/reconnect (ticket 8749d39) checks nothing and changes nothing", async () => {
+      // No resume cookie at all: the ordinary "Reconnect Gmail" click. The
+      // gate is bypassed, nothing is linked, and a user who has deliberately
+      // unchecked every resume must not find one checked again afterwards.
+      configureGoogle();
+      const stub = stubGoogle();
+      const app = buildApp({ logger: false });
+      const user = await createUser(STUB_EMAIL);
+      await giveExistingResume(user.id);
+      await uncheckEverything(user.id);
+      const sessionToken = await sessionFor(user.id);
+
+      const start = await app.inject({
+        method: "GET",
+        url: "/auth/google",
+        cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+      });
+      expect(start.statusCode, start.body).toBe(302);
+      const state = cookieValue(start.headers, OAUTH_STATE_COOKIE_NAME);
+      const verifier = cookieValue(start.headers, OAUTH_VERIFIER_COOKIE_NAME);
+      if (state === undefined || verifier === undefined) {
+        throw new Error(`sign-in did not set both cookies: ${setCookieHeader(start.headers)}`);
+      }
+      expect(state.endsWith(".session")).toBe(true);
+
+      const response = await completeCallback(app, {
+        state,
+        verifier,
+        cookies: {
+          [OAUTH_STATE_COOKIE_NAME]: state,
+          [OAUTH_VERIFIER_COOKIE_NAME]: verifier,
+          [SESSION_COOKIE_NAME]: sessionToken,
+        },
+        authorizationUrl: String(start.headers.location),
+      });
+
+      // The re-grant itself succeeds, as it must.
+      expect(response.statusCode, response.body).toBe(302);
+      expect(response.headers.location).toBe("http://localhost:5173/dashboard");
+      expect(await tokenRows()).toHaveLength(1);
+      expect(stub.revokeCalls).toHaveLength(0);
+      // And the user's resume selection is exactly as they left it.
+      expect(await resumeCount(user.id)).toBe(1);
+      expect(await checkedCount(user.id)).toBe(0);
+    });
+
+    it("cannot check a resume onto the WRONG account: a leftover cookie plus a misclick to a real SECOND user's Google account (ticket 3d76870)", async () => {
+      // The shipped-and-fixed bug's exact shape, with two real accounts.
+      // Signed in as A (who has a resume, so the gate is bypassed -> the
+      // attempt is "session"), a stale pending upload's cookie still in the
+      // browser, and the consent screen hands back B's address instead.
+      // Nothing may be linked, and -- the new part -- nothing may be
+      // CHECKED, for either account: not B, whose cookie this never was,
+      // and not A, whose attempt this was.
+      configureGoogle();
+      stubGoogle();
+      const app = buildApp({ logger: false });
+      const userA = await createUser("misclicking-user@example.com");
+      await giveExistingResume(userA.id);
+      await uncheckEverything(userA.id);
+      // B is the account Google's stubbed ID token resolves to.
+      const userB = await createUser(STUB_EMAIL);
+      await giveExistingResume(userB.id);
+      await uncheckEverything(userB.id);
+      const sessionToken = await sessionFor(userA.id);
+      const leftover = await uploadTestResume(app);
+
+      const attempt = await startSignedInAttemptWithLeftover(app, sessionToken, leftover);
+      expect(attempt.state.endsWith(".session")).toBe(true);
+      const response = await completeCallback(app, attempt);
+
+      expect(response.statusCode, response.body).toBe(302);
+      // The leftover upload is untouched: unlinked, and unchecked.
+      expect(await resumeOwner(leftover)).toBeNull();
+      const leftoverRow = await pool.query<{ selected_for_scoring: boolean }>(
+        "SELECT selected_for_scoring FROM resumes WHERE correlation_token_hash = $1",
+        [hashToken(leftover)],
+      );
+      expect(leftoverRow.rows[0].selected_for_scoring).toBe(false);
+      // Neither real account gained a resume OR a checked one.
+      expect(await resumeCount(userA.id)).toBe(1);
+      expect(await checkedCount(userA.id)).toBe(0);
+      expect(await resumeCount(userB.id)).toBe(1);
+      expect(await checkedCount(userB.id)).toBe(0);
+      // Still exactly the two accounts, and three resumes in total (A's,
+      // B's, and the still-anonymous leftover).
+      expect((await pool.query("SELECT id FROM users")).rows).toHaveLength(2);
+      expect((await pool.query("SELECT id FROM resumes")).rows).toHaveLength(3);
+    });
+  });
 });
 
 describe("GET /auth/google/callback", () => {
@@ -1259,6 +1384,44 @@ describe("GET /auth/google/callback", () => {
       cookies: { [SESSION_COOKIE_NAME]: sessionToken },
     });
     expect(dashboardCall.statusCode).toBe(200);
+  });
+
+  it("checks that first resume for scoring, so a brand-new user's dashboard has a match score to show (ticket 2d37e3f)", async () => {
+    // Nicole, verbatim: "The first resume will be there the first time with
+    // it checked." The whole real flow, end to end: upload on the splash
+    // page, sign in with Google, and the one resume the account now owns is
+    // CHECKED -- not merely linked. Without this,
+    // listResumeScoresForApplications (ticket 2b94cb8) returns nothing for
+    // every application and the dashboard shows no match badges at all,
+    // which is exactly the new-user flow she walks most often.
+    configureGoogle();
+    stubGoogle();
+    const app = buildApp({ logger: false });
+
+    const attempt = await startSignIn(app);
+    const response = await completeCallback(app, attempt);
+    expect(response.statusCode, response.body).toBe(302);
+
+    const user = await findUserByEmail("nicole@example.com");
+    expect(user).not.toBeNull();
+    const rows = await pool.query<{ user_id: string | null; selected_for_scoring: boolean }>(
+      "SELECT user_id, selected_for_scoring FROM resumes",
+    );
+    expect(rows.rows).toHaveLength(1);
+    expect(rows.rows[0].user_id).toBe(user?.id);
+    expect(rows.rows[0].selected_for_scoring).toBe(true);
+
+    // And it is visible as checked through the API the preferences picker
+    // reads (ticket 63b9edb's GET /resumes), not just in the table.
+    const sessionToken = sessionTokenFromHeaders(response.headers);
+    const listed = await app.inject({
+      method: "GET",
+      url: "/resumes",
+      cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+    });
+    expect(listed.statusCode).toBe(200);
+    const body = listed.json() as { resumes: { selectedForScoring: boolean }[] };
+    expect(body.resumes.map((resume) => resume.selectedForScoring)).toEqual([true]);
   });
 
   describe("landing redirect no longer depends on saved search preferences (ticket 5c0fd31)", () => {

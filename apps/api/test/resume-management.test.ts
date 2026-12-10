@@ -100,6 +100,19 @@ async function createLinkedResume(
   return resume;
 }
 
+/** Every one of this user's resumes, id -> selected_for_scoring, read
+ * straight from the table. Used by the cases that assert a rejected
+ * request changed NOTHING: comparing against a snapshot taken before the
+ * request says that for real, where a hard-coded `false` only said "still
+ * the column default". */
+async function selectionById(userId: string): Promise<Map<string, boolean>> {
+  const rows = await pool.query<{ id: string; selected_for_scoring: boolean }>(
+    "SELECT id, selected_for_scoring FROM resumes WHERE user_id = $1",
+    [userId],
+  );
+  return new Map(rows.rows.map((row) => [row.id, row.selected_for_scoring]));
+}
+
 describe("GET /resumes", () => {
   it("requires authentication: an unauthenticated request gets 401", async () => {
     const app = buildApp({ logger: false });
@@ -130,6 +143,10 @@ describe("GET /resumes", () => {
     const user = await createUser("has-resumes@example.com");
     const token = await signInAs(user.id);
 
+    // Link order matters to the expected shape below: `older` is this
+    // user's FIRST linked resume, which ticket 2d37e3f checks for scoring
+    // as it links it, and `newer` then links with one already checked and
+    // stays unchecked. Both halves are asserted.
     const older = await createLinkedResume(user.id, { name: "Older Resume" });
     const newer = await createLinkedResume(user.id, { name: "Newer Resume" });
 
@@ -149,6 +166,7 @@ describe("GET /resumes", () => {
         fileName: "resume.pdf",
         contentType: "application/pdf",
         fileSize: Buffer.from("test resume bytes").length,
+        // Not the user's first resume -- nothing auto-checks a second one.
         selectedForScoring: false,
         createdAt: newer.createdAt.toISOString(),
       },
@@ -158,7 +176,8 @@ describe("GET /resumes", () => {
         fileName: "resume.pdf",
         contentType: "application/pdf",
         fileSize: Buffer.from("test resume bytes").length,
-        selectedForScoring: false,
+        // The user's first resume, checked at link time (ticket 2d37e3f).
+        selectedForScoring: true,
         createdAt: older.createdAt.toISOString(),
       },
     ]);
@@ -514,6 +533,13 @@ describe("PUT /resumes/selected-for-scoring", () => {
     const resumes = await Promise.all(
       [1, 2, 3, 4].map((n) => createLinkedResume(user.id, { name: `R${n}` })),
     );
+    // Exactly ONE of the four is checked, whichever of these four
+    // concurrent links won the race to be "the first" (ticket 2d37e3f
+    // serialises them on the users row, so it cannot be two). Snapshotted
+    // rather than hard-coded: the assertion below is "the rejected request
+    // changed nothing", not "nothing was ever checked".
+    const before = await selectionById(user.id);
+    expect([...before.values()].filter(Boolean)).toHaveLength(1);
 
     const response = await app.inject({
       method: "PUT",
@@ -527,12 +553,8 @@ describe("PUT /resumes/selected-for-scoring", () => {
     expect(body.error).toBe("too_many_selected");
     expect(body.message).toContain("3");
 
-    // Nothing was selected -- a rejected request changes nothing.
-    const rows = await pool.query<{ selected_for_scoring: boolean }>(
-      "SELECT selected_for_scoring FROM resumes WHERE user_id = $1",
-      [user.id],
-    );
-    expect(rows.rows.every((row) => row.selected_for_scoring === false)).toBe(true);
+    // A rejected request changes nothing.
+    expect(await selectionById(user.id)).toEqual(before);
   });
 
   it("de-duplicates: the SAME id repeated 4 times is one distinct resume, not four, and is not rejected by the cap", async () => {
@@ -599,6 +621,11 @@ describe("PUT /resumes/selected-for-scoring", () => {
     const userB = await createUser("select-attacker@example.com");
     const tokenB = await signInAs(userB.id);
     const resumeA = await createLinkedResume(userA.id, { name: "A's Resume" });
+    // A's own first resume, so ticket 2d37e3f checked it at link time. What
+    // matters here is that B's request cannot CHANGE it, in either
+    // direction, so the before-state is snapshotted rather than assumed.
+    const before = await selectionById(userA.id);
+    expect(before.get(resumeA.id)).toBe(true);
 
     const response = await app.inject({
       method: "PUT",
@@ -612,11 +639,7 @@ describe("PUT /resumes/selected-for-scoring", () => {
     expect(response.statusCode).toBe(404);
     expect((response.json() as { error: string }).error).toBe("resume_not_found");
 
-    const row = await pool.query<{ selected_for_scoring: boolean }>(
-      "SELECT selected_for_scoring FROM resumes WHERE id = $1",
-      [resumeA.id],
-    );
-    expect(row.rows[0].selected_for_scoring).toBe(false);
+    expect(await selectionById(userA.id)).toEqual(before);
   });
 
   it("mixing one OWNED id with one id belonging to another user rejects the whole request -- neither resume's selection changes", async () => {
@@ -626,6 +649,11 @@ describe("PUT /resumes/selected-for-scoring", () => {
     const tokenB = await signInAs(userB.id);
     const resumeA = await createLinkedResume(userA.id, { name: "A's Resume" });
     const resumeB = await createLinkedResume(userB.id, { name: "B's Resume" });
+    // Each is its own owner's first resume, so each was checked at link
+    // time (ticket 2d37e3f). The point of this case is that a rejected
+    // mixed request leaves BOTH exactly as they were.
+    const beforeA = await selectionById(userA.id);
+    const beforeB = await selectionById(userB.id);
 
     const response = await app.inject({
       method: "PUT",
@@ -636,11 +664,10 @@ describe("PUT /resumes/selected-for-scoring", () => {
 
     expect(response.statusCode).toBe(404);
 
-    const rows = await pool.query<{ id: string; selected_for_scoring: boolean }>(
-      "SELECT id, selected_for_scoring FROM resumes WHERE id = ANY($1::uuid[])",
-      [[resumeA.id, resumeB.id]],
-    );
-    expect(rows.rows.every((row) => row.selected_for_scoring === false)).toBe(true);
+    expect(await selectionById(userA.id)).toEqual(beforeA);
+    expect(await selectionById(userB.id)).toEqual(beforeB);
+    expect(beforeA.get(resumeA.id)).toBe(true);
+    expect(beforeB.get(resumeB.id)).toBe(true);
   });
 
   it("404s a well-formed but entirely nonexistent resume id", async () => {
