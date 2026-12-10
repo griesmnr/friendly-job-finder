@@ -49,32 +49,6 @@ type SaveState = "idle" | "saving" | "error";
 type ResumeLoadState = "loading" | "error" | "ready";
 
 /**
- * "Add a resume" is built and tested against POST /resumes, which does
- * not exist in apps/api yet (ticket 0c56e1f -- see addResume's own doc
- * comment in lib/api.ts for the full explanation of the gap). Gated
- * behind this flag (review fix F1) rather than shipped live: shipping it
- * live would mean every click real users make 404s, and
- * handleAddResume's error copy ("Something went wrong adding this resume.
- * Mind trying again?") actively invites a retry of an action that can
- * never succeed. Flip this on in the same commit that lands 0c56e1f --
- * same `import.meta.env.VITE_*` pattern as API_BASE_URL in lib/api.ts.
- *
- * Read INSIDE the component (isAddResumeEnabled(), called on every
- * render), not hoisted into a module-level constant like API_BASE_URL
- * is: a module-level `const` only ever evaluates once, the first time
- * this file is imported, which for a test file is before any test body
- * runs -- so a per-test `vi.stubEnv("VITE_ADD_RESUME_ENABLED", "1")`
- * could never take effect on a module-level constant no matter which
- * test set it. Reading it fresh on each render keeps both the default
- * (flag unset) and the opt-in (flag stubbed, this ticket's own add-a-
- * resume tests) actually verified, rather than one of them becoming a
- * permanent dead path.
- */
-function isAddResumeEnabled(): boolean {
-  return import.meta.env.VITE_ADD_RESUME_ENABLED === "1";
-}
-
-/**
  * Mirrors apps/api/src/resumes/name.ts's MAX_RESUME_NAME_LENGTH (review
  * fix F3: client-side `maxLength` on both name inputs, so a name this
  * long gets a chance to be shortened before ever reaching the server).
@@ -135,6 +109,86 @@ export const DATA_SOURCE_LABELS: Record<DataSourceId, string> = {
   workable: "Workable",
   usajobs: "USAJOBS",
 };
+
+/**
+ * Mirrors apps/api/src/preferences/routes.ts's own MAX_ANNUAL_SALARY_USD
+ * (review fix 3 on ticket 575d166: the first version of this input
+ * validated shape -- digits only -- but not range, so a value the
+ * server would 400 on got all the way to a PUT with no client-side
+ * error, and since PUT /preferences is whole-document, that 400 blocked
+ * saving every OTHER field too). Duplicated, not imported: apps/web has
+ * no dependency on apps/api, and this ticket is scoped to apps/web only
+ * (see its own Notes on not touching apps/api/packages/shared) -- a
+ * drift here is a stale client-side error threshold, never a
+ * correctness bug, since apps/api's own check is what actually
+ * enforces this.
+ */
+const MAX_ANNUAL_SALARY_USD = 10_000_000;
+
+/**
+ * Minimum-salary input (ticket 575d166). Accepts the way people actually
+ * write a salary -- "$120,000", "120,000", "120 000" -- not just bare
+ * digits. The field used to be `type="number"`, which made the BROWSER
+ * sanitize any of those down to the empty string before this code ever
+ * saw it, and the old handler treated empty as "no minimum" (null) --
+ * silently clearing a filter the user believed they'd set, with no error
+ * shown. This strips exactly the characters someone legitimately types
+ * ($, commas, whitespace -- `\s` alone already covers both regular and
+ * non-breaking spaces, so no literal NBSP byte belongs in this pattern)
+ * and then validates what's left, so genuinely bad input is rejected
+ * VISIBLY instead of disappearing into null.
+ *
+ * Review fix 1 on this ticket: a decimal point is REJECTED OUTRIGHT, not
+ * just "no more than one". apps/api requires an integer
+ * (Number.isInteger), so there is no legitimate decimal input at all --
+ * "120.000" is someone's European thousands separator, and parsing it
+ * as a decimal point silently turns a $120,000 floor into a $120 one
+ * (no filter at all), with the only feedback being the field quietly
+ * rewriting itself on blur, gone the moment Save redirects. Treating
+ * any "." as an error instead catches that, the plain fractional-cents
+ * case ("120000.50"), and keeps the error copy below actually true.
+ */
+function parseSalaryInput(raw: string): { value: number | null; error: string | null } {
+  if (raw.trim() === "") {
+    return { value: null, error: null };
+  }
+  const stripped = raw.replace(/[$,\s]/g, "");
+  if (stripped.includes(".")) {
+    return {
+      value: null,
+      error:
+        "Enter a whole dollar amount with no decimal point, like 120000 or $120,000 -- the server only stores whole dollars.",
+    };
+  }
+  if (!/^\d+$/.test(stripped)) {
+    return {
+      value: null,
+      error: "Enter a whole dollar amount, like 120000 or $120,000 -- no letters or minus signs.",
+    };
+  }
+  const parsed = Number(stripped);
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed)) {
+    return { value: null, error: "Enter a whole dollar amount, like 120000 or $120,000." };
+  }
+  if (parsed > MAX_ANNUAL_SALARY_USD) {
+    return {
+      value: null,
+      error: `Enter an amount of ${MAX_ANNUAL_SALARY_USD.toLocaleString("en-US")} or less.`,
+    };
+  }
+  return { value: parsed, error: null };
+}
+
+/**
+ * Formats a parsed minimum-salary value for display once the field is
+ * valid (ticket 575d166's "nice to have": show what was understood, e.g.
+ * "120,000", once the field loses focus or on initial load of a
+ * previously-saved value). `null` displays as an empty field, same as the
+ * unset state.
+ */
+function formatSalaryForDisplay(value: number | null): string {
+  return value === null ? "" : value.toLocaleString("en-US");
+}
 
 /**
  * Onboarding step 3: what to search for. Pure preference capture (ticket
@@ -213,6 +267,18 @@ export default function PreferencesPage() {
   // unrelated save (e.g. editing cities) would silently clear a saved
   // minimum back to null.
   const [minAnnualSalaryUsd, setMinAnnualSalaryUsd] = useState<number | null>(null);
+  // Raw text shown in the minimum-salary input (ticket 575d166). Kept
+  // separate from minAnnualSalaryUsd above: the field is `type="text"` now
+  // (see that field's own comment for why), so it must be able to display
+  // exactly what the user typed -- including input that doesn't parse --
+  // while minAnnualSalaryUsd only ever holds the last successfully-parsed
+  // value, which is what actually gets sent to the server.
+  const [minAnnualSalaryDraft, setMinAnnualSalaryDraft] = useState("");
+  // Visible validation message for the minimum-salary input, or null when
+  // the current draft is valid (empty counts as valid -- "no minimum").
+  // Ticket 575d166: bad input (letters, a minus sign, multiple decimal
+  // points) must be rejected visibly, never silently turned into null.
+  const [minAnnualSalaryError, setMinAnnualSalaryError] = useState<string | null>(null);
 
   // Resume selection/management (ticket 7dff538). See ResumeLoadState's
   // comment above for why this is tracked separately from the rest of
@@ -314,6 +380,8 @@ export default function PreferencesPage() {
         setExpandNearbyCities(result.data.expandNearbyCities ?? false);
         setNearbyCityWarnings(result.data.nearbyCityWarnings ?? []);
         setMinAnnualSalaryUsd(result.data.minAnnualSalaryUsd ?? null);
+        setMinAnnualSalaryDraft(formatSalaryForDisplay(result.data.minAnnualSalaryUsd ?? null));
+        setMinAnnualSalaryError(null);
         setConfigured(result.data.configured);
         setLoadState("ready");
       } catch {
@@ -603,8 +671,8 @@ export default function PreferencesPage() {
 
   /**
    * Uploads a new resume via POST /resumes (ticket 7dff538's "Add a
-   * resume" -- see addResume's own doc comment in lib/api.ts for the
-   * important caveat that this route does not exist in apps/api yet).
+   * resume"; the route itself landed with ticket 0c56e1f -- this comment
+   * used to carry a caveat that it did not exist in apps/api yet).
    * Repeatable without limit on storage -- only SELECTION is capped at 3.
    *
    * The submit button is already disabled while the name is blank or no
@@ -623,6 +691,35 @@ export default function PreferencesPage() {
     setAddResumeSaving(false);
 
     if (!result.ok) {
+      if (result.status === 401) {
+        // The session is gone, so there is nothing to retry on this page.
+        // Same handling as handleSave's own 401 below and as the GET
+        // /preferences load above -- replace, not push, for the same
+        // reason they give.
+        setLoadState("redirecting");
+        navigate("/", { replace: true });
+        return;
+      }
+      if (result.status === 413) {
+        // A 413 can NEVER succeed on a retry of the same file, so it must
+        // not fall through to the generic "Mind trying again?" below
+        // (fable review on ticket 0c56e1f): readBadRequestMessage in
+        // lib/api.ts parses a message out of a 400 body only, so a 12MB
+        // PDF used to tell the user to try the identical file again. Copy
+        // and limit deliberately match SplashPage.tsx's own over-size
+        // message for the pre-auth upload, so the two upload paths say the
+        // same thing; apps/api enforces it as MAX_RESUME_SIZE_BYTES
+        // (resumes/config.ts), per FILE.
+        //
+        // Deliberately NOT also pre-checking addResumeFile.size before
+        // uploading, which is what SplashPage does on its own path: that
+        // would save a doomed round trip but produce the same outcome and
+        // the same message, and this fix is scoped to the misleading one.
+        setAddResumeError(
+          `${addResumeFile.name} is over 10MB — try a smaller file, or a plain-text export of it.`,
+        );
+        return;
+      }
       // Same F3 fix as saveRenameResume above: surface the server's own
       // 400 message when there is one, instead of always inviting a
       // retry of input the server already rejected.
@@ -644,6 +741,17 @@ export default function PreferencesPage() {
   }
 
   async function handleSave() {
+    // Review fix 2 on ticket 575d166: the save button being merely
+    // "disabled while saving" wasn't enough -- a fresh user could type
+    // an invalid salary (visible error shown), the button would stay
+    // enabled, and clicking Save would PUT the stale minAnnualSalaryUsd
+    // (often null, for a first-time setter) and redirect to /dashboard,
+    // destroying the error message with no lasting feedback. Guard here
+    // too, not just via the button's `disabled` below, in case anything
+    // else ever calls this.
+    if (minAnnualSalaryError !== null) {
+      return;
+    }
     setSaveState("saving");
     try {
       const result = await savePreferences({
@@ -830,19 +938,44 @@ export default function PreferencesPage() {
             </CardHeader>
             <CardContent>
               <input
-                type="number"
+                type="text"
                 inputMode="numeric"
-                min={0}
-                step={1}
                 data-testid="min-annual-salary-input"
-                value={minAnnualSalaryUsd ?? ""}
+                value={minAnnualSalaryDraft}
+                aria-invalid={minAnnualSalaryError !== null}
                 onChange={(event) => {
                   const raw = event.target.value;
-                  setMinAnnualSalaryUsd(raw === "" ? null : Number(raw));
+                  setMinAnnualSalaryDraft(raw);
+                  const { value, error } = parseSalaryInput(raw);
+                  setMinAnnualSalaryError(error);
+                  // Only update the value actually sent to the server when
+                  // parsing succeeds (ticket 575d166) -- a bad keystroke
+                  // shows an error below but must not discard whatever
+                  // minimum was already in effect.
+                  if (error === null) {
+                    setMinAnnualSalaryUsd(value);
+                  }
+                }}
+                onBlur={() => {
+                  // Nice-to-have from the ticket: once the field is valid,
+                  // show the parsed value formatted (e.g. "120,000") so the
+                  // user can see what was understood.
+                  if (minAnnualSalaryError === null) {
+                    setMinAnnualSalaryDraft(formatSalaryForDisplay(minAnnualSalaryUsd));
+                  }
                 }}
                 placeholder="e.g. 120000"
                 className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               />
+              {minAnnualSalaryError !== null && (
+                <p
+                  data-testid="min-annual-salary-error"
+                  role="alert"
+                  className="mt-2 text-sm text-destructive"
+                >
+                  {minAnnualSalaryError}
+                </p>
+              )}
             </CardContent>
           </Card>
 
@@ -1115,53 +1248,55 @@ export default function PreferencesPage() {
                     blocking on an empty name is fine here -- there is a
                     session and no conversion step to protect.
 
-                    Gated behind isAddResumeEnabled() (review fix F1) --
-                    see that function's own doc comment above. Off by
-                    default until POST /resumes (ticket 0c56e1f) exists.
+                    LIVE as of ticket 0c56e1f, which built the POST
+                    /resumes this calls. It shipped gated behind a
+                    VITE_ADD_RESUME_ENABLED flag (ticket 7dff538, review
+                    fix F1) purely because the route did not exist yet, so
+                    every real click would have 404'd; that flag, and the
+                    isAddResumeEnabled() wrapper that read it, are gone
+                    rather than left permanently-true as a trap.
                   */}
-                  {isAddResumeEnabled() && (
-                    <div className="mt-6 border-t border-border pt-4">
-                      <p className="mb-2 text-sm font-medium">Add a resume</p>
-                      <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-                        <input
-                          type="text"
-                          data-testid="add-resume-name-input"
-                          value={addResumeName}
-                          onChange={(event) => setAddResumeName(event.target.value)}
-                          placeholder="Name this resume"
-                          maxLength={MAX_RESUME_NAME_LENGTH}
-                          className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm sm:w-48"
-                        />
-                        <input
-                          type="file"
-                          data-testid="add-resume-file-input"
-                          accept=".pdf,.doc,.docx"
-                          ref={addResumeFileInputRef}
-                          onChange={handleAddResumeFileChange}
-                          className="text-sm"
-                        />
-                        <Button
-                          type="button"
-                          data-testid="add-resume-submit"
-                          onClick={handleAddResume}
-                          disabled={
-                            addResumeSaving || addResumeName.trim() === "" || addResumeFile === null
-                          }
-                        >
-                          {addResumeSaving ? "Adding..." : "Add resume"}
-                        </Button>
-                      </div>
-                      {addResumeError && (
-                        <p
-                          role="alert"
-                          data-testid="add-resume-error"
-                          className="mt-2 text-sm text-destructive"
-                        >
-                          {addResumeError}
-                        </p>
-                      )}
+                  <div className="mt-6 border-t border-border pt-4">
+                    <p className="mb-2 text-sm font-medium">Add a resume</p>
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                      <input
+                        type="text"
+                        data-testid="add-resume-name-input"
+                        value={addResumeName}
+                        onChange={(event) => setAddResumeName(event.target.value)}
+                        placeholder="Name this resume"
+                        maxLength={MAX_RESUME_NAME_LENGTH}
+                        className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm sm:w-48"
+                      />
+                      <input
+                        type="file"
+                        data-testid="add-resume-file-input"
+                        accept=".pdf,.doc,.docx"
+                        ref={addResumeFileInputRef}
+                        onChange={handleAddResumeFileChange}
+                        className="text-sm"
+                      />
+                      <Button
+                        type="button"
+                        data-testid="add-resume-submit"
+                        onClick={handleAddResume}
+                        disabled={
+                          addResumeSaving || addResumeName.trim() === "" || addResumeFile === null
+                        }
+                      >
+                        {addResumeSaving ? "Adding..." : "Add resume"}
+                      </Button>
                     </div>
-                  )}
+                    {addResumeError && (
+                      <p
+                        role="alert"
+                        data-testid="add-resume-error"
+                        className="mt-2 text-sm text-destructive"
+                      >
+                        {addResumeError}
+                      </p>
+                    )}
+                  </div>
                 </>
               )}
             </CardContent>
@@ -1171,7 +1306,11 @@ export default function PreferencesPage() {
             <Button
               data-testid="save-preferences-button"
               onClick={handleSave}
-              disabled={saveState === "saving"}
+              // Review fix 2 on ticket 575d166: also disabled while the
+              // minimum-salary field has a visible error -- see
+              // handleSave's own guard above for why this can't be the
+              // only gate.
+              disabled={saveState === "saving" || minAnnualSalaryError !== null}
             >
               {saveState === "saving" ? "Saving..." : "Save search preferences"}
             </Button>
