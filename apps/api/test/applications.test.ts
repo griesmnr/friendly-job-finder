@@ -522,6 +522,85 @@ describe("GET /applications", () => {
     ).toEqual([pending.id, high.id, zero.id]);
   });
 
+  it("sort=best_match still sinks pending BELOW a real zero once there are SEVERAL scores per application (epic 2876bb5 child D's fan-out)", async () => {
+    // 12f2508's null-vs-zero rule, re-proven at the shape the fan-out
+    // actually produces: three checked resumes per application, so
+    // BEST_CHECKED_MATCH_SCORE_SQL's `max()` has several rows to pick from
+    // and "pending" is a mix of present and absent rows rather than simply
+    // "no rows". Three applications, three different shapes:
+    //   allZero  -- scored by all three resumes, every score a real 0
+    //   partial  -- scored by ONE resume (5), the other two still pending,
+    //               i.e. exactly the state a shutdown mid-fan-out leaves
+    //   pending  -- no resume scored it at all
+    // Correct order is partial (5) > allZero (0) > pending (NULL). The two
+    // ways to get this wrong both fail here: dropping `NULLS LAST` floats
+    // `pending` to the top, and treating a 0 as falsy/absent would let
+    // `allZero` fall to the bottom alongside `pending`.
+    const app = buildApp({ logger: false });
+    const user = await createUser("sort-best-match-fanout@example.com");
+    const token = await signInAs(user.id);
+    const resumeIds = [await checkResumeForScoring(user.id)];
+    for (const label of ["second", "third"]) {
+      const hash = `fanout-sort-${label}-${user.id}`;
+      const extra = await createAnonymousResumeUpload({
+        correlationTokenHash: hash,
+        fileName: `${label}.pdf`,
+        contentType: "application/pdf",
+        fileBytes: Buffer.from(`${label} resume bytes`),
+        name: `Resume ${label}`,
+      });
+      await linkResumeToUser(hash, user.id);
+      resumeIds.push(extra.id);
+    }
+    expect((await setSelectedResumesForScoring(user.id, resumeIds)).ok).toBe(true);
+
+    const allZero = await createApplication({ userId: user.id, company: "Zero Co", role: "Eng" });
+    const partial = await createApplication({
+      userId: user.id,
+      company: "Partial Co",
+      role: "Eng",
+    });
+    const pending = await createApplication({
+      userId: user.id,
+      company: "Pending Co",
+      role: "Eng",
+    });
+    const fields = {
+      rationale: "r",
+      levelFit: "well_matched" as const,
+      levelFitNote: "",
+      strengths: [],
+      gaps: [],
+    };
+    for (const resumeId of resumeIds) {
+      await saveJobScore(allZero.id, resumeId, { matchScore: 0, ...fields });
+    }
+    await saveJobScore(partial.id, resumeIds[0], { matchScore: 5, ...fields });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applications?sort=best_match",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as {
+      applications: Array<{ id: string; matchScore: number | null; resumeScores: unknown[] }>;
+    };
+    expect(body.applications.map((a) => a.id)).toEqual([partial.id, allZero.id, pending.id]);
+
+    // And the per-application payload still reports one entry per CHECKED
+    // resume for all three -- including the two pending bars on `partial`
+    // and the three on `pending`, which is how a partially scored
+    // application is represented rather than hidden.
+    const byId = new Map(body.applications.map((a) => [a.id, a]));
+    expect(byId.get(allZero.id)).toMatchObject({ matchScore: 0 });
+    expect(byId.get(partial.id)).toMatchObject({ matchScore: 5 });
+    expect(byId.get(pending.id)).toMatchObject({ matchScore: null });
+    for (const application of body.applications) {
+      expect(application.resumeScores).toHaveLength(3);
+    }
+  });
+
   it("sort=best_match ignores scores for UNCHECKED resumes when ordering (epic 2876bb5 decision 3 says 'across checked resumes')", async () => {
     const app = buildApp({ logger: false });
     const user = await createUser("sort-unchecked@example.com");

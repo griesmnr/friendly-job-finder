@@ -6,8 +6,8 @@ import { closePool, getPool } from "../src/db/client.js";
 import {
   createAnonymousResumeUpload,
   createUser,
-  findLatestResumeFileForUser,
   findPendingResumeByCorrelationTokenHash,
+  findSelectedResumeFilesForUser,
   linkPendingResumeToUser,
   linkResumeToUser,
   saveResumeAnalysis,
@@ -19,7 +19,10 @@ import {
   createResumeAnalysisScheduler,
 } from "../src/resumes/analysis.js";
 import type { ResumeAnalyzer } from "../src/resumes/analysis.js";
-import { RESUME_TOKEN_COOKIE_NAME } from "../src/resumes/config.js";
+import {
+  MAX_SELECTED_RESUMES_FOR_SCORING,
+  RESUME_TOKEN_COOKIE_NAME,
+} from "../src/resumes/config.js";
 import { truncateTestTables } from "./helpers/test-db-guard.js";
 
 // --------------------------------------------------------------------------
@@ -972,45 +975,67 @@ describe("createResumeAnalysisScheduler: shutdown drain for in-flight resume ana
 });
 
 /**
- * findLatestResumeFileForUser (ticket ef3d963): the query
- * src/search/scheduler.ts's buildScoreJob uses to fetch a signed-in user's
- * resume bytes at the moment a search run starts. Deliberately NOT gated
- * on analysis state -- see this function's own doc comment in
- * src/db/queries.ts for why, in contrast with
+ * findSelectedResumeFilesForUser (epic 2876bb5 child D, ticket de908d2):
+ * the query src/search/scheduler.ts's buildScoringTargets uses to fetch the
+ * bytes of every resume a signed-in user has CHECKED for scoring, at the
+ * moment a search run starts. REPLACES findLatestResumeFileForUser (ticket
+ * ef3d963), which returned the most recently uploaded resume regardless of
+ * selection -- the mismatch this ticket exists to fix, since the dashboard
+ * only ever displays scores for checked resumes (epic decision 3).
+ * Deliberately NOT gated on analysis state -- see this function's own doc
+ * comment in src/db/queries.ts for why, in contrast with
  * findUnanalyzedLinkedResumeFile just above it.
  */
-describe("findLatestResumeFileForUser", () => {
-  it("returns null for a user with no linked resume at all", async () => {
-    const user = await createUser("no-resume@example.com");
-    expect(await findLatestResumeFileForUser(user.id)).toBeNull();
-  });
-
-  it("returns the linked resume's bytes, regardless of analysis state", async () => {
-    const hash = "resume-file-query-test-hash";
-    const bytes = Buffer.from("%PDF-1.7\nresume bytes for ef3d963\n%%EOF");
+describe("findSelectedResumeFilesForUser", () => {
+  /** Uploads a resume and links it to `userId`, returning its id. Only the
+   * FIRST resume a user links is auto-checked (ticket 2d37e3f), so every
+   * test below that wants more than one checked resume says so explicitly
+   * through setSelectedResumesForScoring. */
+  async function linkResume(userId: string, label: string, bytes: Buffer): Promise<string> {
+    const hash = `selected-resumes-${label}`;
     await createAnonymousResumeUpload({
       correlationTokenHash: hash,
-      fileName: "resume.pdf",
+      fileName: `${label}.pdf`,
       contentType: "application/pdf",
       fileBytes: bytes,
     });
+    const id = await linkPendingResumeToUser(hash, userId);
+    if (id === null) throw new Error(`failed to link resume ${label}`);
+    return id;
+  }
+
+  it("returns an empty array for a user with no linked resume at all", async () => {
+    const user = await createUser("no-resume@example.com");
+    expect(await findSelectedResumeFilesForUser(user.id)).toEqual([]);
+  });
+
+  it("returns an empty array -- not an error, and not a fallback to some other resume -- for a user whose resumes are all UNCHECKED", async () => {
+    // The state any user who unchecks everything in preferences is in. It
+    // must produce zero scoring calls, not a silent fallback to "the latest
+    // one", which is exactly what the query this replaces did.
+    const user = await createUser("all-unchecked@example.com");
+    await linkResume(user.id, "unchecked-one", Buffer.from("%PDF-1.7\none\n%%EOF"));
+    expect(await setSelectedResumesForScoring(user.id, [])).toMatchObject({ ok: true });
+
+    expect(await findSelectedResumeFilesForUser(user.id)).toEqual([]);
+  });
+
+  it("returns the checked resume's bytes, regardless of analysis state", async () => {
+    const bytes = Buffer.from("%PDF-1.7\nresume bytes for de908d2\n%%EOF");
     const user = await createUser("resume-file-query-test@example.com");
-    await linkResumeToUser(hash, user.id);
+    // Auto-checked at link time, being this user's first (ticket 2d37e3f).
+    const resumeId = await linkResume(user.id, "checked-only", bytes);
 
     // Never analyzed (suggested_titles/parsed_summary both still null) --
     // unlike findUnanalyzedLinkedResumeFile's own gate, this query's answer
     // must not depend on that at all.
-    const result = await findLatestResumeFileForUser(user.id);
-    expect(result).not.toBeNull();
-    expect(result?.fileBytes.equals(bytes)).toBe(true);
-
-    const row = await pool.query<{ id: string }>("SELECT id FROM resumes WHERE user_id = $1", [
-      user.id,
-    ]);
-    expect(result?.resumeId).toBe(row.rows[0].id);
+    const result = await findSelectedResumeFilesForUser(user.id);
+    expect(result).toHaveLength(1);
+    expect(result[0].resumeId).toBe(resumeId);
+    expect(result[0].fileBytes.equals(bytes)).toBe(true);
   });
 
-  it("never returns an anonymous (unlinked) upload", async () => {
+  it("never returns an anonymous (unlinked) upload, even though an unlinked row's selection flag is readable", async () => {
     const hash = "resume-file-query-unlinked-hash";
     await createAnonymousResumeUpload({
       correlationTokenHash: hash,
@@ -1020,36 +1045,78 @@ describe("findLatestResumeFileForUser", () => {
     });
     const user = await createUser("resume-file-query-unlinked@example.com");
     // Deliberately never linked -- `user.id` has no resume at all.
-    expect(await findLatestResumeFileForUser(user.id)).toBeNull();
+    expect(await findSelectedResumeFilesForUser(user.id)).toEqual([]);
   });
 
-  it("returns the MOST RECENT linked resume's bytes when a user has more than one", async () => {
+  it("returns ONLY the checked resumes when a user has more than one -- NOT the most recent upload (the bug this ticket fixes)", async () => {
     const user = await createUser("resume-file-query-multi@example.com");
+    const olderBytes = Buffer.from("%PDF-1.7\nolder resume bytes\n%%EOF");
+    const newerBytes = Buffer.from("%PDF-1.7\nnewer resume bytes\n%%EOF");
+    const olderId = await linkResume(user.id, "multi-older", olderBytes);
+    await linkResume(user.id, "multi-newer", newerBytes);
 
-    const olderHash = "resume-file-query-multi-older";
-    await createAnonymousResumeUpload({
-      correlationTokenHash: olderHash,
-      fileName: "older.pdf",
-      contentType: "application/pdf",
-      fileBytes: Buffer.from("older resume bytes"),
+    // The OLDER resume is the checked one, and the newer upload is not --
+    // so "most recent" and "checked" are now provably different answers.
+    expect(await setSelectedResumesForScoring(user.id, [olderId])).toMatchObject({ ok: true });
+
+    const result = await findSelectedResumeFilesForUser(user.id);
+    expect(result).toHaveLength(1);
+    expect(result[0].resumeId).toBe(olderId);
+    expect(result[0].fileBytes.equals(olderBytes)).toBe(true);
+  });
+
+  it("returns all three checked resumes, newest upload first -- the same order listResumesForUser and the dashboard use", async () => {
+    const user = await createUser("resume-file-query-three@example.com");
+    const first = await linkResume(user.id, "three-first", Buffer.from("%PDF-1.7\nfirst\n%%EOF"));
+    const second = await linkResume(
+      user.id,
+      "three-second",
+      Buffer.from("%PDF-1.7\nsecond\n%%EOF"),
+    );
+    const third = await linkResume(user.id, "three-third", Buffer.from("%PDF-1.7\nthird\n%%EOF"));
+    expect(await setSelectedResumesForScoring(user.id, [first, second, third])).toMatchObject({
+      ok: true,
     });
-    await linkResumeToUser(olderHash, user.id);
 
-    // A later-created row, same user -- created_at ordering (not insertion
-    // order alone) is what this query promises, same as
-    // findLatestResumeAnalysisForUser's identical choice.
-    const newerHash = "resume-file-query-multi-newer";
-    const newerBytes = Buffer.from("newer resume bytes");
-    await createAnonymousResumeUpload({
-      correlationTokenHash: newerHash,
-      fileName: "newer.pdf",
-      contentType: "application/pdf",
-      fileBytes: newerBytes,
-    });
-    await linkResumeToUser(newerHash, user.id);
+    const result = await findSelectedResumeFilesForUser(user.id);
+    expect(result.map((entry) => entry.resumeId)).toEqual([third, second, first]);
+  });
 
-    const result = await findLatestResumeFileForUser(user.id);
-    expect(result?.fileBytes.equals(newerBytes)).toBe(true);
+  it("CAPS the result at MAX_SELECTED_RESUMES_FOR_SCORING even if more rows are somehow checked -- the cost backstop for ticket f4cfe8d's known race", async () => {
+    // setSelectedResumesForScoring and PUT /resumes/selected-for-scoring
+    // both refuse a 4th, so this state is only reachable through the
+    // measured auto-select race documented on linkPendingResumeToUser
+    // (ticket f4cfe8d). It is forced directly here because the point of the
+    // LIMIT is that scoring's SPEND stays bounded by the cap even when the
+    // stored data is not -- a 4-checked user must not quietly buy a 4x
+    // Anthropic bill on every search run.
+    const user = await createUser("resume-file-query-overcap@example.com");
+    const ids: string[] = [];
+    for (const label of ["cap-1", "cap-2", "cap-3", "cap-4"]) {
+      ids.push(await linkResume(user.id, label, Buffer.from(`%PDF-1.7\n${label}\n%%EOF`)));
+    }
+    await pool.query("UPDATE resumes SET selected_for_scoring = true WHERE user_id = $1", [
+      user.id,
+    ]);
+    const checked = await pool.query<{ count: string }>(
+      "SELECT count(*) FROM resumes WHERE user_id = $1 AND selected_for_scoring",
+      [user.id],
+    );
+    expect(Number(checked.rows[0].count)).toBe(4);
+
+    const result = await findSelectedResumeFilesForUser(user.id);
+    expect(result).toHaveLength(MAX_SELECTED_RESUMES_FOR_SCORING);
+    // Deterministically the newest three, so two consecutive runs score the
+    // same three resumes rather than a set that reshuffles per query plan.
+    expect(result.map((entry) => entry.resumeId)).toEqual([ids[3], ids[2], ids[1]]);
+  });
+
+  it("never returns another user's checked resume", async () => {
+    const mine = await createUser("resume-file-query-mine@example.com");
+    const theirs = await createUser("resume-file-query-theirs@example.com");
+    await linkResume(theirs.id, "theirs", Buffer.from("%PDF-1.7\ntheirs\n%%EOF"));
+
+    expect(await findSelectedResumeFilesForUser(mine.id)).toEqual([]);
   });
 });
 

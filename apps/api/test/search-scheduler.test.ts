@@ -5,7 +5,9 @@ import { closePool, getPool } from "../src/db/client.js";
 import {
   createAnonymousResumeUpload,
   createUser,
+  linkPendingResumeToUser,
   linkResumeToUser,
+  setSelectedResumesForScoring,
   upsertSearchPreferences,
 } from "../src/db/queries.js";
 import * as queries from "../src/db/queries.js";
@@ -636,11 +638,12 @@ function manyPostings(dataSource: NormalizedJob["dataSource"], count: number): N
   return Array.from({ length: count }, () => posting(dataSource));
 }
 
-/** How many of this user's applications have a stored score (ticket
- * 2b94cb8: scores live in application_resume_scores, one row per
- * (application, resume) pair -- buildScoreJob binds ONE resume per run, so
- * counting distinct applications is the same number these tests always
- * asserted). */
+/** How many of this user's applications have AT LEAST ONE stored score
+ * (ticket 2b94cb8: scores live in application_resume_scores, one row per
+ * (application, resume) pair). DISTINCT, so this stays "how many
+ * applications got scored" under the fan-out (epic 2876bb5 child D), where
+ * one application can carry up to 3 rows; the fan-out's own tests count
+ * ROWS instead, through scoreRowCountFor below. */
 async function scoredCountFor(userId: string): Promise<number> {
   const rows = await pool.query<{ count: string }>(
     `SELECT count(DISTINCT ars.application_id)
@@ -748,7 +751,7 @@ describe("createSearchScheduler: production scoring wiring (ticket ef3d963)", ()
     expect(source?.data).toBe(resumeBytes.toString("base64"));
   });
 
-  it("falls back to disabledScoreJob (no Anthropic call, score stays null) when the user has no linked resume, even with a real client configured", async () => {
+  it("makes no Anthropic call at all (and writes no score row) when the user has no linked resume, even with a real client configured", async () => {
     const user = await createUser("no-resume-wired@example.com");
     await upsertSearchPreferences({
       userId: user.id,
@@ -774,7 +777,7 @@ describe("createSearchScheduler: production scoring wiring (ticket ef3d963)", ()
     expect(await scoredCountFor(user.id)).toBe(0);
   });
 
-  it("falls back to disabledScoreJob (no Anthropic call) when anthropicClient is null, even for a user with a linked resume -- the existing default every other test in this file relies on", async () => {
+  it("makes no Anthropic call when anthropicClient is null, even for a user with a checked resume -- the existing default every other test in this file relies on", async () => {
     const user = await userWithLinkedResume("null-client-wired@example.com");
     await upsertSearchPreferences({
       userId: user.id,
@@ -816,14 +819,15 @@ describe("createSearchScheduler: production scoring wiring (ticket ef3d963)", ()
       anthropicClient: fake.client,
     });
 
-    // Forces buildScoreJob's own try/catch (scheduler.ts) down its error
-    // path specifically -- distinct from "findLatestResumeFileForUser
-    // resolved with null" (already covered above): this user DOES have a
-    // linked resume, the fetch itself fails (a dropped connection, in
-    // production), which must degrade to disabled scoring, not fail or
-    // delay this search run's own postings.
+    // Forces buildScoringTargets' own try/catch (scheduler.ts) down its
+    // error path specifically -- distinct from
+    // "findSelectedResumeFilesForUser resolved with an empty list" (already
+    // covered above): this user DOES have a checked resume, the fetch
+    // itself fails (a dropped connection, in production), which must
+    // degrade to no scoring at all for this run, not fail or delay this
+    // search run's own postings.
     const spy = vi
-      .spyOn(queries, "findLatestResumeFileForUser")
+      .spyOn(queries, "findSelectedResumeFilesForUser")
       .mockRejectedValueOnce(new Error("simulated DB failure fetching resume bytes"));
 
     try {
@@ -920,6 +924,303 @@ describe("createSearchScheduler: production scoring wiring (ticket ef3d963)", ()
 });
 
 // --------------------------------------------------------------------------
+// THE FAN-OUT, THROUGH THE REAL SCHEDULER (epic 2876bb5 child D, ticket
+// de908d2). test/search-run.test.ts covers "given a list of pairs,
+// runJobSearch scores every one"; these tests cover the half that was
+// actually wrong on main -- WHICH resumes end up in that list.
+// buildScoringTargets reads the user's CHECKED resumes
+// (findSelectedResumeFilesForUser), where it used to bind whichever resume
+// was uploaded most recently regardless of selection, while the dashboard
+// only ever displays scores for checked resumes (epic decision 3): a score
+// that was computed, paid for, and never shown.
+// --------------------------------------------------------------------------
+
+/** Uploads `count` resumes for a new user and returns their ids, oldest
+ * first. ONLY THE FIRST IS CHECKED (ticket 2d37e3f auto-checks a user's
+ * first resume at link time and no more), so every test below states its own
+ * checked set explicitly through setSelectedResumesForScoring. */
+async function userWithResumes(
+  email: string,
+  bytesPerResume: readonly Buffer[],
+): Promise<{ userId: string; resumeIds: string[] }> {
+  const user = await createUser(email);
+  const resumeIds: string[] = [];
+  for (const [index, fileBytes] of bytesPerResume.entries()) {
+    const hash = `de908d2-${email}-${index}`;
+    await createAnonymousResumeUpload({
+      correlationTokenHash: hash,
+      fileName: `resume-${index}.pdf`,
+      contentType: "application/pdf",
+      fileBytes,
+    });
+    const id = await linkPendingResumeToUser(hash, user.id);
+    if (id === null) throw new Error(`failed to link resume ${index} for ${email}`);
+    resumeIds.push(id);
+  }
+  await upsertSearchPreferences({
+    userId: user.id,
+    titleInclude: ["Software Engineer"],
+    nearLocations: [],
+    remoteOk: false,
+    expandNearbyCities: false,
+    dataSources: ["greenhouse"],
+    // Spelled out, unlike this file's older call sites, only because those
+    // predate the column (migration 1796900000003) and `pnpm build` does
+    // not typecheck test/ (ticket 9ca9c30), so they are quietly missing it.
+    minAnnualSalaryUsd: null,
+  });
+  return { userId: user.id, resumeIds };
+}
+
+function resumeBytes(label: string): Buffer {
+  return Buffer.from(`%PDF-1.7\nresume ${label}\n%%EOF`);
+}
+
+/** Every score ROW this user has, keyed "applicationId:resumeId" -- the
+ * fan-out's unit of output, where scoredCountFor above counts applications. */
+async function scoreRowsFor(
+  userId: string,
+): Promise<Map<string, { match_score: number; scored_at: Date }>> {
+  const rows = await pool.query<{
+    application_id: string;
+    resume_id: string;
+    match_score: number;
+    scored_at: Date;
+  }>(
+    `SELECT ars.application_id, ars.resume_id, ars.match_score, ars.scored_at
+     FROM application_resume_scores ars
+     JOIN applications a ON a.id = ars.application_id
+     WHERE a.user_id = $1`,
+    [userId],
+  );
+  return new Map(
+    rows.rows.map((row) => [
+      `${row.application_id}:${row.resume_id}`,
+      { match_score: row.match_score, scored_at: row.scored_at },
+    ]),
+  );
+}
+
+/** The base64 resume PDF each recorded Anthropic call carried, as a Set --
+ * which resumes were actually sent, independent of call order. */
+function sentResumeData(calls: readonly Anthropic.Beta.Messages.MessageCreateParamsNonStreaming[]) {
+  return new Set(
+    calls.map((call) => {
+      const content = call.messages[0]?.content;
+      const documentBlock = Array.isArray(content)
+        ? content.find((block) => (block as { type?: string }).type === "document")
+        : undefined;
+      return (documentBlock as { source?: { data?: string } } | undefined)?.source?.data;
+    }),
+  );
+}
+
+describe("createSearchScheduler: match-scoring fan-out over the checked resumes (epic 2876bb5 child D)", () => {
+  it("3 checked resumes produce 3 score rows per new application, one Anthropic call per pair, each carrying ITS OWN resume's bytes", async () => {
+    const all = [resumeBytes("one"), resumeBytes("two"), resumeBytes("three")];
+    const { userId, resumeIds } = await userWithResumes("fanout-three@example.com", all);
+    expect(await setSelectedResumesForScoring(userId, resumeIds)).toMatchObject({ ok: true });
+
+    const greenhouse = new FakeSource("greenhouse", () =>
+      result([posting("greenhouse"), posting("greenhouse")]),
+    );
+    const fake = fakeAnthropicClient(1);
+    const instance = Fastify({ logger: false });
+    const scheduler = createSearchScheduler(instance, {
+      sources: { greenhouse },
+      anthropicClient: fake.client,
+    });
+
+    expect(scheduler.trigger(userId)).toBe(true);
+    await waitUntil(() => !scheduler.isRunning(userId));
+    // app.close() drains every dispatched pair (ticket ecb327a), so after
+    // it there is nothing still in flight to wait for.
+    await instance.close();
+
+    // 2 applications x 3 checked resumes.
+    expect(fake.calls).toHaveLength(6);
+    expect(sentResumeData(fake.calls)).toEqual(
+      new Set(all.map((bytes) => bytes.toString("base64"))),
+    );
+    const rows = await scoreRowsFor(userId);
+    expect(rows.size).toBe(6);
+    expect(await scoredCountFor(userId)).toBe(2);
+    // Every pair present, none duplicated, none crossed.
+    const applicationIds = (
+      await pool.query<{ id: string }>("SELECT id FROM applications WHERE user_id = $1", [userId])
+    ).rows.map((row) => row.id);
+    expect(applicationIds).toHaveLength(2);
+    for (const applicationId of applicationIds) {
+      for (const resumeId of resumeIds) {
+        expect(rows.has(`${applicationId}:${resumeId}`)).toBe(true);
+      }
+    }
+  }, 15_000);
+
+  it("scores the CHECKED resume, NOT the most recently uploaded one -- the correction this ticket exists for", async () => {
+    // On main, buildScoreJob bound findLatestResumeFileForUser: this user
+    // would have been scored against "newer" (their latest upload), while
+    // the dashboard, which only shows CHECKED resumes, would have displayed
+    // nothing at all. Both halves are asserted: the right bytes went out,
+    // AND the row landed under the right resume id.
+    const older = resumeBytes("older-but-checked");
+    const newer = resumeBytes("newer-but-unchecked");
+    const { userId, resumeIds } = await userWithResumes("fanout-checked-not-latest@example.com", [
+      older,
+      newer,
+    ]);
+    const [olderId, newerId] = resumeIds;
+    expect(await setSelectedResumesForScoring(userId, [olderId])).toMatchObject({ ok: true });
+
+    const greenhouse = new FakeSource("greenhouse", () => result([posting("greenhouse")]));
+    const fake = fakeAnthropicClient(1);
+    const instance = Fastify({ logger: false });
+    const scheduler = createSearchScheduler(instance, {
+      sources: { greenhouse },
+      anthropicClient: fake.client,
+    });
+
+    expect(scheduler.trigger(userId)).toBe(true);
+    await waitUntil(() => !scheduler.isRunning(userId));
+    await instance.close();
+
+    expect(fake.calls).toHaveLength(1);
+    expect(sentResumeData(fake.calls)).toEqual(new Set([older.toString("base64")]));
+    const rows = await scoreRowsFor(userId);
+    expect(rows.size).toBe(1);
+    expect([...rows.keys()][0].endsWith(`:${olderId}`)).toBe(true);
+    expect([...rows.keys()][0].endsWith(`:${newerId}`)).toBe(false);
+  });
+
+  it("ZERO checked resumes produce ZERO Anthropic calls and no error, even with a real client and resumes on file", async () => {
+    // Worth real coverage because it is not an edge case: it is the state
+    // of every brand-new user until the OAuth callback links and auto-checks
+    // their first resume (ticket 2d37e3f), and of anyone who unchecks
+    // everything in preferences.
+    const { userId } = await userWithResumes("fanout-none-checked@example.com", [
+      resumeBytes("a"),
+      resumeBytes("b"),
+    ]);
+    expect(await setSelectedResumesForScoring(userId, [])).toMatchObject({ ok: true });
+
+    const greenhouse = new FakeSource("greenhouse", () => result([posting("greenhouse")]));
+    const fake = fakeAnthropicClient(1);
+    const instance = Fastify({ logger: false });
+    const scheduler = createSearchScheduler(instance, {
+      sources: { greenhouse },
+      anthropicClient: fake.client,
+    });
+
+    expect(scheduler.trigger(userId)).toBe(true);
+    await waitUntil(() => !scheduler.isRunning(userId));
+    await instance.close();
+
+    expect(fake.calls).toHaveLength(0);
+    expect(await scoreRowsFor(userId)).toEqual(new Map());
+    // The run itself completed normally -- "nothing to score" is not a
+    // failure, and the postings it found are still real applications.
+    const runRow = await pool.query<{ completed_at: Date | null; error: string | null }>(
+      "SELECT completed_at, error FROM search_runs WHERE user_id = $1",
+      [userId],
+    );
+    expect(runRow.rows).toHaveLength(1);
+    expect(runRow.rows[0].completed_at).not.toBeNull();
+    expect(runRow.rows[0].error).toBeNull();
+    expect(
+      (await pool.query("SELECT id FROM applications WHERE user_id = $1", [userId])).rows,
+    ).toHaveLength(1);
+  });
+
+  it("the ONE shared limiter still bounds concurrency under fan-out: 3x as many calls, same cap", async () => {
+    // The fan-out multiplies call volume by up to 3, so the single
+    // process-wide limiter (ef3d963, regression test 0fd3d42) matters MORE
+    // here, not less. Enough postings that 3 resumes each is comfortably
+    // over the cap, proving the cap applies across the whole (job x resume)
+    // product rather than per resume -- which is exactly what building a
+    // limiter per resume, or per run, would have broken.
+    const all = [resumeBytes("cap-a"), resumeBytes("cap-b"), resumeBytes("cap-c")];
+    const { userId, resumeIds } = await userWithResumes("fanout-concurrency@example.com", all);
+    expect(await setSelectedResumesForScoring(userId, resumeIds)).toMatchObject({ ok: true });
+
+    const postingCount = DEFAULT_SCORING_CONCURRENCY;
+    const expectedCalls = postingCount * resumeIds.length;
+    expect(expectedCalls).toBeGreaterThan(DEFAULT_SCORING_CONCURRENCY);
+    const greenhouse = new FakeSource("greenhouse", () =>
+      result(manyPostings("greenhouse", postingCount)),
+    );
+    const fake = fakeAnthropicClient(15);
+    const instance = Fastify({ logger: false });
+    const scheduler = createSearchScheduler(instance, {
+      sources: { greenhouse },
+      anthropicClient: fake.client,
+    });
+
+    expect(scheduler.trigger(userId)).toBe(true);
+    await waitUntil(() => !scheduler.isRunning(userId), 10_000);
+    await waitUntil(() => fake.calls.length === expectedCalls, 20_000);
+    await instance.close();
+
+    expect(fake.calls).toHaveLength(expectedCalls);
+    expect(fake.maxActive()).toBeLessThanOrEqual(DEFAULT_SCORING_CONCURRENCY);
+    expect(fake.maxActive()).toBeGreaterThan(1);
+    expect((await scoreRowsFor(userId)).size).toBe(expectedCalls);
+  }, 30_000);
+
+  it("UNCHECKING a resume never deletes its scores, and RE-CHECKING it never pays to recompute them", async () => {
+    // The ticket's explicit requirement, confirmed rather than argued
+    // against: an existing score is still true, so unchecking only hides it
+    // (listResumeScoresForApplications filters on the flag) and re-checking
+    // brings it straight back at zero cost. Nothing in this path deletes a
+    // score row, and nothing re-scores an application that already exists.
+    const all = [resumeBytes("keep-a"), resumeBytes("keep-b")];
+    const { userId, resumeIds } = await userWithResumes("fanout-uncheck@example.com", all);
+    const uncheckPosting = posting("greenhouse");
+    expect(await setSelectedResumesForScoring(userId, resumeIds)).toMatchObject({ ok: true });
+
+    const greenhouse = new FakeSource("greenhouse", () =>
+      // The SAME posting every call (one FakeSource instance, one
+      // postingCounter-stamped job url), so the second run below rediscovers
+      // the application it already created instead of creating a new one.
+      result([uncheckPosting]),
+    );
+    const fake = fakeAnthropicClient(1);
+    const instance = Fastify({ logger: false });
+    const scheduler = createSearchScheduler(instance, {
+      sources: { greenhouse },
+      anthropicClient: fake.client,
+    });
+
+    expect(scheduler.trigger(userId)).toBe(true);
+    await waitUntil(() => !scheduler.isRunning(userId));
+    await instance.close();
+    expect(fake.calls).toHaveLength(2);
+    const before = await scoreRowsFor(userId);
+    expect(before.size).toBe(2);
+
+    // Uncheck the second resume: its row must survive untouched.
+    expect(await setSelectedResumesForScoring(userId, [resumeIds[0]])).toMatchObject({ ok: true });
+    expect(await scoreRowsFor(userId)).toEqual(before);
+
+    // Re-check it and run the same search again. The application already
+    // exists, so nothing is created and nothing is dispatched -- no second
+    // Anthropic call for either resume, and both rows keep their original
+    // scored_at (a recompute would have refreshed it).
+    expect(await setSelectedResumesForScoring(userId, resumeIds)).toMatchObject({ ok: true });
+    const secondInstance = Fastify({ logger: false });
+    const secondScheduler = createSearchScheduler(secondInstance, {
+      sources: { greenhouse },
+      anthropicClient: fake.client,
+    });
+    expect(secondScheduler.trigger(userId)).toBe(true);
+    await waitUntil(() => !secondScheduler.isRunning(userId));
+    await secondInstance.close();
+
+    expect(fake.calls).toHaveLength(2);
+    expect(await scoreRowsFor(userId)).toEqual(before);
+  }, 15_000);
+});
+
+// --------------------------------------------------------------------------
 // Shutdown drain for in-flight SCORING calls (ticket ecb327a). Found during
 // opus review of ef3d963: the onClose hook above already drains in-flight
 // SEARCH runs, but scoring (dispatchScoring, src/search/run.ts) is
@@ -976,6 +1277,49 @@ describe("createSearchScheduler: shutdown drain for in-flight scoring (ticket ec
     // src/search/scheduler.ts) is what makes it exact.
     expect(await scoredCountFor(user.id)).toBe(1);
   }, 10_000);
+
+  it("drains EVERY resume of an application mid-fan-out: a shutdown with 3 checked resumes still lands all 3 rows, not just the first (epic 2876bb5 child D)", async () => {
+    // The fan-out's shutdown requirement. One application, three pairs in
+    // flight at once -- a drain that tracked one promise per APPLICATION
+    // instead of one per PAIR would consider this application drained after
+    // whichever pair it happened to hold, and the other two writes would be
+    // torn down by closePool(). All three are registered through
+    // onScoringDispatched separately (src/search/run.ts), so all three are
+    // waited for here.
+    const all = [resumeBytes("drain-a"), resumeBytes("drain-b"), resumeBytes("drain-c")];
+    const { userId, resumeIds } = await userWithResumes("shutdown-drain-fanout@example.com", all);
+    expect(await setSelectedResumesForScoring(userId, resumeIds)).toMatchObject({ ok: true });
+
+    const greenhouse = new FakeSource("greenhouse", () => result([posting("greenhouse")]));
+    // Held open until every pair has reached the client, so close() below
+    // is unambiguously called with all three genuinely in flight.
+    const gated = gatedAnthropicClient();
+    const instance = Fastify({ logger: false });
+    const scheduler = createSearchScheduler(instance, {
+      sources: { greenhouse },
+      anthropicClient: gated.client,
+    });
+
+    expect(scheduler.trigger(userId)).toBe(true);
+    await waitUntil(() => !scheduler.isRunning(userId));
+    await waitUntil(() => gated.calls.length === 3);
+    expect(gated.active()).toBe(3);
+    // Nothing written yet: all three answers are still outstanding, so this
+    // is the half-state the drain exists to prevent becoming permanent.
+    expect((await scoreRowsFor(userId)).size).toBe(0);
+
+    const closed = instance.close();
+    gated.open();
+    await closed;
+
+    // The INSTANT close() resolves, all three rows are visible -- not
+    // "eventually, if you poll a little longer".
+    const rows = await scoreRowsFor(userId);
+    expect(rows.size).toBe(3);
+    for (const resumeId of resumeIds) {
+      expect([...rows.keys()].some((key) => key.endsWith(`:${resumeId}`))).toBe(true);
+    }
+  }, 15_000);
 
   it("a stuck/hung scoring call still lets app.close() resolve, bounded by the drain timeout, instead of blocking shutdown indefinitely", async () => {
     const user = await userWithLinkedResume("shutdown-drain-timeout@example.com");

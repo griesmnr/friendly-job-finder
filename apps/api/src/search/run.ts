@@ -60,6 +60,20 @@ const MAX_POSTING_ERRORS = 10;
  * (see isPostingDataError). */
 const MAX_POSTING_ERROR_URL_LENGTH = 200;
 
+/**
+ * ONE (scorer, resume) pair a search run scores every newly created
+ * application against -- see JobSearchDeps.scoring below, which takes a
+ * list of these (epic 2876bb5 child D, ticket de908d2).
+ */
+export interface ScoringTarget {
+  /** Scores one job against THIS resume. Expected to already be bounded by
+   * the shared concurrency limiter -- see JobSearchDeps.scoring. */
+  scoreJob: ScoreJobFn;
+  /** The resume `scoreJob` was built from; half of the (application,
+   * resume) key the result is stored under. */
+  resumeId: string;
+}
+
 export interface JobSearchDeps {
   /**
    * The adapters to search, keyed by data source id. A source the user
@@ -73,40 +87,60 @@ export interface JobSearchDeps {
   /** Per-source overall time budget; see DEFAULT_SOURCE_TIMEOUT_MS. */
   sourceTimeoutMs?: number;
   /**
-   * Match-scoring trigger (ticket bde55f3, epic 9e55f38), and -- as of
-   * ticket 2b94cb8 -- THE RESUME IT SCORES AGAINST, inseparably.
+   * Match-scoring trigger (ticket bde55f3, epic 9e55f38), THE RESUMES IT
+   * SCORES AGAINST (ticket 2b94cb8), and -- as of epic 2876bb5 child D,
+   * ticket de908d2 -- A LIST OF THEM rather than one.
    *
-   * `scoreJob` is called once per NEWLY CREATED application, with the
-   * NormalizedJob already in memory, never re-fetched. `resumeId` is the
-   * resume whose bytes that scorer was built from (see buildScoreJob in
-   * ./scheduler.ts), and is what the resulting score is stored under:
-   * scores are now keyed by (application_id, resume_id), so a score with
-   * no resume has nowhere to go.
+   * ONE ENTRY PER RESUME THE USER HAS CHECKED FOR SCORING (at most
+   * MAX_SELECTED_RESUMES_FOR_SCORING = 3, epic decision 1 -- see
+   * findSelectedResumeFilesForUser in src/db/queries.ts, which is where
+   * the cap is actually applied). For each newly created application,
+   * runOneSource below dispatches ONE independent scoring task PER ENTRY,
+   * with the NormalizedJob already in memory, never re-fetched. `resumeId`
+   * is the resume whose bytes that entry's scorer was built from (see
+   * buildScoringTargets in ./scheduler.ts) and is half the key the result
+   * is stored under: scores live in application_resume_scores, keyed by
+   * (application_id, resume_id), so a score with no resume has nowhere to
+   * go.
    *
-   * ONE OPTIONAL OBJECT, not two optional fields, deliberately: that makes
-   * "a scorer with no resume" -- which would spend a real Anthropic call
-   * and then have nothing to attribute the answer to -- unrepresentable
-   * rather than merely discouraged. Omitting it entirely is the "feature
-   * present but nothing configured yet" default `sources` (default `{}`)
-   * and src/resumes/analysis.ts's disabledResumeAnalyzer already use: no
-   * scorer is called at all and no score row is written, which is what
-   * every caller that does not think about scoring wants.
+   * SCORER AND RESUME ID TRAVEL TOGETHER, one object per pair, deliberately
+   * -- not two parallel arrays, and not a single scorer plus a list of ids.
+   * Both of those rejected shapes make "a scorer with no resume" (which
+   * would spend a real Anthropic call and then have nothing to attribute
+   * the answer to) or "a resume paired with the wrong resume's bytes"
+   * (which would store a real score under the wrong resume) representable.
+   * This shape makes both unrepresentable, which is the property ticket
+   * 2b94cb8 established for the single-resume case and this ticket had to
+   * preserve while turning it into a list.
+   *
+   * EMPTY OR OMITTED MEANS NO SCORING AT ALL, and both spellings are
+   * supported on purpose. Omitting it is the "feature present but nothing
+   * configured yet" default `sources` (default `{}`) and
+   * src/resumes/analysis.ts's disabledResumeAnalyzer already use, which is
+   * what every caller that does not think about scoring wants. An EMPTY
+   * ARRAY is the shape production actually produces for a real, configured
+   * scorer and a user with ZERO checked resumes -- every brand-new user
+   * before their first resume is linked, and anyone who unchecks
+   * everything. Both must dispatch nothing, make no API call, and not
+   * error: see the `scoring` fallback in runJobSearch below, which
+   * collapses the two into one empty list so there is no second code path
+   * to get wrong.
    *
    * NEVER AWAITED by runOneSource below (see dispatchScoring): a real
    * Claude-backed scorer (dc340aa), or ef3d963's bounded-concurrency batch
    * runner wrapping it, can take real wall-clock time without the search
    * HTTP response waiting on it even a millisecond longer than it does
-   * today.
+   * today. That holds per ENTRY as well as per application: the fan-out
+   * dispatches 3 tasks where it used to dispatch 1 and awaits none of them.
    *
-   * ONE RESUME PER RUN, STILL (epic 2876bb5 child D owns the fan-out):
-   * when scoring runs against the user's 3 checked resumes instead of one,
-   * this becomes a list and dispatchScoring loops -- saveJobScore already
-   * takes the pair, so the persistence layer needs no further change.
+   * CONCURRENCY IS NOT THIS FILE'S JOB, and the fan-out does not change
+   * that. Each entry's `scoreJob` is expected to already be wrapped in
+   * ef3d963's shared, process-wide limiter (createBoundedScoreJob, see
+   * ./scheduler.ts) -- the fan-out multiplies the number of calls queued
+   * behind that ONE limiter by up to 3, which is exactly why they must all
+   * draw from the same one and why this file must not add a second.
    */
-  scoring?: {
-    scoreJob: ScoreJobFn;
-    resumeId: string;
-  };
+  scoring?: readonly ScoringTarget[];
   /**
    * Shutdown-drain hook (ticket ecb327a). Called synchronously, once per
    * dispatchScoring() call below -- i.e. once per newly-created
@@ -290,7 +324,9 @@ interface FetchOutcome {
 export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise<SearchRunResult> {
   const triggeredBy = deps.triggeredBy ?? "manual";
   const timeoutMs = deps.sourceTimeoutMs ?? DEFAULT_SOURCE_TIMEOUT_MS;
-  const scoring = deps.scoring;
+  // Omitted and empty collapse to the same thing -- one empty list, no
+  // second "is scoring configured" code path. See JobSearchDeps.scoring.
+  const scoring = deps.scoring ?? [];
   const onScoringDispatched = deps.onScoringDispatched;
   let run: Awaited<ReturnType<typeof createSearchRun>>;
   try {
@@ -447,17 +483,33 @@ export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise
             // lets a caller (src/search/scheduler.ts) know this call
             // exists, to drain it on shutdown.
             //
-            // Nothing is dispatched at all when `deps.scoring` is absent
-            // (ticket 2b94cb8): with no resume to score against there is
-            // no pair to store a score under, so calling a scorer could
-            // only spend a real API call and throw the answer away. See
-            // JobSearchDeps.scoring.
-            if (scoring !== undefined) {
+            // ONE INDEPENDENT TASK PER CHECKED RESUME (epic 2876bb5
+            // child D): the fan-out this ticket exists for. Nothing is
+            // dispatched at all when `scoring` is empty -- omitted deps,
+            // or a real scorer for a user with zero checked resumes
+            // (ticket 2b94cb8: with no resume to score against there is no
+            // pair to store a score under, so calling a scorer could only
+            // spend a real API call and throw the answer away).
+            //
+            // PER PAIR, NOT PER APPLICATION, and that is the choice that
+            // makes both of this ticket's hard requirements work. Each
+            // pair gets its own dispatchScoring promise, so (a) each is
+            // registered with `onScoringDispatched` individually and is
+            // therefore individually drained by the shutdown hook in
+            // ./scheduler.ts -- a SIGTERM cannot abandon resume 2 and 3
+            // while believing it drained "the application" -- and (b) all
+            // three queue against the SAME shared limiter independently,
+            // so one slow resume never holds the other two back and one
+            // failing resume never costs its siblings their scores. The
+            // alternative (one task looping over the resumes) would
+            // serialise the fan-out behind its own slowest member and make
+            // partial completion invisible to the drain.
+            for (const target of scoring) {
               const scoringTask = dispatchScoring(
                 created.id,
-                scoring.resumeId,
+                target.resumeId,
                 job,
-                scoring.scoreJob,
+                target.scoreJob,
               );
               onScoringDispatched?.(scoringTask);
             }
@@ -928,19 +980,19 @@ function stripNul(text: string): string {
 }
 
 /**
- * Fires scoring for one just-created application (ticket bde55f3, epic
- * 9e55f38) and persists whatever `scoreJob` resolves with. Called
- * fire-and-forget (never `await`ed) from runOneSource above -- its
- * returned promise is, at most, handed synchronously to
+ * Fires scoring for ONE (just-created application, checked resume) PAIR
+ * (ticket bde55f3, epic 9e55f38; one call per pair rather than per
+ * application since epic 2876bb5 child D) and persists whatever `scoreJob`
+ * resolves with. Called fire-and-forget (never `await`ed) from runOneSource
+ * above -- its returned promise is, at most, handed synchronously to
  * `onScoringDispatched` (ticket ecb327a) for shutdown-draining purposes
- * only, never awaited there either -- the ONE deliberate choice this
- * ticket makes so that
- * a real, Claude-backed `scoreJob` (dc340aa) or a bounded-concurrency batch
- * wrapper around it (ef3d963), neither of which exists yet, can take real
- * wall-clock time without the search HTTP response waiting on it even a
- * millisecond longer than it does today. `job` is the NormalizedJob already
- * in memory at the call site -- never re-fetched from the database or a
- * source adapter.
+ * only, never awaited there either -- the ONE deliberate choice bde55f3
+ * made so that a real, Claude-backed `scoreJob` (dc340aa) wrapped in
+ * ef3d963's bounded-concurrency batch runner can take real wall-clock time
+ * without the search HTTP response waiting on it even a millisecond longer
+ * than it does today. `job` is the NormalizedJob already in memory at the
+ * call site -- never re-fetched from the database or a source adapter, and
+ * shared by all of an application's pairs rather than re-read per resume.
  *
  * NEVER THROWS, NEVER REJECTS: this runs detached from the request that
  * triggered it, with no caller left to catch anything by the time it
@@ -960,6 +1012,35 @@ function stripNul(text: string): string {
  * `resumeId` (ticket 2b94cb8) is the resume `scoreJob` was built from.
  * saveJobScore stores the result under the (application, resume) PAIR, so
  * this is not optional plumbing: it is half the key.
+ *
+ * ONE PAIR'S FAILURE IS ONE PAIR'S FAILURE (epic 2876bb5 child D). With
+ * the fan-out, an application has up to three of these calls in flight at
+ * once, each with its own try/catch and its own write. A rejection, a
+ * refusal, an unreadable resume, or a torn-down pool leaves exactly THAT
+ * pair with no row while its siblings' rows land normally -- which is also
+ * precisely how a partially scored application is represented: present
+ * rows for the pairs that finished, ABSENT rows for the ones that did not.
+ * listResumeScoresForApplications (src/db/queries.ts) drives its LEFT JOIN
+ * from the user's checked resumes, not from the score rows, so a missing
+ * pair comes back with null score fields and the dashboard draws it as
+ * pending rather than hiding it. There is deliberately no partial-write
+ * shape to worry about underneath that: saveJobScore writes a whole row or
+ * nothing (and throws on a partially-null ScoredJobFields rather than
+ * half-writing one), so "half a pair" does not exist -- only "some pairs
+ * of this application".
+ *
+ * IDEMPOTENT BY KEY, NOT BY GUARD. saveJobScore upserts on
+ * (application_id, resume_id), so running this twice for the same pair
+ * replaces that pair's row instead of appending a second one. This
+ * function therefore needs no "has this pair already been scored?" check,
+ * and deliberately does not make one: it is only ever called for an
+ * application createApplicationFromSearch JUST created (see the call site
+ * in runOneSource), which cannot already carry a score row, so such a
+ * check would be one extra query per pair that can only ever answer "no".
+ * Duplicate API SPEND is prevented upstream of here, by that same "newly
+ * created applications only" rule -- re-running a search re-scores
+ * nothing, because an application that already exists is not created
+ * again.
  */
 async function dispatchScoring(
   applicationId: string,

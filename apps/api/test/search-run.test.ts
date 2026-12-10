@@ -12,6 +12,7 @@ import {
   findSearchRun,
   getApplicationStatusHistory,
   linkResumeToUser,
+  saveJobScore,
   toJsonbSafeText,
   upsertSearchPreferences,
 } from "../src/db/queries.js";
@@ -1952,9 +1953,12 @@ interface ScoringRow {
  * columns that saveJobScore only ever writes real arrays into. The
  * "UNSCORED stores nothing at all" test below is its replacement.
  *
- * Asserts there is at most one row: every test here runs with exactly one
- * resume checked, so more than one would mean scores are accumulating per
- * scoring attempt instead of being upserted per pair.
+ * Asserts there is at most one row: every test that uses THIS helper
+ * passes exactly one (scorer, resume) pair, so more than one row would
+ * mean scores are accumulating per scoring attempt instead of being
+ * upserted per pair. The fan-out tests further down deliberately expect
+ * several rows per application and read them through
+ * scoreRowsByResumeFor instead.
  */
 async function scoringColumnsFor(applicationId: string): Promise<ScoringRow | null> {
   const result = await pool.query<ScoringRow>(
@@ -2044,7 +2048,7 @@ describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
     const dispatched: Array<Promise<void>> = [];
     const outcome = await runJobSearch(user.id, {
       sources: { greenhouse },
-      scoring: { scoreJob, resumeId },
+      scoring: [{ scoreJob, resumeId }],
       onScoringDispatched: (task) => dispatched.push(task),
     });
     const applicationId = outcome.newApplicationIds[0];
@@ -2091,7 +2095,7 @@ describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
 
     const outcome = await runJobSearch(user.id, {
       sources: { greenhouse },
-      scoring: { scoreJob, resumeId: await linkedResumeFor(user.id) },
+      scoring: [{ scoreJob, resumeId: await linkedResumeFor(user.id) }],
     });
     expect(outcome.newApplicationIds).toHaveLength(2);
 
@@ -2131,7 +2135,7 @@ describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
     const resumeId = await linkedResumeFor(user.id);
     const outcome = await runJobSearch(user.id, {
       sources: { greenhouse },
-      scoring: { scoreJob, resumeId },
+      scoring: [{ scoreJob, resumeId }],
     });
     const applicationId = outcome.newApplicationIds[0];
 
@@ -2163,7 +2167,7 @@ describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
 
     const outcome = await runJobSearch(user.id, {
       sources: { greenhouse },
-      scoring: { scoreJob, resumeId: await linkedResumeFor(user.id) },
+      scoring: [{ scoreJob, resumeId: await linkedResumeFor(user.id) }],
     });
     const applicationId = outcome.newApplicationIds[0];
 
@@ -2210,7 +2214,7 @@ describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
     const resumeId = await linkedResumeFor(user.id);
     const outcome = await runJobSearch(user.id, {
       sources: { greenhouse },
-      scoring: { scoreJob, resumeId },
+      scoring: [{ scoreJob, resumeId }],
     });
     expect(outcome.newApplicationIds).toHaveLength(2);
 
@@ -2263,7 +2267,7 @@ describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
     // releaseScore is deliberately never called before this await.
     const outcome = await runJobSearch(user.id, {
       sources: { greenhouse },
-      scoring: { scoreJob, resumeId: await linkedResumeFor(user.id) },
+      scoring: [{ scoreJob, resumeId: await linkedResumeFor(user.id) }],
     });
 
     expect(outcome.newApplicationIds).toHaveLength(1);
@@ -2305,7 +2309,7 @@ describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
     const resumeId = await linkedResumeFor(user.id);
     const outcome = await runJobSearch(user.id, {
       sources: { greenhouse },
-      scoring: { scoreJob, resumeId },
+      scoring: [{ scoreJob, resumeId }],
       onScoringDispatched: (task) => dispatched.push(task),
     });
 
@@ -2343,6 +2347,283 @@ describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
       strengths: ["Node.js"],
       gaps: [],
     });
+  });
+});
+
+// --------------------------------------------------------------------------
+// THE FAN-OUT (epic 2876bb5 child D, ticket de908d2): JobSearchDeps.scoring
+// is a LIST of (scorer, resume) pairs, and every newly created application
+// is scored against every entry in it. These tests drive runJobSearch
+// directly with hand-built pairs -- WHICH resumes end up in that list (the
+// user's checked set, capped at 3) is buildScoringTargets' job and is
+// tested through the real scheduler in test/search-scheduler.test.ts.
+// --------------------------------------------------------------------------
+
+/** Every stored score row for an application, keyed by resume id -- the
+ * fan-out's unit of output, where scoringColumnsFor above (deliberately)
+ * asserts there is at most one row. */
+async function scoreRowsByResumeFor(applicationId: string): Promise<Map<string, ScoringRow>> {
+  const result = await pool.query<ScoringRow>(
+    `SELECT resume_id, match_score, rationale, level_fit, level_fit_note, strengths, gaps
+     FROM application_resume_scores WHERE application_id = $1`,
+    [applicationId],
+  );
+  return new Map(result.rows.map((row) => [row.resume_id, row]));
+}
+
+function scoreWith(matchScore: number, rationale: string): ScoredJobFields {
+  return {
+    matchScore,
+    rationale,
+    levelFit: "well_matched",
+    levelFitNote: "",
+    strengths: ["TypeScript"],
+    gaps: [],
+  };
+}
+
+describe("match-scoring fan-out over the checked resumes (epic 2876bb5 child D)", () => {
+  it("writes ONE row per (application, resume) pair: 2 new applications x 3 checked resumes = 6 rows, each under its own resume", async () => {
+    const user = await userWithPreferences({ titleInclude: ["Engineer"] });
+    const resumeIds = [
+      await linkedResumeFor(user.id),
+      await linkedResumeFor(user.id),
+      await linkedResumeFor(user.id),
+    ];
+    const greenhouse = staticSource("greenhouse", [
+      posting("greenhouse", {
+        title: "Backend Engineer",
+        company: "Acme",
+        description: "Build APIs.",
+        jobUrl: "https://gh.example/fanout-a",
+      }),
+      posting("greenhouse", {
+        title: "Frontend Engineer",
+        company: "Acme",
+        description: "Build UIs.",
+        jobUrl: "https://gh.example/fanout-b",
+      }),
+    ]);
+
+    // One scorer per resume, each answering with a score that NAMES its own
+    // resume -- so a crossed wire (resume 1's scorer's answer stored under
+    // resume 2) fails here rather than looking like a success.
+    const scoredJobsByResume = new Map<string, string[]>();
+    const dispatched: Array<Promise<void>> = [];
+    const outcome = await runJobSearch(user.id, {
+      sources: { greenhouse },
+      scoring: resumeIds.map((resumeId, index) => ({
+        resumeId,
+        scoreJob: async (job: NormalizedJob) => {
+          const seen = scoredJobsByResume.get(resumeId) ?? [];
+          seen.push(job.title);
+          scoredJobsByResume.set(resumeId, seen);
+          return scoreWith(10 + index, `scored against resume ${index}`);
+        },
+      })),
+      onScoringDispatched: (task) => dispatched.push(task),
+    });
+
+    expect(outcome.newApplicationIds).toHaveLength(2);
+    // One dispatched task per PAIR, not per application -- what makes the
+    // shutdown drain in src/search/scheduler.ts able to wait for all three
+    // of an application's resumes rather than just the first.
+    expect(dispatched).toHaveLength(6);
+    await Promise.all(dispatched);
+
+    for (const applicationId of outcome.newApplicationIds) {
+      const rows = await scoreRowsByResumeFor(applicationId);
+      expect([...rows.keys()].sort()).toEqual([...resumeIds].sort());
+      resumeIds.forEach((resumeId, index) => {
+        expect(rows.get(resumeId)).toMatchObject({
+          match_score: 10 + index,
+          rationale: `scored against resume ${index}`,
+        });
+      });
+    }
+
+    // Every resume saw every job -- 3 x 2 = 6 scoring calls, no resume
+    // skipped and none scored twice.
+    for (const resumeId of resumeIds) {
+      expect((scoredJobsByResume.get(resumeId) ?? []).sort()).toEqual([
+        "Backend Engineer",
+        "Frontend Engineer",
+      ]);
+    }
+  });
+
+  it("ZERO checked resumes (an EMPTY list, not an absent one) dispatches nothing, calls no scorer, writes no row, and does not fail the run", async () => {
+    // The state every brand-new user is in before the OAuth callback links
+    // and auto-checks their first resume (ticket 2d37e3f), and the state
+    // any user who unchecks everything in preferences returns to. A real,
+    // configured production scorer still exists in that case -- what is
+    // empty is the resume list -- so "no scoring" has to come out of the
+    // list being empty, not out of `scoring` being undefined.
+    const user = await userWithPreferences({ titleInclude: ["Engineer"] });
+    const greenhouse = staticSource("greenhouse", [
+      posting("greenhouse", {
+        title: "Platform Engineer",
+        company: "Acme",
+        jobUrl: "https://gh.example/fanout-none",
+      }),
+    ]);
+
+    const dispatched: Array<Promise<void>> = [];
+    const outcome = await runJobSearch(user.id, {
+      sources: { greenhouse },
+      scoring: [],
+      onScoringDispatched: (task) => dispatched.push(task),
+    });
+
+    expect(outcome.newApplicationIds).toHaveLength(1);
+    expect(outcome.sources.greenhouse).toMatchObject({ newCount: 1, failedCount: 0 });
+    expect(dispatched).toHaveLength(0);
+    // Not merely "no rows yet": nothing was ever dispatched above, so there
+    // is no pending write that could still arrive.
+    expect(await scoreRowsByResumeFor(outcome.newApplicationIds[0])).toEqual(new Map());
+  });
+
+  it("one resume's scorer failing costs exactly that pair: the other two resumes' rows land, and the missing row IS how a partially scored application is represented", async () => {
+    const user = await userWithPreferences({ titleInclude: ["Engineer"] });
+    const goodResumeA = await linkedResumeFor(user.id);
+    const failingResume = await linkedResumeFor(user.id);
+    const goodResumeB = await linkedResumeFor(user.id);
+    const greenhouse = staticSource("greenhouse", [
+      posting("greenhouse", {
+        title: "Staff Engineer",
+        company: "Acme",
+        jobUrl: "https://gh.example/fanout-partial",
+      }),
+    ]);
+
+    const dispatched: Array<Promise<void>> = [];
+    const outcome = await runJobSearch(user.id, {
+      sources: { greenhouse },
+      scoring: [
+        { resumeId: goodResumeA, scoreJob: async () => scoreWith(70, "A fits") },
+        {
+          resumeId: failingResume,
+          scoreJob: async () => {
+            throw new Error("simulated scorer outage for this resume only");
+          },
+        },
+        { resumeId: goodResumeB, scoreJob: async () => scoreWith(0, "B does not fit at all") },
+      ],
+      onScoringDispatched: (task) => dispatched.push(task),
+    });
+
+    expect(dispatched).toHaveLength(3);
+    // All three settle (dispatchScoring never rejects), including the
+    // failing one -- a rejection escaping here would be an unhandled
+    // rejection in production, where nothing is left to catch it.
+    await Promise.all(dispatched);
+
+    const rows = await scoreRowsByResumeFor(outcome.newApplicationIds[0]);
+    expect(rows.get(goodResumeA)).toMatchObject({ match_score: 70 });
+    // A real 0 is stored as a row, same as any other score -- the
+    // null-vs-zero distinction ticket 12f2508 established.
+    expect(rows.get(goodResumeB)).toMatchObject({ match_score: 0 });
+    expect(rows.has(failingResume)).toBe(false);
+    expect(rows.size).toBe(2);
+  });
+
+  it("IDEMPOTENT: re-running the same search scores nothing a second time -- no duplicate rows and no second API call, because only NEWLY created applications are dispatched for", async () => {
+    const user = await userWithPreferences({ titleInclude: ["Engineer"] });
+    const resumeIds = [await linkedResumeFor(user.id), await linkedResumeFor(user.id)];
+    const greenhouse = staticSource("greenhouse", [
+      posting("greenhouse", {
+        title: "Reliability Engineer",
+        company: "Acme",
+        jobUrl: "https://gh.example/fanout-idempotent",
+      }),
+    ]);
+
+    let scoringCalls = 0;
+    const scoring = resumeIds.map((resumeId) => ({
+      resumeId,
+      scoreJob: async () => {
+        scoringCalls += 1;
+        return scoreWith(55, "first pass");
+      },
+    }));
+
+    const first: Array<Promise<void>> = [];
+    const firstOutcome = await runJobSearch(user.id, {
+      sources: { greenhouse },
+      scoring,
+      onScoringDispatched: (task) => first.push(task),
+    });
+    await Promise.all(first);
+    expect(scoringCalls).toBe(2);
+    const applicationId = firstOutcome.newApplicationIds[0];
+    expect((await scoreRowsByResumeFor(applicationId)).size).toBe(2);
+
+    // The SAME posting again: the application already exists, so
+    // createApplicationFromSearch creates nothing and nothing is
+    // dispatched. This is where "no duplicate API spend" actually comes
+    // from -- the upsert key only protects the rows.
+    const second: Array<Promise<void>> = [];
+    const secondOutcome = await runJobSearch(user.id, {
+      sources: { greenhouse },
+      scoring,
+      onScoringDispatched: (task) => second.push(task),
+    });
+    await Promise.all(second);
+
+    expect(secondOutcome.newApplicationIds).toHaveLength(0);
+    expect(second).toHaveLength(0);
+    expect(scoringCalls).toBe(2);
+    const rows = await pool.query<{ count: string }>(
+      "SELECT count(*) FROM application_resume_scores WHERE application_id = $1",
+      [applicationId],
+    );
+    expect(Number(rows.rows[0].count)).toBe(2);
+    const stillFirstPass = await scoreRowsByResumeFor(applicationId);
+    for (const resumeId of resumeIds) {
+      expect(stillFirstPass.get(resumeId)).toMatchObject({ rationale: "first pass" });
+    }
+  });
+
+  it("re-scoring the SAME pair replaces its row rather than adding one, so a repeated score for a pair cannot duplicate it", async () => {
+    // The other half of idempotency: saveJobScore's ON CONFLICT
+    // (application_id, resume_id). The row written through the real
+    // fan-out dispatch path above is then re-scored the way any future
+    // retry/rescore ticket would have to -- a second write for a pair that
+    // already has a row -- and the assertion is that the pair still has
+    // exactly ONE row, now carrying the newer answer. (Direct
+    // saveJobScore upsert semantics are also covered in
+    // test/application-resume-scores.test.ts; what is new here is that the
+    // row the fan-out itself wrote is the one being replaced.)
+    const user = await userWithPreferences({ titleInclude: ["Engineer"] });
+    const resumeId = await linkedResumeFor(user.id);
+    const applicationId = (
+      await runJobSearch(user.id, {
+        sources: {
+          greenhouse: staticSource("greenhouse", [
+            posting("greenhouse", {
+              title: "Network Engineer",
+              company: "Acme",
+              jobUrl: "https://gh.example/fanout-upsert",
+            }),
+          ]),
+        },
+        scoring: [{ resumeId, scoreJob: async () => scoreWith(40, "first answer") }],
+      })
+    ).newApplicationIds[0];
+
+    await vi.waitFor(async () => {
+      expect((await scoreRowsByResumeFor(applicationId)).get(resumeId)).toMatchObject({
+        match_score: 40,
+      });
+    });
+
+    // A second, direct dispatch for the same pair -- the shape a retry
+    // ticket, or a rescore, would take.
+    await saveJobScore(applicationId, resumeId, scoreWith(90, "second answer"));
+
+    const rows = await scoreRowsByResumeFor(applicationId);
+    expect(rows.size).toBe(1);
+    expect(rows.get(resumeId)).toMatchObject({ match_score: 90, rationale: "second answer" });
   });
 });
 
