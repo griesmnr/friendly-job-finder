@@ -2224,6 +2224,97 @@ describe("DashboardPage", () => {
       });
     });
 
+    it("labels the section when exactly ONE resume is checked -- ticket 36edbc2, so a first-time user can tell what the bar measures without hovering or expanding", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Solo Resume Co",
+            role: "A",
+            resumeScores: [
+              makeResumeScore({ resumeId: "r1", resumeName: "Latest Impact", matchScore: 78 }),
+            ],
+            bestMatchScore: 78,
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+
+      const label = screen.getByTestId("resume-score-label");
+      // The exact string, not a loose substring match -- opus review:
+      // a mutation to "Bananas resume(s) wombat job plz" passed every
+      // `toContain` assertion here, 120/120. The wording is Nicole's own,
+      // dictated verbatim, and is the one thing this ticket shipped that
+      // a loose match left unpinned. `uppercase` is CSS-only, so
+      // `textContent` is the sentence-case source string, not what's
+      // visually rendered.
+      expect(label.textContent).toBe("How well did your resume(s) score against this job?");
+    });
+
+    it("also renders the label on a card with TWO checked resumes -- the PM's explicit ruling over this ticket's first-cut 'only while exactly one checked' guard, kept so the 'resume(s)' wording never goes dead in the plural case and the card's shape never changes out from under a user who is still learning what the bars mean", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Two Resumes Co",
+            role: "A",
+            resumeScores: [
+              makeResumeScore({ resumeId: "r1", resumeName: "Senior Frontend", matchScore: 91 }),
+              makeResumeScore({ resumeId: "r2", resumeName: "Eng Manager", matchScore: 64 }),
+            ],
+            bestMatchScore: 91,
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+
+      const label = screen.getByTestId("resume-score-label");
+      expect(label.textContent).toContain("resume(s)");
+    });
+
+    it("renders the bar track and fill thinner than the mockup's original 9px, with a radius scaled to match (ticket 36edbc2) -- never shrinking the name/score text alongside it", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Thin Bar Co", role: "A", matchScore: 78 }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+
+      // Height: inside the ticket's 4-6px target band, down from 9px.
+      expect(screen.getByTestId("resume-score-bar-track")).toHaveClass("h-[5px]");
+      expect(screen.getByTestId("resume-score-bar-track")).not.toHaveClass("h-[9px]");
+      // Radius scaled down with the height so a 4-6px bar doesn't read as
+      // a pill (2px radius on a 9px bar was ~22% of the height; the same
+      // 2px on 5px would be 40%+, so it has to shrink too).
+      expect(screen.getByTestId("resume-score-bar-track")).toHaveClass("rounded-[1px]");
+      expect(screen.getByTestId("resume-score-bar-fill")).toHaveClass("rounded-r-[1px]");
+      expect(screen.getByTestId("resume-score-bar-fill")).not.toHaveClass("rounded-r-sm");
+      // HARD CONSTRAINT: the resume name and score text did not shrink.
+      expect(screen.getByTestId("resume-name-label")).toHaveClass("text-[11px]");
+      expect(screen.getByTestId("resume-score-bar-number")).toHaveClass("text-[11.5px]");
+    });
+
     it("keeps only ONE resume's tap-tooltip open at a time -- opening a second row's closes whichever was already open", async () => {
       const body: ListApplicationsResponse = {
         applications: [

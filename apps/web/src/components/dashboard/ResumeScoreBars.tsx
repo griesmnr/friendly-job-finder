@@ -82,6 +82,32 @@ export function ResumeScoreBars({
   return (
     <div data-testid="resume-score-bars" className="mt-1.5 flex min-w-0 flex-col gap-1">
       {/*
+        Ticket 36edbc2: the "resume(s)" device is Nicole's own idea, kept
+        verbatim -- it does double duty, explaining a single checked
+        resume AND advertising that more than one can be scored against
+        the same job (epic 2876bb5). Deliberately quieter than either the
+        resume name (11px) or the score (11.5px) text in the rows below:
+        this labels the section, it doesn't compete with the data in it.
+        Rendered unconditionally -- on every card, regardless of how many
+        resumes are checked -- per the PM's explicit ruling over the
+        implementation's own first-cut "only while exactly one checked"
+        (progressive disclosure): the "(s)" construction exists
+        specifically to read correctly in both the singular and plural
+        case in one string, so hiding it in the plural case would make
+        that device dead weight; and a card whose shape changes the
+        moment a second resume gets checked removes the label from
+        exactly the user who is still learning what the bars mean. The
+        vertical-noise-at-50-cards cost this adds is real and was flagged
+        to Nicole for her to judge against the rendered result, not
+        decided for her here.
+      */}
+      <p
+        data-testid="resume-score-label"
+        className="text-[10px] uppercase tracking-wide text-muted-foreground"
+      >
+        How well did your resume(s) score against this job?
+      </p>
+      {/*
         ONE shared grid for every row -- see BAR_GRID_COLUMNS' own comment
         for why this, not a grid-per-row, is what makes track widths
         actually comparable across resumes.
@@ -229,13 +255,29 @@ function ResumeScoreBarRow({
         </span>
       ) : (
         <>
+          {/*
+            Ticket 36edbc2: was `h-[9px]` with `rounded-sm`/`rounded-r-sm`
+            (2px). Nicole, rendered on a real card: "it feels to me like
+            kind of an assault... way louder than anything else on the
+            card... even the white writing on the buttons above it." 9px
+            of solid fill next to 11px/11.5px text (the name/score below,
+            NEITHER of which shrank here -- that was a hard constraint)
+            was the largest, highest-contrast object on the card, which
+            inverts the scanning order she actually wants (title first).
+            5px is inside the ticket's 4-6px target band. The radius had
+            to shrink with it in lockstep: 2px on a 9px bar is ~22% of
+            the height and reads as a bar end; the same 2px on a 5px bar
+            is 40%+ and reads as a pill. 1px keeps the same proportion
+            (~20%) at the new height, on both the track and the fill's
+            trailing corners.
+          */}
           <div
             data-testid="resume-score-bar-track"
-            className="h-[9px] min-w-0 overflow-hidden rounded-sm bg-[#272320]"
+            className="h-[5px] min-w-0 overflow-hidden rounded-[1px] bg-[#272320]"
           >
             <div
               data-testid="resume-score-bar-fill"
-              className={cn("h-full rounded-r-sm", isBest ? "bg-[#caa569]" : "bg-[#5d574f]")}
+              className={cn("h-full rounded-r-[1px]", isBest ? "bg-[#caa569]" : "bg-[#5d574f]")}
               style={{ width: `${score.matchScore}%` }}
             />
           </div>
