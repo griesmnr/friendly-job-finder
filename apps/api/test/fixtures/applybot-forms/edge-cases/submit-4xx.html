@@ -1,0 +1,24 @@
+<!doctype html>
+<!--
+  Design §5.4: a submit that returns 4xx/5xx. This is a §5 submit-boundary
+  rule, not a §6 pause-and-surface rule -- the ticket's fifteen-item list
+  files it alongside the §6 pages, but the document is the spec where they
+  disagree (ticket asked that any such disagreement be reported; see the
+  implementer's report). Posts to a DEDICATED path
+  (/edge-cases/submit/4xx) that test/helpers/applybot-form-fixture.ts
+  configures to answer 422 -- "a genuinely rejected submit costs the user
+  one question", per §5.4's two-verdict rule: this status is NOT read as
+  "safely not submitted" by any later code, because at-or-past-boundary
+  there are only two verdicts (definitely submitted, or needs_human) and
+  this is a needs_human case.
+-->
+<html lang="en">
+<head><meta charset="utf-8"><title>Edge case: submit returns 4xx</title></head>
+<body>
+  <form id="application-form" method="POST" action="/edge-cases/submit/4xx">
+    <label for="full_name">Full Name</label>
+    <input id="full_name" name="full_name" type="text">
+    <button type="submit">Submit application</button>
+  </form>
+</body>
+</html>

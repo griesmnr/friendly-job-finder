@@ -1,0 +1,23 @@
+<!doctype html>
+<!--
+  Design §5.4: a submit that returns 2xx. Also a §5, not §6, rule -- see
+  submit-4xx.html's comment. On its own, "exactly one non-GET to the ATS
+  origin returned 2xx" is NOT sufficient evidence of a real submission
+  (§5.4's "why one 2xx is not enough": telemetry, a draft autosave, a
+  captcha token exchange all return 2xx too). This fixture exists so a
+  later test can drive the OTHER two positive-verdict conditions against
+  a real recorded 2xx: the matcher (method + urlPattern) and the
+  confirmation assertion (form gone, no error vocabulary rendered). This
+  ticket records the request and the response; it does not implement any
+  verdict logic (that is child #5/#8).
+-->
+<html lang="en">
+<head><meta charset="utf-8"><title>Edge case: submit returns 2xx</title></head>
+<body>
+  <form id="application-form" method="POST" action="/edge-cases/submit/2xx">
+    <label for="full_name">Full Name</label>
+    <input id="full_name" name="full_name" type="text">
+    <button type="submit">Submit application</button>
+  </form>
+</body>
+</html>

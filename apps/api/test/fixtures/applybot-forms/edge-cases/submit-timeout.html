@@ -1,0 +1,22 @@
+<!doctype html>
+<!--
+  Design §5.4: a submit that hangs past the timeout. Also a §5, not §6,
+  rule -- see submit-4xx.html's comment. Posts to
+  /edge-cases/submit/timeout, which test/helpers/applybot-form-fixture.ts
+  configures to answer after SUBMIT_TIMEOUT_HANG_MS (60s) -- long enough
+  that no sane test's own bounded wait outlasts it, so a test proves the
+  timeout fires on its OWN terms rather than racing the server's delay.
+  "Anything else ... a matching request that never completed, ... or a
+  timeout -- is unknown, and unknown is needs_human" (§5.4): this fixture
+  exists so that condition has a server to actually hang against.
+-->
+<html lang="en">
+<head><meta charset="utf-8"><title>Edge case: submit hangs past timeout</title></head>
+<body>
+  <form id="application-form" method="POST" action="/edge-cases/submit/timeout">
+    <label for="full_name">Full Name</label>
+    <input id="full_name" name="full_name" type="text">
+    <button type="submit">Submit application</button>
+  </form>
+</body>
+</html>

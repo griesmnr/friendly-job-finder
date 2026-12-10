@@ -1,0 +1,25 @@
+<!doctype html>
+<!--
+  Design §6.1's residual risk: "a form that enforces requiredness only
+  server-side." Deliberately the ONLY fixture in this set with no
+  requiredness signal at all -- no `required`, no `aria-required`, no
+  trailing "*", nothing a static read of the DOM can use to tell this
+  field is mandatory. The real server behind a vendor's form would reject
+  an empty submission; this fixture can't fake a real server's validation
+  logic, so it names the residual risk the honest way the design doc
+  does: by giving child #5/#8 a page where the pre-submit sweep (§5.1 step
+  9) and the 4xx branch (§5.4) are the ONLY things that could ever catch
+  this, because nothing upstream of them can.
+-->
+<html lang="en">
+<head><meta charset="utf-8"><title>Edge case: server-side-only validation</title></head>
+<body>
+  <form id="application-form" method="POST">
+    <label for="full_name">Full Name</label>
+    <input id="full_name" type="text">
+    <label for="email">Email</label>
+    <input id="email" type="email">
+    <button type="submit">Submit application</button>
+  </form>
+</body>
+</html>

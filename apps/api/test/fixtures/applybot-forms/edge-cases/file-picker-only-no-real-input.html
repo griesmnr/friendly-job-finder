@@ -1,0 +1,27 @@
+<!doctype html>
+<!--
+  Design §6.6: a file control that is ONLY a third-party picker, with no
+  plain `input[type=file]` behind it. The measured real case
+  (Greenhouse's "Attach / Dropbox / Google Drive / Enter manually"
+  buttons) always has a real `#resume[type=file]` behind the buttons, so
+  the design's rule is "require a plain input, pickers alongside one are
+  fine" -- not "reject pickers". This fixture is the negative case the
+  rule actually guards against: buttons that LOOK like upload affordances
+  but resolve to nothing a real `setInputFiles` call could ever target.
+-->
+<html lang="en">
+<head><meta charset="utf-8"><title>Edge case: file picker with no real input</title></head>
+<body>
+  <form id="application-form" method="POST">
+    <label for="full_name">Full Name</label>
+    <input id="full_name" type="text">
+
+    <div role="group" aria-label="Resume/CV*">
+      <button type="button" id="attach-dropbox">Attach from Dropbox</button>
+      <button type="button" id="attach-google-drive">Attach from Google Drive</button>
+    </div>
+
+    <button type="submit">Submit application</button>
+  </form>
+</body>
+</html>

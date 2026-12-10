@@ -1,0 +1,24 @@
+<!doctype html>
+<!--
+  Design §6.2: a question absent from the preference model. Not a
+  detection rule at all -- it's the complement of a closed set (layer 3 is
+  an allowlist, layer 4 may only return a preferenceKey from the list it
+  was sent). This fixture's only job is to exist with a required custom
+  question whose subject matter plainly has no column anywhere in this
+  product's preference tables (search preferences, application
+  preferences, voluntary disclosures) -- "name a time you disagreed with a
+  teammate" is not a field this app has ever asked the USER, let alone
+  stored.
+-->
+<html lang="en">
+<head><meta charset="utf-8"><title>Edge case: question absent from the preference model</title></head>
+<body>
+  <form id="application-form" method="POST">
+    <label id="question_90001004-label" for="question_90001004">
+      Describe a time you disagreed with a teammate and how you resolved it.*
+    </label>
+    <textarea id="question_90001004" aria-labelledby="question_90001004-label" required aria-required="true"></textarea>
+    <button type="submit">Submit application</button>
+  </form>
+</body>
+</html>

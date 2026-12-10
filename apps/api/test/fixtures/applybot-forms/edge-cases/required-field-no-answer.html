@@ -1,0 +1,23 @@
+<!doctype html>
+<!--
+  Design §6.1: a required field with no stored answer. Requiredness is
+  signalled three independent ways at once here (native `required`,
+  `aria-required="true"`, and a trailing "*" in the label text), matching
+  the measured fact that real ATSes don't agree on one mechanism
+  (Greenhouse uses aria-required + trailing "*"; Ashby uses the plain
+  `required` attribute -- see docs/applybot-form-filling.md §2.1, §6.1).
+  The field's label deliberately names something no reasonable preference
+  model would store an answer for ahead of time, so a pause here can only
+  be explained by "required, unanswered", not by #2's "absent from the
+  model" rule (that is a separate fixture).
+-->
+<html lang="en">
+<head><meta charset="utf-8"><title>Edge case: required field, no answer</title></head>
+<body>
+  <form id="application-form" method="POST">
+    <label for="full_name">Full Name*</label>
+    <input id="full_name" type="text" required aria-required="true">
+    <button type="submit">Submit application</button>
+  </form>
+</body>
+</html>

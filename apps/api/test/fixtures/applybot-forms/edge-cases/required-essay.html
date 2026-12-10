@@ -1,0 +1,24 @@
+<!doctype html>
+<!--
+  Design §6.7: a required free-text essay. The detection rule is "required
+  textarea; OR a text input with maxlength > 200; OR a label that is a
+  question longer than ~120 characters" -- this fixture's label clears
+  120 characters on its own, matching the measured real case (two
+  required essays on Ashby, one of them "Describe the best engineer
+  you've worked with..."). Writing essay answers is on the never list; no
+  code in this ticket attempts to.
+-->
+<html lang="en">
+<head><meta charset="utf-8"><title>Edge case: required essay</title></head>
+<body>
+  <form id="application-form" method="POST">
+    <label id="essay-label" for="essay">
+      Describe the best engineer you've worked with -- not necessarily the most senior, but
+      someone whose work you'd point to as a model for what great engineering looks like, and
+      explain what specifically made their work stand out.*
+    </label>
+    <textarea id="essay" aria-labelledby="essay-label" required aria-required="true"></textarea>
+    <button type="submit">Submit application</button>
+  </form>
+</body>
+</html>
