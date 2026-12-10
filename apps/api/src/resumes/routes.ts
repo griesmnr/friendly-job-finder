@@ -54,19 +54,29 @@ import { validateResumeName } from "./name.js";
 
 export interface OnboardingResumeResponse {
   status: "received";
-  /**
-   * The name actually stored for this upload -- either the caller's own
-   * (validated) `name` field, or the server's deriveResumeName(fileName)
-   * fallback when that field was omitted (see createAnonymousResumeUpload/
-   * resolveResumeName). Added for epic 2876bb5 child B (the splash upload
-   * UI): the UI needs to RENDER a prefilled, editable name, and the only
-   * honest way to do that without re-deriving the same filename -> name
-   * logic a second time on the client (and risking the two drifting) is
-   * to hand back what the server actually wrote. See that ticket for why
-   * "one source of truth" won out over a parallel client-side deriver.
-   */
-  name: string;
 }
+
+/**
+ * The default name for a resume uploaded through THIS route when `name`
+ * is omitted -- epic 2876bb5 decision 2, REVISED 2026-12-09. The original
+ * decision derived a default from the filename; Nicole, after seeing
+ * that implementation, rejected inference entirely: "I don't think it
+ * should infer... just call it resume 1 and make them, or give them the
+ * option to rename." A plain literal, not a computed one: this route is
+ * unauthenticated (a resume row is inserted with `user_id` NULL and
+ * linked later in the OAuth callback), so "how many resumes does this
+ * user have?" is unanswerable here -- but the FIRST pre-auth upload is
+ * always exactly this one, by construction. Numbering beyond 1, and
+ * renaming, both live in child E (ticket 7dff538, PATCH /resumes/:id)
+ * once a session exists to make "how many" a meaningful question.
+ *
+ * This is product-facing behavior, deliberately kept here rather than as
+ * a fallback inside createAnonymousResumeUpload (src/db/queries.ts): that
+ * function's own fallback is a data-integrity backstop for OTHER callers
+ * (mostly test fixtures) that don't care what a resume is named at all,
+ * not the real default this route promises its users.
+ */
+const DEFAULT_FIRST_RESUME_NAME = "Resume 1";
 
 /**
  * The wire shape for a resume everywhere it's returned to a signed-in
@@ -237,16 +247,23 @@ export function registerResumeRoutes(app: FastifyInstance): void {
       // request (epic 2876bb5 decision 2's server-side half: "the server
       // must never accept a nameless resume" covers a bad explicit name
       // too, not just a missing one). An OMITTED field is NOT an error --
-      // that's the pre-auth-friendly half of decision 2 -- it's left
-      // undefined here and createAnonymousResumeUpload's own
-      // resolveResumeName falls back to deriveResumeName(fileName).
-      let name: string | undefined;
+      // that's the pre-auth-friendly half of decision 2 -- it defaults to
+      // the literal DEFAULT_FIRST_RESUME_NAME ("Resume 1"), not anything
+      // derived from the file. See decision 2's REVISION (2026-12-09):
+      // the splash upload UI (ticket 7d905d5) used to prefill an editable
+      // field from a filename-derived guess; Nicole rejected inference
+      // outright in favor of this flat default plus a later, SESSIONED
+      // rename (child E, PATCH /resumes/:id) -- never on this pre-auth
+      // route.
+      let name: string;
       if (rawName !== undefined) {
         const nameResult = validateResumeName(rawName);
         if (!nameResult.ok) {
           return badRequest(reply, "invalid_name", nameResult.message);
         }
         name = nameResult.value;
+      } else {
+        name = DEFAULT_FIRST_RESUME_NAME;
       }
 
       // A fresh, unguessable token every upload -- see src/db/queries.ts's
@@ -258,7 +275,7 @@ export function registerResumeRoutes(app: FastifyInstance): void {
       // accepted gap as "uploaded, never signed in" (see the resumes
       // migration's header comment), not a new one.
       const token = generateToken();
-      const resume = await createAnonymousResumeUpload({
+      await createAnonymousResumeUpload({
         correlationTokenHash: hashToken(token),
         fileName,
         contentType,
@@ -276,7 +293,7 @@ export function registerResumeRoutes(app: FastifyInstance): void {
 
       reply.setCookie(RESUME_TOKEN_COOKIE_NAME, token, resumeTokenCookieOptions());
 
-      return { status: "received", name: resume.name };
+      return { status: "received" };
     },
   );
 
