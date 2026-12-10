@@ -145,9 +145,28 @@ function readSignInError(): string | null {
  * for, so it must not leave "/" sitting in history for Back to bounce off
  * of again.
  */
+/**
+ * Save states for the post-upload, editable resume-name field (epic
+ * 2876bb5 decision 2 / ticket 7d905d5). Deliberately its OWN state, never
+ * folded into `uploadState`: saving (or failing to save) an edited name
+ * must not move the page out of "success" -- that would flicker the
+ * "Sign in with Google" button back to disabled, which the ticket's
+ * acceptance criteria explicitly forbids ("the name field must NOT gate
+ * the Google sign-in button").
+ */
+type NameSaveState = "idle" | "saving" | "error";
+
 export default function SplashPage() {
   const [uploadState, setUploadState] = useState<UploadState>("idle");
   const [fileName, setFileName] = useState<string | null>(null);
+  // The actual File object from the successful upload, kept so an edited
+  // name can be sent via the same POST /onboarding/resume contract the
+  // server exposes for it (there is no unauthenticated rename route -- see
+  // handleSaveName below and lib/api.ts's uploadResume doc comment).
+  const [uploadedFile, setUploadedFile] = useState<File | null>(null);
+  const [resumeName, setResumeName] = useState("");
+  const [nameSaveState, setNameSaveState] = useState<NameSaveState>("idle");
+  const [nameError, setNameError] = useState<string | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
   const [signInError] = useState<string | null>(readSignInError);
   const [gateState, setGateState] = useState<SplashGateState>("checking");
@@ -240,6 +259,14 @@ export default function SplashPage() {
   // drift between the two.
   async function handleFile(file: File) {
     setFileName(file.name);
+    // A fresh selection always starts a fresh upload cycle -- clear any
+    // leftover name-edit state from a previous file so a stale error (or
+    // a stale edited name that no longer matches this file) can't survive
+    // onto the new one.
+    setUploadedFile(null);
+    setResumeName("");
+    setNameSaveState("idle");
+    setNameError(null);
 
     if (file.size > MAX_RESUME_SIZE_BYTES) {
       setUploadState("too-large");
@@ -249,11 +276,64 @@ export default function SplashPage() {
     setUploadState("uploading");
 
     try {
+      // `name` deliberately omitted here: the server derives one from the
+      // filename (epic 2876bb5 decision 2) so the FIRST upload never needs
+      // the visitor to type anything. The result is prefilled into the
+      // editable field below once it comes back.
       const result = await uploadResume(file);
-      setUploadState(result.ok ? "success" : "error");
+      if (result.ok) {
+        setUploadedFile(file);
+        setResumeName(result.name);
+        setUploadState("success");
+      } else {
+        setUploadState("error");
+      }
     } catch {
       setUploadState("error");
     }
+  }
+
+  function handleNameChange(event: ChangeEvent<HTMLInputElement>) {
+    setResumeName(event.target.value);
+    if (nameError !== null) setNameError(null);
+  }
+
+  /**
+   * Commits an edited resume name. There is no unauthenticated rename
+   * endpoint (PATCH /resumes/:id requires a signed-in session, and this is
+   * all pre-auth) -- POST /onboarding/resume's own optional `name` field
+   * is the only pre-auth contract for changing it (ticket 7d905d5's own
+   * scope notes, echoing apps/api's resumes/routes.ts), so this re-sends
+   * the already-uploaded file together with the edited name. That leaves
+   * the earlier anonymous row orphaned under the now-superseded
+   * correlation cookie -- the same accepted gap as any other re-upload
+   * before sign-in (see that route's own comment), not a new one this
+   * introduces.
+   *
+   * Deliberately does NOT touch `uploadState` -- see NameSaveState's doc
+   * comment above for why the sign-in button must never flicker because
+   * of this.
+   */
+  async function handleSaveName() {
+    if (uploadedFile === null) return;
+
+    setNameSaveState("saving");
+    setNameError(null);
+
+    const result = await uploadResume(uploadedFile, resumeName);
+
+    if (result.ok) {
+      setResumeName(result.name);
+      setNameSaveState("idle");
+      return;
+    }
+
+    setNameSaveState("error");
+    setNameError(
+      result.error === "invalid_name" && result.message
+        ? result.message
+        : "Couldn't save that name. Mind trying again?",
+    );
   }
 
   async function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
@@ -356,9 +436,7 @@ export default function SplashPage() {
             <CardHeader>
               <CardTitle>Upload your resume</CardTitle>
               <CardDescription>
-                Drop your resume here so I know your background and can match you with roles worth
-                your time. Nothing gets sent, applied to, or written on your behalf without you
-                saying so first.
+                So I can match you to roles worth your time. Nothing goes out without your say-so.
               </CardDescription>
             </CardHeader>
             <CardContent className="mt-auto">
@@ -392,11 +470,63 @@ export default function SplashPage() {
                 aria-live="polite"
               >
                 {uploadState === "uploading" && "Uploading..."}
-                {uploadState === "success" && `Got it — ${fileName} is in.`}
+                {uploadState === "success" &&
+                  `Got it — ${fileName} is in. You can add more resumes later.`}
                 {uploadState === "error" && "Something went wrong. Mind trying again?"}
                 {uploadState === "too-large" &&
                   `${fileName} is over 10MB — try a smaller file, or a plain-text export of it.`}
               </p>
+
+              {/*
+                Epic 2876bb5 decision 2: a resume name is required, but
+                PREFILLED (from the server's own deriveResumeName -- see
+                lib/api.ts's uploadResume) and editable, never blocking.
+                Rendered only in the success state -- there is nothing to
+                name before a file has actually been stored, and this is
+                exactly the "add more resumes later" cue's own moment, not
+                the pre-upload card the rest of this component keeps as
+                short as Nicole asked for.
+              */}
+              {uploadState === "success" && (
+                <div className="mt-3 flex flex-col gap-1.5">
+                  <label
+                    htmlFor="resume-name-input"
+                    className="text-xs font-medium text-muted-foreground"
+                  >
+                    Resume name
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      id="resume-name-input"
+                      data-testid="resume-name-input"
+                      type="text"
+                      value={resumeName}
+                      onChange={handleNameChange}
+                      className="flex-1 rounded-md border border-border bg-background px-3 py-1.5 text-sm text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      data-testid="resume-name-save"
+                      onClick={handleSaveName}
+                      disabled={nameSaveState === "saving"}
+                    >
+                      {nameSaveState === "saving" ? "Saving…" : "Save"}
+                    </Button>
+                  </div>
+                  {/*
+                    Same <output> pattern as the sign-in error banner above
+                    -- implicit ARIA "status" role, rendered only when there
+                    is something to say.
+                  */}
+                  {nameError !== null && (
+                    <output data-testid="resume-name-error" className="text-xs text-destructive">
+                      {nameError}
+                    </output>
+                  )}
+                </div>
+              )}
             </CardContent>
           </Card>
         </motion.div>

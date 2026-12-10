@@ -54,6 +54,18 @@ import { validateResumeName } from "./name.js";
 
 export interface OnboardingResumeResponse {
   status: "received";
+  /**
+   * The name actually stored for this upload -- either the caller's own
+   * (validated) `name` field, or the server's deriveResumeName(fileName)
+   * fallback when that field was omitted (see createAnonymousResumeUpload/
+   * resolveResumeName). Added for epic 2876bb5 child B (the splash upload
+   * UI): the UI needs to RENDER a prefilled, editable name, and the only
+   * honest way to do that without re-deriving the same filename -> name
+   * logic a second time on the client (and risking the two drifting) is
+   * to hand back what the server actually wrote. See that ticket for why
+   * "one source of truth" won out over a parallel client-side deriver.
+   */
+  name: string;
 }
 
 /**
@@ -246,7 +258,7 @@ export function registerResumeRoutes(app: FastifyInstance): void {
       // accepted gap as "uploaded, never signed in" (see the resumes
       // migration's header comment), not a new one.
       const token = generateToken();
-      await createAnonymousResumeUpload({
+      const resume = await createAnonymousResumeUpload({
         correlationTokenHash: hashToken(token),
         fileName,
         contentType,
@@ -264,7 +276,7 @@ export function registerResumeRoutes(app: FastifyInstance): void {
 
       reply.setCookie(RESUME_TOKEN_COOKIE_NAME, token, resumeTokenCookieOptions());
 
-      return { status: "received" };
+      return { status: "received", name: resume.name };
     },
   );
 

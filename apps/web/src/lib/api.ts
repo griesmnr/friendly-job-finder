@@ -31,10 +31,9 @@ import type {
 // servers in CI.
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "/api";
 
-export interface UploadResumeResult {
-  ok: boolean;
-  status: number;
-}
+export type UploadResumeResult =
+  | { ok: true; status: number; name: string }
+  | { ok: false; status: number; error?: string; message?: string };
 
 /**
  * Where the "Sign in with Google" button points: apps/api's
@@ -660,18 +659,75 @@ export function dismissApplicationPreferencesNudge(): Promise<NudgeDismissedResu
 }
 
 /**
- * Sends the resume file to the stub onboarding endpoint. The endpoint does
- * not parse or persist the file yet (future ticket) -- this call only
- * confirms the upload round-tripped.
+ * Sends the resume file to POST /onboarding/resume -- the pre-auth upload
+ * apps/api's resumes/routes.ts persists for real (ticket 95e99a7, extended
+ * by 63b9edb). `name` is OPTIONAL and, when omitted, the server derives one
+ * from the filename (deriveResumeName) -- see epic 2876bb5 decision 2 and
+ * SplashPage.tsx's own doc comment for why a pre-auth required name field
+ * would be the wrong call on the app's main conversion step. Passing a
+ * `name` here is how SplashPage sends an EDITED name: the only contract the
+ * server exposes pre-auth for changing it is re-uploading the same file
+ * with the corrected name field (there is no unauthenticated rename route;
+ * PATCH /resumes/:id requires a session) -- see that route's own comment
+ * for the accepted "earlier anonymous row goes orphaned" consequence,
+ * which already exists for an ordinary re-upload and isn't new here.
+ *
+ * The response's `name` field is what the server actually stored --
+ * SplashPage renders THIS, not a client-side re-derivation, so the two can
+ * never drift (see OnboardingResumeResponse's own doc comment in
+ * apps/api/src/resumes/routes.ts for why that one-source-of-truth choice
+ * was preferred over duplicating deriveResumeName's exact algorithm here).
+ *
+ * Same never-rejects, discriminated-result contract as every other call in
+ * this module (see listApplications's comment for the two failure modes --
+ * fetch itself rejecting, or a response whose body isn't the JSON shape
+ * expected -- both folded into a `status: 0` failure). A 400's `error`/
+ * `message` (e.g. `invalid_name`) are threaded through on failure so the
+ * caller can surface the server's own rejection reason instead of a generic
+ * one -- see SplashPage.tsx's name-save handling.
  */
-export async function uploadResume(file: File): Promise<UploadResumeResult> {
+export async function uploadResume(file: File, name?: string): Promise<UploadResumeResult> {
   const formData = new FormData();
   formData.append("resume", file);
+  if (name !== undefined) {
+    formData.append("name", name);
+  }
 
-  const response = await fetch(`${API_BASE_URL}/onboarding/resume`, {
-    method: "POST",
-    body: formData,
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}/onboarding/resume`, {
+      method: "POST",
+      body: formData,
+    });
+  } catch {
+    return { ok: false, status: 0 };
+  }
 
-  return { ok: response.ok, status: response.status };
+  if (!response.ok) {
+    try {
+      const body = (await response.json()) as { error?: unknown; message?: unknown } | null;
+      return {
+        ok: false,
+        status: response.status,
+        error: typeof body?.error === "string" ? body.error : undefined,
+        message: typeof body?.message === "string" ? body.message : undefined,
+      };
+    } catch {
+      return { ok: false, status: response.status };
+    }
+  }
+
+  try {
+    const data = (await response.json()) as { name?: unknown } | null;
+    if (typeof data?.name !== "string" || data.name.trim() === "") {
+      // Malformed success body -- same "don't trust a 200 whose shape is
+      // wrong" posture as getSuggestedTitles above; a resume name must
+      // never render as empty, so this is reported as a failure rather
+      // than passed through.
+      return { ok: false, status: 0 };
+    }
+    return { ok: true, status: response.status, name: data.name };
+  } catch {
+    return { ok: false, status: 0 };
+  }
 }

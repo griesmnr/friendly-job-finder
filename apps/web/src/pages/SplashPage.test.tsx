@@ -27,14 +27,58 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+/**
+ * Stubs global fetch to answer per-URL overrides (matched by substring,
+ * same style as this file's existing landing-page stubSession), falling
+ * back to a bare empty-body 200 for anything else not named. Used by the
+ * resume-name tests below, which need POST /onboarding/resume to answer a
+ * specific derived/edited name without having to special-case every other
+ * call (GET /auth/session included) just to get there.
+ */
+function stubFetchByUrl(overrides: Record<string, () => Response>) {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      for (const [match, factory] of Object.entries(overrides)) {
+        if (url.includes(match)) {
+          return Promise.resolve(factory());
+        }
+      }
+      return Promise.resolve(new Response(null, { status: 200 }));
+    }),
+  );
+}
+
 describe("SplashPage", () => {
   beforeEach(() => {
-    // A 200 with an empty body: GET /auth/session's own getSession() call
-    // (fired on mount) fails to parse this as JSON and reports
-    // { ok: false, status: 0 } -- the same outcome as "not signed in" --
-    // which is the right default for every test below that isn't
-    // specifically exercising the signed-in redirect decision tree.
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 200 })));
+    // A 200 with a JSON body shaped like a successful upload response
+    // ({ status: "received", name: ... }). GET /auth/session's own
+    // getSession() call (fired on mount) parses this fine but finds no
+    // `hasResume`/`user` of its own in it, so `hasResume` reads as
+    // `false` and this still reports the "not signed in / no resume
+    // linked" outcome -- the right default for every test below that
+    // isn't specifically exercising the signed-in redirect decision tree.
+    // Shaped as a successful upload response (rather than an empty body,
+    // as this used to be) so every test that uploads a file via this
+    // default stub gets a real `name` back and the resume-name field
+    // prefills instead of erroring.
+    //
+    // mockImplementation, NOT mockResolvedValue: a Response body can only
+    // be read once, and both GET /auth/session (on mount) and POST
+    // /onboarding/resume (on upload) now call response.json() in the same
+    // test. mockResolvedValue would hand out the exact same Response
+    // object to both calls -- the second .json() would throw "body stream
+    // already read", silently turning every upload in this file into an
+    // "error" state. A fresh Response per call avoids that.
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockImplementation(() =>
+          Promise.resolve(jsonResponse({ status: "received", name: "Resume" })),
+        ),
+    );
     window.history.replaceState({}, "", "/");
   });
 
@@ -244,7 +288,7 @@ describe("SplashPage", () => {
     // retry -- otherwise the retry the error message invites is a no-op.
     expect(input.value).toBe("");
 
-    vi.mocked(fetch).mockResolvedValue(new Response(null, { status: 200 }));
+    vi.mocked(fetch).mockResolvedValue(jsonResponse({ status: "received", name: "Resume" }));
     fireEvent.change(input, { target: { files: [file] } });
 
     await waitFor(() => {
@@ -433,9 +477,147 @@ describe("SplashPage", () => {
 
     expect(screen.getByTestId("resume-upload-dropzone")).toBeInTheDocument();
     expect(screen.queryByText(/^optional$/i)).not.toBeInTheDocument();
-    expect(screen.getByText(/without you saying so first/i)).toBeInTheDocument();
+    // Shortened copy (ticket 7d905d5) still carries the same consent
+    // promise, just not in these exact words anymore -- see the dedicated
+    // card-copy test below for the full replacement text.
+    expect(screen.getByText(/without your say-so/i)).toBeInTheDocument();
     expect(screen.queryByText(/step 1/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/step 2/i)).not.toBeInTheDocument();
+  });
+
+  it("keeps the pre-upload card copy short while still saying why the resume is wanted and that nothing goes out without consent", async () => {
+    // Ticket 7d905d5: Nicole's own words were that the previous (35-word)
+    // copy already read as too long. This checks the replacement both
+    // says what it needs to AND is materially shorter -- not just
+    // different text of the same length.
+    await renderSplash();
+
+    const description = screen.getByText(/so i can match you to roles worth your time/i);
+    expect(description).toBeInTheDocument();
+    expect(description.textContent).toMatch(/without your say-so/i);
+    expect(description.textContent?.trim().split(/\s+/).length).toBeLessThanOrEqual(20);
+  });
+
+  describe("resume name (ticket 7d905d5, epic 2876bb5 decision 2)", () => {
+    it("shows the add-more-resumes-later cue only after a successful upload, not on the pre-upload card", async () => {
+      await renderSplash();
+
+      // Not present before any upload -- this is deliberately NOT part of
+      // the (already too wordy, per Nicole) pre-upload card copy.
+      expect(screen.queryByText(/add more resumes later/i)).not.toBeInTheDocument();
+
+      const file = new File(["%PDF-1.4 fake resume"], "resume.pdf", { type: "application/pdf" });
+      const input = screen.getByTestId("resume-upload-input") as HTMLInputElement;
+      fireEvent.change(input, { target: { files: [file] } });
+
+      await waitFor(() => {
+        expect(screen.getByText(/add more resumes later/i)).toBeInTheDocument();
+      });
+    });
+
+    it("prefills an editable resume name from the server's derived name after upload, without gating sign-in on it", async () => {
+      stubFetchByUrl({
+        "/onboarding/resume": () => jsonResponse({ status: "received", name: "Frontend Resume" }),
+      });
+      await renderSplash();
+
+      const file = new File(["%PDF-1.4 fake resume"], "Frontend_Resume.pdf", {
+        type: "application/pdf",
+      });
+      const input = screen.getByTestId("resume-upload-input") as HTMLInputElement;
+      fireEvent.change(input, { target: { files: [file] } });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it/i);
+      });
+
+      const nameInput = screen.getByTestId("resume-name-input") as HTMLInputElement;
+      // Prefilled from the SERVER's response, not re-derived client-side --
+      // and never empty, since the ticket requires a name to always exist
+      // without ever blocking on it.
+      expect(nameInput.value).toBe("Frontend Resume");
+      expect(nameInput.value).not.toBe("");
+
+      // The name field must never gate "Sign in with Google" -- that's
+      // governed purely by uploadState === "success" (ticket 95e99a7),
+      // unaffected by anything in this field.
+      const cta = screen.getByTestId("google-sign-in-cta");
+      expect(cta.tagName).toBe("A");
+      expect(cta).toHaveAttribute("href", "/api/auth/google");
+    });
+
+    it("lets the user edit the prefilled name and save it, sending the edit via the same upload contract (no unauthenticated rename route exists)", async () => {
+      stubFetchByUrl({
+        "/onboarding/resume": () => jsonResponse({ status: "received", name: "Resume" }),
+      });
+      await renderSplash();
+
+      const file = new File(["%PDF-1.4 fake resume"], "resume.pdf", { type: "application/pdf" });
+      const input = screen.getByTestId("resume-upload-input") as HTMLInputElement;
+      fireEvent.change(input, { target: { files: [file] } });
+
+      await waitFor(() => {
+        expect((screen.getByTestId("resume-name-input") as HTMLInputElement).value).toBe("Resume");
+      });
+
+      // Swap the stub so the save round-trip reflects what the server
+      // would actually store for the edited value.
+      stubFetchByUrl({
+        "/onboarding/resume": () =>
+          jsonResponse({ status: "received", name: "Senior Engineer Resume" }),
+      });
+
+      const nameInput = screen.getByTestId("resume-name-input") as HTMLInputElement;
+      fireEvent.change(nameInput, { target: { value: "Senior Engineer Resume" } });
+      fireEvent.click(screen.getByTestId("resume-name-save"));
+
+      await waitFor(() => {
+        expect((screen.getByTestId("resume-name-input") as HTMLInputElement).value).toBe(
+          "Senior Engineer Resume",
+        );
+      });
+
+      // Saving (successfully) must not have disturbed uploadState or the
+      // sign-in gate.
+      expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it/i);
+      expect(screen.getByTestId("google-sign-in-cta")).toHaveAttribute("href", "/api/auth/google");
+    });
+
+    it("surfaces the server's invalid_name rejection when the name is cleared and saved, without disabling sign-in", async () => {
+      stubFetchByUrl({
+        "/onboarding/resume": () => jsonResponse({ status: "received", name: "Resume" }),
+      });
+      await renderSplash();
+
+      const file = new File(["%PDF-1.4 fake resume"], "resume.pdf", { type: "application/pdf" });
+      const input = screen.getByTestId("resume-upload-input") as HTMLInputElement;
+      fireEvent.change(input, { target: { files: [file] } });
+
+      await waitFor(() => {
+        expect((screen.getByTestId("resume-name-input") as HTMLInputElement).value).toBe("Resume");
+      });
+
+      stubFetchByUrl({
+        "/onboarding/resume": () =>
+          jsonResponse({ error: "invalid_name", message: "name must not be empty." }, 400),
+      });
+
+      const nameInput = screen.getByTestId("resume-name-input") as HTMLInputElement;
+      fireEvent.change(nameInput, { target: { value: "   " } });
+      fireEvent.click(screen.getByTestId("resume-name-save"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-name-error").textContent).toMatch(/must not be empty/i);
+      });
+
+      // A rejected name save is visible but must NOT disable sign-in --
+      // this is the "never blocking" half of the ticket's acceptance
+      // criteria. The already-uploaded resume stays named "Resume".
+      expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it/i);
+      const cta = screen.getByTestId("google-sign-in-cta");
+      expect(cta.tagName).toBe("A");
+      expect(cta).toHaveAttribute("href", "/api/auth/google");
+    });
   });
 
   /**
