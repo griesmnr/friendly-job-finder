@@ -954,6 +954,17 @@ describe("ApplicationPreferencesPage", () => {
       // The amount input disappears once a non-fixed option is chosen.
       expect(screen.queryByTestId("fixedSalaryAskUsd-input")).not.toBeInTheDocument();
 
+      // Switching back to 'fixed amount' shows the input EMPTY, not the
+      // stale 140000 -- this is the half the test's old name claimed but
+      // never actually checked. Without the page's own clear-on-change
+      // (not just fromForm's defensive null on save), this would still
+      // read "140000" here.
+      fireEvent.click(screen.getByTestId("salaryAsk-option-fixed_amount"));
+      expect(screen.getByTestId("fixedSalaryAskUsd-input")).toHaveValue("");
+
+      // Back to a savable, non-fixed choice.
+      fireEvent.click(screen.getByTestId("salaryAsk-option-range_midpoint"));
+
       clickSave();
       await waitFor(() => {
         expect(window.location.pathname).toBe("/dashboard");

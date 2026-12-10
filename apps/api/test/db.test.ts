@@ -1,4 +1,4 @@
-import { APPLICATION_STATUSES, LEVEL_FITS } from "@friendly-job-finder/shared";
+import { APPLICATION_STATUSES, LEVEL_FITS, SALARY_ASKS } from "@friendly-job-finder/shared";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { closePool, getPool } from "../src/db/client.js";
 import {
@@ -352,6 +352,35 @@ describe("schema drift guards", () => {
     ).sort();
 
     expect(allowedInDb).toEqual([...LEVEL_FITS].sort());
+  });
+
+  it("keeps application_preferences' salary_ask CHECK constraint in sync with packages/shared's SALARY_ASKS", async () => {
+    // Same reasoning as the two guards above. Migration 1797400000000
+    // freezes the allowed list as a literal rather than importing
+    // SALARY_ASKS (see that migration's header), so this test is the only
+    // thing that would notice the frozen literal and the shared constant
+    // drifting apart. Without it: add a fifth value to SALARY_ASKS with no
+    // new migration, and PUT /application-preferences accepts it at the
+    // route (isSalaryAsk says yes) but the database's CHECK rejects the
+    // INSERT/UPDATE, surfacing as a 500 database_error instead of a 400 --
+    // and nothing in the suite would say why. If SALARY_ASKS ever changes,
+    // the fix is a NEW migration that drops and re-adds this CHECK, never
+    // an edit to an applied one.
+    const result = await pool.query<{ definition: string }>(
+      `SELECT pg_get_constraintdef(oid) AS definition
+       FROM pg_constraint
+       WHERE conrelid = 'application_preferences'::regclass
+         AND conname = 'application_preferences_salary_ask_check'`,
+    );
+
+    expect(result.rows).toHaveLength(1);
+
+    const allowedInDb = Array.from(
+      result.rows[0].definition.matchAll(/'([^']*)'::text/g),
+      (match) => match[1],
+    ).sort();
+
+    expect(allowedInDb).toEqual([...SALARY_ASKS].sort());
   });
 });
 

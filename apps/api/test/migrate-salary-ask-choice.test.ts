@@ -152,11 +152,23 @@ describe("salary-ask-choice-drop-target-location migration (ticket a2830b9)", ()
         `UPDATE ${s}.application_preferences SET salary_ask = NULL, fixed_salary_ask_usd = NULL WHERE user_id = $1`,
         [userId],
       );
-      // A non-fixed choice with no amount: passes.
-      await pool.query(
-        `UPDATE ${s}.application_preferences SET salary_ask = 'range_top' WHERE user_id = $1`,
-        [userId],
-      );
+      // Every non-fixed choice, with no amount, passes -- including
+      // 'range_midpoint' specifically, the one value Nicole's old boolean
+      // was actually about (acceptsPostedSalaryMidpoint). Exercising all
+      // three, not just one, is what would catch a typo'd literal such as
+      // 'range_middle' here rather than only via the API suite running
+      // against an already-migrated database.
+      for (const salaryAsk of ["range_bottom", "range_midpoint", "range_top"]) {
+        await pool.query(
+          `UPDATE ${s}.application_preferences SET salary_ask = $2 WHERE user_id = $1`,
+          [userId, salaryAsk],
+        );
+        const stored = await pool.query<{ salary_ask: string }>(
+          `SELECT salary_ask FROM ${s}.application_preferences WHERE user_id = $1`,
+          [userId],
+        );
+        expect(stored.rows[0].salary_ask).toBe(salaryAsk);
+      }
 
       // The enum CHECK rejects anything off the frozen list.
       await expect(
