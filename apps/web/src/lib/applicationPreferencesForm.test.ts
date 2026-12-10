@@ -26,11 +26,11 @@ const FULL: ApplicationPreferences = {
   usCitizen: true,
   canStartImmediately: true,
   currentLocation: "Portland, OR",
-  targetLocation: "Seattle, WA",
   willingToRelocate: false,
   officeDaysOk: true,
   maxTravelPercent: 40,
-  acceptsPostedSalaryMidpoint: true,
+  salaryAsk: "fixed_amount",
+  fixedSalaryAskUsd: 140000,
   minAnnualSalaryUsd: 100000,
   optInNewsletters: false,
   optInJobAlerts: true,
@@ -62,11 +62,11 @@ const EMPTY: ApplicationPreferences = {
   usCitizen: null,
   canStartImmediately: null,
   currentLocation: null,
-  targetLocation: null,
   willingToRelocate: null,
   officeDaysOk: null,
   maxTravelPercent: null,
-  acceptsPostedSalaryMidpoint: null,
+  salaryAsk: null,
+  fixedSalaryAskUsd: null,
   minAnnualSalaryUsd: null,
   optInNewsletters: false,
   optInJobAlerts: false,
@@ -207,6 +207,34 @@ describe("fromForm normalising and validation", () => {
     ["the same skill twice", [newSkillRow("Python", "7"), newSkillRow("Python ", "3")]],
   ])("rejects %s", (_label, skills) => {
     expect(fromForm(withForm({ skills }))).toMatchObject({ ok: false, field: "skillRatings" });
+  });
+});
+
+describe("salaryAsk / fixedSalaryAskUsd (ticket a2830b9)", () => {
+  it("rejects 'fixed_amount' with no amount, naming fixedSalaryAskUsd", () => {
+    const result = fromForm(withForm({ salaryAsk: "fixed_amount", fixedSalaryAskUsd: "" }));
+    expect(result).toMatchObject({ ok: false, field: "fixedSalaryAskUsd" });
+  });
+
+  it("accepts 'fixed_amount' with an amount", () => {
+    const result = fromForm(withForm({ salaryAsk: "fixed_amount", fixedSalaryAskUsd: "140000" }));
+    expect(result).toMatchObject({
+      ok: true,
+      value: { salaryAsk: "fixed_amount", fixedSalaryAskUsd: 140000 },
+    });
+  });
+
+  it.each(["range_bottom", "range_midpoint", "range_top"] as const)(
+    "ignores a stray fixedSalaryAskUsd when salaryAsk is %s, rather than sending it",
+    (salaryAsk) => {
+      const result = fromForm(withForm({ salaryAsk, fixedSalaryAskUsd: "140000" }));
+      expect(result).toMatchObject({ ok: true, value: { salaryAsk, fixedSalaryAskUsd: null } });
+    },
+  );
+
+  it("ignores a stray fixedSalaryAskUsd when salaryAsk is null", () => {
+    const result = fromForm(withForm({ salaryAsk: null, fixedSalaryAskUsd: "140000" }));
+    expect(result).toMatchObject({ ok: true, value: { salaryAsk: null, fixedSalaryAskUsd: null } });
   });
 });
 

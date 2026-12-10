@@ -39,11 +39,11 @@ const DEFAULTS: ApplicationPreferences = {
   usCitizen: null,
   canStartImmediately: null,
   currentLocation: null,
-  targetLocation: null,
   willingToRelocate: null,
   officeDaysOk: null,
   maxTravelPercent: null,
-  acceptsPostedSalaryMidpoint: null,
+  salaryAsk: null,
+  fixedSalaryAskUsd: null,
   minAnnualSalaryUsd: null,
   optInNewsletters: false,
   optInJobAlerts: false,
@@ -76,11 +76,11 @@ const FULL: ApplicationPreferences = {
   usCitizen: true,
   canStartImmediately: true,
   currentLocation: "Portland, OR",
-  targetLocation: "Seattle, WA",
   willingToRelocate: false,
   officeDaysOk: true,
   maxTravelPercent: 40,
-  acceptsPostedSalaryMidpoint: true,
+  salaryAsk: "fixed_amount",
+  fixedSalaryAskUsd: 140000,
   minAnnualSalaryUsd: 100000,
   optInNewsletters: true,
   optInJobAlerts: true,
@@ -304,8 +304,9 @@ describe("ApplicationPreferencesPage", () => {
       expect(screen.getByTestId("authorizedToWorkInUs-option-yes")).toBeChecked();
       expect(screen.getByTestId("requiresSponsorship-option-no")).toBeChecked();
       expect(screen.getByTestId("currentLocation-input")).toHaveValue("Portland, OR");
-      expect(screen.getByTestId("targetLocation-input")).toHaveValue("Seattle, WA");
       expect(screen.getByTestId("maxTravelPercent-input")).toHaveValue("40");
+      expect(screen.getByTestId("salaryAsk-option-fixed_amount")).toBeChecked();
+      expect(screen.getByTestId("fixedSalaryAskUsd-input")).toHaveValue("140000");
       expect(screen.getByTestId("minAnnualSalaryUsd-input")).toHaveValue("100000");
       expect(screen.getByTestId("optInSms-checkbox")).toBeChecked();
       expect(screen.getByTestId("backgroundCheckConsent-checkbox")).toBeChecked();
@@ -342,12 +343,12 @@ describe("ApplicationPreferencesPage", () => {
       fireEvent.click(screen.getByTestId("canStartImmediately-option-yes"));
       // Location
       setText("currentLocation-input", "Portland, OR");
-      setText("targetLocation-input", "Seattle, WA");
       fireEvent.click(screen.getByTestId("willingToRelocate-option-no"));
       fireEvent.click(screen.getByTestId("officeDaysOk-option-yes"));
       setText("maxTravelPercent-input", "40");
       // Pay
-      fireEvent.click(screen.getByTestId("acceptsPostedSalaryMidpoint-option-yes"));
+      fireEvent.click(screen.getByTestId("salaryAsk-option-fixed_amount"));
+      setText("fixedSalaryAskUsd-input", "140000");
       setText("minAnnualSalaryUsd-input", "$100,000");
       // Opt-ins
       for (const key of ["optInNewsletters", "optInJobAlerts", "optInSms", "optInWhatsapp"]) {
@@ -929,6 +930,38 @@ describe("ApplicationPreferencesPage", () => {
         expect(status()).toHaveTextContent(/Give "Python" a rating/);
       });
       expect(api.calls("PUT", PREFS_URL)).toHaveLength(0);
+    });
+
+    it("choosing 'fixed amount' with no amount blocks the save, visibly, before any request", async () => {
+      const api = stubApi();
+      await renderReady();
+
+      fireEvent.click(screen.getByTestId("salaryAsk-option-fixed_amount"));
+      clickSave();
+
+      await waitFor(() => {
+        expect(status()).toHaveTextContent(/Fixed amount to ask for.*required/i);
+      });
+      expect(api.calls("PUT", PREFS_URL)).toHaveLength(0);
+    });
+
+    it("switching away from 'fixed amount' clears the amount input and never sends it", async () => {
+      const api = stubApi({ prefs: FULL, configured: true }); // FULL: salaryAsk 'fixed_amount', 140000
+      await renderReady();
+      expect(screen.getByTestId("fixedSalaryAskUsd-input")).toHaveValue("140000");
+
+      fireEvent.click(screen.getByTestId("salaryAsk-option-range_midpoint"));
+      // The amount input disappears once a non-fixed option is chosen.
+      expect(screen.queryByTestId("fixedSalaryAskUsd-input")).not.toBeInTheDocument();
+
+      clickSave();
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/dashboard");
+      });
+      expect(JSON.parse(api.calls("PUT", PREFS_URL)[0].body as string)).toMatchObject({
+        salaryAsk: "range_midpoint",
+        fixedSalaryAskUsd: null,
+      });
     });
   });
 

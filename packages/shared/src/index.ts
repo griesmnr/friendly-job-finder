@@ -466,6 +466,29 @@ export function isSubmissionMode(value: unknown): value is SubmissionMode {
   return typeof value === "string" && (SUBMISSION_MODES as readonly string[]).includes(value);
 }
 
+/**
+ * What ApplyBot should ask for when a posting shows a salary RANGE
+ * (ticket a2830b9, replacing the old yes/no "ask for the midpoint?"):
+ * the bottom of the range, its midpoint, the top of the range, or a
+ * fixed amount the user names separately (see
+ * ApplicationPreferences.fixedSalaryAskUsd). This is a different
+ * question from `minAnnualSalaryUsd` ("Never under"): that one is a
+ * walk-away FLOOR, this one is what the bot actively asks for -- see
+ * that field's own doc comment.
+ */
+export type SalaryAsk = "range_bottom" | "range_midpoint" | "range_top" | "fixed_amount";
+
+export const SALARY_ASKS: readonly SalaryAsk[] = [
+  "range_bottom",
+  "range_midpoint",
+  "range_top",
+  "fixed_amount",
+];
+
+export function isSalaryAsk(value: unknown): value is SalaryAsk {
+  return typeof value === "string" && (SALARY_ASKS as readonly string[]).includes(value);
+}
+
 /** Skill ratings are whole numbers in this inclusive range (e.g. Python 7/10). */
 export const SKILL_RATING_MIN = 0;
 export const SKILL_RATING_MAX = 10;
@@ -509,17 +532,38 @@ export interface ApplicationPreferences {
 
   // Location
   currentLocation: string | null;
-  /** Where the user is moving to, e.g. "Seattle, WA". Null when not relocating. */
-  targetLocation: string | null;
   willingToRelocate: boolean | null;
   officeDaysOk: boolean | null;
   /** Most travel the user accepts, as a whole percentage 0-100 (e.g. 40). */
   maxTravelPercent: number | null;
 
   // Pay
-  /** Accepts the midpoint of a posted salary range. */
-  acceptsPostedSalaryMidpoint: boolean | null;
-  /** "Never under $X": annual, whole US dollars. */
+  /**
+   * What to ask for when a salary RANGE is posted. Null means "not yet
+   * chosen" -- there is no default, and the UI must show no selection
+   * rather than guessing. Not backfilled from the old
+   * `acceptsPostedSalaryMidpoint` boolean this field replaced: `false`
+   * there meant "don't ask for the midpoint", which does not say which of
+   * the other three answers the user would actually want.
+   */
+  salaryAsk: SalaryAsk | null;
+  /**
+   * The amount to ask for when `salaryAsk` is "fixed_amount". Null
+   * whenever salaryAsk is anything else (including null). Deliberately a
+   * SEPARATE field from `minAnnualSalaryUsd` below -- conflating them
+   * would silently change the meaning of both: "Never under" is a
+   * walk-away FLOOR, while this is what the bot actively ASKS FOR. A user
+   * can sensibly have a floor of 100k and ask for 140k.
+   */
+  fixedSalaryAskUsd: number | null;
+  /**
+   * "Never under $X": annual, whole US dollars. This is NOT the same
+   * field as search_preferences.min_annual_salary_usd (ticket a452d00):
+   * that one filters which postings the user ever SEES; this one tells
+   * ApplyBot the floor it must never accept. Same number in both places
+   * is a plausible coincidence, not a given -- they are stored, labeled
+   * and validated completely independently.
+   */
   minAnnualSalaryUsd: number | null;
 
   // Opt-ins: always a real boolean, false unless the user turns it on.

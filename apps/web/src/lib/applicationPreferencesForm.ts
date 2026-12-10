@@ -30,7 +30,6 @@ export const TEXT_FIELDS = [
   "linkedinUrl",
   "githubUrl",
   "currentLocation",
-  "targetLocation",
   "howDidYouHearAboutUs",
 ] as const satisfies readonly (keyof ApplicationPreferences)[];
 export type TextField = (typeof TEXT_FIELDS)[number];
@@ -38,6 +37,7 @@ export type TextField = (typeof TEXT_FIELDS)[number];
 /** Whole-number fields, each with the API's own inclusive range. */
 export const INTEGER_FIELDS = {
   maxTravelPercent: { min: 0, max: 100 },
+  fixedSalaryAskUsd: { min: 0, max: 10_000_000 },
   minAnnualSalaryUsd: { min: 0, max: 10_000_000 },
   yearsOfExperience: { min: 0, max: 80 },
 } as const satisfies Partial<Record<keyof ApplicationPreferences, { min: number; max: number }>>;
@@ -75,11 +75,11 @@ export const FIELD_LABELS: Record<keyof ApplicationPreferences, string> = {
   usCitizen: "US citizen",
   canStartImmediately: "Can start immediately",
   currentLocation: "Current location",
-  targetLocation: "Moving to",
   willingToRelocate: "Willing to relocate",
   officeDaysOk: "In-office days OK",
   maxTravelPercent: "Most travel you'll accept",
-  acceptsPostedSalaryMidpoint: "Accept the posted range's midpoint",
+  salaryAsk: "What to ask for when a range is posted",
+  fixedSalaryAskUsd: "Fixed amount to ask for",
   minAnnualSalaryUsd: "Never under",
   optInNewsletters: "Newsletters",
   optInJobAlerts: "Job alerts",
@@ -149,7 +149,7 @@ export function toForm(prefs: ApplicationPreferences): ApplicationPreferencesFor
     canStartImmediately: prefs.canStartImmediately,
     willingToRelocate: prefs.willingToRelocate,
     officeDaysOk: prefs.officeDaysOk,
-    acceptsPostedSalaryMidpoint: prefs.acceptsPostedSalaryMidpoint,
+    salaryAsk: prefs.salaryAsk,
     optInNewsletters: prefs.optInNewsletters,
     optInJobAlerts: prefs.optInJobAlerts,
     optInSms: prefs.optInSms,
@@ -265,6 +265,21 @@ export function fromForm(form: ApplicationPreferencesForm): FromFormResult {
     integers[key] = parsed;
   }
 
+  // The fixed-amount value only means anything when "fixed amount" is the
+  // chosen salary ask. Any stray typed value left over from a previous
+  // selection is ignored (set to null) rather than sent, so switching away
+  // from "fixed amount" always clears it coherently even if the page
+  // itself hadn't already cleared the input.
+  if (form.salaryAsk !== "fixed_amount") {
+    integers.fixedSalaryAskUsd = null;
+  } else if (integers.fixedSalaryAskUsd === null) {
+    return {
+      ok: false,
+      field: "fixedSalaryAskUsd",
+      message: `${FIELD_LABELS.fixedSalaryAskUsd} is required when asking for a fixed amount.`,
+    };
+  }
+
   // A Map, then Object.fromEntries, so no skill name can ever touch the
   // result's prototype (belt and braces with the "__proto__" check below).
   const ratings = new Map<string, number>();
@@ -315,11 +330,11 @@ export function fromForm(form: ApplicationPreferencesForm): FromFormResult {
       usCitizen: form.usCitizen,
       canStartImmediately: form.canStartImmediately,
       currentLocation: text.currentLocation,
-      targetLocation: text.targetLocation,
       willingToRelocate: form.willingToRelocate,
       officeDaysOk: form.officeDaysOk,
       maxTravelPercent: integers.maxTravelPercent,
-      acceptsPostedSalaryMidpoint: form.acceptsPostedSalaryMidpoint,
+      salaryAsk: form.salaryAsk,
+      fixedSalaryAskUsd: integers.fixedSalaryAskUsd,
       minAnnualSalaryUsd: integers.minAnnualSalaryUsd,
       optInNewsletters: form.optInNewsletters,
       optInJobAlerts: form.optInJobAlerts,
