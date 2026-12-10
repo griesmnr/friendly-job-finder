@@ -473,6 +473,22 @@ export default function ApplicationPreferencesPage() {
         </div>
 
         <div className="flex flex-col gap-6">
+          <Section
+            title="Submission mode"
+            description="How far you'd want an application taken for you. Nothing submits anything yet -- this is saved for later."
+          >
+            <ChoiceGroup
+              name="submissionMode"
+              legend="When an application is ready"
+              options={SUBMISSION_MODE_OPTIONS}
+              value={form.submissionMode}
+              onChange={(value) => {
+                if (value !== null) update("submissionMode", value);
+              }}
+              clearable={false}
+            />
+          </Section>
+
           <Section title="Basics">
             <div className="grid gap-4 sm:grid-cols-3">
               {textInput("firstName", { autoComplete: "given-name" })}
@@ -763,22 +779,6 @@ export default function ApplicationPreferencesPage() {
                 not just future ones. Uncheck it any time to withdraw it.
               </p>
             </div>
-          </Section>
-
-          <Section
-            title="Submission mode"
-            description="How far you'd want an application taken for you. Nothing submits anything yet -- this is saved for later."
-          >
-            <ChoiceGroup
-              name="submissionMode"
-              legend="When an application is ready"
-              options={SUBMISSION_MODE_OPTIONS}
-              value={form.submissionMode}
-              onChange={(value) => {
-                if (value !== null) update("submissionMode", value);
-              }}
-              clearable={false}
-            />
           </Section>
 
           <div className="flex flex-wrap items-center gap-3">
