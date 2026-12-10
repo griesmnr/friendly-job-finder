@@ -61,6 +61,34 @@ export function ResumeScoreBars({
     return null;
   }
 
+  // Ticket 36edbc2 (epic 2876bb5's post-merge feedback): the bars arrived
+  // with no label at all, so Nicole -- the first real user, seeing her
+  // own card with exactly one resume checked -- could not tell what they
+  // measured. Her resume is named "Latest Impact"; next to a bare
+  // percentage that reads as plausibly as an attribute of the JOB as of
+  // her resume's match against it.
+  //
+  // DESIGN TENSION, resolved here rather than ignored (see the ticket):
+  // Nicole's literal ask was a label on EVERY card (option a). But the
+  // dashboard is a scanning surface, and a label repeated at 50+ cards is
+  // vertical noise she has not yet seen, because she only has one resume
+  // today. The thing the label actually fixes -- "what is this bar" --
+  // stops being a question the moment a SECOND named, checked resume
+  // shows up on the same card: two labeled bars are self-evidently a
+  // comparison, the same way the epic's own reasoning (decision 8) notes
+  // that a single bar has "nothing to compare against" while multiple
+  // bars carry that cue for free. So this renders the label ONLY while
+  // exactly one resume is checked (option c, progressive disclosure) --
+  // it covers every acceptance criterion here (which is itself scoped to
+  // the one-resume case) and costs zero extra lines once a user is
+  // checking 2-3 resumes, which is the normal case the comparison layout
+  // exists for. Report this choice to Nicole explicitly: this is a
+  // judgment call against her literal request, made because the ticket
+  // itself invited weighing the tradeoff rather than picking (a) by
+  // default, and it is trivially reverted to "always show" (drop the
+  // `=== 1` guard) if she'd rather have the per-card label every time.
+  const showSingleResumeLabel = resumeScores.length === 1;
+
   // The checked resume whose bar brightens to gold (epic decision 12).
   // `resumeScores` arrives newest-upload-first (see shared's
   // ApplicationResponse.resumeScores doc comment) and apps/api's own
@@ -81,6 +109,25 @@ export function ResumeScoreBars({
 
   return (
     <div data-testid="resume-score-bars" className="mt-1.5 flex min-w-0 flex-col gap-1">
+      {/*
+        Ticket 36edbc2: the "resume(s)" device is Nicole's own idea, kept
+        verbatim -- it does double duty, explaining today's single bar
+        AND advertising that more than one resume can be scored against
+        the same job (epic 2876bb5). Deliberately quieter than either the
+        resume name (11px) or the score (11.5px) text in the rows below:
+        this is scaffolding for a first encounter, not a permanent fixture
+        competing with the data it's labeling, which is also why it is
+        gone entirely once there is a second checked resume (see
+        `showSingleResumeLabel` above).
+      */}
+      {showSingleResumeLabel ? (
+        <p
+          data-testid="resume-score-label"
+          className="text-[10px] uppercase tracking-wide text-muted-foreground"
+        >
+          How well did your resume(s) score against this job?
+        </p>
+      ) : null}
       {/*
         ONE shared grid for every row -- see BAR_GRID_COLUMNS' own comment
         for why this, not a grid-per-row, is what makes track widths
@@ -229,13 +276,29 @@ function ResumeScoreBarRow({
         </span>
       ) : (
         <>
+          {/*
+            Ticket 36edbc2: was `h-[9px]` with `rounded-sm`/`rounded-r-sm`
+            (2px). Nicole, rendered on a real card: "it feels to me like
+            kind of an assault... way louder than anything else on the
+            card... even the white writing on the buttons above it." 9px
+            of solid fill next to 11px/11.5px text (the name/score below,
+            NEITHER of which shrank here -- that was a hard constraint)
+            was the largest, highest-contrast object on the card, which
+            inverts the scanning order she actually wants (title first).
+            5px is inside the ticket's 4-6px target band. The radius had
+            to shrink with it in lockstep: 2px on a 9px bar is ~22% of
+            the height and reads as a bar end; the same 2px on a 5px bar
+            is 40%+ and reads as a pill. 1px keeps the same proportion
+            (~20%) at the new height, on both the track and the fill's
+            trailing corners.
+          */}
           <div
             data-testid="resume-score-bar-track"
-            className="h-[9px] min-w-0 overflow-hidden rounded-sm bg-[#272320]"
+            className="h-[5px] min-w-0 overflow-hidden rounded-[1px] bg-[#272320]"
           >
             <div
               data-testid="resume-score-bar-fill"
-              className={cn("h-full rounded-r-sm", isBest ? "bg-[#caa569]" : "bg-[#5d574f]")}
+              className={cn("h-full rounded-r-[1px]", isBest ? "bg-[#caa569]" : "bg-[#5d574f]")}
               style={{ width: `${score.matchScore}%` }}
             />
           </div>
