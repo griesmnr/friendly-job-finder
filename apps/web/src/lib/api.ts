@@ -725,7 +725,27 @@ export async function listResumes(): Promise<ListResumesResult> {
 
 export type RenameResumeResult =
   | { ok: true; data: ResumeSummaryResponse }
-  | { ok: false; status: number };
+  | { ok: false; status: number; message?: string };
+
+/**
+ * Parses a 400's `{ error, message }` body (apps/api's shared
+ * `badRequest` helper shape -- see resumes/routes.ts) for its `message`
+ * only; the `error` code itself isn't needed by either caller below the
+ * way `too_many_selected` is by saveSelectedResumesForScoring. Review fix
+ * F3: without this, a precise server rejection (e.g. "name must be at
+ * most 200 characters") was discarded in favor of a generic "Something
+ * went wrong... Mind trying again?" that invites retrying the exact same
+ * rejected input forever.
+ */
+async function readBadRequestMessage(response: Response): Promise<string | undefined> {
+  if (response.status !== 400) return undefined;
+  try {
+    const body = (await response.json()) as { message?: unknown } | null;
+    return typeof body?.message === "string" ? body.message : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Renames one of the signed-in user's own resumes via PATCH /resumes/:id
@@ -749,7 +769,7 @@ export async function renameResume(resumeId: string, name: string): Promise<Rena
   }
 
   if (!response.ok) {
-    return { ok: false, status: response.status };
+    return { ok: false, status: response.status, message: await readBadRequestMessage(response) };
   }
 
   try {
@@ -829,7 +849,7 @@ export async function saveSelectedResumesForScoring(
 
 export type AddResumeResult =
   | { ok: true; data: ResumeSummaryResponse }
-  | { ok: false; status: number };
+  | { ok: false; status: number; message?: string };
 
 /**
  * Uploads an additional resume for the signed-in user, with a REQUIRED
@@ -874,7 +894,7 @@ export async function addResume(file: File, name: string): Promise<AddResumeResu
   }
 
   if (!response.ok) {
-    return { ok: false, status: response.status };
+    return { ok: false, status: response.status, message: await readBadRequestMessage(response) };
   }
 
   try {

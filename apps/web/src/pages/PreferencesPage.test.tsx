@@ -205,6 +205,11 @@ describe("PreferencesPage", () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+    // Undoes any vi.stubEnv("VITE_ADD_RESUME_ENABLED", "1") from the
+    // add-a-resume tests below (review fix F1) -- without this, that flag
+    // would leak into every later test in this file instead of only the
+    // ones that explicitly opted in.
+    vi.unstubAllEnvs();
     window.history.pushState({}, "", "/");
     // Tests in this file share one jsdom window (vitest's "jsdom"
     // environment resets per FILE, not per `it`) -- clear this one key so
@@ -1702,7 +1707,20 @@ describe("PreferencesPage", () => {
       expect(screen.getByTestId("resume-checkbox-r1")).not.toBeChecked();
     });
 
+    it("renders no Add-a-resume form by default (ticket 0c56e1f, the backend route, hasn't landed -- review fix F1)", async () => {
+      stubResumeApi({ initialResumes: [] });
+      await renderResumesReady();
+
+      expect(screen.queryByTestId("add-resume-submit")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("add-resume-name-input")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("add-resume-file-input")).not.toBeInTheDocument();
+    });
+
     it("blocks adding a resume with an empty name in the UI, before any request", async () => {
+      // Opts into the still-under-flag Add form (review fix F1) so this
+      // test can keep exercising it -- see ADD_RESUME_ENABLED's own doc
+      // comment in PreferencesPage.tsx.
+      vi.stubEnv("VITE_ADD_RESUME_ENABLED", "1");
       const api = stubResumeApi({ initialResumes: [] });
       await renderResumesReady();
 
@@ -1732,10 +1750,20 @@ describe("PreferencesPage", () => {
     });
 
     it("adds resumes repeatedly (4, to exercise the unlimited-storage/3-selection-cap distinction) and defaults each new name to the next number", async () => {
+      // See the previous test's comment -- same opt-in (review fix F1).
+      vi.stubEnv("VITE_ADD_RESUME_ENABLED", "1");
       stubResumeApi({ initialResumes: [] });
       await renderResumesReady();
 
-      async function addOneResume() {
+      // Awaits the NEXT default name specifically (review fix F6), not
+      // just "became non-empty" -- the field is never actually "" at
+      // this point (handleAddResume sets a fresh default immediately
+      // after a successful add), so that weaker assertion resolved on
+      // the very first tick and sequenced nothing: with four adds fired
+      // back-to-back off a loop with no real await, this was effectively
+      // the only thing serializing them, while asserting nothing the
+      // test's own title claims.
+      async function addOneResume(expectedNextName: string) {
         const nameInput = screen.getByTestId("add-resume-name-input") as HTMLInputElement;
         const file = new File(["%PDF-1.4"], "resume.pdf", { type: "application/pdf" });
         fireEvent.change(screen.getByTestId("add-resume-file-input"), {
@@ -1743,7 +1771,7 @@ describe("PreferencesPage", () => {
         });
         fireEvent.click(screen.getByTestId("add-resume-submit"));
         await waitFor(() => {
-          expect((nameInput as HTMLInputElement).value).not.toBe("");
+          expect(nameInput.value).toBe(expectedNextName);
         });
       }
 
@@ -1752,15 +1780,18 @@ describe("PreferencesPage", () => {
       );
 
       for (let i = 0; i < 4; i += 1) {
-        await addOneResume();
+        await addOneResume(`Resume ${i + 2}`);
       }
 
       await waitFor(() => {
         expect(screen.getAllByTestId(/^resume-row-/)).toHaveLength(4);
       });
-      // Storage is unlimited -- all 4 exist -- but NONE are auto-selected
-      // (ticket 2d37e3f, first-resume auto-select, is out of scope here
-      // and not yet merged); the cap only bites selection, never storage.
+      // Storage is unlimited -- all 4 exist -- but NONE are auto-selected.
+      // Ticket 2d37e3f (merged as a76ab2e) auto-selects a user's FIRST
+      // resume at OAuth LINK time only -- it doesn't apply here at all,
+      // since every resume in this test is added through an already
+      // signed-in "Add a resume" flow, nowhere near that code path. The
+      // cap only bites selection, never storage.
       for (const checkbox of screen.getAllByTestId(/^resume-checkbox-/)) {
         expect(checkbox).not.toBeChecked();
         expect(checkbox).not.toBeDisabled();

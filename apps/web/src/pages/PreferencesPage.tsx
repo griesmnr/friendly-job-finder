@@ -1,5 +1,5 @@
 import type { DataSourceId, ResumeSummaryResponse } from "@friendly-job-finder/shared";
-import { DATA_SOURCE_IDS } from "@friendly-job-finder/shared";
+import { DATA_SOURCE_IDS, MAX_SELECTED_RESUMES_FOR_SCORING } from "@friendly-job-finder/shared";
 import { type ChangeEvent, type KeyboardEvent, useEffect, useRef, useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
@@ -49,16 +49,56 @@ type SaveState = "idle" | "saving" | "error";
 type ResumeLoadState = "loading" | "error" | "ready";
 
 /**
- * Mirrors apps/api/src/resumes/config.ts's MAX_SELECTED_RESUMES_FOR_SCORING
- * (epic 2876bb5 decision 1). Duplicated rather than imported because that
- * constant lives in apps/api only, not @friendly-job-finder/shared -- the
- * same "enforce the real limit at both the client AND the server, each
- * failing closed on its own" posture PUT /resumes/selected-for-scoring's
- * own comment already documents for its two server-side checks. If this
- * value is ever moved to shared, this duplicate should be replaced with
- * that import rather than kept as a second source of truth.
+ * "Add a resume" is built and tested against POST /resumes, which does
+ * not exist in apps/api yet (ticket 0c56e1f -- see addResume's own doc
+ * comment in lib/api.ts for the full explanation of the gap). Gated
+ * behind this flag (review fix F1) rather than shipped live: shipping it
+ * live would mean every click real users make 404s, and
+ * handleAddResume's error copy ("Something went wrong adding this resume.
+ * Mind trying again?") actively invites a retry of an action that can
+ * never succeed. Flip this on in the same commit that lands 0c56e1f --
+ * same `import.meta.env.VITE_*` pattern as API_BASE_URL in lib/api.ts.
+ *
+ * Read INSIDE the component (isAddResumeEnabled(), called on every
+ * render), not hoisted into a module-level constant like API_BASE_URL
+ * is: a module-level `const` only ever evaluates once, the first time
+ * this file is imported, which for a test file is before any test body
+ * runs -- so a per-test `vi.stubEnv("VITE_ADD_RESUME_ENABLED", "1")`
+ * could never take effect on a module-level constant no matter which
+ * test set it. Reading it fresh on each render keeps both the default
+ * (flag unset) and the opt-in (flag stubbed, this ticket's own add-a-
+ * resume tests) actually verified, rather than one of them becoming a
+ * permanent dead path.
  */
-const MAX_SELECTED_RESUMES_FOR_SCORING = 3;
+function isAddResumeEnabled(): boolean {
+  return import.meta.env.VITE_ADD_RESUME_ENABLED === "1";
+}
+
+/**
+ * Mirrors apps/api/src/resumes/name.ts's MAX_RESUME_NAME_LENGTH (review
+ * fix F3: client-side `maxLength` on both name inputs, so a name this
+ * long gets a chance to be shortened before ever reaching the server).
+ * Not imported from @friendly-job-finder/shared like
+ * MAX_SELECTED_RESUMES_FOR_SCORING above -- name.ts is a purely
+ * server-side validation module with no web caller otherwise, and F2's
+ * cost-control argument for that constant doesn't apply here: a stale
+ * duplicate of this one just means a name gets typed, submitted, and
+ * rejected with the server's own precise message (which this same
+ * review fix now surfaces instead of swallowing), never a silent cost or
+ * a wrongly-blocked action.
+ */
+const MAX_RESUME_NAME_LENGTH = 200;
+
+// MAX_SELECTED_RESUMES_FOR_SCORING (epic 2876bb5 decision 1) is imported
+// from @friendly-job-finder/shared above, not duplicated here (review fix
+// F2): this is the SCORING COST-CONTROL number, so a server/client drift
+// would be worse than the *Response type drift the epic's own
+// REQUIREMENT FOR CHILDREN B AND E comment warned about -- raising the
+// server cap without this UI noticing would silently leave users unable
+// to select resumes the server would actually accept, and lowering it
+// would let this UI's cap-check pass locally right up until the server
+// rejects it. apps/api/src/resumes/config.ts re-exports the same shared
+// constant rather than declaring its own.
 
 /**
  * sessionStorage key PreferencesPage sets right before its post-save
@@ -535,7 +575,14 @@ export default function PreferencesPage() {
     setRenameSaving(false);
 
     if (!result.ok) {
-      setRenameError("Something went wrong renaming this resume. Mind trying again?");
+      // Surfaces the server's own precise 400 message (e.g. a name over
+      // the length cap) when there is one, rather than always falling
+      // back to a generic retry invitation (review fix F3) -- same
+      // posture saveSelectedResumesForScoring's too_many_selected already
+      // has, just applied here too.
+      setRenameError(
+        result.message ?? "Something went wrong renaming this resume. Mind trying again?",
+      );
       return;
     }
 
@@ -576,7 +623,12 @@ export default function PreferencesPage() {
     setAddResumeSaving(false);
 
     if (!result.ok) {
-      setAddResumeError("Something went wrong adding this resume. Mind trying again?");
+      // Same F3 fix as saveRenameResume above: surface the server's own
+      // 400 message when there is one, instead of always inviting a
+      // retry of input the server already rejected.
+      setAddResumeError(
+        result.message ?? "Something went wrong adding this resume. Mind trying again?",
+      );
       return;
     }
 
@@ -904,12 +956,16 @@ export default function PreferencesPage() {
               {resumeLoadState === "ready" && (
                 <>
                   {/*
-                    A user may genuinely have resumes with NONE selected
-                    (ticket 2d37e3f, which auto-selects the first resume
-                    at link time, is in review and not yet merged) --
-                    rendered exactly as GET /resumes answers, nothing
-                    pre-checked client-side. See this ticket's own "state
-                    to handle honestly rather than fake" requirement.
+                    A user may genuinely have resumes with NONE selected:
+                    ticket 2d37e3f (merged as a76ab2e) auto-selects the
+                    first resume at link time going forward, but that's a
+                    one-time decision made when a resume gets linked to a
+                    user, not a standing invariant -- a user linked before
+                    it merged, or one whose only resume was later
+                    deselected, still has zero selected today. Rendered
+                    exactly as GET /resumes answers, nothing pre-checked
+                    client-side. See this ticket's own "state to handle
+                    honestly rather than fake" requirement.
                   */}
                   {resumes.length === 0 ? (
                     <p data-testid="resume-list-empty" className="text-sm text-muted-foreground">
@@ -929,6 +985,15 @@ export default function PreferencesPage() {
                             <input
                               type="checkbox"
                               data-testid={`resume-checkbox-${resume.id}`}
+                              // This page's other checkbox groups (cities,
+                              // remote, data sources) get their accessible
+                              // name for free by wrapping the <input> in a
+                              // <label>. This row can't do that -- it also
+                              // holds a Rename button, and wrapping that in
+                              // the same <label> would make clicking Rename
+                              // toggle the checkbox too -- so the name is
+                              // set explicitly instead (review fix F4).
+                              aria-label={resume.name}
                               checked={resume.selectedForScoring}
                               disabled={disabledByCap || resumeSelectionSaving}
                               onChange={(event) =>
@@ -943,6 +1008,21 @@ export default function PreferencesPage() {
                                   data-testid={`resume-rename-input-${resume.id}`}
                                   value={renameDraft}
                                   onChange={(event) => setRenameDraft(event.target.value)}
+                                  // Enter saves, same as the title/city
+                                  // ChipInput's own onKeyDown below
+                                  // (review fix F5) -- without this, the
+                                  // save button's disabled-on-empty check
+                                  // was the ONLY path to saveRenameResume's
+                                  // own empty-name guard, which made that
+                                  // guard dead code; Enter is the first
+                                  // thing most people try in a text input.
+                                  onKeyDown={(event) => {
+                                    if (event.key === "Enter") {
+                                      event.preventDefault();
+                                      saveRenameResume(resume.id);
+                                    }
+                                  }}
+                                  maxLength={MAX_RESUME_NAME_LENGTH}
                                   className="flex-1 rounded-md border border-border bg-background px-2 py-1 text-sm"
                                 />
                                 <Button
@@ -1034,47 +1114,54 @@ export default function PreferencesPage() {
                     above is capped). Unlike the pre-auth splash upload,
                     blocking on an empty name is fine here -- there is a
                     session and no conversion step to protect.
+
+                    Gated behind isAddResumeEnabled() (review fix F1) --
+                    see that function's own doc comment above. Off by
+                    default until POST /resumes (ticket 0c56e1f) exists.
                   */}
-                  <div className="mt-6 border-t border-border pt-4">
-                    <p className="mb-2 text-sm font-medium">Add a resume</p>
-                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-                      <input
-                        type="text"
-                        data-testid="add-resume-name-input"
-                        value={addResumeName}
-                        onChange={(event) => setAddResumeName(event.target.value)}
-                        placeholder="Name this resume"
-                        className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm sm:w-48"
-                      />
-                      <input
-                        type="file"
-                        data-testid="add-resume-file-input"
-                        accept=".pdf,.doc,.docx"
-                        ref={addResumeFileInputRef}
-                        onChange={handleAddResumeFileChange}
-                        className="text-sm"
-                      />
-                      <Button
-                        type="button"
-                        data-testid="add-resume-submit"
-                        onClick={handleAddResume}
-                        disabled={
-                          addResumeSaving || addResumeName.trim() === "" || addResumeFile === null
-                        }
-                      >
-                        {addResumeSaving ? "Adding..." : "Add resume"}
-                      </Button>
+                  {isAddResumeEnabled() && (
+                    <div className="mt-6 border-t border-border pt-4">
+                      <p className="mb-2 text-sm font-medium">Add a resume</p>
+                      <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                        <input
+                          type="text"
+                          data-testid="add-resume-name-input"
+                          value={addResumeName}
+                          onChange={(event) => setAddResumeName(event.target.value)}
+                          placeholder="Name this resume"
+                          maxLength={MAX_RESUME_NAME_LENGTH}
+                          className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm sm:w-48"
+                        />
+                        <input
+                          type="file"
+                          data-testid="add-resume-file-input"
+                          accept=".pdf,.doc,.docx"
+                          ref={addResumeFileInputRef}
+                          onChange={handleAddResumeFileChange}
+                          className="text-sm"
+                        />
+                        <Button
+                          type="button"
+                          data-testid="add-resume-submit"
+                          onClick={handleAddResume}
+                          disabled={
+                            addResumeSaving || addResumeName.trim() === "" || addResumeFile === null
+                          }
+                        >
+                          {addResumeSaving ? "Adding..." : "Add resume"}
+                        </Button>
+                      </div>
+                      {addResumeError && (
+                        <p
+                          role="alert"
+                          data-testid="add-resume-error"
+                          className="mt-2 text-sm text-destructive"
+                        >
+                          {addResumeError}
+                        </p>
+                      )}
                     </div>
-                    {addResumeError && (
-                      <p
-                        role="alert"
-                        data-testid="add-resume-error"
-                        className="mt-2 text-sm text-destructive"
-                      >
-                        {addResumeError}
-                      </p>
-                    )}
-                  </div>
+                  )}
                 </>
               )}
             </CardContent>

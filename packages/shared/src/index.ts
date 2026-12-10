@@ -656,3 +656,19 @@ export interface ListResumesResponse {
 export interface OnboardingResumeResponse {
   status: "received";
 }
+
+/**
+ * Epic 2876bb5 decision 1: storage is unlimited, but at most this many of
+ * a user's resumes may be SELECTED for scoring at once -- a real cost
+ * control (scoring is one Anthropic call per job x resume), not a UI
+ * nicety. Moved here from apps/api/src/resumes/config.ts (ticket 7dff538's
+ * review fix, F2): that file re-exports it so its existing importers
+ * (src/resumes/routes.ts, src/db/queries.ts) are unaffected, and
+ * apps/web/src/pages/PreferencesPage.tsx imports it too, so the server's
+ * enforced cap and the UI's disabled-checkbox cap can never drift apart --
+ * the exact drift this epic's REQUIREMENT FOR CHILDREN B AND E comment
+ * warned about for the *Response types above, just as true for this
+ * number (worse, even: a drift here means either a real cost overrun or
+ * a UI that blocks a selection the server would have allowed).
+ */
+export const MAX_SELECTED_RESUMES_FOR_SCORING = 3;
