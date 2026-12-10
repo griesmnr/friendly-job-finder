@@ -9,6 +9,7 @@ import {
   type RaceOption,
   SKILL_RATING_MAX,
   SKILL_RATING_MIN,
+  type SalaryAsk,
   type SubmissionMode,
   VETERAN_STATUS_OPTIONS,
   type VeteranStatusOption,
@@ -111,6 +112,14 @@ function options<T extends string>(
 const SUBMISSION_MODE_OPTIONS: { value: SubmissionMode; label: string }[] = [
   { value: "prep_only", label: "Prep the application, and let me submit it myself" },
   { value: "submit_on_behalf", label: "Submit the application on my behalf" },
+];
+
+/** What to ask for when a posting shows a salary range, not just a single number. */
+const SALARY_ASK_OPTIONS: { value: SalaryAsk; label: string }[] = [
+  { value: "range_bottom", label: "The bottom of the posted range" },
+  { value: "range_midpoint", label: "The midpoint of the posted range" },
+  { value: "range_top", label: "The top of the posted range" },
+  { value: "fixed_amount", label: "A fixed amount" },
 ];
 
 const YES_NO_OPTIONS: { value: "yes" | "no"; label: string }[] = [
@@ -402,7 +411,6 @@ export default function ApplicationPreferencesPage() {
       | "canStartImmediately"
       | "willingToRelocate"
       | "officeDaysOk"
-      | "acceptsPostedSalaryMidpoint"
       | "hasOutsideBusiness"
       | "hasNonCompete"
       | "hasGovernmentTiesOrConflicts",
@@ -440,7 +448,7 @@ export default function ApplicationPreferencesPage() {
   );
 
   const integerInput = (
-    key: "maxTravelPercent" | "minAnnualSalaryUsd" | "yearsOfExperience",
+    key: "maxTravelPercent" | "minAnnualSalaryUsd" | "yearsOfExperience" | "fixedSalaryAskUsd",
     label: string,
     placeholder: string,
   ) => (
@@ -524,19 +532,32 @@ export default function ApplicationPreferencesPage() {
 
           <Section title="Location">
             {textInput("currentLocation", { placeholder: "Where you live now" })}
-            {textInput("targetLocation", {
-              placeholder: "e.g. Seattle, WA -- leave blank if you're not moving",
-            })}
             {yesNo("willingToRelocate", "Willing to relocate for a job?")}
             {yesNo("officeDaysOk", "OK with in-office days?")}
             {integerInput("maxTravelPercent", "Most travel you'll accept (%)", "e.g. 40")}
           </Section>
 
           <Section title="Pay">
-            {yesNo(
-              "acceptsPostedSalaryMidpoint",
-              "When a salary range is posted, ask for its midpoint?",
-            )}
+            <ChoiceGroup
+              name="salaryAsk"
+              legend="When a salary range is posted, what should ApplyBot ask for?"
+              options={SALARY_ASK_OPTIONS}
+              value={form.salaryAsk}
+              onChange={(value) => {
+                update("salaryAsk", value);
+                // Switching away from "fixed amount" clears the amount
+                // coherently -- fromForm would also null it before
+                // sending, but clearing it here too means the input
+                // itself goes blank immediately, not just on save.
+                if (value !== "fixed_amount") update("fixedSalaryAskUsd", "");
+              }}
+            />
+            {form.salaryAsk === "fixed_amount" &&
+              integerInput(
+                "fixedSalaryAskUsd",
+                "Fixed amount to ask for (annual salary, US dollars)",
+                "e.g. 140000",
+              )}
             {integerInput(
               "minAnnualSalaryUsd",
               "Never under (annual salary, US dollars)",

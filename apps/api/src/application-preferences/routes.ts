@@ -6,11 +6,13 @@ import {
   GENDER_OPTIONS,
   PRONOUN_OPTIONS,
   RACE_OPTIONS,
+  SALARY_ASKS,
   SKILL_RATING_MAX,
   SKILL_RATING_MIN,
   SUBMISSION_MODES,
   VETERAN_STATUS_OPTIONS,
   type VoluntaryDisclosures,
+  isSalaryAsk,
   isSubmissionMode,
 } from "@friendly-job-finder/shared";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
@@ -265,6 +267,19 @@ const submissionMode: Parser<ApplicationPreferences["submissionMode"]> = (raw, f
 };
 
 /**
+ * The four-way salary-ask choice (ticket a2830b9), or null for "not yet
+ * chosen". Unlike submissionMode, this field is nullable -- there is no
+ * cautious default to fall back to, since each of the four options is a
+ * real, different instruction to the bot.
+ */
+const salaryAsk: Parser<ApplicationPreferences["salaryAsk"]> = (raw, field) => {
+  if (raw === undefined) return fail(`${field} is required (use null for no answer).`);
+  if (raw === null) return { ok: true, value: null };
+  if (isSalaryAsk(raw)) return { ok: true, value: raw };
+  return fail(`${field} must be one of: ${SALARY_ASKS.join(", ")}, or null.`);
+};
+
+/**
  * One parser per ApplicationPreferences field. The `satisfies` clause makes
  * the compiler reject a field without a parser, so every field is always
  * validated. This map's keys are also exactly the keys a PUT body may
@@ -284,11 +299,11 @@ const APPLICATION_PREFERENCES_PARSERS = {
   usCitizen: optionalBoolean,
   canStartImmediately: optionalBoolean,
   currentLocation: optionalText(MAX_ENTRY_LENGTH),
-  targetLocation: optionalText(MAX_ENTRY_LENGTH),
   willingToRelocate: optionalBoolean,
   officeDaysOk: optionalBoolean,
   maxTravelPercent: optionalInteger(0, 100),
-  acceptsPostedSalaryMidpoint: optionalBoolean,
+  salaryAsk,
+  fixedSalaryAskUsd: optionalInteger(0, MAX_ANNUAL_SALARY_USD),
   minAnnualSalaryUsd: optionalInteger(0, MAX_ANNUAL_SALARY_USD),
   optInNewsletters: requiredBoolean,
   optInJobAlerts: requiredBoolean,
@@ -329,11 +344,11 @@ export const DEFAULT_APPLICATION_PREFERENCES: ApplicationPreferences = {
   usCitizen: null,
   canStartImmediately: null,
   currentLocation: null,
-  targetLocation: null,
   willingToRelocate: null,
   officeDaysOk: null,
   maxTravelPercent: null,
-  acceptsPostedSalaryMidpoint: null,
+  salaryAsk: null,
+  fixedSalaryAskUsd: null,
   minAnnualSalaryUsd: null,
   optInNewsletters: false,
   optInJobAlerts: false,
@@ -370,6 +385,28 @@ const NO_DISCLOSURES: VoluntaryDisclosures = {
   disabilityStatus: null,
   pronouns: null,
 };
+
+/**
+ * The cross-field half of the fixed-amount rule that the per-field
+ * parsers above can't see on their own: `fixedSalaryAskUsd` must be
+ * present when `salaryAsk` is "fixed_amount" and absent otherwise. The
+ * table's own CHECK (migration 1797400000000) enforces the same rule as a
+ * backstop, but a violation there would surface as an opaque 500 via
+ * databaseFailure -- this gives the real 400, naming the field, before
+ * anything reaches the database. Returns null when the pair is coherent.
+ */
+function salaryAskCoherenceProblem(
+  salaryAskValue: ApplicationPreferences["salaryAsk"],
+  fixedSalaryAskUsd: ApplicationPreferences["fixedSalaryAskUsd"],
+): string | null {
+  if (salaryAskValue === "fixed_amount" && fixedSalaryAskUsd === null) {
+    return 'fixedSalaryAskUsd is required when salaryAsk is "fixed_amount".';
+  }
+  if (salaryAskValue !== "fixed_amount" && fixedSalaryAskUsd !== null) {
+    return 'fixedSalaryAskUsd must be null unless salaryAsk is "fixed_amount".';
+  }
+  return null;
+}
 
 function badRequest(reply: FastifyReply, message: string, field?: string): FastifyReply {
   return reply
@@ -481,6 +518,14 @@ export function registerApplicationPreferencesRoutes(app: FastifyInstance): void
         const result = parser(shape.value[key], key);
         if (!result.ok) return badRequest(reply, result.message, key);
         parsed[key] = result.value;
+      }
+
+      const coherenceProblem = salaryAskCoherenceProblem(
+        parsed.salaryAsk as ApplicationPreferences["salaryAsk"],
+        parsed.fixedSalaryAskUsd as ApplicationPreferences["fixedSalaryAskUsd"],
+      );
+      if (coherenceProblem !== null) {
+        return badRequest(reply, coherenceProblem, "fixedSalaryAskUsd");
       }
 
       try {

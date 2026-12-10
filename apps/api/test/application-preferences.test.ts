@@ -92,11 +92,11 @@ const NICOLE: ApplicationPreferences = {
   usCitizen: true,
   canStartImmediately: true,
   currentLocation: "Portland, OR",
-  targetLocation: "Seattle, WA",
   willingToRelocate: false,
   officeDaysOk: true,
   maxTravelPercent: 40,
-  acceptsPostedSalaryMidpoint: true,
+  salaryAsk: "fixed_amount",
+  fixedSalaryAskUsd: 140_000,
   minAnnualSalaryUsd: 100_000,
   optInNewsletters: false,
   optInJobAlerts: false,
@@ -134,11 +134,11 @@ const EVERYTHING_DIFFERENT: ApplicationPreferences = {
   usCitizen: null,
   canStartImmediately: false,
   currentLocation: null,
-  targetLocation: null,
   willingToRelocate: true,
   officeDaysOk: false,
   maxTravelPercent: 0,
-  acceptsPostedSalaryMidpoint: false,
+  salaryAsk: "range_bottom",
+  fixedSalaryAskUsd: null,
   minAnnualSalaryUsd: null,
   optInNewsletters: true,
   optInJobAlerts: true,
@@ -299,6 +299,76 @@ describe("GET/PUT /application-preferences", () => {
     });
   });
 
+  describe("salaryAsk / fixedSalaryAskUsd (ticket a2830b9)", () => {
+    it.each(["range_bottom", "range_midpoint", "range_top"] as const)(
+      "accepts %s with fixedSalaryAskUsd null, and round-trips it",
+      async (salaryAsk) => {
+        const app = buildApp({ logger: false });
+        const { token } = await newSignedInUser(`salary-${salaryAsk}@example.com`);
+        const payload = { ...NICOLE, salaryAsk, fixedSalaryAskUsd: null };
+
+        const saved = await request(app, "PUT", PREFS_URL, token, payload);
+        expect(saved.statusCode).toBe(200);
+        expect(saved.json()).toMatchObject({ salaryAsk, fixedSalaryAskUsd: null });
+        expect((await request(app, "GET", PREFS_URL, token)).json()).toMatchObject({
+          salaryAsk,
+          fixedSalaryAskUsd: null,
+        });
+      },
+    );
+
+    it("accepts null (not yet chosen), distinct from any of the four real answers", async () => {
+      const app = buildApp({ logger: false });
+      const { token } = await newSignedInUser("salary-unanswered@example.com");
+      const payload = { ...NICOLE, salaryAsk: null, fixedSalaryAskUsd: null };
+
+      const saved = await request(app, "PUT", PREFS_URL, token, payload);
+      expect(saved.statusCode).toBe(200);
+      expect(saved.json()).toMatchObject({ salaryAsk: null, fixedSalaryAskUsd: null });
+    });
+
+    it("switching from fixed_amount to a non-fixed choice saves fixedSalaryAskUsd as null", async () => {
+      const app = buildApp({ logger: false });
+      const { token } = await newSignedInUser("salary-switch@example.com");
+
+      const first = await request(app, "PUT", PREFS_URL, token, NICOLE); // fixed_amount, 140000
+      expect(first.statusCode).toBe(200);
+
+      const second = await request(app, "PUT", PREFS_URL, token, {
+        ...NICOLE,
+        salaryAsk: "range_top",
+        fixedSalaryAskUsd: null,
+      });
+      expect(second.statusCode).toBe(200);
+      expect(second.json()).toMatchObject({ salaryAsk: "range_top", fixedSalaryAskUsd: null });
+      expect((await request(app, "GET", PREFS_URL, token)).json()).toMatchObject({
+        salaryAsk: "range_top",
+        fixedSalaryAskUsd: null,
+      });
+    });
+
+    it("minAnnualSalaryUsd ('Never under') saves and round-trips independently of salaryAsk", async () => {
+      const app = buildApp({ logger: false });
+      const { token } = await newSignedInUser("salary-floor-independent@example.com");
+      // A floor of 100k, asking for a fixed 140k -- a deliberately
+      // sensible combination this ticket exists to keep possible.
+      const payload = {
+        ...NICOLE,
+        salaryAsk: "fixed_amount" as const,
+        fixedSalaryAskUsd: 140_000,
+        minAnnualSalaryUsd: 100_000,
+      };
+
+      const saved = await request(app, "PUT", PREFS_URL, token, payload);
+      expect(saved.statusCode).toBe(200);
+      expect(saved.json()).toMatchObject({
+        salaryAsk: "fixed_amount",
+        fixedSalaryAskUsd: 140_000,
+        minAnnualSalaryUsd: 100_000,
+      });
+    });
+  });
+
   it("trims text, stores blank text as null, and de-duplicates AI tools", async () => {
     const app = buildApp({ logger: false });
     const { token } = await newSignedInUser("trim@example.com");
@@ -307,7 +377,7 @@ describe("GET/PUT /application-preferences", () => {
       ...NICOLE,
       firstName: "  Nicole  ",
       middleName: "   ",
-      targetLocation: "",
+      currentLocation: "",
       skillRatings: { " Python ": 7 },
       aiToolsUsed: ["Claude", " Claude ", "Cursor"],
     });
@@ -316,7 +386,7 @@ describe("GET/PUT /application-preferences", () => {
     expect(response.json()).toMatchObject({
       firstName: "Nicole",
       middleName: null,
-      targetLocation: null,
+      currentLocation: null,
       skillRatings: { Python: 7 },
       aiToolsUsed: ["Claude", "Cursor"],
     });
@@ -352,8 +422,19 @@ describe("GET/PUT /application-preferences", () => {
       expect(byName[name], name).toMatchObject({ data_type: "boolean", is_nullable: "NO" });
     }
     expect(byName.submission_mode).toMatchObject({ data_type: "text", is_nullable: "NO" });
-    // No disclosure field is commingled into this table.
-    for (const name of ["race", "gender", "veteran_status", "disability_status", "pronouns"]) {
+    expect(byName.salary_ask).toMatchObject({ data_type: "text", is_nullable: "YES" });
+    expect(byName.fixed_salary_ask_usd).toMatchObject({ data_type: "integer", is_nullable: "YES" });
+    // No disclosure field is commingled into this table, and both fields
+    // ticket a2830b9 removed are genuinely gone, not just unused.
+    for (const name of [
+      "race",
+      "gender",
+      "veteran_status",
+      "disability_status",
+      "pronouns",
+      "target_location",
+      "accepts_posted_salary_midpoint",
+    ]) {
       expect(byName[name], name).toBeUndefined();
     }
 
@@ -366,6 +447,8 @@ describe("GET/PUT /application-preferences", () => {
       ["years_of_experience", -1],
       ["max_travel_percent", 101],
       ["min_annual_salary_usd", -1],
+      ["salary_ask", "range_average"],
+      ["fixed_salary_ask_usd", -1],
       ["skill_ratings", '{"Python": 11}'],
       ["skill_ratings", '{"Python": 7.5}'],
       ["skill_ratings", '{"Python": "7"}'],
@@ -401,6 +484,58 @@ describe("GET/PUT /application-preferences", () => {
         [user.id, mode],
       );
     }
+  });
+
+  it("the salary-ask biconditional CHECK requires fixed_salary_ask_usd exactly when salary_ask is 'fixed_amount'", async () => {
+    const user = await createUser("salary-ask-check@example.com");
+    await pool.query("DELETE FROM application_preferences WHERE user_id = $1", [user.id]);
+
+    // Rejected: an amount with no choice of 'fixed_amount'.
+    await expect(
+      pool.query(
+        "INSERT INTO application_preferences (user_id, fixed_salary_ask_usd) VALUES ($1, 50000)",
+        [user.id],
+      ),
+    ).rejects.toMatchObject({
+      code: "23514",
+      constraint: "application_preferences_fixed_salary_ask_requires_choice",
+    });
+    await expect(
+      pool.query(
+        "INSERT INTO application_preferences (user_id, salary_ask, fixed_salary_ask_usd) VALUES ($1, 'range_bottom', 50000)",
+        [user.id],
+      ),
+    ).rejects.toMatchObject({
+      code: "23514",
+      constraint: "application_preferences_fixed_salary_ask_requires_choice",
+    });
+    // Rejected: 'fixed_amount' chosen with no amount.
+    await expect(
+      pool.query(
+        "INSERT INTO application_preferences (user_id, salary_ask) VALUES ($1, 'fixed_amount')",
+        [user.id],
+      ),
+    ).rejects.toMatchObject({
+      code: "23514",
+      constraint: "application_preferences_fixed_salary_ask_requires_choice",
+    });
+
+    // Accepted: nothing chosen, a non-fixed choice alone, and 'fixed_amount'
+    // together with an amount.
+    await pool.query("INSERT INTO application_preferences (user_id) VALUES ($1)", [user.id]);
+    await pool.query(
+      "UPDATE application_preferences SET salary_ask = 'range_midpoint' WHERE user_id = $1",
+      [user.id],
+    );
+    await pool.query(
+      "UPDATE application_preferences SET salary_ask = 'fixed_amount', fixed_salary_ask_usd = 140000 WHERE user_id = $1",
+      [user.id],
+    );
+    const row = await pool.query(
+      "SELECT salary_ask, fixed_salary_ask_usd FROM application_preferences WHERE user_id = $1",
+      [user.id],
+    );
+    expect(row.rows[0]).toEqual({ salary_ask: "fixed_amount", fixed_salary_ask_usd: 140000 });
   });
 
   it("keeps each user's preferences to themselves", async () => {
@@ -453,6 +588,23 @@ describe("PUT /application-preferences validation: rejected with 400, nothing wr
     ["a salary floor as a string", { ...NICOLE, minAnnualSalaryUsd: "100k" }, "minAnnualSalaryUsd"],
     ["an unknown submission mode", { ...NICOLE, submissionMode: "auto" }, "submissionMode"],
     ["a null submission mode", { ...NICOLE, submissionMode: null }, "submissionMode"],
+    ["an unknown salary ask", { ...NICOLE, salaryAsk: "range_average" }, "salaryAsk"],
+    [
+      "'fixed_amount' with no fixedSalaryAskUsd",
+      { ...NICOLE, salaryAsk: "fixed_amount", fixedSalaryAskUsd: null },
+      "fixedSalaryAskUsd",
+    ],
+    [
+      "a fixedSalaryAskUsd without choosing 'fixed_amount'",
+      { ...NICOLE, salaryAsk: "range_bottom", fixedSalaryAskUsd: 140_000 },
+      "fixedSalaryAskUsd",
+    ],
+    ["a negative fixed salary amount", { ...NICOLE, fixedSalaryAskUsd: -1 }, "fixedSalaryAskUsd"],
+    [
+      "a fixed salary amount as a string",
+      { ...NICOLE, fixedSalaryAskUsd: "140k" },
+      "fixedSalaryAskUsd",
+    ],
     ["a skill rating over 10", { ...NICOLE, skillRatings: { Python: 11 } }, "skillRatings"],
     ["a negative skill rating", { ...NICOLE, skillRatings: { Python: -1 } }, "skillRatings"],
     ["a fractional skill rating", { ...NICOLE, skillRatings: { Python: 7.5 } }, "skillRatings"],
