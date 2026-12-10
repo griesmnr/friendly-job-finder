@@ -106,13 +106,16 @@ function makeResume(overrides: Partial<ResumeSummaryResponse> = {}): ResumeSumma
  * checkbox and then "reload" (render a fresh PreferencesPage against the
  * same mock) and see the persisted result -- not just a mocked echo.
  *
- * POST /resumes (the "Add a resume" multipart upload) is emulated too,
- * even though apps/api has no such route yet -- see addResume's own doc
- * comment in lib/api.ts for why that's a real, flagged gap, not an
- * oversight. This test is deliberately exercising PreferencesPage's OWN
- * client-side logic (list update, cap enforcement, required-name
- * blocking) against the contract that function calls, not making any
- * claim about apps/api today.
+ * POST /resumes (the "Add a resume" multipart upload) is emulated too.
+ * When ticket 7dff538 wrote this mock there was no such route in apps/api
+ * at all and that was flagged here as a real gap; ticket 0c56e1f built
+ * it, and this mock answers the same way that route now does -- 200 with
+ * the created ResumeSummaryResponse, `selectedForScoring: false` always
+ * (the cap of 3 is on SELECTION, and nothing may assume there is room).
+ * These tests still exercise PreferencesPage's OWN client-side logic
+ * (list update, cap enforcement, required-name blocking, the non-400
+ * failure copy) rather than apps/api's behavior, which
+ * apps/api/test/resume-upload.test.ts covers against a real Postgres.
  */
 function stubResumeApi(
   options: {
@@ -150,7 +153,11 @@ function stubResumeApi(
         createdAt: new Date().toISOString(),
       });
       resumeState = [created, ...resumeState];
-      return Promise.resolve(jsonResponse(created, 201));
+      // 200, matching what POST /resumes actually answers (ticket
+      // 0c56e1f) -- it was 201 here while the route was hypothetical.
+      // Both are response.ok, so nothing in the page behaved differently;
+      // a fixture that states the wrong contract is the problem.
+      return Promise.resolve(jsonResponse(created, 200));
     }
 
     if (url === SELECTED_FOR_SCORING_URL && method === "PUT") {
@@ -205,10 +212,12 @@ describe("PreferencesPage", () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
-    // Undoes any vi.stubEnv("VITE_ADD_RESUME_ENABLED", "1") from the
-    // add-a-resume tests below (review fix F1) -- without this, that flag
-    // would leak into every later test in this file instead of only the
-    // ones that explicitly opted in.
+    // Kept as plain hygiene now that nothing in this file stubs an env
+    // var: ticket 7dff538's add-a-resume tests used to opt in with
+    // vi.stubEnv("VITE_ADD_RESUME_ENABLED", "1") because the form was
+    // gated behind that flag, and ticket 0c56e1f removed both the flag and
+    // the stubs when it landed POST /resumes. Any future vi.stubEnv in
+    // this file is still undone here rather than leaking into later tests.
     vi.unstubAllEnvs();
     window.history.pushState({}, "", "/");
     // Tests in this file share one jsdom window (vitest's "jsdom"
@@ -1915,9 +1924,9 @@ describe("PreferencesPage", () => {
 
   // --------------------------------------------------------------------
   // Resume selection picker + "Add a resume" (ticket 7dff538, epic
-  // 2876bb5 child E). See stubResumeApi's own doc comment above for how
-  // these tests simulate the (real) GET/PATCH/PUT resume endpoints and
-  // the (not-yet-real, flagged) POST /resumes "add a resume" endpoint.
+  // 2876bb5 child E; POST /resumes itself landed with ticket 0c56e1f).
+  // See stubResumeApi's own doc comment above for how these tests
+  // simulate the real GET/POST/PATCH/PUT resume endpoints.
   // --------------------------------------------------------------------
   describe("resume selection and add-a-resume (ticket 7dff538)", () => {
     async function renderResumesReady() {
@@ -2061,20 +2070,25 @@ describe("PreferencesPage", () => {
       expect(screen.getByTestId("resume-checkbox-r1")).not.toBeChecked();
     });
 
-    it("renders no Add-a-resume form by default (ticket 0c56e1f, the backend route, hasn't landed -- review fix F1)", async () => {
+    it("renders the Add-a-resume form with no flag or opt-in of any kind (ticket 0c56e1f landed POST /resumes)", async () => {
+      // The inverse of this file's previous assertion, which required the
+      // form to be ABSENT by default: it was gated behind
+      // VITE_ADD_RESUME_ENABLED (ticket 7dff538, review fix F1) only
+      // because POST /resumes did not exist yet and every real click would
+      // have 404'd. Ticket 0c56e1f built that route, so the gate -- and
+      // the per-test vi.stubEnv opt-ins the tests below used to need --
+      // are gone. Deliberately sets no env var at all, which is what makes
+      // this a real regression guard against the flag (or any successor
+      // to it) coming back and hiding the form from real users again.
       stubResumeApi({ initialResumes: [] });
       await renderResumesReady();
 
-      expect(screen.queryByTestId("add-resume-submit")).not.toBeInTheDocument();
-      expect(screen.queryByTestId("add-resume-name-input")).not.toBeInTheDocument();
-      expect(screen.queryByTestId("add-resume-file-input")).not.toBeInTheDocument();
+      expect(screen.getByTestId("add-resume-name-input")).toBeInTheDocument();
+      expect(screen.getByTestId("add-resume-file-input")).toBeInTheDocument();
+      expect(screen.getByTestId("add-resume-submit")).toBeInTheDocument();
     });
 
     it("blocks adding a resume with an empty name in the UI, before any request", async () => {
-      // Opts into the still-under-flag Add form (review fix F1) so this
-      // test can keep exercising it -- see ADD_RESUME_ENABLED's own doc
-      // comment in PreferencesPage.tsx.
-      vi.stubEnv("VITE_ADD_RESUME_ENABLED", "1");
       const api = stubResumeApi({ initialResumes: [] });
       await renderResumesReady();
 
@@ -2104,8 +2118,6 @@ describe("PreferencesPage", () => {
     });
 
     it("adds resumes repeatedly (4, to exercise the unlimited-storage/3-selection-cap distinction) and defaults each new name to the next number", async () => {
-      // See the previous test's comment -- same opt-in (review fix F1).
-      vi.stubEnv("VITE_ADD_RESUME_ENABLED", "1");
       stubResumeApi({ initialResumes: [] });
       await renderResumesReady();
 
@@ -2153,6 +2165,105 @@ describe("PreferencesPage", () => {
       expect((screen.getByTestId("add-resume-name-input") as HTMLInputElement).value).toBe(
         "Resume 5",
       );
+    });
+
+    /** stubResumeApi, but POST /resumes fails with `status` and no
+     * parseable `{ message }` -- the shape of every Fastify-generated
+     * error (413 FST_REQ_FILE_TOO_LARGE, 415, 500), none of which
+     * readBadRequestMessage in lib/api.ts reads a message out of. */
+    function stubAddResumeFailure(status: number) {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((url: string, init?: RequestInit) => {
+          const method = (init?.method ?? "GET").toUpperCase();
+          if (url === SUGGESTIONS_URL) {
+            return Promise.resolve(jsonResponse({ suggestedTitles: [] }));
+          }
+          if (url === RESUMES_URL && method === "GET") {
+            return Promise.resolve(jsonResponse({ resumes: [] }));
+          }
+          if (url === RESUMES_URL && method === "POST") {
+            return Promise.resolve(
+              jsonResponse(
+                {
+                  statusCode: status,
+                  code: "FST_REQ_FILE_TOO_LARGE",
+                  error: "Payload Too Large",
+                  message: "request file too large, please check multipart config",
+                },
+                status,
+              ),
+            );
+          }
+          return Promise.resolve(jsonResponse(EMPTY_PREFERENCES));
+        }),
+      );
+    }
+
+    async function submitOneResume(fileName: string, sizeBytes: number) {
+      const file = new File([new Uint8Array(Math.min(sizeBytes, 64))], fileName, {
+        type: "application/pdf",
+      });
+      // Only the NAME is read back into the error copy, so the File's real
+      // byte length does not have to be 12MB for this to be the 413 path
+      // -- the server (here, the mock) is what decides that, exactly as in
+      // production where nothing client-side pre-checks the size.
+      Object.defineProperty(file, "size", { value: sizeBytes });
+      fireEvent.change(screen.getByTestId("add-resume-file-input"), {
+        target: { files: [file] },
+      });
+      fireEvent.click(screen.getByTestId("add-resume-submit"));
+    }
+
+    it("tells the user a 413 upload is too large, naming the 10MB limit, instead of inviting a retry of the same file", async () => {
+      // Fable review on ticket 0c56e1f: readBadRequestMessage only parses
+      // a 400 body, so before the fix a 12MB PDF produced "Something went
+      // wrong adding this resume. Mind trying again?" -- advice that can
+      // never work for this input.
+      stubAddResumeFailure(413);
+      await renderResumesReady();
+
+      await submitOneResume("huge-resume.pdf", 12 * 1024 * 1024);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("add-resume-error")).toHaveTextContent(
+          "huge-resume.pdf is over 10MB",
+        );
+      });
+      const message = screen.getByTestId("add-resume-error").textContent ?? "";
+      expect(message).toContain("try a smaller file");
+      expect(message).not.toContain("Mind trying again?");
+      // Nothing was added to the list.
+      expect(screen.queryAllByTestId(/^resume-row-/)).toHaveLength(0);
+    });
+
+    it("still shows the generic retry message for a failure that IS worth retrying (500)", async () => {
+      // The counterpart to the test above: the generic copy is correct for
+      // a transient server failure, so the 413 fix must not have replaced
+      // it everywhere.
+      stubAddResumeFailure(500);
+      await renderResumesReady();
+
+      await submitOneResume("resume.pdf", 1024);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("add-resume-error")).toHaveTextContent(
+          "Something went wrong adding this resume. Mind trying again?",
+        );
+      });
+    });
+
+    it("redirects to the splash page when an add-a-resume upload comes back 401, instead of showing an error on a dead session", async () => {
+      stubAddResumeFailure(401);
+      await renderResumesReady();
+
+      await submitOneResume("resume.pdf", 1024);
+
+      // Same handling as handleSave's own 401 -- replace, not push.
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/");
+      });
+      expect(screen.queryByTestId("add-resume-error")).not.toBeInTheDocument();
     });
 
     it("renames a resume via PATCH /resumes/:id and shows the new name immediately, with no reload", async () => {

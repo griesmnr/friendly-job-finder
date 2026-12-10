@@ -858,25 +858,27 @@ export type AddResumeResult =
  * cap of 3 in saveSelectedResumesForScoring above is on SELECTION, a
  * separate thing -- epic 2876bb5 decision 1).
  *
- * IMPORTANT, FLAGGED RATHER THAN HIDDEN: as of this ticket, apps/api has
- * no authenticated resume-upload route. Child A (63b9edb) shipped only
- * GET /resumes, PATCH /resumes/:id and PUT /resumes/selected-for-scoring;
- * the only existing upload endpoint, POST /onboarding/resume, is the
- * pre-auth/anonymous-correlation-cookie route (see apps/api/src/resumes/
- * routes.ts) and has no session-authenticated path to link a fresh
- * upload to an already-signed-in user -- calling it from here would
- * create a resume row that never appears in this user's GET /resumes.
- * Building the real POST /resumes this function calls needs changes to
- * apps/api/src/resumes/routes.ts beyond the type-import diff this ticket
- * was scoped to, and very likely to apps/api/src/db/queries.ts (an
- * insert path that writes `user_id` directly, which createAnonymousResume
- * Upload deliberately doesn't do) -- both out of this ticket's permitted
- * files. This function is written and tested against the contract the
- * rest of this ticket's UI needs, so the feature is wired end-to-end the
- * moment that route exists; until then, a real call 404s and surfaces as
- * an ordinary `{ ok: false, status: 404 }`, same as any other missing
- * route -- not a silent, faked success. See this ticket's PM report for
- * the explicit call-out.
+ * THE ROUTE THIS CALLS NOW EXISTS. When ticket 7dff538 wrote this
+ * function, apps/api had no authenticated resume-upload route at all --
+ * child A (63b9edb) had shipped only GET /resumes, PATCH /resumes/:id and
+ * PUT /resumes/selected-for-scoring, and the sole upload endpoint, POST
+ * /onboarding/resume, is the pre-auth/anonymous-correlation-cookie route
+ * with no session-authenticated path for an already-signed-in user. So
+ * this function was written and tested against the contract the UI needed
+ * and a real click 404'd, behind a VITE_ADD_RESUME_ENABLED flag, rather
+ * than faking success. Ticket 0c56e1f built POST /resumes (apps/api/src/
+ * resumes/routes.ts, plus createResumeForUser in apps/api/src/db/
+ * queries.ts -- an insert that writes `user_id` directly, which
+ * createAnonymousResumeUpload deliberately does not) and removed that
+ * flag. The contract is unchanged from what this function already sent: a
+ * `resume` file part, a REQUIRED `name` field, and a
+ * ResumeSummaryResponse back. Two behaviors worth knowing here rather
+ * than rediscovering: the server REJECTS an empty or whitespace-only name
+ * (there is no server-side default on this route -- "Resume N" numbering
+ * is this client's job), and a newly added resume comes back
+ * `selectedForScoring: false` always, because the cap of 3 lives in
+ * saveSelectedResumesForScoring above and nothing may assume there is
+ * room.
  */
 export async function addResume(file: File, name: string): Promise<AddResumeResult> {
   const formData = new FormData();

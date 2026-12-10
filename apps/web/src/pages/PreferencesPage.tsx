@@ -49,32 +49,6 @@ type SaveState = "idle" | "saving" | "error";
 type ResumeLoadState = "loading" | "error" | "ready";
 
 /**
- * "Add a resume" is built and tested against POST /resumes, which does
- * not exist in apps/api yet (ticket 0c56e1f -- see addResume's own doc
- * comment in lib/api.ts for the full explanation of the gap). Gated
- * behind this flag (review fix F1) rather than shipped live: shipping it
- * live would mean every click real users make 404s, and
- * handleAddResume's error copy ("Something went wrong adding this resume.
- * Mind trying again?") actively invites a retry of an action that can
- * never succeed. Flip this on in the same commit that lands 0c56e1f --
- * same `import.meta.env.VITE_*` pattern as API_BASE_URL in lib/api.ts.
- *
- * Read INSIDE the component (isAddResumeEnabled(), called on every
- * render), not hoisted into a module-level constant like API_BASE_URL
- * is: a module-level `const` only ever evaluates once, the first time
- * this file is imported, which for a test file is before any test body
- * runs -- so a per-test `vi.stubEnv("VITE_ADD_RESUME_ENABLED", "1")`
- * could never take effect on a module-level constant no matter which
- * test set it. Reading it fresh on each render keeps both the default
- * (flag unset) and the opt-in (flag stubbed, this ticket's own add-a-
- * resume tests) actually verified, rather than one of them becoming a
- * permanent dead path.
- */
-function isAddResumeEnabled(): boolean {
-  return import.meta.env.VITE_ADD_RESUME_ENABLED === "1";
-}
-
-/**
  * Mirrors apps/api/src/resumes/name.ts's MAX_RESUME_NAME_LENGTH (review
  * fix F3: client-side `maxLength` on both name inputs, so a name this
  * long gets a chance to be shortened before ever reaching the server).
@@ -697,8 +671,8 @@ export default function PreferencesPage() {
 
   /**
    * Uploads a new resume via POST /resumes (ticket 7dff538's "Add a
-   * resume" -- see addResume's own doc comment in lib/api.ts for the
-   * important caveat that this route does not exist in apps/api yet).
+   * resume"; the route itself landed with ticket 0c56e1f -- this comment
+   * used to carry a caveat that it did not exist in apps/api yet).
    * Repeatable without limit on storage -- only SELECTION is capped at 3.
    *
    * The submit button is already disabled while the name is blank or no
@@ -717,6 +691,35 @@ export default function PreferencesPage() {
     setAddResumeSaving(false);
 
     if (!result.ok) {
+      if (result.status === 401) {
+        // The session is gone, so there is nothing to retry on this page.
+        // Same handling as handleSave's own 401 below and as the GET
+        // /preferences load above -- replace, not push, for the same
+        // reason they give.
+        setLoadState("redirecting");
+        navigate("/", { replace: true });
+        return;
+      }
+      if (result.status === 413) {
+        // A 413 can NEVER succeed on a retry of the same file, so it must
+        // not fall through to the generic "Mind trying again?" below
+        // (fable review on ticket 0c56e1f): readBadRequestMessage in
+        // lib/api.ts parses a message out of a 400 body only, so a 12MB
+        // PDF used to tell the user to try the identical file again. Copy
+        // and limit deliberately match SplashPage.tsx's own over-size
+        // message for the pre-auth upload, so the two upload paths say the
+        // same thing; apps/api enforces it as MAX_RESUME_SIZE_BYTES
+        // (resumes/config.ts), per FILE.
+        //
+        // Deliberately NOT also pre-checking addResumeFile.size before
+        // uploading, which is what SplashPage does on its own path: that
+        // would save a doomed round trip but produce the same outcome and
+        // the same message, and this fix is scoped to the misleading one.
+        setAddResumeError(
+          `${addResumeFile.name} is over 10MB — try a smaller file, or a plain-text export of it.`,
+        );
+        return;
+      }
       // Same F3 fix as saveRenameResume above: surface the server's own
       // 400 message when there is one, instead of always inviting a
       // retry of input the server already rejected.
@@ -1245,53 +1248,55 @@ export default function PreferencesPage() {
                     blocking on an empty name is fine here -- there is a
                     session and no conversion step to protect.
 
-                    Gated behind isAddResumeEnabled() (review fix F1) --
-                    see that function's own doc comment above. Off by
-                    default until POST /resumes (ticket 0c56e1f) exists.
+                    LIVE as of ticket 0c56e1f, which built the POST
+                    /resumes this calls. It shipped gated behind a
+                    VITE_ADD_RESUME_ENABLED flag (ticket 7dff538, review
+                    fix F1) purely because the route did not exist yet, so
+                    every real click would have 404'd; that flag, and the
+                    isAddResumeEnabled() wrapper that read it, are gone
+                    rather than left permanently-true as a trap.
                   */}
-                  {isAddResumeEnabled() && (
-                    <div className="mt-6 border-t border-border pt-4">
-                      <p className="mb-2 text-sm font-medium">Add a resume</p>
-                      <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-                        <input
-                          type="text"
-                          data-testid="add-resume-name-input"
-                          value={addResumeName}
-                          onChange={(event) => setAddResumeName(event.target.value)}
-                          placeholder="Name this resume"
-                          maxLength={MAX_RESUME_NAME_LENGTH}
-                          className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm sm:w-48"
-                        />
-                        <input
-                          type="file"
-                          data-testid="add-resume-file-input"
-                          accept=".pdf,.doc,.docx"
-                          ref={addResumeFileInputRef}
-                          onChange={handleAddResumeFileChange}
-                          className="text-sm"
-                        />
-                        <Button
-                          type="button"
-                          data-testid="add-resume-submit"
-                          onClick={handleAddResume}
-                          disabled={
-                            addResumeSaving || addResumeName.trim() === "" || addResumeFile === null
-                          }
-                        >
-                          {addResumeSaving ? "Adding..." : "Add resume"}
-                        </Button>
-                      </div>
-                      {addResumeError && (
-                        <p
-                          role="alert"
-                          data-testid="add-resume-error"
-                          className="mt-2 text-sm text-destructive"
-                        >
-                          {addResumeError}
-                        </p>
-                      )}
+                  <div className="mt-6 border-t border-border pt-4">
+                    <p className="mb-2 text-sm font-medium">Add a resume</p>
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                      <input
+                        type="text"
+                        data-testid="add-resume-name-input"
+                        value={addResumeName}
+                        onChange={(event) => setAddResumeName(event.target.value)}
+                        placeholder="Name this resume"
+                        maxLength={MAX_RESUME_NAME_LENGTH}
+                        className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm sm:w-48"
+                      />
+                      <input
+                        type="file"
+                        data-testid="add-resume-file-input"
+                        accept=".pdf,.doc,.docx"
+                        ref={addResumeFileInputRef}
+                        onChange={handleAddResumeFileChange}
+                        className="text-sm"
+                      />
+                      <Button
+                        type="button"
+                        data-testid="add-resume-submit"
+                        onClick={handleAddResume}
+                        disabled={
+                          addResumeSaving || addResumeName.trim() === "" || addResumeFile === null
+                        }
+                      >
+                        {addResumeSaving ? "Adding..." : "Add resume"}
+                      </Button>
                     </div>
-                  )}
+                    {addResumeError && (
+                      <p
+                        role="alert"
+                        data-testid="add-resume-error"
+                        className="mt-2 text-sm text-destructive"
+                      >
+                        {addResumeError}
+                      </p>
+                    )}
+                  </div>
                 </>
               )}
             </CardContent>
