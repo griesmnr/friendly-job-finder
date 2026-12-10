@@ -134,8 +134,17 @@ Claude, as PM, makes the final merge decision and performs the merge. It merges 
 
 1. Acceptance criteria are verified against the diff, not the agent's self-report.
 2. Review returned MERGE, or MERGE WITH FIXES and the fixes were made and re-reviewed.
-3. Build, tests and lint pass.
+3. Build, tests and lint pass — the **full test suite of every package the diff
+   touches**, not only the tests near the change. A change can invalidate a test
+   in a file it never opens: a fixture built inline and passed through
+   `JSON.stringify` is invisible to the compiler, so adding a required field to a
+   shared response type breaks it silently. This has now gone wrong twice
+   (7d905d5, and 5326e01 which left `main` red — see 9f4da16). Scoping the gate's
+   test run to the diff is how both happened.
 4. The diff is within the ticket's scope.
+5. `main` is green before the merge and green after it. If `main` is already red,
+   the fix for that goes first, as its own ticket — never merge on top of a red
+   `main` and plan to sort it out later.
 
    git merge --no-ff ticket/<branch>
    git worktree remove .worktrees/<id>
