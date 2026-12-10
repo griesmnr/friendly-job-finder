@@ -137,6 +137,21 @@ export const DATA_SOURCE_LABELS: Record<DataSourceId, string> = {
 };
 
 /**
+ * Mirrors apps/api/src/preferences/routes.ts's own MAX_ANNUAL_SALARY_USD
+ * (review fix 3 on ticket 575d166: the first version of this input
+ * validated shape -- digits only -- but not range, so a value the
+ * server would 400 on got all the way to a PUT with no client-side
+ * error, and since PUT /preferences is whole-document, that 400 blocked
+ * saving every OTHER field too). Duplicated, not imported: apps/web has
+ * no dependency on apps/api, and this ticket is scoped to apps/web only
+ * (see its own Notes on not touching apps/api/packages/shared) -- a
+ * drift here is a stale client-side error threshold, never a
+ * correctness bug, since apps/api's own check is what actually
+ * enforces this.
+ */
+const MAX_ANNUAL_SALARY_USD = 10_000_000;
+
+/**
  * Minimum-salary input (ticket 575d166). Accepts the way people actually
  * write a salary -- "$120,000", "120,000", "120 000" -- not just bare
  * digits. The field used to be `type="number"`, which made the BROWSER
@@ -144,23 +159,50 @@ export const DATA_SOURCE_LABELS: Record<DataSourceId, string> = {
  * saw it, and the old handler treated empty as "no minimum" (null) --
  * silently clearing a filter the user believed they'd set, with no error
  * shown. This strips exactly the characters someone legitimately types
- * ($, commas, regular/non-breaking spaces) and then validates what's
- * left, so genuinely bad input (letters, a minus sign, two decimal
- * points) is rejected VISIBLY instead of disappearing into null.
+ * ($, commas, whitespace -- `\s` alone already covers both regular and
+ * non-breaking spaces, so no literal NBSP byte belongs in this pattern)
+ * and then validates what's left, so genuinely bad input is rejected
+ * VISIBLY instead of disappearing into null.
+ *
+ * Review fix 1 on this ticket: a decimal point is REJECTED OUTRIGHT, not
+ * just "no more than one". apps/api requires an integer
+ * (Number.isInteger), so there is no legitimate decimal input at all --
+ * "120.000" is someone's European thousands separator, and parsing it
+ * as a decimal point silently turns a $120,000 floor into a $120 one
+ * (no filter at all), with the only feedback being the field quietly
+ * rewriting itself on blur, gone the moment Save redirects. Treating
+ * any "." as an error instead catches that, the plain fractional-cents
+ * case ("120000.50"), and keeps the error copy below actually true.
  */
 function parseSalaryInput(raw: string): { value: number | null; error: string | null } {
   if (raw.trim() === "") {
     return { value: null, error: null };
   }
-  const stripped = raw.replace(/[$, \s]/g, "");
-  if (!/^\d+(\.\d+)?$/.test(stripped) || !Number.isFinite(Number(stripped))) {
+  const stripped = raw.replace(/[$,\s]/g, "");
+  if (stripped.includes(".")) {
     return {
       value: null,
       error:
-        "Enter a whole dollar amount, like 120000 or $120,000 -- no letters, minus signs, or multiple decimal points.",
+        "Enter a whole dollar amount with no decimal point, like 120000 or $120,000 -- the server only stores whole dollars.",
     };
   }
-  return { value: Number(stripped), error: null };
+  if (!/^\d+$/.test(stripped)) {
+    return {
+      value: null,
+      error: "Enter a whole dollar amount, like 120000 or $120,000 -- no letters or minus signs.",
+    };
+  }
+  const parsed = Number(stripped);
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed)) {
+    return { value: null, error: "Enter a whole dollar amount, like 120000 or $120,000." };
+  }
+  if (parsed > MAX_ANNUAL_SALARY_USD) {
+    return {
+      value: null,
+      error: `Enter an amount of ${MAX_ANNUAL_SALARY_USD.toLocaleString("en-US")} or less.`,
+    };
+  }
+  return { value: parsed, error: null };
 }
 
 /**
@@ -696,6 +738,17 @@ export default function PreferencesPage() {
   }
 
   async function handleSave() {
+    // Review fix 2 on ticket 575d166: the save button being merely
+    // "disabled while saving" wasn't enough -- a fresh user could type
+    // an invalid salary (visible error shown), the button would stay
+    // enabled, and clicking Save would PUT the stale minAnnualSalaryUsd
+    // (often null, for a first-time setter) and redirect to /dashboard,
+    // destroying the error message with no lasting feedback. Guard here
+    // too, not just via the button's `disabled` below, in case anything
+    // else ever calls this.
+    if (minAnnualSalaryError !== null) {
+      return;
+    }
     setSaveState("saving");
     try {
       const result = await savePreferences({
@@ -1248,7 +1301,11 @@ export default function PreferencesPage() {
             <Button
               data-testid="save-preferences-button"
               onClick={handleSave}
-              disabled={saveState === "saving"}
+              // Review fix 2 on ticket 575d166: also disabled while the
+              // minimum-salary field has a visible error -- see
+              // handleSave's own guard above for why this can't be the
+              // only gate.
+              disabled={saveState === "saving" || minAnnualSalaryError !== null}
             >
               {saveState === "saving" ? "Saving..." : "Save search preferences"}
             </Button>
