@@ -433,9 +433,74 @@ describe("SplashPage", () => {
 
     expect(screen.getByTestId("resume-upload-dropzone")).toBeInTheDocument();
     expect(screen.queryByText(/^optional$/i)).not.toBeInTheDocument();
-    expect(screen.getByText(/without you saying so first/i)).toBeInTheDocument();
+    // Shortened copy (ticket 7d905d5) still carries the same consent
+    // promise, just not in these exact words anymore -- see the dedicated
+    // card-copy test below for the full replacement text.
+    expect(screen.getByText(/without your say-so/i)).toBeInTheDocument();
     expect(screen.queryByText(/step 1/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/step 2/i)).not.toBeInTheDocument();
+  });
+
+  it("keeps the pre-upload card copy short while still saying why the resume is wanted and that nothing goes out without consent", async () => {
+    // Ticket 7d905d5: Nicole's own words were that the previous (35-word)
+    // copy already read as too long. This checks the replacement both
+    // says what it needs to AND is materially shorter -- not just
+    // different text of the same length.
+    await renderSplash();
+
+    const description = screen.getByText(/so i can match you to roles worth your time/i);
+    expect(description).toBeInTheDocument();
+    expect(description.textContent).toMatch(/without your say-so/i);
+    expect(description.textContent?.trim().split(/\s+/).length).toBeLessThanOrEqual(20);
+  });
+
+  describe("resume name (ticket 7d905d5, epic 2876bb5 decision 2)", () => {
+    it("shows the add-more-resumes-later cue only after a successful upload, not on the pre-upload card", async () => {
+      await renderSplash();
+
+      // Not present before any upload -- this is deliberately NOT part of
+      // the (already too wordy, per Nicole) pre-upload card copy.
+      expect(screen.queryByText(/add more resumes later/i)).not.toBeInTheDocument();
+
+      const file = new File(["%PDF-1.4 fake resume"], "resume.pdf", { type: "application/pdf" });
+      const input = screen.getByTestId("resume-upload-input") as HTMLInputElement;
+      fireEvent.change(input, { target: { files: [file] } });
+
+      await waitFor(() => {
+        expect(screen.getByText(/add more resumes later/i)).toBeInTheDocument();
+      });
+    });
+
+    it("shows the upload as read-only, named 'Resume 1', with no input or save control to edit it", async () => {
+      // Epic 2876bb5 decision 2, REVISED 2026-12-09: no filename
+      // inference, no pre-auth editable name field -- a rejected earlier
+      // version of this ticket built one, and the fix cost re-uploading
+      // the whole file just to save an edit. The first pre-auth upload is
+      // always literally "Resume 1"; renaming happens later, with a
+      // session, in preferences (child E).
+      await renderSplash();
+
+      const file = new File(["%PDF-1.4 fake resume"], "Frontend_Resume.pdf", {
+        type: "application/pdf",
+      });
+      const input = screen.getByTestId("resume-upload-input") as HTMLInputElement;
+      fireEvent.change(input, { target: { files: [file] } });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it/i);
+      });
+
+      expect(screen.getByTestId("resume-name-display")).toHaveTextContent("Resume 1");
+      expect(screen.queryByRole("textbox", { name: /resume name/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /save/i })).not.toBeInTheDocument();
+
+      // Read-only display must never gate "Sign in with Google" either --
+      // that's governed purely by uploadState === "success" (ticket
+      // 95e99a7).
+      const cta = screen.getByTestId("google-sign-in-cta");
+      expect(cta.tagName).toBe("A");
+      expect(cta).toHaveAttribute("href", "/api/auth/google");
+    });
   });
 
   /**

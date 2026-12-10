@@ -7,7 +7,6 @@ import type {
 import { openSecret, sealSecret } from "../crypto/secrets.js";
 import type { ScoredJobFields } from "../matching/scoring.js";
 import { MAX_SELECTED_RESUMES_FOR_SCORING } from "../resumes/config.js";
-import { resolveResumeName } from "../resumes/name.js";
 import { getPool } from "./client.js";
 import type {
   Application,
@@ -1597,19 +1596,35 @@ export interface CreateAnonymousResumeUploadInput {
   contentType: string;
   fileBytes: Buffer;
   /**
-   * Optional (ticket 63b9edb): the caller's chosen name, already trimmed
-   * and validated if it came from an HTTP request -- see
-   * src/resumes/routes.ts, which validates an EXPLICITLY-sent `name`
-   * field itself (and 400s a malformed one) before ever calling in here.
-   * Omitted, or blank, falls back to resolveResumeName's
-   * deriveResumeName(fileName) default -- see that function's own
-   * comment for why that fallback lives at THIS layer rather than only
-   * at the route layer: it is what makes "a resume row can never be
-   * nameless" hold for every caller of this function, not just the one
-   * that remembers to pass a name.
+   * Optional: the caller's chosen name, already trimmed and validated if
+   * it came from an HTTP request -- see src/resumes/routes.ts, which
+   * validates an EXPLICITLY-sent `name` field itself (and 400s a
+   * malformed one) before ever calling in here, and which ALWAYS passes
+   * an explicit name for its own real callers (the literal "Resume 1"
+   * default for a pre-auth upload that omitted `name` -- epic 2876bb5
+   * decision 2, revised 2026-12-09 to drop filename inference entirely;
+   * see src/resumes/name.ts's doc comment for the history).
+   *
+   * Omitted or blank here still falls back to FALLBACK_RESUME_NAME below
+   * -- not because any real product path still needs that fallback (it
+   * doesn't: routes.ts never omits it), but because this function has
+   * other callers that don't care what a resume is named at all (test
+   * fixtures setting up an unrelated scenario) and must not be forced to
+   * invent one just to satisfy the table's NOT NULL `name` column.
    */
   name?: string;
 }
+
+/**
+ * What a resume is called when a caller of createAnonymousResumeUpload
+ * doesn't supply a name at all. NOT the product-facing "Resume 1" default
+ * (that's assigned by src/resumes/routes.ts for the real pre-auth upload
+ * path, which always passes an explicit name) -- this is purely the
+ * data-integrity backstop for the OTHER callers of this function, mostly
+ * test fixtures that create a resume row to set up some unrelated
+ * scenario and don't care what it's called.
+ */
+const FALLBACK_RESUME_NAME = "Resume";
 
 /**
  * Stores a resume uploaded by an anonymous (not-yet-signed-in) visitor.
@@ -1620,15 +1635,13 @@ export interface CreateAnonymousResumeUploadInput {
 export async function createAnonymousResumeUpload(
   input: CreateAnonymousResumeUploadInput,
 ): Promise<Resume> {
-  const name = resolveResumeName(input.name, input.fileName);
+  const trimmedName = input.name?.trim();
+  const name = trimmedName !== undefined && trimmedName !== "" ? trimmedName : FALLBACK_RESUME_NAME;
   // Belt-and-suspenders, not the primary mechanism (see the parameter's
-  // own doc comment above): resolveResumeName/deriveResumeName are
-  // written to always return a non-empty string, but `name` is this
-  // table's one NOT NULL invariant this whole ticket exists to protect,
-  // so a regression in either helper fails LOUDLY here rather than
-  // silently reaching a raw Postgres NOT NULL violation (or, worse, not
-  // reaching one at all because some future refactor of this function
-  // skips resolveResumeName entirely).
+  // own doc comment above): the fallback line just above is written to
+  // always produce a non-empty string, but `name` is this table's one
+  // NOT NULL invariant, so a regression there fails LOUDLY here rather
+  // than silently reaching a raw Postgres NOT NULL violation.
   if (name.trim() === "") {
     throw new Error("createAnonymousResumeUpload: resolved resume name must not be empty");
   }

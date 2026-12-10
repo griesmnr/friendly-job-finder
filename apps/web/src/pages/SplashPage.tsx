@@ -145,6 +145,28 @@ function readSignInError(): string | null {
  * for, so it must not leave "/" sitting in history for Back to bounce off
  * of again.
  */
+/**
+ * The name every resume uploaded through this page gets, read-only. Epic
+ * 2876bb5 decision 2 was REVISED after an editable, filename-prefilled
+ * version of this field was built and rejected on review: saving an edit
+ * pre-auth had no way to avoid re-uploading the whole file (there is no
+ * session yet for an unauthenticated rename route), which cost the user
+ * a full re-upload over their own connection just to fix a typo. Nicole's
+ * resolution: no filename inference, no pre-auth editing at all -- "just
+ * call it resume 1 and make them, or give them the option to rename."
+ * Renaming now lives entirely in child E's preferences flow (ticket
+ * 7dff538, PATCH /resumes/:id), which has a session.
+ *
+ * Hardcoded rather than read from the server's response for the same
+ * reason the server itself no longer derives anything here: this page IS
+ * always the first, pre-auth upload (a resume row is inserted with
+ * `user_id` NULL and only linked to a user later, in the OAuth callback,
+ * so "which number is this" is otherwise unanswerable at this point) --
+ * see apps/api/src/resumes/routes.ts's own DEFAULT_FIRST_RESUME_NAME,
+ * which this literal must keep matching.
+ */
+const DEFAULT_FIRST_RESUME_NAME = "Resume 1";
+
 export default function SplashPage() {
   const [uploadState, setUploadState] = useState<UploadState>("idle");
   const [fileName, setFileName] = useState<string | null>(null);
@@ -356,9 +378,7 @@ export default function SplashPage() {
             <CardHeader>
               <CardTitle>Upload your resume</CardTitle>
               <CardDescription>
-                Drop your resume here so I know your background and can match you with roles worth
-                your time. Nothing gets sent, applied to, or written on your behalf without you
-                saying so first.
+                So I can match you to roles worth your time. Nothing goes out without your say-so.
               </CardDescription>
             </CardHeader>
             <CardContent className="mt-auto">
@@ -392,11 +412,33 @@ export default function SplashPage() {
                 aria-live="polite"
               >
                 {uploadState === "uploading" && "Uploading..."}
-                {uploadState === "success" && `Got it — ${fileName} is in.`}
+                {uploadState === "success" &&
+                  `Got it — ${fileName} is in. You can add more resumes later.`}
                 {uploadState === "error" && "Something went wrong. Mind trying again?"}
                 {uploadState === "too-large" &&
                   `${fileName} is over 10MB — try a smaller file, or a plain-text export of it.`}
               </p>
+
+              {/*
+                Epic 2876bb5 decision 2, REVISED 2026-12-09: no filename
+                inference, no pre-auth editing -- just a read-only label
+                naming what this upload is called. Rendered only in the
+                success state -- there is nothing to name before a file
+                has actually been stored, and this is exactly the "add
+                more resumes later" cue's own moment, not the pre-upload
+                card the rest of this component keeps as short as Nicole
+                asked for. Renaming (child E, PATCH /resumes/:id) happens
+                later, with a session, in the preferences flow -- not here.
+              */}
+              {uploadState === "success" && (
+                <p className="mt-3 text-xs text-muted-foreground">
+                  Saved as{" "}
+                  <span data-testid="resume-name-display" className="font-medium text-foreground">
+                    {DEFAULT_FIRST_RESUME_NAME}
+                  </span>
+                  .
+                </p>
+              )}
             </CardContent>
           </Card>
         </motion.div>
