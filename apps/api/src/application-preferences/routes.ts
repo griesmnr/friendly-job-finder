@@ -25,7 +25,7 @@ import {
   upsertVoluntaryDisclosures,
 } from "../db/queries.js";
 import type { StoredApplicationPreferences } from "../db/types.js";
-import { CONTROL_CHARACTER_PATTERN, MAX_ENTRY_LENGTH } from "../preferences/routes.js";
+import { CONTROL_CHARACTER_PATTERN, MAX_ENTRY_LENGTH } from "../validation/constants.js";
 import { scrubDatabaseError } from "./db-errors.js";
 
 // --------------------------------------------------------------------------
