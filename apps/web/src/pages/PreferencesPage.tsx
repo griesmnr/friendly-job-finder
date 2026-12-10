@@ -137,6 +137,44 @@ export const DATA_SOURCE_LABELS: Record<DataSourceId, string> = {
 };
 
 /**
+ * Minimum-salary input (ticket 575d166). Accepts the way people actually
+ * write a salary -- "$120,000", "120,000", "120 000" -- not just bare
+ * digits. The field used to be `type="number"`, which made the BROWSER
+ * sanitize any of those down to the empty string before this code ever
+ * saw it, and the old handler treated empty as "no minimum" (null) --
+ * silently clearing a filter the user believed they'd set, with no error
+ * shown. This strips exactly the characters someone legitimately types
+ * ($, commas, regular/non-breaking spaces) and then validates what's
+ * left, so genuinely bad input (letters, a minus sign, two decimal
+ * points) is rejected VISIBLY instead of disappearing into null.
+ */
+function parseSalaryInput(raw: string): { value: number | null; error: string | null } {
+  if (raw.trim() === "") {
+    return { value: null, error: null };
+  }
+  const stripped = raw.replace(/[$, \s]/g, "");
+  if (!/^\d+(\.\d+)?$/.test(stripped) || !Number.isFinite(Number(stripped))) {
+    return {
+      value: null,
+      error:
+        "Enter a whole dollar amount, like 120000 or $120,000 -- no letters, minus signs, or multiple decimal points.",
+    };
+  }
+  return { value: Number(stripped), error: null };
+}
+
+/**
+ * Formats a parsed minimum-salary value for display once the field is
+ * valid (ticket 575d166's "nice to have": show what was understood, e.g.
+ * "120,000", once the field loses focus or on initial load of a
+ * previously-saved value). `null` displays as an empty field, same as the
+ * unset state.
+ */
+function formatSalaryForDisplay(value: number | null): string {
+  return value === null ? "" : value.toLocaleString("en-US");
+}
+
+/**
  * Onboarding step 3: what to search for. Pure preference capture (ticket
  * 6fd665c) -- saving here does not run any search, fetch any job, or talk
  * to any adapter. Salary was in the ticket's original scope but removed by
@@ -213,6 +251,18 @@ export default function PreferencesPage() {
   // unrelated save (e.g. editing cities) would silently clear a saved
   // minimum back to null.
   const [minAnnualSalaryUsd, setMinAnnualSalaryUsd] = useState<number | null>(null);
+  // Raw text shown in the minimum-salary input (ticket 575d166). Kept
+  // separate from minAnnualSalaryUsd above: the field is `type="text"` now
+  // (see that field's own comment for why), so it must be able to display
+  // exactly what the user typed -- including input that doesn't parse --
+  // while minAnnualSalaryUsd only ever holds the last successfully-parsed
+  // value, which is what actually gets sent to the server.
+  const [minAnnualSalaryDraft, setMinAnnualSalaryDraft] = useState("");
+  // Visible validation message for the minimum-salary input, or null when
+  // the current draft is valid (empty counts as valid -- "no minimum").
+  // Ticket 575d166: bad input (letters, a minus sign, multiple decimal
+  // points) must be rejected visibly, never silently turned into null.
+  const [minAnnualSalaryError, setMinAnnualSalaryError] = useState<string | null>(null);
 
   // Resume selection/management (ticket 7dff538). See ResumeLoadState's
   // comment above for why this is tracked separately from the rest of
@@ -314,6 +364,8 @@ export default function PreferencesPage() {
         setExpandNearbyCities(result.data.expandNearbyCities ?? false);
         setNearbyCityWarnings(result.data.nearbyCityWarnings ?? []);
         setMinAnnualSalaryUsd(result.data.minAnnualSalaryUsd ?? null);
+        setMinAnnualSalaryDraft(formatSalaryForDisplay(result.data.minAnnualSalaryUsd ?? null));
+        setMinAnnualSalaryError(null);
         setConfigured(result.data.configured);
         setLoadState("ready");
       } catch {
@@ -830,19 +882,44 @@ export default function PreferencesPage() {
             </CardHeader>
             <CardContent>
               <input
-                type="number"
+                type="text"
                 inputMode="numeric"
-                min={0}
-                step={1}
                 data-testid="min-annual-salary-input"
-                value={minAnnualSalaryUsd ?? ""}
+                value={minAnnualSalaryDraft}
+                aria-invalid={minAnnualSalaryError !== null}
                 onChange={(event) => {
                   const raw = event.target.value;
-                  setMinAnnualSalaryUsd(raw === "" ? null : Number(raw));
+                  setMinAnnualSalaryDraft(raw);
+                  const { value, error } = parseSalaryInput(raw);
+                  setMinAnnualSalaryError(error);
+                  // Only update the value actually sent to the server when
+                  // parsing succeeds (ticket 575d166) -- a bad keystroke
+                  // shows an error below but must not discard whatever
+                  // minimum was already in effect.
+                  if (error === null) {
+                    setMinAnnualSalaryUsd(value);
+                  }
+                }}
+                onBlur={() => {
+                  // Nice-to-have from the ticket: once the field is valid,
+                  // show the parsed value formatted (e.g. "120,000") so the
+                  // user can see what was understood.
+                  if (minAnnualSalaryError === null) {
+                    setMinAnnualSalaryDraft(formatSalaryForDisplay(minAnnualSalaryUsd));
+                  }
                 }}
                 placeholder="e.g. 120000"
                 className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               />
+              {minAnnualSalaryError !== null && (
+                <p
+                  data-testid="min-annual-salary-error"
+                  role="alert"
+                  className="mt-2 text-sm text-destructive"
+                >
+                  {minAnnualSalaryError}
+                </p>
+              )}
             </CardContent>
           </Card>
 
