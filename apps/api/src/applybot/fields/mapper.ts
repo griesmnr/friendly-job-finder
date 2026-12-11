@@ -451,13 +451,13 @@ export function createClaudeFieldMapper(client: AnthropicMessagesClient): FieldM
   };
 }
 
-/**
- * Resolves the same disabled-vs-real choice
- * src/integrations/anthropic/wiring.ts already makes for resume analysis.
- * A `null` client (unset ANTHROPIC_API_KEY) is a normal state and turns
- * the feature off -- a plan built with a disabled mapper fills nothing,
- * because the agreement rule has no second reading to check against.
- */
-export function createFieldMapper(client: AnthropicMessagesClient | null): FieldMapper {
-  return client === null ? disabledFieldMapper : createClaudeFieldMapper(client);
-}
+// THERE IS DELIBERATELY NO `createFieldMapper(client | null)` HERE.
+//
+// An earlier version had one, mirroring src/matching/scoring.ts's
+// createScoreJob. It was a second entry point making the same
+// disabled-vs-real decision as buildApplyBotAiDependencies in
+// src/integrations/anthropic/wiring.ts -- but without passing through the
+// provider, so it was the one way to build a real mapper without naming a
+// feature label. Removed on review. Callers go through
+// buildApplyBotAiDependencies, which takes the provider and is the one
+// place that decides the label.

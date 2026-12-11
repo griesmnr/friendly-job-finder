@@ -203,6 +203,58 @@ export const PAYMENT_PHRASES = [
   "paypal",
 ] as const;
 
+/**
+ * The attestation phrases that are NOT the word "consent". §6.7's
+ * carve-out lets a control agreed as `backgroundCheckConsent` past the
+ * attestation check, because the attestation vocabulary contains
+ * "consent" and a flat match would make that field unusable. The
+ * carve-out must not let the OTHER attestations through: a box reading
+ * "I authorize a background check and I certify that the information
+ * provided is accurate and complete" is a background-check consent AND an
+ * accuracy attestation, and never-answer item 2 permits the consent "only
+ * if that's ALL the box says".
+ */
+export const ATTESTATION_PHRASES_BEYOND_CONSENT = ATTESTATION_PHRASES.filter(
+  (phrase) => phrase !== "consent",
+);
+
+/** What a background-check consent may say and still be only that. */
+export const BACKGROUND_CHECK_PHRASES = [
+  "background check",
+  "background screening",
+  "background investigation",
+  "background report",
+  "consumer report",
+] as const;
+
+/**
+ * True when a box asking for the background-check consent also asks for
+ * something else -- which makes it not the question the user answered, so
+ * it goes to the user (design §6.7's bundling row, never-answer item 2).
+ *
+ * Three ways a box says more than the one consent:
+ *
+ *  1. the bundling vocabulary (another kind of check);
+ *  2. any attestation phrase other than "consent" itself;
+ *  3. a conjunction whose later clause is not part of the background-check
+ *     phrase. That catches the open-ended cases a word list cannot --
+ *     "and employment verification", "and contacting my references" -- and
+ *     it errs towards asking, which is the direction item 2 chooses.
+ */
+export function consentBoxIsBundled(label: string): boolean {
+  if (labelMatches(label, BUNDLED_CONSENT_PHRASES)) return true;
+  if (labelMatches(label, ATTESTATION_PHRASES_BEYOND_CONSENT)) return true;
+
+  const segments = normalizeLabel(label)
+    .split(/\s+and\s+|\s*&\s*|;\s*/)
+    .map((segment) => segment.trim())
+    .filter((segment) => segment !== "");
+  if (segments.length <= 1) return false;
+  return segments
+    .slice(1)
+    .some((segment) => !BACKGROUND_CHECK_PHRASES.some((phrase) => segment.includes(phrase)));
+}
+
 /** `autocomplete` tokens that identify a payment field regardless of label. */
 export const PAYMENT_AUTOCOMPLETE_TOKENS = ["cc-"] as const;
 
@@ -262,6 +314,62 @@ export const NOT_RESUME_FILE_PHRASES = [
 // Structural helpers.
 // ---------------------------------------------------------------------------
 
+/**
+ * Tokens that name the United States. Deliberately NOT "america": "South
+ * America" matches it, and a question about authorisation to work in South
+ * America is not a question about US work authorisation. Matched as whole
+ * words, because "usa" is a substring of "Jerusalem".
+ */
+export const US_NAME_TOKENS = ["united states", "usa", "u.s.", "u.s"] as const;
+
+export function mentionsTheUnitedStates(label: string): boolean {
+  if (labelMatches(label, US_NAME_TOKENS)) return true;
+  return /(?:^|\s)us(?:\s|$)/.test(normalizeLabel(label));
+}
+
+/**
+ * Negation markers used ONLY on the three eligibility rules (design §3.1
+ * rule 2).
+ *
+ * Scoped to those rules on purpose. A negated eligibility phrasing ASKS,
+ * so a false positive costs one question -- whereas a marker scan over the
+ * low-stakes booleans could flip a real answer on a label whose "not"
+ * belongs to a trailing aside ("Willing to relocate? Relocation assistance
+ * is not provided"). Those rules get curated negated phrases instead.
+ */
+export const ELIGIBILITY_NEGATION_MARKERS = [
+  "without",
+  "no need",
+  "not",
+  "non",
+  "never",
+  "unable",
+  "ineligible",
+  "lack",
+  "cannot",
+  "can't",
+  "don't",
+  "doesn't",
+  "aren't",
+  "isn't",
+] as const;
+
+/**
+ * Markers that make an eligibility question COMPOUND -- it asks about more
+ * than the one thing we store, so a stored boolean cannot answer it and
+ * layer 3 claims nothing. "Are you a U.S. citizen or permanent resident?"
+ * answered from `usCitizen` alone tells a permanent resident to say No.
+ */
+export const ELIGIBILITY_COMPOUND_MARKERS = [
+  " or ",
+  "and/or",
+  "permanent resident",
+  "green card",
+  "national",
+  "visa holder",
+  "work permit holder",
+] as const;
+
 /** Free-text kinds. The only kinds a stored string can be typed into. */
 const FREE_TEXT_KINDS: readonly ControlKind[] = ["text", "textarea", "email", "tel", "url"];
 
@@ -275,16 +383,38 @@ export function isChoiceControl(control: InventoryControl): boolean {
   return CHOICE_KINDS.includes(control.kind);
 }
 
-const AFFIRMATIVE_OPTION_VALUES = ["yes", "y", "true", "1"];
-const NEGATIVE_OPTION_VALUES = ["no", "n", "false", "0"];
+const AFFIRMATIVE_OPTION_TOKENS = ["yes", "y", "true", "1"];
+const NEGATIVE_OPTION_TOKENS = ["no", "n", "false", "0"];
 
-function classifyYesNoOption(option: InventoryOption): "yes" | "no" | null {
-  for (const candidate of [option.value, option.label]) {
-    const normalized = normalizeForOptionMatch(candidate);
-    if (AFFIRMATIVE_OPTION_VALUES.includes(normalized)) return "yes";
-    if (NEGATIVE_OPTION_VALUES.includes(normalized)) return "no";
-  }
+function classifyToken(token: string): "yes" | "no" | null {
+  const normalized = normalizeForOptionMatch(token);
+  if (AFFIRMATIVE_OPTION_TOKENS.includes(normalized)) return "yes";
+  if (NEGATIVE_OPTION_TOKENS.includes(normalized)) return "no";
   return null;
+}
+
+/**
+ * Which way one option answers, by its LABEL FIRST -- the text the human
+ * reads -- with its `value` as a fallback and as a cross-check.
+ *
+ * `"conflict"` means the label and the value say opposite things, and it
+ * is why this function has that third result. Real ATS forms render
+ * zero-based option values with Yes first:
+ *
+ *     [{ value: "0", label: "Yes" }, { value: "1", label: "No" }]
+ *
+ * Classifying by `value` first reads "1" as yes, so a stored `true`
+ * selects the option the human reads as **No** -- on work authorisation
+ * that is a false statement about someone's legal right to work
+ * (never-answer item 8). The label is the question as asked, so the label
+ * decides; a value that contradicts it means the control is not a
+ * trustworthy yes/no at all, and `isBooleanControl` refuses it.
+ */
+function classifyYesNoOption(option: InventoryOption): "yes" | "no" | "conflict" | null {
+  const byLabel = classifyToken(option.label);
+  const byValue = classifyToken(option.value);
+  if (byLabel !== null && byValue !== null && byLabel !== byValue) return "conflict";
+  return byLabel ?? byValue;
 }
 
 /**
@@ -299,6 +429,9 @@ export function isBooleanControl(control: InventoryControl): boolean {
   const options = control.options ?? [];
   if (options.length !== 2) return false;
   const classified = options.map(classifyYesNoOption);
+  // A control whose label and value disagree on even one option is not a
+  // yes/no we can answer -- see classifyYesNoOption.
+  if (classified.includes("conflict")) return false;
   return classified.includes("yes") && classified.includes("no");
 }
 
@@ -309,6 +442,8 @@ export function isBooleanControl(control: InventoryControl): boolean {
 export function yesNoOptionFor(control: InventoryControl, answer: boolean): string | null {
   const wanted = answer ? "yes" : "no";
   for (const option of control.options ?? []) {
+    // Same classifier as isBooleanControl, so the option picked is the one
+    // whose LABEL says what we mean.
     if (classifyYesNoOption(option) === wanted) return option.value;
   }
   return null;
@@ -339,6 +474,36 @@ export function isOwnWordsControl(control: InventoryControl): boolean {
   return labelMatches(control.visibleLabel, OWN_WORDS_PHRASES);
 }
 
+/**
+ * Normalisation for a SKILL NAME and for the label it is looked up in.
+ * Unlike `normalizeLabel` it keeps `+` and `#`, because they are the whole
+ * difference between C, C++ and C#.
+ */
+function normalizeSkill(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9+#.\s]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * True when `skill` appears in `label` as a whole word.
+ *
+ * This is the ethnicity/city bug in its second home. A substring test
+ * rates "Rate your proficiency in Rust" from a stored rating for "C", and
+ * "JavaScript" from one for "Java" -- claiming a skill level the user
+ * never gave (never-answer item 9). Word boundaries exclude `+` and `#`
+ * as well as alphanumerics, so a stored "C++" does not match a question
+ * about C and vice versa.
+ */
+export function labelNamesSkill(label: string, skill: string): boolean {
+  const needle = normalizeSkill(skill);
+  if (needle === "") return false;
+  const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![a-z0-9+#])${escaped}(?![a-z0-9+#])`).test(normalizeSkill(label));
+}
+
 export function isBotCheckControl(control: InventoryControl): boolean {
   if (control.kind === "bot_check") return true;
   const haystack = normalizeForOptionMatch(
@@ -361,6 +526,12 @@ export function isPaymentControl(control: InventoryControl): boolean {
 export function singlePercentageIn(label: string): number | null {
   const matches = label.match(/(\d{1,3})\s*%/g);
   if (matches === null || matches.length !== 1) return null;
+  // ANY second number in the label disqualifies it. "Able to travel
+  // 25-50%" carries one percent sign, so matching on that alone reads the
+  // threshold as 50 -- and against a stored maximum of 40 that answers
+  // "No" to a question the user's answer satisfies at the bottom of the
+  // range. A range is not a single threshold.
+  if ((label.match(/\d+/g) ?? []).length !== 1) return null;
   const digits = matches[0].match(/\d{1,3}/);
   if (digits === null) return null;
   const value = Number.parseInt(digits[0], 10);
@@ -383,8 +554,18 @@ export function parseYearsBucket(label: string): { min: number; max: number | nu
   }
   const open = normalized.match(/(\d{1,2})\s*\+/);
   if (open !== null) return { min: Number.parseInt(open[1], 10), max: null };
-  const orMore = normalized.match(/(\d{1,2})\s*(?:or more|and above|or above)/);
+  // The unit may sit between the number and the qualifier ("10 years or
+  // more"), which an earlier version did not allow -- it fell through to
+  // the exact-value branch and read that bucket as {10, 10}.
+  const unit = "(?:\\s*(?:years?|yrs?))?";
+  const orMore = normalized.match(
+    new RegExp(`(\\d{1,2})${unit}\\s*(?:or more|and above|or above|or greater|and up)`),
+  );
   if (orMore !== null) return { min: Number.parseInt(orMore[1], 10), max: null };
+  const orLess = normalized.match(
+    new RegExp(`(\\d{1,2})${unit}\\s*(?:or less|or fewer|or under|and below)`),
+  );
+  if (orLess !== null) return { min: 0, max: Number.parseInt(orLess[1], 10) };
   const under = normalized.match(/(?:less than|under|fewer than)\s*(\d{1,2})/);
   if (under !== null) return { min: 0, max: Number.parseInt(under[1], 10) - 1 };
   const exact = normalized.match(/^(\d{1,2})\s*(?:year|yr)/);

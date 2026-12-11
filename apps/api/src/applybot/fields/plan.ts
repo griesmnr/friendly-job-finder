@@ -25,9 +25,10 @@ import type {
 } from "./types.js";
 import {
   ATTESTATION_PHRASES,
-  BUNDLED_CONSENT_PHRASES,
   EXPLANATION_REQUIRED_PHRASES,
+  NOT_RESUME_FILE_PHRASES,
   UNTOLD_PERSONAL_DATA_PHRASES,
+  consentBoxIsBundled,
   isBooleanControl,
   isBotCheckControl,
   isChoiceControl,
@@ -35,7 +36,9 @@ import {
   isOwnWordsControl,
   isPaymentControl,
   labelMatches,
+  labelNamesSkill,
   labelsMateriallyDiverge,
+  mentionsTheUnitedStates,
   normalizeForOptionMatch,
   normalizeLabel,
   parseYearsBucket,
@@ -160,6 +163,14 @@ export const SINGLE_READING_FORBIDDEN_KEYS: ReadonlySet<ApplyBotPreferenceKey> =
   "salaryAsk",
   "minAnnualSalaryUsd",
   "skillRatings",
+  // Never-answer item 9: a total years figure claimed against whichever
+  // question the model thought was asking for one.
+  "yearsOfExperience",
+  // The resume: layer 3 refuses a file input labelled "Cover Letter",
+  // "Portfolio" or "Photo", and without this a layer-4-only mapping would
+  // attach the resume to one of them -- a wrong document in a real
+  // employer's hands, with no way to take it back.
+  "resumeFile",
   "race",
   "gender",
   "veteranStatus",
@@ -481,7 +492,11 @@ function decideControl(
   const consentIsInPlay =
     claim?.preferenceKey === "backgroundCheckConsent" ||
     (mapping?.action === "fill" && mapping.preferenceKey === "backgroundCheckConsent");
-  if (consentIsInPlay && labelMatches(control.visibleLabel, BUNDLED_CONSENT_PHRASES)) {
+  if (consentIsInPlay && consentBoxIsBundled(control.visibleLabel)) {
+    // Runs BEFORE the carve-out below, which is what makes the carve-out
+    // safe: a box that is both a background-check consent and an accuracy
+    // attestation is caught here, not waved through as "the one consent
+    // ApplyBot can give".
     return unanswered("bundled_consent", "never_answered", "backgroundCheckConsent");
   }
 
@@ -569,7 +584,15 @@ function agree(
         outcome: unanswered("layer_disagreement", "unclaimed_optional", claim.preferenceKey),
       };
     }
-    if (BOOLEAN_PREFERENCE_KEYS.has(semanticKey) && claim.polarity !== semanticPolarity) {
+    // Compared whenever the CONTROL can carry a boolean, not only when the
+    // KEY is one of the boolean-answered ones. `maxTravelPercent` is a
+    // number, but "Are you unable to travel up to 25%?" is answered yes/no
+    // -- and keying this check on BOOLEAN_PREFERENCE_KEYS alone let layer
+    // 3's polarity win unchecked on exactly that control.
+    if (
+      (BOOLEAN_PREFERENCE_KEYS.has(semanticKey) || isBooleanControl(control)) &&
+      claim.polarity !== semanticPolarity
+    ) {
       return {
         kind: "unresolved",
         preferenceKey: claim.preferenceKey,
@@ -837,7 +860,7 @@ function workAuthorizationFill(
   if (isChoiceControl(control) && !isBooleanControl(control)) {
     return unanswered("authorization_enum", "no_matching_option", "authorizedToWorkInUs");
   }
-  if (!mentionsTheUs(control.visibleLabel)) {
+  if (!mentionsTheUnitedStates(control.visibleLabel)) {
     return unanswered(
       "authorization_country_unclear",
       "no_matching_option",
@@ -1043,11 +1066,9 @@ function yearsOfExperienceFill(stored: number | null, control: InventoryControl)
  */
 function skillRatingFill(skillRatings: Record<string, number>, control: InventoryControl): Outcome {
   const key: ApplyBotPreferenceKey = "skillRatings";
-  const label = normalizeLabel(control.visibleLabel);
-  const matches = Object.keys(skillRatings).filter((skill) => {
-    const normalized = normalizeLabel(skill);
-    return normalized !== "" && label.includes(normalized);
-  });
+  const matches = Object.keys(skillRatings).filter((skill) =>
+    labelNamesSkill(control.visibleLabel, skill),
+  );
   if (matches.length !== 1) return unanswered("no_stored_answer", "no_stored_answer", key);
 
   const rating = skillRatings[matches[0]];
@@ -1216,6 +1237,15 @@ function salaryAskFill(control: InventoryControl, input: FillPlanInput): Outcome
 function resumeFill(control: InventoryControl, input: FillPlanInput): Outcome {
   const key: ApplyBotPreferenceKey = "resumeFile";
   if (control.kind !== "file") return unanswered("shape_mismatch", "resume_not_attached", key);
+  if (labelMatches(control.visibleLabel, NOT_RESUME_FILE_PHRASES)) {
+    // Defence in depth. Layer 3 already refuses to CLAIM a file input
+    // labelled "Cover Letter", "Portfolio" or "Photo", and `resumeFile` is
+    // in SINGLE_READING_FORBIDDEN_KEYS so layer 4 cannot claim one alone --
+    // this is the third line, because the cost of being wrong once is a
+    // wrong document in a real employer's hands with no way to take it
+    // back.
+    return unanswered("shape_mismatch", "resume_not_attached", key);
+  }
   if (!input.preferences.resumeUploadConsent) {
     return unanswered("resume_consent_withheld", "resume_not_attached", key);
   }

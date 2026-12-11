@@ -10,10 +10,10 @@ import {
   buildMapperPayload,
   buildMapperSuffix,
   createClaudeFieldMapper,
-  createFieldMapper,
   disabledFieldMapper,
   parseFieldMappingResponse,
 } from "../src/applybot/fields/mapper.js";
+import * as mapperModule from "../src/applybot/fields/mapper.js";
 import { validateSemanticMappings } from "../src/applybot/fields/plan.js";
 import type { FieldInventory } from "../src/applybot/fields/types.js";
 import { createAnthropicClientProvider } from "../src/integrations/anthropic/client.js";
@@ -253,11 +253,24 @@ describe("the disabled mapper", () => {
     });
   });
 
-  it("is what an unset ANTHROPIC_API_KEY produces", async () => {
-    expect(await createFieldMapper(null).map({ inventory: INVENTORY })).toEqual({
-      status: "skipped",
-      reason: "disabled",
-    });
+  it("is the ONLY way to build a mapper without a labelled client", () => {
+    // There is no createFieldMapper(client | null) escape hatch: the one
+    // path to a real mapper is buildApplyBotAiDependencies, which takes
+    // the provider and names the feature. Asserted on the module's own
+    // exports so adding one back fails here.
+    expect(Object.keys(mapperModule).sort()).toEqual([
+      "FIELD_MAPPING_MODEL",
+      "FIELD_MAPPING_PREAMBLE",
+      "FIELD_MAPPING_SCHEMA",
+      "FieldMappingError",
+      "MAX_FIELD_MAPPING_OUTPUT_TOKENS",
+      "PREFERENCE_KEY_QUESTIONS",
+      "buildMapperPayload",
+      "buildMapperSuffix",
+      "createClaudeFieldMapper",
+      "disabledFieldMapper",
+      "parseFieldMappingResponse",
+    ]);
   });
 });
 

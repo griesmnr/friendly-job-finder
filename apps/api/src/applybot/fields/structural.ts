@@ -1,6 +1,8 @@
 import type { ApplyBotPolarity, ApplyBotPreferenceKey } from "@friendly-job-finder/shared";
 import type { ControlKind, InventoryControl, StructuralClaim } from "./types.js";
 import {
+  ELIGIBILITY_COMPOUND_MARKERS,
+  ELIGIBILITY_NEGATION_MARKERS,
   NOT_RESUME_FILE_PHRASES,
   RESUME_PHRASES,
   labelMatches,
@@ -38,6 +40,22 @@ interface StructuralRule {
    * ones that can have a polarity (design §3's named exception).
    */
   boolean?: boolean;
+  /**
+   * The three eligibility keys, where design §3.1 rule 2 applies: a
+   * general negation marker makes the claim `negated` (which asks), and a
+   * compound marker makes the rule claim NOTHING -- a question asking
+   * about more than the one thing we store cannot be answered from it.
+   */
+  eligibility?: boolean;
+  /**
+   * Phrases that DISQUALIFY this rule even when a `direct` phrase matched.
+   * Checked first, and the reason they are safe: a disqualified rule
+   * claims nothing, so the control is unclaimed and -- if required -- goes
+   * to the user, rather than being answered from a neighbouring
+   * question's stored value. "Have you ever FAILED a background check?" is
+   * not the question `backgroundCheckConsent` answers.
+   */
+  exclude?: readonly string[];
   /** Checked BEFORE `direct`: a match here claims the key as negated. */
   negated?: readonly string[];
   direct?: readonly string[];
@@ -69,31 +87,32 @@ interface StructuralRule {
  * agreement rule does the rest: layer 4 reading it the other way is a
  * disagreement, which is an Ask.
  */
+/** Shared by the four opt-in rules. An opt-OUT box is the same question
+ * asked in the negative. */
+const OPT_OUT_PHRASES = [
+  "do not send",
+  "don't send",
+  "do not contact",
+  "don't contact",
+  "do not want",
+  "don't want",
+  "not receive",
+  "opt out",
+  "unsubscribe",
+  "no thanks",
+] as const;
+
 export const STRUCTURAL_RULES: readonly StructuralRule[] = [
   {
     key: "requiresSponsorship",
     boolean: true,
-    negated: [
-      "without sponsorship",
-      "without visa sponsorship",
-      "without requiring sponsorship",
-      "not require sponsorship",
-      "not require visa sponsorship",
-      "no sponsorship",
-      "right to work without",
-    ],
+    eligibility: true,
     direct: ["sponsorship", "sponsor you", "require a visa", "visa support"],
   },
   {
     key: "authorizedToWorkInUs",
     boolean: true,
-    negated: [
-      "not authorized to work",
-      "not authorised to work",
-      "not legally authorized",
-      "not legally authorised",
-      "not eligible to work",
-    ],
+    eligibility: true,
     direct: [
       "authorized to work",
       "authorised to work",
@@ -108,7 +127,7 @@ export const STRUCTURAL_RULES: readonly StructuralRule[] = [
   {
     key: "usCitizen",
     boolean: true,
-    negated: ["not a us citizen", "not a u.s. citizen", "non us citizen"],
+    eligibility: true,
     direct: ["us citizen", "u.s. citizen", "united states citizen", "citizenship status"],
   },
   {
@@ -127,6 +146,10 @@ export const STRUCTURAL_RULES: readonly StructuralRule[] = [
   {
     key: "willingToRelocate",
     boolean: true,
+    // "Do you require relocation ASSISTANCE?" is a question about the
+    // employer's budget, not about whether the user will move; answering
+    // it from `willingToRelocate` says yes to paying for something.
+    exclude: ["assistance", "package", "support", "reimburse", "stipend", "cost", "expenses"],
     negated: ["unwilling to relocate", "not willing to relocate", "unable to relocate"],
     direct: ["relocate", "relocation", "willing to move"],
   },
@@ -145,24 +168,77 @@ export const STRUCTURAL_RULES: readonly StructuralRule[] = [
       "days per week",
     ],
   },
-  { key: "maxTravelPercent", direct: ["travel"] },
   {
+    key: "maxTravelPercent",
+    // A negated travel question reaches a yes/no control, so the polarity
+    // has to be read here even though the KEY is not a boolean one -- see
+    // `agree()` in plan.ts, which compares polarity whenever the CONTROL
+    // can carry a boolean.
+    negated: [
+      "unable to travel",
+      "not able to travel",
+      "cannot travel",
+      "can't travel",
+      "unwilling to travel",
+      "not willing to travel",
+      "no travel",
+    ],
+    direct: ["travel"],
+  },
+  {
+    // BEFORE salaryAsk, and widened: the floor and the ask are different
+    // questions (§4.1), and a phrasing that lands on neither rule becomes
+    // an ask rather than a wrong fill -- which is what salaryAsk's
+    // `exclude` below guarantees.
     key: "minAnnualSalaryUsd",
     direct: [
       "minimum salary",
+      "minimum base salary",
+      "minimum base",
       "minimum acceptable",
+      "minimum acceptable salary",
       "minimum compensation",
       "minimum annual",
       "minimum rate",
+      "minimum pay",
+      "minimum you would accept",
+      "minimum you'd accept",
       "lowest salary",
+      "lowest base",
       "lowest you would accept",
       "lowest you'd accept",
+      "least you would accept",
       "salary floor",
       "walk away",
     ],
   },
   {
     key: "salaryAsk",
+    // What the user asks for is an ANNUAL figure, and it is not their
+    // floor, their current pay or their history. Any of these words means
+    // the box asks a different question, so the rule claims nothing and a
+    // required box becomes a question for the user. Without this, "What is
+    // the minimum base salary you would accept?" fills the ASK into a
+    // minimum box, and "Expected monthly salary" fills an annual figure
+    // into a monthly one.
+    exclude: [
+      "minimum",
+      "lowest",
+      "least",
+      "accept",
+      "acceptable",
+      "consider",
+      "monthly",
+      "weekly",
+      "hourly",
+      "daily",
+      "per hour",
+      "per month",
+      "per week",
+      "per day",
+      "floor",
+      "walk away",
+    ],
     direct: [
       "salary expectation",
       "expected salary",
@@ -181,12 +257,25 @@ export const STRUCTURAL_RULES: readonly StructuralRule[] = [
   {
     key: "backgroundCheckConsent",
     boolean: true,
+    // "Have you EVER FAILED a background check?" is a question about the
+    // user's history, which we do not store, not a request for consent.
+    exclude: ["ever", "failed", "fail", "history", "previously", "result", "been convicted"],
     direct: ["background check", "background screening", "background investigation"],
   },
-  { key: "optInNewsletters", boolean: true, direct: ["newsletter", "mailing list"] },
+  // The four opt-ins carry curated negated phrases because the stakes run
+  // the other way from an eligibility question: a missed negation on "Do
+  // NOT send me the newsletter" means "unticking" the box opts the user
+  // IN (never-answer item 10).
+  {
+    key: "optInNewsletters",
+    boolean: true,
+    negated: OPT_OUT_PHRASES,
+    direct: ["newsletter", "mailing list"],
+  },
   {
     key: "optInJobAlerts",
     boolean: true,
+    negated: OPT_OUT_PHRASES,
     direct: [
       "job alert",
       "similar jobs",
@@ -198,8 +287,13 @@ export const STRUCTURAL_RULES: readonly StructuralRule[] = [
       "keep me informed",
     ],
   },
-  { key: "optInSms", boolean: true, direct: ["sms", "text message", "by text"] },
-  { key: "optInWhatsapp", boolean: true, direct: ["whatsapp"] },
+  {
+    key: "optInSms",
+    boolean: true,
+    negated: OPT_OUT_PHRASES,
+    direct: ["sms", "text message", "by text"],
+  },
+  { key: "optInWhatsapp", boolean: true, negated: OPT_OUT_PHRASES, direct: ["whatsapp"] },
   {
     key: "hasNonCompete",
     boolean: true,
@@ -222,6 +316,17 @@ export const STRUCTURAL_RULES: readonly StructuralRule[] = [
   },
   {
     key: "yearsOfExperience",
+    // We store ONE total; "years of experience with Python" asks about one
+    // technology, and filling the total there overstates it.
+    exclude: [
+      "experience with",
+      "experience in",
+      "experience using",
+      "years with",
+      "years in",
+      "years using",
+      "experience of using",
+    ],
     direct: ["years of experience", "years experience", "how many years", "yrs of experience"],
   },
   {
@@ -301,8 +406,36 @@ export const BOOLEAN_PREFERENCE_KEYS: ReadonlySet<ApplyBotPreferenceKey> = new S
   STRUCTURAL_RULES.filter((rule) => rule.boolean === true).map((rule) => rule.key),
 );
 
+/**
+ * `null` means the rule does not claim this control. `"negated"` means it
+ * claims it, phrased in the negative (design §3's named exception).
+ */
 function matchesRule(control: InventoryControl, rule: StructuralRule): ApplyBotPolarity | null {
   if (rule.kinds !== undefined && !rule.kinds.includes(control.kind)) return null;
+
+  // Disqualifiers first: a rule that must not claim this label claims
+  // nothing, whatever else matches.
+  if (rule.exclude !== undefined && labelMatches(control.visibleLabel, rule.exclude)) {
+    return null;
+  }
+
+  // §3.1 rule 2, on the three eligibility keys only. These are the
+  // questions where being confidently wrong is a false statement about
+  // someone's legal status, and where the agreement rule offers least --
+  // both layers read the same label, so neither is independent on
+  // polarity.
+  if (rule.eligibility === true) {
+    if (labelMatches(control.visibleLabel, ELIGIBILITY_COMPOUND_MARKERS)) {
+      // "Are you a U.S. citizen OR PERMANENT RESIDENT?" asks about more
+      // than the one boolean we store. Claim nothing.
+      return null;
+    }
+    const matchesEligibility =
+      (rule.direct !== undefined && labelMatches(control.visibleLabel, rule.direct)) ||
+      (rule.negated !== undefined && labelMatches(control.visibleLabel, rule.negated));
+    if (!matchesEligibility) return null;
+    return labelMatches(control.visibleLabel, ELIGIBILITY_NEGATION_MARKERS) ? "negated" : "direct";
+  }
 
   if (rule.negated !== undefined && labelMatches(control.visibleLabel, rule.negated)) {
     return "negated";
@@ -375,9 +508,12 @@ function genericClaim(control: InventoryControl): StructuralClaim | null {
     return {
       controlId: control.controlId,
       preferenceKey: rule.key,
-      // Only a boolean question has a polarity; everything else is
-      // "direct" because there is no second value to flip to.
-      polarity: rule.boolean === true ? polarity : "direct",
+      // Carried for EVERY rule that reads a polarity, not only the
+      // boolean-keyed ones. `maxTravelPercent` is the case that matters:
+      // its key is a number, but "Are you unable to travel up to 25%?"
+      // reaches a yes/no control, and `agree()` compares polarity whenever
+      // the CONTROL can carry a boolean.
+      polarity,
     };
   }
   return null;
