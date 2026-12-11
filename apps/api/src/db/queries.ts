@@ -1884,14 +1884,27 @@ export async function createAnonymousResumeUpload(
 
 /**
  * The "this correlation token hash names a still-PENDING (unlinked)
- * upload" predicate -- the one security-relevant filter every pre-auth,
- * cookie-authenticated lookup on `resumes` must share. Extracted to a
- * constant (ticket 5069124) specifically so a second caller needing the
- * same guarantee can reuse this exact WHERE clause instead of writing a
- * second predicate that could drift from it -- see
- * renamePendingResumeByCorrelationTokenHash below, the first such second
- * caller. `$1` is always the correlation token hash in any query that
- * interpolates this.
+ * upload" predicate, shared (ticket 5069124) by
+ * findPendingResumeByCorrelationTokenHash and
+ * renamePendingResumeByCorrelationTokenHash below, specifically so the
+ * second of those could reuse the first's exact WHERE clause instead of
+ * writing a second hand-written predicate that could drift from it. `$1`
+ * is always the correlation token hash in any query that interpolates
+ * this.
+ *
+ * NOT shared by every pre-auth, cookie-authenticated lookup on `resumes`
+ * -- an earlier version of this comment claimed that, and it's wrong:
+ * linkPendingResumeToUser (below, in its own UPDATE) independently hand-
+ * writes the same logical condition as `WHERE correlation_token_hash =
+ * $2 AND user_id IS NULL`, with its parameter numbers the other way
+ * around because that query's $1 is userId. It predates this constant,
+ * runs inside its own transaction/lock (see that function's own "WHY A
+ * TRANSACTION AND A LOCK" comment) for reasons specific to linking, and
+ * was deliberately left alone here rather than refactored as a drive-by
+ * on an already-reviewed, security-sensitive function this ticket didn't
+ * touch. So: three copies of this predicate exist today, two of them
+ * sharing this constant. Keep linkPendingResumeToUser's in sync by hand
+ * if this one ever changes, or fold it in properly as its own ticket.
  */
 const PENDING_RESUME_WHERE = "correlation_token_hash = $1 AND user_id IS NULL";
 

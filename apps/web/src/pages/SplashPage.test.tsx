@@ -1,4 +1,4 @@
-import { createEvent, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, createEvent, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import SplashPage from "./SplashPage.tsx";
 
@@ -470,7 +470,6 @@ describe("SplashPage", () => {
         expect(screen.getByText(/add more resumes later/i)).toBeInTheDocument();
       });
     });
-
   });
 
   /**
@@ -634,6 +633,164 @@ describe("SplashPage", () => {
       cta = screen.getByTestId("google-sign-in-cta");
       expect(cta.tagName).toBe("A");
       expect(cta).toHaveAttribute("href", "/api/auth/google");
+    });
+
+    /**
+     * The two races ticket 5069124's review found (Fix 2): neither
+     * handleFile nor handleNameBlur guarded against ITS OWN request
+     * resolving out of order. Both are fixed with the same mechanism (a
+     * shared request-generation ref), so both get a dedicated test here
+     * rather than trusting one to imply the other.
+     */
+    it("drops a rename response that arrives after a NEWER upload has already started -- the realistic race", async () => {
+      let resolveNameSave: (value: Response) => void = () => {};
+      const namePromise = new Promise<Response>((resolve) => {
+        resolveNameSave = resolve;
+      });
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/onboarding/resume/name")) {
+            return namePromise;
+          }
+          return Promise.resolve(new Response(null, { status: 200 }));
+        }),
+      );
+
+      await renderSplash();
+
+      const input = screen.getByTestId("resume-upload-input") as HTMLInputElement;
+      const fileA = new File(["%PDF-1.4 fake resume"], "a.pdf", { type: "application/pdf" });
+      fireEvent.change(input, { target: { files: [fileA] } });
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it/i);
+      });
+
+      let nameInput = screen.getByRole("textbox", { name: /resume name/i }) as HTMLInputElement;
+      fireEvent.change(nameInput, { target: { value: "A's name" } });
+      fireEvent.blur(nameInput);
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-name-save-status").textContent).toMatch(/saving/i);
+      });
+
+      // Pick a DIFFERENT file before A's rename resolves -- a fresh
+      // upload, a fresh pending row, a fresh cookie, and (per
+      // handleFile's own comment) a bump of the shared request
+      // generation that invalidates A's still-in-flight rename.
+      const fileB = new File(["%PDF-1.4 fake resume"], "b.pdf", { type: "application/pdf" });
+      fireEvent.change(input, { target: { files: [fileB] } });
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it/i);
+      });
+
+      nameInput = screen.getByRole("textbox", { name: /resume name/i }) as HTMLInputElement;
+      expect(nameInput.value).toBe("Resume 1");
+
+      // NOW let A's stale rename response land, well after B is on
+      // screen.
+      await act(async () => {
+        resolveNameSave(
+          new Response(JSON.stringify({ name: "A's name" }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+        await namePromise;
+      });
+
+      // Must still read "Resume 1" -- B's resume, the one actually on
+      // screen and actually in the database -- not A's stale name, and
+      // must not claim anything was saved for it.
+      expect(nameInput.value).toBe("Resume 1");
+      expect(screen.getByTestId("resume-name-save-status").textContent ?? "").not.toMatch(/saved/i);
+    });
+
+    it("keeps the newer edit's result even when an OLDER save's response arrives after it -- two overlapping blurs", async () => {
+      const resolvers: Array<(value: Response) => void> = [];
+      const responses: Promise<Response>[] = [];
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/onboarding/resume/name")) {
+            const response = new Promise<Response>((resolve) => {
+              resolvers.push(resolve);
+            });
+            responses.push(response);
+            return response;
+          }
+          return Promise.resolve(new Response(null, { status: 200 }));
+        }),
+      );
+
+      await renderSplash();
+      const nameInput = await uploadAndGetNameInput();
+
+      // First edit + blur -- save request #1 fires and is held open.
+      fireEvent.change(nameInput, { target: { value: "First" } });
+      fireEvent.blur(nameInput);
+      await waitFor(() => {
+        expect(resolvers).toHaveLength(1);
+      });
+
+      // Second edit + blur, BEFORE the first request resolves -- save
+      // request #2 fires and is also held open.
+      fireEvent.change(nameInput, { target: { value: "Second" } });
+      fireEvent.blur(nameInput);
+      await waitFor(() => {
+        expect(resolvers).toHaveLength(2);
+      });
+
+      // Resolve them OUT OF ORDER: the NEWER request (#2) first, then the
+      // STALE one (#1) -- the exact shape the review's "other" scenario
+      // named: the server stores by arrival order, but the client's two
+      // responses can still land in either order.
+      await act(async () => {
+        resolvers[1](jsonResponse({ name: "Second" }));
+        await responses[1];
+      });
+      await act(async () => {
+        resolvers[0](jsonResponse({ name: "First" }));
+        await responses[0];
+      });
+
+      // Must read "Second", confirmed saved -- the stale response for
+      // request #1 ("First") must have been dropped, not applied on top.
+      expect(nameInput.value).toBe("Second");
+      expect(screen.getByTestId("resume-name-save-status").textContent).toMatch(/saved/i);
+    });
+
+    it("reverts the field to the last known-saved name on a failed save, matching the status text (review Fix 5)", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/onboarding/resume/name")) {
+            return Promise.resolve(
+              jsonResponse({ error: "invalid_name", message: "name must not be empty." }, 400),
+            );
+          }
+          return Promise.resolve(new Response(null, { status: 200 }));
+        }),
+      );
+
+      await renderSplash();
+      const nameInput = await uploadAndGetNameInput();
+
+      fireEvent.change(nameInput, { target: { value: "Will fail" } });
+      fireEvent.blur(nameInput);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-name-save-status").textContent).toMatch(/couldn't save/i);
+      });
+
+      // The field itself must match what the status text claims -- it
+      // stayed as it was (the last value the server actually confirmed),
+      // not the rejected text the visitor typed.
+      expect(nameInput.value).toBe("Resume 1");
     });
   });
 

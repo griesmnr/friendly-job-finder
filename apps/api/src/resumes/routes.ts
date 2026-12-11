@@ -353,16 +353,22 @@ export function registerResumeRoutes(app: FastifyInstance, options: ResumeRouteO
    *     probe whether ANY given token value is live, for no product
    *     reason this route has.
    *  4. Does this need its own rate limit, beyond reusing the upload
-   *     route's deliberate lack of one? Concluded no: a request here is
-   *     bounded by validateResumeName's 200-character cap, several orders
-   *     smaller than the 10MB the upload route already accepts
-   *     unauthenticated and unrate-limited (see that route's own
-   *     comment), and it can only ever touch the one row whose unguessable
-   *     token the caller already holds -- there is no account, email, or
-   *     file-storage cost to amplify by looping this, unlike the upload
-   *     route (which that comment is about) or an Anthropic-calling route.
-   *     If that stops being true (e.g. this starts doing anything the
-   *     upload route doesn't), revisit.
+   *     route's deliberate lack of one? Concluded no, but say what the
+   *     REQUEST is actually bounded by: this route sets no per-route
+   *     `bodyLimit`, so Fastify's own 1 MiB default applies, and the
+   *     whole body is buffered, UTF-8-decoded and JSON-parsed BEFORE
+   *     validateResumeName ever runs (an earlier version of this comment
+   *     claimed the 200-character cap itself was the bound on the
+   *     request -- wrong, caught on review; that cap only bounds what
+   *     gets ACCEPTED, after a request up to 1 MiB has already been
+   *     parsed). Still 10x smaller than the 10MB the upload route already
+   *     accepts unauthenticated and unrate-limited (see that route's own
+   *     comment), and this route can only ever touch the one row whose
+   *     unguessable token the caller already holds -- there is no
+   *     account, email, or file-storage cost to amplify by looping this,
+   *     unlike the upload route (which that comment is about) or an
+   *     Anthropic-calling route. If that stops being true (e.g. this
+   *     starts doing anything the upload route doesn't), revisit.
    *
    * RE-UPLOAD ORPHANS (the resumes migration's documented, accepted gap):
    * uploading again before signing in mints a NEW token/cookie and a NEW

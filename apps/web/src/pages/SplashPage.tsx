@@ -1,5 +1,12 @@
 import { motion } from "framer-motion";
-import { type ChangeEvent, type DragEvent, type KeyboardEvent, useEffect, useState } from "react";
+import {
+  type ChangeEvent,
+  type DragEvent,
+  type KeyboardEvent,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -193,6 +200,24 @@ export default function SplashPage() {
   const [savedResumeName, setSavedResumeName] = useState(DEFAULT_FIRST_RESUME_NAME);
   const [nameSaveState, setNameSaveState] = useState<NameSaveState>("idle");
 
+  // A monotonically increasing generation, bumped by EVERY new upload
+  // (handleFile) and every new name-save request (handleNameBlur) that
+  // actually fires. Ticket 5069124's review (Fix 2) found that neither
+  // handleFile nor handleNameBlur guarded against its own request
+  // resolving out of order: picking a different file while a rename PATCH
+  // was still in flight let that PATCH's stale response overwrite the
+  // NEW upload's name with the OLD one (and mark it "Saved.", though the
+  // database never held that value for the new row); two overlapping
+  // blurs could do the same to each other regardless of upload. Every
+  // async flow below captures the generation at the moment it starts and
+  // re-checks it against this ref right after awaiting -- if a NEWER
+  // request has started in the meantime, this one's result describes a
+  // resume (or an edit) that is no longer the one on screen, and is
+  // dropped rather than applied. A ref, not state: it must be readable
+  // synchronously from inside an in-flight async callback without
+  // triggering (or waiting on) a re-render.
+  const requestGenerationRef = useRef(0);
+
   // Runs once, on mount, before anything below is ever shown -- see
   // SplashGateState's comment and the module comment above for why this
   // starts "checking" rather than defaulting to "show" and correcting
@@ -288,6 +313,14 @@ export default function SplashPage() {
     }
 
     setUploadState("uploading");
+    // Bump the shared request generation FIRST, before touching anything
+    // else. This is what invalidates a rename PATCH that's still in
+    // flight from a PREVIOUS upload (ticket 5069124 review, Fix 2): once
+    // bumped, that in-flight request's generation no longer matches
+    // requestGenerationRef.current, so handleNameBlur below will drop its
+    // response instead of overwriting what THIS upload is about to set.
+    requestGenerationRef.current++;
+
     // A fresh upload gets a fresh pending row and a fresh cookie (see
     // PATCH /onboarding/resume/name's own doc comment on that), so any
     // in-progress edit of a PREVIOUS upload's name -- e.g. the visitor
@@ -329,6 +362,28 @@ export default function SplashPage() {
    * validateResumeName anyway. Either way, an emptied field never gates
    * "Sign in with Google" -- `canSignIn` below is derived purely from
    * `uploadState`, not from anything here.
+   *
+   * GENERATION-GUARDED (ticket 5069124 review, Fix 2). This function
+   * bumps requestGenerationRef and captures the new value as `requestId`
+   * BEFORE awaiting the request, then checks the ref again right after.
+   * If it no longer matches, a NEWER request -- another blur's save, or
+   * a whole new upload (handleFile) -- has started since this one did,
+   * so this response describes a name (or a resume) that is no longer
+   * the one on screen. Applying it anyway was the exact bug the review
+   * found: the field would end up showing, and "Saved." would describe,
+   * a value the database never actually stored for the CURRENT resume.
+   * Dropping it is silent by design -- the newer request's own handling
+   * is what the user actually sees; this one has nothing left to say.
+   *
+   * On a genuine failure (network error, or a non-ok response) the field
+   * is reverted to `savedResumeName` -- the last value this component
+   * knows the server actually holds -- so the display matches the
+   * "stayed as it was" wording below instead of continuing to show the
+   * user's unsaved, rejected text (review Fix 5). Safe to read
+   * `savedResumeName` from this closure here: reaching this branch at
+   * all already proves no newer request has touched it since this one
+   * started (that's exactly what the generation check above just ruled
+   * out).
    */
   async function handleNameBlur() {
     const trimmed = resumeName.trim();
@@ -336,17 +391,26 @@ export default function SplashPage() {
       return;
     }
 
+    const requestId = ++requestGenerationRef.current;
     setNameSaveState("saving");
     try {
       const result = await updateOnboardingResumeName(trimmed);
+      if (requestGenerationRef.current !== requestId) {
+        return;
+      }
       if (result.ok) {
         setSavedResumeName(result.data.name);
         setResumeName(result.data.name);
         setNameSaveState("saved");
       } else {
+        setResumeName(savedResumeName);
         setNameSaveState("error");
       }
     } catch {
+      if (requestGenerationRef.current !== requestId) {
+        return;
+      }
+      setResumeName(savedResumeName);
       setNameSaveState("error");
     }
   }
