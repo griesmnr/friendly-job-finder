@@ -72,12 +72,26 @@ function wordBoundaryRegex(phrase: string): RegExp {
  * visible text after normalisation; anything left over is a MATERIAL
  * divergence and the control is asked rather than filled.
  *
- * Comparison is strict equality of the normalized strings, not containment.
- * Containment would be defeated by exactly the attack this exists to catch:
- * `aria-label="Are you not authorised to work in the US?"` over a visible
- * "Are you authorised to work in the US?" contains the visible text as a
- * subsequence, so a lenient check passes it and both readers take the
- * accessible name's polarity while the human reads the opposite question.
+ * Comparison is strict EQUALITY of the normalized strings, not containment.
+ *
+ * The reasoning here was wrong in an earlier version and is corrected
+ * rather than deleted, because a right rule with a wrong reason is worse
+ * than no reason -- the next reader trusts it. That version claimed
+ * containment would be defeated by an inserted negation
+ * (`aria-label="Are you not authorised to work in the US?"` over a visible
+ * "Are you authorised to work in the US?"). It would not: inserting a word
+ * breaks contiguity, so a containment check does not match and the control
+ * is asked anyway. Review demonstrated that by mutating this line to
+ * containment and watching the inserted-"not" test still pass.
+ *
+ * What containment really misses is an APPENDED clause, where the
+ * accessible name contains the visible label intact and then redefines the
+ * answer: visible "Will you require visa sponsorship?", accessible "Will
+ * you require visa sponsorship? Answer No if you hold a work permit." The
+ * visible text is a contiguous prefix, so containment passes it, and the
+ * reader that takes the accessible name answers a different question from
+ * the one the human sees. Equality catches both shapes; containment
+ * catches only one.
  *
  * The cost of strictness is an ask on a control whose visible label
  * carries helper text its `aria-label` omits. That is the cheap direction
