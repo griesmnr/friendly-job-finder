@@ -599,6 +599,35 @@ describe("DashboardPage", () => {
     expect(subtitle).not.toMatch(/everything/i);
   });
 
+  it("keeps the subtitle in the SAME column element as the <h1> -- ticket 926e975, so its position can never again be set by the right column's height", async () => {
+    // The bug this guards: the subtitle used to be a SIBLING of the whole
+    // header row (both columns), rendered after it, so its vertical
+    // position was set by whichever column was taller -- not by the
+    // heading it belongs to. Moving it to be a DOM sibling of the <h1>,
+    // inside the same left-column element, is what makes that structurally
+    // impossible to regress, independent of any pixel measurement jsdom
+    // can't perform (that part was verified in a real Chromium harness,
+    // since deleted -- see DashboardPage.tsx's own comment on the move).
+    const body: ListApplicationsResponse = {
+      applications: [
+        makeApplication({ id: "1", company: "Acme", role: "Engineer", matchScore: 80 }),
+      ],
+      pagination: { limit: 20, offset: 0, total: 1 },
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+    render(<DashboardPage />);
+
+    await waitFor(() => {
+      expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+    });
+
+    const heading = screen.getByRole("heading", { level: 1, name: "Your applications" });
+    const subtitle = screen.getByTestId("dashboard-subtitle");
+    expect(subtitle.parentElement).toBe(heading.parentElement);
+    expect(heading.parentElement).toContainElement(subtitle);
+  });
+
   it("shows the time-of-day greeting with the signed-in user's derived display name when GET /auth/session succeeds", async () => {
     const body: ListApplicationsResponse = {
       applications: [],
@@ -2386,7 +2415,21 @@ describe("DashboardPage", () => {
       });
 
       // IN: the two elements Nicole asked to centre.
-      expect(screen.getByTestId("resume-score-label")).toHaveClass("text-center");
+      const label = screen.getByTestId("resume-score-label");
+      expect(label).toHaveClass("text-center");
+      // Ticket 01c4324's own suite pinned the label's treatment at the
+      // class level in the OTHER direction (toHaveClass("text-sm"),
+      // not.toHaveClass("uppercase"), not.toHaveClass("text-center")) --
+      // the header's treatment, not the card's. Reverting 01c4324
+      // (ticket 03840dc) without restoring the card's OWN class-level
+      // pins left the exact mistake this ticket exists to prevent --
+      // the label going back to text-sm sentence case -- passing every
+      // test in this file. These two lines are that guard, confirmed by
+      // mutation: dropping either one lets a text-sm/non-uppercase
+      // regression through green.
+      expect(label).toHaveClass("text-[10px]");
+      expect(label).toHaveClass("uppercase");
+      expect(label).not.toHaveClass("text-sm");
 
       const toggle = screen.getByTestId("resume-score-rationale-toggle");
       expect(toggle).toHaveClass("text-center");
@@ -2863,7 +2906,18 @@ describe("DashboardPage", () => {
       expect(classes).not.toContain("items-center");
     });
 
-    it("renders the title column with its OWN flex-wrap, and break-words on both the company and role spans, so a long token wraps within the column instead of overflowing it", () => {
+    it("renders the title column with its OWN flex-wrap, and BOTH min-w-0 and break-words on both the company and role spans, so a long token wraps within the column instead of overflowing it", () => {
+      // opus review: `break-words` alone (without `min-w-0` on the spans
+      // themselves) is INERT here -- `overflow-wrap: break-word` does not
+      // change a flex item's automatic minimum size, so a span couldn't
+      // shrink below its unbroken word's width no matter what. The
+      // review measured byte-identical overflow with and without
+      // `break-words` in that configuration; only adding `min-w-0` to the
+      // spans (which overrides the automatic minimum outright) let the
+      // company/role actually wrap inside their column. Both classes
+      // have to be on the SAME span -- `min-w-0` makes the box shrinkable
+      // below its word's width, `break-words` makes the now-shrunk box
+      // wrap the text instead of letting it overflow past the edge.
       const application = makeApplication({ id: "1", company: "Acme", role: "Engineer" });
       render(
         <ApplicationRow
@@ -2880,8 +2934,12 @@ describe("DashboardPage", () => {
       const titleClasses = titleDiv.className.split(/\s+/);
       expect(titleClasses).toContain("flex-wrap");
       expect(titleClasses).toContain("min-w-0");
-      expect(companySpan.className.split(/\s+/)).toContain("break-words");
-      expect(roleSpan.className.split(/\s+/)).toContain("break-words");
+      const companyClasses = companySpan.className.split(/\s+/);
+      const roleClasses = roleSpan.className.split(/\s+/);
+      expect(companyClasses).toContain("min-w-0");
+      expect(companyClasses).toContain("break-words");
+      expect(roleClasses).toContain("min-w-0");
+      expect(roleClasses).toContain("break-words");
     });
 
     it("renders the actions cluster (buttons + badge) with flex-wrap and WITHOUT shrink-0 -- shrink-0 is what pinned it to an unwrapped, overflowing width", () => {

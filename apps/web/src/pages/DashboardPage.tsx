@@ -1869,29 +1869,49 @@ export function ApplicationRow({
         against the title's full multi-line height was exactly the
         "buttons pushed down" symptom Nicole reported, just vertically
         instead of as a dropped line), and the title column itself gets
-        `flex-wrap` plus `break-words` on its two spans (below), so a long
-        company or role wraps WITHIN its own column -- shrunk by the row's
-        ordinary flex-shrink math (title keeps `min-w-0`; the actions
-        cluster is unaffected and keeps its own natural width) -- rather
-        than being crushed onto one unreadable line OR pushing the actions
-        cluster to a new line of its own.
+        `flex-wrap`, with BOTH `min-w-0` and `break-words` on its two
+        spans (below), so a long company or role wraps WITHIN its own
+        column -- shrunk by the row's ordinary flex-shrink math (the
+        title DIV already carried `min-w-0`; the actions cluster is
+        unaffected and keeps its own natural width) -- rather than being
+        crushed onto one unreadable line OR pushing the actions cluster
+        to a new line of its own.
 
-        `break-words` on the spans is also what fixes this ticket's other
-        half: a single unbroken company-name token (e.g. "Bundesanstalt
-        fuer Finanzdienstleistungsaufsicht", measured 372/320 before this
-        fix) previously had no way to shrink below its own min-content
-        width -- `min-w-0` alone only removes the AUTOMATIC minimum size,
-        it doesn't make an unbreakable word breakable. `break-words`
-        (`overflow-wrap: break-word`) does, and real Chromium's automatic
-        minimum-size calculation already accounts for that when sizing a
-        flex item, so the two together (not `min-w-0` alone) are what let
-        the column shrink all the way down without overflowing.
+        A PREVIOUS version of this fix shipped `break-words` on the spans
+        WITHOUT `min-w-0` on them, on the (wrong) theory that
+        `overflow-wrap: break-word` alone would let Chromium's
+        automatic-minimum-size calculation shrink a span below its
+        unbroken word's width. An opus review built the branch both ways
+        and measured it: geometry was BYTE-IDENTICAL with and without
+        `break-words` in that configuration (title 110px, company span
+        206.1px, overflowing its own column by 96.1px at 320px, in both
+        builds) -- `overflow-wrap` does NOT change a flex item's
+        automatic minimum size; only `min-width: 0` does, by overriding
+        that automatic minimum outright. The 328/320 -> 320/320
+        improvement the previous version measured came ENTIRELY from the
+        title DIV's own `flex-wrap` (which changes the flex container's
+        min-content from the SUM of its items to the MAX of its items),
+        not from `break-words` on the spans, which was doing nothing
+        without a `min-width` override to pair with.
+
+        Adding `min-w-0` to the spans is what actually makes them able to
+        shrink below their own unbroken-word width in the first place;
+        `break-words` is what then makes the now-shrunk box WRAP that
+        text instead of just letting it overflow visibly past the box
+        edge -- the two have to be on the SAME element together. The
+        review measured the long company wrapping INSIDE its own column
+        with both present ("Finanzdienstlei" / "stungsaufsicht" on two
+        lines), 320/320 at 320px, 1280px byte-identical to the
+        `break-words`-only version, 442/0, lint clean.
 
         Measured in a throwaway Chromium harness (real compiled Tailwind,
         deleted before commit), company "Bundesanstalt fuer
         Finanzdienstleistungsaufsicht" / role "Senior Backend Engineer
         Platform Infrastructure" (both long, the worst-case for this row):
-          - 320px: scrollWidth/clientWidth 320/320 (was 372/320 before).
+          - 320px: scrollWidth/clientWidth 320/320 (was 372/320 before
+            d2449cf's outer wrap even existed; see the acceptance-test
+            notes for why the 320px-alone case no longer reproduces the
+            same way on current `main`).
           - 375px: title column wraps to 2 lines; actions cluster's first
             button sits at the SAME y as the title's first line (both at
             the row's top), not below the title's second line.
@@ -1899,17 +1919,45 @@ export function ApplicationRow({
           - 1280px: both company and role still fit on one line (plenty of
             width), actions cluster unchanged pixel-for-pixel from before
             this ticket -- confirmed by diffing a render with vs. without
-            this change at 1280px with a short, realistic title.
+            this change at 1280px with a short, realistic title. The
+            TITLE itself, however, is NOT pixel-identical at >= sm: moving
+            the outer row from `items-center` to `items-start` shifts a
+            single-line title up ~6px relative to the actions cluster at
+            1280px (every one of Nicole's 68 cards). That's a deliberate,
+            recorded trade: `items-center` would instead push the title
+            DOWN 32-52px at 375px once it wraps to two lines, which is
+            the exact "buttons pushed away" complaint in miniature. If
+            she notices the 6px shift, `items-baseline` on the outer row
+            restores the old single-line vertical alignment without
+            reintroducing the 375px problem -- untried here because
+            nothing has asked for it yet.
         The worst-case overflow fixture from d2449cf (`needs_action`, all
         three buttons, longest badge label, toast showing, two score bars,
         rationale open) stays clean (no new overflow) at
         320/360/375/414/641/768/784/1280 -- re-measured, not assumed,
         since this touches the same row d2449cf fixed.
+
+        A residual 0px-title edge case exists ONLY for a hypothetical
+        combination this app's real data cannot produce: the longest real
+        `STATUS_META` label is "Not interested" (14 chars) and the
+        longest company across Nicole's 68 real applications is
+        "Databricks" (10 chars) -- nothing here reaches the ~42-character
+        badge that forces the title column to 0px. Confirmed NOT a
+        character-by-character render (overflow:visible on a 0-width flex
+        item just paints the whole word across the row, since the span's
+        own `min-width:auto` still refuses to shrink below its min-content
+        -- `min-w-0` on the DIV doesn't cascade to its children). Adding a
+        min-width floor to avoid that invisible-in-practice case would
+        cost a GENUINE 393/320 overflow the moment that unreachable badge
+        existed, so it's left alone rather than "fixed" into a worse,
+        still-unreachable failure mode.
       */}
       <div className="flex items-start justify-between gap-x-3 gap-y-2">
         <div className="flex min-w-0 flex-wrap items-baseline gap-2">
-          <span className="break-words font-medium">{application.company}</span>
-          <span className="break-words text-sm text-muted-foreground">{application.role}</span>
+          <span className="min-w-0 break-words font-medium">{application.company}</span>
+          <span className="min-w-0 break-words text-sm text-muted-foreground">
+            {application.role}
+          </span>
         </div>
         {/*
           Ticket d2449cf review fix: `ml-auto` keeps this cluster pinned to
