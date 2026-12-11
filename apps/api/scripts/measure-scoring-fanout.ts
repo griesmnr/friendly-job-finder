@@ -54,26 +54,18 @@ import {
   createAnthropicClientFromEnv,
 } from "../src/integrations/anthropic/client.js";
 import {
+  type ModelPricePerMTok,
+  priceFor,
+  usdForTokens,
+} from "../src/integrations/anthropic/pricing.js";
+import { noopUsageRecorder } from "../src/integrations/anthropic/usage.js";
+import {
   createBoundedScoreJob,
   createScoringConcurrencyLimiter,
 } from "../src/matching/scoreBatch.js";
 import { SCORING_MODEL, type ScoredJobFields, createScoreJob } from "../src/matching/scoring.js";
 import { MAX_SELECTED_RESUMES_FOR_SCORING } from "../src/resumes/config.js";
 import type { NormalizedJob } from "../src/sources/types.js";
-
-/**
- * Published per-MTok rates for SCORING_MODEL, as recorded by ticket 9e54e6e
- * when it priced the 1x case. NOT independently re-verified by this script:
- * the API response carries token counts, never prices, so dollars are always
- * tokens x a number from outside. Cache write is the standard 1.25x of input;
- * cache read is this model's own reduced rate.
- */
-const PRICE_PER_MTOK = {
-  input: 2.0,
-  output: 10.0,
-  cacheWrite: 2.5,
-  cacheRead: 0.1,
-} as const;
 
 interface CallUsage {
   label: string;
@@ -84,13 +76,43 @@ interface CallUsage {
   durationMs: number;
 }
 
+/** SCORING_MODEL's entry in the app's one price table, or a loud failure.
+ * Not cached in a module constant: a missing price should stop the REPORT,
+ * not the import, so --live's dry-run path still prints its plan. */
+function priceForScoringModel(): ModelPricePerMTok {
+  const price = priceFor(SCORING_MODEL);
+  if (price === null) {
+    throw new Error(
+      `No price entry for ${SCORING_MODEL} in src/integrations/anthropic/pricing.ts -- add one (four per-MTok numbers from Anthropic's pricing page) before pricing a measurement.`,
+    );
+  }
+  return price;
+}
+
+/**
+ * Prices this script's measured token counts using the ONE price table in
+ * the app (src/integrations/anthropic/pricing.ts). Ticket 838fca8 hoisted
+ * the PRICE_PER_MTOK constant that used to live here into that file, so
+ * this script and scripts/ai-spend.ts can never disagree about what a
+ * token costs. The numbers themselves are unchanged (ticket 9e54e6e's
+ * hand-entered table), and the API still returns token counts and never
+ * prices -- so these dollars remain arithmetic on a human-maintained
+ * number, which is exactly what PRICE_PER_MTOK_SOURCE prints.
+ *
+ * Throws if SCORING_MODEL has no entry, rather than reporting $0: a cost
+ * measurement that silently prices an unknown model at nothing is worse
+ * than one that refuses to run.
+ */
 function dollars(usage: CallUsage): number {
-  return (
-    (usage.inputTokens * PRICE_PER_MTOK.input +
-      usage.outputTokens * PRICE_PER_MTOK.output +
-      usage.cacheCreationTokens * PRICE_PER_MTOK.cacheWrite +
-      usage.cacheReadTokens * PRICE_PER_MTOK.cacheRead) /
-    1_000_000
+  const price = priceForScoringModel();
+  return usdForTokens(
+    {
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens,
+      cacheCreationInputTokens: usage.cacheCreationTokens,
+      cacheReadInputTokens: usage.cacheReadTokens,
+    },
+    price,
   );
 }
 
@@ -331,6 +353,7 @@ async function main(): Promise<void> {
   const fanOut = pdfs.filter((pdf) => pdf.label.startsWith("fan-"));
 
   console.log(`Model: ${SCORING_MODEL}`);
+  console.log(`Prices: ${priceForScoringModel().source} (src/integrations/anthropic/pricing.ts)`);
   console.log(`Resume cap (epic 2876bb5 decision 1): ${MAX_SELECTED_RESUMES_FOR_SCORING}`);
   for (const pdf of pdfs) {
     console.log(`  resume ${pdf.label}: ${pdf.bytes.length} bytes`);
@@ -346,12 +369,19 @@ async function main(): Promise<void> {
     return;
   }
 
-  const client = createAnthropicClientFromEnv();
-  if (client === null) {
+  // noopUsageRecorder, NOT the database recorder (ticket 838fca8): this
+  // script touches no database by design (see the header), and a human
+  // reading its output has the per-call numbers printed in front of them.
+  // The feature label still has to be named -- there is no unlabelled
+  // client -- and "match_scoring" is the truth here: these calls go through
+  // the production scoring path.
+  const provider = createAnthropicClientFromEnv({ recorder: noopUsageRecorder });
+  if (provider === null) {
     console.error("ANTHROPIC_API_KEY is not set.");
     process.exitCode = 1;
     return;
   }
+  const client = provider.forFeature("match_scoring");
 
   // NO RETRY, DELIBERATELY (ticket de908d2's spend rules): if a phase throws
   // partway, whatever it already spent is reported and the script stops

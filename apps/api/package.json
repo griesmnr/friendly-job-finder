@@ -12,7 +12,8 @@
     "migrate:up": "tsx scripts/migrate.ts up",
     "migrate:down": "tsx scripts/migrate.ts down",
     "applybot:worker": "node --import tsx scripts/applybot-worker.ts",
-    "applybot:enqueue": "tsx scripts/applybot-enqueue.ts"
+    "applybot:enqueue": "tsx scripts/applybot-enqueue.ts",
+    "ai:spend": "tsx scripts/ai-spend.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.17.0",

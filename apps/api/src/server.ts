@@ -3,31 +3,49 @@ import { buildApp } from "./app.js";
 import { closePool, getPool } from "./db/client.js";
 import { logMigrationDriftWarning } from "./db/migrationDrift.js";
 import { createAnthropicClientFromEnv } from "./integrations/anthropic/client.js";
-import { createClaudeResumeAnalyzer, disabledResumeAnalyzer } from "./resumes/analysis.js";
+import { createDbUsageRecorder } from "./integrations/anthropic/usage.js";
+import { buildAiDependencies } from "./integrations/anthropic/wiring.js";
 import { createConfiguredSources } from "./search/sources.js";
 import { createShutdownHandler } from "./shutdown.js";
 
-// Resume analysis is on only when ANTHROPIC_API_KEY is set; otherwise
-// uploads still work and simply produce no title suggestions (see
+// Resume analysis and match scoring are on only when ANTHROPIC_API_KEY is
+// set; otherwise uploads still work and simply produce no title
+// suggestions, and a search run scores nothing (see
 // src/integrations/anthropic/client.ts).
-const anthropicClient = createAnthropicClientFromEnv();
+//
+// Ticket 838fca8: this is the one construction site, so it is also where
+// per-feature spend recording is turned on. The recorder is REQUIRED by
+// createAnthropicClientFromEnv -- a client that records nowhere cannot be
+// built here by accident -- and writes one ai_usage_events row per call,
+// fire and forget: a failed write is logged and swallowed, never raised
+// into resume analysis or scoring. `() => app.log` is a getter because
+// `app` is built BELOW, from this very provider; it is only evaluated if a
+// write actually fails, long after boot.
+const anthropicProvider = createAnthropicClientFromEnv({
+  recorder: createDbUsageRecorder({ log: () => app.log }),
+});
+// Which feature label each dependency carries is decided in
+// ./integrations/anthropic/wiring.ts, where a test can reach it.
+const { resumeAnalyzer, anthropicClient } = buildAiDependencies(anthropicProvider);
 // Live search (ticket 395fabc): whichever of the 8 job-source adapters
 // have their env vars set (.env.example) -- see createConfiguredSources's
 // own comment for why an unconfigured source is never a startup error.
 const searchSources = createConfiguredSources();
 const app = buildApp({
-  resumeAnalyzer:
-    anthropicClient === null ? disabledResumeAnalyzer : createClaudeResumeAnalyzer(anthropicClient),
+  resumeAnalyzer,
   searchSources,
-  // Match-scoring (ticket ef3d963): the SAME client instance resumeAnalyzer
-  // is built from above, not a second one -- src/search/scheduler.ts's
-  // buildScoreJob is what turns this into a real, per-user,
-  // concurrency-capped ScoreJobFn at the moment each search run starts.
+  // Match-scoring (ticket ef3d963): the SAME underlying client
+  // resumeAnalyzer is built from above, not a second one -- just wrapped
+  // with a different feature label (ticket 838fca8), so the two features'
+  // spend is told apart while still sharing one SDK instance and its
+  // connection pool. src/search/scheduler.ts's buildScoreJob is what turns
+  // this into a real, per-user, concurrency-capped ScoreJobFn at the moment
+  // each search run starts.
   anthropicClient,
 });
 const port = Number(process.env.PORT ?? 3000);
 
-if (anthropicClient === null) {
+if (anthropicProvider === null) {
   app.log.info(
     "ANTHROPIC_API_KEY is not set: resume title suggestions and match-scoring are disabled",
   );

@@ -6,6 +6,10 @@ import type {
   VoluntaryDisclosures,
 } from "@friendly-job-finder/shared";
 import { openSecret, sealSecret } from "../crypto/secrets.js";
+// Type-only, so this does NOT create a runtime import cycle with
+// src/integrations/anthropic/usage.ts (which imports recordAiUsageEvent
+// below as a value).
+import type { AiUsageEvent } from "../integrations/anthropic/usage.js";
 import type { ScoredJobFields } from "../matching/scoring.js";
 import { MAX_SELECTED_RESUMES_FOR_SCORING } from "../resumes/config.js";
 import { getPool } from "./client.js";
@@ -2625,5 +2629,45 @@ export async function dismissApplicationPreferencesNudge(userId: string): Promis
   await getPool().query(
     "UPDATE users SET application_preferences_nudge_dismissed = true WHERE id = $1",
     [userId],
+  );
+}
+
+/**
+ * One row in ai_usage_events: what one Anthropic API call consumed (ticket
+ * 838fca8). Called by createDbUsageRecorder
+ * (src/integrations/anthropic/usage.ts), which wraps it in its own
+ * catch-and-log -- so a failure here NEVER reaches resume analysis or
+ * match scoring. This function itself is an ordinary query and rejects
+ * normally; it is the recorder's job, not this file's, to swallow that.
+ *
+ * NO DOLLARS ARE WRITTEN, and there is no column for them. Cost is derived
+ * on read from these token counts and the human-maintained price table in
+ * src/integrations/anthropic/pricing.ts -- see the migration's header for
+ * why a stored dollar figure would silently become a lie.
+ *
+ * Token counts are floored at 0 and rounded, because they come from a JSON
+ * response rather than from this app: a negative or fractional count would
+ * otherwise be a raw 23514/22P02 from Postgres on a path whose whole
+ * purpose is to be unobtrusive.
+ */
+export async function recordAiUsageEvent(event: AiUsageEvent): Promise<void> {
+  const count = (value: number): number =>
+    Number.isFinite(value) ? Math.max(0, Math.round(value)) : 0;
+  await getPool().query(
+    `INSERT INTO ai_usage_events
+       (occurred_at, feature, model, outcome, error_name,
+        input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+    [
+      event.occurredAt,
+      event.feature,
+      event.model,
+      event.outcome,
+      event.outcome === "ok" ? null : event.errorName,
+      count(event.inputTokens),
+      count(event.outputTokens),
+      count(event.cacheCreationInputTokens),
+      count(event.cacheReadInputTokens),
+    ],
   );
 }
