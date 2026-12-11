@@ -17,13 +17,16 @@ interface StatusFilterPillsProps {
  * status already renders elsewhere on this page, so the filter pills and
  * the inline status badges never drift out of sync), plus a leading "All"
  * pill that is the only way back to the unfiltered list once a status
- * pill has been clicked.
+ * pill has been clicked. The All pill shows a total count in parentheses,
+ * matching the status pills' shape.
  *
  * Each pill is a real <button> wrapping a Badge purely for its color
  * styling -- the button carries the click handling and `aria-pressed`,
  * the Badge carries the look.
  */
 export function StatusFilterPills({ meta, counts, active, onChange }: StatusFilterPillsProps) {
+  const totalCount = APPLICATION_STATUSES.reduce((sum, status) => sum + counts[status], 0);
+
   return (
     <div data-testid="status-filter-pills" className="flex flex-wrap items-center gap-2">
       <button
@@ -38,7 +41,7 @@ export function StatusFilterPills({ meta, counts, active, onChange }: StatusFilt
             : "bg-secondary text-secondary-foreground hover:bg-secondary/80",
         )}
       >
-        All
+        All ({totalCount})
       </button>
       {APPLICATION_STATUSES.map((status) => {
         const isActive = active === status;

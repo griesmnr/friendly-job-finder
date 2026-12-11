@@ -27,6 +27,15 @@ interface StatusFunnelProps {
  * funnel silhouette; left-aligned bars of decreasing width would just
  * look like a bar chart.
  *
+ * Returns null when fewer than two funnel statuses have a non-zero count.
+ * With exactly one visible status, that status IS the largest, so its bar
+ * always fills the entire width regardless of the number behind it. One
+ * application or forty, the graphic is identical and carries zero
+ * information -- it also isn't a funnel, just a filled rectangle. The
+ * sibling StatusSummary square grid still renders at one status because it
+ * shows the actual number rather than a proportion, which is useful for a
+ * new user.
+ *
  * FUNNEL_STATUSES excludes rejected/closed on purpose: per Nicole, "the
  * funnel is meant to show activity", and those two are dead ends, not
  * activity. offer stays in, even though Claude Duet's own funnel has no
@@ -55,7 +64,7 @@ const FUNNEL_STATUSES: readonly ApplicationStatus[] = [
 
 export function StatusFunnel({ counts, meta }: StatusFunnelProps) {
   const visibleStatuses = FUNNEL_STATUSES.filter((status) => counts[status] > 0);
-  if (visibleStatuses.length === 0) {
+  if (visibleStatuses.length < 2) {
     return null;
   }
 
