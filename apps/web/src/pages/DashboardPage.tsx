@@ -1325,8 +1325,9 @@ export default function DashboardPage() {
             {/*
               Top-right, matching where Claude Duet places its own funnel
               graphic. StatusFunnel renders nothing (returns null) when
-              every status it covers is at 0, so this is safe unconditionally
-              -- including during the empty-applications state below.
+              fewer than two of its covered statuses have a count > 0, so
+              this is safe unconditionally -- including during the
+              empty-applications state below.
             */}
             <div className="flex shrink-0 flex-col items-end gap-3">
               <StatusFunnel counts={counts} meta={STATUS_META} />

@@ -973,6 +973,166 @@ describe("DashboardPage", () => {
     });
   });
 
+  describe("funnel visibility: hides with fewer than two visible statuses (ticket 20ba4c5)", () => {
+    it("renders nothing when exactly one funnel status has a count", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "A", role: "x", currentStatus: "backlog" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-row")).toBeInTheDocument();
+      });
+      expect(screen.queryByTestId("status-funnel")).not.toBeInTheDocument();
+      expect(screen.getByTestId("status-summary-segment-backlog")).toBeInTheDocument();
+      expect(screen.getByTestId("status-filter-backlog")).toBeInTheDocument();
+    });
+
+    it("renders when two funnel statuses have a count", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "A", role: "x", currentStatus: "backlog" }),
+          makeApplication({ id: "2", company: "B", role: "y", currentStatus: "applied" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("status-funnel")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("status-funnel-bar-backlog")).toBeInTheDocument();
+      expect(screen.getByTestId("status-funnel-bar-applied")).toBeInTheDocument();
+    });
+  });
+
+  describe("All filter pill shows total count (ticket b3d2a7f)", () => {
+    it("shows the total in parentheses matching status pills", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "backlog" }),
+          makeApplication({ id: "2", company: "Globex", role: "PM", currentStatus: "applied" }),
+          makeApplication({
+            id: "3",
+            company: "Initech",
+            role: "Designer",
+            currentStatus: "offer",
+          }),
+          makeApplication({
+            id: "4",
+            company: "Umbrella",
+            role: "Analyst",
+            currentStatus: "rejected",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 4 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(4);
+      });
+      expect(screen.getByTestId("status-filter-all")).toHaveTextContent("All (4)");
+      expect(screen.getByTestId("status-filter-backlog")).toHaveTextContent("Backlog (1)");
+    });
+
+    it("All pill aria-pressed flips correctly", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "applied" }),
+          makeApplication({ id: "2", company: "Globex", role: "Designer", currentStatus: "offer" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+
+      const allPill = screen.getByTestId("status-filter-all");
+      expect(allPill).toHaveAttribute("aria-pressed", "true");
+
+      fireEvent.click(screen.getByTestId("status-filter-offer"));
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+      expect(allPill).toHaveAttribute("aria-pressed", "false");
+
+      fireEvent.click(allPill);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+      expect(allPill).toHaveAttribute("aria-pressed", "true");
+    });
+
+    it("All total equals sum of per-status counts", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "A", role: "x", currentStatus: "backlog" }),
+          makeApplication({ id: "2", company: "B", role: "y", currentStatus: "backlog" }),
+          makeApplication({ id: "3", company: "C", role: "z", currentStatus: "applied" }),
+          makeApplication({ id: "4", company: "D", role: "w", currentStatus: "heard_back" }),
+          makeApplication({ id: "5", company: "E", role: "v", currentStatus: "interviewing" }),
+          makeApplication({ id: "6", company: "F", role: "u", currentStatus: "interviewing" }),
+          makeApplication({ id: "7", company: "G", role: "t", currentStatus: "offer" }),
+          makeApplication({ id: "8", company: "H", role: "s", currentStatus: "rejected" }),
+          makeApplication({ id: "9", company: "I", role: "r", currentStatus: "closed" }),
+          makeApplication({ id: "10", company: "J", role: "q", currentStatus: "not_interested" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 10 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(10);
+      });
+
+      const statusNames = [
+        "backlog",
+        "needs_action",
+        "applied",
+        "heard_back",
+        "interviewing",
+        "offer",
+        "rejected",
+        "closed",
+        "not_interested",
+      ];
+      let sumOfStatuses = 0;
+      for (const status of statusNames) {
+        const pillText = screen.getByTestId(`status-filter-${status}`).textContent ?? "";
+        const match = pillText.match(/\((\d+)\)/);
+        if (match) {
+          sumOfStatuses += Number.parseInt(match[1], 10);
+        }
+      }
+
+      const allPillText = screen.getByTestId("status-filter-all").textContent ?? "";
+      const allTotalMatch = allPillText.match(/All \((\d+)\)/);
+      expect(allTotalMatch).not.toBeNull();
+      const allTotal = Number.parseInt(allTotalMatch?.[1] ?? "0", 10);
+
+      expect(allTotal).toBe(sumOfStatuses);
+      expect(allTotal).toBe(10);
+    });
+  });
+
   describe("summary and pill counts reflect the full dataset, not the current filter/search", () => {
     it("keeps the summary bar's data-count and pill counts unchanged while a status filter and a search are both active", async () => {
       const body: ListApplicationsResponse = {
@@ -2906,11 +3066,9 @@ describe("DashboardPage", () => {
       });
       expect(screen.getByText("Backlog")).toBeInTheDocument();
 
-      // Before the dismiss: funnel/summary/pills all reflect one backlog
-      // application and zero not_interested -- verified explicitly here
-      // (not just "by inspection") so the after-dismiss assertions below
-      // prove a real change, not an assumption about the starting state.
-      expect(screen.getByTestId("status-funnel-bar-backlog")).toHaveAttribute("data-count", "1");
+      // Before the dismiss: summary/pills reflect one backlog application
+      // The funnel does not render with 1 visible status (ticket 20ba4c5).
+      expect(screen.queryByTestId("status-funnel")).not.toBeInTheDocument();
       expect(screen.getByTestId("status-summary-segment-backlog")).toHaveAttribute(
         "data-count",
         "1",
@@ -4171,9 +4329,9 @@ describe("DashboardPage", () => {
       render(<DashboardPage />);
 
       await waitFor(() => {
-        expect(screen.getByTestId("status-funnel")).toBeInTheDocument();
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
       });
-      expect(screen.queryByTestId("status-funnel-bar-not_interested")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("status-funnel")).not.toBeInTheDocument();
     });
 
     it("excludes not_interested from StatusSummary's grid even with a nonzero count, same as 'closed'", async () => {
