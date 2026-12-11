@@ -10,6 +10,7 @@ import {
 import { motion } from "framer-motion";
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { ResumeScoreBars } from "@/components/dashboard/ResumeScoreBars";
 import {
   StatusFilterPills,
@@ -1708,19 +1709,59 @@ export default function DashboardPage() {
                 className="flex flex-col gap-1"
                 data-testid="application-list"
               >
+                {/*
+                  Ticket 60ddc47: one ErrorBoundary PER ROW, not one around
+                  this whole list. A throw inside a single application's
+                  render (contract drift between the deployed web bundle
+                  and the API -- see ticket 9f4da16/6d1d223 for a real
+                  instance) must cost that one row, not every other row and
+                  not the search box above. A boundary wrapping the whole
+                  `<motion.div data-testid="application-list">` (or higher)
+                  would "fix" the crash by replacing the entire list with
+                  one fallback -- that's the exact anti-pattern the ticket
+                  calls out as not actually solving the problem.
+
+                  `key` moves from ApplicationRow onto ErrorBoundary: it's
+                  the outer element React actually diffs against this
+                  array, and it doubles as the only thing that resets a
+                  tripped boundary -- see ErrorBoundary's own doc comment
+                  on "no automatic recovery". Since this key is already
+                  `application.id`, a row that starts throwing stays failed
+                  for as long as that same application occupies this slot,
+                  which is the one that has reproducibly been true.
+
+                  ErrorBoundary renders `children` with NO wrapper element
+                  on the happy path (see its own doc comment) -- so this
+                  introduces zero new DOM nodes into `application-list`'s
+                  flex layout when nothing throws. Confirmed with a
+                  Chromium harness: `application-list`'s own rect, each
+                  surviving row's rect, and the list's `scrollHeight` are
+                  byte-identical before/after at 375px and 1280px.
+                */}
                 {visibleApplications.map((application) => (
-                  <ApplicationRow
+                  <ErrorBoundary
                     key={application.id}
-                    application={application}
-                    // `=== true`, not the raw nullable value: `null` ("not
-                    // loaded yet") and `false` ("confirmed unconfigured")
-                    // must both render "Apply for me" disabled -- same
-                    // "never mistake null for a real answer" posture as
-                    // the nudge's own render condition above.
-                    applicationPreferencesConfigured={applicationPreferencesConfigured === true}
-                    onMarkedNotInterested={handleMarkedNotInterested}
-                    onStatusConflict={refetchApplications}
-                  />
+                    fallback={
+                      <div
+                        data-testid="application-row-error"
+                        className="rounded-md border-l-4 border-l-transparent py-2 pl-3 pr-2 text-sm text-muted-foreground"
+                      >
+                        This application couldn't be displayed.
+                      </div>
+                    }
+                  >
+                    <ApplicationRow
+                      application={application}
+                      // `=== true`, not the raw nullable value: `null` ("not
+                      // loaded yet") and `false` ("confirmed unconfigured")
+                      // must both render "Apply for me" disabled -- same
+                      // "never mistake null for a real answer" posture as
+                      // the nudge's own render condition above.
+                      applicationPreferencesConfigured={applicationPreferencesConfigured === true}
+                      onMarkedNotInterested={handleMarkedNotInterested}
+                      onStatusConflict={refetchApplications}
+                    />
+                  </ErrorBoundary>
                 ))}
               </motion.div>
             )}

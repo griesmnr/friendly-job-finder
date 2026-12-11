@@ -533,6 +533,68 @@ describe("DashboardPage", () => {
     expect(screen.getByTestId("dashboard-subtitle").textContent).not.toMatch(/showing \d+ of/i);
   });
 
+  describe("per-row error boundary (ticket 60ddc47)", () => {
+    it("still renders sibling rows and the search box when one row's render throws", async () => {
+      // Mirrors the real-world contract-drift crash this ticket exists for
+      // (see tickets 9f4da16/6d1d223): a missing/undefined `resumeScores`
+      // on ONE application makes ResumeScoreBars's `resumeScores.length`
+      // throw during render. Cast through `unknown` because this is
+      // deliberately an INVALID ApplicationResponse -- the whole point is
+      // to simulate a web bundle that disagrees with the API about the
+      // response shape, which TypeScript's own compile-time check cannot
+      // guard against at runtime.
+      const broken = {
+        ...makeApplication({ id: "broken", company: "Broken Co", role: "Engineer" }),
+        resumeScores: undefined,
+      } as unknown as ApplicationResponse;
+
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Acme", role: "Engineer" }),
+          broken,
+          makeApplication({ id: "2", company: "Globex", role: "Designer" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 3 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      // React logs render-phase errors to console.error even when a
+      // boundary catches them (component stack + "above error occurred
+      // in" noise) -- expected and not itself a test failure. This also
+      // lets the test assert the real error got logged somewhere, since
+      // there's no error-reporting service wired up (ticket scope).
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-list")).toBeInTheDocument();
+      });
+
+      // The broken row is replaced by a quiet inline fallback, not a crash
+      // that takes out the page.
+      expect(screen.getByTestId("application-row-error")).toBeInTheDocument();
+
+      // Sibling rows survive -- the acceptance criterion's exact wording:
+      // a throw inside one row costs the user that row, not the page.
+      expect(screen.getByText("Acme")).toBeInTheDocument();
+      expect(screen.getByText("Globex")).toBeInTheDocument();
+      expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+
+      // The rest of the dashboard -- search, nav -- is fully usable. This
+      // is exactly what was broken before this ticket: the entire page
+      // rendered as an empty <div />, so neither of these could be found.
+      expect(screen.getByTestId("application-search")).toBeInTheDocument();
+      expect(screen.getByTestId("settings-link")).toBeInTheDocument();
+
+      // The real error is logged with enough detail to debug, not
+      // swallowed silently.
+      expect(errorSpy).toHaveBeenCalled();
+
+      errorSpy.mockRestore();
+    });
+  });
+
   it("shows a generic error state on a non-401 failure, without redirecting", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 500 })));
 
@@ -3232,6 +3294,27 @@ describe("DashboardPage", () => {
         ],
         pagination: { limit: 20, offset: 0, total: 1 },
       };
+
+      // handleNotInterested's "status changed elsewhere -- refreshing..."
+      // message (what `not-interested-error` below asserts on) is only
+      // shown for the DURATION of the 409's own dismiss-conflict refetch
+      // (onStatusConflict) -- its `finally` clears the message the instant
+      // that refetch settles (see DashboardPage.tsx). Resolving that
+      // refetch immediately, as this test used to, makes whether a
+      // `waitFor` poll actually observes the message before it's cleared
+      // again a pure microtask-timing race rather than a guaranteed
+      // outcome -- it was found to flip to failing (reliably, not flaky)
+      // once another test earlier in this same file exercised a real
+      // caught render error (ticket 60ddc47's own error-boundary test),
+      // which is enough to perturb the DEV-mode scheduling this race
+      // depended on. Holding this refetch open (same pattern as the
+      // "refetch-vs-refetch ordering" tests above, e.g. `resolveRequestA`)
+      // removes the race instead of just reshuffling it.
+      let resolveRefetch: (() => void) | undefined;
+      const refetchPromise = new Promise<Response>((resolve) => {
+        resolveRefetch = () => resolve(jsonResponse(body));
+      });
+      let applicationsCallCount = 0;
       vi.stubGlobal(
         "fetch",
         vi.fn().mockImplementation((input: RequestInfo | URL) => {
@@ -3240,6 +3323,15 @@ describe("DashboardPage", () => {
             return Promise.resolve(
               jsonResponse({ error: "ineligible_status", message: "nope" }, 409),
             );
+          }
+          if (url.includes("/applications")) {
+            applicationsCallCount += 1;
+            // Call 1: the page's initial load. Call 2: the dismiss-conflict
+            // refetch triggered by the click below -- held open.
+            if (applicationsCallCount === 1) {
+              return Promise.resolve(jsonResponse(body));
+            }
+            return refetchPromise;
           }
           return Promise.resolve(jsonResponse(body));
         }),
@@ -3259,6 +3351,14 @@ describe("DashboardPage", () => {
       // Must not silently look like it worked: still Backlog, button still offered.
       expect(screen.getByText("Backlog")).toBeInTheDocument();
       expect(screen.getByTestId("not-interested-button")).toBeInTheDocument();
+
+      // Let the held-open refetch resolve so nothing is left in flight
+      // once the test ends, and confirm the message really is transient
+      // (clears once the refetch settles), not stuck.
+      resolveRefetch?.();
+      await waitFor(() => {
+        expect(screen.queryByTestId("not-interested-error")).not.toBeInTheDocument();
+      });
     });
 
     it("on a 409, refetches the application list instead of leaving a dead-end retry -- the button disappears once the refetch shows the app is no longer eligible", async () => {
