@@ -1546,6 +1546,66 @@ export default function DashboardPage() {
               </div>
             </div>
 
+            {/*
+              Ticket 01c4324 (Call 1 of 09b0bf4, decided 2026-12-10 --
+              Nicole's own words, "just one header above the list"): this
+              question used to render INSIDE every card, above that
+              card's own bars -- +19px per card, +950px/+21.2% over a
+              50-card list, for a sentence that carries zero per-card
+              information (it's a column header, not row content, so the
+              eye starts skipping it a few cards in). One copy, here,
+              above the whole list, says it once for the same reader and
+              costs nothing per card.
+
+              Render condition mirrors ResumeScoreBars' own "nothing to
+              show" rule (an empty `resumeScores`, i.e. no checked
+              resumes) rather than inventing a new one: this header has
+              nothing below it to describe when NO visible application
+              has a checked resume (a brand-new account before its first
+              resume is auto-selected, or a status filter/search result
+              that happens to contain none), so it would dangle over a
+              list of cards that render no bars at all. Checked against
+              `visibleApplications` -- the filtered/searched/sorted list
+              actually rendered below -- not the raw `applications`
+              state, so narrowing the list down to zero bar-bearing cards
+              also hides this (and `.some` on the empty-results branch's
+              empty array is vacuously false, so this never renders above
+              the "no matches" message either).
+
+              Left-aligned, not centred. Nicole's centring request
+              (845838f) was for the per-card label, and the opus review
+              on that ticket found centring made THAT repetition more
+              conspicuous, because a centred label fights the left-
+              aligned card content around it. A single list-level header
+              has no repetition to worsen, but it now lives in a
+              different neighborhood: directly under the left-aligned
+              status pills/search box/sort toggle above it, and directly
+              over a left-aligned card list. Rendered both in a
+              throwaway Chromium harness (real compiled Tailwind, deleted
+              before commit): centred here recreated the same competing-
+              axis problem one level up -- a lone centred line sandwiched
+              between two left-aligned blocks -- while left-aligned read
+              as one more line in the same stack of controls. Shipping
+              left-aligned.
+
+              text-sm (14px) uppercase-free, not the per-card label's old
+              text-[10px] uppercase/tracking-wide -- that treatment was
+              chosen for a tag-like fragment repeating fifty times down
+              the page. This renders exactly once, in sentence case, and
+              its entire job is reaching a first-time user who doesn't
+              yet know what the bars below mean; uppercase on a full
+              sentence (not a short label) measurably hurts reading speed
+              for no density benefit once it's down to one copy.
+            */}
+            {visibleApplications.some((application) => application.resumeScores.length > 0) && (
+              <p
+                data-testid="resume-score-list-header"
+                className="mb-2 text-sm text-muted-foreground"
+              >
+                How well did your resume(s) score against this job?
+              </p>
+            )}
+
             {visibleApplications.length === 0 ? (
               <p
                 data-testid="application-list-empty"
