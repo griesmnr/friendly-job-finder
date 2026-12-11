@@ -215,16 +215,19 @@ export default function SplashPage() {
   // this one's result describes an edit that is no longer the one on
   // screen, and is dropped rather than applied.
   //
-  // handleFile only BUMPS this ref (invalidating any rename in flight
-  // from a previous upload); it does not itself capture-and-recheck
-  // around uploadResume. A second re-review (Fix 1) caught an earlier
-  // version of this comment claiming it did. That means handleFile's own
-  // result-handling is not generation-guarded: picking file A then file
-  // B before A's upload response arrives can still let A's stale
-  // success/failure overwrite what B's upload just set in
-  // `uploadState`/`fileName`. That race predates this ticket (it's
-  // identical on main; only the bump here is new) and is NOT fixed by
-  // this ref -- tracked separately, not by this ticket.
+  // handleFile bumps this ref too, for the same reason handleNameBlur
+  // does: invalidating any rename PATCH still in flight from a previous
+  // upload. Ticket dbfdf5a found that handleFile itself was not doing
+  // the other half of the pattern -- it bumped but never captured the
+  // generation to recheck after its own await, so two overlapping
+  // uploads (pick file A, then file B before A's response lands) could
+  // let A's stale success/failure overwrite what B's upload had just
+  // set in `uploadState`/`fileName`. That race predated this ticket and
+  // is identical on main; dbfdf5a closed it by making handleFile
+  // capture-and-recheck around uploadResume exactly as handleNameBlur
+  // already did. So, as of dbfdf5a, every async flow that touches this
+  // ref -- both handleFile and handleNameBlur -- re-checks its captured
+  // generation after awaiting and drops a response that lost the race.
   //
   // A ref, not state: it must be readable synchronously from inside an
   // in-flight async callback without triggering (or waiting on) a
@@ -327,12 +330,16 @@ export default function SplashPage() {
 
     setUploadState("uploading");
     // Bump the shared request generation FIRST, before touching anything
-    // else. This is what invalidates a rename PATCH that's still in
-    // flight from a PREVIOUS upload (ticket 5069124 review, Fix 2): once
-    // bumped, that in-flight request's generation no longer matches
-    // requestGenerationRef.current, so handleNameBlur below will drop its
-    // response instead of overwriting what THIS upload is about to set.
-    requestGenerationRef.current++;
+    // else, and capture the new value in the same expression (ticket
+    // dbfdf5a) -- exactly as handleNameBlur below does. Bumping invalidates
+    // a rename PATCH that's still in flight from a PREVIOUS upload (ticket
+    // 5069124 review, Fix 2): once bumped, that in-flight request's
+    // generation no longer matches requestGenerationRef.current, so
+    // handleNameBlur will drop its response instead of overwriting what
+    // THIS upload is about to set. Capturing in the same expression means
+    // a newly-started request can never begin already stale -- there is
+    // no gap between the bump and the read for another request to land in.
+    const requestId = ++requestGenerationRef.current;
 
     // A fresh upload gets a fresh pending row and a fresh cookie (see
     // PATCH /onboarding/resume/name's own doc comment on that), so any
@@ -348,8 +355,26 @@ export default function SplashPage() {
 
     try {
       const result = await uploadResume(file);
+      // GENERATION-GUARDED (ticket dbfdf5a). If a NEWER file pick has
+      // started since this one did -- another handleFile call bumped the
+      // ref while this upload's request was still in flight -- then this
+      // response describes a file that is no longer the one on screen (or
+      // in the case of a success, a row the fjf_resume_token cookie no
+      // longer points at: the newer upload's response set a fresh cookie
+      // of its own). Applying it anyway is the exact bug the reviewer
+      // demonstrated: an older upload's stale response could overwrite
+      // uploadState/fileName for whichever file is newest, in either
+      // direction (a late success masking a late failure, or vice versa).
+      // Dropping it is silent by design, same as handleNameBlur -- the
+      // newer request's own handling is what the user actually sees.
+      if (requestGenerationRef.current !== requestId) {
+        return;
+      }
       setUploadState(result.ok ? "success" : "error");
     } catch {
+      if (requestGenerationRef.current !== requestId) {
+        return;
+      }
       setUploadState("error");
     }
   }
