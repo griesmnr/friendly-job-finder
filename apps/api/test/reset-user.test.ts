@@ -65,6 +65,7 @@ const TABLES = [
   "applications",
   "status_events",
   "application_resume_scores",
+  "application_postings",
   "resumes",
   "search_preferences",
   "seen_job_titles",
@@ -188,6 +189,11 @@ async function snapshotUser(userId: string): Promise<Record<string, string[]>> {
     application_resume_scores: `SELECT to_jsonb(ars)::text AS row FROM application_resume_scores ars
                     JOIN applications a ON a.id = ars.application_id
                     WHERE a.user_id = $1 ORDER BY 1`,
+    // Also no user_id of its own, also reached through applications
+    // (ticket 50c8135).
+    application_postings: `SELECT to_jsonb(ap)::text AS row FROM application_postings ap
+                    JOIN applications a ON a.id = ap.application_id
+                    WHERE a.user_id = $1 ORDER BY 1`,
     resumes: "SELECT to_jsonb(t)::text AS row FROM resumes t WHERE user_id = $1 ORDER BY 1",
     search_preferences:
       "SELECT to_jsonb(t)::text AS row FROM search_preferences t WHERE user_id = $1 ORDER BY 1",
@@ -240,6 +246,17 @@ async function seedUser(email: string, applicationCount: number): Promise<string
     });
     await addStatusEvent({ applicationId: app.id, status: "applied", source: "manual" });
     await addStatusEvent({ applicationId: app.id, status: "interviewing", source: "email" });
+    // One posting snapshot per application (ticket 50c8135), so every
+    // table in TABLES really has rows for a seeded user -- which the
+    // "--confirm deletes everything" test asserts before it deletes.
+    // Written directly rather than through createApplicationFromSearch:
+    // these applications are seeded as MANUAL ones (createApplication
+    // above), and the point here is the cascade, not the write path.
+    await pool.query(
+      `INSERT INTO application_postings (application_id, description, location)
+       VALUES ($1, $2, $3)`,
+      [app.id, `Seeded posting for ${email} ${i}.`, "Portland, OR"],
+    );
     // One queued ApplyBot job per application (ticket fb67794).
     expect((await enqueueApplyJob(user.id, app.id)).kind).toBe("enqueued");
   }
@@ -554,7 +571,7 @@ describe("resetUser safety checks", () => {
     await seedUser(TARGET, 1);
     const result = await resetUser(pool, TARGET, { confirm: false });
     expect(result.mode).toBe("dry-run");
-    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(14);
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(15);
     // search_runs (ticket 615f83c) is known, so the guard does not refuse
     // with "Unexpected: search_runs.user_id -> users", and its rows are
     // counted.
@@ -581,6 +598,13 @@ describe("resetUser safety checks", () => {
       "application_resume_scores.resume_id -> resumes",
     );
     expect(result.counts.applicationResumeScores).toBe(1);
+    // And application_postings (ticket 50c8135), which has no user_id
+    // either and reaches the user through `applications` alone. seedUser
+    // writes one per application, so this user (seeded with 1) has 1.
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain(
+      "application_postings.application_id -> applications",
+    );
+    expect(result.counts.applicationPostings).toBe(1);
     // And seen_job_titles (ticket 43b1ee8), whose rows this user got from
     // seedUser's own preferences save -- every save records the titles it
     // kept.
@@ -785,6 +809,23 @@ describe("resetUser --confirm under concurrent writes: printed counts are exactl
               id,
             ])
           ).rowCount;
+      },
+      after: { ok: true, value: 0 }, // already gone: the reset deleted it
+    },
+    {
+      name: "application_postings: DELETE of one of the user's posting snapshots",
+      table: "application_postings",
+      count: "applicationPostings",
+      prepare: async (targetId) => {
+        const id = await oneId(
+          `SELECT ap.application_id AS id FROM application_postings ap
+           JOIN applications a ON a.id = ap.application_id
+           WHERE a.user_id = $1 ORDER BY ap.application_id LIMIT 1`,
+          targetId,
+        );
+        return async () =>
+          (await pool.query("DELETE FROM application_postings WHERE application_id = $1", [id]))
+            .rowCount;
       },
       after: { ok: true, value: 0 }, // already gone: the reset deleted it
     },

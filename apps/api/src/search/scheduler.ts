@@ -9,8 +9,10 @@ import {
   createScoringConcurrencyLimiter,
 } from "../matching/scoreBatch.js";
 import { createScoreJob } from "../matching/scoring.js";
+import { type ScoringClaims, createScoringClaims } from "../matching/scoringClaims.js";
 import { drainWithTimeout } from "../shutdown-drain.js";
 import type { JobSource } from "../sources/types.js";
+import { sweepMissingScores } from "./missingScores.js";
 import {
   type JobSearchDeps,
   type ScoringTarget,
@@ -118,6 +120,13 @@ export interface SearchSchedulerDeps {
    * a second, not at the real, production-sized value.
    */
   searchRunDrainTimeoutMs?: number;
+  /**
+   * Overrides MISSING_SCORE_SWEEP_CAP for the post-run re-score sweep
+   * (ticket 50c8135). Same "tests only, never set in production" contract
+   * as the two drain timeouts above: a test proving the cap holds needs it
+   * at 1 or 2, not at 60. src/app.ts never passes it.
+   */
+  missingScoreSweepCap?: number;
 }
 
 /** Loggable facts about a failure fetching a user's resume bytes for
@@ -384,6 +393,22 @@ export function createSearchScheduler(
     // score. Bounded by SCORING_DRAIN_TIMEOUT_MS so a genuinely stuck
     // scoreJob call can't block shutdown forever (see that constant's own
     // comment).
+    //
+    // A RE-SCORE SWEEP'S CALLS ARE DRAINED THE SAME WAY (ticket 50c8135):
+    // sweep() below registers each of its pairs through the same
+    // trackScoringCall, so they land in this same Set. Two honest caveats,
+    // both the same category of accepted gap as the one above:
+    //  - A sweep is not itself tracked by step 1. It is started after its
+    //    run resolves, so a sweep that is still QUERYING when this hook
+    //    runs can register pairs after the wait below has taken its
+    //    snapshot; those are not drained.
+    //  - A full sweep (MISSING_SCORE_SWEEP_CAP calls through
+    //    DEFAULT_SCORING_CONCURRENCY slots) is longer than this drain's
+    //    budget by design, so a shutdown mid-sweep WILL abandon queued
+    //    pairs.
+    // Neither is a new class of loss, and both now self-heal, which is the
+    // point of 50c8135: an abandoned pair has no score row, so the next
+    // sweep finds it again.
     await drainWithTimeout(scoringInFlight, deps.scoringDrainTimeoutMs ?? SCORING_DRAIN_TIMEOUT_MS);
   });
 
@@ -401,6 +426,94 @@ export function createSearchScheduler(
   // the fan-out makes up to 3x easier to hit and so worth restating here
   // rather than relaxing.
   const scoringLimiter = createScoringConcurrencyLimiter();
+
+  // ONE claim set for the lifetime of this scheduler, for exactly the same
+  // reasons and with exactly the same failure mode if it were built per
+  // run: see src/matching/scoringClaims.ts's header. Both dispatchers get
+  // THIS instance -- runJobSearch below (JobSearchDeps.scoringClaims) and
+  // every post-run sweep -- which is the only way either can see the
+  // other's in-flight pairs.
+  const scoringClaims: ScoringClaims = createScoringClaims();
+
+  // Per-user, synchronous check-and-claim, no `await` between the check
+  // and the insert -- the same race-proofing as `inFlight` above, and a
+  // SEPARATE map from it on purpose. A sweep deliberately outlives the run
+  // that started it (it is fire-and-forget, like the scoring calls it
+  // dispatches), so holding the run's own `inFlight` entry for the
+  // sweep's duration would make GET /search/status report "a search is
+  // running" for the ~30s a full sweep takes, and make POST /search/run
+  // answer 409 the whole time. This map is what stops two sweeps for one
+  // user overlapping without telling the user a search is in progress.
+  //
+  // Not a replacement for the per-pair claims: two sweeps for DIFFERENT
+  // users, or a sweep and a search run, are both allowed to be in flight
+  // at once and can still collide on a pair. This map is the cheap outer
+  // guard; scoringClaims is the exact one.
+  const sweepInFlight = new Set<string>();
+
+  /**
+   * Registers one dispatched scoring call in `scoringInFlight` so the
+   * onClose hook drains it (ticket ecb327a). Synchronous, not an `await`:
+   * see JobSearchDeps.onScoringDispatched's own doc comment in
+   * src/search/run.ts for why this changes nothing about dispatchScoring
+   * staying fire-and-forget.
+   *
+   * Shared by BOTH dispatchers since ticket 50c8135 -- a search run's own
+   * calls and a re-score sweep's -- because the drain must not care which
+   * of them produced a call: both are an Anthropic round trip followed by
+   * a saveJobScore write, and both tear a write in half if the pool closes
+   * underneath them.
+   */
+  function trackScoringCall(task: Promise<void>): void {
+    scoringInFlight.add(task);
+    task.finally(() => scoringInFlight.delete(task)).catch(() => {});
+  }
+
+  /**
+   * Starts the post-run re-score sweep for `userId` and returns
+   * immediately (ticket 50c8135).
+   *
+   * NOT AWAITED BY run(), deliberately. A sweep at the cap is ~60 calls
+   * through 10 shared slots -- tens of seconds, far longer than the search
+   * run itself -- and run()'s promise is what `inFlight` holds, i.e. what
+   * makes GET /search/status say a search is in progress and POST
+   * /search/run answer 409. Awaiting it here would report a finished
+   * search as still running for the whole sweep.
+   *
+   * NEVER THROWS, like everything else fire-and-forget in this file:
+   * sweepMissingScores already swallows and logs its own failures, and the
+   * `.catch` below is the belt to that braces -- nothing is left holding
+   * this promise, so a rejection would be a process-level unhandled
+   * rejection rather than a caught error.
+   *
+   * ONE SWEEP PER USER AT A TIME -- see `sweepInFlight`'s own comment.
+   * A second run finishing while this user's sweep is still going skips
+   * its own sweep entirely rather than queueing one: the sweep is driven
+   * by a query over current state, so the in-flight one will already pick
+   * up anything the skipped one would have, and anything it misses is
+   * found by the next run's.
+   */
+  function sweep(userId: string, scoring: readonly ScoringTarget[], runStartedAt: Date): void {
+    if (sweepInFlight.has(userId)) return;
+    sweepInFlight.add(userId);
+    sweepMissingScores(app, userId, {
+      scoring,
+      claims: scoringClaims,
+      // The run's OWN start, from the database clock (createSearchRun's
+      // started_at default), so the sweep cannot re-score what this run
+      // just created and is still scoring. See
+      // FindUnscoredScorePairsOptions.createdBefore.
+      createdBefore: runStartedAt,
+      ...(deps.missingScoreSweepCap === undefined ? {} : { cap: deps.missingScoreSweepCap }),
+      onScoringDispatched: trackScoringCall,
+    })
+      .catch((err) => {
+        app.log.warn({ userId, ...describeError(err) }, "re-score sweep failed unexpectedly");
+      })
+      .finally(() => {
+        sweepInFlight.delete(userId);
+      });
+  }
 
   /**
    * Runs one search to completion and logs the outcome. NEVER throws and
@@ -422,10 +535,12 @@ export function createSearchScheduler(
         // JobSearchDeps.onScoringDispatched's own doc comment in
         // src/search/run.ts for why this changes nothing about
         // dispatchScoring staying fire-and-forget.
-        onScoringDispatched: (task) => {
-          scoringInFlight.add(task);
-          task.finally(() => scoringInFlight.delete(task)).catch(() => {});
-        },
+        onScoringDispatched: trackScoringCall,
+        // Ticket 50c8135: the shared claim set, so a pair this run
+        // dispatches cannot also be picked up by a sweep (this user's own,
+        // or one still draining from an earlier run) while its score row
+        // does not exist yet. See JobSearchDeps.scoringClaims.
+        scoringClaims,
       });
       app.log.info(
         {
@@ -436,6 +551,14 @@ export function createSearchScheduler(
         },
         "search run completed",
       );
+      // THEN heal the pairs this run did NOT create (ticket 50c8135):
+      // applications that already existed and have no score row for one of
+      // the user's checked resumes. Fire-and-forget, AFTER the run, with
+      // the run's own already-limiter-bounded scorers -- see
+      // src/search/missingScores.ts for the trigger argument, the cap and
+      // the cost, and sweep()'s own doc comment above for why this is not
+      // awaited here.
+      sweep(userId, scoring, outcome.startedAt);
     } catch (err) {
       if (err instanceof SearchRunUserGoneError) {
         // Expected and informational, not a crash: the user was deleted,

@@ -9,6 +9,7 @@ import {
 } from "../db/queries.js";
 import type { SearchRunSourceResult, SearchRunTrigger } from "../db/types.js";
 import type { ScoreJobFn } from "../matching/scoring.js";
+import { type ScoringClaims, ungatedScoringClaims } from "../matching/scoringClaims.js";
 import { type JobSource, type NormalizedJob, SourceError } from "../sources/types.js";
 import { compileJobMatcher } from "./filter.js";
 
@@ -163,6 +164,24 @@ export interface JobSearchDeps {
    * is not enough).
    */
   onScoringDispatched?: (task: Promise<void>) => void;
+  /**
+   * Pair-level duplicate-spend guard (ticket 50c8135). Optional, and
+   * defaulted to ungatedScoringClaims (grant everything) because a search
+   * run on its own cannot double-dispatch: it only ever scores an
+   * application createApplicationFromSearch JUST created, which nothing
+   * else can hold a claim on.
+   *
+   * It matters because something else DOES dispatch scoring now. The
+   * re-score sweep (src/search/missingScores.ts) finds pairs with no score
+   * row -- and a pair this run dispatched is exactly that until its own
+   * write lands, which is routinely tens of seconds later, behind the
+   * shared concurrency limiter, after this run has already finished. The
+   * ONE shared ScoringClaims instance (src/search/scheduler.ts builds it
+   * next to the limiter, for the same per-process reasons) is what makes
+   * those two dispatchers mutually exclusive per pair. See
+   * src/matching/scoringClaims.ts's header for the timeline.
+   */
+  scoringClaims?: ScoringClaims;
 }
 
 export interface SearchRunResult {
@@ -328,6 +347,10 @@ export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise
   // second "is scoring configured" code path. See JobSearchDeps.scoring.
   const scoring = deps.scoring ?? [];
   const onScoringDispatched = deps.onScoringDispatched;
+  // Ticket 50c8135. Omitted means "nothing else dispatches scoring in this
+  // process", which is true of every caller but src/search/scheduler.ts --
+  // see JobSearchDeps.scoringClaims and ungatedScoringClaims.
+  const scoringClaims = deps.scoringClaims ?? ungatedScoringClaims;
   let run: Awaited<ReturnType<typeof createSearchRun>>;
   try {
     run = await createSearchRun(userId, triggeredBy);
@@ -428,6 +451,21 @@ export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise
               role: typeof job.title === "string" ? stripNul(job.title) : job.title,
               jobUrl,
               rawNote: `Found by live search (${id}, search run ${run.id}).`,
+              // Ticket 50c8135: the posting's scoring inputs, kept so this
+              // application can be re-scored later against a resume the
+              // user checks after today. Handed over as the adapter
+              // produced them -- createApplicationFromSearch sanitizes
+              // them itself (nullableSnapshotText), unlike company/role
+              // above, whose stripNul is applied here because `role` and
+              // `company` are also the values the application row shows
+              // the user.
+              posting: {
+                description: job.description,
+                location: job.location,
+                locationType: job.locationType,
+                payType: job.payType,
+                commitment: job.commitment,
+              },
             });
           } catch (err) {
             if (isUserGoneError(err)) {
@@ -510,6 +548,7 @@ export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise
                 target.resumeId,
                 job,
                 target.scoreJob,
+                scoringClaims,
               );
               onScoringDispatched?.(scoringTask);
             }
@@ -1029,30 +1068,49 @@ function stripNul(text: string): string {
  * half-writing one), so "half a pair" does not exist -- only "some pairs
  * of this application".
  *
- * IDEMPOTENT BY KEY, NOT BY GUARD. saveJobScore upserts on
- * (application_id, resume_id), so running this twice for the same pair
- * replaces that pair's row instead of appending a second one. This
- * function therefore needs no "has this pair already been scored?" check,
- * and deliberately does not make one: it is only ever called for an
+ * IDEMPOTENT BY KEY, NOT BY GUARD -- NO DATABASE GUARD, THAT IS.
+ * saveJobScore upserts on (application_id, resume_id), so running this
+ * twice for the same pair replaces that pair's row instead of appending a
+ * second one. This function therefore makes no "has this pair already been
+ * scored?" QUERY, and deliberately does not: it is only ever called for an
  * application createApplicationFromSearch JUST created (see the call site
  * in runOneSource), which cannot already carry a score row, so such a
  * check would be one extra query per pair that can only ever answer "no".
- * Duplicate API SPEND is prevented upstream of here, by that same "newly
- * created applications only" rule -- re-running a search re-scores
- * nothing, because an application that already exists is not created
- * again.
+ * Within a search run, duplicate API SPEND is prevented upstream of here
+ * by that same "newly created applications only" rule -- re-running a
+ * search re-scores nothing, because an application that already exists is
+ * not created again.
+ *
+ * WHAT IT DOES TAKE (ticket 50c8135) IS AN IN-PROCESS CLAIM, which is a
+ * different guarantee from the two above and exists for a different
+ * caller. The re-score sweep (src/search/missingScores.ts) dispatches for
+ * pairs that have NO score row, and a pair this function is part-way
+ * through is precisely that -- the row does not exist until the
+ * `saveJobScore` below returns. `claims.claim()` is what tells the sweep
+ * to leave this pair alone until then; releasing in the `finally`, AFTER
+ * the write rather than after the scorer, is what makes the handover
+ * seamless (by the time the claim is gone, the row the sweep's query reads
+ * is there). A claim that is REFUSED means some other dispatcher is
+ * already scoring this exact pair, so this call returns having spent
+ * nothing -- the one case where this function deliberately does not score
+ * a pair it was asked to.
  */
 async function dispatchScoring(
   applicationId: string,
   resumeId: string,
   job: NormalizedJob,
   scoreJob: ScoreJobFn,
+  claims: ScoringClaims,
 ): Promise<void> {
+  const release = claims.claim(applicationId, resumeId);
+  if (release === null) return;
   try {
     const score = await scoreJob(job);
     await saveJobScore(applicationId, resumeId, score);
   } catch {
     // Swallowed deliberately -- see this function's own doc comment.
+  } finally {
+    release();
   }
 }
 

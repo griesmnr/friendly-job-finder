@@ -726,6 +726,49 @@ export async function findApplicationByJobUrl(
   return result.rows.length > 0 ? mapApplicationRow(result.rows[0]) : null;
 }
 
+/**
+ * The posting's own scoring inputs, as createApplicationFromSearch stores
+ * them in `application_postings` (ticket 50c8135). Every field comes
+ * straight off the NormalizedJob the caller already has in memory; see
+ * that migration's header for why these and not the rest of it, and
+ * ScorableJob in src/matching/scoring.ts for the type that fixes the set.
+ *
+ * `title` and `company` are NOT here: the application row's own `role` and
+ * `company` are written from the same two NormalizedJob fields, so the
+ * re-score path reads them from there instead of storing a second copy
+ * that could disagree.
+ */
+export interface SearchPostingSnapshotInput {
+  /** May be the empty string -- some sources state no description. */
+  description: string;
+  location?: string | null;
+  /** NormalizedJob's three closed enums, stored as plain text and
+   * re-validated on read -- see the migration header's "NO CHECK
+   * CONSTRAINTS" section. */
+  locationType?: string | null;
+  payType?: string | null;
+  commitment?: string | null;
+}
+
+/**
+ * One posting-snapshot text column's value, sanitized (ticket 50c8135).
+ * `null` for anything that is not a non-empty string once
+ * toJsonbSafeText has run over it (which removes NUL, the one character
+ * Postgres text cannot hold, and replaces lone surrogates): these columns
+ * are nullable precisely because "the source
+ * stated nothing" is the common case, and an empty string would be a
+ * second, indistinguishable spelling of it (buildJobSuffix prints both as
+ * "not stated"). Accepts `unknown` rather than `string | null | undefined`
+ * on purpose -- the values originate in third-party JSON, and
+ * src/search/run.ts already guards company/role/job_url with the same
+ * `typeof` check rather than trusting the declared type.
+ */
+function nullableSnapshotText(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const sanitized = toJsonbSafeText(value);
+  return sanitized === "" ? null : sanitized;
+}
+
 export interface CreateApplicationFromSearchInput {
   userId: string;
   company: string;
@@ -735,6 +778,14 @@ export interface CreateApplicationFromSearchInput {
   jobUrl: string;
   /** Stored on the initial status event. */
   rawNote: string;
+  /**
+   * REQUIRED, not optional, and that is the point (ticket 50c8135): an
+   * application created by live search without its scoring snapshot can
+   * never be re-scored, and the gap would be invisible -- it renders as a
+   * pending bar that no later pass can clear. Making it part of the input
+   * means a future second live-search call site cannot forget it.
+   */
+  posting: SearchPostingSnapshotInput;
 }
 
 /**
@@ -753,10 +804,27 @@ export interface CreateApplicationFromSearchInput {
  * the form that does not abort the transaction: a raised unique_violation
  * would poison the BEGIN block, ON CONFLICT simply returns zero rows.
  *
- * ONE TRANSACTION for both rows, so an application never exists without
- * its backlog event. The dashboard shows an application with no events as
- * having no status at all, and a later run would not repair that, because
- * the URL is already taken. Any error rolls both back and is rethrown.
+ * ONE TRANSACTION for all three rows, so an application never exists
+ * without its backlog event. The dashboard shows an application with no
+ * events as having no status at all, and a later run would not repair
+ * that, because the URL is already taken. Any error rolls all of them back
+ * and is rethrown.
+ *
+ * THE THIRD ROW IS THE POSTING SNAPSHOT (ticket 50c8135), in the SAME
+ * transaction and for the same reason: "this application exists" and "this
+ * application can be re-scored later" must not be able to disagree. A
+ * best-effort insert after the COMMIT would create applications that look
+ * normal and are permanently unscoreable -- exactly the invisible,
+ * never-clearing pending bar 50c8135 exists to stop. The cost of that
+ * choice, stated: a snapshot insert that fails takes the application with
+ * it, and that posting is recorded as a failed posting by runJobSearch
+ * instead of tracked. The only realistic failure was a NUL byte in the
+ * source's text (Postgres text rejects one outright), which is why every
+ * snapshot text field below goes through toJsonbSafeText -- the same
+ * sanitizer this file already applies to source-derived strings, and the
+ * `text` half of its contract, not just the jsonb half. Past that, a
+ * failure here means the database is gone, which would have failed the
+ * application insert too.
  */
 export async function createApplicationFromSearch(
   input: CreateApplicationFromSearchInput,
@@ -785,6 +853,28 @@ export async function createApplicationFromSearch(
       `INSERT INTO status_events (application_id, status, source, raw_note)
        VALUES ($1, $2, $3, $4)`,
       [application.id, status, source, input.rawNote],
+    );
+    // Ticket 50c8135's posting snapshot -- see this function's doc comment
+    // for why it is in this transaction. No ON CONFLICT clause on purpose:
+    // the application_id is the one this transaction just inserted, so a
+    // conflict here would mean a snapshot for an application that did not
+    // exist a statement ago, which is a bug worth the raised error rather
+    // than something to absorb.
+    await client.query(
+      `INSERT INTO application_postings
+         (application_id, description, location, location_type, pay_type, commitment)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [
+        application.id,
+        // NOT NULL in the schema: "no description" is stored as the empty
+        // string, which is what NormalizedJob itself uses for a posting
+        // whose source stated none.
+        nullableSnapshotText(input.posting.description) ?? "",
+        nullableSnapshotText(input.posting.location),
+        nullableSnapshotText(input.posting.locationType),
+        nullableSnapshotText(input.posting.payType),
+        nullableSnapshotText(input.posting.commitment),
+      ],
     );
     await client.query("COMMIT");
     return application;
@@ -2396,6 +2486,196 @@ export async function findSelectedResumeFilesForUser(
   return result.rows.map((row) => ({ resumeId: row.id, fileBytes: row.file_bytes }));
 }
 
+/**
+ * ONE (application, checked resume) PAIR WITH NO SCORE ROW, plus the
+ * posting text needed to score it (ticket 50c8135). Returned by
+ * findUnscoredScorePairsForUser below; consumed by sweepMissingScores in
+ * src/search/missingScores.ts.
+ */
+export interface UnscoredScorePair {
+  applicationId: string;
+  resumeId: string;
+  /**
+   * The posting's scoring fields, assembled from the application row
+   * (title/company) and its application_postings snapshot
+   * (description/location/locationType/payType/commitment).
+   *
+   * THE THREE ENUM FIELDS ARE `string`, NOT src/matching/scoring.ts's
+   * ScorableJob's narrower unions, and that is deliberate rather than
+   * laziness: their columns carry no CHECK constraint (see that
+   * migration's header for why that is the right call), so this layer
+   * genuinely cannot promise more than "whatever text is in the column".
+   * Narrowing them -- and deciding what an unrecognized value means -- is
+   * the scoring side's job, in src/search/missingScores.ts's
+   * toScorableJob, which is also where this shape and ScorableJob are
+   * checked against each other by the compiler.
+   */
+  posting: {
+    title: string;
+    company: string;
+    description: string;
+    location?: string;
+    locationType?: string;
+    payType?: string;
+    commitment?: string;
+  };
+}
+
+export interface FindUnscoredScorePairsOptions {
+  /**
+   * Only applications created STRICTLY BEFORE this instant are
+   * considered, and this is a correctness requirement rather than a
+   * filter for taste. The caller is a search run that has just finished
+   * (src/search/scheduler.ts): its own newly-created applications already
+   * have a scoring call dispatched for every checked resume, which is
+   * typically still queued behind the shared concurrency limiter and so
+   * has written no row yet. Without this bound every one of those pairs
+   * looks "missing" to the query below and would be scored a SECOND time
+   * -- paid for twice, with the second answer overwriting the first.
+   *
+   * Pass the run's own `startedAt`, which comes from the DATABASE clock
+   * (createSearchRun's `started_at` default), so it is comparable to
+   * `applications.created_at` (also the database clock) with no
+   * API-vs-database clock skew to get wrong.
+   */
+  createdBefore: Date;
+  /**
+   * Hard cap on returned rows -- the cost control. Every row is one
+   * Anthropic call if the caller scores it, so this is the one number
+   * that bounds a sweep's spend. See MISSING_SCORE_SWEEP_CAP in
+   * src/search/missingScores.ts for the chosen value and its arithmetic.
+   */
+  limit: number;
+}
+
+export interface UnscoredScorePairsResult {
+  /**
+   * How many pairs MATCH, before `limit` was applied -- so a caller can
+   * report "healing 60 of 204 missing pairs" and price the whole backlog,
+   * not just this batch. Comes from a `count(*) OVER ()` window on the
+   * same scan, which Postgres evaluates before the LIMIT, rather than a
+   * second COUNT query that could see a different snapshot.
+   */
+  totalPairs: number;
+  /** At most `limit` of them, newest application first. */
+  pairs: UnscoredScorePair[];
+}
+
+/**
+ * EVERY (APPLICATION, CHECKED RESUME) PAIR OF THIS USER'S THAT HAS NO ROW
+ * IN application_resume_scores AND CAN STILL BE SCORED -- ticket 50c8135's
+ * read side.
+ *
+ * WHAT MAKES A PAIR "MISSING" rather than merely unscored: the ABSENCE of
+ * an application_resume_scores row. That table has no "pending" or
+ * "failed" state by design (see its migration's header: a row IS a score),
+ * and the dashboard's own read, listResumeScoresForApplications above,
+ * drives its LEFT JOIN from the checked resumes rather than from the score
+ * rows -- so a missing row is exactly what renders as a pending bar. This
+ * query is that same pending-bar set, from the other side.
+ *
+ * THE CHECKED SET IS COMPUTED THE SAME WAY findSelectedResumeFilesForUser
+ * COMPUTES IT, deliberately duplicated as a subquery rather than passed in
+ * as a list of ids: same WHERE (`selected_for_scoring`), same ORDER BY
+ * (`created_at DESC, id DESC`), same LIMIT (MAX_SELECTED_RESUMES_FOR_SCORING,
+ * epic decision 1). If those two ever disagree, a sweep either pays for a
+ * score the dashboard will not display, or skips a bar it could have
+ * cleared -- so they are kept side by side in this file, one screen apart,
+ * and the LIMIT is applied here too for the same "cap the thing that
+ * spends money" reason that query's own comment gives.
+ *
+ * INNER JOIN ON application_postings, WHICH IS WHY SOME PAIRS ARE
+ * UNREACHABLE. A pair can only be scored if the posting text survives, and
+ * it only survives for applications created after that table existed (see
+ * 1797700000000_create-application-postings.ts's header). Applications
+ * created before it have no snapshot, are therefore not returned here, and
+ * keep their pending bars permanently -- not a filter this query chose,
+ * but the shape of data that was never recorded. Expressed as a JOIN
+ * rather than a `WHERE EXISTS` because the snapshot's columns are needed
+ * in the SELECT anyway.
+ *
+ * NOT FILTERED BY APPLICATION STATUS. A pair is missing whether its
+ * application sits in backlog, is marked not_interested, or is already
+ * applied-to: the dashboard draws score bars for all of them (see
+ * listApplicationsForUser), so excluding any would leave a bar that
+ * nothing can ever clear. The cap, not a status filter, is what bounds
+ * the spend.
+ *
+ * ORDERED NEWEST APPLICATION FIRST, matching the dashboard's own default
+ * order, so when the cap truncates a large backlog the pairs that get
+ * healed first are the ones the user is most likely to be looking at. The
+ * `r.id` tiebreak only makes the order total; it carries no meaning.
+ */
+export async function findUnscoredScorePairsForUser(
+  userId: string,
+  options: FindUnscoredScorePairsOptions,
+): Promise<UnscoredScorePairsResult> {
+  const result = await getPool().query<{
+    total_pairs: string;
+    application_id: string;
+    resume_id: string;
+    title: string;
+    company: string;
+    description: string;
+    location: string | null;
+    location_type: string | null;
+    pay_type: string | null;
+    commitment: string | null;
+  }>(
+    `SELECT count(*) OVER () AS total_pairs,
+            a.id AS application_id,
+            r.id AS resume_id,
+            a.role AS title,
+            a.company AS company,
+            p.description AS description,
+            p.location AS location,
+            p.location_type AS location_type,
+            p.pay_type AS pay_type,
+            p.commitment AS commitment
+       FROM applications a
+       JOIN application_postings p ON p.application_id = a.id
+       CROSS JOIN (
+         SELECT id
+           FROM resumes
+          WHERE user_id = $1 AND selected_for_scoring
+          ORDER BY created_at DESC, id DESC
+          LIMIT $2
+       ) r
+      WHERE a.user_id = $1
+        AND a.created_at < $3
+        AND NOT EXISTS (
+          SELECT 1
+            FROM application_resume_scores s
+           WHERE s.application_id = a.id
+             AND s.resume_id = r.id
+        )
+      ORDER BY a.created_at DESC, a.id DESC, r.id
+      LIMIT $4`,
+    [userId, MAX_SELECTED_RESUMES_FOR_SCORING, options.createdBefore, options.limit],
+  );
+
+  return {
+    totalPairs: result.rows.length === 0 ? 0 : Number(result.rows[0].total_pairs),
+    pairs: result.rows.map((row) => ({
+      applicationId: row.application_id,
+      resumeId: row.resume_id,
+      posting: {
+        title: row.title,
+        company: row.company,
+        description: row.description,
+        // NULL means "the source stated nothing", and the scoring prompt's
+        // own fallback for that is the field being absent -- so these are
+        // mapped to `undefined`, not to empty strings, which would print
+        // as an empty "Location: " line instead of "not stated".
+        ...(row.location === null ? {} : { location: row.location }),
+        ...(row.location_type === null ? {} : { locationType: row.location_type }),
+        ...(row.pay_type === null ? {} : { payType: row.pay_type }),
+        ...(row.commitment === null ? {} : { commitment: row.commitment }),
+      },
+    })),
+  };
+}
+
 // --------------------------------------------------------------------------
 // Resume management (ticket 63b9edb, epic 2876bb5 child A): list/rename/
 // select-for-scoring, for a SIGNED-IN user's own resumes. Every function
@@ -2948,4 +3228,101 @@ export async function recordAiUsageEvent(event: AiUsageEvent): Promise<void> {
       count(event.cacheReadInputTokens),
     ],
   );
+}
+
+/**
+ * One model's recorded token totals across a SAMPLE of recent calls for
+ * one feature (ticket 50c8135). Grouped by model because the four token
+ * kinds are priced per model (src/integrations/anthropic/pricing.ts) and a
+ * feature can legitimately be served by more than one -- every call sends
+ * `fallbacks: "default"`, so a refused request can be answered by a
+ * different model at different prices.
+ */
+export interface RecentFeatureUsage {
+  model: string;
+  calls: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheCreationInputTokens: number;
+  cacheReadInputTokens: number;
+}
+
+/**
+ * WHAT ONE CALL OF THIS FEATURE HAS RECENTLY COST, IN TOKENS -- the input
+ * to "what will this sweep cost before it starts" (ticket 50c8135, using
+ * the accounting ticket 838fca8 already records rather than inventing a
+ * second one).
+ *
+ * A SAMPLE OF THE MOST RECENT `sampleSize` SUCCESSFUL CALLS, not all of
+ * history and not a time window. Three reasons, in order of how much they
+ * matter:
+ *
+ *  1. The estimate has to track what scoring costs NOW. Prompt shape,
+ *     model, thinking effort and cache behaviour have all changed inside
+ *     this project's lifetime; a lifetime average would quote a price the
+ *     feature no longer charges.
+ *  2. A time window ("the last 7 days") answers nothing for a user who
+ *     has not run a search this week -- the common case for exactly the
+ *     user whose backlog needs sweeping.
+ *  3. It is bounded work on a table that only grows.
+ *
+ * outcome = 'ok' ONLY. An 'error' row is recorded with zero tokens (see
+ * the ai_usage_events migration), which is the honest number for a failed
+ * call but would drag a per-call average toward zero and understate the
+ * estimate.
+ *
+ * NO user_id FILTER, because ai_usage_events has no user_id column -- see
+ * that migration's "NO user_id COLUMN" section. So this is a per-call
+ * average across every user's scoring calls on this server, which is the
+ * right shape anyway: the thing being averaged is what one (resume, job)
+ * scoring call costs, and that does not vary by whose resume it is.
+ *
+ * Returns an empty array when nothing has been recorded yet. Callers must
+ * treat that as "no estimate available", never as zero dollars -- the same
+ * distinction pricing.ts's usdForTokensOrNull draws for an unpriced model.
+ */
+export async function findRecentFeatureUsage(
+  feature: string,
+  sampleSize: number,
+): Promise<RecentFeatureUsage[]> {
+  const result = await getPool().query<{
+    model: string;
+    calls: number;
+    input_tokens: string;
+    output_tokens: string;
+    cache_creation_input_tokens: string;
+    cache_read_input_tokens: string;
+  }>(
+    `SELECT model,
+            count(*)::int AS calls,
+            sum(input_tokens) AS input_tokens,
+            sum(output_tokens) AS output_tokens,
+            sum(cache_creation_input_tokens) AS cache_creation_input_tokens,
+            sum(cache_read_input_tokens) AS cache_read_input_tokens
+       FROM (
+         SELECT model, input_tokens, output_tokens,
+                cache_creation_input_tokens, cache_read_input_tokens
+           FROM ai_usage_events
+          WHERE feature = $1 AND outcome = 'ok'
+          ORDER BY occurred_at DESC, id DESC
+          LIMIT $2
+       ) recent
+      GROUP BY model
+      ORDER BY model`,
+    [feature, sampleSize],
+  );
+  // sum() over integer columns returns bigint, which pg hands back as a
+  // string to avoid a silent precision loss past 2^53. These totals are
+  // token counts over at most `sampleSize` rows, nowhere near that, so
+  // Number() is safe here -- but the cast has to be deliberate, not an
+  // implicit one that would have concatenated strings in the arithmetic
+  // that follows.
+  return result.rows.map((row) => ({
+    model: row.model,
+    calls: row.calls,
+    inputTokens: Number(row.input_tokens),
+    outputTokens: Number(row.output_tokens),
+    cacheCreationInputTokens: Number(row.cache_creation_input_tokens),
+    cacheReadInputTokens: Number(row.cache_read_input_tokens),
+  }));
 }
