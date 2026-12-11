@@ -2022,6 +2022,10 @@ describe("MF2: a consent box that also contains an attestation", () => {
     "I consent to a background check and agree to the terms and conditions",
     "I consent to a background check and employment verification",
     "I authorize a background check and to contacting my current employer",
+    // No conjunction at all, so the attestation limb of the bundling check
+    // is the only thing standing between this and a ticked box.
+    "I certify a background check may be run",
+    "I acknowledge that a background check is required",
   ];
 
   it("asks on every box that says more than the one consent", () => {

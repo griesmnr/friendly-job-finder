@@ -443,9 +443,12 @@ export function isBooleanControl(control: InventoryControl): boolean {
   const options = control.options ?? [];
   if (options.length !== 2) return false;
   const classified = options.map(classifyYesNoOption);
-  // A control whose label and value disagree on even one option is not a
-  // yes/no we can answer -- see classifyYesNoOption.
-  if (classified.includes("conflict")) return false;
+  // A conflicting option (label and value saying opposite things) is
+  // neither "yes" nor "no", so it fails the requirement below on its own:
+  // with exactly two options, one conflict means one side is unsatisfied.
+  // An earlier version had a separate `includes("conflict")` guard here; it
+  // was unreachable, and review's mutation of it survived -- which is the
+  // only honest way to find that out.
   return classified.includes("yes") && classified.includes("no");
 }
 
