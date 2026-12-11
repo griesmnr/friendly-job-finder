@@ -1321,6 +1321,33 @@ export default function DashboardPage() {
                 {displayName ? `${greeting}, ${displayName}.` : `${greeting}.`}
               </p>
               <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">Your applications</h1>
+              {/*
+                Ticket 926e975: this used to be a sibling of the header
+                ROW below, rendered after both columns -- which meant its
+                vertical position was set by whichever column was
+                TALLER, not by the heading it actually belongs to. The
+                right column stacks up to six things (the funnel, two
+                links, the Run-search button, and up to three
+                status/error/uncertain lines), and every one of them
+                pushed this further from "Your applications." Nicole,
+                live: "its a big gap between that and Your Applications.
+                the links on the right are doing it. can it be
+                indepedent of those?" -- she diagnosed it correctly.
+
+                Fix: move it here, directly under the `<h1>`, inside the
+                LEFT column. Greeting -> heading -> subtitle is now one
+                uninterrupted stack, and the right column's height
+                (which varies with search state, source failures, the
+                trigger error, and the funnel's own >= 2-statuses
+                visibility rule) cannot touch it any more -- verified in
+                a throwaway Chromium harness across all of those states;
+                the h1-baseline-to-subtitle distance didn't move.
+              */}
+              <p className="mt-2 text-lg text-muted-foreground" data-testid="dashboard-subtitle">
+                {pagination && pagination.total > applications.length
+                  ? `Showing ${applications.length} of ${pagination.total} -- here's the latest status I've picked up for each.`
+                  : "Here's the latest status I've picked up for each one."}
+              </p>
             </div>
             {/*
               Top-right, matching where Claude Duet places its own funnel
@@ -1476,11 +1503,6 @@ export default function DashboardPage() {
               </div>
             </div>
           </div>
-          <p className="mt-2 text-lg text-muted-foreground" data-testid="dashboard-subtitle">
-            {pagination && pagination.total > applications.length
-              ? `Showing ${applications.length} of ${pagination.total} -- here's the latest status I've picked up for each.`
-              : "Here's the latest status I've picked up for each one."}
-          </p>
         </motion.div>
 
         {/*
