@@ -5796,6 +5796,38 @@ describe("DashboardPage", () => {
        * rests on a real Chromium measurement (a throwaway harness in the
        * scratchpad, deleted before commit), reported separately, not on
        * anything this test runs.
+       *
+       * KNOWN HOLE (opus review on this ticket, confirmed by building
+       * both and re-measuring): these are presence/absence assertions on
+       * TODAY's classes, so they are blind to a future ADDITIVE class
+       * that wins in the cascade without removing the one being
+       * asserted. Two concrete mutations both pass every test below
+       * (and the full suite) while reintroducing the original bug:
+       *
+       *   1. Adding `min-w-fit` alongside `min-w-0` on the outer right
+       *      column. `toContain("min-w-0")` still passes -- the string
+       *      is still there -- but Tailwind emits `min-w-fit` later in
+       *      the stylesheet, so it wins. Measured: 429/320, 429/360,
+       *      429/375, 429/414 -- the original bug, verbatim. This is a
+       *      plausible real edit, not a contrived one: the 640-768px
+       *      band above wraps the status line to two lines, and "stop
+       *      that line from wrapping" is exactly the kind of tweak that
+       *      reaches for `min-w-fit`.
+       *   2. Adding `shrink-0` to the LEFT column (the sibling of the
+       *      column these tests inspect). Nothing here asserts anything
+       *      about the left column, so this passes clean. Measured:
+       *      445/320 -- WORSE than the bug this ticket fixed, because
+       *      the right column can no longer absorb any of the shrink
+       *      either. Also a plausible edit: ticket 43d44d0 made exactly
+       *      this kind of "stop the heading from shrinking" change next
+       *      door, on the card row.
+       *
+       * A jsdom test can't close this hole (it has no box model, so it
+       * can't tell "wins in the cascade" from "present in the string"),
+       * and that limit is exactly why the Chromium measurement above is
+       * the real guard, not these assertions. Noting the shape here so
+       * whoever next edits either column knows what a green suite does
+       * and doesn't cover.
        */
       it("removes shrink-0 from the right column and whitespace-nowrap from its three links, with min-w-0 down the chain, so the column can actually shrink/wrap instead of pinning its own max-content width", async () => {
         const lastRun = makeSearchRun({ newApplicationCount: 3 });

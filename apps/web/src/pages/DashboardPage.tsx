@@ -1373,17 +1373,25 @@ export default function DashboardPage() {
               pre-existing, not introduced by any of today's other work.
 
               Fix is the inverse of `shrink-0`/`nowrap`: let this column
-              (and the two inner `flex-col` groups below) actually shrink
-              (`min-w-0`, `shrink-0` removed) and let the three links wrap
-              instead of refusing to. The long status/uncertain/
-              failed-sources text already had no `whitespace-nowrap` on
-              it, so once its container can shrink, normal text wrapping
-              takes over -- no separate change needed there. None of this
-              touches StatusFunnel itself (placement/props untouched, per
-              ticket 20ba4c5) or the subtitle (still in the LEFT column,
-              per 926e975 -- its distance from the `<h1>` is `mt-2`, a
-              fixed margin with no dependency on this column's width or
-              height, and stayed 8.00px in every state measured below).
+              actually shrink (`min-w-0`, `shrink-0` removed) and let the
+              three links wrap instead of refusing to. The long status/
+              uncertain/failed-sources text already had no
+              `whitespace-nowrap` on it, so once its container can
+              shrink, normal text wrapping takes over -- no separate
+              change needed there. The two inner `flex-col` groups below
+              also carry `min-w-0`, but that's belt-and-suspenders, not
+              load-bearing: they're flex items of a COLUMN container,
+              where the cross-axis (width) automatic minimum already
+              resolves to fit-content regardless of `min-width: auto` --
+              removing either of THOSE two changes nothing pixel-wise
+              (confirmed by ablation). Only the outer column's own
+              `min-w-0` above is the one actually doing work -- removing
+              IT reintroduces the overflow. None of this touches
+              StatusFunnel itself (placement/props untouched, per ticket
+              20ba4c5) or the subtitle (still in the LEFT column, per
+              926e975 -- its distance from the `<h1>` is `mt-2`, a fixed
+              margin with no dependency on this column's width or height,
+              and stayed 8.00px in every state measured below).
 
               Measured in a throwaway Chromium harness (real compiled
               Tailwind + the actual component tree, mocked
@@ -1403,9 +1411,28 @@ export default function DashboardPage() {
               preferences-link, application-preferences-link,
               run-search-now-button, search-status,
               search-status-failed-sources and status-funnel (and its
-              bars) came back byte-for-byte identical before/after --
-              `shrink-0`/`min-w-0`/wrap only change anything once the row
-              would otherwise overflow, which never happens at 1280px.
+              bars) came back byte-for-byte identical before/after.
+
+              CORRECTION (opus review on this ticket): the true trigger
+              for `shrink-0`/`min-w-0`/wrap changing anything is "this
+              row's own max-content total exceeds the width available to
+              it" -- NOT "the viewport itself overflows". Those are not
+              the same threshold, and conflating them is wrong: at
+              640/700/768px on `main`, the VIEWPORT never overflows
+              (`scrollWidth == clientWidth` there even before this fix),
+              but the row's content still doesn't fit at its natural
+              size, so on `main` the LEFT column was silently absorbing
+              that shrink instead -- row height +16px, the right column
+              2.55-25.11px narrower than its max-content, and the status
+              line wrapping to two lines, all with zero pixels of
+              horizontal overflow to show for it. This fix changes that
+              band too (the right column shrinks there now instead of
+              the left one silently doing it), it just happens to be
+              invisible in the one number (`scrollWidth`) this comment
+              was tracking. 1280px is the only width in the matrix above
+              where the row's natural size actually fits with room to
+              spare, which is the only reason nothing shrinks or wraps
+              there either way.
             */}
             <div className="flex min-w-0 flex-col items-end gap-3">
               <StatusFunnel counts={counts} meta={STATUS_META} />
