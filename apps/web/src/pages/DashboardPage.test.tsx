@@ -599,6 +599,35 @@ describe("DashboardPage", () => {
     expect(subtitle).not.toMatch(/everything/i);
   });
 
+  it("keeps the subtitle in the SAME column element as the <h1> -- ticket 926e975, so its position can never again be set by the right column's height", async () => {
+    // The bug this guards: the subtitle used to be a SIBLING of the whole
+    // header row (both columns), rendered after it, so its vertical
+    // position was set by whichever column was taller -- not by the
+    // heading it belongs to. Moving it to be a DOM sibling of the <h1>,
+    // inside the same left-column element, is what makes that structurally
+    // impossible to regress, independent of any pixel measurement jsdom
+    // can't perform (that part was verified in a real Chromium harness,
+    // since deleted -- see DashboardPage.tsx's own comment on the move).
+    const body: ListApplicationsResponse = {
+      applications: [
+        makeApplication({ id: "1", company: "Acme", role: "Engineer", matchScore: 80 }),
+      ],
+      pagination: { limit: 20, offset: 0, total: 1 },
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+    render(<DashboardPage />);
+
+    await waitFor(() => {
+      expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+    });
+
+    const heading = screen.getByRole("heading", { level: 1, name: "Your applications" });
+    const subtitle = screen.getByTestId("dashboard-subtitle");
+    expect(subtitle.parentElement).toBe(heading.parentElement);
+    expect(heading.parentElement).toContainElement(subtitle);
+  });
+
   it("shows the time-of-day greeting with the signed-in user's derived display name when GET /auth/session succeeds", async () => {
     const body: ListApplicationsResponse = {
       applications: [],
@@ -2338,16 +2367,14 @@ describe("DashboardPage", () => {
       });
     });
 
-    it("centres the rationale toggle, reserves its longer string's width so it holds its horizontal position across both button states, and leaves the rationale prose and bar-grid cells left/right-aligned as before -- ticket 845838f", async () => {
+    it("centres the score-bar label and the rationale toggle, reserves the toggle's longer string's width so it holds its horizontal position across both button states, and leaves the rationale prose and bar-grid cells left/right-aligned as before -- ticket 845838f", async () => {
       // Ticket 845838f centred TWO elements: this toggle, and the
       // per-card "How well did your resume(s) score against this job?"
-      // label. Ticket 01c4324 removed that label from the card entirely
-      // (it is now a single header above the whole list -- see the
-      // "resume score list header" describe block below, which pins its
-      // OWN class-level alignment: it shipped left-aligned, not centred
-      // -- a separate call made for a single list-level header, not a
-      // per-card repeated one). So this test now covers only what's
-      // still here: the toggle.
+      // label. Ticket 01c4324 briefly pulled that label out to a single
+      // list-level header (left-aligned, not centred); ticket 03840dc
+      // reverted that after Nicole saw the header live and asked for the
+      // per-card, centred version back. So both of this ticket's original
+      // targets are live again -- the label and the toggle.
       //
       // jsdom does no layout, so it cannot see the pixel claim that
       // matters most here (the toggle's `getBoundingClientRect().left`
@@ -2356,9 +2383,9 @@ describe("DashboardPage", () => {
       // Tailwind (`left` was 118 before the click, 118 after opening,
       // and 118 after closing again; width was a constant 107px in all
       // three states). This test only pins the CLASS-LEVEL mechanism
-      // (`min-w-[107px] self-center text-center` on the toggle, present
-      // and unchanged across both of its text states) and the
-      // exclusions, not the pixels.
+      // (`text-center` on the label, `min-w-[107px] self-center
+      // text-center` on the toggle, present and unchanged across both of
+      // the toggle's text states) and the exclusions, not the pixels.
       const body: ListApplicationsResponse = {
         applications: [
           makeApplication({
@@ -2387,7 +2414,23 @@ describe("DashboardPage", () => {
         expect(screen.getAllByTestId("application-row")).toHaveLength(1);
       });
 
-      // IN: the element this test still owns.
+      // IN: the two elements Nicole asked to centre.
+      const label = screen.getByTestId("resume-score-label");
+      expect(label).toHaveClass("text-center");
+      // Ticket 01c4324's own suite pinned the label's treatment at the
+      // class level in the OTHER direction (toHaveClass("text-sm"),
+      // not.toHaveClass("uppercase"), not.toHaveClass("text-center")) --
+      // the header's treatment, not the card's. Reverting 01c4324
+      // (ticket 03840dc) without restoring the card's OWN class-level
+      // pins left the exact mistake this ticket exists to prevent --
+      // the label going back to text-sm sentence case -- passing every
+      // test in this file. These two lines are that guard, confirmed by
+      // mutation: dropping either one lets a text-sm/non-uppercase
+      // regression through green.
+      expect(label).toHaveClass("text-[10px]");
+      expect(label).toHaveClass("uppercase");
+      expect(label).not.toHaveClass("text-sm");
+
       const toggle = screen.getByTestId("resume-score-rationale-toggle");
       expect(toggle).toHaveClass("text-center");
       expect(toggle).toHaveClass("self-center");
@@ -2525,6 +2568,68 @@ describe("DashboardPage", () => {
       });
     });
 
+    it("labels the section when exactly ONE resume is checked -- ticket 36edbc2, so a first-time user can tell what the bar measures without hovering or expanding", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Solo Resume Co",
+            role: "A",
+            resumeScores: [
+              makeResumeScore({ resumeId: "r1", resumeName: "Latest Impact", matchScore: 78 }),
+            ],
+            bestMatchScore: 78,
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+
+      const label = screen.getByTestId("resume-score-label");
+      // The exact string, not a loose substring match -- opus review:
+      // a mutation to "Bananas resume(s) wombat job plz" passed every
+      // `toContain` assertion here, 120/120. The wording is Nicole's own,
+      // dictated verbatim, and is the one thing this ticket shipped that
+      // a loose match left unpinned. `uppercase` is CSS-only, so
+      // `textContent` is the sentence-case source string, not what's
+      // visually rendered.
+      expect(label.textContent).toBe("How well did your resume(s) score against this job?");
+    });
+
+    it("also renders the label on a card with TWO checked resumes -- the PM's explicit ruling over this ticket's first-cut 'only while exactly one checked' guard, kept so the 'resume(s)' wording never goes dead in the plural case and the card's shape never changes out from under a user who is still learning what the bars mean", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Two Resumes Co",
+            role: "A",
+            resumeScores: [
+              makeResumeScore({ resumeId: "r1", resumeName: "Senior Frontend", matchScore: 91 }),
+              makeResumeScore({ resumeId: "r2", resumeName: "Eng Manager", matchScore: 64 }),
+            ],
+            bestMatchScore: 91,
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+
+      const label = screen.getByTestId("resume-score-label");
+      expect(label.textContent).toContain("resume(s)");
+    });
+
     it("renders the bar track and fill thinner than the mockup's original 9px, with a radius scaled to match (ticket 36edbc2) -- never shrinking the name/score text alongside it", async () => {
       const body: ListApplicationsResponse = {
         applications: [
@@ -2595,171 +2700,6 @@ describe("DashboardPage", () => {
         expect(secondTooltip).toBeVisible();
       });
       expect(firstTooltip).not.toBeVisible();
-    });
-  });
-
-  describe("resume score list header (ticket 01c4324)", () => {
-    // Ticket 01c4324, Call 1 of 09b0bf4: the per-card "How well did your
-    // resume(s) score against this job?" label used to render inside
-    // EVERY application card (+19px/card, +950px/+21.2% over a 50-card
-    // list). Nicole's decision ("just one header above the list"): one
-    // copy, above the whole list, not one per card. These tests cover
-    // the three things that ticket's acceptance criteria call out as the
-    // easiest to get wrong: the count (exactly one, not N), the exact
-    // wording (unpinned once already, per the per-card label's own
-    // history below), and the render condition (nothing above an empty
-    // or all-unscored list).
-    it("renders the header exactly once above a multi-card list, with the exact dictated wording -- not once per card", async () => {
-      const body: ListApplicationsResponse = {
-        applications: [
-          makeApplication({ id: "1", company: "Solo Resume Co", role: "A", matchScore: 78 }),
-          makeApplication({
-            id: "2",
-            company: "Two Resumes Co",
-            role: "B",
-            resumeScores: [
-              makeResumeScore({ resumeId: "r1", resumeName: "Senior Frontend", matchScore: 91 }),
-              makeResumeScore({ resumeId: "r2", resumeName: "Eng Manager", matchScore: 64 }),
-            ],
-            bestMatchScore: 91,
-          }),
-          makeApplication({ id: "3", company: "Third Co", role: "C", matchScore: 55 }),
-        ],
-        pagination: { limit: 20, offset: 0, total: 3 },
-      };
-      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
-
-      render(<DashboardPage />);
-
-      await waitFor(() => {
-        expect(screen.getAllByTestId("application-row")).toHaveLength(3);
-      });
-
-      // Exactly once -- the whole point of this ticket, and the easiest
-      // thing to get wrong (e.g. accidentally rendering it per-card again).
-      const headers = screen.getAllByTestId("resume-score-list-header");
-      expect(headers).toHaveLength(1);
-
-      // The exact string, not a loose substring match -- opus review on
-      // the per-card predecessor: a mutation to "Bananas resume(s)
-      // wombat job plz" passed every `toContain` assertion there, 120/120.
-      // The wording is Nicole's own, dictated verbatim; `toBe` is
-      // preserved here, moved to the header's new location.
-      expect(headers[0].textContent).toBe("How well did your resume(s) score against this job?");
-
-      // Pin BOTH design calls this ticket exists to decide -- opus
-      // review found that swapping this exact className back to the old
-      // per-card treatment (`text-center text-[10px] uppercase
-      // tracking-wide`) passed every other test in this file, silently
-      // reverting the one thing the ticket shipped. Left-aligned, not
-      // centred; text-sm (14px), not the old text-[10px]; sentence case,
-      // not uppercase.
-      expect(headers[0]).not.toHaveClass("text-center");
-      expect(headers[0]).toHaveClass("text-sm");
-      expect(headers[0]).not.toHaveClass("uppercase");
-
-      // No card renders the label any more -- it has exactly one source
-      // in the codebase now, and it isn't inside any card.
-      expect(screen.queryAllByTestId("resume-score-label")).toHaveLength(0);
-    });
-
-    it("does not render when no visible application has a checked resume, even though applications exist", async () => {
-      const body: ListApplicationsResponse = {
-        applications: [
-          makeApplication({ id: "1", company: "Nothing Checked Co", role: "A" }),
-          makeApplication({ id: "2", company: "Also Nothing Co", role: "B" }),
-        ],
-        pagination: { limit: 20, offset: 0, total: 2 },
-      };
-      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
-
-      render(<DashboardPage />);
-
-      await waitFor(() => {
-        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
-      });
-
-      expect(screen.queryByTestId("resume-score-list-header")).not.toBeInTheDocument();
-    });
-
-    it("does not render on the empty dashboard (zero applications)", async () => {
-      const body: ListApplicationsResponse = {
-        applications: [],
-        pagination: { limit: 20, offset: 0, total: 0 },
-      };
-      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
-
-      render(<DashboardPage />);
-
-      await waitFor(() => {
-        expect(screen.getByTestId("dashboard-empty-state")).toBeInTheDocument();
-      });
-
-      expect(screen.queryByTestId("resume-score-list-header")).not.toBeInTheDocument();
-    });
-
-    it("still renders when only SOME visible applications have a checked resume -- it describes the list, not every row in it", async () => {
-      const body: ListApplicationsResponse = {
-        applications: [
-          makeApplication({ id: "1", company: "Nothing Checked Co", role: "A" }),
-          makeApplication({ id: "2", company: "Scored Co", role: "B", matchScore: 60 }),
-        ],
-        pagination: { limit: 20, offset: 0, total: 2 },
-      };
-      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
-
-      render(<DashboardPage />);
-
-      await waitFor(() => {
-        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
-      });
-
-      expect(screen.getAllByTestId("resume-score-list-header")).toHaveLength(1);
-    });
-
-    it("hides the header once a status filter narrows the list down to only unscored applications -- pinning `visibleApplications`, not raw `applications`, as the render condition", async () => {
-      // Opus review: `visibleApplications` -> `applications` in the
-      // render condition survives all other tests in this file. This is
-      // the most considered call in the diff (a 13-line comment on the
-      // condition itself) and the one most worth guarding: a status
-      // filter/search can legitimately narrow the rendered list down to
-      // zero bar-bearing cards even while OTHER, filtered-out
-      // applications still have scores -- the header must track what's
-      // actually on screen, not the full unfiltered dataset.
-      const body: ListApplicationsResponse = {
-        applications: [
-          makeApplication({
-            id: "1",
-            company: "Scored On Applied",
-            role: "A",
-            currentStatus: "applied",
-            matchScore: 80,
-          }),
-          makeApplication({
-            id: "2",
-            company: "Unscored On Offer",
-            role: "B",
-            currentStatus: "offer",
-          }),
-        ],
-        pagination: { limit: 20, offset: 0, total: 2 },
-      };
-      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
-
-      render(<DashboardPage />);
-
-      await waitFor(() => {
-        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
-      });
-      expect(screen.getAllByTestId("resume-score-list-header")).toHaveLength(1);
-
-      fireEvent.click(screen.getByTestId("status-filter-offer"));
-
-      await waitFor(() => {
-        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
-      });
-      expect(screen.getByText("Unscored On Offer")).toBeInTheDocument();
-      expect(screen.queryByTestId("resume-score-list-header")).not.toBeInTheDocument();
     });
   });
 
@@ -2867,39 +2807,80 @@ describe("DashboardPage", () => {
     });
   });
 
-  describe("mobile header wrapping (ticket d2449cf)", () => {
+  describe("mobile header wrapping (tickets d2449cf, 43d44d0)", () => {
     /**
      * jsdom does not run layout, so this suite cannot assert the actual
-     * pixel claim ("no horizontal page scroll at any real width") -- that
-     * was measured directly in real Chromium (via a throwaway harness,
-     * since deleted) against the compiled Tailwind output, at eight
-     * widths (320/375/414/641/768/784/900/1280), including a worst-case
-     * fixture (needs_action, all three buttons, the longest badge label,
-     * the toast showing, two score bars, rationale open). What this suite
-     * CAN and does assert is the mechanism that measurement depends on:
+     * pixel claim ("no horizontal page scroll at any real width", "the
+     * title wraps to a second line while the actions cluster stays on the
+     * first") -- those were measured directly in real Chromium (via a
+     * throwaway harness, since deleted) against the compiled Tailwind
+     * output. What this suite CAN and does assert is the mechanism that
+     * measurement depends on:
      *
      *  - The INNER `flex-wrap` on the actions div, with its old `shrink-0`
      *    removed, is what actually stops the overflow (ablation-confirmed
-     *    in Chromium: reverting either one alone reintroduces it). The
-     *    OUTER `flex-wrap` on the header line is NOT load-bearing for
-     *    overflow -- it earns its place on legibility (keeps company/role
-     *    from being crushed into a sliver next to the actions cluster)
-     *    instead, confirmed by the same ablation showing no overflow
-     *    re-appears with only the outer wrap removed.
-     *  - `ml-auto` on the actions div, which keeps it right-aligned once
-     *    it wraps onto its own full-width line in the 560-783px band
-     *    (iPad-portrait / half-screen-laptop widths) -- `justify-between`
-     *    on the OUTER row left a lone wrapped item at flex-start there,
-     *    a real alignment regression this suite would otherwise miss
-     *    entirely, since it only exists in a width band no device-preset
-     *    viewport (320/375/414/1280) passes through.
+     *    in Chromium: reverting either one alone reintroduces it).
+     *    Untouched by ticket 43d44d0.
+     *  - `ml-auto` on the actions div, which keeps it right-aligned.
+     *    Before 43d44d0 this specifically mattered in the 560-783px band,
+     *    where the (then-present) OUTER `flex-wrap` dropped the actions
+     *    cluster onto its own full-width line and `justify-end` (which
+     *    only governs the actions div's OWN children) couldn't right-align
+     *    the div itself. 43d44d0 removed the outer wrap -- see below --
+     *    so the actions div never lands alone on its own line any more at
+     *    ANY width, title and actions always share the row, and `ml-auto`
+     *    (together with the outer row's `justify-between`) simply keeps it
+     *    pinned right on every width instead of only in that one band.
+     *    Measured unchanged in Chromium at 1280px and across 560-783px.
+     *  - As of 43d44d0: the OUTER row no longer carries `flex-wrap` at
+     *    all -- Nicole's report ("a long title... pushes the buttons down
+     *    to another line... I'd rather it trickle to a second line over
+     *    in its section and let those buttons stay up on the top") is a
+     *    direct consequence of that outer wrap existing: it was dropping
+     *    the WHOLE actions cluster to a new line rather than letting the
+     *    title wrap in place. Ablation (also pre-43d44d0, still true)
+     *    showed the outer wrap was never load-bearing for overflow itself
+     *    (320/320 at every width with it removed) -- it only existed to
+     *    stop a long company/role pairing being crushed onto one
+     *    unreadable line beside the actions cluster. That legibility
+     *    problem is now solved differently: the TITLE's own div carries
+     *    `flex-wrap`, and its two spans carry `break-words`, so the title
+     *    wraps WITHIN its own column -- shrunk by the row's ordinary flex
+     *    math (it keeps `min-w-0`) -- instead of being crushed on one
+     *    line or displacing the actions cluster to a line of its own.
+     *  - The outer row is `items-start`, not `items-center` -- centering
+     *    would vertically centre the (now `shrink-0`-free, unchanged)
+     *    actions cluster against the title's full height once the title
+     *    wraps to two lines, which is the same "buttons pushed away from
+     *    the top" complaint in a different axis. `items-start` pins the
+     *    actions cluster to the row's top edge regardless of how many
+     *    lines the title wraps to.
+     *  - `break-words` on the company and role spans is also what fixes
+     *    this ticket's other half: a single unbroken long company-name
+     *    token (measured 372/320 at 320px before this fix) has no
+     *    min-content floor below its own unbroken width without it --
+     *    `min-w-0` alone only removes the AUTOMATIC minimum size, it
+     *    doesn't make an unbreakable word breakable.
      *  - The 44px-at-narrow/36px-at-`sm` touch-target classes on every
-     *    action button.
+     *    action button, untouched by 43d44d0.
+     *  - Every action element -- all three buttons AND the badge -- stays
+     *    a DIRECT child of the actions cluster div. This guards the test
+     *    gap an opus review found in d2449cf's own suite: grouping the
+     *    three buttons into their OWN nested `<div className="flex
+     *    items-center gap-2">` inside the actions cluster (leaving the
+     *    badge a sibling) is an "ordinary tidying refactor" that passes
+     *    every class-level assertion above (the actionsDiv itself is
+     *    untouched) while reintroducing 413/375 and 413/320 overflow --
+     *    the nested div, lacking its own `flex-wrap`/`min-w-0`, pins a
+     *    width floor equal to the three buttons' combined unwrapped
+     *    width. Demonstrated by actually applying that refactor against
+     *    this suite: every pre-existing test here stayed green and only
+     *    the direct-children assertion below failed.
      *
      * None of this is a re-measurement of layout this test runner cannot
      * perform -- it is a guard against a future edit silently reverting
-     * one of the specific classes the Chromium measurement already
-     * verified.
+     * one of the specific classes/structure the Chromium measurement
+     * already verified.
      */
     function headerDivs(row: HTMLElement) {
       const badge = within(row).getByTestId("status-badge");
@@ -2908,7 +2889,7 @@ describe("DashboardPage", () => {
       return { headerDiv, actionsDiv };
     }
 
-    it("renders the header row with flex-wrap, not a single non-wrapping line", () => {
+    it("renders the header row WITHOUT the outer flex-wrap, items-start instead of items-center, so the title wraps in place instead of dropping the actions cluster to its own line", () => {
       const application = makeApplication({ id: "1", company: "Acme", role: "Engineer" });
       render(
         <ApplicationRow
@@ -2919,7 +2900,46 @@ describe("DashboardPage", () => {
         />,
       );
       const { headerDiv } = headerDivs(screen.getByTestId("application-row"));
-      expect(headerDiv.className.split(/\s+/)).toContain("flex-wrap");
+      const classes = headerDiv.className.split(/\s+/);
+      expect(classes).not.toContain("flex-wrap");
+      expect(classes).toContain("items-start");
+      expect(classes).not.toContain("items-center");
+    });
+
+    it("renders the title column with its OWN flex-wrap, and BOTH min-w-0 and break-words on both the company and role spans, so a long token wraps within the column instead of overflowing it", () => {
+      // opus review: `break-words` alone (without `min-w-0` on the spans
+      // themselves) is INERT here -- `overflow-wrap: break-word` does not
+      // change a flex item's automatic minimum size, so a span couldn't
+      // shrink below its unbroken word's width no matter what. The
+      // review measured byte-identical overflow with and without
+      // `break-words` in that configuration; only adding `min-w-0` to the
+      // spans (which overrides the automatic minimum outright) let the
+      // company/role actually wrap inside their column. Both classes
+      // have to be on the SAME span -- `min-w-0` makes the box shrinkable
+      // below its word's width, `break-words` makes the now-shrunk box
+      // wrap the text instead of letting it overflow past the edge.
+      const application = makeApplication({ id: "1", company: "Acme", role: "Engineer" });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      const companySpan = screen.getByText("Acme");
+      const roleSpan = screen.getByText("Engineer");
+      const titleDiv = companySpan.parentElement as HTMLElement;
+      expect(roleSpan.parentElement).toBe(titleDiv);
+      const titleClasses = titleDiv.className.split(/\s+/);
+      expect(titleClasses).toContain("flex-wrap");
+      expect(titleClasses).toContain("min-w-0");
+      const companyClasses = companySpan.className.split(/\s+/);
+      const roleClasses = roleSpan.className.split(/\s+/);
+      expect(companyClasses).toContain("min-w-0");
+      expect(companyClasses).toContain("break-words");
+      expect(roleClasses).toContain("min-w-0");
+      expect(roleClasses).toContain("break-words");
     });
 
     it("renders the actions cluster (buttons + badge) with flex-wrap and WITHOUT shrink-0 -- shrink-0 is what pinned it to an unwrapped, overflowing width", () => {
@@ -2945,12 +2965,9 @@ describe("DashboardPage", () => {
       const classes = actionsDiv.className.split(/\s+/);
       expect(classes).toContain("flex-wrap");
       expect(classes).not.toContain("shrink-0");
-      // Ticket d2449cf review fix: `ml-auto` is what keeps this cluster
-      // right-aligned in the 560-783px band, where it wraps onto its own
-      // full-width line below the title but `justify-end` (which governs
-      // only ITS OWN children's wrapping, not its position as an item of
-      // the outer row) can't right-align the div itself against its
-      // sibling.
+      // `ml-auto` keeps this cluster right-aligned -- see the describe
+      // block's own comment for how this ticket (43d44d0) changed WHY
+      // that matters without changing the class itself.
       expect(classes).toContain("ml-auto");
       // All three buttons and the badge are still present -- this is a
       // wrapping fix, not a content-removal one.
@@ -2958,6 +2975,55 @@ describe("DashboardPage", () => {
       expect(screen.getByTestId("apply-for-me-button")).toBeInTheDocument();
       expect(screen.getByTestId("not-interested-button")).toBeInTheDocument();
       expect(screen.getByTestId("status-badge")).toBeInTheDocument();
+    });
+
+    it("keeps every action element -- the three buttons AND the badge -- as a DIRECT child of the actions cluster div, not nested in a wrapper of their own (ticket 43d44d0's test-gap fix)", () => {
+      // The gap an opus review found in d2449cf's own suite: an ordinary
+      // tidying refactor -- group the three buttons into their own
+      // `<div className="flex items-center gap-2">` inside the actions
+      // cluster, leaving the badge a sibling -- passes every assertion
+      // above (the actionsDiv itself keeps flex-wrap/no shrink-0/ml-auto;
+      // badge.parentElement and badge.parentElement.parentElement are
+      // unchanged) while reintroducing 413/375 and 413/320 overflow in
+      // real Chromium, because the new nested div has no flex-wrap or
+      // min-w-0 of its own and so pins a width floor equal to the three
+      // buttons' combined unwrapped width.
+      //
+      // Applying that exact refactor against this suite (a nested
+      // `<div className="flex items-center gap-2">` around the three
+      // Button elements) was verified to fail ONLY this assertion --
+      // every other test in this describe block, including the two
+      // above, stayed green. That is the point: this is the one
+      // assertion standing between "all green" and the bug actually
+      // coming back.
+      const application = makeApplication({
+        id: "1",
+        company: "Acme",
+        role: "Engineer",
+        currentStatus: "backlog",
+        jobUrl: "https://example.com/job",
+      });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      const { actionsDiv } = headerDivs(screen.getByTestId("application-row"));
+      for (const testId of [
+        "apply-manually-button",
+        "apply-for-me-button",
+        "not-interested-button",
+        "status-badge",
+      ]) {
+        expect(screen.getByTestId(testId).parentElement).toBe(actionsDiv);
+      }
+      // Belt-and-suspenders against a variant that nests through MULTIPLE
+      // nested wrapper divs rather than just one: no element strictly
+      // between an action element and the actions cluster div.
+      expect(actionsDiv.children.length).toBe(4);
     });
 
     it("gives every action button a 44px-tall touch target below the `sm` breakpoint, reverting to the original 36px (`h-9`) height at `sm` and up -- 1280px must render exactly as it did before this ticket", () => {

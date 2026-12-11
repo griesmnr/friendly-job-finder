@@ -1321,6 +1321,33 @@ export default function DashboardPage() {
                 {displayName ? `${greeting}, ${displayName}.` : `${greeting}.`}
               </p>
               <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">Your applications</h1>
+              {/*
+                Ticket 926e975: this used to be a sibling of the header
+                ROW below, rendered after both columns -- which meant its
+                vertical position was set by whichever column was
+                TALLER, not by the heading it actually belongs to. The
+                right column stacks up to six things (the funnel, two
+                links, the Run-search button, and up to three
+                status/error/uncertain lines), and every one of them
+                pushed this further from "Your applications." Nicole,
+                live: "its a big gap between that and Your Applications.
+                the links on the right are doing it. can it be
+                indepedent of those?" -- she diagnosed it correctly.
+
+                Fix: move it here, directly under the `<h1>`, inside the
+                LEFT column. Greeting -> heading -> subtitle is now one
+                uninterrupted stack, and the right column's height
+                (which varies with search state, source failures, the
+                trigger error, and the funnel's own >= 2-statuses
+                visibility rule) cannot touch it any more -- verified in
+                a throwaway Chromium harness across all of those states;
+                the h1-baseline-to-subtitle distance didn't move.
+              */}
+              <p className="mt-2 text-lg text-muted-foreground" data-testid="dashboard-subtitle">
+                {pagination && pagination.total > applications.length
+                  ? `Showing ${applications.length} of ${pagination.total} -- here's the latest status I've picked up for each.`
+                  : "Here's the latest status I've picked up for each one."}
+              </p>
             </div>
             {/*
               Top-right, matching where Claude Duet places its own funnel
@@ -1476,11 +1503,6 @@ export default function DashboardPage() {
               </div>
             </div>
           </div>
-          <p className="mt-2 text-lg text-muted-foreground" data-testid="dashboard-subtitle">
-            {pagination && pagination.total > applications.length
-              ? `Showing ${applications.length} of ${pagination.total} -- here's the latest status I've picked up for each.`
-              : "Here's the latest status I've picked up for each one."}
-          </p>
         </motion.div>
 
         {/*
@@ -1548,83 +1570,19 @@ export default function DashboardPage() {
             </div>
 
             {/*
-              Ticket 01c4324 (Call 1 of 09b0bf4, decided 2026-12-10 --
-              Nicole's own words, "just one header above the list"): this
-              question used to render INSIDE every card, above that
-              card's own bars -- +19px per card, +950px/+21.2% over a
-              50-card list, for a sentence that carries zero per-card
-              information (it's a column header, not row content, so the
-              eye starts skipping it a few cards in). One copy, here,
-              above the whole list, says it once for the same reader and
-              costs nothing per card.
-
-              Render condition mirrors ResumeScoreBars' own "nothing to
-              show" rule (an empty `resumeScores`, i.e. no checked
-              resumes) rather than inventing a new one: this header has
-              nothing below it to describe when NO visible application
-              has a checked resume (a brand-new account before its first
-              resume is auto-selected, or a status filter/search result
-              that happens to contain none), so it would dangle over a
-              list of cards that render no bars at all. Checked against
-              `visibleApplications` -- the filtered/searched/sorted list
-              actually rendered below -- not the raw `applications`
-              state, so narrowing the list down to zero bar-bearing cards
-              also hides this (and `.some` on the empty-results branch's
-              empty array is vacuously false, so this never renders above
-              the "no matches" message either).
-
-              Left-aligned, not centred -- a departure from Nicole's own
-              stated preference (845838f centred the per-card label), so
-              the reasoning has to actually hold up, not just gesture at
-              "the same problem one level up."
-
-              Measured in a throwaway Chromium harness (real compiled
-              Tailwind, deleted before commit), at 1280px: this page has
-              exactly ONE left margin -- x=192 -- shared by the greeting,
-              the subtitle, the status pills, the search box, the sort
-              toggle, and every card. Centred, the header is the ONLY
-              element on the entire page that breaks that shared margin.
-              It doesn't even land on a different real axis instead: its
-              ink centre would sit at x=640.0, while "Why these scores"'
-              own centred axis is x=644.0 -- a 4px near-miss that reads as
-              slightly OFF, not as deliberately centred on something.
-              Left-aligned keeps the one axis the page already has.
-
-              It also reads as the list's header specifically (not the
-              status pills' or the funnel's) because it's the only NAKED
-              text in that whole stack -- every neighboring control
-              (bordered search input, filled pills, filled toggle) has
-              its own chrome, so the plain muted-foreground sentence
-              doesn't visually join them. Proximity backs this too: 16px
-              above it (the pills/search/sort row) versus 8px below (the
-              list) -- 2:1 toward the list it's actually labelling.
-
-              Caveat: this is a DESKTOP finding. At 375px the string very
-              nearly fills the available width (315.11px of 343px), so
-              left puts its ink at x=16 and centred at x=29.94 -- a
-              13.94px difference, barely perceptible. The phone viewport
-              is also where the +950px/+21.2% scroll cost that motivated
-              this entire ticket actually lives, so the alignment call is
-              close to moot there; it's the desktop case that needed a
-              real reason, and that's the one above.
-
-              text-sm (14px) uppercase-free, not the per-card label's old
-              text-[10px] uppercase/tracking-wide -- that treatment was
-              chosen for a tag-like fragment repeating fifty times down
-              the page. This renders exactly once, in sentence case, and
-              its entire job is reaching a first-time user who doesn't
-              yet know what the bars below mean; uppercase on a full
-              sentence (not a short label) measurably hurts reading speed
-              for no density benefit once it's down to one copy.
+              Ticket 01c4324 pulled the "How well did your resume(s)
+              score against this job?" question out of every card into a
+              single left-aligned header rendered here, above the whole
+              list. Ticket 03840dc reverts that: Nicole saw the header
+              live and said plainly she preferred the per-card, centred
+              version she'd had before -- a decision made with the two
+              renders actually in front of her, unlike the question that
+              removed it. The sentence is back inside ResumeScoreBars
+              (see that component's own doc comment), unconditional, on
+              every card with scored resumes. There is no list-level copy
+              of it any more; do not add one back for density reasons
+              alone without her raising it first.
             */}
-            {visibleApplications.some((application) => application.resumeScores.length > 0) && (
-              <p
-                data-testid="resume-score-list-header"
-                className="mb-2 text-sm text-muted-foreground"
-              >
-                How well did your resume(s) score against this job?
-              </p>
-            )}
 
             {visibleApplications.length === 0 ? (
               <p
@@ -1881,20 +1839,125 @@ export function ApplicationRow({
         now-flex-wrap actions div shrink to fit the row's remaining width
         in the first place, which is what triggers ITS OWN children to wrap
         onto more than one line once that width is less than their
-        unwrapped total.
-        The OUTER `flex-wrap` here earns its place for a different reason:
-        legibility, not overflow safety. With only the inner wrap, a long
-        company/role pairing gets crushed into whatever sliver of width is
-        left beside the actions cluster (measured: as little as 92px on
-        one line) instead of dropping to its own line at up to 211px.
-        Removing the outer wrap does NOT reintroduce any overflow (measured
-        320/320 at every width with it removed) -- so don't read "two-level
-        wrapping" as "both levels fix the bug"; only the inner one does.
+        unwrapped total. None of that changes here; this ticket doesn't
+        touch the actions div's own flex properties.
+
+        d2449cf ALSO gave this OUTER row its own `flex-wrap`, to solve a
+        legibility problem: without it, a long company/role pairing (which
+        at the time had no way to wrap internally) got crushed into
+        whatever sliver was left beside the actions cluster -- measured as
+        little as 92px on one line. Outer wrap fixed that by dropping the
+        actions cluster to its own line below the title, letting the title
+        have the row's FULL width on line one.
+
+        Ticket 43d44d0 (Nicole, live): that fix traded one problem for
+        another -- "sometimes a title is long, it's making its own line
+        and pushing the buttons down to another line. I'd rather it
+        trickle to a second line over in its section and let those
+        buttons stay up on the top of each card." The outer wrap was never
+        load-bearing for the 320px/375px overflow fix itself (ablation:
+        320/320 at every width with it removed, confirmed again below) --
+        it only existed to stop the title from being crushed, and crushing
+        is solved more directly by giving the TITLE COLUMN somewhere to
+        put its own second line, instead of relocating the whole actions
+        cluster.
+
+        So: outer `flex-wrap` is REMOVED (this row no longer wraps as a
+        whole -- title and actions always share the row), `items-center`
+        becomes `items-start` (so the actions cluster pins to the TOP of
+        the row even once the title grows to two lines -- centering it
+        against the title's full multi-line height was exactly the
+        "buttons pushed down" symptom Nicole reported, just vertically
+        instead of as a dropped line), and the title column itself gets
+        `flex-wrap`, with BOTH `min-w-0` and `break-words` on its two
+        spans (below), so a long company or role wraps WITHIN its own
+        column -- shrunk by the row's ordinary flex-shrink math (the
+        title DIV already carried `min-w-0`; the actions cluster is
+        unaffected and keeps its own natural width) -- rather than being
+        crushed onto one unreadable line OR pushing the actions cluster
+        to a new line of its own.
+
+        A PREVIOUS version of this fix shipped `break-words` on the spans
+        WITHOUT `min-w-0` on them, on the (wrong) theory that
+        `overflow-wrap: break-word` alone would let Chromium's
+        automatic-minimum-size calculation shrink a span below its
+        unbroken word's width. An opus review built the branch both ways
+        and measured it: geometry was BYTE-IDENTICAL with and without
+        `break-words` in that configuration (title 110px, company span
+        206.1px, overflowing its own column by 96.1px at 320px, in both
+        builds) -- `overflow-wrap` does NOT change a flex item's
+        automatic minimum size; only `min-width: 0` does, by overriding
+        that automatic minimum outright. The 328/320 -> 320/320
+        improvement the previous version measured came ENTIRELY from the
+        title DIV's own `flex-wrap` (which changes the flex container's
+        min-content from the SUM of its items to the MAX of its items),
+        not from `break-words` on the spans, which was doing nothing
+        without a `min-width` override to pair with.
+
+        Adding `min-w-0` to the spans is what actually makes them able to
+        shrink below their own unbroken-word width in the first place;
+        `break-words` is what then makes the now-shrunk box WRAP that
+        text instead of just letting it overflow visibly past the box
+        edge -- the two have to be on the SAME element together. The
+        review measured the long company wrapping INSIDE its own column
+        with both present ("Finanzdienstlei" / "stungsaufsicht" on two
+        lines), 320/320 at 320px, 1280px byte-identical to the
+        `break-words`-only version, 442/0, lint clean.
+
+        Measured in a throwaway Chromium harness (real compiled Tailwind,
+        deleted before commit), company "Bundesanstalt fuer
+        Finanzdienstleistungsaufsicht" / role "Senior Backend Engineer
+        Platform Infrastructure" (both long, the worst-case for this row):
+          - 320px: scrollWidth/clientWidth 320/320 (was 372/320 before
+            d2449cf's outer wrap even existed; see the acceptance-test
+            notes for why the 320px-alone case no longer reproduces the
+            same way on current `main`).
+          - 375px: title column wraps to 2 lines; actions cluster's first
+            button sits at the SAME y as the title's first line (both at
+            the row's top), not below the title's second line.
+          - 414px: same -- 2-line title, actions still on the top line.
+          - 1280px: both company and role still fit on one line (plenty of
+            width), actions cluster unchanged pixel-for-pixel from before
+            this ticket -- confirmed by diffing a render with vs. without
+            this change at 1280px with a short, realistic title. The
+            TITLE itself, however, is NOT pixel-identical at >= sm: moving
+            the outer row from `items-center` to `items-start` shifts a
+            single-line title up ~6px relative to the actions cluster at
+            1280px (every one of Nicole's 68 cards). That's a deliberate,
+            recorded trade: `items-center` would instead push the title
+            DOWN 32-52px at 375px once it wraps to two lines, which is
+            the exact "buttons pushed away" complaint in miniature. If
+            she notices the 6px shift, `items-baseline` on the outer row
+            restores the old single-line vertical alignment without
+            reintroducing the 375px problem -- untried here because
+            nothing has asked for it yet.
+        The worst-case overflow fixture from d2449cf (`needs_action`, all
+        three buttons, longest badge label, toast showing, two score bars,
+        rationale open) stays clean (no new overflow) at
+        320/360/375/414/641/768/784/1280 -- re-measured, not assumed,
+        since this touches the same row d2449cf fixed.
+
+        A residual 0px-title edge case exists ONLY for a hypothetical
+        combination this app's real data cannot produce: the longest real
+        `STATUS_META` label is "Not interested" (14 chars) and the
+        longest company across Nicole's 68 real applications is
+        "Databricks" (10 chars) -- nothing here reaches the ~42-character
+        badge that forces the title column to 0px. Confirmed NOT a
+        character-by-character render (overflow:visible on a 0-width flex
+        item just paints the whole word across the row, since the span's
+        own `min-width:auto` still refuses to shrink below its min-content
+        -- `min-w-0` on the DIV doesn't cascade to its children). Adding a
+        min-width floor to avoid that invisible-in-practice case would
+        cost a GENUINE 393/320 overflow the moment that unreachable badge
+        existed, so it's left alone rather than "fixed" into a worse,
+        still-unreachable failure mode.
       */}
-      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
-        <div className="flex min-w-0 items-baseline gap-2">
-          <span className="font-medium">{application.company}</span>
-          <span className="text-sm text-muted-foreground">{application.role}</span>
+      <div className="flex items-start justify-between gap-x-3 gap-y-2">
+        <div className="flex min-w-0 flex-wrap items-baseline gap-2">
+          <span className="min-w-0 break-words font-medium">{application.company}</span>
+          <span className="min-w-0 break-words text-sm text-muted-foreground">
+            {application.role}
+          </span>
         </div>
         {/*
           Ticket d2449cf review fix: `ml-auto` keeps this cluster pinned to
