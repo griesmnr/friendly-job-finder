@@ -4321,17 +4321,23 @@ describe("DashboardPage", () => {
         applications: [
           makeApplication({ id: "1", company: "A", role: "x", currentStatus: "not_interested" }),
           makeApplication({ id: "2", company: "B", role: "y", currentStatus: "applied" }),
+          makeApplication({ id: "3", company: "C", role: "z", currentStatus: "interviewing" }),
         ],
-        pagination: { limit: 20, offset: 0, total: 2 },
+        pagination: { limit: 20, offset: 0, total: 3 },
       };
       vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
 
       render(<DashboardPage />);
 
       await waitFor(() => {
-        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+        expect(screen.getAllByTestId("application-row")).toHaveLength(3);
       });
-      expect(screen.queryByTestId("status-funnel")).not.toBeInTheDocument();
+      // With two funnel-eligible statuses (applied, interviewing), the funnel renders.
+      // not_interested is excluded from the funnel bars despite being in the fixture.
+      expect(screen.getByTestId("status-funnel")).toBeInTheDocument();
+      expect(screen.getByTestId("status-funnel-bar-applied")).toBeInTheDocument();
+      expect(screen.getByTestId("status-funnel-bar-interviewing")).toBeInTheDocument();
+      expect(screen.queryByTestId("status-funnel-bar-not_interested")).not.toBeInTheDocument();
     });
 
     it("excludes not_interested from StatusSummary's grid even with a nonzero count, same as 'closed'", async () => {
