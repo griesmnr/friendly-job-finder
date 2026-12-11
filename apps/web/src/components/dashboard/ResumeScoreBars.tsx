@@ -41,15 +41,22 @@ const BAR_GRID_COLUMNS = "grid-cols-[8.6ch_1fr_3.25rem]";
  * auto-selected, or a user who has unchecked everything) -- there is
  * nothing to compare yet, so no track is drawn at all.
  *
- * Ticket 01c4324 removed this component's own "How well did your
- * resume(s) score against this job?" label. It used to render here,
- * unconditionally, on every card -- a column header that got copied into
- * every row, costing +19px per card (+950px/+21.2% over a 50-card list)
- * for zero per-card information. Nicole's call: one header, above the
- * whole list, not one per card (see DashboardPage, which now owns that
- * text and its own render condition). This component no longer renders
- * or knows about that sentence at all -- there is exactly one copy of it
- * in the codebase, in DashboardPage.tsx.
+ * Ticket 01c4324 pulled this component's own "How well did your
+ * resume(s) score against this job?" label out to a single header above
+ * the whole list, on the PM's read of a question Nicole was never
+ * actually asked cleanly (the preceding discussion had framed the
+ * per-card label as a density cost, so "every card, or one header above
+ * the list?" landed pre-loaded, and she answered a different question
+ * than the one on screen). Ticket 03840dc reverts it: once she saw the
+ * header live, she said plainly she liked the per-card version better
+ * and asked for it back, "centered in the card." That is restored below
+ * -- this component owns the label again, unconditionally, on every card
+ * with scored resumes, and DashboardPage no longer carries any copy of
+ * this sentence. Do not re-extract this to a list-level header on
+ * density grounds alone; she has now seen both renders and chosen this
+ * one with full information. If that changes, it will be because she
+ * raises it, not because a diff looks tidier with one copy instead of
+ * many.
  */
 export function ResumeScoreBars({
   resumeScores,
@@ -91,6 +98,42 @@ export function ResumeScoreBars({
 
   return (
     <div data-testid="resume-score-bars" className="mt-1.5 flex min-w-0 flex-col gap-1">
+      {/*
+        Ticket 36edbc2: the "resume(s)" device is Nicole's own idea, kept
+        verbatim -- it does double duty, explaining a single checked
+        resume AND advertising that more than one can be scored against
+        the same job (epic 2876bb5). Deliberately quieter than either the
+        resume name (11px) or the score (11.5px) text in the rows below:
+        this labels the section, it doesn't compete with the data in it.
+        Rendered unconditionally -- on every card, regardless of how many
+        resumes are checked -- per the PM's explicit ruling over the
+        implementation's own first-cut "only while exactly one checked"
+        (progressive disclosure): the "(s)" construction exists
+        specifically to read correctly in both the singular and plural
+        case in one string, so hiding it in the plural case would make
+        that device dead weight.
+
+        Centred (`text-center`) per ticket 845838f, and AGAIN per ticket
+        03840dc: 01c4324 pulled this label out to a single left-aligned
+        header above the whole list, on the strength of a density
+        argument and a question Nicole was never asked cleanly. Once she
+        saw that header live, she said she liked the per-card, centred
+        version better and asked for it back -- a decision made with
+        more information than the one that removed it, and not to be
+        re-litigated on density grounds (she has explicitly said density
+        is not a concern and expects cards to keep growing).
+
+        text-[10px] uppercase tracking-wide, not the header's text-sm
+        sentence case -- that larger, plainer treatment was picked
+        *because* a header appears once; this treatment is the one that
+        reads correctly repeated fifty times down a card list.
+      */}
+      <p
+        data-testid="resume-score-label"
+        className="text-center text-[10px] uppercase tracking-wide text-muted-foreground"
+      >
+        How well did your resume(s) score against this job?
+      </p>
       {/*
         ONE shared grid for every row -- see BAR_GRID_COLUMNS' own comment
         for why this, not a grid-per-row, is what makes track widths
