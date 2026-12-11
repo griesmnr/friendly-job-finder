@@ -1724,10 +1724,11 @@ describe("PreferencesPage", () => {
       // the titles the resume generates read directly below it. Job
       // titles is still the last field before the save row -- see the
       // "deliberately the LAST field" comment above the title Card in
-      // PreferencesPage.tsx, which is about being last among
-      // savePreferences's own fields, not about screen position relative
-      // to the (separately-saved) resume section, so it's unaffected by
-      // this reorder.
+      // PreferencesPage.tsx. After this reorder it is last both on
+      // screen and among savePreferences's own fields, so that comment
+      // still holds as written (on main, the Resume card rendered below
+      // it, so the comment was arguably less true before this change
+      // than after).
       expect(resumeCard.nextElementSibling).toBe(titleCard);
       expect(titleCard.nextElementSibling).toContainElement(
         screen.getByTestId("save-preferences-button"),
@@ -2319,7 +2320,7 @@ describe("PreferencesPage", () => {
         titleInclude: ["Staff Engineer"],
         nearLocations: ["Portland, OR"],
         remoteOk: true,
-        expandNearbyCities: true,
+        expandNearbyCities: false,
         nearbyCityWarnings: [],
         dataSources: ["usajobs", "greenhouse"],
         minAnnualSalaryUsd: 100_000,
@@ -2360,7 +2361,7 @@ describe("PreferencesPage", () => {
       fireEvent.keyDown(cityInput, { key: "Enter" });
 
       fireEvent.click(screen.getByTestId("remote-ok-checkbox")); // true -> false
-      fireEvent.click(screen.getByTestId("expand-nearby-cities-checkbox")); // true -> false
+      fireEvent.click(screen.getByTestId("expand-nearby-cities-checkbox")); // false -> true
       fireEvent.click(screen.getByTestId("data-source-checkbox-greenhouse")); // drop greenhouse
       fireEvent.click(screen.getByTestId("data-source-checkbox-ashby")); // add ashby
       fireEvent.change(screen.getByTestId("min-annual-salary-input"), {
@@ -2385,7 +2386,7 @@ describe("PreferencesPage", () => {
         titleInclude: ["Staff Engineer", "Backend Engineer"],
         nearLocations: ["Portland, OR", "Austin, TX"],
         remoteOk: false,
-        expandNearbyCities: false,
+        expandNearbyCities: true,
         dataSources: ["usajobs", "ashby"],
         minAnnualSalaryUsd: 150_000,
       });
