@@ -1,10 +1,20 @@
 import { motion } from "framer-motion";
-import { type ChangeEvent, type DragEvent, useEffect, useState } from "react";
+import {
+  type ChangeEvent,
+  type DragEvent,
+  type KeyboardEvent,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { getSession, googleSignInUrl, uploadResume } from "@/lib/api";
+import { getSession, googleSignInUrl, updateOnboardingResumeName, uploadResume } from "@/lib/api";
 import { navigate } from "@/lib/router";
+
+/** The visible state of the editable resume-name field's save-on-blur (ticket 5069124). */
+type NameSaveState = "idle" | "saving" | "saved" | "error";
 
 type UploadState = "idle" | "uploading" | "success" | "error" | "too-large";
 
@@ -146,24 +156,28 @@ function readSignInError(): string | null {
  * of again.
  */
 /**
- * The name every resume uploaded through this page gets, read-only. Epic
- * 2876bb5 decision 2 was REVISED after an editable, filename-prefilled
- * version of this field was built and rejected on review: saving an edit
- * pre-auth had no way to avoid re-uploading the whole file (there is no
- * session yet for an unauthenticated rename route), which cost the user
- * a full re-upload over their own connection just to fix a typo. Nicole's
- * resolution: no filename inference, no pre-auth editing at all -- "just
- * call it resume 1 and make them, or give them the option to rename."
- * Renaming now lives entirely in child E's preferences flow (ticket
- * 7dff538, PATCH /resumes/:id), which has a session.
+ * The name every resume uploaded through this page gets BY DEFAULT.
+ * Ticket 5069124 (epic 2876bb5 decision 2's SECOND revision) made this
+ * field editable again, after an earlier editable, filename-prefilled
+ * version was built and rejected on review: at the time, saving an edit
+ * pre-auth had no way to avoid re-uploading the whole file, which cost
+ * the user a full re-upload over their own connection just to fix a typo.
+ * That constraint is gone now that apps/api exposes
+ * `PATCH /onboarding/resume/name`, a pre-auth, cookie-authenticated,
+ * name-only update (see that route's doc comment in
+ * apps/api/src/resumes/routes.ts) -- so the upload-on-pick flow below is
+ * UNCHANGED (no extra click, no staged name-before-upload step Nicole
+ * already objected to), and only what happens AFTER a successful upload
+ * changed: the assigned name is shown in an editable field instead of a
+ * read-only one, saved through that route on blur.
  *
- * Hardcoded rather than read from the server's response for the same
- * reason the server itself no longer derives anything here: this page IS
- * always the first, pre-auth upload (a resume row is inserted with
- * `user_id` NULL and only linked to a user later, in the OAuth callback,
- * so "which number is this" is otherwise unanswerable at this point) --
- * see apps/api/src/resumes/routes.ts's own DEFAULT_FIRST_RESUME_NAME,
- * which this literal must keep matching.
+ * Still hardcoded rather than read from the upload response (which stays
+ * `{ status: "received" }`, unchanged by this ticket): this page never
+ * sends an explicit `name` field on upload, and apps/api's own default
+ * for an omitted one is this exact literal -- see
+ * apps/api/src/resumes/routes.ts's DEFAULT_FIRST_RESUME_NAME, which this
+ * one must keep matching. It is the correct PREFILL value precisely
+ * because it is what the server actually stored.
  */
 const DEFAULT_FIRST_RESUME_NAME = "Resume 1";
 
@@ -173,6 +187,49 @@ export default function SplashPage() {
   const [isDragOver, setIsDragOver] = useState(false);
   const [signInError] = useState<string | null>(readSignInError);
   const [gateState, setGateState] = useState<SplashGateState>("checking");
+
+  // The resume's reference label (ticket 5069124) -- NOT the uploaded
+  // file's own name (that's `fileName` above). `resumeName` is the live
+  // value of the editable input; `savedResumeName` is the last value this
+  // component knows the server actually has, i.e. what a blur handler
+  // diffs against to decide whether there's anything worth sending. Both
+  // start at the same default the server itself assigns on an upload with
+  // no explicit `name` field (which this page never sends) -- see
+  // DEFAULT_FIRST_RESUME_NAME's own comment.
+  const [resumeName, setResumeName] = useState(DEFAULT_FIRST_RESUME_NAME);
+  const [savedResumeName, setSavedResumeName] = useState(DEFAULT_FIRST_RESUME_NAME);
+  const [nameSaveState, setNameSaveState] = useState<NameSaveState>("idle");
+
+  // A monotonically increasing generation, bumped by EVERY new upload
+  // (handleFile) and every new name-save request (handleNameBlur) that
+  // actually fires. Ticket 5069124's review (Fix 2) found that
+  // handleNameBlur didn't guard against its own request resolving out of
+  // order: picking a different file while a rename PATCH was still in
+  // flight let that PATCH's stale response overwrite the NEW upload's
+  // name with the OLD one (and mark it "Saved.", though the database
+  // never held that value for the new row); two overlapping blurs could
+  // do the same to each other regardless of upload. handleNameBlur below
+  // captures the generation at the moment it starts and re-checks it
+  // against this ref right after awaiting -- if a NEWER request has
+  // started in the meantime (another blur's save, or a new upload),
+  // this one's result describes an edit that is no longer the one on
+  // screen, and is dropped rather than applied.
+  //
+  // handleFile only BUMPS this ref (invalidating any rename in flight
+  // from a previous upload); it does not itself capture-and-recheck
+  // around uploadResume. A second re-review (Fix 1) caught an earlier
+  // version of this comment claiming it did. That means handleFile's own
+  // result-handling is not generation-guarded: picking file A then file
+  // B before A's upload response arrives can still let A's stale
+  // success/failure overwrite what B's upload just set in
+  // `uploadState`/`fileName`. That race predates this ticket (it's
+  // identical on main; only the bump here is new) and is NOT fixed by
+  // this ref -- tracked separately, not by this ticket.
+  //
+  // A ref, not state: it must be readable synchronously from inside an
+  // in-flight async callback without triggering (or waiting on) a
+  // re-render.
+  const requestGenerationRef = useRef(0);
 
   // Runs once, on mount, before anything below is ever shown -- see
   // SplashGateState's comment and the module comment above for why this
@@ -269,12 +326,125 @@ export default function SplashPage() {
     }
 
     setUploadState("uploading");
+    // Bump the shared request generation FIRST, before touching anything
+    // else. This is what invalidates a rename PATCH that's still in
+    // flight from a PREVIOUS upload (ticket 5069124 review, Fix 2): once
+    // bumped, that in-flight request's generation no longer matches
+    // requestGenerationRef.current, so handleNameBlur below will drop its
+    // response instead of overwriting what THIS upload is about to set.
+    requestGenerationRef.current++;
+
+    // A fresh upload gets a fresh pending row and a fresh cookie (see
+    // PATCH /onboarding/resume/name's own doc comment on that), so any
+    // in-progress edit of a PREVIOUS upload's name -- e.g. the visitor
+    // picked a different file after already renaming the first one --
+    // must not carry over onto this one. Reset back to the server's own
+    // default before this upload's outcome is even known; the success
+    // branch below has nothing further to do here since this page never
+    // sends an explicit `name`, so the default IS what gets stored.
+    setResumeName(DEFAULT_FIRST_RESUME_NAME);
+    setSavedResumeName(DEFAULT_FIRST_RESUME_NAME);
+    setNameSaveState("idle");
 
     try {
       const result = await uploadResume(file);
       setUploadState(result.ok ? "success" : "error");
     } catch {
       setUploadState("error");
+    }
+  }
+
+  function handleNameChange(event: ChangeEvent<HTMLInputElement>) {
+    setResumeName(event.target.value);
+    // Typing again after a prior save (or a prior failed save) clears
+    // that stale status rather than leaving e.g. "Saved." visible next to
+    // text that no longer matches what was saved.
+    setNameSaveState("idle");
+  }
+
+  /**
+   * Saves an edit to the resume's reference label via
+   * PATCH /onboarding/resume/name (ticket 5069124) -- fired on blur, not
+   * on every keystroke, so a visitor typing a new name doesn't fire one
+   * request per character.
+   *
+   * Deliberately does nothing (no request, no error) when the field is
+   * unchanged from the last known-saved value, or when it's been blurred
+   * empty or whitespace-only: there's nothing to save in the first case,
+   * and the second would just be rejected by the server's
+   * validateResumeName anyway. Either way, an emptied field never gates
+   * "Sign in with Google" -- `canSignIn` below is derived purely from
+   * `uploadState`, not from anything here.
+   *
+   * GENERATION-GUARDED (ticket 5069124 review, Fix 2). This function
+   * bumps requestGenerationRef and captures the new value as `requestId`
+   * BEFORE awaiting the request, then checks the ref again right after.
+   * If it no longer matches, a NEWER request -- another blur's save, or
+   * a whole new upload (handleFile) -- has started since this one did,
+   * so this response describes a name (or a resume) that is no longer
+   * the one on screen. Applying it anyway was the exact bug the review
+   * found: the field would end up showing, and "Saved." would describe,
+   * a value the database never actually stored for the CURRENT resume.
+   * Dropping it is silent by design -- the newer request's own handling
+   * is what the user actually sees; this one has nothing left to say.
+   *
+   * On a genuine failure (network error, or a non-ok response) the field
+   * is reverted to `savedResumeName` -- the last value this component
+   * knows the server actually holds -- so the display matches the
+   * "stayed as it was" wording below instead of continuing to show the
+   * user's unsaved, rejected text (review Fix 5). Safe to read
+   * `savedResumeName` from this closure here: reaching this branch at
+   * all already proves no newer request has touched it since this one
+   * started (that's exactly what the generation check above just ruled
+   * out) -- that reasoning covers STALENESS, but not a second thing this
+   * revert can clobber (second review, Fix 4): the visitor may have
+   * already clicked back into the field and typed something new while
+   * the failed request was still in flight. This revert overwrites that
+   * in-progress text too (and moves the caret), even though it has
+   * nothing to do with the edit that just failed. The revert is still
+   * truthful about the ROW -- `savedResumeName` is what the database
+   * actually holds -- so this is a UX trade, not a correctness bug;
+   * tracked separately rather than fixed here (the minimal fix holds the
+   * live field value in a ref and only reverts if it still equals the
+   * value that was sent).
+   */
+  async function handleNameBlur() {
+    const trimmed = resumeName.trim();
+    if (trimmed === "" || trimmed === savedResumeName) {
+      return;
+    }
+
+    const requestId = ++requestGenerationRef.current;
+    setNameSaveState("saving");
+    try {
+      const result = await updateOnboardingResumeName(trimmed);
+      if (requestGenerationRef.current !== requestId) {
+        return;
+      }
+      if (result.ok) {
+        setSavedResumeName(result.data.name);
+        setResumeName(result.data.name);
+        setNameSaveState("saved");
+      } else {
+        setResumeName(savedResumeName);
+        setNameSaveState("error");
+      }
+    } catch {
+      if (requestGenerationRef.current !== requestId) {
+        return;
+      }
+      setResumeName(savedResumeName);
+      setNameSaveState("error");
+    }
+  }
+
+  // Enter saves immediately rather than waiting for a separate blur --
+  // blurring the input (which fires handleNameBlur above) is the natural
+  // effect of the focus move this causes, so this adds no second save
+  // path, just a faster way to trigger the existing one.
+  function handleNameKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.key === "Enter") {
+      event.currentTarget.blur();
     }
   }
 
@@ -420,24 +590,46 @@ export default function SplashPage() {
               </p>
 
               {/*
-                Epic 2876bb5 decision 2, REVISED 2026-12-09: no filename
-                inference, no pre-auth editing -- just a read-only label
-                naming what this upload is called. Rendered only in the
+                Epic 2876bb5 decision 2, SECOND revision (ticket 5069124):
+                the reference label IS editable here, pre-auth, without
+                re-uploading anything -- see PATCH /onboarding/resume/name
+                and this field's own handlers above. Rendered only in the
                 success state -- there is nothing to name before a file
                 has actually been stored, and this is exactly the "add
                 more resumes later" cue's own moment, not the pre-upload
                 card the rest of this component keeps as short as Nicole
-                asked for. Renaming (child E, PATCH /resumes/:id) happens
-                later, with a session, in the preferences flow -- not here.
+                asked for. This is NOT the general resume-rename UI --
+                that's still PATCH /resumes/:id, with a session, in the
+                preferences flow (child E); this is the one pre-auth field
+                for the resume a visitor just uploaded here.
               */}
               {uploadState === "success" && (
-                <p className="mt-3 text-xs text-muted-foreground">
-                  Saved as{" "}
-                  <span data-testid="resume-name-display" className="font-medium text-foreground">
-                    {DEFAULT_FIRST_RESUME_NAME}
-                  </span>
-                  .
-                </p>
+                <div className="mt-3">
+                  <label htmlFor="resume-name" className="text-xs text-muted-foreground">
+                    Saved as
+                  </label>
+                  <input
+                    id="resume-name"
+                    data-testid="resume-name-input"
+                    type="text"
+                    aria-label="Resume name"
+                    value={resumeName}
+                    onChange={handleNameChange}
+                    onBlur={handleNameBlur}
+                    onKeyDown={handleNameKeyDown}
+                    className="mt-1 block w-full rounded-md border border-border bg-background px-2 py-1 text-sm font-medium text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
+                  />
+                  <p
+                    data-testid="resume-name-save-status"
+                    className="mt-1 min-h-4 text-xs text-muted-foreground"
+                    aria-live="polite"
+                  >
+                    {nameSaveState === "saving" && "Saving..."}
+                    {nameSaveState === "saved" && "Saved."}
+                    {nameSaveState === "error" &&
+                      "Couldn't save that name — it'll stay as it was for now."}
+                  </p>
+                </div>
               )}
             </CardContent>
           </Card>

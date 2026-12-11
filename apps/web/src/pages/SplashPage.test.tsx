@@ -1,4 +1,4 @@
-import { createEvent, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, createEvent, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import SplashPage from "./SplashPage.tsx";
 
@@ -470,16 +470,43 @@ describe("SplashPage", () => {
         expect(screen.getByText(/add more resumes later/i)).toBeInTheDocument();
       });
     });
+  });
 
-    it("shows the upload as read-only, named 'Resume 1', with no input or save control to edit it", async () => {
-      // Epic 2876bb5 decision 2, REVISED 2026-12-09: no filename
-      // inference, no pre-auth editable name field -- a rejected earlier
-      // version of this ticket built one, and the fix cost re-uploading
-      // the whole file just to save an edit. The first pre-auth upload is
-      // always literally "Resume 1"; renaming happens later, with a
-      // session, in preferences (child E).
-      await renderSplash();
+  /**
+   * Epic 2876bb5 decision 2's SECOND revision (ticket 5069124). An earlier
+   * version of this suite asserted the opposite -- that the name was
+   * read-only, with no input anywhere -- which was correct for the design
+   * that shipped in between (7d905d5's rejected re-POST-on-save attempt
+   * led Nicole to cut pre-auth editing entirely). It's back because
+   * apps/api now exposes a pre-auth, cookie-authenticated,
+   * name-only PATCH /onboarding/resume/name -- see that route's doc
+   * comment in apps/api/src/resumes/routes.ts -- so an edit no longer
+   * costs a re-upload of the file. The upload-on-pick flow itself is
+   * UNCHANGED: these tests upload exactly the way the tests above do and
+   * then act on the field that appears afterward.
+   */
+  describe("editable resume name after a successful upload (ticket 5069124)", () => {
+    /**
+     * Routes fetch by URL, like the later "landing-page decision tree"
+     * describe block below -- needed here because, unlike most of this
+     * file, a single test now legitimately makes two DIFFERENT real
+     * requests (the upload, then the name save) that must get different
+     * canned responses.
+     */
+    function stubUploadAndNameSave(nameSaveBody: unknown = { name: "Frontend Resume" }) {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/onboarding/resume/name")) {
+            return Promise.resolve(jsonResponse(nameSaveBody));
+          }
+          return Promise.resolve(new Response(null, { status: 200 }));
+        }),
+      );
+    }
 
+    async function uploadAndGetNameInput() {
       const file = new File(["%PDF-1.4 fake resume"], "Frontend_Resume.pdf", {
         type: "application/pdf",
       });
@@ -490,16 +517,310 @@ describe("SplashPage", () => {
         expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it/i);
       });
 
-      expect(screen.getByTestId("resume-name-display")).toHaveTextContent("Resume 1");
-      expect(screen.queryByRole("textbox", { name: /resume name/i })).not.toBeInTheDocument();
-      expect(screen.queryByRole("button", { name: /save/i })).not.toBeInTheDocument();
+      return screen.getByRole("textbox", { name: /resume name/i }) as HTMLInputElement;
+    }
 
-      // Read-only display must never gate "Sign in with Google" either --
-      // that's governed purely by uploadState === "success" (ticket
-      // 95e99a7).
+    it("shows the assigned name in an editable field prefilled with 'Resume 1', not a read-only label", async () => {
+      stubUploadAndNameSave();
+      await renderSplash();
+
+      const nameInput = await uploadAndGetNameInput();
+
+      expect(nameInput).toBeInTheDocument();
+      expect(nameInput.value).toBe("Resume 1");
+      expect(screen.queryByTestId("resume-name-display")).not.toBeInTheDocument();
+    });
+
+    it("saves an edit through exactly one name-only PATCH request, carrying no file bytes -- the file is NOT re-sent", async () => {
+      stubUploadAndNameSave({ name: "Frontend Resume" });
+      await renderSplash();
+
+      const nameInput = await uploadAndGetNameInput();
+
+      fireEvent.change(nameInput, { target: { value: "Frontend Resume" } });
+      fireEvent.blur(nameInput);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-name-save-status").textContent).toMatch(/saved/i);
+      });
+
+      const calls = vi.mocked(fetch).mock.calls;
+      const urlOf = (call: (typeof calls)[number]) => {
+        const [input] = call;
+        return typeof input === "string" ? input : (input as URL).toString();
+      };
+
+      // The upload endpoint was hit exactly once -- the original pick,
+      // and NOT again to save this edit. This is precisely the defect
+      // (re-POSTing the whole file to save a name) that got 7d905d5's
+      // first attempt rejected, so it's asserted by absence here rather
+      // than merely asserting the new path's success.
+      const uploadCalls = calls.filter(
+        (call) => urlOf(call).includes("/onboarding/resume") && !urlOf(call).includes("/name"),
+      );
+      expect(uploadCalls).toHaveLength(1);
+
+      const nameCalls = calls.filter((call) => urlOf(call).includes("/onboarding/resume/name"));
+      expect(nameCalls).toHaveLength(1);
+
+      const [, nameInit] = nameCalls[0] as [RequestInfo | URL, RequestInit];
+      expect(nameInit.method).toBe("PATCH");
+      // Not FormData/multipart -- a bare JSON string body, carrying only
+      // the name.
+      expect(nameInit.body).not.toBeInstanceOf(FormData);
+      expect(typeof nameInit.body).toBe("string");
+      expect(JSON.parse(nameInit.body as string)).toEqual({ name: "Frontend Resume" });
+
+      expect(nameInput.value).toBe("Frontend Resume");
+    });
+
+    it("sends no save request when the field is blurred unchanged", async () => {
+      stubUploadAndNameSave();
+      await renderSplash();
+
+      const nameInput = await uploadAndGetNameInput();
+      fireEvent.blur(nameInput);
+      await Promise.resolve();
+
+      const nameCalls = vi
+        .mocked(fetch)
+        .mock.calls.filter(([input]) =>
+          (typeof input === "string" ? input : (input as URL).toString()).includes(
+            "/onboarding/resume/name",
+          ),
+        );
+      expect(nameCalls).toHaveLength(0);
+    });
+
+    it("sends no save request when the field is blurred empty, and does not gate sign-in", async () => {
+      stubUploadAndNameSave();
+      await renderSplash();
+
+      const nameInput = await uploadAndGetNameInput();
+      fireEvent.change(nameInput, { target: { value: "   " } });
+      fireEvent.blur(nameInput);
+      await Promise.resolve();
+
+      const nameCalls = vi
+        .mocked(fetch)
+        .mock.calls.filter(([input]) =>
+          (typeof input === "string" ? input : (input as URL).toString()).includes(
+            "/onboarding/resume/name",
+          ),
+        );
+      expect(nameCalls).toHaveLength(0);
+
       const cta = screen.getByTestId("google-sign-in-cta");
       expect(cta.tagName).toBe("A");
       expect(cta).toHaveAttribute("href", "/api/auth/google");
+    });
+
+    it("keeps Sign in with Google reachable whether the name field is left untouched or emptied (epic 2876bb5 decision 2's non-blocking rule)", async () => {
+      stubUploadAndNameSave();
+      await renderSplash();
+
+      const nameInput = await uploadAndGetNameInput();
+
+      // Untouched.
+      let cta = screen.getByTestId("google-sign-in-cta");
+      expect(cta.tagName).toBe("A");
+      expect(cta).toHaveAttribute("href", "/api/auth/google");
+
+      // Emptied -- still must not disable or remove the real link. Sign-in
+      // is gated purely on uploadState === "success" (ticket 95e99a7),
+      // never on this field.
+      fireEvent.change(nameInput, { target: { value: "" } });
+      cta = screen.getByTestId("google-sign-in-cta");
+      expect(cta.tagName).toBe("A");
+      expect(cta).toHaveAttribute("href", "/api/auth/google");
+    });
+
+    /**
+     * The two races ticket 5069124's review found (Fix 2): neither
+     * handleFile nor handleNameBlur guarded against ITS OWN request
+     * resolving out of order. Both are fixed with the same mechanism (a
+     * shared request-generation ref), so both get a dedicated test here
+     * rather than trusting one to imply the other.
+     */
+    it("drops a rename response that arrives after a NEWER upload has already started -- the realistic race", async () => {
+      let resolveNameSave: (value: Response) => void = () => {};
+      const namePromise = new Promise<Response>((resolve) => {
+        resolveNameSave = resolve;
+      });
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/onboarding/resume/name")) {
+            return namePromise;
+          }
+          return Promise.resolve(new Response(null, { status: 200 }));
+        }),
+      );
+
+      await renderSplash();
+
+      const input = screen.getByTestId("resume-upload-input") as HTMLInputElement;
+      const fileA = new File(["%PDF-1.4 fake resume"], "a.pdf", { type: "application/pdf" });
+      fireEvent.change(input, { target: { files: [fileA] } });
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it/i);
+      });
+
+      let nameInput = screen.getByRole("textbox", { name: /resume name/i }) as HTMLInputElement;
+      fireEvent.change(nameInput, { target: { value: "A's name" } });
+      fireEvent.blur(nameInput);
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-name-save-status").textContent).toMatch(/saving/i);
+      });
+
+      // Pick a DIFFERENT file before A's rename resolves -- a fresh
+      // upload, a fresh pending row, a fresh cookie, and (per
+      // handleFile's own comment) a bump of the shared request
+      // generation that invalidates A's still-in-flight rename.
+      const fileB = new File(["%PDF-1.4 fake resume"], "b.pdf", { type: "application/pdf" });
+      fireEvent.change(input, { target: { files: [fileB] } });
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it/i);
+      });
+
+      nameInput = screen.getByRole("textbox", { name: /resume name/i }) as HTMLInputElement;
+      expect(nameInput.value).toBe("Resume 1");
+
+      // NOW let A's stale rename response land, well after B is on
+      // screen.
+      await act(async () => {
+        resolveNameSave(
+          new Response(JSON.stringify({ name: "A's name" }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+        await namePromise;
+      });
+
+      // Must still read "Resume 1" -- B's resume, the one actually on
+      // screen and actually in the database -- not A's stale name, and
+      // must not claim anything was saved for it.
+      expect(nameInput.value).toBe("Resume 1");
+      expect(screen.getByTestId("resume-name-save-status").textContent ?? "").not.toMatch(/saved/i);
+    });
+
+    it("keeps the newer edit's result even when an OLDER save's response arrives after it -- two overlapping blurs", async () => {
+      const resolvers: Array<(value: Response) => void> = [];
+      const responses: Promise<Response>[] = [];
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/onboarding/resume/name")) {
+            const response = new Promise<Response>((resolve) => {
+              resolvers.push(resolve);
+            });
+            responses.push(response);
+            return response;
+          }
+          return Promise.resolve(new Response(null, { status: 200 }));
+        }),
+      );
+
+      await renderSplash();
+      const nameInput = await uploadAndGetNameInput();
+
+      // First edit + blur -- save request #1 fires and is held open.
+      fireEvent.change(nameInput, { target: { value: "First" } });
+      fireEvent.blur(nameInput);
+      await waitFor(() => {
+        expect(resolvers).toHaveLength(1);
+      });
+
+      // Second edit + blur, BEFORE the first request resolves -- save
+      // request #2 fires and is also held open.
+      fireEvent.change(nameInput, { target: { value: "Second" } });
+      fireEvent.blur(nameInput);
+      await waitFor(() => {
+        expect(resolvers).toHaveLength(2);
+      });
+
+      // Resolve them OUT OF ORDER: the NEWER request (#2) first, then the
+      // STALE one (#1) -- the exact shape the review's "other" scenario
+      // named: the server stores by arrival order, but the client's two
+      // responses can still land in either order.
+      await act(async () => {
+        resolvers[1](jsonResponse({ name: "Second" }));
+        await responses[1];
+      });
+      await act(async () => {
+        resolvers[0](jsonResponse({ name: "First" }));
+        await responses[0];
+      });
+
+      // Must read "Second", confirmed saved -- the stale response for
+      // request #1 ("First") must have been dropped, not applied on top.
+      expect(nameInput.value).toBe("Second");
+      expect(screen.getByTestId("resume-name-save-status").textContent).toMatch(/saved/i);
+    });
+
+    it("reverts the field to the last known-saved name on a failed save, matching the status text (review Fix 5)", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/onboarding/resume/name")) {
+            return Promise.resolve(
+              jsonResponse({ error: "invalid_name", message: "name must not be empty." }, 400),
+            );
+          }
+          return Promise.resolve(new Response(null, { status: 200 }));
+        }),
+      );
+
+      await renderSplash();
+      const nameInput = await uploadAndGetNameInput();
+
+      fireEvent.change(nameInput, { target: { value: "Will fail" } });
+      fireEvent.blur(nameInput);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-name-save-status").textContent).toMatch(/couldn't save/i);
+      });
+
+      // The field itself must match what the status text claims -- it
+      // stayed as it was (the last value the server actually confirmed),
+      // not the rejected text the visitor typed.
+      expect(nameInput.value).toBe("Resume 1");
+    });
+
+    it("reverts the field the same way on a real network error, not just a non-ok response (review Fix 3)", async () => {
+      // The previous test only exercised handleNameBlur's non-ok/400
+      // branch. The catch branch has its own `setResumeName(savedResumeName)`
+      // call, and nothing proved it was reachable or correct -- a mutation
+      // deleting just that line survived the suite until this test (review
+      // Fix 3).
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/onboarding/resume/name")) {
+            return Promise.reject(new TypeError("Failed to fetch"));
+          }
+          return Promise.resolve(new Response(null, { status: 200 }));
+        }),
+      );
+
+      await renderSplash();
+      const nameInput = await uploadAndGetNameInput();
+
+      fireEvent.change(nameInput, { target: { value: "Will error out" } });
+      fireEvent.blur(nameInput);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-name-save-status").textContent).toMatch(/couldn't save/i);
+      });
+
+      expect(nameInput.value).toBe("Resume 1");
     });
   });
 

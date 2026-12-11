@@ -13,6 +13,7 @@ import {
   listApplications,
   savePreferences,
   saveVoluntaryDisclosures,
+  updateOnboardingResumeName,
 } from "./api.ts";
 
 describe("googleSignInUrl", () => {
@@ -70,6 +71,117 @@ describe("disconnectGmail", () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
 
     await expect(disconnectGmail()).resolves.toEqual({ ok: false, status: 0 });
+  });
+});
+
+/**
+ * updateOnboardingResumeName -- the client for PATCH /onboarding/resume/name
+ * (ticket 5069124). Review Fix 4: this function was shipped with zero
+ * direct tests, which left `keepalive: true` -- called "load-bearing" by
+ * this function's own doc comment, against the exact "edit silently
+ * discarded by a navigation" failure 7d905d5's review found -- provably
+ * untested (removing it was a surviving mutation). Pinned explicitly
+ * below, alongside the network-error and unparseable-response paths every
+ * other fetch wrapper in this file already covers.
+ */
+describe("updateOnboardingResumeName", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("PATCHes a JSON body carrying only the name, with keepalive set so the request survives a navigation right after", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ name: "Frontend Resume" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      ),
+    );
+
+    const result = await updateOnboardingResumeName("Frontend Resume");
+
+    expect(result).toEqual({ ok: true, data: { name: "Frontend Resume" } });
+    const [url, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/onboarding/resume/name");
+    expect(init.method).toBe("PATCH");
+    expect(JSON.parse(init.body as string)).toEqual({ name: "Frontend Resume" });
+    expect(init.body).not.toBeInstanceOf(FormData);
+    // Load-bearing (see this function's own doc comment): without this,
+    // a request fired from a field's onBlur right before a top-level
+    // navigation (clicking "Sign in with Google") can be aborted by the
+    // browser before it's ever sent -- exactly the silent-discard defect
+    // 7d905d5's review found. A mutation that drops this line must fail
+    // this test.
+    expect(init.keepalive).toBe(true);
+  });
+
+  it("surfaces a 400's message instead of swallowing it", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({ error: "invalid_name", message: "name must not be empty." }),
+          {
+            status: 400,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      ),
+    );
+
+    const result = await updateOnboardingResumeName("   ");
+
+    expect(result).toEqual({
+      ok: false,
+      status: 400,
+      message: "name must not be empty.",
+    });
+  });
+
+  it("returns a 404 failure (no pending resume for this cookie) without a message, same as any other non-400 rejection", async () => {
+    // The body DOES carry a `message` field here -- deliberately, so this
+    // test actually exercises readBadRequestMessage's `status !== 400`
+    // guard. An earlier version of this test used a 404 body with no
+    // `message` at all, which made `message: undefined` hold whether or
+    // not that guard existed (review Fix 2: a reviewer deleted the guard
+    // and this test still passed). With a real message present on a
+    // non-400 status, only the guard itself can be why this still comes
+    // back undefined.
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValue(
+          new Response(
+            JSON.stringify({ error: "resume_not_found", message: "No pending resume upload." }),
+            { status: 404 },
+          ),
+        ),
+    );
+
+    const result = await updateOnboardingResumeName("New Name");
+
+    expect(result).toEqual({ ok: false, status: 404, message: undefined });
+  });
+
+  it("returns a failure result, not a throw, when fetch itself rejects (a real network error)", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+
+    await expect(updateOnboardingResumeName("New Name")).resolves.toEqual({
+      ok: false,
+      status: 0,
+    });
+  });
+
+  it("returns a failure result, not a throw, when a 200 response body isn't valid JSON", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("not json", { status: 200 })));
+
+    await expect(updateOnboardingResumeName("New Name")).resolves.toEqual({
+      ok: false,
+      status: 0,
+    });
   });
 });
 

@@ -10,6 +10,7 @@ import {
   findSelectedResumeFilesForUser,
   linkPendingResumeToUser,
   linkResumeToUser,
+  renamePendingResumeByCorrelationTokenHash,
   saveResumeAnalysis,
   setSelectedResumesForScoring,
 } from "../src/db/queries.js";
@@ -278,6 +279,293 @@ describe("POST /onboarding/resume", () => {
       "SELECT file_name FROM resumes ORDER BY created_at",
     );
     expect(rows.rows.map((row) => row.file_name)).toEqual(["v1.pdf", "v2.pdf"]);
+  });
+});
+
+/**
+ * PATCH /onboarding/resume/name (ticket 5069124, epic 2876bb5 decision 2's
+ * second revision) -- a pre-auth, cookie-authenticated, name-only rename
+ * for the pending row POST /onboarding/resume above just created. See that
+ * route's doc comment in src/resumes/routes.ts for the full design and the
+ * explicit security reasoning; these tests pin the behavior that comment
+ * promises, including the cases it names: no cookie, a mismatched cookie,
+ * and a cookie whose row is already linked to a real signed-in user must
+ * all fail identically, without revealing which case it was, and without
+ * ever touching anyone else's row.
+ */
+describe("PATCH /onboarding/resume/name", () => {
+  function renameRequest(app: ReturnType<typeof buildApp>, body: unknown, cookie?: string) {
+    return app.inject({
+      method: "PATCH",
+      url: "/onboarding/resume/name",
+      headers: {
+        "content-type": "application/json",
+        ...(cookie !== undefined ? { cookie: `${RESUME_TOKEN_COOKIE_NAME}=${cookie}` } : {}),
+      },
+      payload: JSON.stringify(body),
+    });
+  }
+
+  it("saves a name-only edit, returning the updated name and changing only the name column", async () => {
+    const app = buildApp({ logger: false });
+    const upload = await uploadResume(app, { fileName: "resume.pdf" });
+    const token = cookieValue(upload.headers, RESUME_TOKEN_COOKIE_NAME) as string;
+
+    const response = await renameRequest(app, { name: "My Frontend Resume" }, token);
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ name: "My Frontend Resume" });
+
+    const row = await pool.query<{ name: string; file_name: string; user_id: string | null }>(
+      "SELECT name, file_name, user_id FROM resumes",
+    );
+    expect(row.rows).toHaveLength(1);
+    expect(row.rows[0].name).toBe("My Frontend Resume");
+    // Only the name changed -- the file itself is completely untouched by
+    // this request (it carries no file bytes at all).
+    expect(row.rows[0].file_name).toBe("resume.pdf");
+    expect(row.rows[0].user_id).toBeNull();
+  });
+
+  it("issues no Set-Cookie on a successful edit -- the correlation cookie must not rotate", async () => {
+    const app = buildApp({ logger: false });
+    const upload = await uploadResume(app, { fileName: "resume.pdf" });
+    const token = cookieValue(upload.headers, RESUME_TOKEN_COOKIE_NAME) as string;
+
+    const response = await renameRequest(app, { name: "Renamed" }, token);
+
+    expect(response.statusCode).toBe(200);
+    expect(setCookieHeader(response.headers)).toBeUndefined();
+  });
+
+  it("does not change the resumes row count -- no new row, no orphan, for an edit", async () => {
+    const app = buildApp({ logger: false });
+    const upload = await uploadResume(app, { fileName: "resume.pdf" });
+    const token = cookieValue(upload.headers, RESUME_TOKEN_COOKIE_NAME) as string;
+
+    await renameRequest(app, { name: "Renamed" }, token);
+
+    const rows = await pool.query("SELECT id FROM resumes");
+    expect(rows.rows).toHaveLength(1);
+  });
+
+  it("rejects a request with no correlation cookie at all, with the same response a mismatched cookie gets", async () => {
+    const app = buildApp({ logger: false });
+    await uploadResume(app, { fileName: "resume.pdf" });
+
+    const response = await renameRequest(app, { name: "Renamed" });
+
+    expect(response.statusCode).toBe(404);
+    expect(response.json()).toEqual({
+      error: "resume_not_found",
+      message: "No pending resume upload was found for this browser.",
+    });
+
+    const row = await pool.query<{ name: string }>("SELECT name FROM resumes");
+    expect(row.rows[0].name).toBe("Resume 1");
+  });
+
+  it("rejects a cookie that matches no row at all, identically to a missing cookie, and changes nothing", async () => {
+    const app = buildApp({ logger: false });
+    await uploadResume(app, { fileName: "resume.pdf" });
+
+    const response = await renameRequest(app, { name: "Renamed" }, "totally-made-up-token-value");
+
+    expect(response.statusCode).toBe(404);
+    expect(response.json()).toEqual({
+      error: "resume_not_found",
+      message: "No pending resume upload was found for this browser.",
+    });
+
+    const row = await pool.query<{ name: string }>("SELECT name FROM resumes");
+    expect(row.rows[0].name).toBe("Resume 1");
+  });
+
+  it("cannot rename a row that is already linked to a signed-in user -- the user_id IS NULL guard, exercised against a REAL linked row", async () => {
+    const app = buildApp({ logger: false });
+    const upload = await uploadResume(app, { fileName: "resume.pdf" });
+    const token = cookieValue(upload.headers, RESUME_TOKEN_COOKIE_NAME) as string;
+
+    const user = await createUser("already-linked@example.com");
+    const linked = await linkPendingResumeToUser(hashToken(token), user.id);
+    expect(linked).not.toBeNull();
+
+    const response = await renameRequest(app, { name: "Should not apply" }, token);
+
+    // Same 404 as "no such row" -- this route must not distinguish
+    // "exists but already linked" from "doesn't exist" in its response.
+    expect(response.statusCode).toBe(404);
+    expect(response.json()).toEqual({
+      error: "resume_not_found",
+      message: "No pending resume upload was found for this browser.",
+    });
+
+    const row = await pool.query<{ name: string; user_id: string | null }>(
+      "SELECT name, user_id FROM resumes WHERE id = $1",
+      [linked],
+    );
+    expect(row.rows[0].name).toBe("Resume 1");
+    expect(row.rows[0].user_id).toBe(user.id);
+  });
+
+  it("cannot rename a different pending upload's row -- cross-browser safety with a REAL second pending upload", async () => {
+    // Tickets 3d76870 and 8749d39 are prior art for exactly this class of
+    // bug on exactly this cookie: a token that is valid for ONE pending
+    // row must never reach a DIFFERENT one.
+    const app = buildApp({ logger: false });
+
+    const uploadA = await uploadResume(app, { fileName: "a.pdf" });
+    const uploadB = await uploadResume(app, { fileName: "b.pdf" });
+    const tokenA = cookieValue(uploadA.headers, RESUME_TOKEN_COOKIE_NAME) as string;
+    const tokenB = cookieValue(uploadB.headers, RESUME_TOKEN_COOKIE_NAME) as string;
+    expect(tokenA).not.toBe(tokenB);
+
+    const response = await renameRequest(app, { name: "Renamed via A's cookie" }, tokenA);
+    expect(response.statusCode).toBe(200);
+
+    const rows = await pool.query<{ file_name: string; name: string }>(
+      "SELECT file_name, name FROM resumes ORDER BY created_at",
+    );
+    // A's row (and only A's) picked up the edit; B's is untouched.
+    expect(rows.rows.find((r) => r.file_name === "a.pdf")?.name).toBe("Renamed via A's cookie");
+    expect(rows.rows.find((r) => r.file_name === "b.pdf")?.name).toBe("Resume 1");
+
+    // And B's own cookie cannot be used to read/affect A's row either --
+    // sending it renames only B's.
+    const responseB = await renameRequest(app, { name: "Renamed via B's cookie" }, tokenB);
+    expect(responseB.statusCode).toBe(200);
+    const rowsAfterB = await pool.query<{ file_name: string; name: string }>(
+      "SELECT file_name, name FROM resumes ORDER BY created_at",
+    );
+    expect(rowsAfterB.rows.find((r) => r.file_name === "a.pdf")?.name).toBe(
+      "Renamed via A's cookie",
+    );
+    expect(rowsAfterB.rows.find((r) => r.file_name === "b.pdf")?.name).toBe(
+      "Renamed via B's cookie",
+    );
+  });
+
+  it("validates the name through the same validateResumeName rules as every other naming route, rejecting whitespace-only input before writing anything", async () => {
+    const app = buildApp({ logger: false });
+    const upload = await uploadResume(app, { fileName: "resume.pdf" });
+    const token = cookieValue(upload.headers, RESUME_TOKEN_COOKIE_NAME) as string;
+
+    const response = await renameRequest(app, { name: "   " }, token);
+
+    expect(response.statusCode).toBe(400);
+    expect((response.json() as { error: string }).error).toBe("invalid_name");
+
+    const row = await pool.query<{ name: string }>("SELECT name FROM resumes");
+    expect(row.rows[0].name).toBe("Resume 1");
+  });
+
+  it("rejects a name over MAX_RESUME_NAME_LENGTH, same as every other naming route", async () => {
+    const app = buildApp({ logger: false });
+    const upload = await uploadResume(app, { fileName: "resume.pdf" });
+    const token = cookieValue(upload.headers, RESUME_TOKEN_COOKIE_NAME) as string;
+
+    const response = await renameRequest(app, { name: "a".repeat(201) }, token);
+
+    expect(response.statusCode).toBe(400);
+    expect((response.json() as { error: string }).error).toBe("invalid_name");
+  });
+
+  it("rejects a non-object body the same way every other JSON route in this module does", async () => {
+    const app = buildApp({ logger: false });
+    const upload = await uploadResume(app, { fileName: "resume.pdf" });
+    const token = cookieValue(upload.headers, RESUME_TOKEN_COOKIE_NAME) as string;
+
+    const response = await renameRequest(app, "just a string", token);
+
+    expect(response.statusCode).toBe(400);
+    expect((response.json() as { error: string }).error).toBe("invalid_body");
+  });
+
+  it("links with the EDITED name intact when sign-in completes after the edit", async () => {
+    // linkPendingResumeToUser directly, same as this file's other linking
+    // tests above -- it's the exact mechanism the real OAuth callback
+    // uses (src/auth/routes.ts), without standing up a full Google OAuth
+    // round trip.
+    const app = buildApp({ logger: false });
+    const upload = await uploadResume(app, { fileName: "resume.pdf" });
+    const token = cookieValue(upload.headers, RESUME_TOKEN_COOKIE_NAME) as string;
+
+    const renameResponse = await renameRequest(app, { name: "Edited Before Sign-In" }, token);
+    expect(renameResponse.statusCode).toBe(200);
+
+    const user = await createUser("edit-then-link@example.com");
+    const linkedId = await linkPendingResumeToUser(hashToken(token), user.id);
+    expect(linkedId).not.toBeNull();
+
+    const row = await pool.query<{ name: string; user_id: string }>(
+      "SELECT name, user_id FROM resumes WHERE id = $1",
+      [linkedId],
+    );
+    expect(row.rows[0].name).toBe("Edited Before Sign-In");
+    expect(row.rows[0].user_id).toBe(user.id);
+  });
+});
+
+/**
+ * renamePendingResumeByCorrelationTokenHash (ticket 5069124) at the query
+ * layer directly -- the HTTP-level describe block above already covers
+ * the route's behavior end to end; these pin the function's own contract,
+ * same posture as findPendingResumeByCorrelationTokenHash's own dedicated
+ * describe block below.
+ */
+describe("renamePendingResumeByCorrelationTokenHash", () => {
+  it("returns null, and changes nothing, for a hash that matches no row", async () => {
+    expect(await renamePendingResumeByCorrelationTokenHash("no-such-hash", "New Name")).toBeNull();
+  });
+
+  it("returns null, and changes nothing, once the row has been linked to a user -- reuses the exact predicate findPendingResumeByCorrelationTokenHash does", async () => {
+    const hash = "rename-query-linked-hash";
+    await createAnonymousResumeUpload({
+      correlationTokenHash: hash,
+      fileName: "resume.pdf",
+      contentType: "application/pdf",
+      fileBytes: Buffer.from("test"),
+    });
+    const user = await createUser("rename-query-linked@example.com");
+    await linkResumeToUser(hash, user.id);
+
+    expect(await renamePendingResumeByCorrelationTokenHash(hash, "New Name")).toBeNull();
+
+    const row = await pool.query<{ name: string }>(
+      "SELECT name FROM resumes WHERE correlation_token_hash = $1",
+      [hash],
+    );
+    expect(row.rows[0].name).not.toBe("New Name");
+  });
+
+  it("updates only the name column on a still-pending row", async () => {
+    const hash = "rename-query-pending-hash";
+    await createAnonymousResumeUpload({
+      correlationTokenHash: hash,
+      fileName: "resume.pdf",
+      contentType: "application/pdf",
+      fileBytes: Buffer.from("test"),
+    });
+
+    const updated = await renamePendingResumeByCorrelationTokenHash(hash, "New Name");
+
+    expect(updated).not.toBeNull();
+    expect(updated?.name).toBe("New Name");
+    expect(updated?.fileName).toBe("resume.pdf");
+  });
+
+  it("throws rather than silently writing a blank name", async () => {
+    const hash = "rename-query-blank-guard-hash";
+    await createAnonymousResumeUpload({
+      correlationTokenHash: hash,
+      fileName: "resume.pdf",
+      contentType: "application/pdf",
+      fileBytes: Buffer.from("test"),
+    });
+
+    await expect(renamePendingResumeByCorrelationTokenHash(hash, "   ")).rejects.toThrow(
+      "name must not be empty",
+    );
   });
 });
 

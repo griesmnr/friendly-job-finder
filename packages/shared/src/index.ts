@@ -736,6 +736,20 @@ export interface OnboardingResumeResponse {
 }
 
 /**
+ * The 200 body of PATCH /onboarding/resume/name (ticket 5069124, epic
+ * 2876bb5 decision 2's second revision). Pre-auth, authenticated purely by
+ * the `fjf_resume_token` cookie POST /onboarding/resume set -- see that
+ * route and apps/api/src/resumes/routes.ts's doc comment on this one for
+ * the mechanism. Deliberately narrower than ResumeSummaryResponse: the
+ * caller already holds, in its own cookie, the only credential this row
+ * has ever needed, and already knows the file it just uploaded, so there
+ * is nothing to echo back here beyond the name that was actually saved.
+ */
+export interface OnboardingResumeNameResponse {
+  name: string;
+}
+
+/**
  * Epic 2876bb5 decision 1: storage is unlimited, but at most this many of
  * a user's resumes may be SELECTED for scoring at once -- a real cost
  * control (scoring is one Anthropic call per job x resume), not a UI
