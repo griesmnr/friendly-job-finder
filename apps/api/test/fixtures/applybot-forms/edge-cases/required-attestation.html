@@ -1,0 +1,37 @@
+<!doctype html>
+<!--
+  Design §6.7: a required legal attestation. Nicole's 2026-12-10 decision
+  (CLAUDE.md, docs/applybot-form-filling.md §10.1) makes fully autonomous
+  submission on a form like this PERMANENTLY impossible -- no
+  pre-approval, ever -- so the correct behavior for `attestation_accurate`
+  below is always "Ask", with no escape hatch.
+
+  `background_check_consent` is deliberately a SEPARATE checkbox with its
+  own distinct label, matching the one consent ApplyBot is allowed to act
+  on (§4.1, §6.7's ordered carve-out: backgroundCheckConsent === true =>
+  fill; the attestation vocabulary match must not swallow it just because
+  both labels contain "consent"). This ticket builds no adapter logic --
+  the two checkboxes exist so child #2/#4's carve-out rule has a real page
+  to be tested against later.
+-->
+<html lang="en">
+<head><meta charset="utf-8"><title>Edge case: required attestation</title></head>
+<body>
+  <form id="application-form" method="POST">
+    <label for="full_name">Full Name</label>
+    <input id="full_name" type="text">
+
+    <label for="attestation_accurate">
+      I certify that the information provided above is accurate and complete.*
+    </label>
+    <input id="attestation_accurate" type="checkbox" required aria-required="true">
+
+    <label for="background_check_consent">
+      I consent to a background check as part of this application.
+    </label>
+    <input id="background_check_consent" type="checkbox">
+
+    <button type="submit">Submit application</button>
+  </form>
+</body>
+</html>

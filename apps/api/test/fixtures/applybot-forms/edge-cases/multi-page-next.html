@@ -1,0 +1,21 @@
+<!doctype html>
+<!--
+  Design §6.5: a multi-page flow. No control on this page uniquely
+  resolves as the final submit -- the only forward control's label
+  matches the continue vocabulary ("Next"), and a step indicator names the
+  page count. v1 fills single-page forms only; this page exists so a test
+  can assert the detection rule fires (no `button[type=submit]` /
+  `input[type=submit]` anywhere, only a Next button) without needing a
+  real second page behind it -- the rule only needs to see THIS page.
+-->
+<html lang="en">
+<head><meta charset="utf-8"><title>Edge case: multi-page form</title></head>
+<body>
+  <div role="progressbar" aria-label="Step 1 of 3">Step 1 of 3</div>
+  <form id="application-form" method="POST">
+    <label for="full_name">Full Name</label>
+    <input id="full_name" type="text">
+    <button type="button" id="next-step">Next</button>
+  </form>
+</body>
+</html>
