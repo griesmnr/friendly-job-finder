@@ -1705,25 +1705,32 @@ describe("PreferencesPage", () => {
       expect(screen.queryByTestId("preferences-error")).not.toBeInTheDocument();
     });
 
-    it("renders the job titles field at the bottom of the form, after every other field and just before Save", async () => {
+    it("renders the resume section immediately above job titles, after every other field and just before Save (ticket adafdf7)", async () => {
       stubApi();
       await renderReady();
 
+      const resumeCard = screen.getByTestId("resume-selection-card");
       const titleCard = screen.getByTestId("title-card");
       const follows = (earlier: HTMLElement, later: HTMLElement) =>
         Boolean(earlier.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING);
 
-      expect(follows(screen.getByTestId("city-chip-input"), titleCard)).toBe(true);
-      expect(follows(screen.getByTestId("remote-ok-checkbox"), titleCard)).toBe(true);
-      expect(follows(screen.getByTestId("data-source-checkbox-usajobs"), titleCard)).toBe(true);
+      expect(follows(screen.getByTestId("city-chip-input"), resumeCard)).toBe(true);
+      expect(follows(screen.getByTestId("remote-ok-checkbox"), resumeCard)).toBe(true);
+      expect(follows(screen.getByTestId("data-source-checkbox-usajobs"), resumeCard)).toBe(true);
+      expect(follows(resumeCard, titleCard)).toBe(true);
       expect(follows(titleCard, screen.getByTestId("save-preferences-button"))).toBe(true);
-      // Ticket 7dff538: the resume-selection card is the one thing between
-      // the title card and the save row now (it's a separate resource
-      // from SearchPreferencesResponse -- see ResumeLoadState's own doc
-      // comment in PreferencesPage.tsx for why it isn't folded into the
-      // same Save button) -- nothing else is unaccounted for.
-      expect(titleCard.nextElementSibling).toBe(screen.getByTestId("resume-selection-card"));
-      expect(screen.getByTestId("resume-selection-card").nextElementSibling).toContainElement(
+      // Ticket adafdf7 (item 1 of design df070c1): resume now renders
+      // immediately above job titles, with nothing else between them, so
+      // the titles the resume generates read directly below it. Job
+      // titles is still the last field before the save row -- see the
+      // "deliberately the LAST field" comment above the title Card in
+      // PreferencesPage.tsx. After this reorder it is last both on
+      // screen and among savePreferences's own fields, so that comment
+      // still holds as written (on main, the Resume card rendered below
+      // it, so the comment was arguably less true before this change
+      // than after).
+      expect(resumeCard.nextElementSibling).toBe(titleCard);
+      expect(titleCard.nextElementSibling).toContainElement(
         screen.getByTestId("save-preferences-button"),
       );
     });
@@ -2296,6 +2303,98 @@ describe("PreferencesPage", () => {
       });
 
       expect(screen.getByTestId("resume-rename-save-r1")).toBeDisabled();
+    });
+
+    // Ticket adafdf7: the resume section (this describe block) now
+    // renders immediately above the title card, above the main form's
+    // own fields too. A pure JSX reorder can still silently drop a field
+    // from the main PUT -- see this ticket's own "THE TEST THAT MATTERS"
+    // -- so this loads a fully-populated preferences object, edits EVERY
+    // field the main Save button sends, interacts with every resume
+    // control that moved (a selection toggle and a full add-a-resume
+    // submission), and only then asserts the main PUT body is exactly
+    // the edited object, with every field present and the two save paths
+    // (main form vs. resume endpoints) still independent.
+    it("saves every main-form field, byte-identical, after interacting with every resume control (ticket adafdf7)", async () => {
+      const STARTING_PREFERENCES: SearchPreferencesResponse = {
+        titleInclude: ["Staff Engineer"],
+        nearLocations: ["Portland, OR"],
+        remoteOk: true,
+        expandNearbyCities: false,
+        nearbyCityWarnings: [],
+        dataSources: ["usajobs", "greenhouse"],
+        minAnnualSalaryUsd: 100_000,
+        configured: true,
+      };
+      const api = stubResumeApi({
+        preferences: STARTING_PREFERENCES,
+        initialResumes: [
+          makeResume({ id: "r1", name: "Resume 1", selectedForScoring: false }),
+          makeResume({ id: "r2", name: "Resume 2", selectedForScoring: true }),
+        ],
+      });
+      await renderResumesReady();
+
+      // Exercise every resume control that moved, before touching the
+      // main form at all.
+      fireEvent.click(screen.getByTestId("resume-checkbox-r1"));
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-checkbox-r1")).toBeChecked();
+      });
+
+      const file = new File(["%PDF-1.4"], "resume.pdf", { type: "application/pdf" });
+      fireEvent.change(screen.getByTestId("add-resume-file-input"), {
+        target: { files: [file] },
+      });
+      fireEvent.click(screen.getByTestId("add-resume-submit"));
+      await waitFor(() => {
+        expect(screen.getAllByTestId(/^resume-row-/)).toHaveLength(3);
+      });
+
+      // Now edit every field the main Save button sends.
+      const titleInput = screen.getByTestId("title-chip-input");
+      fireEvent.change(titleInput, { target: { value: "Backend Engineer" } });
+      fireEvent.keyDown(titleInput, { key: "Enter" });
+
+      const cityInput = screen.getByTestId("city-chip-input");
+      fireEvent.change(cityInput, { target: { value: "Austin, TX" } });
+      fireEvent.keyDown(cityInput, { key: "Enter" });
+
+      fireEvent.click(screen.getByTestId("remote-ok-checkbox")); // true -> false
+      fireEvent.click(screen.getByTestId("expand-nearby-cities-checkbox")); // false -> true
+      fireEvent.click(screen.getByTestId("data-source-checkbox-greenhouse")); // drop greenhouse
+      fireEvent.click(screen.getByTestId("data-source-checkbox-ashby")); // add ashby
+      fireEvent.change(screen.getByTestId("min-annual-salary-input"), {
+        target: { value: "$150,000" },
+      });
+      expect(screen.queryByTestId("min-annual-salary-error")).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByTestId("save-preferences-button"));
+
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/dashboard");
+      });
+
+      const putCalls = api.fetchMock.mock.calls.filter(
+        ([url, init]) =>
+          url === "/api/preferences" &&
+          ((init as RequestInit | undefined)?.method ?? "GET") === "PUT",
+      );
+      expect(putCalls).toHaveLength(1);
+      const [, init] = putCalls[0] as [string, RequestInit];
+      expect(JSON.parse(init.body as string)).toEqual({
+        titleInclude: ["Staff Engineer", "Backend Engineer"],
+        nearLocations: ["Portland, OR", "Austin, TX"],
+        remoteOk: false,
+        expandNearbyCities: true,
+        dataSources: ["usajobs", "ashby"],
+        minAnnualSalaryUsd: 150_000,
+      });
+      // The resume interactions went through their own endpoints, not
+      // the main preferences PUT -- the two save paths stayed
+      // independent across the reorder (see ResumeLoadState's doc
+      // comment in PreferencesPage.tsx for why they must).
+      expect(api.getSelectedForScoringCalls()).toHaveLength(1);
     });
   });
 });
