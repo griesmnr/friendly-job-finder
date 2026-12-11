@@ -67,6 +67,7 @@ const TABLES = [
   "application_resume_scores",
   "resumes",
   "search_preferences",
+  "seen_job_titles",
   "search_runs",
   "application_preferences",
   "voluntary_disclosures",
@@ -190,6 +191,12 @@ async function snapshotUser(userId: string): Promise<Record<string, string[]>> {
     resumes: "SELECT to_jsonb(t)::text AS row FROM resumes t WHERE user_id = $1 ORDER BY 1",
     search_preferences:
       "SELECT to_jsonb(t)::text AS row FROM search_preferences t WHERE user_id = $1 ORDER BY 1",
+    // Ticket 43b1ee8: seeded indirectly, by seedUser's
+    // upsertSearchPreferences(["Engineer"]) call -- every save records the
+    // titles it kept here, so a seeded user has a row without this file
+    // needing to know about the write path.
+    seen_job_titles:
+      "SELECT to_jsonb(t)::text AS row FROM seen_job_titles t WHERE user_id = $1 ORDER BY 1",
     search_runs: "SELECT to_jsonb(t)::text AS row FROM search_runs t WHERE user_id = $1 ORDER BY 1",
     application_preferences:
       "SELECT to_jsonb(t)::text AS row FROM application_preferences t WHERE user_id = $1 ORDER BY 1",
@@ -389,6 +396,9 @@ describe("reset-user CLI against a disposable database", () => {
       expect(stdout).toMatch(/application_resume_scores\s+3\n/);
       expect(stdout).toMatch(/resumes\s+1\n/);
       expect(stdout).toMatch(/search_preferences\s+1\n/);
+      // seedUser saves one title ("Engineer"), and every save records the
+      // titles it kept (ticket 43b1ee8).
+      expect(stdout).toMatch(/seen_job_titles\s+1\n/);
       expect(stdout).toMatch(/search_runs\s+2\n/);
       expect(stdout).toMatch(/application_preferences\s+1\n/);
       expect(stdout).toMatch(/voluntary_disclosures\s+1\n/);
@@ -544,7 +554,7 @@ describe("resetUser safety checks", () => {
     await seedUser(TARGET, 1);
     const result = await resetUser(pool, TARGET, { confirm: false });
     expect(result.mode).toBe("dry-run");
-    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(13);
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(14);
     // search_runs (ticket 615f83c) is known, so the guard does not refuse
     // with "Unexpected: search_runs.user_id -> users", and its rows are
     // counted.
@@ -571,22 +581,30 @@ describe("resetUser safety checks", () => {
       "application_resume_scores.resume_id -> resumes",
     );
     expect(result.counts.applicationResumeScores).toBe(1);
+    // And seen_job_titles (ticket 43b1ee8), whose rows this user got from
+    // seedUser's own preferences save -- every save records the titles it
+    // kept.
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain("seen_job_titles.user_id -> users");
+    expect(result.counts.seenJobTitles).toBe(1);
   });
 
-  it.each(["search_runs", "application_preferences", "voluntary_disclosures", "applybot_jobs"])(
-    "%s.user_id is declared ON DELETE CASCADE in the migrated schema",
-    async (table) => {
-      const result = await pool.query<{ on_delete: string }>(
-        `SELECT con.confdeltype::text AS on_delete
+  it.each([
+    "search_runs",
+    "application_preferences",
+    "voluntary_disclosures",
+    "applybot_jobs",
+    "seen_job_titles",
+  ])("%s.user_id is declared ON DELETE CASCADE in the migrated schema", async (table) => {
+    const result = await pool.query<{ on_delete: string }>(
+      `SELECT con.confdeltype::text AS on_delete
          FROM pg_constraint con
          JOIN pg_class child ON child.oid = con.conrelid
          JOIN pg_class parent ON parent.oid = con.confrelid
          WHERE con.contype = 'f' AND child.relname = $1 AND parent.relname = 'users'`,
-        [table],
-      );
-      expect(result.rows).toEqual([{ on_delete: "c" }]);
-    },
-  );
+      [table],
+    );
+    expect(result.rows).toEqual([{ on_delete: "c" }]);
+  });
 
   it("refuses (dry run and --confirm) when another table references users, changing nothing", async () => {
     await seedTwoUsersAndAnonymousResume();
@@ -815,6 +833,19 @@ describe("resetUser --confirm under concurrent writes: printed counts are exactl
       // The row it would update is gone, so it tries to insert a fresh one
       // and that fails its foreign-key check: the user is gone too.
       after: { ok: false, code: "23503" },
+    },
+    {
+      // Ticket 43b1ee8. The app never deletes one of these rows on its own
+      // -- every write to this table goes through
+      // upsertSearchPreferences, whose own lock case is directly above --
+      // so, like status_events and search_preferences, the delete here is
+      // plain SQL hitting the same row lock any future delete path would.
+      name: "seen_job_titles: DELETE of one of the user's seen/dismissed titles",
+      table: "seen_job_titles",
+      count: "seenJobTitles",
+      prepare: async (targetId) => async () =>
+        (await pool.query("DELETE FROM seen_job_titles WHERE user_id = $1", [targetId])).rowCount,
+      after: { ok: true, value: 0 },
     },
     {
       name: "search_runs: finishSearchRun closing the user's in-flight run (a live search finishing mid-reset)",

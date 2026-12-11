@@ -1404,12 +1404,61 @@ export interface UpsertSearchPreferencesInput {
  * src/preferences/routes.ts), so there is nothing here that should ever
  * survive from the previous row instead of what was just submitted,
  * including a deliberate "clear this back to empty" save.
+ *
+ * ----------------------------------------------------------------------
+ * EVERY SAVE ALSO RECORDS WHICH TITLES THE USER REMOVED (ticket 43b1ee8)
+ * ----------------------------------------------------------------------
+ *
+ * Saving search preferences IS the moment a title dismissal happens, so
+ * the two writes are one operation here rather than something the route
+ * is trusted to remember afterwards. All three statements run in ONE
+ * TRANSACTION: a save that stored the user's titles but failed to record
+ * what she removed would quietly re-offer a title she deleted, which is
+ * the exact bug ticket 43b1ee8 exists to close.
+ *
+ * The two extra statements maintain seen_job_titles' whole invariant
+ * (see 1797500000000_create-seen-job-titles.ts for why the table exists):
+ *
+ *  1. Every title in this save is present and NOT dismissed. This is what
+ *     makes re-adding a dismissed title by typing it herself work -- she
+ *     changed her mind, and this table must never contradict her saved
+ *     row. If she removes it again later, step 2 dismisses it again.
+ *
+ *  2. Every OTHER title this user has seen -- offered to her by GET
+ *     /preferences/suggested-titles, or saved by her in an earlier save --
+ *     is dismissed.
+ *
+ * Which is why NEITHER STATEMENT NEEDS THE PREVIOUSLY SAVED ROW. The
+ * obvious shape for "what did she remove?" is a diff against the previous
+ * title_include, but that is a read-then-write (two snapshots, a race
+ * between concurrent saves) AND it is blind on the FIRST save, where
+ * there is no previous row and a user deleting suggested chips she does
+ * not want is the single likeliest thing to be happening. Both cases are
+ * covered by the same two statements above, because every earlier save
+ * already left its own titles here as rows, and so did every suggestion
+ * the user was served.
+ *
+ * `title <> ALL($2)` in step 2 is deliberately correct for an EMPTY
+ * titleInclude: `x <> ALL('{}')` is true, so a save that clears every
+ * chip dismisses everything this user has seen -- "cleared stays
+ * cleared" (ticket f1e686b), now recorded per title instead of inferred
+ * from the mere existence of a row.
+ *
+ * Titles are DEDUPED before step 1: `ON CONFLICT ... DO UPDATE` raises
+ * "cannot affect row a second time" if one statement's input names the
+ * same row twice. parseStringList (src/preferences/routes.ts) already
+ * dedupes every incoming titleInclude, so this is insurance against a
+ * future caller, not a live bug being papered over.
  */
 export async function upsertSearchPreferences(
   input: UpsertSearchPreferencesInput,
 ): Promise<SearchPreferences> {
-  const result = await getPool().query<SearchPreferencesRow>(
-    `INSERT INTO search_preferences (user_id, title_include, near_locations, remote_ok, expand_nearby_cities, data_sources, min_annual_salary_usd)
+  const titles = [...new Set(input.titleInclude)];
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    const result = await client.query<SearchPreferencesRow>(
+      `INSERT INTO search_preferences (user_id, title_include, near_locations, remote_ok, expand_nearby_cities, data_sources, min_annual_salary_usd)
      VALUES ($1, $2, $3, $4, $5, $6, $7)
      ON CONFLICT (user_id) DO UPDATE SET
        title_include = EXCLUDED.title_include,
@@ -1420,17 +1469,118 @@ export async function upsertSearchPreferences(
        min_annual_salary_usd = EXCLUDED.min_annual_salary_usd,
        updated_at = now()
      RETURNING user_id, title_include, near_locations, remote_ok, expand_nearby_cities, data_sources, min_annual_salary_usd, created_at, updated_at`,
-    [
-      input.userId,
-      input.titleInclude,
-      input.nearLocations,
-      input.remoteOk,
-      input.expandNearbyCities,
-      input.dataSources,
-      input.minAnnualSalaryUsd,
-    ],
+      [
+        input.userId,
+        input.titleInclude,
+        input.nearLocations,
+        input.remoteOk,
+        input.expandNearbyCities,
+        input.dataSources,
+        input.minAnnualSalaryUsd,
+      ],
+    );
+
+    // 1. What she kept: seen, and not dismissed. The WHERE on the
+    //    conflict path keeps this from rewriting rows that are already
+    //    un-dismissed, which is the common case (nothing changed).
+    await client.query(
+      `INSERT INTO seen_job_titles (user_id, title)
+       SELECT $1, title FROM unnest($2::text[]) AS title
+       ON CONFLICT (user_id, title) DO UPDATE SET dismissed_at = NULL
+       WHERE seen_job_titles.dismissed_at IS NOT NULL`,
+      [input.userId, titles],
+    );
+    // 2. Everything else she has ever seen: dismissed. Already-dismissed
+    //    rows keep their original dismissed_at rather than being bumped
+    //    on every later save -- the timestamp means "when she removed
+    //    it", and she removed it once.
+    await client.query(
+      `UPDATE seen_job_titles
+          SET dismissed_at = now()
+        WHERE user_id = $1
+          AND dismissed_at IS NULL
+          AND title <> ALL($2::text[])`,
+      [input.userId, titles],
+    );
+
+    await client.query("COMMIT");
+    return mapSearchPreferencesRow(result.rows[0]);
+  } catch (err) {
+    // Same posture as linkPendingResumeToUser below: a failed ROLLBACK
+    // (connection already gone) must not mask the original error.
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * The titles this user has REMOVED and must never be auto-offered again
+ * -- ticket 43b1ee8, the read half of seen_job_titles (see
+ * 1797500000000_create-seen-job-titles.ts for the table's full
+ * reasoning). A Set because its one caller (GET
+ * /preferences/suggested-titles) only ever asks "is this one dismissed?",
+ * once per candidate title.
+ *
+ * Exact, case-sensitive membership, the same posture
+ * findResumeTitleSuggestionsForUser's dedupe and parseStringList's dedupe
+ * already take: dismissing "Project Manager" does not suppress "project
+ * manager".
+ *
+ * ORDER IS NOT SPECIFIED and no caller may depend on one: this answers a
+ * membership question, and the suggestions endpoint's own ordering comes
+ * from the union (oldest resume first), not from here.
+ */
+export async function findDismissedJobTitles(userId: string): Promise<Set<string>> {
+  const result = await getPool().query<{ title: string }>(
+    "SELECT title FROM seen_job_titles WHERE user_id = $1 AND dismissed_at IS NOT NULL",
+    [userId],
   );
-  return mapSearchPreferencesRow(result.rows[0]);
+  return new Set(result.rows.map((row) => row.title));
+}
+
+/**
+ * Records that these titles have been PRESENTED to this user -- ticket
+ * 43b1ee8, the write GET /preferences/suggested-titles performs for the
+ * titles it is about to answer with.
+ *
+ * THIS IS THE LOAD-BEARING HALF of "a title she removed is never
+ * auto-added again", and the reason it happens at serve time rather than
+ * being reconstructed at save time: PUT /preferences hears only which
+ * titles the user KEPT, so the only way to know she removed one is to
+ * have recorded that she was shown it. Reconstructing it later from the
+ * union of resumes.suggested_titles instead would mark as dismissed every
+ * title whose resume analysis finished AFTER her last save -- titles she
+ * was never shown and never rejected, suppressed permanently and
+ * invisibly. See the migration's header for both traps in full.
+ *
+ * ON CONFLICT DO NOTHING, in both directions:
+ *  - first_seen_at keeps meaning the FIRST time, so re-serving the same
+ *    title (the suggestions endpoint is polled while an analysis runs) is
+ *    a no-op rather than a timestamp bump.
+ *  - a DISMISSED row is never resurrected by being served again. The
+ *    route never serves a dismissed title in the first place, so this is
+ *    belt-and-braces -- but it is the belt that keeps a future caller of
+ *    this function from quietly un-dismissing someone's decision.
+ *
+ * Deduped for the same "cannot affect row a second time" reason as
+ * upsertSearchPreferences above, even though DO NOTHING tolerates
+ * duplicates today, so the two call sites cannot drift.
+ *
+ * An EMPTY list writes nothing and makes no round trip -- the normal case
+ * for a user with no resume, who hits this endpoint on every visit to the
+ * preferences page.
+ */
+export async function recordSeenJobTitles(userId: string, titles: string[]): Promise<void> {
+  const unique = [...new Set(titles)];
+  if (unique.length === 0) return;
+  await getPool().query(
+    `INSERT INTO seen_job_titles (user_id, title)
+     SELECT $1, title FROM unnest($2::text[]) AS title
+     ON CONFLICT (user_id, title) DO NOTHING`,
+    [userId, unique],
+  );
 }
 
 /**

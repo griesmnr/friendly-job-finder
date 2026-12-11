@@ -8,8 +8,10 @@ import {
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { requireSession } from "../auth/session.js";
 import {
+  findDismissedJobTitles,
   findResumeTitleSuggestionsForUser,
   findSearchPreferences,
+  recordSeenJobTitles,
   upsertSearchPreferences,
 } from "../db/queries.js";
 import { MAX_SUGGESTED_TITLES, type ResumeAnalysisScheduler } from "../resumes/analysis.js";
@@ -219,6 +221,42 @@ function parseStringList(raw: unknown, fieldName: string): FieldResult<string[]>
     }
   }
   return { ok: true, value: values };
+}
+
+/**
+ * Whether a title the suggestions endpoint is about to serve may be
+ * RECORDED in seen_job_titles (ticket 43b1ee8) -- true exactly when PUT
+ * /preferences would accept it VERBATIM, which is checked by running
+ * parseStringList itself rather than restating its rules, so the two can
+ * never drift apart.
+ *
+ * Two reasons this filter exists at all, both about titles that only
+ * reach us from a resumes row written outside saveResumeAnalysis (the
+ * malformed-stored-value case findResumeTitleSuggestionsForUser already
+ * documents -- everything sanitizeTitles stores is already trimmed,
+ * whitespace-normalised, control-character-free and within
+ * MAX_ENTRY_LENGTH, so it passes this unchanged):
+ *
+ *  - A title PUT /preferences would REJECT (or silently trim) can never
+ *    come back in an incoming titleInclude, so recording it would create
+ *    a seen row that the very next save dismisses and that nothing can
+ *    ever un-dismiss.
+ *  - A pathological title (say 10,000 characters) would exceed Postgres's
+ *    maximum btree index-entry size in seen_job_titles' primary key and
+ *    fail the INSERT -- i.e. 500 the suggestions endpoint. The table
+ *    deliberately carries no CHECK constraints for the same reason (see
+ *    its migration's header); this is where that rule is enforced, on a
+ *    path where failing it costs nothing.
+ *
+ * THE RESIDUAL, stated rather than hidden: such a title is still OFFERED
+ * (this ticket does not change what the union answers) but is not
+ * recorded, so removing it is not remembered and it can be offered again.
+ * That is strictly better than the alternatives above, and it is
+ * unreachable for any resume this app itself analyzed.
+ */
+function isRecordableTitle(title: string): boolean {
+  const result = parseStringList([title], "title");
+  return result.ok && result.value.length === 1 && result.value[0] === title;
 }
 
 /** Validates `remoteOk`: a required, real boolean. */
@@ -491,26 +529,72 @@ export function registerPreferencesRoutes(
    * whether it asks; duplicating that check here would just be a second
    * place for the same decision to go stale.
    *
-   * AND THAT IS ALSO WHY THE UNION CANNOT RESURRECT A CLEARED TITLE, a
-   * question ticket fcd575c had to settle before widening this answer.
-   * f1e686b stores NOTHING per title: there is no "titles this user
-   * dismissed" list anywhere in the schema, per-user or per-resume. Its
-   * rule is the coarse one above -- a saved search_preferences row exists
-   * at all, so suggestions are never offered again, whatever they are.
-   * Suggestions therefore only ever reach a user with no saved row, for
-   * whom "a title they have cleared" does not yet exist as stored state.
-   * A union across resumes widens WHICH titles a never-configured user is
-   * offered; it cannot re-offer a cleared one, because the moment a
-   * clear is saved this route stops being asked at all.
+   * WHICH LEFT A CLEARED TITLE PROTECTED ONLY BY NEVER BEING ASKED, and
+   * that is what ticket 43b1ee8 changes below. f1e686b stored nothing per
+   * title: its guarantee was the coarse one above -- a saved
+   * search_preferences row exists at all, so the client never asks again,
+   * whatever the answer would have been. df070c1's design deliberately
+   * breaks never-asking (new titles from a new resume will arrive
+   * directly in the chip field of a user who has already curated it), so
+   * the guarantee has to live in stored state instead. Two changes here:
+   *
+   *  - DISMISSED TITLES ARE SUBTRACTED from the union
+   *    (findDismissedJobTitles). A title this user has ever removed is
+   *    never offered again, whether it arrived as a suggestion or she
+   *    typed it herself -- one rule, no provenance tracking (df070c1).
+   *
+   *  - WHAT THIS ROUTE SERVES IS RECORDED as seen (recordSeenJobTitles),
+   *    which is what later lets PUT /preferences tell "she removed this"
+   *    from "she never saw this". Recording at serve time is the whole
+   *    design decision; see recordSeenJobTitles and the
+   *    1797500000000_create-seen-job-titles.ts header for the two traps
+   *    that rule out reconstructing it at save time.
+   *
+   * ORDER MATTERS, AND THE CAP GOES LAST: subtract the dismissed titles
+   * from the UNCAPPED union, then cap. Capping first would let a title
+   * the user already dismissed consume one of the
+   * MAX_UNION_SUGGESTED_TITLES slots and silently cost her a genuinely
+   * new suggestion she has never seen. Only the post-cap list is
+   * recorded, for the same reason in the other direction: a title the cap
+   * dropped was never shown to her, so it must not count as seen, or her
+   * next save would dismiss it.
+   *
+   * THE RECORDING IS AWAITED, not fire-and-forget: if it fails, this
+   * route fails. A 500 here is a blank chip field (apps/web treats any
+   * suggestions failure as "nothing to suggest"), which is visible and
+   * recoverable by reloading; answering 200 with titles we failed to
+   * record is the invisible failure -- the user removes one and it comes
+   * back later, exactly the bug this ticket closes. Note it cannot
+   * degrade a user who has nothing to be shown: an empty list writes
+   * nothing at all.
+   *
+   * YES, THAT IS A WRITE ON A GET, deliberately. "These titles were
+   * presented to this user" is a fact created by answering this request,
+   * and nothing else in the system knows it happened. The alternative --
+   * a separate endpoint the client calls to report what it rendered --
+   * needs the client to be trusted and to not crash between the two
+   * calls, and the client half does not exist yet (child 2). The write is
+   * idempotent (ON CONFLICT DO NOTHING), so re-serving the same titles
+   * costs one statement that changes nothing -- and the polling this route
+   * is subject to while an analysis runs costs not even that, since
+   * apps/web only keeps asking while the answer is still empty.
    */
   app.get("/preferences/suggested-titles", { preHandler: requireSession }, async (request) => {
     const user = request.authUser as NonNullable<typeof request.authUser>;
 
-    const { suggestedTitles, unanalyzedResumeIds } = await findResumeTitleSuggestionsForUser(
-      user.id,
-    );
+    const [{ suggestedTitles, unanalyzedResumeIds }, dismissedTitles] = await Promise.all([
+      findResumeTitleSuggestionsForUser(user.id),
+      findDismissedJobTitles(user.id),
+    ]);
+    // Subtract, THEN cap -- see the "ORDER MATTERS" note above.
+    const offeredTitles = suggestedTitles
+      .filter((title) => !dismissedTitles.has(title))
+      .slice(0, MAX_UNION_SUGGESTED_TITLES);
+
+    await recordSeenJobTitles(user.id, offeredTitles.filter(isRecordableTitle));
+
     const response: SuggestedTitlesResponse = {
-      suggestedTitles: suggestedTitles.slice(0, MAX_UNION_SUGGESTED_TITLES),
+      suggestedTitles: offeredTitles,
       pending: unanalyzedResumeIds.some((resumeId) => options.resumeAnalysis.isAnalyzing(resumeId)),
     };
     return response;
@@ -529,6 +613,17 @@ export function registerPreferencesRoutes(
    * ordering is the actual fix for this ticket's worst review finding
    * (a malformed body silently wiping real saved data instead of being
    * rejected).
+   *
+   * THIS IS ALSO WHERE A TITLE DISMISSAL IS RECORDED (ticket 43b1ee8),
+   * because this is where one happens: a whole-document save that no
+   * longer contains a title the user has seen IS her removing it. The
+   * recording is not a separate call this route makes afterwards -- it is
+   * part of upsertSearchPreferences' own transaction, so a save cannot
+   * succeed while the dismissal it implies goes unrecorded. See that
+   * function in src/db/queries.ts for the two statements and why neither
+   * needs the previously-saved row (which is what makes the FIRST save
+   * work, where there is no previous row to diff against). A validation
+   * failure above records nothing, same as it stores nothing.
    */
   app.put<{ Body: unknown }>(
     "/preferences",

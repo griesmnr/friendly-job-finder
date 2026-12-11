@@ -35,7 +35,16 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
-  await truncateTestTables(pool, ["users", "search_preferences", "sessions", "resumes"]);
+  await truncateTestTables(pool, [
+    "users",
+    "search_preferences",
+    // Ticket 43b1ee8. Listed explicitly even though TRUNCATE ... CASCADE
+    // of `users` already reaches it through its foreign key -- so a reader
+    // of this list sees every table these tests write to.
+    "seen_job_titles",
+    "sessions",
+    "resumes",
+  ]);
 });
 
 afterAll(async () => {
@@ -1768,6 +1777,13 @@ describe("GET /preferences/suggested-titles", () => {
       },
     });
 
+    // NOTE this user was never SERVED the title before clearing it, so
+    // ticket 43b1ee8 records no dismissal here and this answer is
+    // unchanged by it -- see "a title the user was SERVED and then
+    // cleared is never offered again" in the dismissal block below for
+    // the same flow with the client's suggestions fetch in it, which is
+    // what really happens in the app.
+    //
     // Deliberately NOT short-circuited to [] here. apps/web stops ASKING
     // once GET /preferences' `configured` is true (asserted in
     // apps/web/src/pages/PreferencesPage.test.tsx), which is where
@@ -1844,5 +1860,382 @@ describe("GET /preferences/suggested-titles", () => {
       minAnnualSalaryUsd: null,
       configured: false,
     });
+  });
+});
+
+// --------------------------------------------------------------------------
+// DISMISSED TITLES -- ticket 43b1ee8, child 1 of design ticket df070c1.
+//
+// Nicole's rule, in her own words: "if they've deliberately deleted Project
+// Manager, you're absolutely right that that shouldn't do it." A title she
+// has ever REMOVED is never auto-offered again, whether it arrived as one of
+// our suggestions or she typed it herself -- one rule, no provenance
+// tracking.
+//
+// Every test here drives the two real HTTP routes in the order the app
+// drives them, because the mechanism is a conversation between them: GET
+// /preferences/suggested-titles records what it SERVED, and PUT
+// /preferences reads that record to tell "she removed this" from "she never
+// saw this". The two failures this block exists to catch are both silent
+// and permanent, and they point in opposite directions:
+//
+//   - a title she deleted comes back (the bug this ticket closes), and
+//   - a title she was NEVER SHOWN is marked dismissed and suppressed
+//     forever (the bug a cheaper implementation would introduce).
+//
+// NONE OF THIS IS VISIBLE IN THE RUNNING APP YET, deliberately: ticket
+// f1e686b's client-side gate still stops apps/web from fetching
+// suggestions at all once a preferences row exists, and it stays until
+// df070c1's child 2 replaces it. These tests are the storage half.
+// --------------------------------------------------------------------------
+
+/** Saves preferences with just a titleInclude; everything else stays valid and empty. */
+async function putTitles(
+  app: ReturnType<typeof buildApp>,
+  token: string,
+  titleInclude: string[],
+): Promise<void> {
+  const response = await app.inject({
+    method: "PUT",
+    url: "/preferences",
+    cookies: { [SESSION_COOKIE_NAME]: token },
+    payload: {
+      titleInclude,
+      nearLocations: [],
+      remoteOk: false,
+      expandNearbyCities: false,
+      dataSources: [],
+    },
+  });
+  expect(response.statusCode).toBe(200);
+}
+
+/** What GET /preferences/suggested-titles answers, titles only. */
+async function offeredTitles(app: ReturnType<typeof buildApp>, token: string): Promise<string[]> {
+  const response = await getSuggestedTitles(app, token);
+  expect(response.statusCode).toBe(200);
+  return (response.json() as { suggestedTitles: string[] }).suggestedTitles;
+}
+
+/** The user's saved titleInclude, straight from GET /preferences. */
+async function savedTitles(app: ReturnType<typeof buildApp>, token: string): Promise<string[]> {
+  const response = await app.inject({
+    method: "GET",
+    url: "/preferences",
+    cookies: { [SESSION_COOKIE_NAME]: token },
+  });
+  return (response.json() as { titleInclude: string[] }).titleInclude;
+}
+
+describe("dismissed titles (ticket 43b1ee8)", () => {
+  it("records a title removed on the user's FIRST save, where there is no previous row to diff against", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("first-save@example.com");
+    const token = await signInAs(user.id);
+    await linkedResume(user.id, {
+      createdAt: "2026-01-01T00:00:00Z",
+      suggestedTitles: ["Software Engineer", "Project Manager"],
+    });
+
+    // The client fetches suggestions and auto-fills them into the chip
+    // field. This request is what records that she was shown both.
+    expect(await offeredTitles(app, token)).toEqual(["Software Engineer", "Project Manager"]);
+
+    // She deletes one chip and saves -- her first save ever. The server
+    // sees a titleInclude that simply never contained "Project Manager".
+    await putTitles(app, token, ["Software Engineer"]);
+
+    expect(await offeredTitles(app, token)).toEqual(["Software Engineer"]);
+  });
+
+  it("never re-offers a dismissed title, not even when a NEWLY ANALYZED resume suggests it again", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("new-resume-repeats@example.com");
+    const token = await signInAs(user.id);
+    await linkedResume(user.id, {
+      createdAt: "2026-01-01T00:00:00Z",
+      suggestedTitles: ["Software Engineer", "Project Manager"],
+    });
+    await offeredTitles(app, token);
+    await putTitles(app, token, ["Software Engineer"]);
+
+    // A second resume is uploaded and analyzed. It suggests the title she
+    // deleted (Nicole's predicted common case -- "I bet most of them will
+    // be the same") plus one genuinely new one.
+    await linkedResume(user.id, {
+      createdAt: "2026-02-01T00:00:00Z",
+      suggestedTitles: ["Project Manager", "Data Analyst"],
+    });
+
+    // The new one is offered. The deleted one is not, and this is the
+    // assertion df070c1's whole design depends on: child 2 drops whatever
+    // this route answers straight into her chip field.
+    expect(await offeredTitles(app, token)).toEqual(["Software Engineer", "Data Analyst"]);
+  });
+
+  it("still offers a title she NEVER SAW -- analysis finished after her save -- while dismissing the one she did remove", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("analyzed-after-save@example.com");
+    const token = await signInAs(user.id);
+    await linkedResume(user.id, {
+      createdAt: "2026-01-01T00:00:00Z",
+      suggestedTitles: ["Software Engineer"],
+    });
+
+    // Shown "Software Engineer", she replaces it with her own title.
+    expect(await offeredTitles(app, token)).toEqual(["Software Engineer"]);
+    await putTitles(app, token, ["Nurse Practitioner"]);
+
+    // Only NOW does a second resume's analysis land, suggesting a title
+    // that was not in existence when she saved.
+    await linkedResume(user.id, {
+      createdAt: "2026-02-01T00:00:00Z",
+      suggestedTitles: ["Software Engineer", "Registered Nurse"],
+    });
+
+    // Both halves in one answer: "Software Engineer" was presented and
+    // removed, so it stays gone; "Registered Nurse" was never presented,
+    // so it is still offered. An implementation that reconstructed
+    // dismissals at save time from the union of resumes.suggested_titles
+    // would suppress "Registered Nurse" here -- permanently, invisibly,
+    // and for a decision she never made.
+    expect(await offeredTitles(app, token)).toEqual(["Registered Nurse"]);
+  });
+
+  it("dismisses a title she typed HERSELF and later removed, with no suggestion ever involved", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("typed-then-removed@example.com");
+    const token = await signInAs(user.id);
+
+    // No resume, no suggestions fetch: she types two titles and saves.
+    await putTitles(app, token, ["Hand Typed", "Keeper"]);
+    // Then removes one. The previously-saved row is what records this
+    // dismissal -- the same two statements, no suggestions needed.
+    await putTitles(app, token, ["Keeper"]);
+
+    // A resume arrives later and suggests the title she deleted.
+    await linkedResume(user.id, {
+      createdAt: "2026-02-01T00:00:00Z",
+      suggestedTitles: ["Hand Typed", "Fresh Idea"],
+    });
+
+    // One rule, no provenance: "ever removed" covers a title she typed,
+    // not only one we suggested. Keeping the two cases apart would need a
+    // provenance column and would produce the surprising case where a
+    // title she typed and deleted comes back (df070c1).
+    expect(await offeredTitles(app, token)).toEqual(["Fresh Idea"]);
+  });
+
+  it("a title the user was SERVED and then cleared is never offered again (f1e686b's rule, now recorded per title)", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("served-then-cleared@example.com");
+    const token = await signInAs(user.id);
+    await linkedResume(user.id, {
+      createdAt: "2026-01-01T00:00:00Z",
+      suggestedTitles: ["Cleared Title"],
+    });
+
+    expect(await offeredTitles(app, token)).toEqual(["Cleared Title"]);
+    // Clears every chip and saves. `title <> ALL('{}')` is true for every
+    // row, so an empty save dismisses everything she has seen.
+    await putTitles(app, token, []);
+
+    expect(await offeredTitles(app, token)).toEqual([]);
+    expect(await savedTitles(app, token)).toEqual([]);
+  });
+
+  it("lets her change her mind: re-adding a dismissed title by typing it works, survives the next save, and can be dismissed again", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("changed-her-mind@example.com");
+    const token = await signInAs(user.id);
+    await linkedResume(user.id, {
+      createdAt: "2026-01-01T00:00:00Z",
+      suggestedTitles: ["Project Manager"],
+    });
+    await offeredTitles(app, token);
+    await putTitles(app, token, []);
+    expect(await offeredTitles(app, token)).toEqual([]);
+
+    // She types it back in and saves. Her saved row is hers -- a
+    // dismissal never edits it.
+    await putTitles(app, token, ["Project Manager"]);
+    expect(await savedTitles(app, token)).toEqual(["Project Manager"]);
+    // And the record no longer calls it dismissed, because this table
+    // must never contradict her saved row. Offering a title she already
+    // has is a no-op for the client (it is already a chip), which is why
+    // un-dismissing is the unsurprising answer rather than leaving a
+    // title that is simultaneously saved and dismissed.
+    expect(await offeredTitles(app, token)).toEqual(["Project Manager"]);
+
+    // THE CASE THAT MUST NOT SURPRISE HER: saving again (she edits an
+    // unrelated field) does not make the title she just re-added vanish.
+    await putTitles(app, token, ["Project Manager"]);
+    expect(await savedTitles(app, token)).toEqual(["Project Manager"]);
+    expect(await offeredTitles(app, token)).toEqual(["Project Manager"]);
+
+    // Removing it again dismisses it again -- her latest decision wins.
+    await putTitles(app, token, []);
+    expect(await offeredTitles(app, token)).toEqual([]);
+  });
+
+  it("applies the 16-title cap AFTER subtracting dismissals, so a dismissed title never consumes a slot", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("cap-after-subtraction@example.com");
+    const token = await signInAs(user.id);
+    const slate = (prefix: string) =>
+      Array.from({ length: MAX_SUGGESTED_TITLES }, (_, i) => `${prefix} ${i + 1}`);
+    for (const [index, prefix] of ["Oldest", "Middle", "Newest"].entries()) {
+      await linkedResume(user.id, {
+        createdAt: `2026-0${index + 1}-01T00:00:00Z`,
+        suggestedTitles: slate(prefix),
+      });
+    }
+
+    // 24 titles in the union, 16 served (ticket fcd575c's cap, unchanged).
+    const served = await offeredTitles(app, token);
+    expect(served).toEqual([...slate("Oldest"), ...slate("Middle")]);
+
+    // She keeps 15 of the 16 and saves, removing exactly one.
+    await putTitles(
+      app,
+      token,
+      served.filter((title) => title !== "Oldest 1"),
+    );
+
+    // The freed slot goes to the next title the cap was holding back --
+    // "Newest 1" -- rather than being spent on the dismissed title. Cap
+    // BEFORE subtraction would answer only 15 titles here and keep
+    // "Newest 1" invisible forever.
+    const after = await offeredTitles(app, token);
+    expect(after).toHaveLength(MAX_SUGGESTED_TITLES * 2);
+    expect(after).toEqual([...slate("Oldest").slice(1), ...slate("Middle"), "Newest 1"]);
+    expect(after).not.toContain("Oldest 1");
+    // And the rest of the third resume's slate is still untouched: those
+    // titles were beyond the cap when she saved, so they were never shown
+    // and are not dismissed -- the same trap as a late analysis, reached
+    // through the cap instead.
+    expect(await offeredTitles(app, token)).toContain("Newest 1");
+  });
+
+  it("keeps dismissals per user: one user's deletion never suppresses another's suggestion", async () => {
+    const app = buildApp({ logger: false });
+    const owner = await createUser("dismisser@example.com");
+    const ownerToken = await signInAs(owner.id);
+    const other = await createUser("unaffected@example.com");
+    const otherToken = await signInAs(other.id);
+    for (const user of [owner, other]) {
+      await linkedResume(user.id, {
+        createdAt: "2026-01-01T00:00:00Z",
+        suggestedTitles: ["Shared Title"],
+      });
+    }
+
+    await offeredTitles(app, ownerToken);
+    await putTitles(app, ownerToken, []);
+
+    expect(await offeredTitles(app, ownerToken)).toEqual([]);
+    expect(await offeredTitles(app, otherToken)).toEqual(["Shared Title"]);
+  });
+
+  it("records exactly what it served, once, and leaves dismissed_at matching the saved titles", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("stored-state@example.com");
+    const token = await signInAs(user.id);
+    await linkedResume(user.id, {
+      createdAt: "2026-01-01T00:00:00Z",
+      suggestedTitles: ["Keeper", "Removed"],
+    });
+
+    await offeredTitles(app, token);
+    const firstSeen = await pool.query<{ title: string; first_seen_at: Date }>(
+      "SELECT title, first_seen_at FROM seen_job_titles WHERE user_id = $1 ORDER BY title",
+      [user.id],
+    );
+    expect(firstSeen.rows.map((row) => row.title)).toEqual(["Keeper", "Removed"]);
+
+    // Serving the same titles again (the client polls this route while an
+    // analysis is running) neither duplicates a row nor moves
+    // first_seen_at: the insert is ON CONFLICT DO NOTHING.
+    await offeredTitles(app, token);
+    const reSeen = await pool.query<{ title: string; first_seen_at: Date }>(
+      "SELECT title, first_seen_at FROM seen_job_titles WHERE user_id = $1 ORDER BY title",
+      [user.id],
+    );
+    expect(reSeen.rows).toEqual(firstSeen.rows);
+
+    await putTitles(app, token, ["Keeper", "Typed By Hand"]);
+
+    // The invariant every save maintains: dismissed_at IS NULL for
+    // exactly the titles in the saved row, and non-NULL for every other
+    // title this user has seen.
+    const after = await pool.query<{ title: string; dismissed: boolean }>(
+      `SELECT title, dismissed_at IS NOT NULL AS dismissed
+         FROM seen_job_titles WHERE user_id = $1 ORDER BY title`,
+      [user.id],
+    );
+    expect(after.rows).toEqual([
+      { title: "Keeper", dismissed: false },
+      { title: "Removed", dismissed: true },
+      { title: "Typed By Hand", dismissed: false },
+    ]);
+  });
+
+  it("a rejected save records nothing, because it stores nothing", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("rejected-save@example.com");
+    const token = await signInAs(user.id);
+    await linkedResume(user.id, {
+      createdAt: "2026-01-01T00:00:00Z",
+      suggestedTitles: ["Software Engineer", "Project Manager"],
+    });
+    await offeredTitles(app, token);
+
+    const response = await app.inject({
+      method: "PUT",
+      url: "/preferences",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+      payload: {
+        titleInclude: ["Software Engineer"],
+        nearLocations: [],
+        remoteOk: "yes", // invalid
+        expandNearbyCities: false,
+        dataSources: [],
+      },
+    });
+    expect(response.statusCode).toBe(400);
+
+    // Nothing was saved, so nothing was removed, so nothing is dismissed.
+    expect(await offeredTitles(app, token)).toEqual(["Software Engineer", "Project Manager"]);
+  });
+
+  it("does not 500, or record, on a stored title PUT /preferences would never accept", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("unstorable-title@example.com");
+    const token = await signInAs(user.id);
+    const resumeId = await linkedResume(user.id, { createdAt: "2026-01-01T00:00:00Z" });
+    // Only reachable for a resumes row written outside saveResumeAnalysis
+    // (sanitizeTitles caps every title it stores at MAX_ENTRY_LENGTH) --
+    // the same malformed-stored-value class findResumeTitleSuggestionsForUser
+    // already handles. A title this long would exceed Postgres's maximum
+    // btree index-entry size in seen_job_titles' primary key.
+    const huge = "x".repeat(5_000);
+    await pool.query(
+      "UPDATE resumes SET suggested_titles = $2::jsonb, parsed_summary = 's' WHERE id = $1",
+      [resumeId, JSON.stringify([huge, "Normal Title"])],
+    );
+
+    // Served, as before this ticket -- the union is unchanged.
+    expect(await offeredTitles(app, token)).toEqual([huge, "Normal Title"]);
+    const recorded = await pool.query<{ title: string }>(
+      "SELECT title FROM seen_job_titles WHERE user_id = $1",
+      [user.id],
+    );
+    expect(recorded.rows.map((row) => row.title)).toEqual(["Normal Title"]);
+
+    // The documented residual: removing the unrecordable one is not
+    // remembered (it is offered again), while the normal one beside it is
+    // dismissed exactly as any other title would be.
+    await putTitles(app, token, []);
+    expect(await offeredTitles(app, token)).toEqual([huge]);
   });
 });
