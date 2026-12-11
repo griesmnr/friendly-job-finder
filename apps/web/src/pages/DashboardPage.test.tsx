@@ -5781,5 +5781,165 @@ describe("DashboardPage", () => {
         }
       });
     });
+
+    describe("header right column fits a 375px viewport (ticket cdc84e2)", () => {
+      /**
+       * jsdom cannot measure real layout (no box model), so these assert
+       * the MECHANISM that fixes the overflow, not the pixel outcome
+       * itself. The pixel claim -- 436/375 (successful run), 436/375
+       * (failed sources), 498/375 (uncertain status), 367/320 (trigger
+       * error, no prior run) on `main`, all 320/320-414/414 on this
+       * branch, 1280px byte-identical before/after for this column's
+       * container rect and every one of settings-link, preferences-link,
+       * application-preferences-link, run-search-now-button,
+       * search-status, search-status-failed-sources and status-funnel --
+       * rests on a real Chromium measurement (a throwaway harness in the
+       * scratchpad, deleted before commit), reported separately, not on
+       * anything this test runs.
+       *
+       * KNOWN HOLE (opus review on this ticket, confirmed by building
+       * both and re-measuring): these are presence/absence assertions on
+       * TODAY's classes, so they are blind to a future ADDITIVE class
+       * that wins in the cascade without removing the one being
+       * asserted. Two concrete mutations both pass every test below
+       * (and the full suite) while reintroducing the original bug:
+       *
+       *   1. Adding `min-w-fit` alongside `min-w-0` on the outer right
+       *      column. `toContain("min-w-0")` still passes -- the string
+       *      is still there -- but Tailwind emits `min-w-fit` later in
+       *      the stylesheet, so it wins. Measured: 429/320, 429/360,
+       *      429/375, 429/414 -- the original bug, verbatim. This is a
+       *      plausible real edit, not a contrived one: the 640-768px
+       *      band above wraps the status line to two lines, and "stop
+       *      that line from wrapping" is exactly the kind of tweak that
+       *      reaches for `min-w-fit`.
+       *   2. Adding `shrink-0` to the LEFT column (the sibling of the
+       *      column these tests inspect). Nothing here asserts anything
+       *      about the left column, so this passes clean. Measured:
+       *      445/320 -- WORSE than the bug this ticket fixed, because
+       *      the right column can no longer absorb any of the shrink
+       *      either. Also a plausible edit: ticket 43d44d0 made exactly
+       *      this kind of "stop the heading from shrinking" change next
+       *      door, on the card row.
+       *
+       * A jsdom test can't close this hole (it has no box model, so it
+       * can't tell "wins in the cascade" from "present in the string"),
+       * and that limit is exactly why the Chromium measurement above is
+       * the real guard, not these assertions. Noting the shape here so
+       * whoever next edits either column knows what a green suite does
+       * and doesn't cover.
+       */
+      it("removes shrink-0 from the right column and whitespace-nowrap from its three links, with min-w-0 down the chain, so the column can actually shrink/wrap instead of pinning its own max-content width", async () => {
+        const lastRun = makeSearchRun({ newApplicationCount: 3 });
+        vi.stubGlobal(
+          "fetch",
+          vi.fn().mockImplementation((input: RequestInfo | URL) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+              return Promise.resolve(
+                jsonResponse({
+                  configured: true,
+                  titleInclude: [],
+                  nearLocations: [],
+                  remoteOk: false,
+                  dataSources: [],
+                }),
+              );
+            }
+            if (url.includes("/search/status")) {
+              return Promise.resolve(jsonResponse(statusResponse({ lastRun })));
+            }
+            return Promise.resolve(jsonResponse(EMPTY_APPLICATIONS));
+          }),
+        );
+
+        render(<DashboardPage />);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("search-status-last-run")).toBeInTheDocument();
+        });
+
+        const settingsLink = screen.getByTestId("settings-link");
+        const preferencesLink = screen.getByTestId("preferences-link");
+        const applicationPreferencesLink = screen.getByTestId("application-preferences-link");
+        const linksWrapper = settingsLink.parentElement as HTMLElement;
+        expect(preferencesLink.parentElement).toBe(linksWrapper);
+        expect(applicationPreferencesLink.parentElement).toBe(linksWrapper);
+        const outerColumn = linksWrapper.parentElement as HTMLElement;
+
+        const outerColumnClasses = outerColumn.className.split(/\s+/);
+        expect(outerColumnClasses).not.toContain("shrink-0");
+        expect(outerColumnClasses).toContain("min-w-0");
+        expect(outerColumnClasses).toContain("flex-col");
+        expect(outerColumnClasses).toContain("items-end");
+
+        expect(linksWrapper.className.split(/\s+/)).toContain("min-w-0");
+
+        for (const link of [settingsLink, preferencesLink, applicationPreferencesLink]) {
+          const classes = link.className.split(/\s+/);
+          expect(classes).not.toContain("whitespace-nowrap");
+        }
+
+        // The button-and-status wrapper (a sibling of linksWrapper, both
+        // children of outerColumn) gets the same min-w-0 treatment.
+        const searchStatus = screen.getByTestId("search-status");
+        const buttonAndStatusWrapper = searchStatus.parentElement as HTMLElement;
+        expect(buttonAndStatusWrapper.parentElement).toBe(outerColumn);
+        expect(buttonAndStatusWrapper.className.split(/\s+/)).toContain("min-w-0");
+
+        // Content-removal was explicitly out of scope -- all three links,
+        // the button, and the status line are still present with their
+        // real text, not hidden or replaced with an icon.
+        expect(settingsLink).toHaveTextContent("Settings");
+        expect(preferencesLink).toHaveTextContent("Search preferences");
+        expect(applicationPreferencesLink).toHaveTextContent("ApplyBot preferences");
+        expect(screen.getByTestId("run-search-now-button")).toHaveTextContent("Run search now");
+      });
+
+      it("gives the three links and the Run-search-now button a 44px-tall touch target below the sm breakpoint only (same h-11 sm:h-9 idiom d2449cf used on the card-row buttons), so 1280px keeps its pre-ticket height", async () => {
+        const lastRun = makeSearchRun({ newApplicationCount: 3 });
+        vi.stubGlobal(
+          "fetch",
+          vi.fn().mockImplementation((input: RequestInfo | URL) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+              return Promise.resolve(
+                jsonResponse({
+                  configured: true,
+                  titleInclude: [],
+                  nearLocations: [],
+                  remoteOk: false,
+                  dataSources: [],
+                }),
+              );
+            }
+            if (url.includes("/search/status")) {
+              return Promise.resolve(jsonResponse(statusResponse({ lastRun })));
+            }
+            return Promise.resolve(jsonResponse(EMPTY_APPLICATIONS));
+          }),
+        );
+
+        render(<DashboardPage />);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("search-status-last-run")).toBeInTheDocument();
+        });
+
+        for (const testId of [
+          "settings-link",
+          "preferences-link",
+          "application-preferences-link",
+        ]) {
+          const classes = screen.getByTestId(testId).className.split(/\s+/);
+          expect(classes).toContain("min-h-11");
+          expect(classes).toContain("sm:min-h-0");
+        }
+
+        const buttonClasses = screen.getByTestId("run-search-now-button").className.split(/\s+/);
+        expect(buttonClasses).toContain("h-11");
+        expect(buttonClasses).toContain("sm:h-9");
+      });
+    });
   });
 });
