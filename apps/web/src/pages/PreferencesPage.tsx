@@ -1006,48 +1006,6 @@ export default function PreferencesPage() {
           </Card>
 
           {/*
-            Job titles is deliberately the LAST field (design e2887a7): it
-            may arrive pre-filled from the user's resume, so it should read
-            as "here's what we inferred, clean it up" after everything else
-            is set, not lead the form with an auto-filled field. Being last
-            also gives the suggestion fetch the whole rest of the form to
-            finish in.
-          */}
-          <Card data-testid="title-card">
-            <CardHeader>
-              <CardTitle className="text-xl">Job titles</CardTitle>
-              <CardDescription>
-                Phrases that qualify a role, e.g. "Staff Engineer". Any match passes.
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              <ChipInput
-                values={titleInclude}
-                onChange={handleTitleChange}
-                onDraftInput={markTitlesTouched}
-                placeholder="Type a title and press Enter"
-                testIdPrefix="title"
-              />
-              {suggestionsLoading && (
-                <output
-                  data-testid="title-suggestions-loading"
-                  className="mt-3 block text-sm text-muted-foreground"
-                >
-                  Looking at your resume for title ideas...
-                </output>
-              )}
-              {prefilled && (
-                <p
-                  data-testid="title-suggestions-note"
-                  className="mt-3 text-sm text-muted-foreground"
-                >
-                  Started from your resume. Remove anything that doesn't fit, or add your own.
-                </p>
-              )}
-            </CardContent>
-          </Card>
-
-          {/*
             Ticket 7dff538 (epic 2876bb5 child E). HEADING IS EXACT, per
             the ticket and epic decision 7 -- do not reword it to "Score
             match against...": behind the scenes only scoring is affected,
@@ -1298,6 +1256,48 @@ export default function PreferencesPage() {
                     )}
                   </div>
                 </>
+              )}
+            </CardContent>
+          </Card>
+
+          {/*
+            Job titles is deliberately the LAST field (design e2887a7): it
+            may arrive pre-filled from the user's resume, so it should read
+            as "here's what we inferred, clean it up" after everything else
+            is set, not lead the form with an auto-filled field. Being last
+            also gives the suggestion fetch the whole rest of the form to
+            finish in.
+          */}
+          <Card data-testid="title-card">
+            <CardHeader>
+              <CardTitle className="text-xl">Job titles</CardTitle>
+              <CardDescription>
+                Phrases that qualify a role, e.g. "Staff Engineer". Any match passes.
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <ChipInput
+                values={titleInclude}
+                onChange={handleTitleChange}
+                onDraftInput={markTitlesTouched}
+                placeholder="Type a title and press Enter"
+                testIdPrefix="title"
+              />
+              {suggestionsLoading && (
+                <output
+                  data-testid="title-suggestions-loading"
+                  className="mt-3 block text-sm text-muted-foreground"
+                >
+                  Looking at your resume for title ideas...
+                </output>
+              )}
+              {prefilled && (
+                <p
+                  data-testid="title-suggestions-note"
+                  className="mt-3 text-sm text-muted-foreground"
+                >
+                  Started from your resume. Remove anything that doesn't fit, or add your own.
+                </p>
               )}
             </CardContent>
           </Card>
