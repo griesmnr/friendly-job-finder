@@ -1145,6 +1145,89 @@ describe("sweepMissingScores concurrency: a pair is never scored twice", () => {
     await app.close();
   });
 
+  it("holds the claim until the WRITE lands, not just until the scorer answers -- a second sweep in that window is still refused", async () => {
+    // THE PROPERTY THIS EXISTS FOR, and the one mutation the adversarial
+    // review of this ticket found uncovered: scoreOnePair releases its
+    // claim in a `finally` AFTER `saveJobScore`, and both
+    // src/matching/scoringClaims.ts and src/search/run.ts assert in prose
+    // that releasing it right after the SCORER instead "would reopen the
+    // race". Nothing tested that, and moving the release earlier made no
+    // test fail.
+    //
+    // The window is real and not microscopic: between a scorer answering
+    // and its row being committed there is a database round trip, and the
+    // row does not exist for a reader until it commits. A sweep that
+    // queried in that window would see the pair as missing and -- with the
+    // claim already released -- pay for it a second time.
+    //
+    // HOW THE WINDOW IS HELD OPEN, with no mocking: another transaction
+    // takes FOR UPDATE on the parent `applications` row. saveJobScore's
+    // INSERT has to take FOR KEY SHARE on that same row for its foreign
+    // key, which conflicts, so the write WAITS -- the same lock mechanism
+    // scripts/reset-user.ts's own LOCKING comment describes, used here to
+    // stretch one write long enough to race against.
+    const app = loggingApp([]);
+    const user = await createUser("writewindow@example.com");
+    const [resume] = await checkedResumes(user.id, 1);
+    const applicationId = await searchApplication(user.id);
+    const claims = createScoringClaims();
+    const first = fakeScorers([resume]);
+    // The SECOND sweep's scorer answers all-null, so that if it is
+    // wrongly granted the claim it records its call and returns without
+    // writing (saveJobScore stores nothing for an empty score) -- it
+    // cannot block on the same lock, so this test fails with an
+    // assertion rather than a timeout under the mutation.
+    const second = fakeScorers([resume], async () => UNSCORED_RESULT);
+
+    const locker = await pool.connect();
+    try {
+      await locker.query("BEGIN");
+      await locker.query("SELECT 1 FROM applications WHERE id = $1 FOR UPDATE", [applicationId]);
+
+      // Sweep A: its scorer answers at once, then its write blocks on the
+      // lock above. NOT awaited -- that is the point.
+      const sweepA = sweepMissingScores(app, user.id, {
+        scoring: first.targets,
+        claims,
+        createdBefore: AFTER_EVERYTHING,
+      });
+      await waitUntil(() => first.calls.length === 1);
+      // Give the write a moment to be attempted (and, under the mutation,
+      // the claim a moment to be wrongly released).
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      // The window is genuinely open: the scorer has answered and there is
+      // still no row for any reader to find.
+      expect(await scoredPairs()).toEqual([]);
+
+      const sweptB = await sweepMissingScores(app, user.id, {
+        scoring: second.targets,
+        claims,
+        createdBefore: AFTER_EVERYTHING,
+      });
+
+      // Sweep B found the pair missing -- it IS missing, the row is not
+      // written yet -- and was refused the claim, so it spent nothing.
+      expect(sweptB.totalMissingPairs).toBe(1);
+      expect(sweptB.attempted).toBe(1);
+      expect(sweptB.skippedClaimed).toBe(1);
+      expect(second.calls).toHaveLength(0);
+
+      // Let A's write through.
+      await locker.query("ROLLBACK");
+      const sweptA = await sweepA;
+      expect(sweptA.scored).toBe(1);
+      expect(first.calls).toHaveLength(1);
+      expect(await scoredPairs()).toHaveLength(1);
+    } finally {
+      // Never leave the lock behind: every later test in this file writes
+      // to `applications`, and a stray FOR UPDATE would hang them all
+      // rather than fail them.
+      await locker.query("ROLLBACK").catch(() => {});
+      locker.release();
+      await app.close();
+    }
+  });
+
   it("REAL race: a sweep running while a just-finished run's scoring is still in flight scores the old pair and skips the run's", async () => {
     const lines: string[] = [];
     const app = loggingApp(lines);
@@ -1156,6 +1239,9 @@ describe("sweepMissingScores concurrency: a pair is never scored twice", () => {
       remoteOk: false,
       expandNearbyCities: false,
       dataSources: ["greenhouse"],
+      // Required by UpsertSearchPreferencesInput (ticket 1796900000003's
+      // column); null means "no salary floor saved".
+      minAnnualSalaryUsd: null,
     });
     const [resume] = await checkedResumes(user.id, 1);
     // The pair the sweep is meant to heal: an application that already
@@ -1242,6 +1328,9 @@ describe("sweepMissingScores concurrency: a pair is never scored twice", () => {
       remoteOk: false,
       expandNearbyCities: false,
       dataSources: ["greenhouse"],
+      // Required by UpsertSearchPreferencesInput (ticket 1796900000003's
+      // column); null means "no salary floor saved".
+      minAnnualSalaryUsd: null,
     });
     const [resume] = await checkedResumes(user.id, 1);
     const claims = createScoringClaims();
@@ -1298,6 +1387,9 @@ describe("createSearchScheduler's post-run sweep (the trigger)", () => {
       remoteOk: false,
       expandNearbyCities: false,
       dataSources: ["greenhouse"],
+      // Required by UpsertSearchPreferencesInput (ticket 1796900000003's
+      // column); null means "no salary floor saved".
+      minAnnualSalaryUsd: null,
     });
     const [resume] = await checkedResumes(user.id, 1);
     // An application that already exists and has never been scored: the
@@ -1352,6 +1444,9 @@ describe("createSearchScheduler's post-run sweep (the trigger)", () => {
       remoteOk: false,
       expandNearbyCities: false,
       dataSources: ["greenhouse"],
+      // Required by UpsertSearchPreferencesInput (ticket 1796900000003's
+      // column); null means "no salary floor saved".
+      minAnnualSalaryUsd: null,
     });
     await checkedResumes(user.id, 1);
     await searchApplication(user.id);
@@ -1384,6 +1479,9 @@ describe("createSearchScheduler's post-run sweep (the trigger)", () => {
       remoteOk: false,
       expandNearbyCities: false,
       dataSources: ["greenhouse"],
+      // Required by UpsertSearchPreferencesInput (ticket 1796900000003's
+      // column); null means "no salary floor saved".
+      minAnnualSalaryUsd: null,
     });
     await checkedResumes(user.id, 1);
     await searchApplication(user.id);

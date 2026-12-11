@@ -2453,9 +2453,12 @@ export async function findResumeTitleSuggestionsForUser(
  * (only newly created ones dispatch), so if the dropped resume is still
  * checked after that save, every application created during the race
  * window keeps a permanently pending bar for it. A re-score pass for
- * (application, checked resume) pairs with no row would close that; see
- * the follow-up ticket filed alongside this one. Still strictly better
- * than silently paying for a fourth score.
+ * (application, checked resume) pairs with no row closes that, and now
+ * exists: ticket 50c8135, src/search/missingScores.ts, which runs at the
+ * end of every search run. Note what it can and cannot reach -- only
+ * applications that have a row in `application_postings`, i.e. ones live
+ * search created after that table existed. Still strictly better than
+ * silently paying for a fourth score.
  *
  * NO FILTER ON ANALYSIS STATE, same as the query this replaces: scoring
  * and title-suggestion analysis read the same bytes for two unrelated

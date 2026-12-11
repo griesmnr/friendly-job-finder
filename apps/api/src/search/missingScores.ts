@@ -35,9 +35,12 @@ import type { ScoringTarget } from "./run.js";
  *  2. THE f4cfe8d RACE. A user briefly has FOUR checked resumes, and
  *     findSelectedResumeFilesForUser's LIMIT keeps the newest three -- so
  *     their OLDEST deliberately checked resume is scored for nothing
- *     created during that window (see that query's own doc comment, which
- *     names this file as the fix for the DATA half of the problem; the
- *     race itself is still its own open ticket and is NOT addressed here).
+ *     created during that window. That query's own doc comment describes
+ *     the same gap and says "a re-score pass for (application, checked
+ *     resume) pairs with no row would close that; see the follow-up ticket
+ *     filed alongside this one" -- the unnamed follow-up is 50c8135, and
+ *     this file is that pass. The race ITSELF is still its own open ticket
+ *     and is NOT addressed here.
  *  3. A USER CHECKING A RESUME AFTER A SEARCH RUN. The applications
  *     already exist, so the newly checked resume has no row for ANY of
  *     them. This is not a failure mode at all, it is ordinary use, and it
@@ -64,8 +67,12 @@ import type { ScoringTarget } from "./run.js";
  *  - A SEARCH RUN, AT ITS END (chosen). The user has just pressed the one
  *    button in this app that already spends Anthropic money, and the UI
  *    already shows a run in progress and already draws pending bars that
- *    fill in afterwards -- so a sweep's spend is both user-initiated and
- *    visually indistinguishable from what the user asked for. It needs no
+ *    fill in afterwards -- so a sweep's spend is user-initiated, and looks
+ *    to the user exactly like the scoring they asked for. Note what that
+ *    sentence does NOT claim: the sweep's own size and price are not shown
+ *    to the user anywhere, which is a requirement of the ticket this
+ *    branch does not meet -- see estimateUsdPerScoringCall below, which
+ *    quotes it and says so. It needs no
  *    new endpoint, no new UI, and nothing new in apps/web. The shared
  *    concurrency limiter, the shutdown drain and the per-user in-flight
  *    tracker it must cooperate with are all already right here.
@@ -170,8 +177,16 @@ import type { ScoringTarget } from "./run.js";
  * A BACKLOG LARGER THAN THE CAP HEALS ACROSS SUCCESSIVE RUNS, newest
  * applications first (see findUnscoredScorePairsForUser's ORDER BY), and
  * loses nothing by being truncated -- the pass is driven by a query over
- * current state, not by a work queue that could drop entries. 68
- * applications x 2 unscored resumes = 136 pairs, i.e. three runs.
+ * current state, not by a work queue that could drop entries. A user who
+ * has accumulated 100 search-found applications under one checked resume
+ * and then checks a second has 100 missing pairs, so two runs clear it.
+ *
+ * (An earlier version of this comment worked that example with Nicole's
+ * own 68 applications, which was wrong in a way worth recording: those
+ * predate the snapshot table, so they are exactly the backlog this cap can
+ * NEVER be applied to -- see the "AN APPLICATION WITH NO POSTING SNAPSHOT"
+ * section of this module's header. The number in a cost example has to be
+ * a backlog the code can actually reach.)
  */
 export const MISSING_SCORE_SWEEP_CAP = 60;
 
@@ -196,8 +211,27 @@ const USAGE_SAMPLE_SIZE = 200;
 
 /**
  * WHAT ONE SCORING CALL COSTS RIGHT NOW, IN DOLLARS, or `null` when that
- * cannot be answered honestly (ticket 50c8135's "a sweep must be able to
- * say what it will cost before it starts").
+ * cannot be answered honestly.
+ *
+ * WHAT THE TICKET ACTUALLY ASKED FOR, QUOTED, AND WHAT THIS DOES NOT DO.
+ * Ticket 50c8135's COST section reads, verbatim: "So: it must be bounded,
+ * it must be visible to the user before it happens, and Nicole must
+ * approve the trigger." This function, and the log line
+ * sweepMissingScores writes from it, deliver the server-side half: before
+ * a single call is made there is a record of how many pairs are about to
+ * be scored and what that is expected to cost.
+ *
+ * THE USER-VISIBLE HALF IS NOT BUILT. Nothing in apps/web shows a sweep's
+ * size or price, before or after; a pino line in the API's log is not
+ * visible to the user by any reading. So one of that sentence's three
+ * requirements is unmet on this branch, and it is named here rather than
+ * papered over -- an earlier version of this comment paraphrased the
+ * ticket as asking that a sweep "be able to say what it will cost before
+ * it starts", which this does satisfy and which is not what the ticket
+ * said. Building it belongs with the trigger decision (see this module's
+ * header: automatic at the end of a run, versus a button that shows this
+ * number and asks first), which is Nicole's to make, not this file's.
+ * When that button exists, this function is what fills it in.
  *
  * Derived from ticket 838fca8's recorded usage -- the real token counts of
  * real past calls -- priced through the hand-maintained table in
