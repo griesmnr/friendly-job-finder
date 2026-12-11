@@ -21,14 +21,30 @@ import type { ControlKind, InventoryControl, InventoryOption } from "./types.js"
  *     it has to agree with an independent layer-4 reading first (§3.1).
  */
 
-/** Lowercased, punctuation-stripped, whitespace-collapsed. For phrase matching. */
+/**
+ * Lowercased, accent-folded, punctuation-stripped, whitespace-collapsed.
+ * For phrase matching.
+ *
+ * The accent fold matters: without it the stripping step turns "Résumé"
+ * into "r sum ", which matches no phrase at all, so a form using that
+ * spelling for its file input gets an over-refusal on the one control
+ * ApplyBot most needs to find.
+ */
 export function normalizeLabel(text: string): string {
-  return text
-    .toLowerCase()
-    .replace(/[‘’‚‛]/g, "'")
-    .replace(/[^a-z0-9'%.\s]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  return (
+    text
+      .normalize("NFD")
+      // \p{Mn} is "nonspacing mark" -- the combining accents NFD just split
+      // off. A \u0300-\u036f character class does the same thing but Biome
+      // rejects it (noMisleadingCharacterClass), correctly: a range like that
+      // reads as if it could match a base character too.
+      .replace(/\p{Mn}/gu, "")
+      .toLowerCase()
+      .replace(/[‘’‚‛]/g, "'")
+      .replace(/[^a-z0-9'%.\s]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+  );
 }
 
 /** Harsher: letters and digits only. For comparing a stored value to a form option. */
@@ -313,7 +329,10 @@ export const EXPLANATION_REQUIRED_PHRASES = [
 ] as const;
 
 /** The file control we may attach a resume to -- and the one we may not. */
-export const RESUME_PHRASES = ["resume", "résumé", "cv", "curriculum vitae"] as const;
+// "résumé" needs no entry of its own: normalizeLabel folds the accents
+// before matching, so the "resume" entry covers every spelling. An entry
+// carrying the accents could never match a normalized label at all.
+export const RESUME_PHRASES = ["resume", "cv", "curriculum vitae"] as const;
 export const NOT_RESUME_FILE_PHRASES = [
   "cover letter",
   "transcript",

@@ -837,14 +837,6 @@ function booleanFill(
   };
 }
 
-const US_TOKENS = ["united states", "usa", "u.s.", "u.s", "america"] as const;
-
-function mentionsTheUs(label: string): boolean {
-  const normalized = normalizeLabel(label);
-  if (US_TOKENS.some((token) => normalized.includes(token))) return true;
-  return /(^|\s)us(\s|$)/.test(normalized);
-}
-
 /**
  * §4.1's `authorizedToWorkInUs` row, which has two Ask cases a plain
  * boolean fill would miss: an enum of authorisation TYPES (measured:

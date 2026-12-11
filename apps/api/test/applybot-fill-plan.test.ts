@@ -2807,3 +2807,110 @@ describe("claimStructural: the allowlist itself", () => {
     expect(claimStructural(control, { preferenceKey: "phone", polarity: "negated" })).toBeNull();
   });
 });
+
+// ==========================================================================
+// Round-three review finding: a regression the round-two fixes introduced.
+// ==========================================================================
+
+describe("an opt-out phrase never claims a question it is not about", () => {
+  /**
+   * `matchesRule` used to test `negated` before and independently of
+   * `direct`, and the four opt-in rules share one phrase list -- so a
+   * label carrying any opt-out wording was claimed by the FIRST opt-in
+   * rule, whatever it was actually about, and a stored `false` then
+   * TICKED it. Never-answer item 10, broken by the fix round that was
+   * meant to protect it.
+   *
+   * Not the §3.1 wrong-value class: the value was derived correctly from
+   * a stored preference. It answered the wrong question.
+   */
+  const boilerplateOrOffTopic: Array<[string, Partial<ApplicationPreferences>]> = [
+    // The headline: a user who declined job alerts got job alerts.
+    ["Send me job alerts. You can unsubscribe at any time.", { optInJobAlerts: false }],
+    ["Please do not contact my current employer", {}],
+    ["I do not want to be considered for other positions", {}],
+    ["Text me updates about my application. Reply STOP to unsubscribe.", { optInSms: false }],
+    ["Opt out of automated resume screening", {}],
+    ["No thanks, I prefer not to be contacted about future openings", { optInJobAlerts: false }],
+  ];
+
+  it("ticks none of them, however they are stored", () => {
+    for (const [visibleLabel, preferences] of boilerplateOrOffTopic) {
+      for (const preChecked of [false, true]) {
+        const control = ctrl({ controlId: "box", kind: "checkbox", visibleLabel, preChecked });
+        const plan = planFor([control], { preferences });
+        const only = entry(plan, "box");
+        expect(filledValues(plan), `${visibleLabel} preChecked=${preChecked}`).not.toContain(
+          "true",
+        );
+        // Unticked and left alone, or -- when the form shipped it ticked,
+        // so the default would otherwise be the answer -- asked.
+        expect(only.action, `${visibleLabel} preChecked=${preChecked}`).toBe(
+          preChecked ? "ask" : "skip",
+        );
+      }
+    }
+  });
+
+  it("claims nothing at all for an off-topic negation", () => {
+    for (const [visibleLabel] of boilerplateOrOffTopic) {
+      const control = ctrl({ controlId: "box", kind: "checkbox", visibleLabel });
+      expect(claimStructural(control), visibleLabel).toBeNull();
+    }
+  });
+
+  it("still reads a real opt-out box as the negation it is", () => {
+    const control = ctrl({
+      controlId: "news",
+      kind: "checkbox",
+      visibleLabel: "Do not send me the newsletter",
+      preChecked: true,
+    });
+    const plan = planFor([control], { preferences: { optInNewsletters: false } });
+    expect(entry(plan, "news")).toMatchObject({
+      action: "fill",
+      value: { kind: "boolean", checked: true },
+      derivation: "negated",
+    });
+  });
+
+  it("still fills a plain opt-in from the stored value", () => {
+    for (const [visibleLabel, key] of [
+      ["Sign me up for the newsletter", "optInNewsletters"],
+      ["Send me job alerts", "optInJobAlerts"],
+      ["Text message updates", "optInSms"],
+      ["Contact me on WhatsApp", "optInWhatsapp"],
+    ] as Array<[string, keyof ApplicationPreferences]>) {
+      const control = ctrl({ controlId: "box", kind: "checkbox", visibleLabel });
+      const plan = planFor([control], { preferences: { [key]: true } });
+      expect(entry(plan, "box"), visibleLabel).toMatchObject({
+        action: "fill",
+        preferenceKey: key,
+        value: { kind: "boolean", checked: true },
+      });
+    }
+  });
+});
+
+describe("accented labels", () => {
+  it("claims a file input labelled Résumé", () => {
+    // Without the accent fold, normalisation turns "Résumé" into "r sum ",
+    // which matches no phrase -- an over-refusal on the one control
+    // ApplyBot most needs to find.
+    for (const visibleLabel of ["Résumé", "Résumé / CV", "Attach your résumé"]) {
+      const control = ctrl({ controlId: "f", kind: "file", required: true, visibleLabel });
+      expect(claimStructural(control), visibleLabel).toMatchObject({
+        preferenceKey: "resumeFile",
+      });
+    }
+  });
+
+  it("folds accents everywhere a label is read, not just for the resume", () => {
+    const control = ctrl({
+      controlId: "loc",
+      required: true,
+      visibleLabel: "Où êtes-vous basé? (City)",
+    });
+    expect(claimStructural(control)).toMatchObject({ preferenceKey: "city" });
+  });
+});

@@ -87,8 +87,21 @@ interface StructuralRule {
  * agreement rule does the rest: layer 4 reading it the other way is a
  * disagreement, which is an Ask.
  */
-/** Shared by the four opt-in rules. An opt-OUT box is the same question
- * asked in the negative. */
+/**
+ * Shared by the four opt-in rules. An opt-OUT box is the same question
+ * asked in the negative, and these are the phrasings that reliably mean
+ * it: a negated verb bound to the subject of the question.
+ *
+ * "unsubscribe" and "opt out" are NOT here, and that is the second half of
+ * this round's fix. Requiring the rule's own topic to match as well (see
+ * `matchesRule`) is necessary but not sufficient: "Send me job alerts. You
+ * can unsubscribe at any time." matches the job-alerts topic AND carries
+ * "unsubscribe", so it would still have been read as a negation and ticked
+ * for a user who declined job alerts. Those two words appear in trailing
+ * boilerplate at least as often as in a real opt-out box, and there is no
+ * way to tell which from a label alone -- so they are disqualifiers
+ * (`exclude`) instead, and such a control is simply not claimed.
+ */
 const OPT_OUT_PHRASES = [
   "do not send",
   "don't send",
@@ -96,11 +109,20 @@ const OPT_OUT_PHRASES = [
   "don't contact",
   "do not want",
   "don't want",
+  "do not sign me up",
+  "do not add me",
   "not receive",
-  "opt out",
-  "unsubscribe",
   "no thanks",
 ] as const;
+
+/**
+ * Wording that could be a genuine opt-out box or could be boilerplate
+ * attached to a direct opt-in. Unclaimable either way: an unclaimed
+ * optional checkbox is left as it is, and if it ARRIVES TICKED the
+ * pre-ticked rule asks -- which is exactly the case where the form's
+ * default would otherwise become an answer the user never gave.
+ */
+const OPT_OUT_AMBIGUOUS_PHRASES = ["unsubscribe", "opt out", "stop receiving"] as const;
 
 export const STRUCTURAL_RULES: readonly StructuralRule[] = [
   {
@@ -269,12 +291,14 @@ export const STRUCTURAL_RULES: readonly StructuralRule[] = [
   {
     key: "optInNewsletters",
     boolean: true,
+    exclude: OPT_OUT_AMBIGUOUS_PHRASES,
     negated: OPT_OUT_PHRASES,
     direct: ["newsletter", "mailing list"],
   },
   {
     key: "optInJobAlerts",
     boolean: true,
+    exclude: OPT_OUT_AMBIGUOUS_PHRASES,
     negated: OPT_OUT_PHRASES,
     direct: [
       "job alert",
@@ -290,10 +314,17 @@ export const STRUCTURAL_RULES: readonly StructuralRule[] = [
   {
     key: "optInSms",
     boolean: true,
+    exclude: OPT_OUT_AMBIGUOUS_PHRASES,
     negated: OPT_OUT_PHRASES,
     direct: ["sms", "text message", "by text"],
   },
-  { key: "optInWhatsapp", boolean: true, negated: OPT_OUT_PHRASES, direct: ["whatsapp"] },
+  {
+    key: "optInWhatsapp",
+    boolean: true,
+    exclude: OPT_OUT_AMBIGUOUS_PHRASES,
+    negated: OPT_OUT_PHRASES,
+    direct: ["whatsapp"],
+  },
   {
     key: "hasNonCompete",
     boolean: true,
@@ -437,10 +468,21 @@ function matchesRule(control: InventoryControl, rule: StructuralRule): ApplyBotP
     return labelMatches(control.visibleLabel, ELIGIBILITY_NEGATION_MARKERS) ? "negated" : "direct";
   }
 
-  if (rule.negated !== undefined && labelMatches(control.visibleLabel, rule.negated)) {
-    return "negated";
+  const matchesDirect =
+    rule.direct !== undefined && labelMatches(control.visibleLabel, rule.direct);
+
+  // A NEGATION IS A MODIFIER ON THIS RULE'S OWN QUESTION, NEVER A CLAIM OF
+  // ITS OWN. This used to check `negated` first and independently, so any
+  // label carrying a negation phrase was claimed by the FIRST rule whose
+  // negated list held it -- regardless of what the label was about. The
+  // opt-in rules share one phrase list, so "Please do not contact my
+  // current employer" was claimed as `optInNewsletters` negated, and a
+  // stored `false` then TICKED it. The value was derived correctly from a
+  // stored preference; it answered the wrong question.
+  if (matchesDirect && rule.negated !== undefined) {
+    if (labelMatches(control.visibleLabel, rule.negated)) return "negated";
   }
-  if (rule.direct !== undefined && labelMatches(control.visibleLabel, rule.direct)) {
+  if (matchesDirect) {
     return "direct";
   }
   if (rule.exact?.includes(normalizeLabel(control.visibleLabel)) === true) {
