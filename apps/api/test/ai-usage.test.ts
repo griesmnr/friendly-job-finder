@@ -539,6 +539,39 @@ describe("a feature label that cannot be forgotten", () => {
     ).toEqual([]);
   });
 
+  it("only the three one-off spend scripts may record NOWHERE (noopUsageRecorder)", () => {
+    // THE HOLE A COMPILER PROBE FOUND on review (and the reason usage.ts's
+    // header no longer claims the type system closes it): `recorder` being
+    // required forces a new call site to NAME a sink, but
+    // `createAnthropicClientFromEnv({ recorder: noopUsageRecorder })`
+    // compiles -- and three shipped scripts model exactly that line. An
+    // ApplyBot worker copying verify-scoring.ts would spend real money,
+    // record nothing, and pass every other guard here.
+    //
+    // So the no-op sink is allowlisted to the three scripts a human runs by
+    // hand, which print their own per-call numbers and must not require a
+    // database. Anything else -- anything that runs on a server, on a
+    // schedule, or in response to a request -- must pass a real recorder.
+    const allowed = [
+      join("scripts", "verify-scoring.ts"),
+      join("scripts", "measure-scoring-fanout.ts"),
+      join("scripts", "eval-resume-titles.ts"),
+      // Defines it.
+      join("src", "integrations", "anthropic", "usage.ts"),
+    ];
+    const offenders = shippedSources()
+      .filter(
+        ({ path, code }) =>
+          /\bnoopUsageRecorder\b/.test(code) && !allowed.some((suffix) => path.endsWith(suffix)),
+      )
+      .map(({ path }) => path);
+
+    expect(
+      offenders,
+      "These files use noopUsageRecorder, which records NOTHING -- they would spend real money invisibly (ticket 838fca8). That sink is only for the three hand-run spend scripts. Pass createDbUsageRecorder({ log: ... }) instead, or add this file to the allowlist in this test with a reason.",
+    ).toEqual([]);
+  });
+
   it("every label is actually wired to a call site, so no label reads as 'spent nothing'", () => {
     // A label with no call site is indistinguishable, in a report, from a
     // feature that cost nothing: you cannot tell "ApplyBot spent nothing"
@@ -553,8 +586,14 @@ describe("a feature label that cannot be forgotten", () => {
       .map(({ code }) => code)
       .join("\n");
     for (const feature of AI_FEATURES) {
-      expect(wired, `AI_FEATURES has "${feature}" but no forFeature("${feature}") call`).toContain(
-        `forFeature("${feature}")`,
+      // A REGEX, not toContain (838fca8 review round): Biome wraps a long
+      // call across lines, so the literal `forFeature("x")` substring can
+      // be absent from a perfectly good call site. Matching across the
+      // whitespace is the difference between a guard and a formatting trap.
+      expect(wired, `AI_FEATURES has "${feature}" but no forFeature("${feature}") call`).toMatch(
+        // The optional trailing comma matters: Biome's own wrapping is
+        // `forFeature(\n  "label",\n)`.
+        new RegExp(`forFeature\\(\\s*"${feature}"\\s*,?\\s*\\)`),
       );
     }
   });

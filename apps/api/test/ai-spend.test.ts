@@ -10,6 +10,7 @@ import { createUser, recordAiUsageEvent } from "../src/db/queries.js";
 import type { AiUsageEvent } from "../src/integrations/anthropic/usage.js";
 import { createDbUsageRecorder } from "../src/integrations/anthropic/usage.js";
 import { SCORING_MODEL } from "../src/matching/scoring.js";
+import { RESUME_ANALYSIS_MODEL } from "../src/resumes/analysis.js";
 import { truncateTestTables } from "./helpers/test-db-guard.js";
 
 // --------------------------------------------------------------------------
@@ -36,7 +37,14 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
-  await truncateTestTables(pool, ["users", "applications", "search_runs", "ai_usage_events"]);
+  await truncateTestTables(pool, [
+    "users",
+    "applications",
+    "resumes",
+    "application_resume_scores",
+    "search_runs",
+    "ai_usage_events",
+  ]);
 });
 
 afterAll(async () => {
@@ -190,6 +198,107 @@ describe("the question this ticket exists to answer", () => {
     expect(report).toContain("no run id");
   });
 
+  it("counts the scoring that ran AFTER completed_at -- the half a run's spend that straddles the window end", async () => {
+    // THE REGRESSION 838fca8's fable review found. finishSearchRun sets
+    // completed_at when FETCHING finishes; scoring is dispatched and never
+    // awaited (src/search/run.ts: "NEVER AWAITED by runOneSource"), so it
+    // outlives the run row. On Nicole's real 68-job run, 34 of 68 scores
+    // were written up to 17.7s after completed_at -- a window bounded by
+    // completed_at reported half the spend under a header naming her run.
+    const user = await createUser("tail@example.com");
+    const startedAt = new Date("2026-12-10T17:00:00Z");
+    const completedAt = new Date("2026-12-10T17:00:48Z");
+    const run = await pool.query<{ id: string }>(
+      "INSERT INTO search_runs (user_id, triggered_by, started_at, completed_at, new_application_count) VALUES ($1, 'manual', $2, $3, 2) RETURNING id",
+      [user.id, startedAt, completedAt],
+    );
+
+    // An application this run created, and a resume to score it against.
+    const application = await pool.query<{ id: string }>(
+      "INSERT INTO applications (user_id, company, role, created_at) VALUES ($1, 'Acme', 'Backend Engineer', $2) RETURNING id",
+      [user.id, new Date("2026-12-10T17:00:20Z")],
+    );
+    const resume = await pool.query<{ id: string }>(
+      "INSERT INTO resumes (correlation_token_hash, user_id, file_name, content_type, file_size, file_bytes, name) VALUES ($1, $2, 'r.pdf', 'application/pdf', 4, $3, 'Resume') RETURNING id",
+      [`tail-${user.id}`, user.id, Buffer.from("%PDF")],
+    );
+    // The score that landed 18s AFTER the run was marked complete: the
+    // only record of when this run's scoring actually stopped.
+    const lastScoreAt = new Date("2026-12-10T17:01:06Z");
+    await pool.query(
+      `INSERT INTO application_resume_scores
+         (application_id, resume_id, match_score, rationale, level_fit, level_fit_note, strengths, gaps, scored_at)
+       VALUES ($1, $2, 80, 'fine', 'well_matched', 'fine', '[]'::jsonb, '[]'::jsonb, $3)`,
+      [application.rows[0].id, resume.rows[0].id, lastScoreAt],
+    );
+
+    // Half the calls inside the fetch window, half in the scoring tail --
+    // the real run's shape.
+    for (const at of [
+      new Date("2026-12-10T17:00:30Z"),
+      new Date("2026-12-10T17:00:47Z"),
+      new Date("2026-12-10T17:00:49Z"), // 1s after completed_at
+      lastScoreAt, // 18s after completed_at
+    ]) {
+      await recordAiUsageEvent(event({ occurredAt: at }));
+    }
+    // ...and one well past the tail, which must still be excluded.
+    await recordAiUsageEvent(event({ occurredAt: new Date("2026-12-10T17:05:00Z") }));
+
+    const args = parseAiSpendArgs(["--run", run.rows[0].id]);
+    const window = await resolveWindow(pool, args);
+    expect(window.to).toEqual(lastScoreAt);
+
+    const groups = await readUsageGroups(pool, window, args.feature);
+    expect(groups[0].calls).toBe(4);
+
+    const report = formatSpendReport(window, groups);
+    expect(report).toContain("18.0s of scoring after it finished fetching");
+    expect(report).toContain("LAST SCORE WRITE");
+  });
+
+  it("falls back to completed_at for a run that scored nothing", async () => {
+    // No checked resumes, scoring disabled, or no new applications: there
+    // is no score write to extend the window to, and the old behaviour is
+    // exactly right.
+    const user = await createUser("noscores@example.com");
+    const completedAt = new Date("2026-12-10T17:00:48Z");
+    const run = await pool.query<{ id: string }>(
+      "INSERT INTO search_runs (user_id, triggered_by, started_at, completed_at) VALUES ($1, 'manual', $2, $3) RETURNING id",
+      [user.id, new Date("2026-12-10T17:00:00Z"), completedAt],
+    );
+    const window = await resolveWindow(pool, parseAiSpendArgs(["--run", run.rows[0].id]));
+    expect(window.to).toEqual(completedAt);
+    expect(window.label).not.toContain("scoring after it finished fetching");
+  });
+
+  it("does not extend a run's window using ANOTHER user's scores", async () => {
+    const mine = await createUser("mine@example.com");
+    const theirs = await createUser("theirs@example.com");
+    const completedAt = new Date("2026-12-10T17:00:48Z");
+    const run = await pool.query<{ id: string }>(
+      "INSERT INTO search_runs (user_id, triggered_by, started_at, completed_at) VALUES ($1, 'manual', $2, $3) RETURNING id",
+      [mine.id, new Date("2026-12-10T17:00:00Z"), completedAt],
+    );
+    const application = await pool.query<{ id: string }>(
+      "INSERT INTO applications (user_id, company, role, created_at) VALUES ($1, 'Hooli', 'Platform Engineer', $2) RETURNING id",
+      [theirs.id, new Date("2026-12-10T17:00:20Z")],
+    );
+    const resume = await pool.query<{ id: string }>(
+      "INSERT INTO resumes (correlation_token_hash, user_id, file_name, content_type, file_size, file_bytes, name) VALUES ($1, $2, 'r.pdf', 'application/pdf', 4, $3, 'Resume') RETURNING id",
+      [`other-${theirs.id}`, theirs.id, Buffer.from("%PDF")],
+    );
+    await pool.query(
+      `INSERT INTO application_resume_scores
+         (application_id, resume_id, match_score, rationale, level_fit, level_fit_note, strengths, gaps, scored_at)
+       VALUES ($1, $2, 80, 'fine', 'well_matched', 'fine', '[]'::jsonb, '[]'::jsonb, $3)`,
+      [application.rows[0].id, resume.rows[0].id, new Date("2026-12-10T17:02:00Z")],
+    );
+
+    const window = await resolveWindow(pool, parseAiSpendArgs(["--run", run.rows[0].id]));
+    expect(window.to).toEqual(completedAt);
+  });
+
   it("--last-run picks the most recent run, and --feature narrows to one feature", async () => {
     const user = await createUser("spend2@example.com");
     await pool.query(
@@ -221,18 +330,36 @@ describe("the question this ticket exists to answer", () => {
   });
 
   it("reports an unpriced model's TOKENS and calls the total incomplete, never $0", async () => {
-    // claude-opus-5-5 (resume analysis) deliberately has no price entry
-    // yet -- see src/integrations/anthropic/pricing.ts. The report must
-    // make that visible rather than quietly pricing it at nothing.
-    await recordAiUsageEvent(event({ feature: "resume_analysis", model: "claude-opus-5-5" }));
+    // A FABRICATED model id, deliberately: both models this app actually
+    // uses are priced (838fca8 review round -- claude-opus-5-5's published
+    // price was added), so the unpriced path needs a model that cannot
+    // ever acquire a price entry. This is the shape of "a new model shipped
+    // and nobody updated pricing.ts yet", which will happen again.
+    const unknownModel = "claude-not-a-real-model-9-9";
+    await recordAiUsageEvent(event({ feature: "resume_analysis", model: unknownModel }));
     const window = await resolveWindow(pool, parseAiSpendArgs(["--days", "365"]));
     const report = formatSpendReport(window, await readUsageGroups(pool, window, null));
 
     expect(report).toContain("UNPRICED");
     expect(report).toContain("TOTAL (INCOMPLETE)");
-    expect(report).toContain("claude-opus-5-5");
+    expect(report).toContain(unknownModel);
     // The token counts are still there to price later.
     expect(report).toContain("cache read 2,773");
+  });
+
+  it("prices BOTH models this app really uses, so neither feature reports UNPRICED", async () => {
+    await recordAiUsageEvent(event({ feature: "match_scoring", model: SCORING_MODEL }));
+    await recordAiUsageEvent(
+      event({ feature: "resume_analysis", model: RESUME_ANALYSIS_MODEL, cacheReadInputTokens: 0 }),
+    );
+    const window = await resolveWindow(pool, parseAiSpendArgs(["--days", "365"]));
+    const report = formatSpendReport(window, await readUsageGroups(pool, window, null));
+
+    expect(report).not.toContain("UNPRICED");
+    expect(report).toContain("TOTAL: $");
+    // Both provenance lines are printed, so no figure looks more
+    // authoritative than the page it was copied from.
+    expect(report).toContain("platform.claude.com/docs/en/about-claude/pricing");
   });
 
   it("says plainly when a window has no calls, instead of printing $0.00000", async () => {

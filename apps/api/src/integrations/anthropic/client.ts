@@ -226,6 +226,11 @@ export function createAnthropicClientProvider(
  * src/server.ts passes createDbUsageRecorder(), the scripts pass
  * noopUsageRecorder.
  *
+ * It does NOT make recording unskippable: passing noopUsageRecorder here
+ * compiles, and that is what a new caller copying one of those scripts
+ * would do. The guard against it is a source-level allowlist in
+ * test/ai-usage.test.ts, not this signature -- see ./usage.ts's header.
+ *
  * The key is passed EXPLICITLY rather than letting `new Anthropic()`
  * resolve credentials on its own: the SDK's own resolution also falls
  * back to ANTHROPIC_AUTH_TOKEN and to `ant auth login` profiles on disk,

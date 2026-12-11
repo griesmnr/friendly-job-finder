@@ -28,13 +28,33 @@
 // an approximation: ai_usage_events has no search_run_id column (the
 // recording seam is the single client-construction site in src/server.ts,
 // which has no run or user in scope -- see the migration's header). So a
-// run's spend is every usage row in that run's TIME WINDOW
-// (started_at .. completed_at, or now() if it never completed). For a
+// run's spend is every usage row in that run's TIME WINDOW. For a
 // single-user app that is exact. Once friends are using it, two overlapping
 // runs' scoring calls land in each other's windows, and the number is a
 // sum, not a slice -- the report says so every time rather than hoping you
 // remember. Narrowing it properly means a run id on the row, which is a
 // follow-up ticket, not a reinterpretation of these numbers.
+//
+// THE WINDOW ENDS AT THE RUN'S LAST SCORE WRITE, NOT AT completed_at, and
+// that distinction is most of this report's accuracy (found by 838fca8's
+// fable review). `finishSearchRun` sets completed_at when the FETCH
+// pipelines finish, while scoring is dispatched and deliberately never
+// awaited -- src/search/run.ts says "NEVER AWAITED by runOneSource" and
+// src/search/scheduler.ts says "scoring outlives the search run that
+// dispatched it". Scoring is the only part of a run that spends money, so
+// it straddles the window end. Measured against Nicole's real 68-job run
+// 0b8d8aeb: 48.7s of fetching, 34 scores written before completed_at and
+// 34 written up to 17.7s AFTER it. A completed_at-bounded window would have
+// printed ~34 calls and ~$0.17 under a header naming her run -- a
+// confident, specific, halved answer to the exact question this ticket
+// exists to answer.
+//
+// So the end is GREATEST(completed_at, last score write) for applications
+// this run created. The scores table is used ONLY to find that INSTANT; the
+// spend itself still comes entirely from ai_usage_events, so this is not a
+// quiet return to counting score rows (which is what the old reconstruction
+// did, and what the seam exists to replace). A run that scored nothing
+// falls back to completed_at.
 // --------------------------------------------------------------------------
 
 import { realpathSync } from "node:fs";
@@ -228,20 +248,38 @@ export async function readUsageGroups(
 /** Resolves --run / --last-run / --days / --since into one window. */
 export async function resolveWindow(db: Queryable, args: AiSpendArgs): Promise<SpendWindow> {
   const runNote =
-    "NOTE: usage rows carry no run id, so this is every AI call in the run's time " +
-    "window. With one user that is exact; with concurrent users it includes theirs too.";
+    "NOTE: usage rows carry no run id, so this is every AI call between the run's " +
+    "start and its LAST SCORE WRITE (scoring is dispatched and never awaited, so it " +
+    "outlives completed_at -- see this script's header). With one user that is exact; " +
+    "with concurrent users it includes theirs too.";
 
   if (args.runId !== null || args.lastRun) {
+    // `last_score_at`: when this run's scoring actually STOPPED. Scoped to
+    // the applications this run created -- this user's, created inside the
+    // run's own fetch window -- because a score written during this run for
+    // an application an EARLIER run created is still this run's spend only
+    // if it happened in this window, which the window bound itself
+    // decides. Returns NULL for a run that scored nothing (no checked
+    // resumes, scoring disabled, no new applications), and the window then
+    // ends at completed_at exactly as before.
+    const runColumns = `r.id, r.user_id, r.started_at, r.completed_at, r.new_application_count,
+            (SELECT max(s.scored_at)
+               FROM application_resume_scores s
+               JOIN applications a ON a.id = s.application_id
+              WHERE a.user_id = r.user_id
+                AND a.created_at >= r.started_at
+                AND a.created_at <= coalesce(r.completed_at, now())) AS last_score_at`;
     const result = await db.query<{
       id: string;
       user_id: string;
       started_at: Date;
       completed_at: Date | null;
       new_application_count: number;
+      last_score_at: Date | null;
     }>(
       args.runId !== null
-        ? "SELECT id, user_id, started_at, completed_at, new_application_count FROM search_runs WHERE id = $1"
-        : "SELECT id, user_id, started_at, completed_at, new_application_count FROM search_runs ORDER BY started_at DESC LIMIT 1",
+        ? `SELECT ${runColumns} FROM search_runs r WHERE r.id = $1`
+        : `SELECT ${runColumns} FROM search_runs r ORDER BY r.started_at DESC LIMIT 1`,
       args.runId !== null ? [args.runId] : [],
     );
     const run = result.rows[0];
@@ -252,14 +290,21 @@ export async function resolveWindow(db: Queryable, args: AiSpendArgs): Promise<S
           : "No search runs recorded yet.",
       );
     }
-    // An unfinished run's window runs to now; a finished one's ends at
-    // completed_at. The end is INCLUSIVE here on purpose: a call that
-    // returned in the same millisecond the run was marked complete belongs
-    // to that run.
+    // An unfinished run's window runs to now; a finished one's to the later
+    // of completed_at and its last score write. The end is INCLUSIVE on
+    // purpose: the call that produced that last score returned in the same
+    // instant it was written, give or take, and it is this run's spend.
+    const fetchEnd = run.completed_at ?? new Date();
+    const to =
+      run.last_score_at !== null && run.last_score_at > fetchEnd ? run.last_score_at : fetchEnd;
+    const scoringTailMs = to.getTime() - fetchEnd.getTime();
     return {
       from: run.started_at,
-      to: run.completed_at ?? new Date(),
-      label: `search run ${run.id} (user ${run.user_id}, ${run.new_application_count} new application(s), ${run.completed_at === null ? "still running" : "completed"})`,
+      to,
+      label:
+        `search run ${run.id} (user ${run.user_id}, ${run.new_application_count} new application(s), ` +
+        `${run.completed_at === null ? "still running" : "completed"}` +
+        `${scoringTailMs > 0 ? `, plus ${(scoringTailMs / 1000).toFixed(1)}s of scoring after it finished fetching` : ""})`,
       runNote,
     };
   }

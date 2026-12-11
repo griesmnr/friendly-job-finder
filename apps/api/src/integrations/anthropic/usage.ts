@@ -29,9 +29,13 @@ import { recordAiUsageEvent } from "../../db/queries.js";
 //      maintains the price table and the report.
 //   3. The provider cannot be built without a UsageRecorder either
 //      (createAnthropicClientFromEnv takes one, with no default), so a new
-//      wiring site cannot construct a client that records nowhere.
+//      wiring site has to SAY where its usage goes. Note the exact claim:
+//      it is forced to name a sink, not to name a real one -- see the third
+//      bullet below.
 //
-// WHAT CAN STILL GO WRONG, stated plainly rather than claimed away:
+// WHAT CAN STILL GO WRONG, stated plainly rather than claimed away. Each of
+// these is caught by a test, not by the compiler, and each test fails with
+// the reason rather than just a diff:
 //
 //   - MISLABELLING. Nothing stops a new call site from asking for
 //     forFeature("match_scoring") and using it for something else. What
@@ -42,11 +46,24 @@ import { recordAiUsageEvent } from "../../db/queries.js";
 //   - BYPASSING THIS MODULE ENTIRELY by constructing `new Anthropic()`
 //     somewhere else. ./client.ts is the only file in apps/api/src or
 //     apps/api/scripts allowed a value import of "@anthropic-ai/sdk", and
-//     test/ai-usage.test.ts enforces that by reading the source tree. It
-//     fails with the reason, not just a diff.
+//     test/ai-usage.test.ts enforces that by reading the source tree.
+//   - NAMING THE NO-OP SINK. This one was a false claim in this header
+//     until 838fca8's review round, and a compiler probe disproved it:
+//     `createAnthropicClientFromEnv({ recorder: noopUsageRecorder })`
+//     compiles perfectly, and the three hand-run spend scripts below model
+//     exactly that line -- so an ApplyBot worker copied from
+//     scripts/verify-scoring.ts would spend real money and record nothing.
+//     The type system does NOT close this. What closes it is a third source
+//     guard in test/ai-usage.test.ts: noopUsageRecorder is allowlisted to
+//     those three scripts, and any other file that mentions it fails the
+//     suite with instructions. Anything that runs on a server, on a
+//     schedule, or in response to a request must pass a real recorder.
 //
-// There is deliberately no "unknown" label and no fallback bucket: with
-// the above, a call either carries a real label or does not compile.
+// There is deliberately no "unknown" label and no fallback bucket: a call
+// either carries a real label or does not compile. Whether it reaches a
+// real SINK is a test-enforced property, not a type-enforced one, and that
+// distinction is worth keeping straight -- the first version of this header
+// did not.
 //
 // ADOPTING THIS FROM A NEW CALL SITE, in full, for whoever writes the next
 // AI feature without having read ticket 838fca8 (ApplyBot's field mapping

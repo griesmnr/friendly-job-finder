@@ -15,8 +15,10 @@ import { createShutdownHandler } from "./shutdown.js";
 //
 // Ticket 838fca8: this is the one construction site, so it is also where
 // per-feature spend recording is turned on. The recorder is REQUIRED by
-// createAnthropicClientFromEnv -- a client that records nowhere cannot be
-// built here by accident -- and writes one ai_usage_events row per call,
+// createAnthropicClientFromEnv, so a client's sink is always stated rather
+// than defaulted (naming the NO-OP sink still compiles -- a source guard in
+// test/ai-usage.test.ts is what keeps that to the three hand-run spend
+// scripts; see usage.ts's header). It writes one ai_usage_events row per call,
 // fire and forget: a failed write is logged and swallowed, never raised
 // into resume analysis or scoring. `() => app.log` is a getter because
 // `app` is built BELOW, from this very provider; it is only evaluated if a

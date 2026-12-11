@@ -21,11 +21,22 @@ import type { AiUsageEvent } from "./usage.js";
 //    an answer. ai-spend.ts prints unpriced models' token counts in their
 //    own section and says the total is incomplete.
 //
-// HOW TO ADD OR CORRECT A MODEL: open Anthropic's pricing page, copy the
-// four per-million-token rates for that exact model id, and add an entry
-// with the date you read it. Cache write is usually 1.25x input and cache
-// read a model-specific reduced rate -- do NOT derive either, because
-// "usually" has been wrong before; copy the published numbers.
+// HOW TO ADD OR CORRECT A MODEL: open Anthropic's pricing page
+// (platform.claude.com/docs/en/about-claude/pricing), copy the four
+// per-million-token rates for that exact model id, and record the date you
+// read it in `source`. Cache write is usually 1.25x input and cache read a
+// model-specific reduced rate -- do NOT derive either, because "usually"
+// has been wrong before: both models below read cache at 0.05x of input,
+// not the standard 0.1x. Copy the published numbers.
+//
+// `cacheWrite` IS THE 5-MINUTE CACHE WRITE PRICE, which is what this app
+// actually spends: both call sites send a bare
+// `cache_control: { type: "ephemeral" }` with no `ttl`, i.e. the default
+// 5-minute cache (see src/matching/scoring.ts's resumeDocument). The
+// published 1-hour write price is higher (2x input rather than 1.25x), and
+// ai_usage_events does not record which TTL a call used -- so if anyone
+// ever sets `ttl: "1h"`, this table needs a second write column and the
+// recorder needs to store the TTL. Until then, one column is honest.
 // --------------------------------------------------------------------------
 
 /** US dollars per million tokens, per token kind. */
@@ -42,23 +53,29 @@ export interface ModelPricePerMTok {
 export const MODEL_PRICES_PER_MTOK: Readonly<Record<string, ModelPricePerMTok>> = {
   // SCORING_MODEL (src/matching/scoring.ts) -- the model Nicole's 68-job
   // search run spent money on, and the one the epic's $0.06549 measurement
-  // was priced with.
+  // was priced with. Note the cache-read rate: 0.05x of input, not the
+  // standard 0.1x, which is specific to Sonnet 5.5 and Opus 5.5.
   "claude-sonnet-5-5": {
     input: 2.0,
     output: 10.0,
     cacheWrite: 2.5,
     cacheRead: 0.1,
-    source: "hand-entered from ticket 9e54e6e's price table, 2026-12-10",
+    source:
+      "platform.claude.com/docs/en/about-claude/pricing, read 2026-12-10 (also matches ticket 9e54e6e's hand-entered table)",
   },
 
-  // DELIBERATELY ABSENT: "claude-opus-5-5", which RESUME_ANALYSIS_MODEL
-  // (src/resumes/analysis.ts) uses. Nobody on this ticket had a verified
-  // published price for it, and the epic is explicit that a stale or
-  // guessed number in a report is worse than no number -- so resume
-  // analysis currently reports TOKENS with its cost flagged unpriced.
-  // Fixing it is a four-number copy-paste from the pricing page into an
-  // entry here; no code change, no migration, and it retroactively prices
-  // every row already recorded.
+  // RESUME_ANALYSIS_MODEL (src/resumes/analysis.ts). Added on 838fca8's
+  // review round: the first pass left this unpriced on the reasoning that a
+  // guessed number is worse than none, which was right -- but the number is
+  // published, so "no price" was just a gap. Read from the same table as
+  // above on the same day.
+  "claude-opus-5-5": {
+    input: 4.0,
+    output: 20.0,
+    cacheWrite: 5.0,
+    cacheRead: 0.2,
+    source: "platform.claude.com/docs/en/about-claude/pricing, read 2026-12-10",
+  },
 };
 
 export function priceFor(model: string): ModelPricePerMTok | null {
