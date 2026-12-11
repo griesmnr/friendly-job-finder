@@ -2671,23 +2671,36 @@ describe("DashboardPage", () => {
   describe("mobile header wrapping (ticket d2449cf)", () => {
     /**
      * jsdom does not run layout, so this suite cannot assert the actual
-     * pixel claim ("no horizontal page scroll at 375px/320px") -- that was
-     * measured directly in real Chromium (via a throwaway harness, since
-     * deleted) against the compiled Tailwind output: before this ticket,
-     * `document.documentElement.scrollWidth` exceeded `clientWidth` at
-     * both 320px and 375px (confirmed on a row with THREE action buttons
-     * -- "Open job page" + "Apply with ApplyBot" + "Not interested" --
-     * plus the status badge, which is the worst case: a backlog/
-     * needs_action row with a jobUrl set); after, scrollWidth equalled
-     * clientWidth at both widths, and the 1280px row was pixel-identical
-     * (same rects, same button height) to its pre-fix measurement. What
-     * this suite CAN and does assert is the mechanism that measurement
-     * depends on: the two-level `flex-wrap` (outer header line, and the
-     * actions cluster itself) with the actions wrapper's old `shrink-0`
-     * removed (shrink-0 is what pinned it to its unwrapped max-content
-     * width and caused the overflow), and the 44px-at-narrow/36px-at-`sm`
-     * touch-target classes on every action button -- not a re-measurement
-     * of layout this test runner cannot perform.
+     * pixel claim ("no horizontal page scroll at any real width") -- that
+     * was measured directly in real Chromium (via a throwaway harness,
+     * since deleted) against the compiled Tailwind output, at eight
+     * widths (320/375/414/641/768/784/900/1280), including a worst-case
+     * fixture (needs_action, all three buttons, the longest badge label,
+     * the toast showing, two score bars, rationale open). What this suite
+     * CAN and does assert is the mechanism that measurement depends on:
+     *
+     *  - The INNER `flex-wrap` on the actions div, with its old `shrink-0`
+     *    removed, is what actually stops the overflow (ablation-confirmed
+     *    in Chromium: reverting either one alone reintroduces it). The
+     *    OUTER `flex-wrap` on the header line is NOT load-bearing for
+     *    overflow -- it earns its place on legibility (keeps company/role
+     *    from being crushed into a sliver next to the actions cluster)
+     *    instead, confirmed by the same ablation showing no overflow
+     *    re-appears with only the outer wrap removed.
+     *  - `ml-auto` on the actions div, which keeps it right-aligned once
+     *    it wraps onto its own full-width line in the 560-783px band
+     *    (iPad-portrait / half-screen-laptop widths) -- `justify-between`
+     *    on the OUTER row left a lone wrapped item at flex-start there,
+     *    a real alignment regression this suite would otherwise miss
+     *    entirely, since it only exists in a width band no device-preset
+     *    viewport (320/375/414/1280) passes through.
+     *  - The 44px-at-narrow/36px-at-`sm` touch-target classes on every
+     *    action button.
+     *
+     * None of this is a re-measurement of layout this test runner cannot
+     * perform -- it is a guard against a future edit silently reverting
+     * one of the specific classes the Chromium measurement already
+     * verified.
      */
     function headerDivs(row: HTMLElement) {
       const badge = within(row).getByTestId("status-badge");
@@ -2733,6 +2746,13 @@ describe("DashboardPage", () => {
       const classes = actionsDiv.className.split(/\s+/);
       expect(classes).toContain("flex-wrap");
       expect(classes).not.toContain("shrink-0");
+      // Ticket d2449cf review fix: `ml-auto` is what keeps this cluster
+      // right-aligned in the 560-783px band, where it wraps onto its own
+      // full-width line below the title but `justify-end` (which governs
+      // only ITS OWN children's wrapping, not its position as an item of
+      // the outer row) can't right-align the div itself against its
+      // sibling.
+      expect(classes).toContain("ml-auto");
       // All three buttons and the badge are still present -- this is a
       // wrapping fix, not a content-removal one.
       expect(screen.getByTestId("apply-manually-button")).toBeInTheDocument();
