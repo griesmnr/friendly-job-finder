@@ -1546,6 +1546,85 @@ export default function DashboardPage() {
               </div>
             </div>
 
+            {/*
+              Ticket 01c4324 (Call 1 of 09b0bf4, decided 2026-12-10 --
+              Nicole's own words, "just one header above the list"): this
+              question used to render INSIDE every card, above that
+              card's own bars -- +19px per card, +950px/+21.2% over a
+              50-card list, for a sentence that carries zero per-card
+              information (it's a column header, not row content, so the
+              eye starts skipping it a few cards in). One copy, here,
+              above the whole list, says it once for the same reader and
+              costs nothing per card.
+
+              Render condition mirrors ResumeScoreBars' own "nothing to
+              show" rule (an empty `resumeScores`, i.e. no checked
+              resumes) rather than inventing a new one: this header has
+              nothing below it to describe when NO visible application
+              has a checked resume (a brand-new account before its first
+              resume is auto-selected, or a status filter/search result
+              that happens to contain none), so it would dangle over a
+              list of cards that render no bars at all. Checked against
+              `visibleApplications` -- the filtered/searched/sorted list
+              actually rendered below -- not the raw `applications`
+              state, so narrowing the list down to zero bar-bearing cards
+              also hides this (and `.some` on the empty-results branch's
+              empty array is vacuously false, so this never renders above
+              the "no matches" message either).
+
+              Left-aligned, not centred -- a departure from Nicole's own
+              stated preference (845838f centred the per-card label), so
+              the reasoning has to actually hold up, not just gesture at
+              "the same problem one level up."
+
+              Measured in a throwaway Chromium harness (real compiled
+              Tailwind, deleted before commit), at 1280px: this page has
+              exactly ONE left margin -- x=192 -- shared by the greeting,
+              the subtitle, the status pills, the search box, the sort
+              toggle, and every card. Centred, the header is the ONLY
+              element on the entire page that breaks that shared margin.
+              It doesn't even land on a different real axis instead: its
+              ink centre would sit at x=640.0, while "Why these scores"'
+              own centred axis is x=644.0 -- a 4px near-miss that reads as
+              slightly OFF, not as deliberately centred on something.
+              Left-aligned keeps the one axis the page already has.
+
+              It also reads as the list's header specifically (not the
+              status pills' or the funnel's) because it's the only NAKED
+              text in that whole stack -- every neighboring control
+              (bordered search input, filled pills, filled toggle) has
+              its own chrome, so the plain muted-foreground sentence
+              doesn't visually join them. Proximity backs this too: 16px
+              above it (the pills/search/sort row) versus 8px below (the
+              list) -- 2:1 toward the list it's actually labelling.
+
+              Caveat: this is a DESKTOP finding. At 375px the string very
+              nearly fills the available width (315.11px of 343px), so
+              left puts its ink at x=16 and centred at x=29.94 -- a
+              13.94px difference, barely perceptible. The phone viewport
+              is also where the +950px/+21.2% scroll cost that motivated
+              this entire ticket actually lives, so the alignment call is
+              close to moot there; it's the desktop case that needed a
+              real reason, and that's the one above.
+
+              text-sm (14px) uppercase-free, not the per-card label's old
+              text-[10px] uppercase/tracking-wide -- that treatment was
+              chosen for a tag-like fragment repeating fifty times down
+              the page. This renders exactly once, in sentence case, and
+              its entire job is reaching a first-time user who doesn't
+              yet know what the bars below mean; uppercase on a full
+              sentence (not a short label) measurably hurts reading speed
+              for no density benefit once it's down to one copy.
+            */}
+            {visibleApplications.some((application) => application.resumeScores.length > 0) && (
+              <p
+                data-testid="resume-score-list-header"
+                className="mb-2 text-sm text-muted-foreground"
+              >
+                How well did your resume(s) score against this job?
+              </p>
+            )}
+
             {visibleApplications.length === 0 ? (
               <p
                 data-testid="application-list-empty"
