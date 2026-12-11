@@ -340,6 +340,21 @@ describe("the question this ticket exists to answer", () => {
     expect(window.to).toEqual(new Date("2026-12-10T17:01:06Z"));
     const groups = await readUsageGroups(pool, window, args.feature);
     expect(groups[0].calls).toBe(2);
+
+    // AND IT DOES NOT CRY WOLF (round-3 review): the window ends at a
+    // MEASURED write and the figure is complete, so the loud cut line must
+    // not fire -- once 50c8135 lands, every old run has later writes, and
+    // a report that shouts on all of them trains the reader to ignore the
+    // one case that matters.
+    const report = formatSpendReport(window, groups);
+    expect(window.truncationNote).toBeUndefined();
+    expect(report).not.toContain("WINDOW CUT");
+    // It says so informationally, in both directions, and keeps the
+    // measured-tail wording in the label.
+    expect(window.laterWritesNote).toContain("2026-12-13T09:00:00.000Z");
+    expect(window.laterWritesNote).toContain("this figure is LOW");
+    expect(window.laterWritesNote).toContain("the figure is complete");
+    expect(window.label).toContain("plus 18.0s of scoring after it finished fetching");
   });
 
   it("caps a tail longer than the grace period and SAYS it truncated, rather than believing it", async () => {
@@ -359,7 +374,7 @@ describe("the question this ticket exists to answer", () => {
     const args = parseAiSpendArgs(["--run", runId]);
     const window = await resolveWindow(pool, args);
     expect(window.to).toEqual(new Date(completedAt.getTime() + SCORING_TAIL_GRACE_MS));
-    expect(window.truncationNote).toContain("WINDOW TRUNCATED");
+    expect(window.truncationNote).toContain("WINDOW CUT AT THE CAP");
     expect(window.truncationNote).toContain("10-minute scoring-tail cap");
     // The label must not read as a measured tail when it is really a cap.
     expect(window.label).toContain("window capped 600.0s after it finished fetching");
@@ -368,8 +383,10 @@ describe("the question this ticket exists to answer", () => {
     const groups = await readUsageGroups(pool, window, args.feature);
     expect(groups[0].calls).toBe(2);
     const report = formatSpendReport(window, groups);
-    expect(report).toContain("WINDOW TRUNCATED");
+    expect(report).toContain("WINDOW CUT AT THE CAP");
     expect(report).toContain(wayLater.toISOString());
+    // Both directions, because the reader cannot tell which they have.
+    expect(report).toContain("this figure is LOW");
   });
 
   it("caps a run's tail at the same user's NEXT run, so back-to-back runs stop swallowing each other", async () => {
@@ -424,6 +441,97 @@ describe("the question this ticket exists to answer", () => {
     const args = parseAiSpendArgs(["--run", runId]);
     const window = await resolveWindow(pool, args);
     expect((await readUsageGroups(pool, window, args.feature))[0].calls).toBe(1);
+  });
+
+  it("a run that never finished ends where the same user's NEXT run started, not at now()", async () => {
+    // FIX 1 (round-3 review). A process killed mid-run -- a Railway
+    // redeploy during a search is enough -- leaves completed_at NULL
+    // forever. The window used to run to now(), so that dead run reported
+    // every later call this user ever made as its own (reproduced: 3 calls
+    // where 1 was right), with no cut line, because the next-run cap was
+    // derived FROM now() and so could never bite.
+    //
+    // A successor is PROOF the first run is dead: the scheduler blocks
+    // same-user concurrency in-process, so only a restart lets B start
+    // while A is unfinished.
+    const user = await createUser("deadrun@example.com");
+    const deadStarted = new Date("2026-12-08T17:00:00Z");
+    const nextStarted = new Date("2026-12-08T18:00:00Z");
+    const deadRun = await seedRun(user.id, deadStarted, null, 0);
+    await seedRun(user.id, nextStarted, new Date("2026-12-08T18:00:50Z"));
+
+    await recordAiUsageEvent(event({ occurredAt: new Date("2026-12-08T17:00:10Z") }));
+    await recordAiUsageEvent(event({ occurredAt: new Date("2026-12-08T18:00:30Z") }));
+    await recordAiUsageEvent(event({ occurredAt: new Date("2026-12-09T12:00:00Z") }));
+
+    const args = parseAiSpendArgs(["--run", deadRun]);
+    const window = await resolveWindow(pool, args);
+    expect(window.to).toEqual(nextStarted);
+    expect((await readUsageGroups(pool, window, args.feature))[0].calls).toBe(1);
+    // And it does not call itself "still running", which it is not.
+    expect(window.label).toContain("never finished");
+    expect(window.label).not.toContain("still running");
+  });
+
+  it("a genuinely in-flight run (no completed_at, no successor) still runs to now()", async () => {
+    const user = await createUser("inflight@example.com");
+    const startedAt = new Date(Date.now() - 30_000);
+    const runId = await seedRun(user.id, startedAt, null, 0);
+    await recordAiUsageEvent(event({ occurredAt: new Date(Date.now() - 10_000) }));
+
+    const args = parseAiSpendArgs(["--run", runId]);
+    const window = await resolveWindow(pool, args);
+    expect(window.to.getTime()).toBeGreaterThan(Date.now() - 5_000);
+    expect((await readUsageGroups(pool, window, args.feature))[0].calls).toBe(1);
+    expect(window.label).toContain("still running");
+  });
+
+  it("does not cap a run at ANOTHER user's next run", async () => {
+    // Pins the per-user filter on the next-run subquery: without it,
+    // somebody else starting a search truncates this user's window.
+    const mine = await createUser("mine-run@example.com");
+    const theirs = await createUser("theirs-run@example.com");
+    const startedAt = new Date("2026-12-10T17:00:00Z");
+    const completedAt = new Date("2026-12-10T17:00:48Z");
+    const runId = await seedRun(mine.id, startedAt, completedAt);
+    // Their run starts 10s into my scoring tail.
+    await seedRun(theirs.id, new Date("2026-12-10T17:00:58Z"), new Date("2026-12-10T17:01:40Z"));
+    await seedScoredApplication(
+      mine.id,
+      new Date("2026-12-10T17:00:20Z"),
+      new Date("2026-12-10T17:01:06Z"),
+    );
+    await recordAiUsageEvent(event({ occurredAt: new Date("2026-12-10T17:01:06Z") }));
+
+    const args = parseAiSpendArgs(["--run", runId]);
+    const window = await resolveWindow(pool, args);
+    expect(window.to).toEqual(new Date("2026-12-10T17:01:06Z"));
+    expect((await readUsageGroups(pool, window, args.feature))[0].calls).toBe(1);
+  });
+
+  it("blames the next run, not the grace period, when the successor started mid-fetch", async () => {
+    // FIX 3: cap_at then sits BELOW completed_at, so the TypeScript floor
+    // holds the window at completed_at. The window must not invert, and
+    // the reason string must name the real cause.
+    const user = await createUser("midfetch@example.com");
+    const startedAt = new Date("2026-12-10T17:00:00Z");
+    const completedAt = new Date("2026-12-10T17:00:48Z");
+    const runId = await seedRun(user.id, startedAt, completedAt);
+    // A successor that began while this run was still fetching (only
+    // reachable after a restart, but the report must still be coherent).
+    await seedRun(user.id, new Date("2026-12-10T17:00:30Z"), new Date("2026-12-10T17:01:20Z"));
+    await seedScoredApplication(
+      user.id,
+      new Date("2026-12-10T17:00:10Z"),
+      new Date("2026-12-10T17:01:06Z"),
+    );
+
+    const window = await resolveWindow(pool, parseAiSpendArgs(["--run", runId]));
+    expect(window.to).toEqual(completedAt);
+    expect(window.from.getTime()).toBeLessThanOrEqual(window.to.getTime());
+    const note = window.truncationNote ?? window.laterWritesNote ?? "";
+    expect(note).toContain("this user's next run started then");
+    expect(note).not.toContain("scoring-tail cap");
   });
 
   it("falls back to completed_at for a run that scored nothing", async () => {
