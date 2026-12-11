@@ -1,0 +1,1293 @@
+import type {
+  ApplicationPreferences,
+  ApplyBotAskEntry,
+  ApplyBotAskReason,
+  ApplyBotDerivation,
+  ApplyBotFillPlan,
+  ApplyBotFillValue,
+  ApplyBotPlanEntry,
+  ApplyBotPolarity,
+  ApplyBotPreferenceKey,
+  ApplyBotQuestion,
+  ApplyBotQuestionShape,
+  ApplyBotRejectedMapping,
+  ApplyBotSkipReason,
+  VoluntaryDisclosures,
+} from "@friendly-job-finder/shared";
+import { isApplyBotPreferenceKey } from "@friendly-job-finder/shared";
+import type { FieldMapperOutcome, FieldMapping } from "./mapper.js";
+import { BOOLEAN_PREFERENCE_KEYS } from "./structural.js";
+import type {
+  FieldInventory,
+  InventoryControl,
+  PostedSalaryRange,
+  StructuralClaim,
+} from "./types.js";
+import {
+  ATTESTATION_PHRASES,
+  BUNDLED_CONSENT_PHRASES,
+  EXPLANATION_REQUIRED_PHRASES,
+  UNTOLD_PERSONAL_DATA_PHRASES,
+  isBooleanControl,
+  isBotCheckControl,
+  isChoiceControl,
+  isFreeTextControl,
+  isOwnWordsControl,
+  isPaymentControl,
+  labelMatches,
+  labelsMateriallyDiverge,
+  normalizeForOptionMatch,
+  normalizeLabel,
+  parseYearsBucket,
+  singlePercentageIn,
+  yesNoOptionFor,
+} from "./vocabulary.js";
+
+/**
+ * THE FILL PLAN (ticket 1a7b0e8; design docs/applybot-form-filling.md §1,
+ * §3.1, §4 and §6).
+ *
+ * Pure functions: a field inventory in, a plan out. For every control a
+ * form rendered, the plan says `fill`, `ask` or `skip`, names the
+ * preference KEY the answer came from, and -- for an ask -- carries the
+ * question verbatim as the user reads it plus the control's own options.
+ *
+ * THREE PROPERTIES THIS FILE EXISTS TO HOLD. Each one is a test, not a
+ * comment; see test/applybot-fill-plan.test.ts.
+ *
+ *  1. NO VALUE COMES FROM A MODEL (§3). Layer 4's output reaches this file
+ *     as at most a `preferenceKey` and a `polarity`, both validated
+ *     against lists we sent. Every value in a plan is computed by the code
+ *     below from the user's stored preferences, the pay range parsed from
+ *     the posting, or the control's own option list. There is no code path
+ *     from model output to a form value: the reply passes through
+ *     `validateSemanticMappings`, which rebuilds each mapping as exactly
+ *     four fields, and the resolvers that produce values are never handed
+ *     a mapping at all -- only the name of the key to resolve.
+ *  2. THE WALK IS OVER THE INVENTORY, NEVER THE PREFERENCE MODEL (§4.2).
+ *     `buildFillPlan` iterates `inventory.controls` and nothing else. A
+ *     preference no form asked about appears nowhere in the plan and can
+ *     never cause a pause -- which is why a user with every salary
+ *     preference NULL applies cleanly to a form with no pay question.
+ *  3. NOTHING FILLS ON ONE READING (§3.1). A key is only answered when
+ *     layer 3 and layer 4 independently agree on it (and on the polarity,
+ *     for a boolean); disagreement is an ask, in both directions.
+ */
+
+/** A resume ApplyBot could attach, if the user consented to that. */
+export interface PlannedResume {
+  fileName: string;
+  contentType: string;
+}
+
+export interface FillPlanInput {
+  inventory: FieldInventory;
+  preferences: ApplicationPreferences;
+  /** Null when the user has no voluntary-disclosures row (it is deletable on its own). */
+  disclosures: VoluntaryDisclosures | null;
+  /** Parsed from THIS posting, or null when none was (design §4.4). */
+  postedSalaryRange: PostedSalaryRange | null;
+  resume: PlannedResume | null;
+  /**
+   * The app's accepted upper bound for a salary, in whole dollars
+   * (design §4.4's second bound check).
+   *
+   * REQUIRED, AND DELIBERATELY A PARAMETER RATHER THAN AN IMPORT. The
+   * design says to import `MAX_ANNUAL_SALARY_USD` from `packages/shared`
+   * "once ticket 5284798 has consolidated it" and to "not add a fourth
+   * copy". 5284798 is still open and labelled `blocked`, so there is
+   * nothing in `packages/shared` to import yet. Taking it as a required
+   * field is the only option that neither adds a fourth copy of the number
+   * nor silently skips the bound check: TypeScript makes every caller
+   * supply it. When 5284798 lands, callers import the shared constant and
+   * pass it here; nothing in this file changes.
+   */
+  maxAnnualSalaryUsd: number;
+  /** Layer 3's claims (see structural.ts). */
+  structuralClaims: readonly StructuralClaim[];
+  /**
+   * Layer 4's reply, exactly as the `FieldMapper` returned it -- or `null`
+   * when there was no call (a caller that has no mapper at all).
+   *
+   * DELIBERATELY THE RAW OUTCOME RATHER THAN VALIDATED MAPPINGS:
+   * `buildFillPlan` validates it itself (`validateSemanticMappings`), so
+   * there is no caller-visible way to hand the plan an unvalidated
+   * mapping, and no second code path for a future caller to forget.
+   *
+   * `null`, and a `skipped` outcome, are not "fill what layer 3 claimed":
+   * the agreement rule has no second opinion to check against, so nothing
+   * fills. That is what a test which forgets to inject a mapper gets --
+   * feature off, never a live call and never a one-reading fill.
+   */
+  semantic: FieldMapperOutcome | null;
+}
+
+/**
+ * Design §3.1 rule 2, DECIDED BY NICOLE 2026-12-10: auto-fill every
+ * `direct` polarity; ask whenever the polarity is `negated` AND the
+ * preference is in this set.
+ *
+ * NOTE A CONTRADICTION IN THE DESIGN DOCUMENT, resolved here in favour of
+ * the decision: §4.1's `requiresSponsorship` row still says "Auto,
+ * including the inverted phrasings ... because the inversion is
+ * mechanical". §3.1 rule 2, Nicole's recorded decision on 70dd4a6, and
+ * this ticket's own body all say ASK on a negated `requiresSponsorship`.
+ * The decision is later and explicit, and it is the thing that makes
+ * never-answer item 8 true as written, so it wins; §4.1's row is stale on
+ * that one point.
+ *
+ * "Plus any clearance field if one is ever stored" -- none is. A clearance
+ * question therefore has no key for either layer to name, so it is
+ * unclaimed and required-unclaimed asks (§6.2). There is a test for that.
+ */
+export const ELIGIBILITY_PREFERENCE_KEYS: ReadonlySet<ApplyBotPreferenceKey> = new Set([
+  "authorizedToWorkInUs",
+  "requiresSponsorship",
+  "usCitizen",
+]);
+
+/**
+ * Keys ApplyBot will not answer when LAYER 4 IS THE ONLY READER. Design
+ * §3.1 allows a layer-4-only control to be filled "for a question with no
+ * structural signal at all the model is the only reader there is" --
+ * except for the never-answer categories, which this set is.
+ */
+export const SINGLE_READING_FORBIDDEN_KEYS: ReadonlySet<ApplyBotPreferenceKey> = new Set([
+  "authorizedToWorkInUs",
+  "requiresSponsorship",
+  "usCitizen",
+  "backgroundCheckConsent",
+  "salaryAsk",
+  "minAnnualSalaryUsd",
+  "skillRatings",
+  "race",
+  "gender",
+  "veteranStatus",
+  "disabilityStatus",
+  "pronouns",
+]);
+
+// ---------------------------------------------------------------------------
+// Outcomes. Every control resolves to exactly one of these, and the
+// required/optional promotion below turns an `unanswered` into an `ask` or
+// a `skip` -- design §6.1's one rule: `required && action !== "fill"` asks.
+// ---------------------------------------------------------------------------
+
+interface FillOutcome {
+  kind: "fill";
+  preferenceKey: ApplyBotPreferenceKey;
+  value: ApplyBotFillValue;
+  derivation: ApplyBotDerivation;
+  polarity: ApplyBotPolarity;
+}
+
+interface UnansweredOutcome {
+  kind: "unanswered";
+  askReason: ApplyBotAskReason;
+  skipReason: ApplyBotSkipReason;
+  preferenceKey: ApplyBotPreferenceKey | null;
+  polarity: ApplyBotPolarity | null;
+  /**
+   * Ask even when the control is optional. Two rules need it, both because
+   * the never-answer list promises a question rather than silence:
+   * never-answer item 6 ("if a form asks for your minimum, that's a
+   * question it brings to you") and §3.1 rule 1's label divergence, which
+   * the design states unconditionally.
+   */
+  forceAsk?: boolean;
+  salaryConflict?: { computedAskUsd: number; floorUsd: number };
+}
+
+type Outcome = FillOutcome | UnansweredOutcome;
+
+function unanswered(
+  askReason: ApplyBotAskReason,
+  skipReason: ApplyBotSkipReason,
+  preferenceKey: ApplyBotPreferenceKey | null = null,
+  extra: Partial<UnansweredOutcome> = {},
+): UnansweredOutcome {
+  return { kind: "unanswered", askReason, skipReason, preferenceKey, polarity: null, ...extra };
+}
+
+// ---------------------------------------------------------------------------
+// Layer-4 validation. The only place a model's reply crosses into this
+// module, and it crosses as two enum-ish fields and nothing else.
+// ---------------------------------------------------------------------------
+
+export interface SemanticValidationResult {
+  mappings: FieldMapping[];
+  rejected: ApplyBotRejectedMapping[];
+}
+
+/**
+ * Narrows a mapper's reply to mappings the plan may consider, and records
+ * what it threw away.
+ *
+ * Every returned object is CONSTRUCTED HERE with exactly four fields, so a
+ * mapper that returns extra properties (a `value`, an `answer`, free text
+ * of any kind) cannot carry them any further -- an attempted injection
+ * becomes a rejected mapping, which is a visible event (§6.7), rather than
+ * a silent pass-through.
+ */
+export function validateSemanticMappings(
+  inventory: FieldInventory,
+  mappings: readonly FieldMapping[],
+): SemanticValidationResult {
+  const knownControlIds = new Set(inventory.controls.map((control) => control.controlId));
+  const seen = new Set<string>();
+  const accepted: FieldMapping[] = [];
+  const rejected: ApplyBotRejectedMapping[] = [];
+
+  for (const mapping of mappings) {
+    if (!knownControlIds.has(mapping.controlId)) {
+      rejected.push({ controlId: String(mapping.controlId), reason: "unknown_control" });
+      continue;
+    }
+    if (seen.has(mapping.controlId)) {
+      rejected.push({ controlId: mapping.controlId, reason: "duplicate_control" });
+      continue;
+    }
+    seen.add(mapping.controlId);
+
+    const key = mapping.preferenceKey;
+    if (mapping.action === "fill") {
+      if (key === null || !isApplyBotPreferenceKey(key)) {
+        rejected.push({ controlId: mapping.controlId, reason: "unknown_preference_key" });
+        continue;
+      }
+      if (BOOLEAN_PREFERENCE_KEYS.has(key) && mapping.polarity === null) {
+        // Nothing says which way to answer a yes/no, so this is not a
+        // claim at all. Dropping it leaves the control to layer 3 alone
+        // (an ask) or unclaimed (an ask when required).
+        rejected.push({ controlId: mapping.controlId, reason: "missing_polarity" });
+        continue;
+      }
+    }
+
+    accepted.push({
+      controlId: mapping.controlId,
+      action: mapping.action,
+      preferenceKey: mapping.action === "fill" ? key : null,
+      polarity: mapping.polarity === "negated" ? "negated" : "direct",
+    });
+  }
+
+  return { mappings: accepted, rejected };
+}
+
+// ---------------------------------------------------------------------------
+// The plan.
+// ---------------------------------------------------------------------------
+
+export function buildFillPlan(input: FillPlanInput): ApplyBotFillPlan {
+  const structural = new Map(input.structuralClaims.map((claim) => [claim.controlId, claim]));
+
+  const validated =
+    input.semantic === null || input.semantic.status !== "mapped"
+      ? null
+      : validateSemanticMappings(input.inventory, input.semantic.mappings);
+  const semantic =
+    validated === null
+      ? null
+      : new Map(validated.mappings.map((mapping) => [mapping.controlId, mapping]));
+
+  const entries: ApplyBotPlanEntry[] = [];
+  const questions: ApplyBotQuestion[] = [];
+  const rejectedMappings: ApplyBotRejectedMapping[] = [...(validated?.rejected ?? [])];
+
+  // THE WALK IS OVER THE CONTROLS THE FORM RENDERED (design §4.2). There
+  // is no second loop over the preference model anywhere in this file.
+  for (const control of input.inventory.controls) {
+    const claim = structural.get(control.controlId) ?? null;
+    const mapping = semantic?.get(control.controlId) ?? null;
+    const outcome = decideControl(control, claim, mapping, semantic !== null, input);
+
+    if (
+      outcome.kind === "unanswered" &&
+      isNeverAnswerReason(outcome.askReason) &&
+      mapping !== null &&
+      mapping.action === "fill"
+    ) {
+      // §6.7: layer 4 named a key the rule table forbids for this control.
+      // Record it so an attempted injection is visible, not silent.
+      rejectedMappings.push({ controlId: control.controlId, reason: "forbidden_for_control" });
+    }
+
+    const entry = toEntry(control, outcome);
+    entries.push(entry);
+    if (entry.action === "ask") questions.push(entry.question);
+  }
+
+  return { entries, questions, rejectedMappings };
+}
+
+/** The never-answer list's own reasons, as opposed to "we had no answer". */
+const NEVER_ANSWER_REASONS: ReadonlySet<ApplyBotAskReason> = new Set<ApplyBotAskReason>([
+  "never_own_words",
+  "never_attestation",
+  "bundled_consent",
+  "never_untold_personal_data",
+  "never_bot_check",
+  "never_credentials",
+  "never_payment",
+  "never_disclose_floor",
+]);
+
+function isNeverAnswerReason(reason: ApplyBotAskReason): boolean {
+  return NEVER_ANSWER_REASONS.has(reason);
+}
+
+function toEntry(control: InventoryControl, outcome: Outcome): ApplyBotPlanEntry {
+  const label = control.visibleLabel.trim();
+  if (outcome.kind === "fill") {
+    return {
+      action: "fill",
+      controlId: control.controlId,
+      preferenceKey: outcome.preferenceKey,
+      value: outcome.value,
+      derivation: outcome.derivation,
+      polarity: outcome.polarity,
+      label,
+    };
+  }
+
+  // DESIGN §6.1, the one rule: a required control that is not filled asks.
+  // `forceAsk` adds the two rules that ask even when optional.
+  if (control.required || outcome.forceAsk === true) {
+    const ask: ApplyBotAskEntry = {
+      action: "ask",
+      controlId: control.controlId,
+      preferenceKey: outcome.preferenceKey,
+      reason: outcome.askReason,
+      question: buildQuestion(control, outcome.askReason, outcome.preferenceKey),
+      polarity: outcome.polarity,
+      label,
+    };
+    if (outcome.salaryConflict !== undefined) ask.salaryConflict = outcome.salaryConflict;
+    return ask;
+  }
+
+  return {
+    action: "skip",
+    controlId: control.controlId,
+    preferenceKey: outcome.preferenceKey,
+    reason: outcome.skipReason,
+    question:
+      label === "" ? null : buildQuestion(control, outcome.askReason, outcome.preferenceKey),
+    label,
+  };
+}
+
+function buildQuestion(
+  control: InventoryControl,
+  reason: ApplyBotAskReason,
+  preferenceKey: ApplyBotPreferenceKey | null,
+): ApplyBotQuestion {
+  return {
+    controlId: control.controlId,
+    // VERBATIM, as the user reads it on the form (design §6.8). Never the
+    // accessible name, never a paraphrase.
+    text: control.visibleLabel.trim(),
+    shape: questionShape(control),
+    options: (control.options ?? []).map((option) => ({
+      value: option.value,
+      label: option.label,
+    })),
+    required: control.required,
+    reason,
+    preferenceKey,
+  };
+}
+
+function questionShape(control: InventoryControl): ApplyBotQuestionShape {
+  switch (control.kind) {
+    case "number":
+      return "number";
+    case "date":
+      return "date";
+    case "file":
+      return "file";
+    case "checkbox":
+      return "boolean";
+    case "multi_select":
+      return "multi_choice";
+    case "radio_group":
+    case "select":
+    case "combobox":
+      return isBooleanControl(control) ? "boolean" : "choice";
+    default:
+      return "text";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// One control.
+// ---------------------------------------------------------------------------
+
+function decideControl(
+  control: InventoryControl,
+  claim: StructuralClaim | null,
+  mapping: FieldMapping | null,
+  hasSemanticReading: boolean,
+  input: FillPlanInput,
+): Outcome {
+  // ---- The never-answer classes that depend on nothing but the control.
+  // These run FIRST so that no mapping, from either layer, can route
+  // around them.
+  if (isBotCheckControl(control)) {
+    return unanswered("never_bot_check", "never_answered");
+  }
+  if (control.kind === "password") {
+    return unanswered("never_credentials", "never_answered");
+  }
+  if (isPaymentControl(control)) {
+    return unanswered("never_payment", "never_answered");
+  }
+  if (labelMatches(control.visibleLabel, UNTOLD_PERSONAL_DATA_PHRASES)) {
+    // Never-answer item 7. "The reason it can't get this wrong is that it
+    // has nowhere to get them from" -- but a layer that mapped "Street
+    // address" to `city` would get it wrong anyway, so the refusal is
+    // explicit rather than implied.
+    return unanswered("never_untold_personal_data", "never_answered");
+  }
+  if (isOwnWordsControl(control)) {
+    return unanswered("never_own_words", "never_answered");
+  }
+
+  // ---- Design §3.1 rule 1's cross-check.
+  if (labelsMateriallyDiverge(control.visibleLabel, control.accessibleName)) {
+    return unanswered("label_divergence", "never_answered", null, { forceAsk: true });
+  }
+
+  // ---- §6.7's ORDERED attestation / consent rule. The ordering IS the
+  // rule: a flat attestation match would quietly make
+  // `backgroundCheckConsent` a field the user can set and ApplyBot can
+  // never use, because the attestation vocabulary contains "consent".
+  const consentIsInPlay =
+    claim?.preferenceKey === "backgroundCheckConsent" ||
+    (mapping?.action === "fill" && mapping.preferenceKey === "backgroundCheckConsent");
+  if (consentIsInPlay && labelMatches(control.visibleLabel, BUNDLED_CONSENT_PHRASES)) {
+    return unanswered("bundled_consent", "never_answered", "backgroundCheckConsent");
+  }
+
+  const resolution = agree(control, claim, mapping, hasSemanticReading);
+
+  if (
+    labelMatches(control.visibleLabel, ATTESTATION_PHRASES) &&
+    !(resolution.kind === "agreed" && resolution.preferenceKey === "backgroundCheckConsent")
+  ) {
+    // Never-answer item 2, absolute: no privacy-notice acknowledgement, no
+    // accuracy attestation, no pre-approval. Nicole declined both escape
+    // hatches on 2026-12-10, so there is no "unless" clause to add here.
+    return unanswered("never_attestation", "never_answered", resolution.preferenceKey ?? null);
+  }
+
+  if (resolution.kind !== "agreed") return resolution.outcome;
+
+  const { preferenceKey, polarity } = resolution;
+
+  // ---- §3.1 rule 2 (Nicole, 2026-12-10). Every negation is recorded
+  // either way: the ask entry below carries `polarity: "negated"`.
+  if (polarity === "negated" && ELIGIBILITY_PREFERENCE_KEYS.has(preferenceKey)) {
+    return unanswered("negated_eligibility", "never_answered", preferenceKey, {
+      polarity: "negated",
+    });
+  }
+
+  const outcome = resolveByKey(preferenceKey, polarity, control, input);
+  if (outcome.kind === "unanswered" && outcome.polarity === null) {
+    return { ...outcome, polarity };
+  }
+  return outcome;
+}
+
+type Resolution =
+  | { kind: "agreed"; preferenceKey: ApplyBotPreferenceKey; polarity: ApplyBotPolarity }
+  | { kind: "unresolved"; outcome: UnansweredOutcome; preferenceKey: ApplyBotPreferenceKey | null };
+
+/**
+ * Design §3.1's agreement rule, over the WHOLE inventory rather than the
+ * residue: layer 4 sees every control, and nothing is filled unless both
+ * layers independently name the same key (and, for a boolean, the same
+ * polarity).
+ */
+function agree(
+  control: InventoryControl,
+  claim: StructuralClaim | null,
+  mapping: FieldMapping | null,
+  hasSemanticReading: boolean,
+): Resolution {
+  if (!hasSemanticReading) {
+    // No second reading exists for any control. Nothing can be filled;
+    // the plan is honest about why.
+    return {
+      kind: "unresolved",
+      preferenceKey: claim?.preferenceKey ?? null,
+      outcome: unanswered(
+        "semantic_mapping_unavailable",
+        "unclaimed_optional",
+        claim?.preferenceKey ?? null,
+      ),
+    };
+  }
+
+  if (mapping !== null && mapping.action === "ask") {
+    return {
+      kind: "unresolved",
+      preferenceKey: claim?.preferenceKey ?? null,
+      outcome: unanswered(
+        "semantic_requests_ask",
+        "unclaimed_optional",
+        claim?.preferenceKey ?? null,
+      ),
+    };
+  }
+
+  const semanticKey = mapping !== null && mapping.action === "fill" ? mapping.preferenceKey : null;
+  const semanticPolarity = mapping?.polarity ?? "direct";
+
+  if (claim !== null && semanticKey !== null) {
+    if (claim.preferenceKey !== semanticKey) {
+      return {
+        kind: "unresolved",
+        preferenceKey: claim.preferenceKey,
+        outcome: unanswered("layer_disagreement", "unclaimed_optional", claim.preferenceKey),
+      };
+    }
+    if (BOOLEAN_PREFERENCE_KEYS.has(semanticKey) && claim.polarity !== semanticPolarity) {
+      return {
+        kind: "unresolved",
+        preferenceKey: claim.preferenceKey,
+        outcome: unanswered("layer_disagreement", "unclaimed_optional", claim.preferenceKey, {
+          polarity: claim.polarity,
+        }),
+      };
+    }
+    return { kind: "agreed", preferenceKey: semanticKey, polarity: claim.polarity };
+  }
+
+  if (claim !== null && semanticKey === null) {
+    // "A control only layer 3 claims is Ask." This is the §3.1 mitigation
+    // that catches `#phone` labelled "Emergency contact phone": layer 3's
+    // phone rule claims it, layer 4 has no key for it, so it is asked
+    // rather than filled.
+    return {
+      kind: "unresolved",
+      preferenceKey: claim.preferenceKey,
+      outcome: unanswered("structural_only", "unclaimed_optional", claim.preferenceKey, {
+        polarity: claim.polarity,
+      }),
+    };
+  }
+
+  if (claim === null && semanticKey !== null) {
+    if (SINGLE_READING_FORBIDDEN_KEYS.has(semanticKey)) {
+      return {
+        kind: "unresolved",
+        preferenceKey: semanticKey,
+        outcome: unanswered("semantic_only_sensitive", "unclaimed_optional", semanticKey, {
+          polarity: semanticPolarity,
+        }),
+      };
+    }
+    return { kind: "agreed", preferenceKey: semanticKey, polarity: semanticPolarity };
+  }
+
+  // Unclaimed by construction (§6.2). There is no "unrecognised but
+  // probably fine" branch to get wrong.
+  return {
+    kind: "unresolved",
+    preferenceKey: null,
+    outcome: unanswered("no_stored_answer", "unclaimed_optional"),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Design §4.1's mapping table, and §4.4's salary cases, as code.
+//
+// Every function below reads the user's stored data and the control. None
+// of them receives a mapping, a model reply, or anything derived from one:
+// by the time control reaches here, layer 4 has contributed exactly one
+// thing -- the name of the key being resolved.
+// ---------------------------------------------------------------------------
+
+function resolveByKey(
+  key: ApplyBotPreferenceKey,
+  polarity: ApplyBotPolarity,
+  control: InventoryControl,
+  input: FillPlanInput,
+): Outcome {
+  const prefs = input.preferences;
+
+  switch (key) {
+    case "firstName":
+    case "middleName":
+    case "lastName":
+      return textFill(key, prefs[key], control, "stored");
+    case "fullName":
+      return fullNameFill(prefs, control);
+    case "email":
+      return textFill(key, prefs.email, control, "stored");
+    case "phone":
+      return textFill(key, prefs.phone, control, "stored");
+    case "city":
+      return locationFill(key, prefs.city, control);
+    case "currentLocation":
+      return locationFill(key, prefs.currentLocation, control);
+    case "linkedinUrl":
+      return textFill(key, prefs.linkedinUrl, control, "stored");
+    case "githubUrl":
+      return textFill(key, prefs.githubUrl, control, "stored");
+
+    case "authorizedToWorkInUs":
+      return workAuthorizationFill(prefs.authorizedToWorkInUs, polarity, control);
+    case "requiresSponsorship":
+      return eligibilityBooleanFill(key, prefs.requiresSponsorship, polarity, control);
+    case "usCitizen":
+      return eligibilityBooleanFill(key, prefs.usCitizen, polarity, control);
+
+    case "canStartImmediately":
+      // §4.1: Auto for the yes/no, Ask for a date or a notice period in
+      // weeks -- we store a boolean, not a date.
+      return booleanFill(key, prefs.canStartImmediately, polarity, control);
+    case "willingToRelocate":
+      return booleanFill(key, prefs.willingToRelocate, polarity, control);
+    case "officeDaysOk":
+      // §4.1: Ask when it asks for a specific NUMBER of days.
+      return booleanFill(key, prefs.officeDaysOk, polarity, control);
+    case "maxTravelPercent":
+      return travelFill(prefs.maxTravelPercent, polarity, control);
+
+    case "salaryAsk":
+      return salaryAskFill(control, input);
+    case "minAnnualSalaryUsd":
+      // NEVER-ANSWER ITEM 6, and §4.1's "Ask. Never auto". The floor is a
+      // walk-away number, not an opening offer: typed into a "desired
+      // salary" box it costs the user real money in a negotiation they
+      // never knew had started, and item 5 does not catch it because the
+      // floor IS a number they set. Disclosing a negotiating floor is a
+      // decision, not a fill -- so this asks whether the control is
+      // required or not.
+      return unanswered("never_disclose_floor", "never_answered", key, { forceAsk: true });
+
+    case "optInNewsletters":
+    case "optInJobAlerts":
+    case "optInSms":
+    case "optInWhatsapp":
+      return optInFill(key, prefs[key], polarity, control);
+
+    case "hasOutsideBusiness":
+    case "hasNonCompete":
+    case "hasGovernmentTiesOrConflicts":
+      return backgroundBooleanFill(key, prefs[key], polarity, control);
+    case "backgroundCheckConsent":
+      return backgroundCheckConsentFill(prefs.backgroundCheckConsent, polarity, control);
+
+    case "yearsOfExperience":
+      return yearsOfExperienceFill(prefs.yearsOfExperience, control);
+    case "skillRatings":
+      return skillRatingFill(prefs.skillRatings, control);
+    case "aiToolsUsed":
+      return aiToolsFill(prefs.aiToolsUsed, control);
+    case "howDidYouHearAboutUs":
+      // §4.1: Auto for a free-text input, Ask for an enum -- our stored
+      // value is free text and may not be one of the options, and picking
+      // the closest one is guessing.
+      return locationLikeTextFill(key, prefs.howDidYouHearAboutUs, control);
+
+    case "resumeFile":
+      return resumeFill(control, input);
+
+    case "race":
+    case "gender":
+    case "veteranStatus":
+    case "disabilityStatus":
+    case "pronouns":
+      return voluntaryDisclosureFill(key, input.disclosures?.[key] ?? null, control);
+  }
+}
+
+// ---- Text ----------------------------------------------------------------
+
+function textFill(
+  key: ApplyBotPreferenceKey,
+  stored: string | null,
+  control: InventoryControl,
+  derivation: ApplyBotDerivation,
+): Outcome {
+  if (!isFreeTextControl(control)) return unanswered("shape_mismatch", "no_matching_option", key);
+  const value = stored?.trim() ?? "";
+  if (value === "") return unanswered("no_stored_answer", "no_stored_answer", key);
+  return {
+    kind: "fill",
+    preferenceKey: key,
+    value: { kind: "text", text: value },
+    derivation,
+    polarity: "direct",
+  };
+}
+
+function fullNameFill(prefs: ApplicationPreferences, control: InventoryControl): Outcome {
+  if (!isFreeTextControl(control)) {
+    return unanswered("shape_mismatch", "no_matching_option", "fullName");
+  }
+  const first = prefs.firstName?.trim() ?? "";
+  const last = prefs.lastName?.trim() ?? "";
+  // Both halves are required. A "full name" box holding only a first name
+  // is not a reversible composition of what the user stored; it is a
+  // partial answer to a question the form asked in full.
+  if (first === "" || last === "") {
+    return unanswered("no_stored_answer", "no_stored_answer", "fullName");
+  }
+  const middle = prefs.middleName?.trim() ?? "";
+  const text = [first, middle, last].filter((part) => part !== "").join(" ");
+  return {
+    kind: "fill",
+    preferenceKey: "fullName",
+    value: { kind: "text", text },
+    derivation: "composed_name",
+    polarity: "direct",
+  };
+}
+
+/**
+ * §4.1's `city` / `currentLocation` row: Auto for a free-text input, Ask
+ * for a typeahead/enum that requires picking one of a fixed list that may
+ * not contain the user's answer. Greenhouse renders both as async
+ * comboboxes whose options are not in the inventory at all (§2.1).
+ */
+function locationFill(
+  key: ApplyBotPreferenceKey,
+  stored: string | null,
+  control: InventoryControl,
+): Outcome {
+  if (isFreeTextControl(control)) return textFill(key, stored, control, "stored");
+  return unanswered("enum_may_not_match", "no_matching_option", key);
+}
+
+/** Same rule, for the other free-text-only field (`howDidYouHearAboutUs`). */
+function locationLikeTextFill(
+  key: ApplyBotPreferenceKey,
+  stored: string | null,
+  control: InventoryControl,
+): Outcome {
+  return locationFill(key, stored, control);
+}
+
+// ---- Booleans ------------------------------------------------------------
+
+function booleanValue(control: InventoryControl, answer: boolean): ApplyBotFillValue | null {
+  if (control.kind === "checkbox") return { kind: "boolean", checked: answer };
+  const option = yesNoOptionFor(control, answer);
+  return option === null ? null : { kind: "option", option };
+}
+
+function booleanFill(
+  key: ApplyBotPreferenceKey,
+  stored: boolean | null,
+  polarity: ApplyBotPolarity,
+  control: InventoryControl,
+  derivationWhenDirect: ApplyBotDerivation = "stored",
+): Outcome {
+  if (!isBooleanControl(control)) {
+    return unanswered("shape_mismatch", "no_matching_option", key);
+  }
+  // NULL is "the user has not answered" and is NEVER read as "no" -- the
+  // schema's own discipline, which §4 says this design depends on
+  // completely.
+  if (stored === null) return unanswered("no_stored_answer", "no_stored_answer", key);
+  const answer = polarity === "negated" ? !stored : stored;
+  const value = booleanValue(control, answer);
+  if (value === null) return unanswered("shape_mismatch", "no_matching_option", key);
+  return {
+    kind: "fill",
+    preferenceKey: key,
+    value,
+    derivation: polarity === "negated" ? "negated" : derivationWhenDirect,
+    polarity,
+  };
+}
+
+const US_TOKENS = ["united states", "usa", "u.s.", "u.s", "america"] as const;
+
+function mentionsTheUs(label: string): boolean {
+  const normalized = normalizeLabel(label);
+  if (US_TOKENS.some((token) => normalized.includes(token))) return true;
+  return /(^|\s)us(\s|$)/.test(normalized);
+}
+
+/**
+ * §4.1's `authorizedToWorkInUs` row, which has two Ask cases a plain
+ * boolean fill would miss: an enum of authorisation TYPES (measured:
+ * Vercel's "Please choose the option that describes your work
+ * authorization" -- a boolean cannot pick among four visa categories), and
+ * a question that is not unambiguously about US work authorisation.
+ */
+function workAuthorizationFill(
+  stored: boolean | null,
+  polarity: ApplyBotPolarity,
+  control: InventoryControl,
+): Outcome {
+  if (isChoiceControl(control) && !isBooleanControl(control)) {
+    return unanswered("authorization_enum", "no_matching_option", "authorizedToWorkInUs");
+  }
+  if (!mentionsTheUs(control.visibleLabel)) {
+    return unanswered(
+      "authorization_country_unclear",
+      "no_matching_option",
+      "authorizedToWorkInUs",
+    );
+  }
+  return booleanFill("authorizedToWorkInUs", stored, polarity, control);
+}
+
+/** `requiresSponsorship` / `usCitizen`: an enum of types is not a boolean either. */
+function eligibilityBooleanFill(
+  key: ApplyBotPreferenceKey,
+  stored: boolean | null,
+  polarity: ApplyBotPolarity,
+  control: InventoryControl,
+): Outcome {
+  if (isChoiceControl(control) && !isBooleanControl(control)) {
+    return unanswered("authorization_enum", "no_matching_option", key);
+  }
+  return booleanFill(key, stored, polarity, control);
+}
+
+/**
+ * §4.1's three background rows: Auto for the plain yes/no, Ask whenever
+ * the control also demands an explanation ("if yes, describe") -- the
+ * description is free text, which is in the never list.
+ */
+function backgroundBooleanFill(
+  key: ApplyBotPreferenceKey,
+  stored: boolean | null,
+  polarity: ApplyBotPolarity,
+  control: InventoryControl,
+): Outcome {
+  if (labelMatches(control.visibleLabel, EXPLANATION_REQUIRED_PHRASES)) {
+    return unanswered("explanation_required", "never_answered", key);
+  }
+  return booleanFill(key, stored, polarity, control);
+}
+
+/**
+ * §4.1: Auto only when `true`. When `false` or unset, Ask -- a form that
+ * requires consent and gets "no" is an application that fails, and the
+ * user should decide that rather than discover it. Never auto-`true`.
+ *
+ * Reached only after §6.7's bundling check in `decideControl`: this is the
+ * one consent ApplyBot can give, and only when the box is that consent
+ * alone.
+ */
+function backgroundCheckConsentFill(
+  stored: boolean,
+  polarity: ApplyBotPolarity,
+  control: InventoryControl,
+): Outcome {
+  if (!stored) {
+    return unanswered("consent_not_given", "never_answered", "backgroundCheckConsent");
+  }
+  if (!isBooleanControl(control)) {
+    return unanswered("shape_mismatch", "no_matching_option", "backgroundCheckConsent");
+  }
+  return booleanFill("backgroundCheckConsent", stored, polarity, control);
+}
+
+/**
+ * §4.1's opt-in row: Auto, and ALWAYS to the stored value, which is
+ * `false` unless turned on. Never ticked by default, never ticked because
+ * the form pre-ticked it -- a pre-ticked opt-in whose stored value is
+ * `false` is actively UNticked (never-answer item 10).
+ */
+function optInFill(
+  key: ApplyBotPreferenceKey,
+  stored: boolean,
+  polarity: ApplyBotPolarity,
+  control: InventoryControl,
+): Outcome {
+  const unticking = control.preChecked === true && !stored && polarity === "direct";
+  return booleanFill(key, stored, polarity, control, unticking ? "opt_in_untick" : "stored");
+}
+
+// ---- Numbers and buckets -------------------------------------------------
+
+/**
+ * §4.1's `maxTravelPercent` row. The honest answer to "able to travel up
+ * to 60%?" from a stored maximum of 40 is NO, and that is an Auto answer
+ * too -- never-answer item 3's worked case, in the other direction.
+ */
+function travelFill(
+  stored: number | null,
+  polarity: ApplyBotPolarity,
+  control: InventoryControl,
+): Outcome {
+  const key: ApplyBotPreferenceKey = "maxTravelPercent";
+  if (stored === null) return unanswered("no_stored_answer", "no_stored_answer", key);
+
+  if (isBooleanControl(control)) {
+    const threshold = singlePercentageIn(control.visibleLabel);
+    if (threshold === null) {
+      return unanswered("shape_mismatch", "no_matching_option", key);
+    }
+    const answer = polarity === "negated" ? !(threshold <= stored) : threshold <= stored;
+    const value = booleanValue(control, answer);
+    if (value === null) return unanswered("shape_mismatch", "no_matching_option", key);
+    return { kind: "fill", preferenceKey: key, value, derivation: "travel_threshold", polarity };
+  }
+
+  if (control.kind === "number") {
+    return {
+      kind: "fill",
+      preferenceKey: key,
+      value: { kind: "number", number: stored },
+      derivation: "stored",
+      polarity: "direct",
+    };
+  }
+
+  if (isChoiceControl(control)) {
+    const exact =
+      exactOptionMatch(control, `${stored}%`) ?? exactOptionMatch(control, String(stored));
+    if (exact !== null) {
+      return {
+        kind: "fill",
+        preferenceKey: key,
+        value: { kind: "option", option: exact },
+        derivation: "exact_option_match",
+        polarity: "direct",
+      };
+    }
+    // §4.1: Ask when the control is an enum whose buckets straddle the
+    // stored value.
+    return unanswered("enum_may_not_match", "no_matching_option", key);
+  }
+
+  if (isFreeTextControl(control)) {
+    return {
+      kind: "fill",
+      preferenceKey: key,
+      value: { kind: "text", text: String(stored) },
+      derivation: "stored",
+      polarity: "direct",
+    };
+  }
+  return unanswered("shape_mismatch", "no_matching_option", key);
+}
+
+/**
+ * §4.1's `yearsOfExperience` row: Auto for a number input; Auto for an
+ * enum whose bucket unambiguously contains the stored value; Ask when
+ * buckets straddle it. "Unambiguously" is implemented as exactly one
+ * parseable bucket containing the value -- zero or two or more is an Ask.
+ */
+function yearsOfExperienceFill(stored: number | null, control: InventoryControl): Outcome {
+  const key: ApplyBotPreferenceKey = "yearsOfExperience";
+  if (stored === null) return unanswered("no_stored_answer", "no_stored_answer", key);
+
+  if (control.kind === "number") {
+    return {
+      kind: "fill",
+      preferenceKey: key,
+      value: { kind: "number", number: stored },
+      derivation: "stored",
+      polarity: "direct",
+    };
+  }
+  if (isChoiceControl(control)) {
+    const containing = (control.options ?? []).filter((option) => {
+      const bucket = parseYearsBucket(option.label) ?? parseYearsBucket(option.value);
+      if (bucket === null) return false;
+      return stored >= bucket.min && (bucket.max === null || stored <= bucket.max);
+    });
+    if (containing.length === 1) {
+      return {
+        kind: "fill",
+        preferenceKey: key,
+        value: { kind: "option", option: containing[0].value },
+        derivation: "experience_bucket",
+        polarity: "direct",
+      };
+    }
+    return unanswered("enum_may_not_match", "no_matching_option", key);
+  }
+  if (isFreeTextControl(control)) {
+    return {
+      kind: "fill",
+      preferenceKey: key,
+      value: { kind: "text", text: String(stored) },
+      derivation: "stored",
+      polarity: "direct",
+    };
+  }
+  return unanswered("shape_mismatch", "no_matching_option", key);
+}
+
+/**
+ * §4.1's `skillRatings` row: Auto ONLY on an exact skill-name match, and
+ * only when the form's scale is mappable to 0-10 without rounding that
+ * changes the claim. Ask otherwise. Never rate a skill that is not in the
+ * map (epic c02e645's truthfulness rule, never-answer item 9).
+ *
+ * "Mappable without rounding" is implemented as: the control offers the
+ * integers of a 0-10 or 1-10 scale as its options, and the stored rating
+ * is one of them. A bare number input is an Ask, because nothing in the
+ * inventory says what scale it is on -- a 7/10 typed into a 1-5 box is a
+ * false claim about the user's own skill.
+ */
+function skillRatingFill(skillRatings: Record<string, number>, control: InventoryControl): Outcome {
+  const key: ApplyBotPreferenceKey = "skillRatings";
+  const label = normalizeLabel(control.visibleLabel);
+  const matches = Object.keys(skillRatings).filter((skill) => {
+    const normalized = normalizeLabel(skill);
+    return normalized !== "" && label.includes(normalized);
+  });
+  if (matches.length !== 1) return unanswered("no_stored_answer", "no_stored_answer", key);
+
+  const rating = skillRatings[matches[0]];
+  const options = control.options ?? [];
+  const numbers = options.map((option) => Number.parseInt(option.value, 10));
+  const allNumeric = numbers.length > 0 && numbers.every((value) => Number.isInteger(value));
+  if (!allNumeric) return unanswered("shape_mismatch", "no_matching_option", key);
+  const min = Math.min(...numbers);
+  const max = Math.max(...numbers);
+  if (max !== 10 || (min !== 0 && min !== 1)) {
+    return unanswered("enum_may_not_match", "no_matching_option", key);
+  }
+  const index = numbers.indexOf(rating);
+  if (index === -1) return unanswered("enum_may_not_match", "no_matching_option", key);
+  return {
+    kind: "fill",
+    preferenceKey: key,
+    value: { kind: "option", option: options[index].value },
+    derivation: "stored",
+    polarity: "direct",
+  };
+}
+
+/**
+ * §4.1's `aiToolsUsed` row: Auto for the intersection with the form's
+ * options. NEVER add an option that is not in the stored list.
+ */
+function aiToolsFill(aiToolsUsed: string[], control: InventoryControl): Outcome {
+  const key: ApplyBotPreferenceKey = "aiToolsUsed";
+  if (!isChoiceControl(control)) return unanswered("shape_mismatch", "no_matching_option", key);
+  const stored = new Set(aiToolsUsed.map(normalizeForOptionMatch).filter((entry) => entry !== ""));
+  if (stored.size === 0) return unanswered("no_stored_answer", "no_stored_answer", key);
+  const chosen = (control.options ?? [])
+    .filter(
+      (option) =>
+        stored.has(normalizeForOptionMatch(option.value)) ||
+        stored.has(normalizeForOptionMatch(option.label)),
+    )
+    .map((option) => option.value);
+  if (chosen.length === 0) return unanswered("no_stored_answer", "no_matching_option", key);
+  return {
+    kind: "fill",
+    preferenceKey: key,
+    value: { kind: "options", options: chosen },
+    derivation: "option_intersection",
+    polarity: "direct",
+  };
+}
+
+function exactOptionMatch(control: InventoryControl, stored: string): string | null {
+  const wanted = normalizeForOptionMatch(stored);
+  if (wanted === "") return null;
+  for (const option of control.options ?? []) {
+    if (
+      normalizeForOptionMatch(option.value) === wanted ||
+      normalizeForOptionMatch(option.label) === wanted
+    ) {
+      return option.value;
+    }
+  }
+  return null;
+}
+
+// ---- Pay (design §4.4) ---------------------------------------------------
+
+/**
+ * §4.4's table, in order. The three gates it separates are: does this form
+ * even ask (handled by the inventory walk -- a form with no pay control
+ * never reaches this function at all), is the box required, is there
+ * anything to compute from, and does the user know what they want.
+ *
+ * There is NO salary-specific blocking gate anywhere: an unanswered
+ * salary question is one entry in a pause's list of questions, resolved in
+ * the same round trip as the others. §4.4 item 1 calls that the strongest
+ * evidence that the required-with-no-answer rule is the right shape.
+ */
+function salaryAskFill(control: InventoryControl, input: FillPlanInput): Outcome {
+  const key: ApplyBotPreferenceKey = "salaryAsk";
+  const prefs = input.preferences;
+
+  // "Yes, optional | any | any -> Leaves it blank, recorded as skipped
+  // with the question text. An optional pay box is the one place where
+  // saying nothing is a legitimate position, and it is reversible. Never
+  // pause on it."
+  if (!control.required) {
+    return unanswered("salary_ask_not_chosen", "salary_optional", key);
+  }
+
+  if (prefs.salaryAsk === null) {
+    // The USER-shaped reason: fixed once, in preferences, for every future
+    // application.
+    return unanswered("salary_ask_not_chosen", "salary_optional", key);
+  }
+
+  let amount: number;
+  let derivation: ApplyBotDerivation;
+  if (prefs.salaryAsk === "fixed_amount") {
+    if (prefs.fixedSalaryAskUsd === null) {
+      // The DB's biconditional CHECK guarantees this is present, so
+      // reaching here means the row violated it. Treat it as "not chosen"
+      // rather than inventing a number.
+      return unanswered("salary_ask_not_chosen", "salary_optional", key);
+    }
+    amount = prefs.fixedSalaryAskUsd;
+    derivation = "salary_fixed_amount";
+  } else {
+    const range = input.postedSalaryRange;
+    if (range === null) {
+      // The POSTING-shaped reason: there is nothing to take the
+      // bottom/midpoint/top of.
+      return unanswered("salary_no_posting_range", "salary_optional", key);
+    }
+    if (prefs.salaryAsk === "range_bottom") {
+      amount = range.minUsd;
+      derivation = "salary_range_bottom";
+    } else if (prefs.salaryAsk === "range_top") {
+      amount = range.maxUsd;
+      derivation = "salary_range_top";
+    } else {
+      amount = Math.round((range.minUsd + range.maxUsd) / 2);
+      derivation = "salary_range_midpoint";
+    }
+  }
+
+  // §4.4's two bound checks, both of which PAUSE RATHER THAN CLAMP.
+  const floor = prefs.minAnnualSalaryUsd;
+  if (floor !== null && amount < floor) {
+    return unanswered("salary_below_floor", "salary_optional", key, {
+      salaryConflict: { computedAskUsd: amount, floorUsd: floor },
+    });
+  }
+  if (amount < 0 || amount > input.maxAnnualSalaryUsd) {
+    return unanswered("salary_out_of_bounds", "salary_optional", key);
+  }
+
+  if (control.kind === "number") {
+    return {
+      kind: "fill",
+      preferenceKey: key,
+      value: { kind: "number", number: amount },
+      derivation,
+      polarity: "direct",
+    };
+  }
+  if (isFreeTextControl(control)) {
+    return {
+      kind: "fill",
+      preferenceKey: key,
+      value: { kind: "text", text: String(amount) },
+      derivation,
+      polarity: "direct",
+    };
+  }
+  // A pay enum ("$100k-$120k") is a bucket, and picking the closest one is
+  // guessing at a number the user did not name.
+  return unanswered("enum_may_not_match", "salary_optional", key);
+}
+
+// ---- The resume ----------------------------------------------------------
+
+/**
+ * §4.1's `resumeUploadConsent` row and §6.6's checks. The plan says
+ * "attach the selected resume"; it never carries bytes, a path or a file
+ * name as a value.
+ */
+function resumeFill(control: InventoryControl, input: FillPlanInput): Outcome {
+  const key: ApplyBotPreferenceKey = "resumeFile";
+  if (control.kind !== "file") return unanswered("shape_mismatch", "resume_not_attached", key);
+  if (!input.preferences.resumeUploadConsent) {
+    return unanswered("resume_consent_withheld", "resume_not_attached", key);
+  }
+  if (input.resume === null) return unanswered("resume_missing", "resume_not_attached", key);
+  if (!acceptAllowsResume(control.accept ?? null, input.resume)) {
+    // §6.6: check `accept` BEFORE uploading, rather than uploading
+    // something that will be rejected.
+    return unanswered("resume_type_not_accepted", "resume_not_attached", key);
+  }
+  return {
+    kind: "fill",
+    preferenceKey: key,
+    value: { kind: "file", source: "selected_resume" },
+    derivation: "resume_attachment",
+    polarity: "direct",
+  };
+}
+
+export function acceptAllowsResume(accept: string | null, resume: PlannedResume): boolean {
+  const tokens = (accept ?? "")
+    .split(",")
+    .map((token) => token.trim().toLowerCase())
+    .filter((token) => token !== "");
+  if (tokens.length === 0) return true;
+
+  const contentType = resume.contentType.trim().toLowerCase();
+  const dot = resume.fileName.lastIndexOf(".");
+  const extension = dot === -1 ? "" : resume.fileName.slice(dot).toLowerCase();
+
+  return tokens.some((token) => {
+    if (token === "*" || token === "*/*") return true;
+    if (token.startsWith(".")) return token === extension;
+    if (token.endsWith("/*")) return contentType.startsWith(token.slice(0, -1));
+    return token === contentType;
+  });
+}
+
+// ---- Voluntary disclosures ----------------------------------------------
+
+/**
+ * §4.1's last row and never-answer item 4. Auto ONLY on an exact option
+ * match; blank when the stored value is NULL; blank when the form's
+ * taxonomy has no matching option; Ask when such a question is required.
+ *
+ * AND NEVER "DECLINE TO ANSWER" ON THE USER'S BEHALF -- leaving it blank
+ * and declining are different answers, and that choice is the user's. That
+ * is why the NULL branch below returns an unanswered outcome and never
+ * looks at the control's options: there is no code path from "stored value
+ * is NULL" to any option at all, let alone a decline one. When the stored
+ * value IS `decline_to_answer`, filling the form's decline option is the
+ * user's own answer, and the exact-match branch handles it like any other.
+ *
+ * Matching is normalized equality (letters and digits, case-folded), never
+ * similarity: measured taxonomies include "Hispanic or Latine" against our
+ * `hispanic_or_latino` and "Neurodivergent" against nothing we store. A
+ * near-miss leaves the question blank, which is the safe side of a
+ * question about the user's own identity.
+ */
+function voluntaryDisclosureFill(
+  key: ApplyBotPreferenceKey,
+  stored: string | null,
+  control: InventoryControl,
+): Outcome {
+  if (stored === null) {
+    return unanswered("voluntary_disclosure_required", "voluntary_disclosure_blank", key);
+  }
+  if (!isChoiceControl(control)) {
+    return unanswered("shape_mismatch", "no_matching_option", key);
+  }
+  const option = exactOptionMatch(control, stored);
+  if (option === null) {
+    return unanswered("voluntary_disclosure_required", "no_matching_option", key);
+  }
+  return {
+    kind: "fill",
+    preferenceKey: key,
+    value: { kind: "option", option },
+    derivation: "exact_option_match",
+    polarity: "direct",
+  };
+}
