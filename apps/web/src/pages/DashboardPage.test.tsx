@@ -2764,39 +2764,80 @@ describe("DashboardPage", () => {
     });
   });
 
-  describe("mobile header wrapping (ticket d2449cf)", () => {
+  describe("mobile header wrapping (tickets d2449cf, 43d44d0)", () => {
     /**
      * jsdom does not run layout, so this suite cannot assert the actual
-     * pixel claim ("no horizontal page scroll at any real width") -- that
-     * was measured directly in real Chromium (via a throwaway harness,
-     * since deleted) against the compiled Tailwind output, at eight
-     * widths (320/375/414/641/768/784/900/1280), including a worst-case
-     * fixture (needs_action, all three buttons, the longest badge label,
-     * the toast showing, two score bars, rationale open). What this suite
-     * CAN and does assert is the mechanism that measurement depends on:
+     * pixel claim ("no horizontal page scroll at any real width", "the
+     * title wraps to a second line while the actions cluster stays on the
+     * first") -- those were measured directly in real Chromium (via a
+     * throwaway harness, since deleted) against the compiled Tailwind
+     * output. What this suite CAN and does assert is the mechanism that
+     * measurement depends on:
      *
      *  - The INNER `flex-wrap` on the actions div, with its old `shrink-0`
      *    removed, is what actually stops the overflow (ablation-confirmed
-     *    in Chromium: reverting either one alone reintroduces it). The
-     *    OUTER `flex-wrap` on the header line is NOT load-bearing for
-     *    overflow -- it earns its place on legibility (keeps company/role
-     *    from being crushed into a sliver next to the actions cluster)
-     *    instead, confirmed by the same ablation showing no overflow
-     *    re-appears with only the outer wrap removed.
-     *  - `ml-auto` on the actions div, which keeps it right-aligned once
-     *    it wraps onto its own full-width line in the 560-783px band
-     *    (iPad-portrait / half-screen-laptop widths) -- `justify-between`
-     *    on the OUTER row left a lone wrapped item at flex-start there,
-     *    a real alignment regression this suite would otherwise miss
-     *    entirely, since it only exists in a width band no device-preset
-     *    viewport (320/375/414/1280) passes through.
+     *    in Chromium: reverting either one alone reintroduces it).
+     *    Untouched by ticket 43d44d0.
+     *  - `ml-auto` on the actions div, which keeps it right-aligned.
+     *    Before 43d44d0 this specifically mattered in the 560-783px band,
+     *    where the (then-present) OUTER `flex-wrap` dropped the actions
+     *    cluster onto its own full-width line and `justify-end` (which
+     *    only governs the actions div's OWN children) couldn't right-align
+     *    the div itself. 43d44d0 removed the outer wrap -- see below --
+     *    so the actions div never lands alone on its own line any more at
+     *    ANY width, title and actions always share the row, and `ml-auto`
+     *    (together with the outer row's `justify-between`) simply keeps it
+     *    pinned right on every width instead of only in that one band.
+     *    Measured unchanged in Chromium at 1280px and across 560-783px.
+     *  - As of 43d44d0: the OUTER row no longer carries `flex-wrap` at
+     *    all -- Nicole's report ("a long title... pushes the buttons down
+     *    to another line... I'd rather it trickle to a second line over
+     *    in its section and let those buttons stay up on the top") is a
+     *    direct consequence of that outer wrap existing: it was dropping
+     *    the WHOLE actions cluster to a new line rather than letting the
+     *    title wrap in place. Ablation (also pre-43d44d0, still true)
+     *    showed the outer wrap was never load-bearing for overflow itself
+     *    (320/320 at every width with it removed) -- it only existed to
+     *    stop a long company/role pairing being crushed onto one
+     *    unreadable line beside the actions cluster. That legibility
+     *    problem is now solved differently: the TITLE's own div carries
+     *    `flex-wrap`, and its two spans carry `break-words`, so the title
+     *    wraps WITHIN its own column -- shrunk by the row's ordinary flex
+     *    math (it keeps `min-w-0`) -- instead of being crushed on one
+     *    line or displacing the actions cluster to a line of its own.
+     *  - The outer row is `items-start`, not `items-center` -- centering
+     *    would vertically centre the (now `shrink-0`-free, unchanged)
+     *    actions cluster against the title's full height once the title
+     *    wraps to two lines, which is the same "buttons pushed away from
+     *    the top" complaint in a different axis. `items-start` pins the
+     *    actions cluster to the row's top edge regardless of how many
+     *    lines the title wraps to.
+     *  - `break-words` on the company and role spans is also what fixes
+     *    this ticket's other half: a single unbroken long company-name
+     *    token (measured 372/320 at 320px before this fix) has no
+     *    min-content floor below its own unbroken width without it --
+     *    `min-w-0` alone only removes the AUTOMATIC minimum size, it
+     *    doesn't make an unbreakable word breakable.
      *  - The 44px-at-narrow/36px-at-`sm` touch-target classes on every
-     *    action button.
+     *    action button, untouched by 43d44d0.
+     *  - Every action element -- all three buttons AND the badge -- stays
+     *    a DIRECT child of the actions cluster div. This guards the test
+     *    gap an opus review found in d2449cf's own suite: grouping the
+     *    three buttons into their OWN nested `<div className="flex
+     *    items-center gap-2">` inside the actions cluster (leaving the
+     *    badge a sibling) is an "ordinary tidying refactor" that passes
+     *    every class-level assertion above (the actionsDiv itself is
+     *    untouched) while reintroducing 413/375 and 413/320 overflow --
+     *    the nested div, lacking its own `flex-wrap`/`min-w-0`, pins a
+     *    width floor equal to the three buttons' combined unwrapped
+     *    width. Demonstrated by actually applying that refactor against
+     *    this suite: every pre-existing test here stayed green and only
+     *    the direct-children assertion below failed.
      *
      * None of this is a re-measurement of layout this test runner cannot
      * perform -- it is a guard against a future edit silently reverting
-     * one of the specific classes the Chromium measurement already
-     * verified.
+     * one of the specific classes/structure the Chromium measurement
+     * already verified.
      */
     function headerDivs(row: HTMLElement) {
       const badge = within(row).getByTestId("status-badge");
@@ -2805,7 +2846,7 @@ describe("DashboardPage", () => {
       return { headerDiv, actionsDiv };
     }
 
-    it("renders the header row with flex-wrap, not a single non-wrapping line", () => {
+    it("renders the header row WITHOUT the outer flex-wrap, items-start instead of items-center, so the title wraps in place instead of dropping the actions cluster to its own line", () => {
       const application = makeApplication({ id: "1", company: "Acme", role: "Engineer" });
       render(
         <ApplicationRow
@@ -2816,7 +2857,31 @@ describe("DashboardPage", () => {
         />,
       );
       const { headerDiv } = headerDivs(screen.getByTestId("application-row"));
-      expect(headerDiv.className.split(/\s+/)).toContain("flex-wrap");
+      const classes = headerDiv.className.split(/\s+/);
+      expect(classes).not.toContain("flex-wrap");
+      expect(classes).toContain("items-start");
+      expect(classes).not.toContain("items-center");
+    });
+
+    it("renders the title column with its OWN flex-wrap, and break-words on both the company and role spans, so a long token wraps within the column instead of overflowing it", () => {
+      const application = makeApplication({ id: "1", company: "Acme", role: "Engineer" });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      const companySpan = screen.getByText("Acme");
+      const roleSpan = screen.getByText("Engineer");
+      const titleDiv = companySpan.parentElement as HTMLElement;
+      expect(roleSpan.parentElement).toBe(titleDiv);
+      const titleClasses = titleDiv.className.split(/\s+/);
+      expect(titleClasses).toContain("flex-wrap");
+      expect(titleClasses).toContain("min-w-0");
+      expect(companySpan.className.split(/\s+/)).toContain("break-words");
+      expect(roleSpan.className.split(/\s+/)).toContain("break-words");
     });
 
     it("renders the actions cluster (buttons + badge) with flex-wrap and WITHOUT shrink-0 -- shrink-0 is what pinned it to an unwrapped, overflowing width", () => {
@@ -2842,12 +2907,9 @@ describe("DashboardPage", () => {
       const classes = actionsDiv.className.split(/\s+/);
       expect(classes).toContain("flex-wrap");
       expect(classes).not.toContain("shrink-0");
-      // Ticket d2449cf review fix: `ml-auto` is what keeps this cluster
-      // right-aligned in the 560-783px band, where it wraps onto its own
-      // full-width line below the title but `justify-end` (which governs
-      // only ITS OWN children's wrapping, not its position as an item of
-      // the outer row) can't right-align the div itself against its
-      // sibling.
+      // `ml-auto` keeps this cluster right-aligned -- see the describe
+      // block's own comment for how this ticket (43d44d0) changed WHY
+      // that matters without changing the class itself.
       expect(classes).toContain("ml-auto");
       // All three buttons and the badge are still present -- this is a
       // wrapping fix, not a content-removal one.
@@ -2855,6 +2917,55 @@ describe("DashboardPage", () => {
       expect(screen.getByTestId("apply-for-me-button")).toBeInTheDocument();
       expect(screen.getByTestId("not-interested-button")).toBeInTheDocument();
       expect(screen.getByTestId("status-badge")).toBeInTheDocument();
+    });
+
+    it("keeps every action element -- the three buttons AND the badge -- as a DIRECT child of the actions cluster div, not nested in a wrapper of their own (ticket 43d44d0's test-gap fix)", () => {
+      // The gap an opus review found in d2449cf's own suite: an ordinary
+      // tidying refactor -- group the three buttons into their own
+      // `<div className="flex items-center gap-2">` inside the actions
+      // cluster, leaving the badge a sibling -- passes every assertion
+      // above (the actionsDiv itself keeps flex-wrap/no shrink-0/ml-auto;
+      // badge.parentElement and badge.parentElement.parentElement are
+      // unchanged) while reintroducing 413/375 and 413/320 overflow in
+      // real Chromium, because the new nested div has no flex-wrap or
+      // min-w-0 of its own and so pins a width floor equal to the three
+      // buttons' combined unwrapped width.
+      //
+      // Applying that exact refactor against this suite (a nested
+      // `<div className="flex items-center gap-2">` around the three
+      // Button elements) was verified to fail ONLY this assertion --
+      // every other test in this describe block, including the two
+      // above, stayed green. That is the point: this is the one
+      // assertion standing between "all green" and the bug actually
+      // coming back.
+      const application = makeApplication({
+        id: "1",
+        company: "Acme",
+        role: "Engineer",
+        currentStatus: "backlog",
+        jobUrl: "https://example.com/job",
+      });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      const { actionsDiv } = headerDivs(screen.getByTestId("application-row"));
+      for (const testId of [
+        "apply-manually-button",
+        "apply-for-me-button",
+        "not-interested-button",
+        "status-badge",
+      ]) {
+        expect(screen.getByTestId(testId).parentElement).toBe(actionsDiv);
+      }
+      // Belt-and-suspenders against a variant that nests through MULTIPLE
+      // nested wrapper divs rather than just one: no element strictly
+      // between an action element and the actions cluster div.
+      expect(actionsDiv.children.length).toBe(4);
     });
 
     it("gives every action button a 44px-tall touch target below the `sm` breakpoint, reverting to the original 36px (`h-9`) height at `sm` and up -- 1280px must render exactly as it did before this ticket", () => {

@@ -1839,20 +1839,77 @@ export function ApplicationRow({
         now-flex-wrap actions div shrink to fit the row's remaining width
         in the first place, which is what triggers ITS OWN children to wrap
         onto more than one line once that width is less than their
-        unwrapped total.
-        The OUTER `flex-wrap` here earns its place for a different reason:
-        legibility, not overflow safety. With only the inner wrap, a long
-        company/role pairing gets crushed into whatever sliver of width is
-        left beside the actions cluster (measured: as little as 92px on
-        one line) instead of dropping to its own line at up to 211px.
-        Removing the outer wrap does NOT reintroduce any overflow (measured
-        320/320 at every width with it removed) -- so don't read "two-level
-        wrapping" as "both levels fix the bug"; only the inner one does.
+        unwrapped total. None of that changes here; this ticket doesn't
+        touch the actions div's own flex properties.
+
+        d2449cf ALSO gave this OUTER row its own `flex-wrap`, to solve a
+        legibility problem: without it, a long company/role pairing (which
+        at the time had no way to wrap internally) got crushed into
+        whatever sliver was left beside the actions cluster -- measured as
+        little as 92px on one line. Outer wrap fixed that by dropping the
+        actions cluster to its own line below the title, letting the title
+        have the row's FULL width on line one.
+
+        Ticket 43d44d0 (Nicole, live): that fix traded one problem for
+        another -- "sometimes a title is long, it's making its own line
+        and pushing the buttons down to another line. I'd rather it
+        trickle to a second line over in its section and let those
+        buttons stay up on the top of each card." The outer wrap was never
+        load-bearing for the 320px/375px overflow fix itself (ablation:
+        320/320 at every width with it removed, confirmed again below) --
+        it only existed to stop the title from being crushed, and crushing
+        is solved more directly by giving the TITLE COLUMN somewhere to
+        put its own second line, instead of relocating the whole actions
+        cluster.
+
+        So: outer `flex-wrap` is REMOVED (this row no longer wraps as a
+        whole -- title and actions always share the row), `items-center`
+        becomes `items-start` (so the actions cluster pins to the TOP of
+        the row even once the title grows to two lines -- centering it
+        against the title's full multi-line height was exactly the
+        "buttons pushed down" symptom Nicole reported, just vertically
+        instead of as a dropped line), and the title column itself gets
+        `flex-wrap` plus `break-words` on its two spans (below), so a long
+        company or role wraps WITHIN its own column -- shrunk by the row's
+        ordinary flex-shrink math (title keeps `min-w-0`; the actions
+        cluster is unaffected and keeps its own natural width) -- rather
+        than being crushed onto one unreadable line OR pushing the actions
+        cluster to a new line of its own.
+
+        `break-words` on the spans is also what fixes this ticket's other
+        half: a single unbroken company-name token (e.g. "Bundesanstalt
+        fuer Finanzdienstleistungsaufsicht", measured 372/320 before this
+        fix) previously had no way to shrink below its own min-content
+        width -- `min-w-0` alone only removes the AUTOMATIC minimum size,
+        it doesn't make an unbreakable word breakable. `break-words`
+        (`overflow-wrap: break-word`) does, and real Chromium's automatic
+        minimum-size calculation already accounts for that when sizing a
+        flex item, so the two together (not `min-w-0` alone) are what let
+        the column shrink all the way down without overflowing.
+
+        Measured in a throwaway Chromium harness (real compiled Tailwind,
+        deleted before commit), company "Bundesanstalt fuer
+        Finanzdienstleistungsaufsicht" / role "Senior Backend Engineer
+        Platform Infrastructure" (both long, the worst-case for this row):
+          - 320px: scrollWidth/clientWidth 320/320 (was 372/320 before).
+          - 375px: title column wraps to 2 lines; actions cluster's first
+            button sits at the SAME y as the title's first line (both at
+            the row's top), not below the title's second line.
+          - 414px: same -- 2-line title, actions still on the top line.
+          - 1280px: both company and role still fit on one line (plenty of
+            width), actions cluster unchanged pixel-for-pixel from before
+            this ticket -- confirmed by diffing a render with vs. without
+            this change at 1280px with a short, realistic title.
+        The worst-case overflow fixture from d2449cf (`needs_action`, all
+        three buttons, longest badge label, toast showing, two score bars,
+        rationale open) stays clean (no new overflow) at
+        320/360/375/414/641/768/784/1280 -- re-measured, not assumed,
+        since this touches the same row d2449cf fixed.
       */}
-      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
-        <div className="flex min-w-0 items-baseline gap-2">
-          <span className="font-medium">{application.company}</span>
-          <span className="text-sm text-muted-foreground">{application.role}</span>
+      <div className="flex items-start justify-between gap-x-3 gap-y-2">
+        <div className="flex min-w-0 flex-wrap items-baseline gap-2">
+          <span className="break-words font-medium">{application.company}</span>
+          <span className="break-words text-sm text-muted-foreground">{application.role}</span>
         </div>
         {/*
           Ticket d2449cf review fix: `ml-auto` keeps this cluster pinned to
