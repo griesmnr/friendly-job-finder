@@ -36,6 +36,7 @@ import {
   type AnthropicMessagesClient,
   createAnthropicClientFromEnv,
 } from "../src/integrations/anthropic/client.js";
+import { noopUsageRecorder } from "../src/integrations/anthropic/usage.js";
 import { createClaudeScoreJob } from "../src/matching/scoring.js";
 import type { NormalizedJob } from "../src/sources/types.js";
 
@@ -190,7 +191,11 @@ async function main(): Promise<void> {
     return;
   }
 
-  const client = createAnthropicClientFromEnv();
+  // noopUsageRecorder: a hand-run verification script needs no database
+  // (ticket 838fca8), but it still has to name its feature -- these calls
+  // go through the production scoring path.
+  const provider = createAnthropicClientFromEnv({ recorder: noopUsageRecorder });
+  const client = provider === null ? null : provider.forFeature("match_scoring");
   if (client === null) {
     console.error(
       "ANTHROPIC_API_KEY is not set. Run: set -a; . ./.env; set +a    (from the repo root)",
