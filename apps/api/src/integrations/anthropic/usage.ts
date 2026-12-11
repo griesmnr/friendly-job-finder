@@ -100,9 +100,6 @@ import { recordAiUsageEvent } from "../../db/queries.js";
  *
  * ADD A LABEL HERE WHEN YOU ADD A CALL SITE, not before -- a label with no
  * call site reads, in a report, exactly like a feature that spent nothing.
- * ApplyBot's field mapping is the next one expected (the ApplyBot design
- * already names it `applybot_field_mapping`); it is NOT listed yet because
- * that call site does not exist.
  *
  * These strings are STORED, so renaming one splits that feature's history
  * in two. Rename only with a deliberate UPDATE alongside it.
@@ -120,6 +117,22 @@ export const AI_FEATURES = [
    * (src/matching/scoring.ts, tickets dc340aa/de908d2). This is the one
    * that fans out, and the one Nicole's question was about. */
   "match_scoring",
+  /**
+   * ApplyBot's layer-4 field mapping: one call per application form, over
+   * the distilled control inventory (src/applybot/fields/mapper.ts, ticket
+   * 1a7b0e8; design docs/applybot-form-filling.md §3.2 names this label).
+   *
+   * Added WITH its call site, per this file's own rule:
+   * buildApplyBotAiDependencies in ./wiring.ts names the label and builds
+   * the mapper. Note the honest limit, because it is exactly the thing the
+   * "no label without a call site" rule is protecting against: the ApplyBot
+   * WORKER does not call that function yet -- wiring the mapper into
+   * `plan` is child #5 -- so until it does, this label's rows are not
+   * merely zero, they are absent, which in a report is indistinguishable
+   * from "ApplyBot ran and cost nothing". The factory and the label landing
+   * together is what makes the gap one commit wide instead of permanent.
+   */
+  "applybot_field_mapping",
 ] as const;
 
 export type AiFeature = (typeof AI_FEATURES)[number];

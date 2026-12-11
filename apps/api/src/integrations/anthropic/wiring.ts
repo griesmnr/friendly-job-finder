@@ -1,4 +1,9 @@
 import {
+  type FieldMapper,
+  createClaudeFieldMapper,
+  disabledFieldMapper,
+} from "../../applybot/fields/mapper.js";
+import {
   type ResumeAnalyzer,
   createClaudeResumeAnalyzer,
   disabledResumeAnalyzer,
@@ -48,5 +53,43 @@ export function buildAiDependencies(provider: AnthropicClientProvider | null): A
   return {
     resumeAnalyzer: createClaudeResumeAnalyzer(provider.forFeature("resume_analysis")),
     anthropicClient: provider.forFeature("match_scoring"),
+  };
+}
+
+/**
+ * The same decision, for the ApplyBot WORKER -- which is its own process
+ * (scripts/applybot-worker.ts), builds its own provider, and shares none
+ * of buildApp()'s dependencies.
+ *
+ * Separate from buildAiDependencies above rather than a field on it,
+ * because that one is what src/server.ts hands to buildApp(): the API
+ * process has no reason to hold a field mapper, and a dependency wired
+ * into the wrong process is how a feature ends up "on" somewhere nobody
+ * meant it to be.
+ *
+ * NOT CALLED BY THE WORKER YET (ticket 1a7b0e8 is the fill plan; wiring
+ * `plan` and `fill` into the worker is child #5 of
+ * docs/applybot-form-filling.md). It lives here, now, because the label
+ * and its forFeature() call have to land in the same change -- see
+ * ./usage.ts's AI_FEATURES entry for `applybot_field_mapping`, which says
+ * what that does and does not buy.
+ *
+ * `null` in means ANTHROPIC_API_KEY is unset: the mapper is off, and a
+ * plan built without a layer-4 reading fills nothing at all (there is no
+ * second reading for the agreement rule to check against). That is the
+ * intended feature-off behaviour, not a degraded one.
+ */
+export interface ApplyBotAiDependencies {
+  fieldMapper: FieldMapper;
+}
+
+export function buildApplyBotAiDependencies(
+  provider: AnthropicClientProvider | null,
+): ApplyBotAiDependencies {
+  if (provider === null) {
+    return { fieldMapper: disabledFieldMapper };
+  }
+  return {
+    fieldMapper: createClaudeFieldMapper(provider.forFeature("applybot_field_mapping")),
   };
 }

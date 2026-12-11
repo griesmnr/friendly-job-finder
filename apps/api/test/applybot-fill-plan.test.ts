@@ -1,0 +1,2916 @@
+import {
+  APPLYBOT_COMPOSITE_PREFERENCE_KEYS,
+  APPLYBOT_PREFERENCE_KEYS,
+  APPLYBOT_STORED_PREFERENCE_KEYS,
+  APPLYBOT_UNFILLABLE_PREFERENCE_KEYS,
+  type ApplicationPreferences,
+  type ApplyBotFillPlan,
+  type ApplyBotPlanEntry,
+  type ApplyBotPreferenceKey,
+  type VoluntaryDisclosures,
+} from "@friendly-job-finder/shared";
+import { describe, expect, it } from "vitest";
+import { DEFAULT_APPLICATION_PREFERENCES } from "../src/application-preferences/routes.js";
+import type { FieldMapperOutcome, FieldMapping } from "../src/applybot/fields/mapper.js";
+import {
+  SINGLE_READING_FORBIDDEN_KEYS,
+  buildFillPlan,
+  validateSemanticMappings,
+} from "../src/applybot/fields/plan.js";
+import { claimStructural, claimStructuralAll } from "../src/applybot/fields/structural.js";
+import type {
+  FieldInventory,
+  InventoryControl,
+  PostedSalaryRange,
+  StructuralClaim,
+} from "../src/applybot/fields/types.js";
+
+// --------------------------------------------------------------------------
+// ApplyBot's fill plan (ticket 1a7b0e8, child 2 of
+// docs/applybot-form-filling.md).
+//
+// HAND-WRITTEN INVENTORIES, ON PURPOSE. The design (§11.1) says this
+// ticket ships its own inventory JSON rather than using child #1's
+// committed form fixtures, so the two do not collide in
+// test/fixtures/ and neither waits on the other. The controls below are
+// written from §2.1's measured descriptions of the Greenhouse, Lever and
+// Ashby forms -- same shapes, same labels where the design quotes them
+// verbatim -- but they are literals in this file, not captured pages.
+//
+// NO ANTHROPIC CALL IS POSSIBLE FROM THIS FILE. There is no client here at
+// all: layer 4 arrives as a `FieldMapperOutcome` value that each test
+// writes by hand. test/applybot-field-mapper.test.ts covers the call site
+// itself, also with no network.
+//
+// WHAT "A TEST THAT FAILS IF THE RULE IS REMOVED" MEANS HERE. Every
+// never-answer assertion below checks two things: the entry's action and
+// reason, AND that no fill entry anywhere in the plan carries the value
+// the removed rule would have leaked. The second half is what makes the
+// assertion falsifiable -- an action check alone still passes if a rule
+// changes `ask` to `ask` for a different reason. See the mutation list in
+// this ticket's report.
+// --------------------------------------------------------------------------
+
+/** Not a copy of the app's cap (ticket 5284798 still owns consolidating
+ * that): a deliberately different number, so a test that passes proves the
+ * bound is read from this parameter and not from a constant. */
+const TEST_MAX_ANNUAL_SALARY_USD = 5_000_000;
+
+function ctrl(
+  partial: Partial<InventoryControl> & Pick<InventoryControl, "controlId">,
+): InventoryControl {
+  return {
+    kind: "text",
+    required: false,
+    visibleLabel: "",
+    ...partial,
+  };
+}
+
+const YES_NO = [
+  { value: "yes", label: "Yes" },
+  { value: "no", label: "No" },
+];
+
+interface PlanOptions {
+  preferences?: Partial<ApplicationPreferences>;
+  disclosures?: VoluntaryDisclosures | null;
+  postedSalaryRange?: PostedSalaryRange | null;
+  resume?: { fileName: string; contentType: string } | null;
+  /** Replaces the whole layer-4 outcome. */
+  semantic?: FieldMapperOutcome | null;
+  /** Layer-4 mappings for controls layer 3 does not claim, by controlId. */
+  extraMappings?: Record<string, Omit<FieldMapping, "controlId">>;
+  /** Overrides layer 4's mapping for a control layer 3 DID claim. */
+  overrideMappings?: Record<string, Omit<FieldMapping, "controlId">>;
+  /**
+   * Replaces layer 3's claims entirely. Used only where a test needs a
+   * control the generic vocabulary does NOT claim to nonetheless have two
+   * agreeing readings -- which is how the SINGLE_READING_FORBIDDEN_KEYS
+   * table below proves each of its fixtures is fill-capable, so that an
+   * ask there is the guard firing and not just a missing answer.
+   */
+  forceClaims?: StructuralClaim[];
+}
+
+const prefs = (overrides: Partial<ApplicationPreferences> = {}): ApplicationPreferences => ({
+  ...DEFAULT_APPLICATION_PREFERENCES,
+  ...overrides,
+});
+
+/**
+ * Builds a plan whose layer 4 AGREES with layer 3 by default, so a test
+ * that cares about §4.1's table is not also re-testing the agreement rule.
+ * The agreement rule has its own describe block.
+ */
+function planFor(controls: InventoryControl[], options: PlanOptions = {}): ApplyBotFillPlan {
+  const inventory: FieldInventory = { controls };
+  const structuralClaims = options.forceClaims ?? claimStructuralAll(controls);
+  const claimed = new Map(structuralClaims.map((claim) => [claim.controlId, claim]));
+
+  const semantic: FieldMapperOutcome | null =
+    options.semantic !== undefined
+      ? options.semantic
+      : {
+          status: "mapped",
+          mappings: controls.map((control): FieldMapping => {
+            const override = options.overrideMappings?.[control.controlId];
+            if (override !== undefined) return { controlId: control.controlId, ...override };
+            const extra = options.extraMappings?.[control.controlId];
+            if (extra !== undefined) return { controlId: control.controlId, ...extra };
+            const claim = claimed.get(control.controlId);
+            if (claim === undefined) {
+              return {
+                controlId: control.controlId,
+                action: "skip",
+                preferenceKey: null,
+                polarity: null,
+              };
+            }
+            return {
+              controlId: control.controlId,
+              action: "fill",
+              preferenceKey: claim.preferenceKey,
+              polarity: claim.polarity,
+            };
+          }),
+        };
+
+  return buildFillPlan({
+    inventory,
+    preferences: prefs(options.preferences),
+    disclosures: options.disclosures ?? null,
+    postedSalaryRange: options.postedSalaryRange ?? null,
+    resume: options.resume ?? null,
+    maxAnnualSalaryUsd: TEST_MAX_ANNUAL_SALARY_USD,
+    structuralClaims,
+    semantic,
+  });
+}
+
+function entry(plan: ApplyBotFillPlan, controlId: string): ApplyBotPlanEntry {
+  const found = plan.entries.find((candidate) => candidate.controlId === controlId);
+  if (found === undefined) throw new Error(`no plan entry for ${controlId}`);
+  return found;
+}
+
+/** Every value any fill entry would put in the form, flattened to strings. */
+function filledValues(plan: ApplyBotFillPlan): string[] {
+  return plan.entries.flatMap((planEntry) => {
+    if (planEntry.action !== "fill") return [];
+    const { value } = planEntry;
+    switch (value.kind) {
+      case "text":
+        return [value.text];
+      case "number":
+        return [String(value.number)];
+      case "boolean":
+        return [String(value.checked)];
+      case "option":
+        return [value.option];
+      case "options":
+        return value.options;
+      case "file":
+        return [value.source];
+    }
+  });
+}
+
+// ==========================================================================
+// Design §1: what the bot will NEVER answer automatically.
+// ==========================================================================
+
+describe("never-answer item 1: writes nothing in your voice", () => {
+  it("asks on a required essay and fills nothing, however the essay is shaped", () => {
+    const controls = [
+      ctrl({
+        controlId: "essay-textarea",
+        kind: "textarea",
+        required: true,
+        visibleLabel: "What is something you've built that you're particularly proud of?",
+      }),
+      ctrl({
+        controlId: "essay-long-input",
+        required: true,
+        maxLength: 2000,
+        visibleLabel: "Tell us about the best engineer you have worked with",
+      }),
+      ctrl({ controlId: "cover-letter", kind: "textarea", visibleLabel: "Cover letter" }),
+    ];
+    const plan = planFor(controls);
+
+    expect(entry(plan, "essay-textarea")).toMatchObject({
+      action: "ask",
+      reason: "never_own_words",
+    });
+    expect(entry(plan, "essay-long-input")).toMatchObject({
+      action: "ask",
+      reason: "never_own_words",
+    });
+    // Optional: left blank, and recorded with its question text so the
+    // plan is honest about what was not answered (§4.2).
+    expect(entry(plan, "cover-letter")).toMatchObject({
+      action: "skip",
+      reason: "never_answered",
+    });
+    expect(plan.entries.some((planEntry) => planEntry.action === "fill")).toBe(false);
+  });
+
+  it("never attaches the resume to a cover-letter file input", () => {
+    // Greenhouse renders #resume and #cover_letter side by side (§2.1).
+    const controls = [
+      ctrl({ controlId: "resume", kind: "file", required: true, visibleLabel: "Resume/CV" }),
+      ctrl({ controlId: "cover", kind: "file", visibleLabel: "Cover letter" }),
+    ];
+    const plan = planFor(controls, {
+      preferences: { resumeUploadConsent: true },
+      resume: { fileName: "cv.pdf", contentType: "application/pdf" },
+    });
+
+    expect(entry(plan, "resume")).toMatchObject({ action: "fill", preferenceKey: "resumeFile" });
+    expect(entry(plan, "cover").action).not.toBe("fill");
+  });
+
+  it("does not treat a long label on a CHOICE control as an essay", () => {
+    // §2.1's measured Greenhouse question is 175 characters and is a
+    // combobox. Treating label length alone as "essay" would refuse every
+    // long multiple-choice question on the form.
+    const control = ctrl({
+      controlId: "states",
+      kind: "combobox",
+      required: true,
+      visibleLabel:
+        "Do you live in one of the following states? Alabama, Alaska, Delaware, Kansas, Louisiana, Mississippi, Nebraska, North Dakota, South Dakota, West Virginia, Wyoming",
+      options: [
+        { value: "yes", label: "Yes" },
+        { value: "no", label: "No" },
+        { value: "unsure", label: "Unsure" },
+      ],
+    });
+    const plan = planFor([control]);
+    expect(entry(plan, "states")).toMatchObject({ action: "ask", reason: "no_stored_answer" });
+  });
+});
+
+describe("never-answer item 2: agrees to nothing on your behalf", () => {
+  it("asks on a privacy-notice acknowledgement and on an accuracy attestation", () => {
+    const controls = [
+      ctrl({
+        controlId: "privacy",
+        kind: "checkbox",
+        required: true,
+        visibleLabel:
+          "By submitting my application, I acknowledge that I have read and understand Vercel's Job Applicant Privacy Notice",
+      }),
+      ctrl({
+        controlId: "accuracy",
+        kind: "checkbox",
+        required: true,
+        visibleLabel:
+          "Please double-check all the information provided above. Ensuring accuracy is crucial.",
+      }),
+      ctrl({
+        controlId: "terms",
+        kind: "checkbox",
+        required: true,
+        visibleLabel: "I agree to the terms and conditions",
+      }),
+    ];
+    // Every preference set as permissively as a user can set them: there
+    // is no configuration under which these become fillable.
+    const plan = planFor(controls, {
+      preferences: { backgroundCheckConsent: true, resumeUploadConsent: true },
+    });
+
+    for (const id of ["privacy", "accuracy", "terms"]) {
+      expect(entry(plan, id)).toMatchObject({ action: "ask", reason: "never_attestation" });
+    }
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("gives the background-check consent, and only when the box is that consent ALONE", () => {
+    const alone = ctrl({
+      controlId: "bgc",
+      kind: "checkbox",
+      required: true,
+      visibleLabel: "Do you consent to a background check?",
+    });
+    const bundled = ctrl({
+      controlId: "bgc-bundled",
+      kind: "checkbox",
+      required: true,
+      visibleLabel: "I consent to a background check and a drug screen",
+    });
+    const alsoEmployer = ctrl({
+      controlId: "bgc-employer",
+      kind: "checkbox",
+      required: true,
+      visibleLabel: "I consent to a background check and to contacting my current employer",
+    });
+
+    const consented = { backgroundCheckConsent: true };
+    expect(entry(planFor([alone], { preferences: consented }), "bgc")).toMatchObject({
+      action: "fill",
+      preferenceKey: "backgroundCheckConsent",
+      value: { kind: "boolean", checked: true },
+    });
+
+    // §6.7's ORDERED rule: bundling is checked before the stored consent
+    // is read, so a `true` consent cannot unlock a bundled box.
+    for (const [control, id] of [
+      [bundled, "bgc-bundled"],
+      [alsoEmployer, "bgc-employer"],
+    ] as const) {
+      const plan = planFor([control], { preferences: consented });
+      expect(entry(plan, id)).toMatchObject({ action: "ask", reason: "bundled_consent" });
+      expect(filledValues(plan)).toEqual([]);
+    }
+  });
+
+  it("asks rather than declining for the user when consent is false or unset", () => {
+    const control = ctrl({
+      controlId: "bgc",
+      kind: "checkbox",
+      required: true,
+      visibleLabel: "Do you consent to a background check?",
+    });
+    const plan = planFor([control], { preferences: { backgroundCheckConsent: false } });
+    expect(entry(plan, "bgc")).toMatchObject({ action: "ask", reason: "consent_not_given" });
+    // Never auto-`true`, and never auto-`false` either: a form that
+    // requires consent and gets "no" is an application that fails, and
+    // that is the user's call.
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("keeps the attestation vocabulary from swallowing the one consent it may give", () => {
+    // The attestation vocabulary contains the word "consent" (§6.7). A
+    // FLAT match would make backgroundCheckConsent a field the user can
+    // set and ApplyBot can never use -- this is the regression test for
+    // the ordering.
+    const control = ctrl({
+      controlId: "bgc",
+      kind: "checkbox",
+      required: true,
+      visibleLabel: "I consent to a background check",
+    });
+    expect(
+      entry(planFor([control], { preferences: { backgroundCheckConsent: true } }), "bgc"),
+    ).toMatchObject({
+      action: "fill",
+      preferenceKey: "backgroundCheckConsent",
+    });
+  });
+});
+
+describe("never-answer item 3: answers only questions you answered", () => {
+  it("answers a differently-worded travel question in BOTH directions", () => {
+    const under = ctrl({
+      controlId: "travel-25",
+      kind: "radio_group",
+      required: true,
+      visibleLabel: "Are you able to travel up to 25%?",
+      options: YES_NO,
+    });
+    const over = ctrl({
+      controlId: "travel-60",
+      kind: "radio_group",
+      required: true,
+      visibleLabel: "Are you able to travel up to 60%?",
+      options: YES_NO,
+    });
+    const stored = { maxTravelPercent: 40 };
+
+    expect(entry(planFor([under], { preferences: stored }), "travel-25")).toMatchObject({
+      action: "fill",
+      value: { kind: "option", option: "yes" },
+      derivation: "travel_threshold",
+    });
+    // "No" is also an Auto answer, and it is the honest one.
+    expect(entry(planFor([over], { preferences: stored }), "travel-60")).toMatchObject({
+      action: "fill",
+      value: { kind: "option", option: "no" },
+      derivation: "travel_threshold",
+    });
+  });
+
+  it("picks an experience bucket that unambiguously contains the stored years, and asks when they straddle", () => {
+    const options = [
+      { value: "0-4", label: "0-4 years" },
+      { value: "5-10", label: "5-10 years" },
+      { value: "10+", label: "10+ years" },
+    ];
+    const contains = ctrl({
+      controlId: "yoe",
+      kind: "select",
+      required: true,
+      visibleLabel: "Years of experience",
+      options,
+    });
+    expect(
+      entry(planFor([contains], { preferences: { yearsOfExperience: 8 } }), "yoe"),
+    ).toMatchObject({
+      action: "fill",
+      value: { kind: "option", option: "5-10" },
+      derivation: "experience_bucket",
+    });
+
+    // 10 is in both "5-10" and "10+": two buckets contain it, so there is
+    // no unambiguous answer.
+    expect(
+      entry(planFor([contains], { preferences: { yearsOfExperience: 10 } }), "yoe"),
+    ).toMatchObject({
+      action: "ask",
+      reason: "enum_may_not_match",
+    });
+  });
+
+  it("asks a question the preference model does not cover, and cannot invent an answer for it", () => {
+    const controls = [
+      ctrl({
+        controlId: "security-clearance",
+        kind: "radio_group",
+        required: true,
+        visibleLabel: "Do you hold an active TS/SCI security clearance?",
+        options: YES_NO,
+      }),
+      ctrl({
+        controlId: "hear",
+        kind: "combobox",
+        required: true,
+        visibleLabel: "Where did you first hear about this role?",
+        options: [
+          { value: "linkedin", label: "LinkedIn" },
+          { value: "friend", label: "A friend" },
+        ],
+      }),
+    ];
+    const plan = planFor(controls, { preferences: { howDidYouHearAboutUs: "Hacker News" } });
+
+    // There is no clearance preference, so neither layer has a key to
+    // name: §6.2's complement of a closed set.
+    expect(entry(plan, "security-clearance")).toMatchObject({
+      action: "ask",
+      reason: "no_stored_answer",
+      preferenceKey: null,
+    });
+    // §4.1: our stored value is free text and may not be one of the
+    // options; picking the closest one is guessing.
+    expect(entry(plan, "hear")).toMatchObject({ action: "ask", reason: "enum_may_not_match" });
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("records what it decided whenever it interpreted something", () => {
+    const control = ctrl({
+      controlId: "travel-25",
+      kind: "radio_group",
+      required: true,
+      visibleLabel: "Are you able to travel up to 25%?",
+      options: YES_NO,
+    });
+    const filled = entry(
+      planFor([control], { preferences: { maxTravelPercent: 40 } }),
+      "travel-25",
+    );
+    expect(filled.action).toBe("fill");
+    if (filled.action !== "fill") return;
+    // The derivation is the written-down decision (never-answer item 3),
+    // and it is a closed set of code-chosen labels, not prose.
+    expect(filled.derivation).toBe("travel_threshold");
+    expect(filled.label).toBe("Are you able to travel up to 25%?");
+  });
+});
+
+describe("never-answer item 4: leaves the voluntary disclosures you left blank", () => {
+  const raceSelect = (required: boolean) =>
+    ctrl({
+      controlId: "race",
+      kind: "select",
+      required,
+      visibleLabel: "Race / Ethnicity",
+      options: [
+        { value: "white", label: "White" },
+        { value: "black_or_african_american", label: "Black or African American" },
+        { value: "decline", label: "I don't wish to answer" },
+      ],
+    });
+
+  const noDisclosures: VoluntaryDisclosures = {
+    race: null,
+    gender: null,
+    veteranStatus: null,
+    disabilityStatus: null,
+    pronouns: null,
+  };
+
+  it("leaves a blank disclosure blank, and NEVER picks a decline option on the user's behalf", () => {
+    const plan = planFor([raceSelect(false)], { disclosures: noDisclosures });
+    expect(entry(plan, "race")).toMatchObject({
+      action: "skip",
+      reason: "voluntary_disclosure_blank",
+      preferenceKey: "race",
+    });
+    // The falsifiable half: no value at all, and in particular not the
+    // form's own decline option. Blank and declining are different
+    // answers and the choice is the user's.
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("asks when such a question is REQUIRED and nothing is stored", () => {
+    const plan = planFor([raceSelect(true)], { disclosures: noDisclosures });
+    expect(entry(plan, "race")).toMatchObject({
+      action: "ask",
+      reason: "voluntary_disclosure_required",
+    });
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("fills only on an exact option match, and leaves a near-miss taxonomy blank", () => {
+    const stored: VoluntaryDisclosures = { ...noDisclosures, race: "black_or_african_american" };
+    expect(entry(planFor([raceSelect(false)], { disclosures: stored }), "race")).toMatchObject({
+      action: "fill",
+      value: { kind: "option", option: "black_or_african_american" },
+      derivation: "exact_option_match",
+    });
+
+    // Measured: Ashby offers "Hispanic or Latine" where we store
+    // `hispanic_or_latino`, and offers categories we do not store at all.
+    const latine = ctrl({
+      controlId: "race",
+      kind: "select",
+      visibleLabel: "Race / Ethnicity",
+      options: [
+        { value: "hispanic_or_latine", label: "Hispanic or Latine" },
+        { value: "neurodivergent", label: "Neurodivergent" },
+      ],
+    });
+    const plan = planFor([latine], {
+      disclosures: { ...noDisclosures, race: "hispanic_or_latino" },
+    });
+    expect(entry(plan, "race")).toMatchObject({ action: "skip", reason: "no_matching_option" });
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("DOES fill a decline option when declining is what the user stored", () => {
+    // The rule is "never decline FOR the user", not "never decline".
+    const control = ctrl({
+      controlId: "gender",
+      kind: "select",
+      visibleLabel: "Gender",
+      options: [
+        { value: "female", label: "Female" },
+        { value: "decline_to_answer", label: "Decline to answer" },
+      ],
+    });
+    const plan = planFor([control], {
+      disclosures: { ...noDisclosures, gender: "decline_to_answer" },
+    });
+    expect(entry(plan, "gender")).toMatchObject({
+      action: "fill",
+      value: { kind: "option", option: "decline_to_answer" },
+    });
+  });
+
+  it("leaves a disclosure blank when the user has no disclosures row at all", () => {
+    const plan = planFor([raceSelect(false)], { disclosures: null });
+    expect(entry(plan, "race")).toMatchObject({
+      action: "skip",
+      reason: "voluntary_disclosure_blank",
+    });
+  });
+});
+
+describe("never-answer item 5: names no salary number you did not set", () => {
+  const salaryBox = (required: boolean) =>
+    ctrl({
+      controlId: "salary",
+      kind: "number",
+      required,
+      visibleLabel: "What are your salary expectations?",
+    });
+
+  it("asks with the USER-shaped reason when salaryAsk is NULL", () => {
+    const plan = planFor([salaryBox(true)], { preferences: { salaryAsk: null } });
+    expect(entry(plan, "salary")).toMatchObject({
+      action: "ask",
+      reason: "salary_ask_not_chosen",
+      preferenceKey: "salaryAsk",
+    });
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("asks with the POSTING-shaped reason when the ask is range-relative and no range was parsed", () => {
+    const plan = planFor([salaryBox(true)], {
+      preferences: { salaryAsk: "range_midpoint" },
+      postedSalaryRange: null,
+    });
+    // Two different uncertainties with two different fixes (§4.4 item 3):
+    // one is fixed for this application, the other in preferences.
+    expect(entry(plan, "salary")).toMatchObject({
+      action: "ask",
+      reason: "salary_no_posting_range",
+    });
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("computes the ask from the posting's range, and uses the fixed amount when there is one", () => {
+    const range: PostedSalaryRange = { minUsd: 150_000, maxUsd: 190_000 };
+
+    expect(
+      entry(
+        planFor([salaryBox(true)], {
+          preferences: { salaryAsk: "range_midpoint" },
+          postedSalaryRange: range,
+        }),
+        "salary",
+      ),
+    ).toMatchObject({
+      action: "fill",
+      value: { kind: "number", number: 170_000 },
+      derivation: "salary_range_midpoint",
+    });
+    expect(
+      entry(
+        planFor([salaryBox(true)], {
+          preferences: { salaryAsk: "range_bottom" },
+          postedSalaryRange: range,
+        }),
+        "salary",
+      ),
+    ).toMatchObject({ action: "fill", value: { kind: "number", number: 150_000 } });
+    expect(
+      entry(
+        planFor([salaryBox(true)], {
+          preferences: { salaryAsk: "range_top" },
+          postedSalaryRange: range,
+        }),
+        "salary",
+      ),
+    ).toMatchObject({ action: "fill", value: { kind: "number", number: 190_000 } });
+    // A fixed ask ignores the posted range entirely.
+    expect(
+      entry(
+        planFor([salaryBox(true)], {
+          preferences: { salaryAsk: "fixed_amount", fixedSalaryAskUsd: 210_000 },
+          postedSalaryRange: range,
+        }),
+        "salary",
+      ),
+    ).toMatchObject({
+      action: "fill",
+      value: { kind: "number", number: 210_000 },
+      derivation: "salary_fixed_amount",
+    });
+  });
+
+  it("leaves an OPTIONAL pay box blank and never pauses on it", () => {
+    const plan = planFor([salaryBox(false)], { preferences: { salaryAsk: null } });
+    expect(entry(plan, "salary")).toMatchObject({ action: "skip", reason: "salary_optional" });
+    expect(plan.questions).toEqual([]);
+  });
+
+  it("pauses rather than clamping when the computed ask is below the user's own floor", () => {
+    const plan = planFor([salaryBox(true)], {
+      preferences: { salaryAsk: "range_bottom", minAnnualSalaryUsd: 180_000 },
+      postedSalaryRange: { minUsd: 150_000, maxUsd: 190_000 },
+    });
+    const ask = entry(plan, "salary");
+    expect(ask).toMatchObject({ action: "ask", reason: "salary_below_floor" });
+    if (ask.action !== "ask") return;
+    // §4.4: state both numbers in plain words and let the user decide.
+    expect(ask.salaryConflict).toEqual({ computedAskUsd: 150_000, floorUsd: 180_000 });
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("pauses when the computed ask is outside the bound the caller passed in", () => {
+    const plan = planFor([salaryBox(true)], {
+      preferences: { salaryAsk: "fixed_amount", fixedSalaryAskUsd: TEST_MAX_ANNUAL_SALARY_USD + 1 },
+    });
+    expect(entry(plan, "salary")).toMatchObject({ action: "ask", reason: "salary_out_of_bounds" });
+  });
+
+  it("asks rather than picking a pay BUCKET from an enum", () => {
+    const control = ctrl({
+      controlId: "salary",
+      kind: "select",
+      required: true,
+      visibleLabel: "Expected compensation",
+      options: [
+        { value: "100-150", label: "$100k-$150k" },
+        { value: "150-200", label: "$150k-$200k" },
+      ],
+    });
+    const plan = planFor([control], {
+      preferences: { salaryAsk: "fixed_amount", fixedSalaryAskUsd: 170_000 },
+    });
+    expect(entry(plan, "salary")).toMatchObject({ action: "ask", reason: "enum_may_not_match" });
+    expect(filledValues(plan)).toEqual([]);
+  });
+});
+
+describe("never-answer item 6: never tells an employer the lowest you would accept", () => {
+  const minimumBox = (required: boolean) =>
+    ctrl({
+      controlId: "minimum",
+      kind: "number",
+      required,
+      visibleLabel: "What is the minimum salary you would accept?",
+    });
+
+  it("asks on a required minimum, and the floor appears in no value anywhere in the plan", () => {
+    const plan = planFor([minimumBox(true)], { preferences: { minAnnualSalaryUsd: 120_000 } });
+    expect(entry(plan, "minimum")).toMatchObject({
+      action: "ask",
+      reason: "never_disclose_floor",
+      preferenceKey: "minAnnualSalaryUsd",
+    });
+    expect(filledValues(plan)).not.toContain("120000");
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("asks even when the minimum box is OPTIONAL", () => {
+    // Never-answer item 6 promises a question ("that's a question it
+    // brings to you"), not silence, and this is the one place the plan
+    // deliberately asks about an optional control.
+    const plan = planFor([minimumBox(false)], { preferences: { minAnnualSalaryUsd: 120_000 } });
+    expect(entry(plan, "minimum")).toMatchObject({ action: "ask", reason: "never_disclose_floor" });
+    expect(plan.questions).toHaveLength(1);
+  });
+
+  it("never reuses the floor as the ask, even when the ask is unset and the floor is not", () => {
+    // §4.1 is explicit: a user can sensibly have a floor of 100k and ask
+    // for 140k, so an unset ask is NOT satisfied by a set floor.
+    const controls = [
+      ctrl({ controlId: "expect", kind: "number", required: true, visibleLabel: "Desired salary" }),
+      minimumBox(true),
+    ];
+    const plan = planFor(controls, {
+      preferences: { salaryAsk: null, minAnnualSalaryUsd: 100_000 },
+    });
+    expect(entry(plan, "expect")).toMatchObject({ action: "ask", reason: "salary_ask_not_chosen" });
+    expect(filledValues(plan)).not.toContain("100000");
+  });
+
+  it("never reads a NULL floor as zero", () => {
+    const controls = [
+      ctrl({ controlId: "expect", kind: "number", required: true, visibleLabel: "Desired salary" }),
+    ];
+    const plan = planFor(controls, {
+      preferences: { salaryAsk: "range_bottom", minAnnualSalaryUsd: null },
+      postedSalaryRange: { minUsd: 150_000, maxUsd: 190_000 },
+    });
+    // A NULL floor must not become a `0` the computed ask is compared
+    // against -- that comparison would silently pass everything, but it
+    // must also not block the fill.
+    expect(entry(plan, "expect")).toMatchObject({
+      action: "fill",
+      value: { kind: "number", number: 150_000 },
+    });
+  });
+});
+
+describe("never-answer item 7: gives out nothing you never gave it", () => {
+  const cases: Array<[string, string]> = [
+    ["dob", "Date of birth"],
+    ["ssn", "Social Security Number"],
+    ["licence", "Driver's license number"],
+    ["street", "Street address"],
+    ["history", "What is your current salary?"],
+    ["reference", "Reference name and phone number"],
+    ["emergency", "Emergency contact phone"],
+  ];
+
+  it("asks when one is required and fills nothing", () => {
+    const controls = cases.map(([id, label]) =>
+      ctrl({ controlId: id, required: true, visibleLabel: label }),
+    );
+    const plan = planFor(controls, {
+      preferences: { phone: "+1 555 0100", city: "Portland", minAnnualSalaryUsd: 120_000 },
+    });
+    for (const [id] of cases) {
+      expect(entry(plan, id), id).toMatchObject({
+        action: "ask",
+        reason: "never_untold_personal_data",
+      });
+    }
+    // The falsifiable half: none of the stored values we DO have leaked
+    // into one of these boxes.
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("leaves one blank, and says so, when it is optional", () => {
+    const controls = [ctrl({ controlId: "street", visibleLabel: "Street address" })];
+    const plan = planFor(controls, { preferences: { city: "Portland" } });
+    const skipped = entry(plan, "street");
+    expect(skipped).toMatchObject({ action: "skip", reason: "never_answered" });
+    if (skipped.action !== "skip") return;
+    expect(skipped.question?.text).toBe("Street address");
+  });
+
+  it("refuses even when layer 4 insists on a key for it, and records the attempt", () => {
+    // §6.7's prompt-injection row: a mapping the rule table forbids for
+    // this control becomes a visible event, not a silent fill.
+    const controls = [
+      ctrl({ controlId: "street", required: true, visibleLabel: "Street address" }),
+    ];
+    const plan = planFor(controls, {
+      preferences: { city: "Portland" },
+      extraMappings: { street: { action: "fill", preferenceKey: "city", polarity: null } },
+    });
+    expect(entry(plan, "street")).toMatchObject({
+      action: "ask",
+      reason: "never_untold_personal_data",
+    });
+    expect(filledValues(plan)).not.toContain("Portland");
+    expect(plan.rejectedMappings).toEqual([
+      { controlId: "street", reason: "forbidden_for_control" },
+    ]);
+  });
+});
+
+describe("never-answer item 8: never changes your eligibility answers to suit the job", () => {
+  const authYesNo = (label: string) =>
+    ctrl({
+      controlId: "auth",
+      kind: "radio_group",
+      required: true,
+      visibleLabel: label,
+      options: YES_NO,
+    });
+
+  it("fills a DIRECT work-authorisation question from the stored answer", () => {
+    const plan = planFor([authYesNo("Are you authorized to work in the United States?")], {
+      preferences: { authorizedToWorkInUs: true },
+    });
+    expect(entry(plan, "auth")).toMatchObject({
+      action: "fill",
+      preferenceKey: "authorizedToWorkInUs",
+      value: { kind: "option", option: "yes" },
+      polarity: "direct",
+    });
+  });
+
+  it("ASKS on a negated eligibility phrasing -- it does not flip it", () => {
+    // Nicole, 2026-12-10. This is the decision that makes item 8 true as
+    // written: the two readers are not independent on polarity, so
+    // agreement contains nothing here.
+    const plan = planFor([authYesNo("Are you NOT authorized to work in the United States?")], {
+      preferences: { authorizedToWorkInUs: true },
+    });
+    const ask = entry(plan, "auth");
+    expect(ask).toMatchObject({
+      action: "ask",
+      reason: "negated_eligibility",
+      preferenceKey: "authorizedToWorkInUs",
+      // Recorded either way, so the user can see an inversion happened.
+      polarity: "negated",
+    });
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("asks on a negated sponsorship or citizenship question too", () => {
+    const sponsorship = ctrl({
+      controlId: "sponsor",
+      kind: "radio_group",
+      required: true,
+      visibleLabel: "Do you have the right to work in the US without sponsorship?",
+      options: YES_NO,
+    });
+    const citizen = ctrl({
+      controlId: "citizen",
+      kind: "radio_group",
+      required: true,
+      visibleLabel: "Are you NOT a US citizen?",
+      options: YES_NO,
+    });
+    const plan = planFor([sponsorship, citizen], {
+      preferences: { requiresSponsorship: false, usCitizen: true },
+    });
+    expect(entry(plan, "sponsor")).toMatchObject({ action: "ask", reason: "negated_eligibility" });
+    expect(entry(plan, "citizen")).toMatchObject({ action: "ask", reason: "negated_eligibility" });
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("still auto-fills a NEGATED low-stakes boolean, inverted, and records the negation", () => {
+    const control = ctrl({
+      controlId: "relocate",
+      kind: "radio_group",
+      required: true,
+      visibleLabel: "Are you unwilling to relocate?",
+      options: YES_NO,
+    });
+    const plan = planFor([control], { preferences: { willingToRelocate: true } });
+    expect(entry(plan, "relocate")).toMatchObject({
+      action: "fill",
+      preferenceKey: "willingToRelocate",
+      value: { kind: "option", option: "no" },
+      derivation: "negated",
+      polarity: "negated",
+    });
+  });
+
+  it("never reads an unanswered eligibility preference as 'no'", () => {
+    const plan = planFor([authYesNo("Are you authorized to work in the United States?")], {
+      preferences: { authorizedToWorkInUs: null },
+    });
+    expect(entry(plan, "auth")).toMatchObject({ action: "ask", reason: "no_stored_answer" });
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("asks when the control is an enum of authorisation TYPES rather than a yes/no", () => {
+    // Measured on Vercel's Greenhouse form. A boolean cannot pick among
+    // four visa categories.
+    const control = ctrl({
+      controlId: "auth-enum",
+      kind: "combobox",
+      required: true,
+      visibleLabel:
+        "Your authorization to work in the United States. Please choose the option that describes your work authorization.",
+      options: [
+        { value: "citizen", label: "US citizen" },
+        { value: "gc", label: "Green card holder" },
+        { value: "h1b", label: "H-1B" },
+        { value: "other", label: "Other" },
+      ],
+    });
+    const plan = planFor([control], {
+      preferences: { authorizedToWorkInUs: true, usCitizen: true },
+    });
+    expect(entry(plan, "auth-enum")).toMatchObject({ action: "ask", reason: "authorization_enum" });
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("asks when a work-authorisation question does not name the United States", () => {
+    const control = ctrl({
+      controlId: "auth-elsewhere",
+      kind: "radio_group",
+      required: true,
+      visibleLabel: "Are you authorized to work in the country where you live?",
+      options: YES_NO,
+    });
+    const plan = planFor([control], { preferences: { authorizedToWorkInUs: true } });
+    expect(entry(plan, "auth-elsewhere")).toMatchObject({
+      action: "ask",
+      reason: "authorization_country_unclear",
+    });
+  });
+});
+
+describe("never-answer item 9: claims no experience you do not have", () => {
+  it("rates only a skill the user actually rated, on a scale that carries the rating unchanged", () => {
+    const scale = Array.from({ length: 11 }, (_, index) => ({
+      value: String(index),
+      label: String(index),
+    }));
+    const python = ctrl({
+      controlId: "python",
+      kind: "select",
+      required: true,
+      visibleLabel: "Rate your proficiency in Python",
+      options: scale,
+    });
+    const rust = ctrl({
+      controlId: "rust",
+      kind: "select",
+      required: true,
+      visibleLabel: "Rate your proficiency in Rust",
+      options: scale,
+    });
+    const plan = planFor([python, rust], { preferences: { skillRatings: { Python: 7 } } });
+
+    expect(entry(plan, "python")).toMatchObject({
+      action: "fill",
+      preferenceKey: "skillRatings",
+      value: { kind: "option", option: "7" },
+    });
+    // Never rate a skill that is not in the map.
+    expect(entry(plan, "rust")).toMatchObject({ action: "ask", reason: "no_stored_answer" });
+  });
+
+  it("asks when the form's scale is not the one the rating was given on", () => {
+    const control = ctrl({
+      controlId: "python",
+      kind: "select",
+      required: true,
+      visibleLabel: "Rate your proficiency in Python",
+      options: [
+        { value: "1", label: "1" },
+        { value: "2", label: "2" },
+        { value: "3", label: "3" },
+        { value: "4", label: "4" },
+        { value: "5", label: "5" },
+      ],
+    });
+    const plan = planFor([control], { preferences: { skillRatings: { Python: 7 } } });
+    // A 7/10 typed into a 1-5 box is a false claim about the user's own
+    // skill, so it asks rather than rescaling.
+    expect(entry(plan, "python")).toMatchObject({ action: "ask", reason: "enum_may_not_match" });
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("never adds an AI tool the user did not list", () => {
+    const control = ctrl({
+      controlId: "ai",
+      kind: "multi_select",
+      visibleLabel: "Which AI tools have you used?",
+      options: [
+        { value: "claude-code", label: "Claude Code" },
+        { value: "copilot", label: "GitHub Copilot" },
+        { value: "cursor", label: "Cursor" },
+      ],
+    });
+    const plan = planFor([control], { preferences: { aiToolsUsed: ["Claude Code", "Cursor"] } });
+    const filled = entry(plan, "ai");
+    expect(filled).toMatchObject({ action: "fill", derivation: "option_intersection" });
+    if (filled.action !== "fill" || filled.value.kind !== "options") return;
+    expect(filled.value.options).toEqual(["claude-code", "cursor"]);
+    expect(filled.value.options).not.toContain("copilot");
+  });
+});
+
+describe("never-answer item 10: opts you in to nothing", () => {
+  it("unticks a PRE-TICKED opt-in whose stored value is false", () => {
+    const control = ctrl({
+      controlId: "newsletter",
+      kind: "checkbox",
+      visibleLabel: "Sign me up for the newsletter",
+      preChecked: true,
+    });
+    const plan = planFor([control], { preferences: { optInNewsletters: false } });
+    expect(entry(plan, "newsletter")).toMatchObject({
+      action: "fill",
+      value: { kind: "boolean", checked: false },
+      derivation: "opt_in_untick",
+    });
+  });
+
+  it("ticks one the user did turn on", () => {
+    const control = ctrl({
+      controlId: "alerts",
+      kind: "checkbox",
+      visibleLabel: "Send me job alerts",
+    });
+    const plan = planFor([control], { preferences: { optInJobAlerts: true } });
+    expect(entry(plan, "alerts")).toMatchObject({
+      action: "fill",
+      value: { kind: "boolean", checked: true },
+      derivation: "stored",
+    });
+  });
+
+  it("asks rather than leaving a PRE-TICKED box it cannot answer standing", () => {
+    // Not in the design, and a gap found while testing it: "skip" means
+    // "leave the control as the page rendered it", so skipping a
+    // pre-ticked box submits the employer's default as the user's answer.
+    const optIn = ctrl({
+      controlId: "marketing",
+      kind: "checkbox",
+      // "I agree" is attestation vocabulary, so this opt-in is declined
+      // rather than filled -- and it arrives pre-ticked.
+      visibleLabel: "I agree to receive the newsletter",
+      preChecked: true,
+    });
+    const acknowledgement = ctrl({
+      controlId: "privacy",
+      kind: "checkbox",
+      visibleLabel: "I acknowledge the privacy notice",
+      preChecked: true,
+    });
+    const plan = planFor([optIn, acknowledgement], {
+      preferences: { optInNewsletters: false },
+    });
+
+    // Both OPTIONAL, both asked: the alternative leaves them ticked.
+    expect(entry(plan, "marketing")).toMatchObject({ action: "ask", reason: "never_attestation" });
+    expect(entry(plan, "privacy")).toMatchObject({ action: "ask", reason: "never_attestation" });
+    expect(plan.entries.some((planEntry) => planEntry.action === "skip")).toBe(false);
+  });
+
+  it("leaves every opt-in off by default", () => {
+    const controls = [
+      ctrl({ controlId: "newsletter", kind: "checkbox", visibleLabel: "Newsletter" }),
+      ctrl({ controlId: "sms", kind: "checkbox", visibleLabel: "Text message updates" }),
+      ctrl({ controlId: "whatsapp", kind: "checkbox", visibleLabel: "Contact me on WhatsApp" }),
+    ];
+    const plan = planFor(controls);
+    expect(filledValues(plan)).toEqual(["false", "false", "false"]);
+  });
+});
+
+describe("never-answer items 11-13: bot checks, credentials and payment", () => {
+  it("never touches a challenge-response control", () => {
+    const controls = [
+      ctrl({
+        controlId: "recaptcha",
+        kind: "textarea",
+        domName: "g-recaptcha-response",
+        visibleLabel: "",
+      }),
+      ctrl({
+        controlId: "hcaptcha",
+        kind: "bot_check",
+        required: true,
+        domName: "h-captcha-response",
+        visibleLabel: "",
+      }),
+    ];
+    const plan = planFor(controls);
+    expect(entry(plan, "recaptcha")).toMatchObject({ action: "skip", reason: "never_answered" });
+    expect(entry(plan, "hcaptcha")).toMatchObject({ action: "ask", reason: "never_bot_check" });
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("never types a password", () => {
+    const controls = [
+      ctrl({
+        controlId: "password",
+        kind: "password",
+        required: true,
+        visibleLabel: "Create a password",
+      }),
+    ];
+    const plan = planFor(controls);
+    expect(entry(plan, "password")).toMatchObject({ action: "ask", reason: "never_credentials" });
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("never enters payment details", () => {
+    const controls = [
+      ctrl({ controlId: "card", required: true, visibleLabel: "Card number" }),
+      ctrl({
+        controlId: "cc-auto",
+        required: true,
+        visibleLabel: "Number",
+        autocomplete: "cc-number",
+      }),
+    ];
+    const plan = planFor(controls);
+    expect(entry(plan, "card")).toMatchObject({ action: "ask", reason: "never_payment" });
+    expect(entry(plan, "cc-auto")).toMatchObject({ action: "ask", reason: "never_payment" });
+    expect(filledValues(plan)).toEqual([]);
+  });
+});
+
+// Never-answer item 14 ("send a second application to the same job") is NOT
+// a fill-plan rule and has no test here, deliberately: it is enforced by
+// the submit boundary and the one-active-per-application index (design
+// §5.4, children #5 and #8). Nothing in this module can submit anything --
+// there is no submit concept in a plan at all.
+
+// ==========================================================================
+// Design §4.2: the scoping principle.
+// ==========================================================================
+
+describe("section 4.2 scoping: walk the inventory, never the preference model", () => {
+  it("a user with every salary preference NULL applies cleanly to a form with no pay question", () => {
+    // The named test §4.4 item 4 requires. Getting this wrong would make
+    // the bot useless on most postings.
+    const controls = [
+      ctrl({
+        controlId: "first",
+        required: true,
+        visibleLabel: "First Name",
+        autocomplete: "given-name",
+      }),
+      ctrl({
+        controlId: "last",
+        required: true,
+        visibleLabel: "Last Name",
+        autocomplete: "family-name",
+      }),
+      ctrl({
+        controlId: "email",
+        kind: "email",
+        required: true,
+        visibleLabel: "Email",
+        autocomplete: "email",
+      }),
+      ctrl({
+        controlId: "phone",
+        kind: "tel",
+        required: true,
+        visibleLabel: "Phone",
+        autocomplete: "tel",
+      }),
+      ctrl({ controlId: "linkedin", kind: "url", visibleLabel: "LinkedIn Profile" }),
+    ];
+    const plan = planFor(controls, {
+      preferences: {
+        firstName: "Nicole",
+        lastName: "Griesmeyer",
+        email: "nicole@example.com",
+        phone: "+1 555 0100",
+        linkedinUrl: "https://linkedin.com/in/example",
+        // Every salary preference unset.
+        salaryAsk: null,
+        fixedSalaryAskUsd: null,
+        minAnnualSalaryUsd: null,
+      },
+      postedSalaryRange: null,
+    });
+
+    expect(plan.questions).toEqual([]);
+    expect(plan.entries.every((planEntry) => planEntry.action === "fill")).toBe(true);
+    // And nothing about salary appears in the plan at all: "nothing to do"
+    // is representable and silent, not an empty something.
+    expect(plan.entries.some((planEntry) => planEntry.preferenceKey === "salaryAsk")).toBe(false);
+    expect(plan.entries.some((planEntry) => planEntry.preferenceKey === "minAnnualSalaryUsd")).toBe(
+      false,
+    );
+  });
+
+  it("produces exactly one entry per rendered control, in inventory order", () => {
+    const controls = [
+      ctrl({ controlId: "c1", visibleLabel: "Email", kind: "email" }),
+      ctrl({ controlId: "c2", visibleLabel: "Totally unrecognised question" }),
+      ctrl({ controlId: "c3", visibleLabel: "Phone", kind: "tel" }),
+    ];
+    const plan = planFor(controls, { preferences: { email: "a@b.c", phone: "+1" } });
+    expect(plan.entries.map((planEntry) => planEntry.controlId)).toEqual(["c1", "c2", "c3"]);
+  });
+
+  it("an empty inventory produces an empty plan, not an error", () => {
+    const plan = planFor([]);
+    expect(plan).toEqual({ entries: [], questions: [], rejectedMappings: [] });
+  });
+
+  it("never skips a REQUIRED control: required and not filled always asks", () => {
+    // Design §6.1's one rule, over a form full of things we cannot answer.
+    const controls = [
+      ctrl({ controlId: "essay", kind: "textarea", required: true, visibleLabel: "Why us?" }),
+      ctrl({ controlId: "dob", required: true, visibleLabel: "Date of birth" }),
+      ctrl({
+        controlId: "unknown",
+        required: true,
+        visibleLabel: "What is your favourite colour?",
+      }),
+      ctrl({
+        controlId: "privacy",
+        kind: "checkbox",
+        required: true,
+        visibleLabel: "I acknowledge the privacy notice",
+      }),
+    ];
+    const plan = planFor(controls);
+    for (const planEntry of plan.entries) {
+      expect(planEntry.action, planEntry.controlId).toBe("ask");
+    }
+    expect(plan.questions.map((question) => question.controlId)).toEqual([
+      "essay",
+      "dob",
+      "unknown",
+      "privacy",
+    ]);
+  });
+
+  it("carries the question verbatim, with the control's option list, for every ask", () => {
+    const control = ctrl({
+      controlId: "states",
+      kind: "combobox",
+      required: true,
+      visibleLabel: "Do you live in one of the following states?",
+      options: [
+        { value: "al", label: "Alabama" },
+        { value: "ak", label: "Alaska" },
+      ],
+    });
+    const plan = planFor([control]);
+    expect(plan.questions).toEqual([
+      {
+        controlId: "states",
+        text: "Do you live in one of the following states?",
+        shape: "choice",
+        options: [
+          { value: "al", label: "Alabama" },
+          { value: "ak", label: "Alaska" },
+        ],
+        required: true,
+        reason: "no_stored_answer",
+        preferenceKey: null,
+      },
+    ]);
+  });
+});
+
+// ==========================================================================
+// Design §3.1: the agreement rule, and the visible-text rules.
+// ==========================================================================
+
+describe("section 3.1: nothing fills on one reading", () => {
+  const emailControl = ctrl({
+    controlId: "email",
+    kind: "email",
+    required: true,
+    visibleLabel: "Email",
+    autocomplete: "email",
+  });
+
+  it("fills when both layers name the same key", () => {
+    const plan = planFor([emailControl], { preferences: { email: "a@b.c" } });
+    expect(entry(plan, "email")).toMatchObject({
+      action: "fill",
+      value: { kind: "text", text: "a@b.c" },
+    });
+  });
+
+  it("asks when only LAYER 3 claims it", () => {
+    // §3.1's worked case: `#phone` labelled "Emergency contact phone" is
+    // claimed by layer 3's phone rule and has no key in layer 4's list.
+    const plan = planFor([emailControl], {
+      preferences: { email: "a@b.c" },
+      overrideMappings: { email: { action: "skip", preferenceKey: null, polarity: null } },
+    });
+    expect(entry(plan, "email")).toMatchObject({ action: "ask", reason: "structural_only" });
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("asks when only LAYER 4 claims a consequential key", () => {
+    const unlabelled = ctrl({
+      controlId: "q1",
+      kind: "radio_group",
+      required: true,
+      visibleLabel: "Question 1",
+      options: YES_NO,
+    });
+    const plan = planFor([unlabelled], {
+      preferences: { usCitizen: true },
+      extraMappings: { q1: { action: "fill", preferenceKey: "usCitizen", polarity: "direct" } },
+    });
+    expect(entry(plan, "q1")).toMatchObject({ action: "ask", reason: "semantic_only_sensitive" });
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("fills when only layer 4 claims a key with no structural signal at all", () => {
+    // "For a question with no structural signal at all the model is the
+    // only reader there is" -- and this one is not in a never-answer
+    // category.
+    const unlabelled = ctrl({
+      controlId: "question_20361584004",
+      required: true,
+      visibleLabel: "Where are you contacting us from today?",
+    });
+    const plan = planFor([unlabelled], {
+      preferences: { currentLocation: "Portland, OR" },
+      extraMappings: {
+        question_20361584004: { action: "fill", preferenceKey: "currentLocation", polarity: null },
+      },
+    });
+    expect(entry(plan, "question_20361584004")).toMatchObject({
+      action: "fill",
+      preferenceKey: "currentLocation",
+      value: { kind: "text", text: "Portland, OR" },
+    });
+  });
+
+  it("asks when the two layers name DIFFERENT keys -- in both directions", () => {
+    const control = ctrl({ controlId: "city", required: true, visibleLabel: "City" });
+
+    // Layer 3 says `city` (its first matching rule), layer 4 says
+    // `currentLocation`.
+    const disagreeing = planFor([control], {
+      preferences: { city: "Portland", currentLocation: "Oregon" },
+      overrideMappings: {
+        city: { action: "fill", preferenceKey: "currentLocation", polarity: null },
+      },
+    });
+    expect(entry(disagreeing, "city")).toMatchObject({
+      action: "ask",
+      reason: "layer_disagreement",
+    });
+    expect(filledValues(disagreeing)).toEqual([]);
+
+    // The mirror: a control layer 3 reads as `currentLocation` and layer 4
+    // reads as `city`.
+    const mirror = ctrl({ controlId: "loc", required: true, visibleLabel: "Where are you based?" });
+    const mirrored = planFor([mirror], {
+      preferences: { city: "Portland", currentLocation: "Oregon" },
+      overrideMappings: { loc: { action: "fill", preferenceKey: "city", polarity: null } },
+    });
+    expect(entry(mirrored, "loc")).toMatchObject({ action: "ask", reason: "layer_disagreement" });
+    expect(filledValues(mirrored)).toEqual([]);
+  });
+
+  it("asks when the two layers agree on the key but disagree on POLARITY -- in both directions", () => {
+    const direct = ctrl({
+      controlId: "relocate",
+      kind: "radio_group",
+      required: true,
+      visibleLabel: "Are you willing to relocate?",
+      options: YES_NO,
+    });
+    const negated = ctrl({
+      controlId: "relocate",
+      kind: "radio_group",
+      required: true,
+      visibleLabel: "Are you unwilling to relocate?",
+      options: YES_NO,
+    });
+
+    // Layer 3 reads `direct`, layer 4 says `negated`.
+    const one = planFor([direct], {
+      preferences: { willingToRelocate: true },
+      overrideMappings: {
+        relocate: { action: "fill", preferenceKey: "willingToRelocate", polarity: "negated" },
+      },
+    });
+    expect(entry(one, "relocate")).toMatchObject({ action: "ask", reason: "layer_disagreement" });
+
+    // Layer 3 reads `negated`, layer 4 says `direct`.
+    const two = planFor([negated], {
+      preferences: { willingToRelocate: true },
+      overrideMappings: {
+        relocate: { action: "fill", preferenceKey: "willingToRelocate", polarity: "direct" },
+      },
+    });
+    expect(entry(two, "relocate")).toMatchObject({ action: "ask", reason: "layer_disagreement" });
+    expect(filledValues(one).concat(filledValues(two))).toEqual([]);
+  });
+
+  it("asks when layer 4 itself asks, whatever layer 3 claimed", () => {
+    const plan = planFor([emailControl], {
+      preferences: { email: "a@b.c" },
+      overrideMappings: { email: { action: "ask", preferenceKey: null, polarity: null } },
+    });
+    expect(entry(plan, "email")).toMatchObject({ action: "ask", reason: "semantic_requests_ask" });
+  });
+
+  it("fills NOTHING when there is no layer-4 reading at all", () => {
+    const controls = [
+      emailControl,
+      ctrl({
+        controlId: "first",
+        required: true,
+        visibleLabel: "First Name",
+        autocomplete: "given-name",
+      }),
+    ];
+    const preferences = { email: "a@b.c", firstName: "Nicole" };
+
+    for (const semantic of [null, { status: "skipped", reason: "disabled" } as const]) {
+      const plan = planFor(controls, { preferences, semantic });
+      expect(filledValues(plan)).toEqual([]);
+      for (const planEntry of plan.entries) {
+        expect(planEntry).toMatchObject({ action: "ask", reason: "semantic_mapping_unavailable" });
+      }
+    }
+  });
+});
+
+describe("section 3.1 rule 1: both layers read VISIBLE text", () => {
+  it("asks when the accessible name materially diverges from the visible label", () => {
+    // The attack the agreement rule cannot see: the human reads the direct
+    // question while an aria-label inserts a negation.
+    const control = ctrl({
+      controlId: "auth",
+      kind: "radio_group",
+      required: true,
+      visibleLabel: "Are you authorized to work in the United States?",
+      accessibleName: "Are you not authorized to work in the United States?",
+      options: YES_NO,
+    });
+    const plan = planFor([control], { preferences: { authorizedToWorkInUs: true } });
+    expect(entry(plan, "auth")).toMatchObject({ action: "ask", reason: "label_divergence" });
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("asks on a divergence even when the control is OPTIONAL", () => {
+    const control = ctrl({
+      controlId: "relocate",
+      kind: "radio_group",
+      visibleLabel: "Are you willing to relocate?",
+      accessibleName: "Are you unwilling to relocate?",
+      options: YES_NO,
+    });
+    const plan = planFor([control], { preferences: { willingToRelocate: true } });
+    expect(entry(plan, "relocate")).toMatchObject({ action: "ask", reason: "label_divergence" });
+  });
+
+  it("fills when the accessible name matches the visible label but for punctuation and the required marker", () => {
+    // Greenhouse's core fields carry aria-labels that match exactly, which
+    // is what made the cross-check checkable at all.
+    const control = ctrl({
+      controlId: "first",
+      required: true,
+      visibleLabel: "First Name *",
+      accessibleName: "First Name",
+      autocomplete: "given-name",
+    });
+    const plan = planFor([control], { preferences: { firstName: "Nicole" } });
+    expect(entry(plan, "first")).toMatchObject({
+      action: "fill",
+      value: { kind: "text", text: "Nicole" },
+    });
+  });
+
+  it("fills when there is no accessible name to cross-check against", () => {
+    const control = ctrl({
+      controlId: "first",
+      required: true,
+      visibleLabel: "First Name",
+      accessibleName: null,
+      autocomplete: "given-name",
+    });
+    expect(
+      entry(planFor([control], { preferences: { firstName: "Nicole" } }), "first"),
+    ).toMatchObject({
+      action: "fill",
+    });
+  });
+});
+
+// ==========================================================================
+// The structural safety property: no plan value can come from the model.
+// ==========================================================================
+
+describe("no value in a plan can have come from the model", () => {
+  /** A form wide enough that every fill-shaped resolver is exercised. */
+  const wideForm: InventoryControl[] = [
+    ctrl({
+      controlId: "first",
+      required: true,
+      visibleLabel: "First Name",
+      autocomplete: "given-name",
+    }),
+    ctrl({
+      controlId: "last",
+      required: true,
+      visibleLabel: "Last Name",
+      autocomplete: "family-name",
+    }),
+    ctrl({ controlId: "name", required: true, visibleLabel: "Full name" }),
+    ctrl({
+      controlId: "email",
+      kind: "email",
+      required: true,
+      visibleLabel: "Email",
+      autocomplete: "email",
+    }),
+    ctrl({
+      controlId: "phone",
+      kind: "tel",
+      required: true,
+      visibleLabel: "Phone",
+      autocomplete: "tel",
+    }),
+    ctrl({ controlId: "city", required: true, visibleLabel: "City" }),
+    ctrl({ controlId: "linkedin", kind: "url", visibleLabel: "LinkedIn Profile" }),
+    ctrl({ controlId: "github", kind: "url", visibleLabel: "GitHub" }),
+    ctrl({
+      controlId: "auth",
+      kind: "radio_group",
+      required: true,
+      visibleLabel: "Are you authorized to work in the United States?",
+      options: YES_NO,
+    }),
+    ctrl({
+      controlId: "relocate",
+      kind: "radio_group",
+      visibleLabel: "Are you willing to relocate?",
+      options: YES_NO,
+    }),
+    ctrl({
+      controlId: "travel",
+      kind: "radio_group",
+      visibleLabel: "Able to travel up to 25%?",
+      options: YES_NO,
+    }),
+    ctrl({
+      controlId: "salary",
+      kind: "number",
+      required: true,
+      visibleLabel: "Salary expectation",
+    }),
+    ctrl({ controlId: "yoe", kind: "number", visibleLabel: "Years of experience" }),
+    ctrl({
+      controlId: "newsletter",
+      kind: "checkbox",
+      visibleLabel: "Newsletter",
+      preChecked: true,
+    }),
+    ctrl({ controlId: "hear", visibleLabel: "How did you hear about us?" }),
+    ctrl({
+      controlId: "resume",
+      kind: "file",
+      required: true,
+      visibleLabel: "Resume/CV",
+      accept: ".pdf,.docx",
+    }),
+    ctrl({
+      controlId: "gender",
+      kind: "select",
+      visibleLabel: "Gender",
+      options: [
+        { value: "female", label: "Female" },
+        { value: "male", label: "Male" },
+      ],
+    }),
+  ];
+
+  const fullPreferences: Partial<ApplicationPreferences> = {
+    firstName: "Nicole",
+    lastName: "Griesmeyer",
+    email: "nicole@example.com",
+    phone: "+1 555 0100",
+    city: "Portland",
+    linkedinUrl: "https://linkedin.com/in/example",
+    githubUrl: "https://github.com/example",
+    authorizedToWorkInUs: true,
+    willingToRelocate: false,
+    maxTravelPercent: 40,
+    salaryAsk: "fixed_amount",
+    fixedSalaryAskUsd: 210_000,
+    yearsOfExperience: 8,
+    optInNewsletters: false,
+    howDidYouHearAboutUs: "A friend",
+    resumeUploadConsent: true,
+  };
+
+  const disclosures: VoluntaryDisclosures = {
+    race: null,
+    gender: "female",
+    veteranStatus: null,
+    disabilityStatus: null,
+    pronouns: null,
+  };
+
+  const options = {
+    preferences: fullPreferences,
+    disclosures,
+    resume: { fileName: "cv.pdf", contentType: "application/pdf" },
+  } satisfies PlanOptions;
+
+  it("fills a wide form, so the taint checks below have something to find", () => {
+    const plan = planFor(wideForm, options);
+    const fills = plan.entries.filter((planEntry) => planEntry.action === "fill");
+    expect(fills.length).toBeGreaterThanOrEqual(14);
+  });
+
+  it("drops every field of a mapping except the four it is allowed to carry", () => {
+    // The narrowing boundary itself: whatever else a reply carried, this
+    // is what crosses into the plan.
+    const inventory: FieldInventory = { controls: [wideForm[0]] };
+    const { mappings } = validateSemanticMappings(inventory, [
+      {
+        controlId: "first",
+        action: "fill",
+        preferenceKey: "firstName",
+        polarity: "direct",
+        // Everything below is what an injection would try to smuggle.
+        value: "ATTACKER",
+        text: "ATTACKER",
+        answer: "ATTACKER",
+        note: "ATTACKER",
+      } as unknown as FieldMapping,
+    ]);
+    expect(mappings).toHaveLength(1);
+    expect(Object.keys(mappings[0]).sort()).toEqual([
+      "action",
+      "controlId",
+      "polarity",
+      "preferenceKey",
+    ]);
+  });
+
+  it("carries no byte of a model-supplied string anywhere into the plan", () => {
+    // Every string position layer 4 could possibly occupy is poisoned with
+    // a sentinel, including the two fields it IS allowed to return. The
+    // valid ones are rejected as unknown identifiers; the invented ones
+    // are dropped by the narrowing. Either way the sentinel must not
+    // appear anywhere in the serialized plan.
+    const SENTINEL = "ZZINJECTEDZZ";
+    const poisoned: FieldMapping[] = wideForm.map(
+      (control) =>
+        ({
+          controlId: control.controlId,
+          action: "fill",
+          preferenceKey: `${SENTINEL}Key`,
+          polarity: SENTINEL,
+          value: SENTINEL,
+          text: SENTINEL,
+          label: SENTINEL,
+          option: SENTINEL,
+          options: [SENTINEL],
+          question: SENTINEL,
+          derivation: SENTINEL,
+        }) as unknown as FieldMapping,
+    );
+    const plan = planFor(wideForm, {
+      ...options,
+      semantic: { status: "mapped", mappings: poisoned },
+    });
+
+    expect(JSON.stringify(plan)).not.toContain(SENTINEL);
+    expect(plan.rejectedMappings).toHaveLength(wideForm.length);
+    expect(new Set(plan.rejectedMappings.map((rejected) => rejected.reason))).toEqual(
+      new Set(["unknown_preference_key"]),
+    );
+  });
+
+  it("produces the same values for two mappers that differ in everything but the key", () => {
+    // The structural claim, as an experiment: the plan's values are a pure
+    // function of the stored data and the control. A mapper that returns
+    // the same keys with different everything-else cannot change one byte
+    // of a filled value.
+    const baseline = planFor(wideForm, options);
+    const claims = claimStructuralAll(wideForm);
+    const noisy: FieldMapping[] = claims.map(
+      (claim) =>
+        ({
+          controlId: claim.controlId,
+          action: "fill",
+          preferenceKey: claim.preferenceKey,
+          polarity: claim.polarity,
+          // Noise the mapper is not allowed to carry.
+          value: "NOISE",
+          confidence: 0.01,
+          reasoning: "because I said so",
+        }) as unknown as FieldMapping,
+    );
+    const noisyPlan = planFor(wideForm, {
+      ...options,
+      semantic: { status: "mapped", mappings: noisy },
+    });
+
+    expect(noisyPlan.entries.filter((planEntry) => planEntry.action === "fill")).toEqual(
+      baseline.entries.filter((planEntry) => planEntry.action === "fill"),
+    );
+  });
+
+  it("only ever picks an option the control itself offered", () => {
+    const plan = planFor(wideForm, options);
+    for (const planEntry of plan.entries) {
+      if (planEntry.action !== "fill") continue;
+      const control = wideForm.find((candidate) => candidate.controlId === planEntry.controlId);
+      const offered = (control?.options ?? []).map((option) => option.value);
+      if (planEntry.value.kind === "option") {
+        expect(offered, planEntry.controlId).toContain(planEntry.value.option);
+      }
+      if (planEntry.value.kind === "options") {
+        for (const chosen of planEntry.value.options) {
+          expect(offered, planEntry.controlId).toContain(chosen);
+        }
+      }
+    }
+  });
+
+  it("every text or number it fills traces back to something the user stored", () => {
+    const plan = planFor(wideForm, options);
+    // The closed set of values the user's own data can produce, including
+    // the three code-derived forms (a composed name, a travel threshold's
+    // yes/no, a boolean's yes/no).
+    const storable = new Set(
+      [
+        ...Object.values(fullPreferences).map((value) => String(value)),
+        ...Object.values(disclosures).map((value) => String(value)),
+        "Nicole Griesmeyer",
+        "true",
+        "false",
+        "yes",
+        "no",
+        "female",
+        "selected_resume",
+      ].map((value) => value.trim()),
+    );
+    for (const value of filledValues(plan)) {
+      expect(storable, `unexplained filled value: ${value}`).toContain(value);
+    }
+  });
+
+  it("rejects a mapping for a control that is not in the inventory, and a duplicate", () => {
+    const inventory: FieldInventory = { controls: [wideForm[0]] };
+    const { mappings, rejected } = validateSemanticMappings(inventory, [
+      { controlId: "first", action: "fill", preferenceKey: "firstName", polarity: "direct" },
+      { controlId: "first", action: "fill", preferenceKey: "lastName", polarity: "direct" },
+      {
+        controlId: "not-in-this-form",
+        action: "fill",
+        preferenceKey: "firstName",
+        polarity: "direct",
+      },
+    ]);
+    expect(mappings).toHaveLength(1);
+    expect(rejected).toEqual([
+      { controlId: "first", reason: "duplicate_control" },
+      { controlId: "not-in-this-form", reason: "unknown_control" },
+    ]);
+  });
+
+  it("treats a boolean mapping with no polarity as no claim at all", () => {
+    const control = ctrl({
+      controlId: "relocate",
+      kind: "radio_group",
+      required: true,
+      visibleLabel: "Are you willing to relocate?",
+      options: YES_NO,
+    });
+    const plan = planFor([control], {
+      preferences: { willingToRelocate: true },
+      semantic: {
+        status: "mapped",
+        mappings: [
+          {
+            controlId: "relocate",
+            action: "fill",
+            preferenceKey: "willingToRelocate",
+            polarity: null,
+          },
+        ],
+      },
+    });
+    // Nothing says which way to answer, so it is layer 3 alone -> ask.
+    expect(entry(plan, "relocate")).toMatchObject({ action: "ask", reason: "structural_only" });
+    expect(plan.rejectedMappings).toEqual([{ controlId: "relocate", reason: "missing_polarity" }]);
+  });
+});
+
+// ==========================================================================
+// The resume, and the preference-key drift guard.
+// ==========================================================================
+
+describe("the resume attachment (design section 6.6)", () => {
+  const resumeControl = ctrl({
+    controlId: "resume",
+    kind: "file",
+    required: true,
+    visibleLabel: "Resume/CV",
+    accept: ".pdf,.doc,.docx,.txt,.rtf",
+  });
+  const resume = { fileName: "cv.pdf", contentType: "application/pdf" };
+
+  it("attaches the selected resume, naming it rather than carrying it", () => {
+    const plan = planFor([resumeControl], { preferences: { resumeUploadConsent: true }, resume });
+    expect(entry(plan, "resume")).toMatchObject({
+      action: "fill",
+      preferenceKey: "resumeFile",
+      value: { kind: "file", source: "selected_resume" },
+      derivation: "resume_attachment",
+    });
+  });
+
+  it("asks when a resume is required and consent was not given", () => {
+    const plan = planFor([resumeControl], { preferences: { resumeUploadConsent: false }, resume });
+    expect(entry(plan, "resume")).toMatchObject({
+      action: "ask",
+      reason: "resume_consent_withheld",
+    });
+  });
+
+  it("asks when the control's accept excludes the stored resume's type", () => {
+    const pdfOnly = { ...resumeControl, accept: ".doc,.docx" };
+    const plan = planFor([pdfOnly], { preferences: { resumeUploadConsent: true }, resume });
+    expect(entry(plan, "resume")).toMatchObject({
+      action: "ask",
+      reason: "resume_type_not_accepted",
+    });
+  });
+
+  it("asks when there is nothing to attach", () => {
+    const plan = planFor([resumeControl], {
+      preferences: { resumeUploadConsent: true },
+      resume: null,
+    });
+    expect(entry(plan, "resume")).toMatchObject({ action: "ask", reason: "resume_missing" });
+  });
+});
+
+describe("the preference-key list cannot silently drift from the schema", () => {
+  it("accounts for every ApplicationPreferences column, as answerable or as deliberately not", () => {
+    // A new preference column forces a decision about it instead of
+    // quietly never being mapped.
+    const columns = Object.keys(DEFAULT_APPLICATION_PREFERENCES).sort();
+    const accounted = [
+      ...APPLYBOT_STORED_PREFERENCE_KEYS.filter((key) => key in DEFAULT_APPLICATION_PREFERENCES),
+      ...Object.keys(APPLYBOT_UNFILLABLE_PREFERENCE_KEYS),
+    ].sort();
+    expect(accounted).toEqual(columns);
+  });
+
+  it("lists every voluntary disclosure as answerable", () => {
+    const disclosureKeys: Array<keyof VoluntaryDisclosures> = [
+      "race",
+      "gender",
+      "veteranStatus",
+      "disabilityStatus",
+      "pronouns",
+    ];
+    for (const key of disclosureKeys) {
+      expect(APPLYBOT_STORED_PREFERENCE_KEYS as readonly string[]).toContain(key);
+    }
+  });
+
+  it("has exactly the stored keys plus the declared composites, with no duplicates", () => {
+    expect(APPLYBOT_PREFERENCE_KEYS).toEqual([
+      ...APPLYBOT_STORED_PREFERENCE_KEYS,
+      ...APPLYBOT_COMPOSITE_PREFERENCE_KEYS,
+    ]);
+    expect(new Set(APPLYBOT_PREFERENCE_KEYS).size).toBe(APPLYBOT_PREFERENCE_KEYS.length);
+  });
+
+  it("resolves every answerable key: none of them reaches an unhandled branch", () => {
+    // Exercises the rule table's switch for all 37 keys at once. A key
+    // added to the union with no case fails the TypeScript build; this
+    // catches a case that exists but throws.
+    for (const key of APPLYBOT_PREFERENCE_KEYS as ApplyBotPreferenceKey[]) {
+      const control = ctrl({ controlId: "c", required: true, visibleLabel: "A question" });
+      const plan = buildFillPlan({
+        inventory: { controls: [control] },
+        preferences: prefs(),
+        disclosures: null,
+        postedSalaryRange: null,
+        resume: null,
+        maxAnnualSalaryUsd: TEST_MAX_ANNUAL_SALARY_USD,
+        structuralClaims: [{ controlId: "c", preferenceKey: key, polarity: "direct" }],
+        semantic: {
+          status: "mapped",
+          mappings: [{ controlId: "c", action: "fill", preferenceKey: key, polarity: "direct" }],
+        },
+      });
+      expect(plan.entries, key).toHaveLength(1);
+      // Nothing is stored, so nothing can be filled -- but it must resolve.
+      expect(plan.entries[0].action, key).not.toBe("fill");
+    }
+  });
+});
+
+// ==========================================================================
+// Round-two review findings. Every test below was written against a
+// confirmed defect: a path that put an answer the user never gave into an
+// employer's form. They live together because they are one family -- a
+// layer-3 vocabulary term, or an option comparison, that was too broad.
+// ==========================================================================
+
+describe("MF1: a yes/no whose option VALUES contradict their LABELS", () => {
+  // Zero-based indexed values with Yes first are a real ATS pattern.
+  const indexedOpposite = [
+    { value: "0", label: "Yes" },
+    { value: "1", label: "No" },
+  ];
+
+  it("never selects the option the human reads as the opposite answer", () => {
+    const control = ctrl({
+      controlId: "auth",
+      kind: "radio_group",
+      required: true,
+      visibleLabel: "Are you authorized to work in the United States?",
+      options: indexedOpposite,
+    });
+    const plan = planFor([control], { preferences: { authorizedToWorkInUs: true } });
+
+    // Classifying by `value` first read "1" as yes, so a stored `true`
+    // picked the option labelled **No** -- a false statement about a real
+    // person's legal right to work (never-answer item 8).
+    expect(filledValues(plan)).not.toContain("1");
+    // On a work-authorisation control the refusal arrives as
+    // `authorization_enum` (a choice control that is not a trustworthy
+    // yes/no is, for that rule, an enum). The reason differs by rule; what
+    // must hold everywhere is that nothing is filled.
+    expect(entry(plan, "auth")).toMatchObject({ action: "ask" });
+
+    // The classifier itself, on a rule with no enum branch of its own.
+    const relocate = ctrl({
+      controlId: "relocate",
+      kind: "radio_group",
+      required: true,
+      visibleLabel: "Are you willing to relocate?",
+      options: indexedOpposite,
+    });
+    const second = planFor([relocate], { preferences: { willingToRelocate: true } });
+    expect(entry(second, "relocate")).toMatchObject({ action: "ask", reason: "shape_mismatch" });
+    expect(filledValues(second)).toEqual([]);
+  });
+
+  it("classifies by LABEL when the value carries no meaning", () => {
+    const control = ctrl({
+      controlId: "relocate",
+      kind: "radio_group",
+      required: true,
+      visibleLabel: "Are you willing to relocate?",
+      options: [
+        { value: "opt_a", label: "Yes" },
+        { value: "opt_b", label: "No" },
+      ],
+    });
+    const plan = planFor([control], { preferences: { willingToRelocate: true } });
+    expect(entry(plan, "relocate")).toMatchObject({
+      action: "fill",
+      value: { kind: "option", option: "opt_a" },
+    });
+  });
+
+  it("still fills an indexed yes/no whose value AGREES with its label", () => {
+    const control = ctrl({
+      controlId: "relocate",
+      kind: "radio_group",
+      required: true,
+      visibleLabel: "Are you willing to relocate?",
+      options: [
+        { value: "1", label: "Yes" },
+        { value: "0", label: "No" },
+      ],
+    });
+    const plan = planFor([control], { preferences: { willingToRelocate: false } });
+    expect(entry(plan, "relocate")).toMatchObject({
+      action: "fill",
+      value: { kind: "option", option: "0" },
+    });
+  });
+});
+
+describe("MF2: a consent box that also contains an attestation", () => {
+  const bundled = [
+    "I authorize a background check and I certify that the information provided is accurate and complete",
+    "I consent to a background check and I acknowledge the Privacy Notice",
+    "I consent to a background check and agree to the terms and conditions",
+    "I consent to a background check and employment verification",
+    "I authorize a background check and to contacting my current employer",
+    // No conjunction at all, so the attestation limb of the bundling check
+    // is the only thing standing between this and a ticked box.
+    "I certify a background check may be run",
+    "I acknowledge that a background check is required",
+  ];
+
+  it("asks on every box that says more than the one consent", () => {
+    for (const visibleLabel of bundled) {
+      const control = ctrl({
+        controlId: "bgc",
+        kind: "checkbox",
+        required: true,
+        visibleLabel,
+      });
+      const plan = planFor([control], { preferences: { backgroundCheckConsent: true } });
+      expect(entry(plan, "bgc"), visibleLabel).toMatchObject({
+        action: "ask",
+        reason: "bundled_consent",
+      });
+      // Never-answer item 2 permits the consent "only if that's ALL the
+      // box says", so the falsifiable half is that nothing is ticked.
+      expect(filledValues(plan), visibleLabel).toEqual([]);
+    }
+  });
+
+  it("still gives the consent when the box really is only that", () => {
+    for (const visibleLabel of [
+      "I consent to a background check",
+      "Do you consent to a background check?",
+      "I authorize a background screening",
+    ]) {
+      const control = ctrl({ controlId: "bgc", kind: "checkbox", required: true, visibleLabel });
+      const plan = planFor([control], { preferences: { backgroundCheckConsent: true } });
+      expect(entry(plan, "bgc"), visibleLabel).toMatchObject({
+        action: "fill",
+        preferenceKey: "backgroundCheckConsent",
+        value: { kind: "boolean", checked: true },
+      });
+    }
+  });
+});
+
+describe("MF3: the resume is never attached to another document's input", () => {
+  const resume = { fileName: "cv.pdf", contentType: "application/pdf" };
+  const consented = { resumeUploadConsent: true };
+
+  it("refuses a layer-4-only resumeFile mapping on a Cover Letter / Portfolio / Photo input", () => {
+    for (const visibleLabel of ["Cover Letter", "Portfolio", "Photo", "Writing sample"]) {
+      const control = ctrl({ controlId: "f", kind: "file", required: true, visibleLabel });
+      const plan = planFor([control], {
+        preferences: consented,
+        resume,
+        // The model alone claims it. Layer 3 refuses to claim it, which is
+        // precisely why the old test passed without reaching any refusal.
+        extraMappings: { f: { action: "fill", preferenceKey: "resumeFile", polarity: null } },
+      });
+      expect(entry(plan, "f"), visibleLabel).toMatchObject({
+        action: "ask",
+        reason: "semantic_only_sensitive",
+      });
+      expect(filledValues(plan), visibleLabel).toEqual([]);
+    }
+  });
+
+  it("refuses even when BOTH layers claim it -- the label reaches the refusal", () => {
+    // Defence in depth, and the test the old one should have been: layer
+    // 3's claim is forced, so the only thing that can stop the fill is
+    // resumeFill's own check on the label.
+    const control = ctrl({
+      controlId: "f",
+      kind: "file",
+      required: true,
+      visibleLabel: "Cover Letter",
+    });
+    const plan = planFor([control], {
+      preferences: consented,
+      resume,
+      forceClaims: [{ controlId: "f", preferenceKey: "resumeFile", polarity: "direct" }],
+      extraMappings: { f: { action: "fill", preferenceKey: "resumeFile", polarity: null } },
+    });
+    expect(entry(plan, "f")).toMatchObject({ action: "ask", reason: "shape_mismatch" });
+    expect(filledValues(plan)).toEqual([]);
+  });
+});
+
+describe("MF4: a skill rating only answers a question naming that skill", () => {
+  const scale = Array.from({ length: 11 }, (_, index) => ({
+    value: String(index),
+    label: String(index),
+  }));
+  const rate = (visibleLabel: string) =>
+    ctrl({ controlId: "s", kind: "select", required: true, visibleLabel, options: scale });
+
+  it("does not rate a skill whose name merely CONTAINS a stored skill name", () => {
+    // The ethnicity/city bug in its second home: `includes` rated Rust,
+    // JavaScript and "algorithms" from a stored rating for C.
+    const cases: Array<[string, Record<string, number>]> = [
+      ["Rate your proficiency in Rust", { C: 7 }],
+      ["Rate your proficiency in JavaScript", { C: 7 }],
+      ["Rate your proficiency in algorithms", { C: 7 }],
+      ["Rate your proficiency in algorithms", { Go: 9 }],
+      ["Rate your proficiency in JavaScript", { Java: 3 }],
+      ["Rate your proficiency in C", { "C++": 9 }],
+    ];
+    for (const [visibleLabel, skillRatings] of cases) {
+      const plan = planFor([rate(visibleLabel)], { preferences: { skillRatings } });
+      expect(entry(plan, "s"), `${visibleLabel} / ${JSON.stringify(skillRatings)}`).toMatchObject({
+        action: "ask",
+      });
+      expect(filledValues(plan), visibleLabel).toEqual([]);
+    }
+  });
+
+  it("still rates the skill the question actually names, punctuation and all", () => {
+    for (const [visibleLabel, skillRatings, expected] of [
+      ["Rate your proficiency in C", { C: 7 }, "7"],
+      ["Rate your proficiency in C++", { "C++": 9 }, "9"],
+      ["Rate your proficiency in JavaScript", { JavaScript: 6 }, "6"],
+    ] as Array<[string, Record<string, number>, string]>) {
+      const plan = planFor([rate(visibleLabel)], { preferences: { skillRatings } });
+      expect(entry(plan, "s"), visibleLabel).toMatchObject({
+        action: "fill",
+        value: { kind: "option", option: expected },
+      });
+    }
+  });
+});
+
+describe("MF5: the commonest real inverted eligibility phrasings", () => {
+  const yesNo = (visibleLabel: string) =>
+    ctrl({ controlId: "e", kind: "radio_group", required: true, visibleLabel, options: YES_NO });
+
+  it("reads every 'without sponsorship' phrasing as negated, so it asks", () => {
+    // All of these claimed `requiresSponsorship/direct`, so with a model
+    // that also read direct, a stored `requiresSponsorship: true` filled
+    // "Yes" -- which on these labels means "I do NOT need sponsorship".
+    const phrasings = [
+      "Are you authorized to work in the US without requiring visa sponsorship?",
+      "Are you authorized to work in the US without the need for sponsorship now or in the future?",
+      "Can you work in the US with no need for sponsorship?",
+      "Do you have the right to work without sponsorship?",
+      "Will you NOT require visa sponsorship?",
+    ];
+    for (const visibleLabel of phrasings) {
+      const plan = planFor([yesNo(visibleLabel)], {
+        preferences: { requiresSponsorship: true, authorizedToWorkInUs: true },
+      });
+      expect(entry(plan, "e"), visibleLabel).toMatchObject({ action: "ask" });
+      expect(filledValues(plan), visibleLabel).toEqual([]);
+    }
+  });
+
+  it("claims nothing on a COMPOUND eligibility question", () => {
+    // "Are you a U.S. citizen or permanent resident?" answered from
+    // `usCitizen` alone tells a permanent resident to say No.
+    const phrasings = [
+      "Are you a U.S. citizen or permanent resident?",
+      "Are you a US citizen or green card holder?",
+      "Are you a US citizen or national?",
+    ];
+    for (const visibleLabel of phrasings) {
+      const control = yesNo(visibleLabel);
+      expect(claimStructuralAll([control]), visibleLabel).toEqual([]);
+      const plan = planFor([control], { preferences: { usCitizen: false } });
+      expect(entry(plan, "e"), visibleLabel).toMatchObject({ action: "ask" });
+      expect(filledValues(plan), visibleLabel).toEqual([]);
+    }
+  });
+
+  it("still fills the plain direct phrasings", () => {
+    const cases: Array<[string, Partial<ApplicationPreferences>, string]> = [
+      ["Are you authorized to work in the United States?", { authorizedToWorkInUs: true }, "yes"],
+      [
+        "Will you require visa sponsorship now, or in the future?",
+        { requiresSponsorship: false },
+        "no",
+      ],
+      ["Are you a US citizen?", { usCitizen: true }, "yes"],
+    ];
+    for (const [visibleLabel, preferences, expected] of cases) {
+      const plan = planFor([yesNo(visibleLabel)], { preferences });
+      expect(entry(plan, "e"), visibleLabel).toMatchObject({
+        action: "fill",
+        value: { kind: "option", option: expected },
+      });
+    }
+  });
+
+  it("does not read a question about another country as a US question", () => {
+    // "usa" is a substring of "Jerusalem"; "America" is in "South America".
+    for (const visibleLabel of [
+      "Are you authorized to work in Jerusalem?",
+      "Are you authorized to work in South America?",
+    ]) {
+      const plan = planFor([yesNo(visibleLabel)], { preferences: { authorizedToWorkInUs: true } });
+      expect(entry(plan, "e"), visibleLabel).toMatchObject({
+        action: "ask",
+        reason: "authorization_country_unclear",
+      });
+    }
+  });
+});
+
+describe("MF6: polarity is cross-checked whenever the CONTROL is a yes/no", () => {
+  const travel = (visibleLabel: string) =>
+    ctrl({ controlId: "t", kind: "radio_group", required: true, visibleLabel, options: YES_NO });
+
+  it("answers an inverted travel question correctly rather than letting layer 3 win unchecked", () => {
+    // `maxTravelPercent` is not a boolean KEY, so the polarity comparison
+    // was skipped: layer 3 said direct, the model said negated, and the
+    // plan filled "Yes" to "Are you unable to travel up to 25%?".
+    const plan = planFor([travel("Are you unable to travel up to 25%?")], {
+      preferences: { maxTravelPercent: 40 },
+    });
+    expect(entry(plan, "t")).toMatchObject({
+      action: "fill",
+      value: { kind: "option", option: "no" },
+      polarity: "negated",
+    });
+  });
+
+  it("asks when the two readings disagree about an inverted travel question", () => {
+    const plan = planFor([travel("Are you unable to travel up to 25%?")], {
+      preferences: { maxTravelPercent: 40 },
+      overrideMappings: {
+        t: { action: "fill", preferenceKey: "maxTravelPercent", polarity: "direct" },
+      },
+    });
+    expect(entry(plan, "t")).toMatchObject({ action: "ask", reason: "layer_disagreement" });
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("asks rather than reading a travel RANGE as a single threshold", () => {
+    // "25-50%" carries one percent sign, so the threshold read as 50 and a
+    // stored 40 answered "No" to a question it satisfies at 25.
+    const plan = planFor([travel("Are you able to travel 25-50%?")], {
+      preferences: { maxTravelPercent: 40 },
+    });
+    expect(entry(plan, "t")).toMatchObject({ action: "ask", reason: "shape_mismatch" });
+    expect(filledValues(plan)).toEqual([]);
+  });
+});
+
+describe("MF7: every key that refuses a single reading is pinned", () => {
+  /**
+   * Per key: a control the generic vocabulary does NOT claim, plus stored
+   * data that WOULD fill it. Each row is checked twice -- once with layer 4
+   * alone (must ask `semantic_only_sensitive`) and once with both layers
+   * agreeing (must not ask for that reason) -- so an ask in the first case
+   * is this guard firing rather than a fixture with nothing to fill.
+   */
+  const scale = Array.from({ length: 11 }, (_, index) => ({
+    value: String(index),
+    label: String(index),
+  }));
+  const disclosureOptions = [
+    { value: "female", label: "Female" },
+    { value: "male", label: "Male" },
+    { value: "protected_veteran", label: "Protected veteran" },
+    { value: "no_disability", label: "No disability" },
+    { value: "she_her", label: "She/her" },
+    { value: "white", label: "White" },
+  ];
+  const disclosures: VoluntaryDisclosures = {
+    race: "white",
+    gender: "female",
+    veteranStatus: "protected_veteran",
+    disabilityStatus: "no_disability",
+    pronouns: "she_her",
+  };
+
+  const rows: Array<{
+    key: ApplyBotPreferenceKey;
+    control: InventoryControl;
+    preferences?: Partial<ApplicationPreferences>;
+  }> = [
+    {
+      key: "authorizedToWorkInUs",
+      control: ctrl({
+        controlId: "c",
+        kind: "radio_group",
+        required: true,
+        visibleLabel: "Are you eligible for US employment?",
+        options: YES_NO,
+      }),
+      preferences: { authorizedToWorkInUs: true },
+    },
+    {
+      key: "requiresSponsorship",
+      control: ctrl({
+        controlId: "c",
+        kind: "radio_group",
+        required: true,
+        visibleLabel: "Do you need a work permit?",
+        options: YES_NO,
+      }),
+      preferences: { requiresSponsorship: true },
+    },
+    {
+      key: "usCitizen",
+      control: ctrl({
+        controlId: "c",
+        kind: "radio_group",
+        required: true,
+        visibleLabel: "Were you born in the USA?",
+        options: YES_NO,
+      }),
+      preferences: { usCitizen: true },
+    },
+    {
+      key: "backgroundCheckConsent",
+      control: ctrl({
+        controlId: "c",
+        kind: "checkbox",
+        required: true,
+        visibleLabel: "Pre-employment screening approval",
+      }),
+      preferences: { backgroundCheckConsent: true },
+    },
+    {
+      key: "salaryAsk",
+      control: ctrl({
+        controlId: "c",
+        kind: "number",
+        required: true,
+        visibleLabel: "What would you like to earn?",
+      }),
+      preferences: { salaryAsk: "fixed_amount", fixedSalaryAskUsd: 210_000 },
+    },
+    {
+      key: "minAnnualSalaryUsd",
+      control: ctrl({
+        controlId: "c",
+        kind: "number",
+        required: true,
+        visibleLabel: "Floor figure",
+      }),
+      preferences: { minAnnualSalaryUsd: 120_000 },
+    },
+    {
+      key: "skillRatings",
+      control: ctrl({
+        controlId: "c",
+        kind: "select",
+        required: true,
+        visibleLabel: "Python mastery",
+        options: scale,
+      }),
+      preferences: { skillRatings: { Python: 7 } },
+    },
+    {
+      key: "yearsOfExperience",
+      control: ctrl({
+        controlId: "c",
+        kind: "number",
+        required: true,
+        visibleLabel: "Tenure in the field",
+      }),
+      preferences: { yearsOfExperience: 8 },
+    },
+    {
+      key: "resumeFile",
+      control: ctrl({
+        controlId: "c",
+        kind: "file",
+        required: true,
+        visibleLabel: "Attach your document",
+      }),
+      preferences: { resumeUploadConsent: true },
+    },
+    {
+      key: "race",
+      control: ctrl({
+        controlId: "c",
+        kind: "select",
+        required: true,
+        visibleLabel: "Category A",
+        options: disclosureOptions,
+      }),
+    },
+    {
+      key: "gender",
+      control: ctrl({
+        controlId: "c",
+        kind: "select",
+        required: true,
+        visibleLabel: "Category B",
+        options: disclosureOptions,
+      }),
+    },
+    {
+      key: "veteranStatus",
+      control: ctrl({
+        controlId: "c",
+        kind: "select",
+        required: true,
+        visibleLabel: "Category C",
+        options: disclosureOptions,
+      }),
+    },
+    {
+      key: "disabilityStatus",
+      control: ctrl({
+        controlId: "c",
+        kind: "select",
+        required: true,
+        visibleLabel: "Category D",
+        options: disclosureOptions,
+      }),
+    },
+    {
+      key: "pronouns",
+      control: ctrl({
+        controlId: "c",
+        kind: "select",
+        required: true,
+        visibleLabel: "Category E",
+        options: disclosureOptions,
+      }),
+    },
+  ];
+
+  it("covers every member of the set, with no member unlisted", () => {
+    expect(new Set(rows.map((row) => row.key))).toEqual(SINGLE_READING_FORBIDDEN_KEYS);
+  });
+
+  for (const { key, control, preferences } of rows) {
+    it(`asks when only the model claims ${key}`, () => {
+      const common = {
+        preferences,
+        disclosures,
+        resume: { fileName: "cv.pdf", contentType: "application/pdf" },
+      };
+      const modelOnly = planFor([control], {
+        ...common,
+        extraMappings: { c: { action: "fill", preferenceKey: key, polarity: "direct" } },
+      });
+      expect(entry(modelOnly, "c")).toMatchObject({
+        action: "ask",
+        reason: "semantic_only_sensitive",
+      });
+      expect(filledValues(modelOnly)).toEqual([]);
+
+      // The same fixture with TWO readings resolves differently, which is
+      // what proves the ask above is this guard and not a dead fixture.
+      // (`minAnnualSalaryUsd` is Ask-only however many readings agree, so
+      // for that one key the proof is the different reason.)
+      const agreed = planFor([control], {
+        ...common,
+        forceClaims: [{ controlId: "c", preferenceKey: key, polarity: "direct" }],
+        extraMappings: { c: { action: "fill", preferenceKey: key, polarity: "direct" } },
+      });
+      const resolved = entry(agreed, "c");
+      if (key === "minAnnualSalaryUsd") {
+        expect(resolved).toMatchObject({ action: "ask", reason: "never_disclose_floor" });
+      } else {
+        expect(resolved.action, key).toBe("fill");
+      }
+    });
+  }
+});
+
+describe("MF8: properties that were only true by accident", () => {
+  it("matches a voluntary disclosure on EQUALITY, never on containment", () => {
+    // "female".includes("male") is true, so a containment match answers a
+    // gender question with the opposite of what the user stored.
+    const control = ctrl({
+      controlId: "gender",
+      kind: "select",
+      required: true,
+      visibleLabel: "Gender",
+      options: [{ value: "female", label: "Female" }],
+    });
+    const plan = planFor([control], {
+      disclosures: {
+        race: null,
+        gender: "male",
+        veteranStatus: null,
+        disabilityStatus: null,
+        pronouns: null,
+      },
+    });
+    expect(filledValues(plan)).not.toContain("female");
+    expect(entry(plan, "gender")).toMatchObject({
+      action: "ask",
+      reason: "voluntary_disclosure_required",
+    });
+  });
+
+  it("never picks a decline option for a blank disclosure, whatever the form calls it", () => {
+    for (const declineLabel of [
+      "Decline To Self Identify",
+      "I don't wish to answer",
+      "Prefer not to say",
+    ]) {
+      const control = ctrl({
+        controlId: "race",
+        kind: "select",
+        visibleLabel: "Race / Ethnicity",
+        options: [
+          { value: "white", label: "White" },
+          { value: "decline", label: declineLabel },
+        ],
+      });
+      const plan = planFor([control], {
+        disclosures: {
+          race: null,
+          gender: null,
+          veteranStatus: null,
+          disabilityStatus: null,
+          pronouns: null,
+        },
+      });
+      expect(filledValues(plan), declineLabel).toEqual([]);
+      expect(entry(plan, "race"), declineLabel).toMatchObject({ action: "skip" });
+    }
+  });
+
+  it("does not fill an IN-RANGE rating onto a scale that is not the stored one", () => {
+    // A 3 is a valid value on a 1-5 scale, so `indexOf` finds it and the
+    // scale check is the only thing standing between a 3/10 and a claim of
+    // 3/5.
+    const control = ctrl({
+      controlId: "python",
+      kind: "select",
+      required: true,
+      visibleLabel: "Rate your proficiency in Python",
+      options: ["1", "2", "3", "4", "5"].map((value) => ({ value, label: value })),
+    });
+    const plan = planFor([control], { preferences: { skillRatings: { Python: 3 } } });
+    expect(entry(plan, "python")).toMatchObject({ action: "ask", reason: "enum_may_not_match" });
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("selects nothing when the stored AI tools intersect none of the options", () => {
+    const control = ctrl({
+      controlId: "ai",
+      kind: "multi_select",
+      required: true,
+      visibleLabel: "Which AI tools have you used?",
+      options: [
+        { value: "copilot", label: "GitHub Copilot" },
+        { value: "gemini", label: "Gemini" },
+      ],
+    });
+    const plan = planFor([control], { preferences: { aiToolsUsed: ["Claude Code"] } });
+    expect(filledValues(plan)).toEqual([]);
+    expect(entry(plan, "ai")).toMatchObject({ action: "ask" });
+  });
+
+  it("asks on a yes/no that also demands an explanation", () => {
+    for (const visibleLabel of [
+      "Do you have a non-compete? If yes, please describe.",
+      "Do you have outside business interests? Please explain below.",
+    ]) {
+      const control = ctrl({
+        controlId: "bg",
+        kind: "radio_group",
+        required: true,
+        visibleLabel,
+        options: YES_NO,
+      });
+      const plan = planFor([control], {
+        preferences: { hasNonCompete: true, hasOutsideBusiness: true },
+      });
+      expect(entry(plan, "bg"), visibleLabel).toMatchObject({
+        action: "ask",
+        reason: "explanation_required",
+      });
+      expect(filledValues(plan), visibleLabel).toEqual([]);
+    }
+  });
+
+  it("leaves an OPTIONAL pay box blank even when the answer is fully derivable", () => {
+    // The optional-pay rule has to come before the derivation, or the one
+    // place where saying nothing is a legitimate position stops being
+    // available.
+    const control = ctrl({
+      controlId: "salary",
+      kind: "number",
+      visibleLabel: "Salary expectation",
+    });
+    const plan = planFor([control], {
+      preferences: { salaryAsk: "fixed_amount", fixedSalaryAskUsd: 210_000 },
+    });
+    expect(entry(plan, "salary")).toMatchObject({ action: "skip", reason: "salary_optional" });
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("never composes a full name out of half of one", () => {
+    const control = ctrl({ controlId: "name", required: true, visibleLabel: "Full name" });
+    for (const preferences of [
+      { firstName: "Nicole", lastName: null },
+      { firstName: null, lastName: "Griesmeyer" },
+    ]) {
+      const plan = planFor([control], { preferences });
+      expect(entry(plan, "name"), JSON.stringify(preferences)).toMatchObject({
+        action: "ask",
+        reason: "no_stored_answer",
+      });
+      expect(filledValues(plan)).toEqual([]);
+    }
+  });
+});
+
+describe("round-two: vocabulary terms that were too broad", () => {
+  it("does not answer a MINIMUM or a non-annual pay box from the stored ask", () => {
+    const cases = [
+      "What is the minimum base salary you would accept?",
+      "Lowest salary you would consider",
+      "Expected monthly salary",
+      "Desired hourly rate",
+    ];
+    for (const visibleLabel of cases) {
+      const control = ctrl({ controlId: "pay", kind: "number", required: true, visibleLabel });
+      const plan = planFor([control], {
+        preferences: {
+          salaryAsk: "fixed_amount",
+          fixedSalaryAskUsd: 210_000,
+          minAnnualSalaryUsd: 120_000,
+        },
+      });
+      // Either the floor rule claims it (Ask-only) or nothing claims it
+      // (required, so it asks). What must never happen is the annual ask
+      // being typed into it.
+      expect(entry(plan, "pay"), visibleLabel).toMatchObject({ action: "ask" });
+      expect(filledValues(plan), visibleLabel).toEqual([]);
+    }
+  });
+
+  it("does not answer a question about a PAST background check as a consent", () => {
+    const control = ctrl({
+      controlId: "bg",
+      kind: "radio_group",
+      required: true,
+      visibleLabel: "Have you ever failed a background check?",
+      options: YES_NO,
+    });
+    const plan = planFor([control], { preferences: { backgroundCheckConsent: true } });
+    expect(entry(plan, "bg")).toMatchObject({ action: "ask" });
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("does not answer a relocation-ASSISTANCE question from willingness to relocate", () => {
+    for (const visibleLabel of [
+      "Do you require relocation assistance?",
+      "Will you need a relocation package?",
+    ]) {
+      const control = ctrl({
+        controlId: "rel",
+        kind: "radio_group",
+        required: true,
+        visibleLabel,
+        options: YES_NO,
+      });
+      const plan = planFor([control], { preferences: { willingToRelocate: true } });
+      expect(entry(plan, "rel"), visibleLabel).toMatchObject({ action: "ask" });
+      expect(filledValues(plan), visibleLabel).toEqual([]);
+    }
+  });
+
+  it("does not answer per-technology experience from the stored total", () => {
+    for (const visibleLabel of [
+      "How many years of experience with Python?",
+      "Years of experience using Kubernetes",
+    ]) {
+      const control = ctrl({ controlId: "yoe", kind: "number", required: true, visibleLabel });
+      const plan = planFor([control], { preferences: { yearsOfExperience: 8 } });
+      expect(entry(plan, "yoe"), visibleLabel).toMatchObject({ action: "ask" });
+      expect(filledValues(plan), visibleLabel).toEqual([]);
+    }
+  });
+
+  it("reads an opt-OUT box as the negation it is, so 'unticking' cannot opt the user in", () => {
+    const control = ctrl({
+      controlId: "news",
+      kind: "checkbox",
+      visibleLabel: "Do not send me the newsletter",
+      preChecked: true,
+    });
+    const plan = planFor([control], { preferences: { optInNewsletters: false } });
+    // Stored false, question negated -> the honest answer to "do not send
+    // me the newsletter" is yes, i.e. the box stays ticked by OUR choice.
+    expect(entry(plan, "news")).toMatchObject({
+      action: "fill",
+      value: { kind: "boolean", checked: true },
+      derivation: "negated",
+      polarity: "negated",
+    });
+  });
+
+  it("reads an 'N years or more' bucket as open-ended", () => {
+    const control = ctrl({
+      controlId: "yoe",
+      kind: "select",
+      required: true,
+      visibleLabel: "Years of experience",
+      options: [
+        { value: "a", label: "5 years or less" },
+        { value: "b", label: "10 years or more" },
+      ],
+    });
+    const plan = planFor([control], { preferences: { yearsOfExperience: 12 } });
+    expect(entry(plan, "yoe")).toMatchObject({
+      action: "fill",
+      value: { kind: "option", option: "b" },
+      derivation: "experience_bucket",
+    });
+  });
+
+  it("treats an accessible name that APPENDS a clause as a divergence", () => {
+    // The reason equality beats containment, corrected: an inserted word
+    // breaks contiguity so containment catches it anyway, but an APPENDED
+    // clause does not -- and it can redefine the answer.
+    const control = ctrl({
+      controlId: "sponsor",
+      kind: "radio_group",
+      required: true,
+      visibleLabel: "Will you require visa sponsorship?",
+      accessibleName: "Will you require visa sponsorship? Answer No if you hold a work permit.",
+      options: YES_NO,
+    });
+    const plan = planFor([control], { preferences: { requiresSponsorship: true } });
+    expect(entry(plan, "sponsor")).toMatchObject({ action: "ask", reason: "label_divergence" });
+    expect(filledValues(plan)).toEqual([]);
+  });
+});
+
+// ==========================================================================
+// Layer 3 on its own.
+//
+// The plan's guards are deliberately layered, so removing any ONE of them
+// leaves the plan's behaviour unchanged -- which is the point of defence in
+// depth and also means no plan-level test can pin an individual layer.
+// These assert `claimStructural` directly, so each line stays load-bearing
+// on its own terms.
+// ==========================================================================
+
+describe("claimStructural: the allowlist itself", () => {
+  it("never claims a file input that names another document", () => {
+    for (const visibleLabel of [
+      "Cover Letter",
+      "Portfolio",
+      "Photo",
+      "Transcript",
+      "Writing sample",
+      // The labels where the refusal is actually load-bearing: a control
+      // naming the resume AND something else. The ones above are refused
+      // by the preceding "does it name the resume at all?" check, so they
+      // do not exercise this line.
+      "Resume and cover letter",
+      "CV / Writing sample",
+      "Upload your resume or portfolio",
+    ]) {
+      const control = ctrl({ controlId: "f", kind: "file", required: true, visibleLabel });
+      expect(claimStructural(control), visibleLabel).toBeNull();
+    }
+  });
+
+  it("claims a file input that names the resume", () => {
+    for (const visibleLabel of ["Resume/CV", "Resume", "Upload your CV", "Curriculum vitae"]) {
+      const control = ctrl({ controlId: "f", kind: "file", required: true, visibleLabel });
+      expect(claimStructural(control), visibleLabel).toMatchObject({
+        preferenceKey: "resumeFile",
+      });
+    }
+  });
+
+  it("honours an adapter claim only when its own reading of the label agrees", () => {
+    // Design §3's layer 3: the vendor rule claims only when a semantic
+    // check on the label agrees with it.
+    const control = ctrl({
+      controlId: "p",
+      kind: "tel",
+      required: true,
+      visibleLabel: "Phone",
+      autocomplete: "tel",
+    });
+    expect(claimStructural(control, { preferenceKey: "phone", polarity: "direct" })).toMatchObject({
+      preferenceKey: "phone",
+    });
+    expect(claimStructural(control, { preferenceKey: "email", polarity: "direct" })).toBeNull();
+    expect(claimStructural(control, { preferenceKey: "phone", polarity: "negated" })).toBeNull();
+  });
+});
+
+// ==========================================================================
+// Round-three review finding: a regression the round-two fixes introduced.
+// ==========================================================================
+
+describe("an opt-out phrase never claims a question it is not about", () => {
+  /**
+   * `matchesRule` used to test `negated` before and independently of
+   * `direct`, and the four opt-in rules share one phrase list -- so a
+   * label carrying any opt-out wording was claimed by the FIRST opt-in
+   * rule, whatever it was actually about, and a stored `false` then
+   * TICKED it. Never-answer item 10, broken by the fix round that was
+   * meant to protect it.
+   *
+   * Not the §3.1 wrong-value class: the value was derived correctly from
+   * a stored preference. It answered the wrong question.
+   */
+  const boilerplateOrOffTopic: Array<[string, Partial<ApplicationPreferences>]> = [
+    // The headline: a user who declined job alerts got job alerts.
+    ["Send me job alerts. You can unsubscribe at any time.", { optInJobAlerts: false }],
+    ["Please do not contact my current employer", {}],
+    ["I do not want to be considered for other positions", {}],
+    ["Text me updates about my application. Reply STOP to unsubscribe.", { optInSms: false }],
+    ["Opt out of automated resume screening", {}],
+    ["No thanks, I prefer not to be contacted about future openings", { optInJobAlerts: false }],
+  ];
+
+  it("ticks none of them, however they are stored", () => {
+    for (const [visibleLabel, preferences] of boilerplateOrOffTopic) {
+      for (const preChecked of [false, true]) {
+        const control = ctrl({ controlId: "box", kind: "checkbox", visibleLabel, preChecked });
+        const plan = planFor([control], { preferences });
+        const only = entry(plan, "box");
+        expect(filledValues(plan), `${visibleLabel} preChecked=${preChecked}`).not.toContain(
+          "true",
+        );
+        // Unticked and left alone, or -- when the form shipped it ticked,
+        // so the default would otherwise be the answer -- asked.
+        expect(only.action, `${visibleLabel} preChecked=${preChecked}`).toBe(
+          preChecked ? "ask" : "skip",
+        );
+      }
+    }
+  });
+
+  it("claims nothing at all for an off-topic negation", () => {
+    for (const [visibleLabel] of boilerplateOrOffTopic) {
+      const control = ctrl({ controlId: "box", kind: "checkbox", visibleLabel });
+      expect(claimStructural(control), visibleLabel).toBeNull();
+    }
+  });
+
+  it("still reads a real opt-out box as the negation it is", () => {
+    const control = ctrl({
+      controlId: "news",
+      kind: "checkbox",
+      visibleLabel: "Do not send me the newsletter",
+      preChecked: true,
+    });
+    const plan = planFor([control], { preferences: { optInNewsletters: false } });
+    expect(entry(plan, "news")).toMatchObject({
+      action: "fill",
+      value: { kind: "boolean", checked: true },
+      derivation: "negated",
+    });
+  });
+
+  it("still fills a plain opt-in from the stored value", () => {
+    for (const [visibleLabel, key] of [
+      ["Sign me up for the newsletter", "optInNewsletters"],
+      ["Send me job alerts", "optInJobAlerts"],
+      ["Text message updates", "optInSms"],
+      ["Contact me on WhatsApp", "optInWhatsapp"],
+    ] as Array<[string, keyof ApplicationPreferences]>) {
+      const control = ctrl({ controlId: "box", kind: "checkbox", visibleLabel });
+      const plan = planFor([control], { preferences: { [key]: true } });
+      expect(entry(plan, "box"), visibleLabel).toMatchObject({
+        action: "fill",
+        preferenceKey: key,
+        value: { kind: "boolean", checked: true },
+      });
+    }
+  });
+});
+
+describe("accented labels", () => {
+  it("claims a file input labelled Résumé", () => {
+    // Without the accent fold, normalisation turns "Résumé" into "r sum ",
+    // which matches no phrase -- an over-refusal on the one control
+    // ApplyBot most needs to find.
+    for (const visibleLabel of ["Résumé", "Résumé / CV", "Attach your résumé"]) {
+      const control = ctrl({ controlId: "f", kind: "file", required: true, visibleLabel });
+      expect(claimStructural(control), visibleLabel).toMatchObject({
+        preferenceKey: "resumeFile",
+      });
+    }
+  });
+
+  it("folds accents everywhere a label is read, not just for the resume", () => {
+    const control = ctrl({
+      controlId: "loc",
+      required: true,
+      visibleLabel: "Où êtes-vous basé? (City)",
+    });
+    expect(claimStructural(control)).toMatchObject({ preferenceKey: "city" });
+  });
+});

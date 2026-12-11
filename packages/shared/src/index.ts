@@ -764,3 +764,392 @@ export interface OnboardingResumeNameResponse {
  * a UI that blocks a selection the server would have allowed).
  */
 export const MAX_SELECTED_RESUMES_FOR_SCORING = 3;
+
+// --------------------------------------------------------------------------
+// ApplyBot fill plan (ticket 1a7b0e8, child 2 of the form-filling design in
+// docs/applybot-form-filling.md). The plan is what ApplyBot decided to do
+// with every control a form rendered: fill it, ask the user, or leave it
+// blank. It is produced by pure functions in
+// apps/api/src/applybot/fields/, shown to the user (design §6.8), and
+// stored by child #3's applybot_job_questions / plan tables.
+//
+// These types live here rather than in apps/api because child #6 renders
+// the questions and the plan in apps/web. packages/shared/src/index.ts is a
+// known shared file for children #2, #6 and #7 (design §11.1): #2 defines,
+// the others add.
+//
+// THE SAFETY PROPERTY THESE TYPES EXIST TO MAKE CHECKABLE (design §3): the
+// identification layers choose a preference KEY, never a value. Every
+// filled value in a plan is derived by code from the user's stored
+// preferences, the posting's parsed pay range, or the control's own option
+// list -- there is no field anywhere below that an LLM's output can reach.
+// `ApplyBotFillValue` has no "free text from the model" variant, and
+// `ApplyBotDerivation` is a closed set of code-chosen labels.
+// --------------------------------------------------------------------------
+
+/**
+ * The preference keys ApplyBot may name as the source of an answer. Every
+ * entry is either a real column on `ApplicationPreferences` /
+ * `VoluntaryDisclosures` (asserted below by `satisfies`) or a declared
+ * composite (`APPLYBOT_COMPOSITE_PREFERENCE_KEYS`).
+ *
+ * This list is also exactly what the layer-4 mapper is told about, and a
+ * mapping naming anything outside it is rejected before it reaches the
+ * plan -- which is what makes design §6.2 true ("answering requires naming
+ * a stored key, and there isn't one").
+ */
+export const APPLYBOT_STORED_PREFERENCE_KEYS = [
+  "firstName",
+  "middleName",
+  "lastName",
+  "email",
+  "phone",
+  "city",
+  "currentLocation",
+  "linkedinUrl",
+  "githubUrl",
+  "authorizedToWorkInUs",
+  "requiresSponsorship",
+  "usCitizen",
+  "canStartImmediately",
+  "willingToRelocate",
+  "officeDaysOk",
+  "maxTravelPercent",
+  "salaryAsk",
+  "minAnnualSalaryUsd",
+  "optInNewsletters",
+  "optInJobAlerts",
+  "optInSms",
+  "optInWhatsapp",
+  "hasOutsideBusiness",
+  "hasNonCompete",
+  "hasGovernmentTiesOrConflicts",
+  "backgroundCheckConsent",
+  "yearsOfExperience",
+  "skillRatings",
+  "aiToolsUsed",
+  "howDidYouHearAboutUs",
+  "race",
+  "gender",
+  "veteranStatus",
+  "disabilityStatus",
+  "pronouns",
+] as const satisfies readonly (keyof ApplicationPreferences | keyof VoluntaryDisclosures)[];
+
+/**
+ * Keys that are not columns.
+ *
+ * - `fullName`: Lever renders ONE `name` control (design §2.1). The answer
+ *   is composed from `firstName`/`middleName`/`lastName`; §4.1 calls that
+ *   "safe and reversible". It is its own key so the plan can say honestly
+ *   that three stored fields were combined, rather than attributing the
+ *   value to one of them.
+ * - `resumeFile`: the file input. There is no stored "answer" -- the
+ *   attachment is gated by `resumeUploadConsent` and the bytes come from
+ *   the user's selected resume, never from this plan.
+ */
+export const APPLYBOT_COMPOSITE_PREFERENCE_KEYS = ["fullName", "resumeFile"] as const;
+
+/**
+ * Preference columns that are deliberately NOT answerable keys, with the
+ * reason. Exists as a drift guard: a test asserts that every key of
+ * `ApplicationPreferences` is either answerable or listed here, so adding
+ * a preference column forces a decision about it instead of silently
+ * leaving it unmapped.
+ */
+export const APPLYBOT_UNFILLABLE_PREFERENCE_KEYS = {
+  fixedSalaryAskUsd: "part of the salaryAsk answer, never a key of its own",
+  resumeUploadConsent: "a gate on attaching the resume, not an answer to any question",
+  submissionMode: "an ApplyBot setting, not an answer to any question",
+} as const satisfies Partial<Record<keyof ApplicationPreferences, string>>;
+
+export type ApplyBotStoredPreferenceKey = (typeof APPLYBOT_STORED_PREFERENCE_KEYS)[number];
+export type ApplyBotCompositePreferenceKey = (typeof APPLYBOT_COMPOSITE_PREFERENCE_KEYS)[number];
+export type ApplyBotPreferenceKey = ApplyBotStoredPreferenceKey | ApplyBotCompositePreferenceKey;
+
+export const APPLYBOT_PREFERENCE_KEYS: readonly ApplyBotPreferenceKey[] = [
+  ...APPLYBOT_STORED_PREFERENCE_KEYS,
+  ...APPLYBOT_COMPOSITE_PREFERENCE_KEYS,
+];
+
+export function isApplyBotPreferenceKey(value: unknown): value is ApplyBotPreferenceKey {
+  return (
+    typeof value === "string" && (APPLYBOT_PREFERENCE_KEYS as readonly string[]).includes(value)
+  );
+}
+
+/**
+ * A boolean question has a polarity, and the polarity is the one place an
+ * identification layer chooses between values rather than naming a key
+ * (design §3, "the one exception"). `negated` means the control asks the
+ * opposite of how the preference is stored -- "do you have the right to
+ * work without sponsorship?" is `requiresSponsorship` negated.
+ *
+ * Every negation is recorded in the plan whether it was filled or asked
+ * (Nicole, 2026-12-10), so the user can see that an inversion happened.
+ */
+export type ApplyBotPolarity = "direct" | "negated";
+
+/** The shape a question's answer takes, for the pause UI (design §6.8). */
+export type ApplyBotQuestionShape =
+  | "text"
+  | "boolean"
+  | "choice"
+  | "multi_choice"
+  | "number"
+  | "date"
+  | "file";
+
+/** One option as the form offers it. `value` is what the control carries. */
+export interface ApplyBotQuestionOption {
+  value: string;
+  label: string;
+}
+
+/**
+ * Why ApplyBot is asking. A closed set of codes, never prose: child #6
+ * renders the copy, and design §4.4 item 3 is the reason
+ * `salary_ask_not_chosen` and `salary_no_posting_range` are two codes
+ * rather than one -- they are fixed in different places (settings vs. this
+ * one application) and a single message would send the user to the wrong
+ * one half the time.
+ */
+export type ApplyBotAskReason =
+  // --- Design §1's never-answer list ---
+  /** 1. Anything in the user's own words: cover letters, essays, "why us". */
+  | "never_own_words"
+  /** 2. Privacy notices, terms, accuracy attestations. Absolute. */
+  | "never_attestation"
+  /** 2. backgroundCheckConsent, but the box bundles something else in. */
+  | "bundled_consent"
+  /** 7. Date of birth, SSN/government ID, licence, street address, salary history, references. */
+  | "never_untold_personal_data"
+  /** 11. A "prove you're human" check. */
+  | "never_bot_check"
+  /** 12. A password / employer account. */
+  | "never_credentials"
+  /** 13. Payment details. */
+  | "never_payment"
+  /** 6. The walk-away floor is never typed into a form. */
+  | "never_disclose_floor"
+  // --- Design §3.1: the two readings did not agree ---
+  /** Layers 3 and 4 named different keys, or disagreed on polarity. */
+  | "layer_disagreement"
+  /** Only the structural layer claimed it -- no second reading. */
+  | "structural_only"
+  /** The visible label and the accessible name materially diverge. */
+  | "label_divergence"
+  /** No layer-4 reading exists at all (mapper disabled or failed). */
+  | "semantic_mapping_unavailable"
+  /** Layer 4 named a key the rule table forbids for this control. */
+  | "semantic_mapping_rejected"
+  /** Layer 4 itself asked for the question to be surfaced. */
+  | "semantic_requests_ask"
+  /**
+   * Only the model's reading claimed it, and the key is one ApplyBot will
+   * not answer on a single reading (the eligibility set, pay, consent, the
+   * voluntary disclosures, skill ratings).
+   */
+  | "semantic_only_sensitive"
+  /** Design §3.1 rule 2: negated phrasing on the eligibility set. */
+  | "negated_eligibility"
+  // --- Design §4.1 / §4.2: there is no answer to give ---
+  /** Required, and nothing claimed it: a question the preferences do not cover. */
+  | "no_stored_answer"
+  /** The stored answer exists but the control's shape cannot carry it. */
+  | "shape_mismatch"
+  /** An enum whose options may not contain the user's free-text answer. */
+  | "enum_may_not_match"
+  /** An enum of authorisation TYPES, which a boolean cannot answer. */
+  | "authorization_enum"
+  /** Work authorisation asked without naming the US. */
+  | "authorization_country_unclear"
+  /** A yes/no that also demands a written explanation. */
+  | "explanation_required"
+  /** backgroundCheckConsent is false or unset and the form asks for it. */
+  | "consent_not_given"
+  /** A required voluntary-disclosure question with nothing stored, or no matching option. */
+  | "voluntary_disclosure_required"
+  // --- Design §4.4: pay ---
+  /** The user has not chosen what to ask for. Fixed once, in preferences. */
+  | "salary_ask_not_chosen"
+  /** Range-relative ask, but no range was parsed from this posting. */
+  | "salary_no_posting_range"
+  /** The computed ask is below the user's own floor. */
+  | "salary_below_floor"
+  /** The computed ask is outside the bound the app accepts. */
+  | "salary_out_of_bounds"
+  // --- Design §6.6: the resume ---
+  /** A resume is required and resumeUploadConsent is false. */
+  | "resume_consent_withheld"
+  /** A resume is required and there is none to attach. */
+  | "resume_missing"
+  /** The control's `accept` excludes the stored resume's type. */
+  | "resume_type_not_accepted";
+
+/**
+ * Why a control was left blank. Only ever on an OPTIONAL control: design
+ * §6.1 turns "required and not filled" into an ask, so a required skip is
+ * impossible by construction (asserted by a test).
+ */
+export type ApplyBotSkipReason =
+  /** Nothing claimed it, and it is optional (design §6.2's allowlist complement). */
+  | "unclaimed_optional"
+  /** A preference exists for it but holds no answer. */
+  | "no_stored_answer"
+  /** Nothing stored, and blank is the user's own answer to leave (never-answer item 4). */
+  | "voluntary_disclosure_blank"
+  /** The form offers no option that means what the user stored. */
+  | "no_matching_option"
+  /** Optional pay box: saying nothing is a legitimate position (design §4.4). */
+  | "salary_optional"
+  /** An optional control we may never answer (attestation, essay, untold data...). */
+  | "never_answered"
+  /** resumeUploadConsent is false, or there is nothing to attach. */
+  | "resume_not_attached";
+
+/**
+ * One question, exactly as the user would read it on the form. `text` is
+ * the control's VISIBLE label (design §3.1 rule 1) -- never the accessible
+ * name, never a paraphrase, and never anything a model wrote.
+ */
+export interface ApplyBotQuestion {
+  controlId: string;
+  text: string;
+  shape: ApplyBotQuestionShape;
+  /** The control's own options, or [] when it has none. */
+  options: ApplyBotQuestionOption[];
+  required: boolean;
+  reason: ApplyBotAskReason;
+  /** The preference this would have answered, when one was identified. */
+  preferenceKey: ApplyBotPreferenceKey | null;
+}
+
+/**
+ * How a filled value was arrived at. A closed set of code-chosen labels --
+ * this is never-answer item 3's "it writes down what it decided and shows
+ * you", and it is also the audit trail for every interpretation step the
+ * rule table is allowed to make.
+ */
+export type ApplyBotDerivation =
+  /** The stored value, as stored. */
+  | "stored"
+  /** The stored boolean, inverted because the question is phrased in the negative. */
+  | "negated"
+  /** firstName + middleName + lastName composed into one name field. */
+  | "composed_name"
+  /** The form's threshold compared against the stored maximum. */
+  | "travel_threshold"
+  /** The enum bucket that unambiguously contains the stored value. */
+  | "experience_bucket"
+  /** The option that exactly matches the stored value. */
+  | "exact_option_match"
+  /** The intersection of the stored list with the form's options. */
+  | "option_intersection"
+  /** fixedSalaryAskUsd, which the DB's biconditional CHECK guarantees is present. */
+  | "salary_fixed_amount"
+  /** Computed from the pay range parsed from THIS posting. */
+  | "salary_range_bottom"
+  | "salary_range_midpoint"
+  | "salary_range_top"
+  /** A pre-ticked opt-in whose stored value is false, actively unticked. */
+  | "opt_in_untick"
+  /** The user's selected resume, attached because resumeUploadConsent is true. */
+  | "resume_attachment";
+
+/**
+ * What `fill` will put in the control. There is deliberately no variant
+ * that carries model-authored text: `text` comes from a stored string,
+ * `option`/`options` must be values the control itself offered, `boolean`
+ * is one of two, `number` is computed from stored numbers, and `file`
+ * names the resume rather than carrying it.
+ */
+export type ApplyBotFillValue =
+  | { kind: "text"; text: string }
+  | { kind: "number"; number: number }
+  | { kind: "boolean"; checked: boolean }
+  | { kind: "option"; option: string }
+  | { kind: "options"; options: string[] }
+  | { kind: "file"; source: "selected_resume" };
+
+export interface ApplyBotFillEntry {
+  action: "fill";
+  controlId: string;
+  preferenceKey: ApplyBotPreferenceKey;
+  value: ApplyBotFillValue;
+  derivation: ApplyBotDerivation;
+  /** Recorded on every control that has a polarity, filled or not. */
+  polarity: ApplyBotPolarity;
+  /** The visible label, so the plan the user reviews is readable on its own. */
+  label: string;
+}
+
+export interface ApplyBotAskEntry {
+  action: "ask";
+  controlId: string;
+  preferenceKey: ApplyBotPreferenceKey | null;
+  reason: ApplyBotAskReason;
+  question: ApplyBotQuestion;
+  polarity: ApplyBotPolarity | null;
+  label: string;
+  /**
+   * Both numbers, in plain whole dollars, when the reason is
+   * `salary_below_floor` -- design §4.4 requires the pause to state them
+   * rather than clamp. Never set for any other reason.
+   */
+  salaryConflict?: { computedAskUsd: number; floorUsd: number };
+}
+
+export interface ApplyBotSkipEntry {
+  action: "skip";
+  controlId: string;
+  preferenceKey: ApplyBotPreferenceKey | null;
+  reason: ApplyBotSkipReason;
+  /**
+   * The question text, kept so the plan is honest about what was left
+   * blank (design §4.2). Null only when the control has no label at all.
+   */
+  question: ApplyBotQuestion | null;
+  label: string;
+}
+
+export type ApplyBotPlanEntry = ApplyBotFillEntry | ApplyBotAskEntry | ApplyBotSkipEntry;
+
+/**
+ * A layer-4 mapping that was thrown away before it could reach the plan.
+ * Recorded rather than silently dropped: design §6.7's prompt-injection
+ * row wants an attempted injection to be a visible event.
+ */
+export interface ApplyBotRejectedMapping {
+  controlId: string;
+  /** Why it was thrown away. */
+  reason: // unknown_control: the mapper named a control we did not send.
+  // unknown_preference_key: it named a key we did not offer.
+  // forbidden_for_control: it named a key the rule table forbids here.
+  // duplicate_control: it returned two mappings for one control.
+  // missing_polarity: a boolean key with no polarity, so nothing says
+  //   which way to answer.
+    | "unknown_control"
+    | "unknown_preference_key"
+    | "forbidden_for_control"
+    | "duplicate_control"
+    | "missing_polarity";
+}
+
+/**
+ * The whole plan. One entry per control in the inventory, in inventory
+ * order -- the walk is over the form's controls, never over the preference
+ * model (design §4.2), so a preference no form asked about appears nowhere
+ * and can never cause a pause.
+ *
+ * `questions` is the asks in the same order, which is the list a pause
+ * surfaces (design §6.8). It carries no pause/no-pause decision of its
+ * own: `prep_only` renders these as "left for you" and
+ * `submit_on_behalf` turns them into a pause (design §4.4 item 2) -- one
+ * rule, two renderings, and the rendering belongs to the worker.
+ */
+export interface ApplyBotFillPlan {
+  entries: ApplyBotPlanEntry[];
+  questions: ApplyBotQuestion[];
+  rejectedMappings: ApplyBotRejectedMapping[];
+}
