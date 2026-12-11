@@ -2144,11 +2144,11 @@ describe("DashboardPage", () => {
       // per-card "How well did your resume(s) score against this job?"
       // label. Ticket 01c4324 removed that label from the card entirely
       // (it is now a single header above the whole list -- see the
-      // "resume score list header" describe block below for its own
-      // coverage, including its OWN alignment, which shipped
-      // left-aligned, not centred -- a separate call made for a
-      // single list-level header, not a per-card repeated one). So this
-      // test now covers only what's still here: the toggle.
+      // "resume score list header" describe block below, which pins its
+      // OWN class-level alignment: it shipped left-aligned, not centred
+      // -- a separate call made for a single list-level header, not a
+      // per-card repeated one). So this test now covers only what's
+      // still here: the toggle.
       //
       // jsdom does no layout, so it cannot see the pixel claim that
       // matters most here (the toggle's `getBoundingClientRect().left`
@@ -2448,6 +2448,17 @@ describe("DashboardPage", () => {
       // preserved here, moved to the header's new location.
       expect(headers[0].textContent).toBe("How well did your resume(s) score against this job?");
 
+      // Pin BOTH design calls this ticket exists to decide -- opus
+      // review found that swapping this exact className back to the old
+      // per-card treatment (`text-center text-[10px] uppercase
+      // tracking-wide`) passed every other test in this file, silently
+      // reverting the one thing the ticket shipped. Left-aligned, not
+      // centred; text-sm (14px), not the old text-[10px]; sentence case,
+      // not uppercase.
+      expect(headers[0]).not.toHaveClass("text-center");
+      expect(headers[0]).toHaveClass("text-sm");
+      expect(headers[0]).not.toHaveClass("uppercase");
+
       // No card renders the label any more -- it has exactly one source
       // in the codebase now, and it isn't inside any card.
       expect(screen.queryAllByTestId("resume-score-label")).toHaveLength(0);
@@ -2505,6 +2516,51 @@ describe("DashboardPage", () => {
       });
 
       expect(screen.getAllByTestId("resume-score-list-header")).toHaveLength(1);
+    });
+
+    it("hides the header once a status filter narrows the list down to only unscored applications -- pinning `visibleApplications`, not raw `applications`, as the render condition", async () => {
+      // Opus review: `visibleApplications` -> `applications` in the
+      // render condition survives all other tests in this file. This is
+      // the most considered call in the diff (a 13-line comment on the
+      // condition itself) and the one most worth guarding: a status
+      // filter/search can legitimately narrow the rendered list down to
+      // zero bar-bearing cards even while OTHER, filtered-out
+      // applications still have scores -- the header must track what's
+      // actually on screen, not the full unfiltered dataset.
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Scored On Applied",
+            role: "A",
+            currentStatus: "applied",
+            matchScore: 80,
+          }),
+          makeApplication({
+            id: "2",
+            company: "Unscored On Offer",
+            role: "B",
+            currentStatus: "offer",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+      expect(screen.getAllByTestId("resume-score-list-header")).toHaveLength(1);
+
+      fireEvent.click(screen.getByTestId("status-filter-offer"));
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+      expect(screen.getByText("Unscored On Offer")).toBeInTheDocument();
+      expect(screen.queryByTestId("resume-score-list-header")).not.toBeInTheDocument();
     });
   });
 

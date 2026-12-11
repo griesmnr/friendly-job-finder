@@ -1572,21 +1572,40 @@ export default function DashboardPage() {
               empty array is vacuously false, so this never renders above
               the "no matches" message either).
 
-              Left-aligned, not centred. Nicole's centring request
-              (845838f) was for the per-card label, and the opus review
-              on that ticket found centring made THAT repetition more
-              conspicuous, because a centred label fights the left-
-              aligned card content around it. A single list-level header
-              has no repetition to worsen, but it now lives in a
-              different neighborhood: directly under the left-aligned
-              status pills/search box/sort toggle above it, and directly
-              over a left-aligned card list. Rendered both in a
-              throwaway Chromium harness (real compiled Tailwind, deleted
-              before commit): centred here recreated the same competing-
-              axis problem one level up -- a lone centred line sandwiched
-              between two left-aligned blocks -- while left-aligned read
-              as one more line in the same stack of controls. Shipping
-              left-aligned.
+              Left-aligned, not centred -- a departure from Nicole's own
+              stated preference (845838f centred the per-card label), so
+              the reasoning has to actually hold up, not just gesture at
+              "the same problem one level up."
+
+              Measured in a throwaway Chromium harness (real compiled
+              Tailwind, deleted before commit), at 1280px: this page has
+              exactly ONE left margin -- x=192 -- shared by the greeting,
+              the subtitle, the status pills, the search box, the sort
+              toggle, and every card. Centred, the header is the ONLY
+              element on the entire page that breaks that shared margin.
+              It doesn't even land on a different real axis instead: its
+              ink centre would sit at x=640.0, while "Why these scores"'
+              own centred axis is x=644.0 -- a 4px near-miss that reads as
+              slightly OFF, not as deliberately centred on something.
+              Left-aligned keeps the one axis the page already has.
+
+              It also reads as the list's header specifically (not the
+              status pills' or the funnel's) because it's the only NAKED
+              text in that whole stack -- every neighboring control
+              (bordered search input, filled pills, filled toggle) has
+              its own chrome, so the plain muted-foreground sentence
+              doesn't visually join them. Proximity backs this too: 16px
+              above it (the pills/search/sort row) versus 8px below (the
+              list) -- 2:1 toward the list it's actually labelling.
+
+              Caveat: this is a DESKTOP finding. At 375px the string very
+              nearly fills the available width (315.11px of 343px), so
+              left puts its ink at x=16 and centred at x=29.94 -- a
+              13.94px difference, barely perceptible. The phone viewport
+              is also where the +950px/+21.2% scroll cost that motivated
+              this entire ticket actually lives, so the alignment call is
+              close to moot there; it's the desktop case that needed a
+              real reason, and that's the one above.
 
               text-sm (14px) uppercase-free, not the per-card label's old
               text-[10px] uppercase/tracking-wide -- that treatment was
