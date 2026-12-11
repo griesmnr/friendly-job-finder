@@ -16,7 +16,7 @@ import { navigate } from "@/lib/router";
 /** The visible state of the editable resume-name field's save-on-blur (ticket 5069124). */
 type NameSaveState = "idle" | "saving" | "saved" | "error";
 
-type UploadState = "idle" | "uploading" | "success" | "error" | "too-large";
+type UploadState = "idle" | "uploading" | "success" | "error";
 
 /**
  * Whether the onboarding UI should render at all, versus a brief loading
@@ -86,6 +86,33 @@ function readSignInError(): string | null {
     return null;
   }
   return SIGN_IN_ERROR_MESSAGES[reason] ?? GENERIC_SIGN_IN_ERROR;
+}
+
+/**
+ * True for the specific rejection `fetch` produces when the request it was
+ * given an `AbortSignal` for gets `.abort()`ed (ticket 371974b) -- NOT for
+ * every rejection. handleFile below deliberately aborts a resume upload's
+ * own request the moment a newer pick supersedes it (see that function's
+ * comment), and that abort must read as "this request was superseded," not
+ * as "the upload failed" -- those are different things with different UI
+ * (silently drop vs. show the error state). A real network failure (a
+ * dropped connection, a DNS error) rejects with a different `name` and must
+ * still fall through to the error state, so this checks the name
+ * specifically rather than treating every catch as a cancellation.
+ *
+ * Checked structurally (name on an object), not via `instanceof
+ * DOMException`: that constructor's relationship to `Error` isn't
+ * consistent across every environment this code runs in (a real browser's
+ * `fetch` vs. Node's `undici` in tests), but every spec-compliant abort
+ * rejection -- in both -- carries `name === "AbortError"`.
+ */
+function isAbortError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "name" in error &&
+    (error as { name: unknown }).name === "AbortError"
+  );
 }
 
 /**
@@ -184,6 +211,16 @@ const DEFAULT_FIRST_RESUME_NAME = "Resume 1";
 export default function SplashPage() {
   const [uploadState, setUploadState] = useState<UploadState>("idle");
   const [fileName, setFileName] = useState<string | null>(null);
+  // The filename from the MOST RECENT pick that the client-side size check
+  // rejected, or null if the current pick (if any) was not rejected for
+  // size. Deliberately separate from `uploadState`/`fileName` above
+  // (ticket 371974b, residual 1): an oversized pick must not erase a
+  // previous SUCCESSFUL upload -- see the size check in handleFile and the
+  // status paragraph below, which render the success message and this one
+  // side by side rather than one replacing the other. "More information is
+  // better" (Nicole's standing position on density) argues for keeping the
+  // success visible rather than silently losing it to a mis-click.
+  const [oversizedFileName, setOversizedFileName] = useState<string | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
   const [signInError] = useState<string | null>(readSignInError);
   const [gateState, setGateState] = useState<SplashGateState>("checking");
@@ -233,6 +270,57 @@ export default function SplashPage() {
   // in-flight async callback without triggering (or waiting on) a
   // re-render.
   const requestGenerationRef = useRef(0);
+
+  // ticket 371974b. The generation counter above is correct for RENDERING
+  // -- it stops a stale response from painting over a newer one -- but it
+  // cannot stop a side effect that lives outside React state: the parse
+  // endpoint associates the uploaded resume with the visitor's session
+  // cookie, and that association happens on the SERVER, as a side effect
+  // of whichever request the server finishes last, regardless of what
+  // this component decides to render. Picking resume A then quickly
+  // picking resume B could show B on screen while the server's last write
+  // links A to the account -- a wrong-data bug, not a flicker.
+  //
+  // The fix is to never let two upload requests be in flight at once:
+  // every pick aborts whatever request is currently on the wire
+  // (`activeUploadControllerRef` below) and then, before firing its own
+  // request, waits for that aborted request to fully settle. That wait is
+  // `uploadQueueRef`, a strict FIFO chain -- NOT just "await the one
+  // immediately-previous request" -- because a plain previous-request ref
+  // has a gap: if a THIRD pick arrives while the second is still waiting
+  // on the first's abort, the second hasn't registered itself as "active"
+  // yet, so the third's abort() call lands on the first again, not the
+  // second, and the second goes on to fire its own request with nothing
+  // left that will ever abort it. Chaining each pick's turn onto the
+  // previous one's, and having a pick check -- after its turn in the
+  // queue arrives -- whether an even newer pick has superseded it in the
+  // meantime (via `requestGenerationRef`, reused for this rather than
+  // adding a third ref), closes that gap: a superseded pick that's still
+  // queued is skipped entirely and never fires a request for anyone to
+  // abort.
+  //
+  // `AbortController.abort()` itself only guarantees the LOCAL fetch
+  // promise rejects -- it does not wait for, or guarantee, that the
+  // server stops processing the request it already received. Awaiting
+  // the queue is what actually keeps two requests from being open on the
+  // wire at once; it is not a guarantee about server-side processing time
+  // for a request already fully sent before it was aborted. The ticket
+  // this implements accepted that residual risk explicitly rather than
+  // changing the server to make the association idempotent.
+  //
+  // No unbounded hang: the fetch spec guarantees `abort()` rejects the
+  // aborted request's promise promptly and LOCALLY -- it does not wait on
+  // any network round trip -- so a pick waiting in this queue is only
+  // ever blocked on a local promise settling, never on the server. The
+  // one request that is NOT behind an abort (whichever pick is currently
+  // actually running) has no client-side timeout, same as before this
+  // ticket; that's a pre-existing, separate concern (an unresponsive
+  // server leaves that one upload's own "Uploading..." state showing
+  // indefinitely) and is not newly introduced by this queue -- and even
+  // that pick can itself be aborted by a still-newer one, same as any
+  // other.
+  const activeUploadControllerRef = useRef<AbortController | null>(null);
+  const uploadQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   // Runs once, on mount, before anything below is ever shown -- see
   // SplashGateState's comment and the module comment above for why this
@@ -321,70 +409,121 @@ export default function SplashPage() {
   // validation/upload behavior -- and the UI states it produces -- can't
   // drift between the two.
   async function handleFile(file: File) {
-    setFileName(file.name);
-
+    // The size check runs BEFORE anything below -- including the
+    // generation bump -- which is deliberate (unchanged from dbfdf5a):
+    // nothing has been uploaded, so there is no new generation to bump to
+    // and no request to serialize against. Ticket 371974b, residual 1:
+    // this must NOT touch `uploadState`/`fileName` at all, so a previous
+    // successful upload stays fully intact and on screen -- see
+    // `oversizedFileName`'s own comment above for why (decided: more
+    // information is better than silently losing a success to a mis-click).
     if (file.size > MAX_RESUME_SIZE_BYTES) {
-      setUploadState("too-large");
+      setOversizedFileName(file.name);
       return;
     }
+    setOversizedFileName(null);
 
+    setFileName(file.name);
     setUploadState("uploading");
+
     // Bump the shared request generation FIRST, before touching anything
     // else, and capture the new value in the same expression (ticket
     // dbfdf5a) -- exactly as handleNameBlur below does. Bumping invalidates
     // a rename PATCH that's still in flight from a PREVIOUS upload (ticket
-    // 5069124 review, Fix 2): once bumped, that in-flight request's
-    // generation no longer matches requestGenerationRef.current, so
-    // handleNameBlur will drop its response instead of overwriting what
-    // THIS upload is about to set. Capturing in the same expression means
-    // a newly-started request can never begin already stale -- there is
-    // no gap between the bump and the read for another request to land in.
+    // 5069124 review, Fix 2). Ticket 371974b also reuses this same value as
+    // the identity this pick is tracked under in the serialization queue
+    // below (see `activeUploadControllerRef`/`uploadQueueRef`'s comment) --
+    // one ref, not two, doing double duty: "is this pick stale" is the same
+    // question whether it's asked of a queued pick or of a settled
+    // response.
     const requestId = ++requestGenerationRef.current;
 
-    // A fresh upload gets a fresh pending row and a fresh cookie (see
-    // PATCH /onboarding/resume/name's own doc comment on that), so any
-    // in-progress edit of a PREVIOUS upload's name -- e.g. the visitor
-    // picked a different file after already renaming the first one --
-    // must not carry over onto this one. Reset back to the server's own
-    // default before this upload's outcome is even known; the success
-    // branch below has nothing further to do here since this page never
-    // sends an explicit `name`, so the default IS what gets stored.
-    setResumeName(DEFAULT_FIRST_RESUME_NAME);
-    setSavedResumeName(DEFAULT_FIRST_RESUME_NAME);
-    setNameSaveState("idle");
+    // Abort whatever upload request is actually on the wire right now, if
+    // any (ticket 371974b). This alone only stops THIS component from
+    // waiting on that request -- it does not by itself stop a second
+    // request from being sent while the first is still being processed by
+    // the server. Joining the queue below is what actually prevents that.
+    activeUploadControllerRef.current?.abort();
+
+    // Join the serialization queue: this pick's own network request does
+    // not start until every earlier-queued pick has both been given the
+    // chance to abort and fully settled (see the long comment on
+    // `uploadQueueRef` above for why a strict FIFO chain, not just "await
+    // the one immediately-previous request", is required).
+    const previousTurn = uploadQueueRef.current;
+    let finishThisTurn = () => {};
+    uploadQueueRef.current = new Promise<void>((resolve) => {
+      finishThisTurn = resolve;
+    });
 
     try {
-      const result = await uploadResume(file);
-      // GENERATION-GUARDED (ticket dbfdf5a). If a NEWER file pick has
-      // started since this one did -- another handleFile call bumped the
-      // ref while this upload's request was still in flight -- then this
-      // response describes a file that is no longer the one on screen.
-      // Applying it anyway is the exact bug the reviewer demonstrated: an
-      // older upload's stale response could overwrite uploadState/fileName
-      // for whichever file is newest, in either direction (a late success
-      // masking a late failure, or vice versa). Dropping it is silent by
-      // design, same as handleNameBlur -- the newer request's own handling
-      // is what the user actually sees.
-      //
-      // This keeps the UI consistent with the last-STARTED upload, but it
-      // is NOT a guarantee about the `fjf_resume_token` cookie. The cookie
-      // is written by the browser when a response's headers arrive --
-      // outside React's control and outside this check entirely -- so if
-      // this dropped response is itself a SUCCESS, its Set-Cookie has
-      // already landed by the time we get here, regardless of whether we
-      // go on to apply or discard its body. Two genuinely successful
-      // uploads resolving out of arrival order can still leave the cookie
-      // pointing at a row this page never displays. Tracked separately,
-      // not fixed by this ticket.
+      await previousTurn;
+
+      // A still-newer pick may have arrived while this one was waiting
+      // its turn above -- in which case THIS pick was never the one that
+      // got to fire a request (whoever superseded it already aborted
+      // whichever pick WAS active, and will go through this same check
+      // once its own turn comes). Stepping aside here, rather than firing
+      // a request anyway, is what closes the gap described in
+      // `uploadQueueRef`'s comment: a request nobody will ever abort.
       if (requestGenerationRef.current !== requestId) {
         return;
       }
-      setUploadState(result.ok ? "success" : "error");
-    } catch {
-      if (requestGenerationRef.current !== requestId) {
-        return;
+
+      // A fresh upload gets a fresh pending row and a fresh cookie (see
+      // PATCH /onboarding/resume/name's own doc comment on that), so any
+      // in-progress edit of a PREVIOUS upload's name -- e.g. the visitor
+      // picked a different file after already renaming the first one --
+      // must not carry over onto this one. Reset back to the server's own
+      // default before this upload's outcome is even known; the success
+      // branch below has nothing further to do here since this page never
+      // sends an explicit `name`, so the default IS what gets stored.
+      setResumeName(DEFAULT_FIRST_RESUME_NAME);
+      setSavedResumeName(DEFAULT_FIRST_RESUME_NAME);
+      setNameSaveState("idle");
+
+      const controller = new AbortController();
+      activeUploadControllerRef.current = controller;
+
+      try {
+        const result = await uploadResume(file, controller.signal);
+        // GENERATION-GUARDED (ticket dbfdf5a, kept by 371974b as defense
+        // in depth on top of the serialization above -- see this
+        // function's and `uploadQueueRef`'s comments for why both exist).
+        // If a NEWER file pick has started since this one did, this
+        // response describes a file that is no longer the one on screen.
+        // Applying it anyway is the exact bug the reviewer demonstrated:
+        // an older upload's stale response could overwrite
+        // uploadState/fileName for whichever file is newest, in either
+        // direction (a late success masking a late failure, or vice
+        // versa). Dropping it is silent by design, same as
+        // handleNameBlur -- the newer request's own handling is what the
+        // user actually sees.
+        if (requestGenerationRef.current !== requestId) {
+          return;
+        }
+        setUploadState(result.ok ? "success" : "error");
+      } catch (error) {
+        // This request was deliberately aborted, above, by a NEWER pick --
+        // not a real failure. It must not show "error" (which would
+        // flash briefly before that newer pick's own state lands) and it
+        // is not stale in the sense the generation check below is for:
+        // it is expected, caused by this very component, and silent by
+        // design.
+        if (isAbortError(error)) {
+          return;
+        }
+        if (requestGenerationRef.current !== requestId) {
+          return;
+        }
+        setUploadState("error");
+      } finally {
+        if (activeUploadControllerRef.current === controller) {
+          activeUploadControllerRef.current = null;
+        }
       }
-      setUploadState("error");
+    } finally {
+      finishThisTurn();
     }
   }
 
@@ -619,8 +758,24 @@ export default function SplashPage() {
                 {uploadState === "success" &&
                   `Got it — ${fileName} is in. You can add more resumes later.`}
                 {uploadState === "error" && "Something went wrong. Mind trying again?"}
-                {uploadState === "too-large" &&
-                  `${fileName} is over 10MB — try a smaller file, or a plain-text export of it.`}
+                {/*
+                  Ticket 371974b, residual 1: an oversized pick is rendered
+                  ALONGSIDE whatever `uploadState` above is already
+                  showing, not instead of it -- a previous successful
+                  upload (or an upload still in progress) stays fully
+                  intact and visible. Decided this way, not the other way
+                  (clearing the success), on Nicole's standing position
+                  that more information is better and density is not a
+                  concern: losing a resume that had already parsed fine,
+                  just because the NEXT pick happened to be oversized, is
+                  strictly worse than showing one extra line.
+                */}
+                {oversizedFileName !== null && (
+                  <>
+                    {(uploadState === "success" || uploadState === "uploading") && " "}
+                    {`${oversizedFileName} is over 10MB — try a smaller file, or a plain-text export of it.`}
+                  </>
+                )}
               </p>
 
               {/*

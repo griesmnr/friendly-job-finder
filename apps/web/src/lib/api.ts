@@ -666,14 +666,21 @@ export function dismissApplicationPreferencesNudge(): Promise<NudgeDismissedResu
  * Sends the resume file to the stub onboarding endpoint. The endpoint does
  * not parse or persist the file yet (future ticket) -- this call only
  * confirms the upload round-tripped.
+ *
+ * `signal` (ticket 371974b) lets the caller abort an in-flight upload --
+ * SplashPage.tsx uses this to cancel a PREVIOUS pick's request the moment a
+ * newer file is picked, so the previous request's own eventual response can
+ * never be the one that lands last. Optional and unused by anything else
+ * that calls this function.
  */
-export async function uploadResume(file: File): Promise<UploadResumeResult> {
+export async function uploadResume(file: File, signal?: AbortSignal): Promise<UploadResumeResult> {
   const formData = new FormData();
   formData.append("resume", file);
 
   const response = await fetch(`${API_BASE_URL}/onboarding/resume`, {
     method: "POST",
     body: formData,
+    signal,
   });
 
   return { ok: response.ok, status: response.status };
