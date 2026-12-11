@@ -358,15 +358,24 @@ export default function SplashPage() {
       // GENERATION-GUARDED (ticket dbfdf5a). If a NEWER file pick has
       // started since this one did -- another handleFile call bumped the
       // ref while this upload's request was still in flight -- then this
-      // response describes a file that is no longer the one on screen (or
-      // in the case of a success, a row the fjf_resume_token cookie no
-      // longer points at: the newer upload's response set a fresh cookie
-      // of its own). Applying it anyway is the exact bug the reviewer
-      // demonstrated: an older upload's stale response could overwrite
-      // uploadState/fileName for whichever file is newest, in either
-      // direction (a late success masking a late failure, or vice versa).
-      // Dropping it is silent by design, same as handleNameBlur -- the
-      // newer request's own handling is what the user actually sees.
+      // response describes a file that is no longer the one on screen.
+      // Applying it anyway is the exact bug the reviewer demonstrated: an
+      // older upload's stale response could overwrite uploadState/fileName
+      // for whichever file is newest, in either direction (a late success
+      // masking a late failure, or vice versa). Dropping it is silent by
+      // design, same as handleNameBlur -- the newer request's own handling
+      // is what the user actually sees.
+      //
+      // This keeps the UI consistent with the last-STARTED upload, but it
+      // is NOT a guarantee about the `fjf_resume_token` cookie. The cookie
+      // is written by the browser when a response's headers arrive --
+      // outside React's control and outside this check entirely -- so if
+      // this dropped response is itself a SUCCESS, its Set-Cookie has
+      // already landed by the time we get here, regardless of whether we
+      // go on to apply or discard its body. Two genuinely successful
+      // uploads resolving out of arrival order can still leave the cookie
+      // pointing at a row this page never displays. Tracked separately,
+      // not fixed by this ticket.
       if (requestGenerationRef.current !== requestId) {
         return;
       }

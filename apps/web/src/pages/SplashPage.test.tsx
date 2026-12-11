@@ -841,6 +841,7 @@ describe("SplashPage", () => {
     type PendingUpload = {
       file: string;
       resolve: (response: Response) => void;
+      reject: (error: unknown) => void;
       settled: Promise<Response>;
     };
 
@@ -862,10 +863,12 @@ describe("SplashPage", () => {
           if (url === "/api/onboarding/resume" && init?.method === "POST") {
             const file = (init.body as FormData).get("resume") as File;
             let resolve!: (response: Response) => void;
-            const settled = new Promise<Response>((res) => {
+            let reject!: (error: unknown) => void;
+            const settled = new Promise<Response>((res, rej) => {
               resolve = res;
+              reject = rej;
             });
-            pending.push({ file: file.name, resolve, settled });
+            pending.push({ file: file.name, resolve, reject, settled });
             return settled;
           }
           return Promise.resolve(new Response(null, { status: 200 }));
@@ -882,6 +885,25 @@ describe("SplashPage", () => {
       await act(async () => {
         entry.resolve(new Response(null, { status }));
         await entry.settled;
+      });
+    }
+
+    /**
+     * Rejects the held-open upload for `fileName` and flushes it through
+     * React -- the network-level failure path (a dropped connection, not
+     * a non-2xx response), which is what `uploadResume`'s bare `await
+     * fetch(...)` actually propagates as (see lib/api.ts) and what
+     * handleFile's `catch` block exists to handle. A multi-megabyte
+     * upload abandoned mid-flight because the visitor picked a different
+     * file is, if anything, MORE likely to end this way than with a
+     * clean 500.
+     */
+    async function rejectUpload(pending: PendingUpload[], fileName: string, error: unknown) {
+      const index = pending.findIndex((entry) => entry.file === fileName);
+      const [entry] = pending.splice(index, 1);
+      await act(async () => {
+        entry.reject(error);
+        await entry.settled.catch(() => {});
       });
     }
 
@@ -912,6 +934,39 @@ describe("SplashPage", () => {
       // All four, per the ticket: still SUCCESS, still b.pdf, canSignIn
       // still true, name field still mounted -- A's late failure must not
       // have touched any of it.
+      expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it — b\.pdf/i);
+      expect(screen.getByTestId("resume-upload-dropzone").textContent).toMatch(/b\.pdf/);
+      const cta = screen.getByTestId("google-sign-in-cta");
+      expect(cta.tagName).toBe("A");
+      expect(cta).toHaveAttribute("href", "/api/auth/google");
+      expect(screen.getByTestId("resume-name-input")).toBeInTheDocument();
+    });
+
+    it("the reviewer's exact scenario through the NETWORK-FAILURE path -- B's 200 lands, then A's stale request REJECTS -- still reports SUCCESS, shows b.pdf, keeps canSignIn true, and keeps the name field mounted", async () => {
+      // uploadResume's `await fetch(...)` (lib/api.ts) has no try/catch of
+      // its own, so a dropped connection propagates as a REJECTED promise,
+      // not a resolved non-ok Response -- that's what handleFile's `catch`
+      // block exists for. The test above only ever resolves with a status
+      // code, so it can't exercise -- or protect -- that branch's own
+      // generation check.
+      const pending = stubOverlappingUploads();
+      await renderSplash();
+      const input = screen.getByTestId("resume-upload-input") as HTMLInputElement;
+
+      pickFile(input, "a.pdf");
+      await waitFor(() => expect(pending).toHaveLength(1));
+      pickFile(input, "b.pdf");
+      await waitFor(() => expect(pending).toHaveLength(2));
+
+      // B's 200 lands first.
+      await resolveUpload(pending, "b.pdf", 200);
+      expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it — b\.pdf/i);
+
+      // THEN A's stale request REJECTS (network-level failure, not a 500).
+      await rejectUpload(pending, "a.pdf", new TypeError("Failed to fetch"));
+
+      // Same four assertions as the 500 version above -- A's late network
+      // failure must not have touched any of it either.
       expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it — b\.pdf/i);
       expect(screen.getByTestId("resume-upload-dropzone").textContent).toMatch(/b\.pdf/);
       const cta = screen.getByTestId("google-sign-in-cta");
