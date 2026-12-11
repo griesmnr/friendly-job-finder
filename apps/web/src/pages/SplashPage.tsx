@@ -202,20 +202,33 @@ export default function SplashPage() {
 
   // A monotonically increasing generation, bumped by EVERY new upload
   // (handleFile) and every new name-save request (handleNameBlur) that
-  // actually fires. Ticket 5069124's review (Fix 2) found that neither
-  // handleFile nor handleNameBlur guarded against its own request
-  // resolving out of order: picking a different file while a rename PATCH
-  // was still in flight let that PATCH's stale response overwrite the
-  // NEW upload's name with the OLD one (and mark it "Saved.", though the
-  // database never held that value for the new row); two overlapping
-  // blurs could do the same to each other regardless of upload. Every
-  // async flow below captures the generation at the moment it starts and
-  // re-checks it against this ref right after awaiting -- if a NEWER
-  // request has started in the meantime, this one's result describes a
-  // resume (or an edit) that is no longer the one on screen, and is
-  // dropped rather than applied. A ref, not state: it must be readable
-  // synchronously from inside an in-flight async callback without
-  // triggering (or waiting on) a re-render.
+  // actually fires. Ticket 5069124's review (Fix 2) found that
+  // handleNameBlur didn't guard against its own request resolving out of
+  // order: picking a different file while a rename PATCH was still in
+  // flight let that PATCH's stale response overwrite the NEW upload's
+  // name with the OLD one (and mark it "Saved.", though the database
+  // never held that value for the new row); two overlapping blurs could
+  // do the same to each other regardless of upload. handleNameBlur below
+  // captures the generation at the moment it starts and re-checks it
+  // against this ref right after awaiting -- if a NEWER request has
+  // started in the meantime (another blur's save, or a new upload),
+  // this one's result describes an edit that is no longer the one on
+  // screen, and is dropped rather than applied.
+  //
+  // handleFile only BUMPS this ref (invalidating any rename in flight
+  // from a previous upload); it does not itself capture-and-recheck
+  // around uploadResume. A second re-review (Fix 1) caught an earlier
+  // version of this comment claiming it did. That means handleFile's own
+  // result-handling is not generation-guarded: picking file A then file
+  // B before A's upload response arrives can still let A's stale
+  // success/failure overwrite what B's upload just set in
+  // `uploadState`/`fileName`. That race predates this ticket (it's
+  // identical on main; only the bump here is new) and is NOT fixed by
+  // this ref -- tracked separately, not by this ticket.
+  //
+  // A ref, not state: it must be readable synchronously from inside an
+  // in-flight async callback without triggering (or waiting on) a
+  // re-render.
   const requestGenerationRef = useRef(0);
 
   // Runs once, on mount, before anything below is ever shown -- see
@@ -383,7 +396,17 @@ export default function SplashPage() {
    * `savedResumeName` from this closure here: reaching this branch at
    * all already proves no newer request has touched it since this one
    * started (that's exactly what the generation check above just ruled
-   * out).
+   * out) -- that reasoning covers STALENESS, but not a second thing this
+   * revert can clobber (second review, Fix 4): the visitor may have
+   * already clicked back into the field and typed something new while
+   * the failed request was still in flight. This revert overwrites that
+   * in-progress text too (and moves the caret), even though it has
+   * nothing to do with the edit that just failed. The revert is still
+   * truthful about the ROW -- `savedResumeName` is what the database
+   * actually holds -- so this is a UX trade, not a correctness bug;
+   * tracked separately rather than fixed here (the minimal fix holds the
+   * live field value in a ref and only reverts if it still equals the
+   * value that was sent).
    */
   async function handleNameBlur() {
     const trimmed = resumeName.trim();

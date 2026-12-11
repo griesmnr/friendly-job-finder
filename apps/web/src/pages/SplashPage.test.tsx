@@ -792,6 +792,36 @@ describe("SplashPage", () => {
       // not the rejected text the visitor typed.
       expect(nameInput.value).toBe("Resume 1");
     });
+
+    it("reverts the field the same way on a real network error, not just a non-ok response (review Fix 3)", async () => {
+      // The previous test only exercised handleNameBlur's non-ok/400
+      // branch. The catch branch has its own `setResumeName(savedResumeName)`
+      // call, and nothing proved it was reachable or correct -- a mutation
+      // deleting just that line survived the suite until this test (review
+      // Fix 3).
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/onboarding/resume/name")) {
+            return Promise.reject(new TypeError("Failed to fetch"));
+          }
+          return Promise.resolve(new Response(null, { status: 200 }));
+        }),
+      );
+
+      await renderSplash();
+      const nameInput = await uploadAndGetNameInput();
+
+      fireEvent.change(nameInput, { target: { value: "Will error out" } });
+      fireEvent.blur(nameInput);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-name-save-status").textContent).toMatch(/couldn't save/i);
+      });
+
+      expect(nameInput.value).toBe("Resume 1");
+    });
   });
 
   /**

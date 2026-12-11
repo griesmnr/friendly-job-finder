@@ -141,12 +141,23 @@ describe("updateOnboardingResumeName", () => {
   });
 
   it("returns a 404 failure (no pending resume for this cookie) without a message, same as any other non-400 rejection", async () => {
+    // The body DOES carry a `message` field here -- deliberately, so this
+    // test actually exercises readBadRequestMessage's `status !== 400`
+    // guard. An earlier version of this test used a 404 body with no
+    // `message` at all, which made `message: undefined` hold whether or
+    // not that guard existed (review Fix 2: a reviewer deleted the guard
+    // and this test still passed). With a real message present on a
+    // non-400 status, only the guard itself can be why this still comes
+    // back undefined.
     vi.stubGlobal(
       "fetch",
       vi
         .fn()
         .mockResolvedValue(
-          new Response(JSON.stringify({ error: "resume_not_found" }), { status: 404 }),
+          new Response(
+            JSON.stringify({ error: "resume_not_found", message: "No pending resume upload." }),
+            { status: 404 },
+          ),
         ),
     );
 
