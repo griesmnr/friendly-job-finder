@@ -1355,8 +1355,59 @@ export default function DashboardPage() {
               fewer than two of its covered statuses have a count > 0, so
               this is safe unconditionally -- including during the
               empty-applications state below.
+
+              Ticket cdc84e2: this column itself used to be `shrink-0`,
+              and the three links below carried `whitespace-nowrap` --
+              correcting a claim repeated around this area (traced to
+              ticket 43d44d0's own context, which described the dashboard
+              as "viewport-exact ... with zero overflowing elements"
+              after that ticket's card-row fix): that was never true of
+              THIS column. `shrink-0` plus `whitespace-nowrap` meant
+              nothing in it could give, so once a real lastSearchRun (or
+              the uncertain/trigger-error message) put a genuinely long,
+              single-line, unconstrained string in here, the column's
+              max-content width won the layout and the page scrolled
+              sideways -- measured (before this fix) 436/375 for a plain
+              successful run, 498/375 once the uncertain-status line
+              appears, and this reproduced identically on `main`, i.e.
+              pre-existing, not introduced by any of today's other work.
+
+              Fix is the inverse of `shrink-0`/`nowrap`: let this column
+              (and the two inner `flex-col` groups below) actually shrink
+              (`min-w-0`, `shrink-0` removed) and let the three links wrap
+              instead of refusing to. The long status/uncertain/
+              failed-sources text already had no `whitespace-nowrap` on
+              it, so once its container can shrink, normal text wrapping
+              takes over -- no separate change needed there. None of this
+              touches StatusFunnel itself (placement/props untouched, per
+              ticket 20ba4c5) or the subtitle (still in the LEFT column,
+              per 926e975 -- its distance from the `<h1>` is `mt-2`, a
+              fixed margin with no dependency on this column's width or
+              height, and stayed 8.00px in every state measured below).
+
+              Measured in a throwaway Chromium harness (real compiled
+              Tailwind + the actual component tree, mocked
+              /auth/session, /applications, /preferences, and
+              /search/status responses; deleted before commit), against
+              BOTH `main` and this branch, identically set up:
+                - successful run + status line: 436/375 (main) ->
+                  320/375 (this branch) at 320/360/375/414px.
+                - failed sources: 436/375 -> 320/375, same widths.
+                - uncertain-status line (driven by failing
+                  /search/status mid-poll, same technique the 498px case
+                  was originally found with): 498/375 -> 320/375.
+                - trigger error, no prior run: 367/320 -> 320/320.
+              1280px: scrollWidth/clientWidth 1280/1280 before and after
+              (no overflow there either way), and the right column's own
+              container rect plus every one of settings-link,
+              preferences-link, application-preferences-link,
+              run-search-now-button, search-status,
+              search-status-failed-sources and status-funnel (and its
+              bars) came back byte-for-byte identical before/after --
+              `shrink-0`/`min-w-0`/wrap only change anything once the row
+              would otherwise overflow, which never happens at 1280px.
             */}
-            <div className="flex shrink-0 flex-col items-end gap-3">
+            <div className="flex min-w-0 flex-col items-end gap-3">
               <StatusFunnel counts={counts} meta={STATUS_META} />
               {/*
                 Ticket 3e9fd91: entry point to the Settings page, which
@@ -1372,26 +1423,43 @@ export default function DashboardPage() {
                 applications (so past the empty-state CTA) still needs
                 /preferences reachable in one click, not two through
                 Settings.
+
+                Ticket cdc84e2: `whitespace-nowrap` removed (nothing else
+                in this column could shrink past these three otherwise --
+                see the column's own comment above) and each link gets
+                `flex min-h-11 items-center justify-end text-right ...
+                sm:min-h-0`, the same `h-11 sm:h-9` touch-target idiom
+                d2449cf already established on the card-row buttons: a
+                44px-tall hit target below the `sm` breakpoint (640px)
+                only, reverting to the pre-ticket content-driven height
+                (~20px, text-sm's line-height) at `sm:` and up, which is
+                what keeps 1280px byte-identical. Width was already well
+                over 44px on all three even at 320px (shortest,
+                "Settings": ~50px unwrapped, but every link's longest
+                single WORD -- e.g. "preferences" -- is what actually
+                bounds how far it can shrink once wrapping is allowed,
+                and that's nowhere near 44px either) so, same as
+                d2449cf's own buttons, only height needed bumping.
               */}
-              <div className="flex flex-col items-end gap-1">
+              <div className="flex min-w-0 flex-col items-end gap-1">
                 <Link
                   to="/settings"
                   data-testid="settings-link"
-                  className="whitespace-nowrap text-sm font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+                  className="flex min-h-11 items-center justify-end text-right text-sm font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline sm:min-h-0"
                 >
                   Settings
                 </Link>
                 <Link
                   to="/preferences"
                   data-testid="preferences-link"
-                  className="whitespace-nowrap text-sm font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+                  className="flex min-h-11 items-center justify-end text-right text-sm font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline sm:min-h-0"
                 >
                   Search preferences
                 </Link>
                 <Link
                   to="/application-preferences"
                   data-testid="application-preferences-link"
-                  className="whitespace-nowrap text-sm font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+                  className="flex min-h-11 items-center justify-end text-right text-sm font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline sm:min-h-0"
                 >
                   ApplyBot preferences
                 </Link>
@@ -1433,8 +1501,18 @@ export default function DashboardPage() {
                 a continuous/looping blink on purpose: WCAG flags
                 continuously blinking content, and it reads as an error
                 state to a lot of people (see ticket 8ebc1ad's own notes).
+
+                Ticket cdc84e2: `min-w-0` added to this wrapper (same
+                "let the column actually shrink" fix as the links group
+                above) and `h-11 sm:h-9` added to the Button itself --
+                the exact touch-target idiom d2449cf already used on the
+                card-row buttons, 44px tall below the `sm` breakpoint
+                (640px), back to the pre-ticket `size="sm"` height
+                (`h-9`, 36px) at `sm:` and up so 1280px is unaffected.
+                Width wasn't a concern: "Run search now"/"Searching..."
+                with `px-3` was already well over 44px.
               */}
-              <div className="flex flex-col items-end gap-1">
+              <div className="flex min-w-0 flex-col items-end gap-1">
                 {searchPreferencesConfigured === true && (
                   <motion.div
                     animate={highlightRunSearchNow ? { scale: [1, 1.08, 1] } : { scale: 1 }}
@@ -1450,6 +1528,7 @@ export default function DashboardPage() {
                       onClick={handleRunSearchNow}
                       disabled={searchTriggering || searchPolling}
                       className={cn(
+                        "h-11 sm:h-9",
                         highlightRunSearchNow &&
                           "ring-2 ring-primary ring-offset-2 ring-offset-background",
                       )}

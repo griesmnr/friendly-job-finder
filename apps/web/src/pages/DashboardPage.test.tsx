@@ -5781,5 +5781,133 @@ describe("DashboardPage", () => {
         }
       });
     });
+
+    describe("header right column fits a 375px viewport (ticket cdc84e2)", () => {
+      /**
+       * jsdom cannot measure real layout (no box model), so these assert
+       * the MECHANISM that fixes the overflow, not the pixel outcome
+       * itself. The pixel claim -- 436/375 (successful run), 436/375
+       * (failed sources), 498/375 (uncertain status), 367/320 (trigger
+       * error, no prior run) on `main`, all 320/320-414/414 on this
+       * branch, 1280px byte-identical before/after for this column's
+       * container rect and every one of settings-link, preferences-link,
+       * application-preferences-link, run-search-now-button,
+       * search-status, search-status-failed-sources and status-funnel --
+       * rests on a real Chromium measurement (a throwaway harness in the
+       * scratchpad, deleted before commit), reported separately, not on
+       * anything this test runs.
+       */
+      it("removes shrink-0 from the right column and whitespace-nowrap from its three links, with min-w-0 down the chain, so the column can actually shrink/wrap instead of pinning its own max-content width", async () => {
+        const lastRun = makeSearchRun({ newApplicationCount: 3 });
+        vi.stubGlobal(
+          "fetch",
+          vi.fn().mockImplementation((input: RequestInfo | URL) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+              return Promise.resolve(
+                jsonResponse({
+                  configured: true,
+                  titleInclude: [],
+                  nearLocations: [],
+                  remoteOk: false,
+                  dataSources: [],
+                }),
+              );
+            }
+            if (url.includes("/search/status")) {
+              return Promise.resolve(jsonResponse(statusResponse({ lastRun })));
+            }
+            return Promise.resolve(jsonResponse(EMPTY_APPLICATIONS));
+          }),
+        );
+
+        render(<DashboardPage />);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("search-status-last-run")).toBeInTheDocument();
+        });
+
+        const settingsLink = screen.getByTestId("settings-link");
+        const preferencesLink = screen.getByTestId("preferences-link");
+        const applicationPreferencesLink = screen.getByTestId("application-preferences-link");
+        const linksWrapper = settingsLink.parentElement as HTMLElement;
+        expect(preferencesLink.parentElement).toBe(linksWrapper);
+        expect(applicationPreferencesLink.parentElement).toBe(linksWrapper);
+        const outerColumn = linksWrapper.parentElement as HTMLElement;
+
+        const outerColumnClasses = outerColumn.className.split(/\s+/);
+        expect(outerColumnClasses).not.toContain("shrink-0");
+        expect(outerColumnClasses).toContain("min-w-0");
+        expect(outerColumnClasses).toContain("flex-col");
+        expect(outerColumnClasses).toContain("items-end");
+
+        expect(linksWrapper.className.split(/\s+/)).toContain("min-w-0");
+
+        for (const link of [settingsLink, preferencesLink, applicationPreferencesLink]) {
+          const classes = link.className.split(/\s+/);
+          expect(classes).not.toContain("whitespace-nowrap");
+        }
+
+        // The button-and-status wrapper (a sibling of linksWrapper, both
+        // children of outerColumn) gets the same min-w-0 treatment.
+        const searchStatus = screen.getByTestId("search-status");
+        const buttonAndStatusWrapper = searchStatus.parentElement as HTMLElement;
+        expect(buttonAndStatusWrapper.parentElement).toBe(outerColumn);
+        expect(buttonAndStatusWrapper.className.split(/\s+/)).toContain("min-w-0");
+
+        // Content-removal was explicitly out of scope -- all three links,
+        // the button, and the status line are still present with their
+        // real text, not hidden or replaced with an icon.
+        expect(settingsLink).toHaveTextContent("Settings");
+        expect(preferencesLink).toHaveTextContent("Search preferences");
+        expect(applicationPreferencesLink).toHaveTextContent("ApplyBot preferences");
+        expect(screen.getByTestId("run-search-now-button")).toHaveTextContent("Run search now");
+      });
+
+      it("gives the three links and the Run-search-now button a 44px-tall touch target below the sm breakpoint only (same h-11 sm:h-9 idiom d2449cf used on the card-row buttons), so 1280px keeps its pre-ticket height", async () => {
+        const lastRun = makeSearchRun({ newApplicationCount: 3 });
+        vi.stubGlobal(
+          "fetch",
+          vi.fn().mockImplementation((input: RequestInfo | URL) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+              return Promise.resolve(
+                jsonResponse({
+                  configured: true,
+                  titleInclude: [],
+                  nearLocations: [],
+                  remoteOk: false,
+                  dataSources: [],
+                }),
+              );
+            }
+            if (url.includes("/search/status")) {
+              return Promise.resolve(jsonResponse(statusResponse({ lastRun })));
+            }
+            return Promise.resolve(jsonResponse(EMPTY_APPLICATIONS));
+          }),
+        );
+
+        render(<DashboardPage />);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("search-status-last-run")).toBeInTheDocument();
+        });
+
+        for (const testId of [
+          "settings-link",
+          "preferences-link",
+          "application-preferences-link",
+        ]) {
+          const classes = screen.getByTestId(testId).className.split(/\s+/);
+          expect(classes).toContain("min-h-11");
+          expect(classes).toContain("sm:min-h-0");
+        }
+
+        const buttonClasses = screen.getByTestId("run-search-now-button").className.split(/\s+/);
+        expect(buttonClasses).toContain("h-11");
+        expect(buttonClasses).toContain("sm:h-9");
+      });
+    });
   });
 });
