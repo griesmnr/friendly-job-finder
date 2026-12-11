@@ -29,10 +29,14 @@ import type { AiUsageEvent } from "./usage.js";
 // has been wrong before: both models below read cache at 0.05x of input,
 // not the standard 0.1x. Copy the published numbers.
 //
-// `cacheWrite` IS THE 5-MINUTE CACHE WRITE PRICE, which is what this app
-// actually spends: both call sites send a bare
+// `cacheWrite` IS THE 5-MINUTE CACHE WRITE PRICE, which is the only cache
+// write this app can produce. Exactly ONE call site caches at all:
+// src/matching/scoring.ts's resumeDocument sends a bare
 // `cache_control: { type: "ephemeral" }` with no `ttl`, i.e. the default
-// 5-minute cache (see src/matching/scoring.ts's resumeDocument). The
+// 5-minute cache. src/resumes/analysis.ts sends NO cache_control -- its own
+// comment says so, and a one-call-per-upload analysis has no prefix to
+// reuse. (An earlier version of this comment said "both call sites", which
+// was simply wrong; the conclusion it supported is unaffected.) The
 // published 1-hour write price is higher (2x input rather than 1.25x), and
 // ai_usage_events does not record which TTL a call used -- so if anyone
 // ever sets `ttl: "1h"`, this table needs a second write column and the

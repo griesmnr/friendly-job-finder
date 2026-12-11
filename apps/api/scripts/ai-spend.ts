@@ -50,11 +50,25 @@
 // exists to answer.
 //
 // So the end is GREATEST(completed_at, last score write) for applications
-// this run created. The scores table is used ONLY to find that INSTANT; the
-// spend itself still comes entirely from ai_usage_events, so this is not a
-// quiet return to counting score rows (which is what the old reconstruction
-// did, and what the seam exists to replace). A run that scored nothing
-// falls back to completed_at.
+// this run created, CAPPED (see SCORING_TAIL_GRACE_MS) at 10 minutes past
+// completed_at or at the same user's next run, whichever comes first. The
+// cap is not a detail: without it, one score written days later -- which
+// ticket 50c8135's re-score feature will make routine -- stretches an old
+// run's window across every run in between and OVERCOUNTS it, which is the
+// same bug in the other direction and harder to notice. A truncated window
+// says so in its own line.
+//
+// The scores table is used ONLY to find that INSTANT; the spend itself
+// still comes entirely from ai_usage_events, so this is not a quiet return
+// to counting score rows (which is what the old reconstruction did, and
+// what the seam exists to replace). A run that scored nothing falls back to
+// completed_at.
+//
+// WHAT THIS IS NOT: an exact per-run figure. Two runs whose windows touch
+// split their calls at the boundary, and two users running at once land in
+// each other's windows. That is inherent without a run id on the usage row,
+// which this ticket deliberately did not add -- the report says so on every
+// run rather than implying a precision it does not have.
 // --------------------------------------------------------------------------
 
 import { realpathSync } from "node:fs";
@@ -193,6 +207,12 @@ export interface SpendWindow {
   label: string;
   /** Present for --run/--last-run: the caveat about window attribution. */
   runNote?: string;
+  /**
+   * Present only when the scoring tail was CUT SHORT (a score write exists
+   * past the cap). Printed loudly: a truncated window must be visible, not
+   * inferred from how many seconds the label happens to show.
+   */
+  truncationNote?: string;
 }
 
 /** Postgres returns count()/sum() of integers as strings (bigint/numeric);
@@ -246,41 +266,117 @@ export async function readUsageGroups(
 }
 
 /** Resolves --run / --last-run / --days / --since into one window. */
+/**
+ * How far past `completed_at` a score write is still believed to belong to
+ * that run's scoring tail (ticket 838fca8, re-review round).
+ *
+ * The tail exists because scoring is dispatched and never awaited, so it
+ * outlives the run row -- measured at 17.7s on Nicole's real 68-job run.
+ * But `max(scored_at)` on its own is UNBOUNDED on the late side, and
+ * `saveJobScore` upserts `scored_at = now()` on conflict, so ONE score
+ * written days later drags a run's window across every run in between. The
+ * re-review reproduced exactly that: a resume checked three days after run
+ * A made run A report 16 calls instead of 2 -- an 8x OVERCOUNT, which is a
+ * worse failure than the halved undercount this bound was introduced to
+ * fix, because it is invisible unless you read the label's tail seconds.
+ *
+ * 10 minutes: ~34x the measured tail, so a genuinely slow run (a retrying
+ * call against a degraded API, a cold start) stays inside it, while
+ * anything that could plausibly be a LATER run's work does not. A scoring
+ * tail that really does run longer than this is truncated and SAID SO (see
+ * `truncatedAt` below) rather than silently believed.
+ *
+ * Ticket 50c8135 (re-score on newly checked resume, open, hard/opus) is
+ * what makes the unbounded version actively dangerous rather than
+ * theoretical -- Nicole called that feature "inevitable" and the re-score
+ * case "normal use". When it lands, re-score writes will appear at
+ * arbitrary times and this cap is what keeps old runs' figures stable.
+ */
+export const SCORING_TAIL_GRACE_MS = 10 * 60 * 1000;
+
 export async function resolveWindow(db: Queryable, args: AiSpendArgs): Promise<SpendWindow> {
   const runNote =
-    "NOTE: usage rows carry no run id, so this is every AI call between the run's " +
-    "start and its LAST SCORE WRITE (scoring is dispatched and never awaited, so it " +
-    "outlives completed_at -- see this script's header). With one user that is exact; " +
-    "with concurrent users it includes theirs too.";
+    "NOTE: usage rows carry no run id, so this is every AI call in a bounded window -- " +
+    "the run's start through its last score write, capped (scoring is dispatched and never " +
+    "awaited, so it outlives completed_at; see this script's header). It is therefore an " +
+    "ATTRIBUTION, not a slice: back-to-back runs by one user, or two users running at once, " +
+    "put calls in each other's windows. An exact per-run figure needs a run id on the usage " +
+    "row, which this ticket deliberately did not add.";
 
   if (args.runId !== null || args.lastRun) {
-    // `last_score_at`: when this run's scoring actually STOPPED. Scoped to
-    // the applications this run created -- this user's, created inside the
-    // run's own fetch window -- because a score written during this run for
-    // an application an EARLIER run created is still this run's spend only
-    // if it happened in this window, which the window bound itself
-    // decides. Returns NULL for a run that scored nothing (no checked
-    // resumes, scoring disabled, no new applications), and the window then
-    // ends at completed_at exactly as before.
-    const runColumns = `r.id, r.user_id, r.started_at, r.completed_at, r.new_application_count,
-            (SELECT max(s.scored_at)
-               FROM application_resume_scores s
-               JOIN applications a ON a.id = s.application_id
-              WHERE a.user_id = r.user_id
-                AND a.created_at >= r.started_at
-                AND a.created_at <= coalesce(r.completed_at, now())) AS last_score_at`;
+    // ONE QUERY, four facts about the run's end:
+    //
+    //  fetch_end          completed_at, or now() for a run still going.
+    //  next_run_started_at the same user's next run. Capping there closes
+    //                     the overlap the re-review found live TODAY --
+    //                     createSearchScheduler only blocks while a run is
+    //                     itself in flight, so B can start while A's tail
+    //                     is draining, and an uncapped A swallowed B's
+    //                     calls (A reported 4 instead of 2, B 4 instead of
+    //                     3). Calls after B's start are attributed to B:
+    //                     the better of the two available wrong answers,
+    //                     and the one runNote describes.
+    //  cap_at             fetch_end + SCORING_TAIL_GRACE_MS, or the next
+    //                     run's start if that comes first, never earlier
+    //                     than fetch_end itself.
+    //  last_score_in_cap / last_score_overall
+    //                     this run's last score write inside the cap, and
+    //                     in total. They differ exactly when something
+    //                     wrote a score for this run's applications long
+    //                     afterwards -- a later re-score (ticket 50c8135)
+    //                     being the expected cause -- which is what must
+    //                     NOT stretch the window.
+    //
+    // Scoped to the applications this run created (this user's, created
+    // inside its own fetch window) because run.ts dispatches scoring
+    // exactly once per newly created application.
+    const runSelector = args.runId !== null ? "WHERE id = $2" : "ORDER BY started_at DESC LIMIT 1";
+    const scoresForThisRun = `FROM application_resume_scores s
+                JOIN applications a ON a.id = s.application_id
+               WHERE a.user_id = capped.user_id
+                 AND a.created_at >= capped.started_at
+                 AND a.created_at <= capped.fetch_end`;
     const result = await db.query<{
       id: string;
       user_id: string;
       started_at: Date;
       completed_at: Date | null;
       new_application_count: number;
-      last_score_at: Date | null;
+      fetch_end: Date;
+      next_run_started_at: Date | null;
+      cap_at: Date;
+      last_score_in_cap: Date | null;
+      last_score_overall: Date | null;
     }>(
-      args.runId !== null
-        ? `SELECT ${runColumns} FROM search_runs r WHERE r.id = $1`
-        : `SELECT ${runColumns} FROM search_runs r ORDER BY r.started_at DESC LIMIT 1`,
-      args.runId !== null ? [args.runId] : [],
+      `WITH run AS (
+         SELECT id, user_id, started_at, completed_at, new_application_count,
+                coalesce(completed_at, now()) AS fetch_end
+           FROM search_runs
+          ${runSelector}
+       ), bounds AS (
+         SELECT run.*,
+                (SELECT min(later.started_at)
+                   FROM search_runs later
+                  WHERE later.user_id = run.user_id
+                    AND later.started_at > run.started_at) AS next_run_started_at
+           FROM run
+       ), capped AS (
+         SELECT bounds.*,
+                GREATEST(
+                  bounds.fetch_end,
+                  LEAST(
+                    bounds.fetch_end + ($1::bigint * interval '1 millisecond'),
+                    coalesce(bounds.next_run_started_at, 'infinity'::timestamptz)
+                  )
+                ) AS cap_at
+           FROM bounds
+       )
+       SELECT capped.*,
+              (SELECT max(s.scored_at) ${scoresForThisRun}
+                 AND s.scored_at <= capped.cap_at) AS last_score_in_cap,
+              (SELECT max(s.scored_at) ${scoresForThisRun}) AS last_score_overall
+         FROM capped`,
+      args.runId !== null ? [SCORING_TAIL_GRACE_MS, args.runId] : [SCORING_TAIL_GRACE_MS],
     );
     const run = result.rows[0];
     if (run === undefined) {
@@ -290,22 +386,64 @@ export async function resolveWindow(db: Queryable, args: AiSpendArgs): Promise<S
           : "No search runs recorded yet.",
       );
     }
-    // An unfinished run's window runs to now; a finished one's to the later
-    // of completed_at and its last score write. The end is INCLUSIVE on
-    // purpose: the call that produced that last score returned in the same
-    // instant it was written, give or take, and it is this run's spend.
-    const fetchEnd = run.completed_at ?? new Date();
-    const to =
-      run.last_score_at !== null && run.last_score_at > fetchEnd ? run.last_score_at : fetchEnd;
-    const scoringTailMs = to.getTime() - fetchEnd.getTime();
+
+    // THE END OF THE WINDOW, in three cases:
+    //
+    //  - no score writes at all: the run scored nothing, so it ends where
+    //    fetching ended, exactly as before this bound existed.
+    //  - every score inside the cap: end at the last one. Tightest honest
+    //    window, and the measured case (a 17.7s tail on Nicole's run).
+    //  - a score past the cap: end at the CAP, not at that score. If there
+    //    is also an in-cap score, end at that instead -- tighter still.
+    //    Either way the truncation is REPORTED rather than left to be
+    //    inferred from the label's tail seconds.
+    //
+    // The end is INCLUSIVE: the call that produced the last score returned
+    // in the same instant it was written, give or take, and it is this
+    // run's spend. (test/ai-spend.test.ts pins both bounds' inclusivity.)
+    const truncated = run.last_score_overall !== null && run.last_score_overall > run.cap_at;
+    const candidate = run.last_score_in_cap ?? (truncated ? run.cap_at : run.fetch_end);
+    const to = candidate > run.fetch_end ? candidate : run.fetch_end;
+
+    const nextRunCapsFirst =
+      run.next_run_started_at !== null &&
+      run.cap_at.getTime() === run.next_run_started_at.getTime();
+    const capReason = nextRunCapsFirst
+      ? "this user's next run started then"
+      : `${SCORING_TAIL_GRACE_MS / 60_000}-minute scoring-tail cap`;
+    // Built only when it applies -- `truncated` is exactly the case where
+    // last_score_overall is non-null, but a lazily-built note cannot read
+    // null by accident if that ever stops being true.
+    const truncationNote = (lastScoreOverall: Date): string =>
+      [
+        `WINDOW TRUNCATED at ${to.toISOString()} (${capReason}).`,
+        `This run has score writes as late as ${lastScoreOverall.toISOString()},`,
+        "which are NOT counted here -- they are far likelier to be a later run or a re-score",
+        "than this run's own scoring. See SCORING_TAIL_GRACE_MS in this script.",
+      ].join(" ");
+    const scoringTailMs = to.getTime() - run.fetch_end.getTime();
+    // When the window was CUT, the extra seconds are the cap, not a
+    // measured tail -- saying "plus 600.0s of scoring" would read, on its
+    // own, as a fact about this run rather than as a bound this report
+    // chose.
+    const tailLabel =
+      scoringTailMs <= 0
+        ? ""
+        : truncated
+          ? `, window capped ${(scoringTailMs / 1000).toFixed(1)}s after it finished fetching`
+          : `, plus ${(scoringTailMs / 1000).toFixed(1)}s of scoring after it finished fetching`;
+
     return {
       from: run.started_at,
       to,
       label:
         `search run ${run.id} (user ${run.user_id}, ${run.new_application_count} new application(s), ` +
         `${run.completed_at === null ? "still running" : "completed"}` +
-        `${scoringTailMs > 0 ? `, plus ${(scoringTailMs / 1000).toFixed(1)}s of scoring after it finished fetching` : ""})`,
+        `${tailLabel})`,
       runNote,
+      ...(truncated && run.last_score_overall !== null
+        ? { truncationNote: truncationNote(run.last_score_overall) }
+        : {}),
     };
   }
 
@@ -337,6 +475,7 @@ export function formatSpendReport(window: SpendWindow, groups: readonly UsageGro
   const lines: string[] = [];
   lines.push(`AI spend -- ${window.label}`);
   if (window.runNote !== undefined) lines.push(window.runNote);
+  if (window.truncationNote !== undefined) lines.push(window.truncationNote);
   lines.push("");
 
   if (groups.length === 0) {

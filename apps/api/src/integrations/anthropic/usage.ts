@@ -47,23 +47,18 @@ import { recordAiUsageEvent } from "../../db/queries.js";
 //     somewhere else. ./client.ts is the only file in apps/api/src or
 //     apps/api/scripts allowed a value import of "@anthropic-ai/sdk", and
 //     test/ai-usage.test.ts enforces that by reading the source tree.
-//   - NAMING THE NO-OP SINK. This one was a false claim in this header
-//     until 838fca8's review round, and a compiler probe disproved it:
-//     `createAnthropicClientFromEnv({ recorder: noopUsageRecorder })`
-//     compiles perfectly, and the three hand-run spend scripts below model
-//     exactly that line -- so an ApplyBot worker copied from
-//     scripts/verify-scoring.ts would spend real money and record nothing.
-//     The type system does NOT close this. What closes it is a third source
-//     guard in test/ai-usage.test.ts: noopUsageRecorder is allowlisted to
-//     those three scripts, and any other file that mentions it fails the
-//     suite with instructions. Anything that runs on a server, on a
-//     schedule, or in response to a request must pass a real recorder.
+//   - PASSING A SINK THAT DISCARDS. Nothing prevents this, and two rounds
+//     of this header claimed otherwise. `{ recorder: noopUsageRecorder }`
+//     compiles -- the three hand-run spend scripts below model that exact
+//     line -- and so does a hand-written `{ record() {} }`. The third
+//     source guard in test/ai-usage.test.ts allowlists the NAME
+//     `noopUsageRecorder` to those three scripts, so it catches the
+//     copy-paste path and nothing more. A deliberate no-op written inline
+//     passes every check here.
 //
-// There is deliberately no "unknown" label and no fallback bucket: a call
-// either carries a real label or does not compile. Whether it reaches a
-// real SINK is a test-enforced property, not a type-enforced one, and that
-// distinction is worth keeping straight -- the first version of this header
-// did not.
+// So: a call either carries a real label or does not compile. That it
+// reaches a sink that actually writes is not enforced at all -- only the
+// likeliest way of getting it wrong is.
 //
 // ADOPTING THIS FROM A NEW CALL SITE, in full, for whoever writes the next
 // AI feature without having read ticket 838fca8 (ApplyBot's field mapping

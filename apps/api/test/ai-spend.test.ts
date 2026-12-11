@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  SCORING_TAIL_GRACE_MS,
   formatSpendReport,
   parseAiSpendArgs,
   readUsageGroups,
@@ -52,6 +53,46 @@ afterAll(async () => {
 });
 
 const AT = new Date("2026-12-10T18:00:00Z");
+
+/** A search run row, returned with its id. */
+async function seedRun(
+  userId: string,
+  startedAt: Date,
+  completedAt: Date | null,
+  newApplicationCount = 1,
+): Promise<string> {
+  const run = await pool.query<{ id: string }>(
+    "INSERT INTO search_runs (user_id, triggered_by, started_at, completed_at, new_application_count) VALUES ($1, 'manual', $2, $3, $4) RETURNING id",
+    [userId, startedAt, completedAt, newApplicationCount],
+  );
+  return run.rows[0].id;
+}
+
+/**
+ * An application created at `createdAt` with one score row written at
+ * `scoredAt` -- the only record of when a run's scoring actually stopped.
+ */
+async function seedScoredApplication(
+  userId: string,
+  createdAt: Date,
+  scoredAt: Date,
+  tag = String(scoredAt.getTime()),
+): Promise<void> {
+  const application = await pool.query<{ id: string }>(
+    "INSERT INTO applications (user_id, company, role, created_at) VALUES ($1, $2, 'Backend Engineer', $3) RETURNING id",
+    [userId, `Acme ${tag}`, createdAt],
+  );
+  const resume = await pool.query<{ id: string }>(
+    "INSERT INTO resumes (correlation_token_hash, user_id, file_name, content_type, file_size, file_bytes, name) VALUES ($1, $2, 'r.pdf', 'application/pdf', 4, $3, 'Resume') RETURNING id",
+    [`seed-${userId}-${tag}`, userId, Buffer.from("%PDF")],
+  );
+  await pool.query(
+    `INSERT INTO application_resume_scores
+       (application_id, resume_id, match_score, rationale, level_fit, level_fit_note, strengths, gaps, scored_at)
+     VALUES ($1, $2, 80, 'fine', 'well_matched', 'fine', '[]'::jsonb, '[]'::jsonb, $3)`,
+    [application.rows[0].id, resume.rows[0].id, scoredAt],
+  );
+}
 
 function event(overrides: Partial<AiUsageEvent> = {}): AiUsageEvent {
   return {
@@ -254,7 +295,135 @@ describe("the question this ticket exists to answer", () => {
 
     const report = formatSpendReport(window, groups);
     expect(report).toContain("18.0s of scoring after it finished fetching");
-    expect(report).toContain("LAST SCORE WRITE");
+    expect(report).toContain("last score write");
+  });
+
+  it("does NOT stretch a run's window to a score written days later (ticket 50c8135's re-score)", async () => {
+    // THE OVERCOUNT the re-review found: max(scored_at) is unbounded on the
+    // late side and saveJobScore upserts scored_at = now(), so one score
+    // written three days later -- which 50c8135's "check a new resume,
+    // re-score existing applications" feature makes normal use -- dragged
+    // run A's window across every run in between. Reproduced at 16 calls
+    // instead of 2, an 8x overcount whose only tell was the label's tail
+    // seconds.
+    const user = await createUser("restretch@example.com");
+    const startedAt = new Date("2026-12-10T17:00:00Z");
+    const completedAt = new Date("2026-12-10T17:00:48Z");
+    const runId = await seedRun(user.id, startedAt, completedAt);
+    // This run's own scoring: inside the tail.
+    await seedScoredApplication(
+      user.id,
+      new Date("2026-12-10T17:00:20Z"),
+      new Date("2026-12-10T17:01:06Z"),
+      "own",
+    );
+    // THE RE-SCORE, three days later, on an application this run created.
+    await seedScoredApplication(
+      user.id,
+      new Date("2026-12-10T17:00:25Z"),
+      new Date("2026-12-13T09:00:00Z"),
+      "rescore",
+    );
+
+    await recordAiUsageEvent(event({ occurredAt: new Date("2026-12-10T17:00:30Z") }));
+    await recordAiUsageEvent(event({ occurredAt: new Date("2026-12-10T17:01:06Z") }));
+    // Three days of OTHER runs' spend, which must not be swallowed.
+    for (let call = 0; call < 14; call++) {
+      await recordAiUsageEvent(
+        event({ occurredAt: new Date(Date.parse("2026-12-11T10:00:00Z") + call * 60_000) }),
+      );
+    }
+
+    const args = parseAiSpendArgs(["--run", runId]);
+    const window = await resolveWindow(pool, args);
+    // The window stops at this run's own tail, not at the re-score.
+    expect(window.to).toEqual(new Date("2026-12-10T17:01:06Z"));
+    const groups = await readUsageGroups(pool, window, args.feature);
+    expect(groups[0].calls).toBe(2);
+  });
+
+  it("caps a tail longer than the grace period and SAYS it truncated, rather than believing it", async () => {
+    const user = await createUser("capped@example.com");
+    const startedAt = new Date("2026-12-10T17:00:00Z");
+    const completedAt = new Date("2026-12-10T17:00:48Z");
+    const runId = await seedRun(user.id, startedAt, completedAt);
+    const wayLater = new Date(completedAt.getTime() + SCORING_TAIL_GRACE_MS + 60_000);
+    await seedScoredApplication(user.id, new Date("2026-12-10T17:00:20Z"), wayLater);
+
+    await recordAiUsageEvent(event({ occurredAt: new Date("2026-12-10T17:00:30Z") }));
+    // Inside the grace window: counted.
+    await recordAiUsageEvent(event({ occurredAt: new Date(completedAt.getTime() + 5 * 60_000) }));
+    // Past the cap: not counted, and the report says the window was cut.
+    await recordAiUsageEvent(event({ occurredAt: wayLater }));
+
+    const args = parseAiSpendArgs(["--run", runId]);
+    const window = await resolveWindow(pool, args);
+    expect(window.to).toEqual(new Date(completedAt.getTime() + SCORING_TAIL_GRACE_MS));
+    expect(window.truncationNote).toContain("WINDOW TRUNCATED");
+    expect(window.truncationNote).toContain("10-minute scoring-tail cap");
+    // The label must not read as a measured tail when it is really a cap.
+    expect(window.label).toContain("window capped 600.0s after it finished fetching");
+    expect(window.label).not.toContain("of scoring after");
+
+    const groups = await readUsageGroups(pool, window, args.feature);
+    expect(groups[0].calls).toBe(2);
+    const report = formatSpendReport(window, groups);
+    expect(report).toContain("WINDOW TRUNCATED");
+    expect(report).toContain(wayLater.toISOString());
+  });
+
+  it("caps a run's tail at the same user's NEXT run, so back-to-back runs stop swallowing each other", async () => {
+    // Live today, not latent: createSearchScheduler only blocks while a run
+    // is itself in flight, so B can start while A's tail is still
+    // draining. Uncapped, A reported 4 calls instead of 2 and B 4 instead
+    // of 3.
+    const user = await createUser("backtoback@example.com");
+    const aStarted = new Date("2026-12-10T17:00:00Z");
+    const aCompleted = new Date("2026-12-10T17:00:48Z");
+    const bStarted = new Date("2026-12-10T17:01:00Z");
+    const bCompleted = new Date("2026-12-10T17:01:50Z");
+    const runA = await seedRun(user.id, aStarted, aCompleted);
+    const runB = await seedRun(user.id, bStarted, bCompleted);
+    // A's scoring runs past B's start -- the overlap.
+    await seedScoredApplication(
+      user.id,
+      new Date("2026-12-10T17:00:20Z"),
+      new Date("2026-12-10T17:01:30Z"),
+      "a",
+    );
+    await seedScoredApplication(
+      user.id,
+      new Date("2026-12-10T17:01:20Z"),
+      new Date("2026-12-10T17:02:10Z"),
+      "b",
+    );
+
+    await recordAiUsageEvent(event({ occurredAt: new Date("2026-12-10T17:00:30Z") })); // A, fetch
+    await recordAiUsageEvent(event({ occurredAt: new Date("2026-12-10T17:00:55Z") })); // A, tail
+    await recordAiUsageEvent(event({ occurredAt: new Date("2026-12-10T17:01:10Z") })); // B
+    await recordAiUsageEvent(event({ occurredAt: new Date("2026-12-10T17:02:10Z") })); // B, tail
+
+    const windowA = await resolveWindow(pool, parseAiSpendArgs(["--run", runA]));
+    expect(windowA.to).toEqual(bStarted);
+    expect(windowA.truncationNote).toContain("this user's next run started then");
+    expect((await readUsageGroups(pool, windowA, null))[0].calls).toBe(2);
+
+    const windowB = await resolveWindow(pool, parseAiSpendArgs(["--run", runB]));
+    expect(windowB.to).toEqual(new Date("2026-12-10T17:02:10Z"));
+    expect((await readUsageGroups(pool, windowB, null))[0].calls).toBe(2);
+  });
+
+  it("counts a call that happened at exactly started_at", async () => {
+    // Pins the window's START bound the way the tail test pins its end: a
+    // mutation of `occurred_at >= from` to `>` must fail something.
+    const user = await createUser("startbound@example.com");
+    const startedAt = new Date("2026-12-10T17:00:00Z");
+    const runId = await seedRun(user.id, startedAt, new Date("2026-12-10T17:00:48Z"));
+    await recordAiUsageEvent(event({ occurredAt: startedAt }));
+
+    const args = parseAiSpendArgs(["--run", runId]);
+    const window = await resolveWindow(pool, args);
+    expect((await readUsageGroups(pool, window, args.feature))[0].calls).toBe(1);
   });
 
   it("falls back to completed_at for a run that scored nothing", async () => {

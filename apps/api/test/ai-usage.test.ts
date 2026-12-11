@@ -540,18 +540,18 @@ describe("a feature label that cannot be forgotten", () => {
   });
 
   it("only the three one-off spend scripts may record NOWHERE (noopUsageRecorder)", () => {
-    // THE HOLE A COMPILER PROBE FOUND on review (and the reason usage.ts's
-    // header no longer claims the type system closes it): `recorder` being
-    // required forces a new call site to NAME a sink, but
+    // `recorder` being required forces a new call site to NAME a sink, but
     // `createAnthropicClientFromEnv({ recorder: noopUsageRecorder })`
-    // compiles -- and three shipped scripts model exactly that line. An
-    // ApplyBot worker copying verify-scoring.ts would spend real money,
-    // record nothing, and pass every other guard here.
+    // compiles -- and three shipped scripts model exactly that line, so an
+    // ApplyBot worker copying verify-scoring.ts would spend real money and
+    // record nothing. This guard allowlists that NAME to the three scripts
+    // a human runs by hand (they print their own per-call numbers and must
+    // not require a database).
     //
-    // So the no-op sink is allowlisted to the three scripts a human runs by
-    // hand, which print their own per-call numbers and must not require a
-    // database. Anything else -- anything that runs on a server, on a
-    // schedule, or in response to a request -- must pass a real recorder.
+    // WHAT IT DOES NOT CATCH, so nobody mistakes it for a closed door: a
+    // hand-written `{ record() {} }` passes, because this matches a name,
+    // not a behaviour. It catches the copy-paste path, which is the one
+    // that actually happens.
     const allowed = [
       join("scripts", "verify-scoring.ts"),
       join("scripts", "measure-scoring-fanout.ts"),
