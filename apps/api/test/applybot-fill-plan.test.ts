@@ -17,7 +17,7 @@ import {
   buildFillPlan,
   validateSemanticMappings,
 } from "../src/applybot/fields/plan.js";
-import { claimStructuralAll } from "../src/applybot/fields/structural.js";
+import { claimStructural, claimStructuralAll } from "../src/applybot/fields/structural.js";
 import type {
   FieldInventory,
   InventoryControl,
@@ -2743,5 +2743,63 @@ describe("round-two: vocabulary terms that were too broad", () => {
     const plan = planFor([control], { preferences: { requiresSponsorship: true } });
     expect(entry(plan, "sponsor")).toMatchObject({ action: "ask", reason: "label_divergence" });
     expect(filledValues(plan)).toEqual([]);
+  });
+});
+
+// ==========================================================================
+// Layer 3 on its own.
+//
+// The plan's guards are deliberately layered, so removing any ONE of them
+// leaves the plan's behaviour unchanged -- which is the point of defence in
+// depth and also means no plan-level test can pin an individual layer.
+// These assert `claimStructural` directly, so each line stays load-bearing
+// on its own terms.
+// ==========================================================================
+
+describe("claimStructural: the allowlist itself", () => {
+  it("never claims a file input that names another document", () => {
+    for (const visibleLabel of [
+      "Cover Letter",
+      "Portfolio",
+      "Photo",
+      "Transcript",
+      "Writing sample",
+      // The labels where the refusal is actually load-bearing: a control
+      // naming the resume AND something else. The ones above are refused
+      // by the preceding "does it name the resume at all?" check, so they
+      // do not exercise this line.
+      "Resume and cover letter",
+      "CV / Writing sample",
+      "Upload your resume or portfolio",
+    ]) {
+      const control = ctrl({ controlId: "f", kind: "file", required: true, visibleLabel });
+      expect(claimStructural(control), visibleLabel).toBeNull();
+    }
+  });
+
+  it("claims a file input that names the resume", () => {
+    for (const visibleLabel of ["Resume/CV", "Resume", "Upload your CV", "Curriculum vitae"]) {
+      const control = ctrl({ controlId: "f", kind: "file", required: true, visibleLabel });
+      expect(claimStructural(control), visibleLabel).toMatchObject({
+        preferenceKey: "resumeFile",
+      });
+    }
+  });
+
+  it("honours an adapter claim only when its own reading of the label agrees", () => {
+    // Design §3's layer 3: the vendor rule claims only when a semantic
+    // check on the label agrees with it.
+    const control = ctrl({
+      controlId: "p",
+      kind: "tel",
+      required: true,
+      visibleLabel: "Phone",
+      autocomplete: "tel",
+    });
+    expect(claimStructural(control, { preferenceKey: "phone", polarity: "direct" })).toMatchObject({
+      preferenceKey: "phone",
+    });
+    expect(claimStructural(control, { preferenceKey: "email", polarity: "direct" })).toBeNull();
+    expect(claimStructural(control, { preferenceKey: "phone", polarity: "negated" })).toBeNull();
   });
 });
