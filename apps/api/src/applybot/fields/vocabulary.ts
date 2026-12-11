@@ -36,10 +36,35 @@ export function normalizeForOptionMatch(text: string): string {
   return text.toLowerCase().replace(/[^a-z0-9]+/g, "");
 }
 
-/** True when any phrase appears in the normalized label. */
+/**
+ * True when any phrase appears in the normalized label AS WHOLE WORDS.
+ *
+ * The word boundaries are not cosmetic. A plain substring match reads
+ * "Race / Ethnicity" as a `city` question -- "city" is inside
+ * "ethni-city" -- which is the confident, silent mis-placement §3.1 names
+ * as this layer's primary failure mode, and it was a real bug here caught
+ * by the voluntary-disclosure tests. Boundaries are checked against
+ * alphanumerics only, so a phrase may itself contain spaces, apostrophes,
+ * dots or percent signs.
+ *
+ * A trailing plural "s" is allowed, so one phrase covers "job alert" and
+ * "job alerts". Without it, word boundaries would be STRICTER than the old
+ * substring match on exactly the labels real forms use.
+ */
 export function labelMatches(label: string, phrases: readonly string[]): boolean {
   const normalized = normalizeLabel(label);
-  return phrases.some((phrase) => normalized.includes(phrase));
+  return phrases.some((phrase) => wordBoundaryRegex(phrase).test(normalized));
+}
+
+const boundaryCache = new Map<string, RegExp>();
+
+function wordBoundaryRegex(phrase: string): RegExp {
+  const cached = boundaryCache.get(phrase);
+  if (cached !== undefined) return cached;
+  const escaped = phrase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const built = new RegExp(`(?<![a-z0-9])${escaped}s?(?![a-z0-9])`);
+  boundaryCache.set(phrase, built);
+  return built;
 }
 
 /**
@@ -348,7 +373,10 @@ export function singlePercentageIn(label: string): number | null {
  * bounds, with `max: null` meaning open-ended.
  */
 export function parseYearsBucket(label: string): { min: number; max: number | null } | null {
-  const normalized = normalizeLabel(label);
+  // NOT normalizeLabel: it strips `-` and `+`, which are the whole signal
+  // in "5-10 years" and "10+ years". Lower-case and collapse whitespace
+  // only.
+  const normalized = label.toLowerCase().replace(/\s+/g, " ").trim();
   const range = normalized.match(/(\d{1,2})\s*(?:-|to|–)\s*(\d{1,2})/);
   if (range !== null) {
     return { min: Number.parseInt(range[1], 10), max: Number.parseInt(range[2], 10) };

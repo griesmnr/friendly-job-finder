@@ -631,9 +631,9 @@ function resolveByKey(
     case "phone":
       return textFill(key, prefs.phone, control, "stored");
     case "city":
-      return locationFill(key, prefs.city, control);
+      return freeTextOnlyFill(key, prefs.city, control);
     case "currentLocation":
-      return locationFill(key, prefs.currentLocation, control);
+      return freeTextOnlyFill(key, prefs.currentLocation, control);
     case "linkedinUrl":
       return textFill(key, prefs.linkedinUrl, control, "stored");
     case "githubUrl":
@@ -690,10 +690,7 @@ function resolveByKey(
     case "aiToolsUsed":
       return aiToolsFill(prefs.aiToolsUsed, control);
     case "howDidYouHearAboutUs":
-      // §4.1: Auto for a free-text input, Ask for an enum -- our stored
-      // value is free text and may not be one of the options, and picking
-      // the closest one is guessing.
-      return locationLikeTextFill(key, prefs.howDidYouHearAboutUs, control);
+      return freeTextOnlyFill(key, prefs.howDidYouHearAboutUs, control);
 
     case "resumeFile":
       return resumeFill(control, input);
@@ -751,27 +748,21 @@ function fullNameFill(prefs: ApplicationPreferences, control: InventoryControl):
 }
 
 /**
- * §4.1's `city` / `currentLocation` row: Auto for a free-text input, Ask
- * for a typeahead/enum that requires picking one of a fixed list that may
- * not contain the user's answer. Greenhouse renders both as async
- * comboboxes whose options are not in the inventory at all (§2.1).
+ * The rule §4.1 gives three times -- for `city`, `currentLocation` and
+ * `howDidYouHearAboutUs`: Auto for a free-text input, Ask for a
+ * typeahead/enum that requires picking one of a fixed list that may not
+ * contain the user's answer. Greenhouse renders all three as async
+ * comboboxes whose options are not even in the inventory (§2.1), and our
+ * stored value is free text that may match none of them; picking the
+ * closest one is guessing.
  */
-function locationFill(
+function freeTextOnlyFill(
   key: ApplyBotPreferenceKey,
   stored: string | null,
   control: InventoryControl,
 ): Outcome {
   if (isFreeTextControl(control)) return textFill(key, stored, control, "stored");
   return unanswered("enum_may_not_match", "no_matching_option", key);
-}
-
-/** Same rule, for the other free-text-only field (`howDidYouHearAboutUs`). */
-function locationLikeTextFill(
-  key: ApplyBotPreferenceKey,
-  stored: string | null,
-  control: InventoryControl,
-): Outcome {
-  return locationFill(key, stored, control);
 }
 
 // ---- Booleans ------------------------------------------------------------

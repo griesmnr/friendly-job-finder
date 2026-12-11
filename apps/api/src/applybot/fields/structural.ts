@@ -290,7 +290,7 @@ export const STRUCTURAL_RULES: readonly StructuralRule[] = [
     ],
   },
   { key: "race", direct: ["race", "ethnicity", "ethnic"] },
-  { key: "gender", direct: ["gender", "sex "] },
+  { key: "gender", direct: ["gender", "sex"] },
   { key: "veteranStatus", direct: ["veteran", "military service"] },
   { key: "disabilityStatus", direct: ["disability", "disabled"] },
   { key: "pronouns", direct: ["pronoun"] },

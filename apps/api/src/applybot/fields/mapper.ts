@@ -5,12 +5,7 @@ import {
   type ApplyBotPreferenceKey,
 } from "@friendly-job-finder/shared";
 import type { AnthropicMessagesClient } from "../../integrations/anthropic/client.js";
-import {
-  APPLYBOT_FIELD_MAPPING_FEATURE,
-  type AiUsageRecorder,
-  noopUsageRecorder,
-} from "../../integrations/anthropic/usage.js";
-import type { FieldInventory, InventoryControl } from "./types.js";
+import type { FieldInventory } from "./types.js";
 
 /**
  * LAYER 4: semantic mapping (design docs/applybot-form-filling.md §3). One
@@ -48,6 +43,17 @@ import type { FieldInventory, InventoryControl } from "./types.js";
  * tests pass a hand-written fake and assert on the exact request; a caller
  * that injects nothing gets the disabled no-op, never a live call. Same
  * shape as `ResumeAnalyzer` and `ScoreJobFn`.
+ *
+ * USAGE RECORDING is not done here, and deliberately so. Ticket 838fca8
+ * made a labelled client the only kind that exists: every call through
+ * `AnthropicClientProvider.forFeature("applybot_field_mapping")` writes
+ * its own `ai_usage_events` row, including cache tokens and including
+ * failures, without this module knowing. The label is chosen in
+ * src/integrations/anthropic/wiring.ts -- the one place that decides which
+ * feature label each AI dependency carries -- by
+ * `buildApplyBotAiDependencies`, which is what child #5's worker calls.
+ * There is nothing to remember at this call site and no unlabelled client
+ * to obtain.
  */
 
 export type FieldMappingAction = "fill" | "ask" | "skip";
@@ -388,22 +394,13 @@ export function parseFieldMappingResponse(
   });
 }
 
-export interface ClaudeFieldMapperOptions {
-  /**
-   * Called once per successful call with the reply's own `usage`, under
-   * the feature label `applybot_field_mapping` (design §3.2, epic
-   * cc203ca). Defaults to the no-op recorder.
-   */
-  recordUsage?: AiUsageRecorder;
-}
-
-/** One real `messages.create()` call per `map()`. */
-export function createClaudeFieldMapper(
-  client: AnthropicMessagesClient,
-  options: ClaudeFieldMapperOptions = {},
-): FieldMapper {
-  const recordUsage = options.recordUsage ?? noopUsageRecorder;
-
+/**
+ * One real `messages.create()` call per `map()`.
+ *
+ * `client` must be a labelled one (ticket 838fca8): it is the only kind
+ * that exists, and the call it makes records its own usage row.
+ */
+export function createClaudeFieldMapper(client: AnthropicMessagesClient): FieldMapper {
   return {
     async map({ inventory }): Promise<FieldMapperOutcome> {
       if (inventory.controls.length === 0) {
@@ -445,19 +442,6 @@ export function createClaudeFieldMapper(
         ],
       });
 
-      // Recorded BEFORE parsing, and never allowed to throw: the tokens
-      // were spent whether or not the reply turns out to be usable, and a
-      // bookkeeping failure must not lose a usable answer.
-      try {
-        recordUsage({
-          feature: APPLYBOT_FIELD_MAPPING_FEATURE,
-          model: FIELD_MAPPING_MODEL,
-          usage: response.usage,
-        });
-      } catch {
-        // Accounting is not the answer. Deliberately swallowed.
-      }
-
       return {
         status: "mapped",
         mappings: parseFieldMappingResponse(response),
@@ -468,13 +452,12 @@ export function createClaudeFieldMapper(
 }
 
 /**
- * The seam child #5 calls: resolves the same disabled-vs-real choice
- * src/server.ts already makes for resume analysis. A `null` client (unset
- * ANTHROPIC_API_KEY) is a normal state and turns the feature off.
+ * Resolves the same disabled-vs-real choice
+ * src/integrations/anthropic/wiring.ts already makes for resume analysis.
+ * A `null` client (unset ANTHROPIC_API_KEY) is a normal state and turns
+ * the feature off -- a plan built with a disabled mapper fills nothing,
+ * because the agreement rule has no second reading to check against.
  */
-export function createFieldMapper(
-  client: AnthropicMessagesClient | null,
-  options: ClaudeFieldMapperOptions = {},
-): FieldMapper {
-  return client === null ? disabledFieldMapper : createClaudeFieldMapper(client, options);
+export function createFieldMapper(client: AnthropicMessagesClient | null): FieldMapper {
+  return client === null ? disabledFieldMapper : createClaudeFieldMapper(client);
 }
