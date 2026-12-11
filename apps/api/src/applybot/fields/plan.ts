@@ -353,7 +353,22 @@ function toEntry(control: InventoryControl, outcome: Outcome): ApplyBotPlanEntry
 
   // DESIGN §6.1, the one rule: a required control that is not filled asks.
   // `forceAsk` adds the two rules that ask even when optional.
-  if (control.required || outcome.forceAsk === true) {
+  //
+  // A PRE-TICKED CONTROL ALSO ASKS, which is not in the design and is a
+  // gap I found while testing it. §4.2's "optional -> left blank" assumes
+  // blank is what the control already is. For a box the form shipped
+  // ALREADY TICKED, `skip` does not mean blank -- it means leave the
+  // employer's default standing, and that default is an affirmative
+  // answer ApplyBot did not give. Two live instances: an optional
+  // pre-ticked marketing opt-in (never-answer item 10 promises "off
+  // unless you turned them on") and an optional pre-ticked acknowledgement
+  // (item 2 promises ApplyBot agrees to nothing on your behalf). Both
+  // would otherwise be submitted ticked.
+  //
+  // The narrow alternative -- actively UNtick it -- is right for an opt-in
+  // and wrong for an acknowledgement, and choosing per control means
+  // deciding which never-answer rule wins. Asking is correct for both.
+  if (control.required || outcome.forceAsk === true || control.preChecked === true) {
     const ask: ApplyBotAskEntry = {
       action: "ask",
       controlId: control.controlId,

@@ -1044,6 +1044,34 @@ describe("never-answer item 10: opts you in to nothing", () => {
     });
   });
 
+  it("asks rather than leaving a PRE-TICKED box it cannot answer standing", () => {
+    // Not in the design, and a gap found while testing it: "skip" means
+    // "leave the control as the page rendered it", so skipping a
+    // pre-ticked box submits the employer's default as the user's answer.
+    const optIn = ctrl({
+      controlId: "marketing",
+      kind: "checkbox",
+      // "I agree" is attestation vocabulary, so this opt-in is declined
+      // rather than filled -- and it arrives pre-ticked.
+      visibleLabel: "I agree to receive the newsletter",
+      preChecked: true,
+    });
+    const acknowledgement = ctrl({
+      controlId: "privacy",
+      kind: "checkbox",
+      visibleLabel: "I acknowledge the privacy notice",
+      preChecked: true,
+    });
+    const plan = planFor([optIn, acknowledgement], {
+      preferences: { optInNewsletters: false },
+    });
+
+    // Both OPTIONAL, both asked: the alternative leaves them ticked.
+    expect(entry(plan, "marketing")).toMatchObject({ action: "ask", reason: "never_attestation" });
+    expect(entry(plan, "privacy")).toMatchObject({ action: "ask", reason: "never_attestation" });
+    expect(plan.entries.some((planEntry) => planEntry.action === "skip")).toBe(false);
+  });
+
   it("leaves every opt-in off by default", () => {
     const controls = [
       ctrl({ controlId: "newsletter", kind: "checkbox", visibleLabel: "Newsletter" }),
