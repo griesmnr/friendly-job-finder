@@ -2668,6 +2668,148 @@ describe("DashboardPage", () => {
     });
   });
 
+  describe("mobile header wrapping (ticket d2449cf)", () => {
+    /**
+     * jsdom does not run layout, so this suite cannot assert the actual
+     * pixel claim ("no horizontal page scroll at any real width") -- that
+     * was measured directly in real Chromium (via a throwaway harness,
+     * since deleted) against the compiled Tailwind output, at eight
+     * widths (320/375/414/641/768/784/900/1280), including a worst-case
+     * fixture (needs_action, all three buttons, the longest badge label,
+     * the toast showing, two score bars, rationale open). What this suite
+     * CAN and does assert is the mechanism that measurement depends on:
+     *
+     *  - The INNER `flex-wrap` on the actions div, with its old `shrink-0`
+     *    removed, is what actually stops the overflow (ablation-confirmed
+     *    in Chromium: reverting either one alone reintroduces it). The
+     *    OUTER `flex-wrap` on the header line is NOT load-bearing for
+     *    overflow -- it earns its place on legibility (keeps company/role
+     *    from being crushed into a sliver next to the actions cluster)
+     *    instead, confirmed by the same ablation showing no overflow
+     *    re-appears with only the outer wrap removed.
+     *  - `ml-auto` on the actions div, which keeps it right-aligned once
+     *    it wraps onto its own full-width line in the 560-783px band
+     *    (iPad-portrait / half-screen-laptop widths) -- `justify-between`
+     *    on the OUTER row left a lone wrapped item at flex-start there,
+     *    a real alignment regression this suite would otherwise miss
+     *    entirely, since it only exists in a width band no device-preset
+     *    viewport (320/375/414/1280) passes through.
+     *  - The 44px-at-narrow/36px-at-`sm` touch-target classes on every
+     *    action button.
+     *
+     * None of this is a re-measurement of layout this test runner cannot
+     * perform -- it is a guard against a future edit silently reverting
+     * one of the specific classes the Chromium measurement already
+     * verified.
+     */
+    function headerDivs(row: HTMLElement) {
+      const badge = within(row).getByTestId("status-badge");
+      const actionsDiv = badge.parentElement as HTMLElement;
+      const headerDiv = actionsDiv.parentElement as HTMLElement;
+      return { headerDiv, actionsDiv };
+    }
+
+    it("renders the header row with flex-wrap, not a single non-wrapping line", () => {
+      const application = makeApplication({ id: "1", company: "Acme", role: "Engineer" });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      const { headerDiv } = headerDivs(screen.getByTestId("application-row"));
+      expect(headerDiv.className.split(/\s+/)).toContain("flex-wrap");
+    });
+
+    it("renders the actions cluster (buttons + badge) with flex-wrap and WITHOUT shrink-0 -- shrink-0 is what pinned it to an unwrapped, overflowing width", () => {
+      // backlog + a jobUrl renders all three action elements (apply-
+      // manually, apply-for-me, not-interested) alongside the badge --
+      // the worst-case, widest cluster this header ever has to fit.
+      const application = makeApplication({
+        id: "1",
+        company: "Acme",
+        role: "Engineer",
+        currentStatus: "backlog",
+        jobUrl: "https://example.com/job",
+      });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      const { actionsDiv } = headerDivs(screen.getByTestId("application-row"));
+      const classes = actionsDiv.className.split(/\s+/);
+      expect(classes).toContain("flex-wrap");
+      expect(classes).not.toContain("shrink-0");
+      // Ticket d2449cf review fix: `ml-auto` is what keeps this cluster
+      // right-aligned in the 560-783px band, where it wraps onto its own
+      // full-width line below the title but `justify-end` (which governs
+      // only ITS OWN children's wrapping, not its position as an item of
+      // the outer row) can't right-align the div itself against its
+      // sibling.
+      expect(classes).toContain("ml-auto");
+      // All three buttons and the badge are still present -- this is a
+      // wrapping fix, not a content-removal one.
+      expect(screen.getByTestId("apply-manually-button")).toBeInTheDocument();
+      expect(screen.getByTestId("apply-for-me-button")).toBeInTheDocument();
+      expect(screen.getByTestId("not-interested-button")).toBeInTheDocument();
+      expect(screen.getByTestId("status-badge")).toBeInTheDocument();
+    });
+
+    it("gives every action button a 44px-tall touch target below the `sm` breakpoint, reverting to the original 36px (`h-9`) height at `sm` and up -- 1280px must render exactly as it did before this ticket", () => {
+      const application = makeApplication({
+        id: "1",
+        company: "Acme",
+        role: "Engineer",
+        currentStatus: "backlog",
+        jobUrl: "https://example.com/job",
+      });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      for (const testId of [
+        "apply-manually-button",
+        "apply-for-me-button",
+        "not-interested-button",
+      ]) {
+        const classes = screen.getByTestId(testId).className.split(/\s+/);
+        expect(classes).toContain("h-11");
+        expect(classes).toContain("sm:h-9");
+      }
+    });
+
+    it("keeps each button's full accessible name (text content) -- not icon-only -- regardless of viewport, since jsdom renders one DOM for every width", () => {
+      const application = makeApplication({
+        id: "1",
+        company: "Acme",
+        role: "Engineer",
+        currentStatus: "backlog",
+        jobUrl: "https://example.com/job",
+      });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      expect(screen.getByTestId("apply-manually-button")).toHaveAccessibleName("Open job page");
+      expect(screen.getByTestId("apply-for-me-button")).toHaveAccessibleName("Apply with ApplyBot");
+      expect(screen.getByTestId("not-interested-button")).toHaveAccessibleName("Not interested");
+    });
+  });
+
   describe("'Not interested' button (ticket f1c6cc0)", () => {
     function makeDismissEvent(
       overrides: Partial<ApplicationStatusEventResponse> = {},

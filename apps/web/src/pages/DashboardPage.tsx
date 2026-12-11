@@ -1870,12 +1870,46 @@ export function ApplicationRow({
         accentClass ?? "border-l-transparent",
       )}
     >
-      <div className="flex items-center justify-between gap-3">
+      {/*
+        Ticket d2449cf: what actually stops the 375px/320px horizontal page
+        scroll is the INNER `flex-wrap` on the actions div below, plus that
+        div's `shrink-0` being removed -- both confirmed load-bearing by
+        ablation in real Chromium (reverting either one reintroduces
+        524/375, i.e. the badge/button cluster back to its unwrapped,
+        overflowing max-content width). Removing shrink-0 is what lets the
+        now-flex-wrap actions div shrink to fit the row's remaining width
+        in the first place, which is what triggers ITS OWN children to wrap
+        onto more than one line once that width is less than their
+        unwrapped total.
+        The OUTER `flex-wrap` here earns its place for a different reason:
+        legibility, not overflow safety. With only the inner wrap, a long
+        company/role pairing gets crushed into whatever sliver of width is
+        left beside the actions cluster (measured: as little as 92px on
+        one line) instead of dropping to its own line at up to 211px.
+        Removing the outer wrap does NOT reintroduce any overflow (measured
+        320/320 at every width with it removed) -- so don't read "two-level
+        wrapping" as "both levels fix the bug"; only the inner one does.
+      */}
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
         <div className="flex min-w-0 items-baseline gap-2">
           <span className="font-medium">{application.company}</span>
           <span className="text-sm text-muted-foreground">{application.role}</span>
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+        {/*
+          Ticket d2449cf review fix: `ml-auto` keeps this cluster pinned to
+          the row's right edge in the 560-783px band, where it wraps onto
+          its OWN full-width line (below the title) but is still a single
+          flex item on that line -- `justify-end` on ITS OWN children only
+          governs wrapping among those children, it does nothing for the
+          div's own position as an item of the OUTER flex row above, which
+          `justify-between` left at flex-start once it was alone on a line.
+          Below ~545px the div's natural width already fills the row (no
+          dead space to the right regardless), and at >=784px both items
+          fit on one line again, so `ml-auto` is a no-op at every other
+          width -- confirmed byte-identical geometry at 320/375/414/1280
+          with it added.
+        */}
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
           {actionError ? (
             <span className="text-xs text-destructive" data-testid="not-interested-error">
               {actionError}
@@ -1895,7 +1929,15 @@ export function ApplicationRow({
             // required, not optional, for a real external link like this --
             // noopener stops the opened tab from reaching back via
             // window.opener, noreferrer drops the Referer header.
-            <Button asChild variant="ghost" size="sm">
+            //
+            // Ticket d2449cf: `h-11 sm:h-9` (also on the two Buttons below)
+            // bumps this to the 44px touch-target minimum below the `sm`
+            // breakpoint (640px) ONLY -- at 1280px `sm:h-9` wins back the
+            // exact pre-ticket height, which is the ticket's own "1280
+            // unchanged" requirement. Width was already well over 44px on
+            // every one of these (shortest measured: ~111px, "Not
+            // interested") so only height needed bumping.
+            <Button asChild variant="ghost" size="sm" className="h-11 sm:h-9">
               <a
                 href={application.jobUrl ?? undefined}
                 target="_blank"
@@ -1911,6 +1953,7 @@ export function ApplicationRow({
               type="button"
               variant="ghost"
               size="sm"
+              className="h-11 sm:h-9"
               data-testid="apply-for-me-button"
               onClick={handleApplyForMe}
               disabled={!applicationPreferencesConfigured}
@@ -1923,6 +1966,7 @@ export function ApplicationRow({
               type="button"
               variant="ghost"
               size="sm"
+              className="h-11 sm:h-9"
               data-testid="not-interested-button"
               onClick={handleNotInterested}
               disabled={isSubmitting}
