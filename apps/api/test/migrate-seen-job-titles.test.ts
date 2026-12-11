@@ -94,44 +94,62 @@ describe("seen_job_titles migration (ticket 43b1ee8)", () => {
       // Defaults: seen, not dismissed, first_seen_at filled in by the
       // database rather than the caller.
       const inserted = await pool.query<{ dismissed_at: Date | null; first_seen_at: Date }>(
-        `INSERT INTO ${s}.seen_job_titles (user_id, title) VALUES ($1, 'Project Manager')
+        `INSERT INTO ${s}.seen_job_titles (user_id, title_key, title)
+         VALUES ($1, 'project manager', 'Project Manager')
          RETURNING dismissed_at, first_seen_at`,
         [userId],
       );
       expect(inserted.rows[0].dismissed_at).toBeNull();
       expect(inserted.rows[0].first_seen_at).toBeInstanceOf(Date);
 
-      // One row per (user, title) pair.
+      // THE KEY IS (user_id, title_key), NOT (user_id, title): a second
+      // spelling of the same title is the SAME row, which is the whole
+      // point of keying on jobTitleKey -- see the migration's header.
       await expect(
         pool.query(
-          `INSERT INTO ${s}.seen_job_titles (user_id, title) VALUES ($1, 'Project Manager')`,
+          `INSERT INTO ${s}.seen_job_titles (user_id, title_key, title)
+           VALUES ($1, 'project manager', 'project manager.')`,
           [userId],
         ),
       ).rejects.toMatchObject({ code: "23505" });
-      // ...and the pair really is per-user: the same title for a DIFFERENT
+      // ...and the key really is per-user: the same key for a DIFFERENT
       // user is a different row, not a conflict.
       await pool.query(
-        `INSERT INTO ${s}.seen_job_titles (user_id, title) VALUES ($1, 'Project Manager')`,
+        `INSERT INTO ${s}.seen_job_titles (user_id, title_key, title)
+         VALUES ($1, 'project manager', 'Project Manager')`,
         [other.rows[0].id],
       );
-      // Exact and case-sensitive, like every other title comparison in
-      // this app (see the migration's header).
+      // A different key, same user: an ordinary second row.
       await pool.query(
-        `INSERT INTO ${s}.seen_job_titles (user_id, title) VALUES ($1, 'project manager')`,
+        `INSERT INTO ${s}.seen_job_titles (user_id, title_key, title)
+         VALUES ($1, 'software engineer', 'Software Engineer')`,
         [userId],
       );
 
-      // user_id is required and must be a real user.
+      // Every column but dismissed_at is required, and user_id must be a
+      // real user.
       await expect(
-        pool.query(`INSERT INTO ${s}.seen_job_titles (user_id, title) VALUES (NULL, 'Nurse')`),
+        pool.query(
+          `INSERT INTO ${s}.seen_job_titles (user_id, title_key, title) VALUES (NULL, 'nurse', 'Nurse')`,
+        ),
       ).rejects.toMatchObject({ code: "23502" });
       await expect(
-        pool.query(`INSERT INTO ${s}.seen_job_titles (user_id, title) VALUES ($1, 'Nurse')`, [
-          randomUUID(),
-        ]),
+        pool.query(
+          `INSERT INTO ${s}.seen_job_titles (user_id, title_key, title) VALUES ($1, 'nurse', 'Nurse')`,
+          [randomUUID()],
+        ),
       ).rejects.toMatchObject({ code: "23503" });
       await expect(
-        pool.query(`INSERT INTO ${s}.seen_job_titles (user_id, title) VALUES ($1, NULL)`, [userId]),
+        pool.query(
+          `INSERT INTO ${s}.seen_job_titles (user_id, title_key, title) VALUES ($1, NULL, 'Nurse')`,
+          [userId],
+        ),
+      ).rejects.toMatchObject({ code: "23502" });
+      await expect(
+        pool.query(
+          `INSERT INTO ${s}.seen_job_titles (user_id, title_key, title) VALUES ($1, 'nurse', NULL)`,
+          [userId],
+        ),
       ).rejects.toMatchObject({ code: "23502" });
 
       // Deleting the user takes their seen titles with them (ON DELETE

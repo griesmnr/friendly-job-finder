@@ -8,6 +8,7 @@ import type {
 import { openSecret, sealSecret } from "../crypto/secrets.js";
 import type { ScoredJobFields } from "../matching/scoring.js";
 import { MAX_SELECTED_RESUMES_FOR_SCORING } from "../resumes/config.js";
+import { jobTitleKey } from "../validation/jobTitleKey.js";
 import { getPool } from "./client.js";
 import type {
   Application,
@@ -1416,44 +1417,76 @@ export interface UpsertSearchPreferencesInput {
  * what she removed would quietly re-offer a title she deleted, which is
  * the exact bug ticket 43b1ee8 exists to close.
  *
- * The two extra statements maintain seen_job_titles' whole invariant
- * (see 1797500000000_create-seen-job-titles.ts for why the table exists):
+ * The two extra statements maintain seen_job_titles' invariant (see
+ * 1797500000000_create-seen-job-titles.ts for why the table exists, and
+ * why it is keyed on jobTitleKey(title) rather than on the title text):
  *
  *  1. Every title in this save is present and NOT dismissed. This is what
  *     makes re-adding a dismissed title by typing it herself work -- she
  *     changed her mind, and this table must never contradict her saved
- *     row. If she removes it again later, step 2 dismisses it again.
+ *     row. If she removes it again later, statement 2 dismisses it again.
  *
  *  2. Every OTHER title this user has seen -- offered to her by GET
  *     /preferences/suggested-titles, or saved by her in an earlier save --
  *     is dismissed.
  *
- * Which is why NEITHER STATEMENT NEEDS THE PREVIOUSLY SAVED ROW. The
- * obvious shape for "what did she remove?" is a diff against the previous
- * title_include, but that is a read-then-write (two snapshots, a race
- * between concurrent saves) AND it is blind on the FIRST save, where
- * there is no previous row and a user deleting suggested chips she does
- * not want is the single likeliest thing to be happening. Both cases are
- * covered by the same two statements above, because every earlier save
- * already left its own titles here as rows, and so did every suggestion
- * the user was served.
+ * THEIR ORDER DOES NOT MATTER, and nothing here should be read as relying
+ * on it: statement 1 acts on exactly the keys being saved and statement 2
+ * on exactly the keys that are not (`title_key <> ALL`), so the two row
+ * sets are DISJOINT. Swapping them changes nothing -- verified as a
+ * mutation in the fable review, which the test suite correctly does not
+ * fail. "Her latest decision wins" comes from those disjoint predicates,
+ * not from the sequence.
  *
- * `title <> ALL($2)` in step 2 is deliberately correct for an EMPTY
- * titleInclude: `x <> ALL('{}')` is true, so a save that clears every
- * chip dismisses everything this user has seen -- "cleared stays
+ * NEITHER STATEMENT NEEDS THE PREVIOUSLY SAVED ROW. The obvious shape for
+ * "what did she remove?" is a diff against the previous title_include,
+ * but it is blind on the FIRST save, where there is no previous row and a
+ * user deleting suggested chips she does not want is the single likeliest
+ * thing to be happening. Both cases are covered by the two statements
+ * above, because every earlier save already left its own titles here as
+ * rows, and so did every suggestion the user was served.
+ *
+ * WHAT MAKES TWO CONCURRENT SAVES SAFE is not that, though -- it is
+ * statement 0, the search_preferences upsert itself. `INSERT ... ON
+ * CONFLICT (user_id)` takes that user's search_preferences row lock before
+ * this transaction touches seen_job_titles at all, so two saves for one
+ * user serialise there and the second one's statements run against the
+ * first one's committed result. That is structural, not luck: the fable
+ * review ran 20 concurrent rounds with 0 invariant violations.
+ *
+ * A CONCURRENT SUGGESTIONS GET IS THE ONE THING THE INVARIANT DOES NOT
+ * SURVIVE, and it is better said than discovered. recordSeenJobTitles
+ * (that route's serve-time write) is its own transaction and takes no lock
+ * this one holds, so across the fable review's 20 rounds of a save racing
+ * a serve:
+ * 17 times its insert landed before statement 2 and those just-served
+ * titles were dismissed by a save made while they were still in flight;
+ * 3 times it landed after and they stayed non-dismissed while the saved
+ * row said something else. Neither outcome can produce a title that is
+ * saved AND dismissed at once, and the second self-corrects on the next
+ * save; the first is the serve-time residual this ticket already
+ * documents, reached through a race instead of through a keystroke.
+ *
+ * `title_key <> ALL($2)` in statement 2 is deliberately correct for an
+ * EMPTY titleInclude: `x <> ALL('{}')` is true, so a save that clears
+ * every chip dismisses everything this user has seen -- "cleared stays
  * cleared" (ticket f1e686b), now recorded per title instead of inferred
- * from the mere existence of a row.
+ * from the mere existence of a row, and strictly LESS suppressive than
+ * what it replaces, which silenced suggestions forever including titles
+ * that arrived later.
  *
- * Titles are DEDUPED before step 1: `ON CONFLICT ... DO UPDATE` raises
- * "cannot affect row a second time" if one statement's input names the
- * same row twice. parseStringList (src/preferences/routes.ts) already
- * dedupes every incoming titleInclude, so this is insurance against a
- * future caller, not a live bug being papered over.
+ * Titles are deduped BY KEY before statement 1, by titlesByKey below:
+ * `ON CONFLICT ... DO UPDATE` raises "cannot affect row a second time" if
+ * one statement's input names the same row twice, and parseStringList
+ * (src/preferences/routes.ts) dedupes titleInclude only EXACTLY -- so a
+ * user who saves both "Software Engineer" and "software engineer" really
+ * can hand this function two titles with one key. Not insurance: a live
+ * 500 without it.
  */
 export async function upsertSearchPreferences(
   input: UpsertSearchPreferencesInput,
 ): Promise<SearchPreferences> {
-  const titles = [...new Set(input.titleInclude)];
+  const { keys, titles } = titlesByKey(input.titleInclude);
   const client = await getPool().connect();
   try {
     await client.query("BEGIN");
@@ -1482,13 +1515,17 @@ export async function upsertSearchPreferences(
 
     // 1. What she kept: seen, and not dismissed. The WHERE on the
     //    conflict path keeps this from rewriting rows that are already
-    //    un-dismissed, which is the common case (nothing changed).
+    //    un-dismissed, which is the common case (nothing changed) -- and
+    //    it is also why an existing row's `title` stays the first
+    //    spelling this user met rather than being churned to her latest
+    //    one. Nothing reads that column to make a decision.
     await client.query(
-      `INSERT INTO seen_job_titles (user_id, title)
-       SELECT $1, title FROM unnest($2::text[]) AS title
-       ON CONFLICT (user_id, title) DO UPDATE SET dismissed_at = NULL
+      `INSERT INTO seen_job_titles (user_id, title_key, title)
+       SELECT $1, pair.title_key, pair.title
+         FROM unnest($2::text[], $3::text[]) AS pair(title_key, title)
+       ON CONFLICT (user_id, title_key) DO UPDATE SET dismissed_at = NULL
        WHERE seen_job_titles.dismissed_at IS NOT NULL`,
-      [input.userId, titles],
+      [input.userId, keys, titles],
     );
     // 2. Everything else she has ever seen: dismissed. Already-dismissed
     //    rows keep their original dismissed_at rather than being bumped
@@ -1499,8 +1536,8 @@ export async function upsertSearchPreferences(
           SET dismissed_at = now()
         WHERE user_id = $1
           AND dismissed_at IS NULL
-          AND title <> ALL($2::text[])`,
-      [input.userId, titles],
+          AND title_key <> ALL($2::text[])`,
+      [input.userId, keys],
     );
 
     await client.query("COMMIT");
@@ -1516,28 +1553,51 @@ export async function upsertSearchPreferences(
 }
 
 /**
- * The titles this user has REMOVED and must never be auto-offered again
- * -- ticket 43b1ee8, the read half of seen_job_titles (see
- * 1797500000000_create-seen-job-titles.ts for the table's full
- * reasoning). A Set because its one caller (GET
- * /preferences/suggested-titles) only ever asks "is this one dismissed?",
- * once per candidate title.
+ * Pairs each title with its jobTitleKey, dropping any title whose key a
+ * previous one already claimed -- so the two parallel arrays the
+ * seen_job_titles statements unnest always name each row at most once (see
+ * upsertSearchPreferences' comment for the 500 that prevents), and the
+ * `title` stored for a key is the FIRST spelling in the input.
+ */
+function titlesByKey(input: string[]): { keys: string[]; titles: string[] } {
+  const keys: string[] = [];
+  const titles: string[] = [];
+  const claimed = new Set<string>();
+  for (const title of input) {
+    const key = jobTitleKey(title);
+    if (claimed.has(key)) continue;
+    claimed.add(key);
+    keys.push(key);
+    titles.push(title);
+  }
+  return { keys, titles };
+}
+
+/**
+ * The KEYS (jobTitleKey, src/validation/jobTitleKey.ts) of the titles this
+ * user has REMOVED and must never be auto-offered again -- ticket 43b1ee8,
+ * the read half of seen_job_titles (see
+ * 1797500000000_create-seen-job-titles.ts for the table's full reasoning).
+ * A Set because its one caller (GET /preferences/suggested-titles) only
+ * ever asks "is this one dismissed?", once per candidate title.
  *
- * Exact, case-sensitive membership, the same posture
- * findResumeTitleSuggestionsForUser's dedupe and parseStringList's dedupe
- * already take: dismissing "Project Manager" does not suppress "project
- * manager".
+ * KEYS, NOT TITLES, and the caller must key its candidates the same way:
+ * that is what makes dismissing "Software Engineer" also suppress
+ * "software engineer", "Software Engineer." and "Café Manager" versus
+ * "Cafe Manager" -- every one of which the fable review resurrected
+ * against an exact-text version of this table, the case-only variant
+ * straight out of the real analysis pipeline.
  *
  * ORDER IS NOT SPECIFIED and no caller may depend on one: this answers a
  * membership question, and the suggestions endpoint's own ordering comes
  * from the union (oldest resume first), not from here.
  */
-export async function findDismissedJobTitles(userId: string): Promise<Set<string>> {
-  const result = await getPool().query<{ title: string }>(
-    "SELECT title FROM seen_job_titles WHERE user_id = $1 AND dismissed_at IS NOT NULL",
+export async function findDismissedJobTitleKeys(userId: string): Promise<Set<string>> {
+  const result = await getPool().query<{ title_key: string }>(
+    "SELECT title_key FROM seen_job_titles WHERE user_id = $1 AND dismissed_at IS NOT NULL",
     [userId],
   );
-  return new Set(result.rows.map((row) => row.title));
+  return new Set(result.rows.map((row) => row.title_key));
 }
 
 /**
@@ -1564,22 +1624,27 @@ export async function findDismissedJobTitles(userId: string): Promise<Set<string
  *    belt-and-braces -- but it is the belt that keeps a future caller of
  *    this function from quietly un-dismissing someone's decision.
  *
- * Deduped for the same "cannot affect row a second time" reason as
- * upsertSearchPreferences above, even though DO NOTHING tolerates
- * duplicates today, so the two call sites cannot drift.
+ * Keyed and deduped by titlesByKey, like upsertSearchPreferences above.
+ * The deduping matters even though DO NOTHING tolerates a repeated pair
+ * (so, unlike the save path, there is no 500 to avoid here): the union
+ * really can serve two spellings of one title -- two resumes, each
+ * dedupeing only within itself -- and they must land on ONE row, so that
+ * removing what she saw suppresses both spellings and the `title` kept
+ * for display is the first one she was shown.
  *
  * An EMPTY list writes nothing and makes no round trip -- the normal case
  * for a user with no resume, who hits this endpoint on every visit to the
  * preferences page.
  */
-export async function recordSeenJobTitles(userId: string, titles: string[]): Promise<void> {
-  const unique = [...new Set(titles)];
-  if (unique.length === 0) return;
+export async function recordSeenJobTitles(userId: string, input: string[]): Promise<void> {
+  const { keys, titles } = titlesByKey(input);
+  if (keys.length === 0) return;
   await getPool().query(
-    `INSERT INTO seen_job_titles (user_id, title)
-     SELECT $1, title FROM unnest($2::text[]) AS title
-     ON CONFLICT (user_id, title) DO NOTHING`,
-    [userId, unique],
+    `INSERT INTO seen_job_titles (user_id, title_key, title)
+     SELECT $1, pair.title_key, pair.title
+       FROM unnest($2::text[], $3::text[]) AS pair(title_key, title)
+     ON CONFLICT (user_id, title_key) DO NOTHING`,
+    [userId, keys, titles],
   );
 }
 

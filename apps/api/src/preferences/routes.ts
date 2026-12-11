@@ -8,7 +8,7 @@ import {
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { requireSession } from "../auth/session.js";
 import {
-  findDismissedJobTitles,
+  findDismissedJobTitleKeys,
   findResumeTitleSuggestionsForUser,
   findSearchPreferences,
   recordSeenJobTitles,
@@ -17,6 +17,7 @@ import {
 import { MAX_SUGGESTED_TITLES, type ResumeAnalysisScheduler } from "../resumes/analysis.js";
 import { nearbyCityExpansionWarnings } from "../search/nearbyCities.js";
 import { CONTROL_CHARACTER_PATTERN, MAX_ENTRY_LENGTH } from "../validation/constants.js";
+import { jobTitleKey } from "../validation/jobTitleKey.js";
 
 // GET/PUT /preferences: the "search helper" half of onboarding step 3
 // (ticket 6fd665c). Pure preference capture -- no search execution, no
@@ -539,9 +540,20 @@ export function registerPreferencesRoutes(
    * the guarantee has to live in stored state instead. Two changes here:
    *
    *  - DISMISSED TITLES ARE SUBTRACTED from the union
-   *    (findDismissedJobTitles). A title this user has ever removed is
+   *    (findDismissedJobTitleKeys). A title this user has ever removed is
    *    never offered again, whether it arrived as a suggestion or she
    *    typed it herself -- one rule, no provenance tracking (df070c1).
+   *
+   *    THE SUBTRACTION MATCHES BY NORMALISED KEY (jobTitleKey), not by
+   *    exact text, and that is the one thing here that is not symmetric
+   *    with the union above it: fcd575c's union still dedupes EXACTLY, so
+   *    it can still hold both "Software Engineer" and "software engineer"
+   *    (two resumes, each dedupeing only within itself). Subtracting by
+   *    key is what stops a title she deliberately deleted from coming
+   *    back wearing a different spelling -- case, a trailing period, a
+   *    curly apostrophe, an accent, NFD, a doubled space; the fable review
+   *    resurrected every one of those against an exact-text match. See
+   *    src/validation/jobTitleKey.ts.
    *
    *  - WHAT THIS ROUTE SERVES IS RECORDED as seen (recordSeenJobTitles),
    *    which is what later lets PUT /preferences tell "she removed this"
@@ -582,13 +594,13 @@ export function registerPreferencesRoutes(
   app.get("/preferences/suggested-titles", { preHandler: requireSession }, async (request) => {
     const user = request.authUser as NonNullable<typeof request.authUser>;
 
-    const [{ suggestedTitles, unanalyzedResumeIds }, dismissedTitles] = await Promise.all([
+    const [{ suggestedTitles, unanalyzedResumeIds }, dismissedKeys] = await Promise.all([
       findResumeTitleSuggestionsForUser(user.id),
-      findDismissedJobTitles(user.id),
+      findDismissedJobTitleKeys(user.id),
     ]);
-    // Subtract, THEN cap -- see the "ORDER MATTERS" note above.
+    // Subtract by KEY, THEN cap -- see the two notes above.
     const offeredTitles = suggestedTitles
-      .filter((title) => !dismissedTitles.has(title))
+      .filter((title) => !dismissedKeys.has(jobTitleKey(title)))
       .slice(0, MAX_UNION_SUGGESTED_TITLES);
 
     await recordSeenJobTitles(user.id, offeredTitles.filter(isRecordableTitle));

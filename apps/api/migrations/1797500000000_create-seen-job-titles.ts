@@ -63,7 +63,7 @@ export const shorthands: ColumnDefinitions | undefined = undefined;
  * Both halves therefore depend on the same question -- what was actually
  * PRESENTED? -- and on recording the answer at the moment it happens
  * rather than reconstructing it later from state that keeps changing.
- * See findDismissedJobTitles/recordSeenJobTitles/upsertSearchPreferences
+ * See findDismissedJobTitleKeys/recordSeenJobTitles/upsertSearchPreferences
  * in src/db/queries.ts for the three statements that maintain it, and
  * src/preferences/routes.ts for the ordering that makes the 16-title cap
  * apply AFTER the subtraction.
@@ -72,25 +72,46 @@ export const shorthands: ColumnDefinitions | undefined = undefined;
  * SHAPE
  * -----------------------------------------------------------------------
  *
- * PRIMARY KEY (user_id, title). One row per (user, title) pair, updated in
- * place -- not an append-only log of offer/removal events. "Was this title
- * ever removed?" is the only question anything asks, and current state
- * answers it; a history would need a reader that reduces it back to this
- * same boolean. No surrogate id, same as search_preferences /
+ * PRIMARY KEY (user_id, title_key). One row per (user, title) pair, updated
+ * in place -- not an append-only log of offer/removal events. "Was this
+ * title ever removed?" is the only question anything asks, and current
+ * state answers it; a history would need a reader that reduces it back to
+ * this same boolean. No surrogate id, same as search_preferences /
  * application_preferences / application_resume_scores, which are likewise
  * addressed only by their key.
  *
- * `title` is a plain text column, exact and CASE-SENSITIVE, matching how
- * every other title comparison in this app already works (parseStringList's
- * dedupe in src/preferences/routes.ts, and the union's dedupe in
- * findResumeTitleSuggestionsForUser). So dismissing "Project Manager"
- * does not suppress "project manager" -- deliberately not a fuzzy
- * matcher, the same posture those two take.
+ * KEYED ON A NORMALISED FORM, NOT ON THE TITLE TEXT, and that is this
+ * table's second load-bearing decision. The first version of this ticket
+ * keyed on the exact text; the fable review dismissed one spelling, had a
+ * second resume suggest another, and watched every variant come back --
+ * case ("Software Engineer" vs "software engineer", which the real
+ * analysis pipeline produces across two resumes, since
+ * mergeTitleSuggestions only dedupes case-insensitively WITHIN one
+ * resume), a trailing period, a curly versus straight apostrophe, an
+ * accent, NFC versus NFD, a doubled space. `title_key` is
+ * jobTitleKey(title) (src/validation/jobTitleKey.ts, where the full fold
+ * and its one deliberate narrowing are documented), computed in the
+ * application rather than by a generated column or expression index
+ * because the fold needs Unicode normalisation and accent stripping that
+ * Postgres cannot do without the `unaccent` extension.
+ *
+ * `title` is kept ALONGSIDE the key and is DISPLAY/DEBUG ONLY -- nothing
+ * reads it to make a decision. It is the FIRST spelling this user met
+ * (every insert here is ON CONFLICT ... DO NOTHING or DO UPDATE of
+ * dismissed_at alone, so an existing row's title is never rewritten),
+ * which is what makes a row legible to a human: "software engineer" as a
+ * key is not something anyone was ever shown.
+ *
+ * NOT unique on (user_id, title): two spellings of one title are ONE row,
+ * which is the whole point. And the key is per-user, so two users may each
+ * have their own row for the same title.
  *
  * `dismissed_at` NULL means "seen and not removed" (she has it, or has not
  * decided yet); non-NULL means REMOVED and never to be auto-offered
- * again. The invariant upsertSearchPreferences maintains is exactly:
- * after any save, dismissed_at IS NULL for every title in the saved
+ * again. The invariant upsertSearchPreferences maintains -- absent a
+ * concurrent suggestions GET, see that function's comment for what a race
+ * with one does and does not do -- is exactly: after any save,
+ * dismissed_at IS NULL for the key of every title in the saved
  * titleInclude and IS NOT NULL for every other row of this user's. So
  * re-adding a dismissed title by typing it herself un-dismisses it (she
  * changed her mind, and this table never contradicts her saved row), and
@@ -105,9 +126,9 @@ export const shorthands: ColumnDefinitions | undefined = undefined;
  * NOTHING), so the timestamp really is the first time, and there is no
  * second updated_at column that would only ever restate dismissed_at.
  *
- * NO CHECK CONSTRAINTS ON `title`, and that is a decision, not an
- * omission. Rows here are written while SERVING a GET, from values that
- * came out of resumes.suggested_titles -- so a CHECK is a 500 on the
+ * NO CHECK CONSTRAINTS ON `title` OR `title_key`, and that is a decision,
+ * not an omission. Rows here are written while SERVING a GET, from values
+ * that came out of resumes.suggested_titles -- so a CHECK is a 500 on the
  * suggestions endpoint waiting for the first malformed stored value (a
  * row written outside saveResumeAnalysis, the case
  * findResumeTitleSuggestionsForUser already documents handling). The
@@ -117,18 +138,12 @@ export const shorthands: ColumnDefinitions | undefined = undefined;
  * character title out of this table's btree index, where it would exceed
  * the maximum index-entry size and fail the INSERT.
  *
- * ON DELETE CASCADE from users, like every other per-user table here.
- * scripts/reset-user.ts's EXPECTED_CASCADE_FOREIGN_KEYS, counts and row
- * locks are updated in the same ticket -- that script refuses to run at
- * all when a foreign key into user data is not one it was written for,
- * which is precisely the check that catches a table like this being added
- * without telling it.
- *
  * NO EXTRA INDEX. Every read is "this user's rows" (`WHERE user_id = $1`,
  * optionally `AND dismissed_at IS NOT NULL`), and user_id LEADS the
  * primary key, so the PK's own index serves them -- including the foreign
  * key's cascade, which Postgres does not index automatically but which is
- * also keyed by user_id here.
+ * also keyed by user_id here. Nothing looks a row up by `title`, so that
+ * column needs no index of its own.
  *
  * NO BACKFILL, and nothing to backfill: "which titles did this user
  * dismiss?" has no honest answer anywhere in the existing schema -- that
@@ -156,7 +171,12 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
         references: "users",
         onDelete: "CASCADE",
       },
-      /** Exact, case-sensitive -- see the header. */
+      /**
+       * jobTitleKey(title) -- what every statement matches on. See
+       * src/validation/jobTitleKey.ts and this file's header.
+       */
+      title_key: { type: "text", notNull: true },
+      /** Display/debug only: the first spelling this user met. */
       title: { type: "text", notNull: true },
       /** Human inspection only; nothing reads it. See the header. */
       first_seen_at: { type: "timestamptz", notNull: true, default: pgm.func("now()") },
@@ -165,9 +185,10 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
     },
     {
       constraints: {
-        // The pair IS the key, and user_id leads it so the PK's index
-        // serves every read and the FK cascade -- see the header.
-        primaryKey: ["user_id", "title"],
+        // The (user, normalised title) pair IS the key, and user_id leads
+        // it so the PK's index serves every read and the FK cascade -- see
+        // the header.
+        primaryKey: ["user_id", "title_key"],
       },
     },
   );

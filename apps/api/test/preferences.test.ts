@@ -2239,3 +2239,153 @@ describe("dismissed titles (ticket 43b1ee8)", () => {
     expect(await offeredTitles(app, token)).toEqual([huge]);
   });
 });
+
+// --------------------------------------------------------------------------
+// ONE DISMISSAL, EVERY SPELLING -- the fable review's one must-fix on
+// ticket 43b1ee8.
+//
+// The first version of this feature keyed seen_job_titles on the exact
+// title text. The reviewer dismissed one form, had a SECOND RESUME suggest
+// another, and every variant below came back -- with the dismissed row
+// still sitting there beside a fresh, non-dismissed row for the new
+// spelling. seen_job_titles is now keyed on jobTitleKey(title)
+// (src/validation/jobTitleKey.ts) and the subtraction in GET
+// /preferences/suggested-titles matches by that key.
+//
+// The first row is the one that matters most, and it is NOT hypothetical:
+// mergeTitleSuggestions (src/resumes/analysis.ts) dedupes
+// case-insensitively only WITHIN one resume, so one resume storing
+// "Software Engineer" and another storing "software engineer" is an
+// ordinary outcome of the real pipeline, and fcd575c's union -- exact and
+// case-sensitive by design, untouched by this ticket -- keeps both.
+//
+// The DISMISSED form in each pair is deliberately the clean one: a title
+// the suggestions endpoint would serve AND record (see isRecordableTitle).
+// The LATER form is the odd spelling, because that is the direction the
+// bug ran -- a resume analyzed later re-offering what she already deleted.
+// --------------------------------------------------------------------------
+
+const SPELLING_VARIANTS: Array<[name: string, dismissed: string, later: string]> = [
+  ["case", "Software Engineer", "software engineer"],
+  ["trailing period", "Software Engineer", "Software Engineer."],
+  ["curly apostrophe", "Developer's Advocate", "Developer’s Advocate"],
+  ["accent", "Cafe Manager", "Café Manager"],
+  ["NFD encoding of the same visible string", "Caf\u00e9 Manager", "Cafe\u0301 Manager"],
+  ["internal double space", "Software Engineer", "Software  Engineer"],
+  ["internal no-break space", "Software Engineer", "Software\u00a0Engineer"],
+  ["leading and trailing whitespace", "Software Engineer", "  Software Engineer  "],
+];
+
+describe("a dismissed title stays dismissed however it is spelled (ticket 43b1ee8)", () => {
+  it.each(SPELLING_VARIANTS)(
+    "a LATER resume suggesting the %s variant does not resurrect it",
+    async (_name, dismissed, later) => {
+      const app = buildApp({ logger: false });
+      // beforeEach truncates, so one email per case is enough.
+      const user = await createUser("variant-suggested@example.com");
+      const token = await signInAs(user.id);
+      await linkedResume(user.id, {
+        createdAt: "2026-01-01T00:00:00Z",
+        suggestedTitles: [dismissed],
+      });
+
+      // Shown it, she deletes it.
+      expect(await offeredTitles(app, token)).toEqual([dismissed]);
+      await putTitles(app, token, []);
+      expect(await offeredTitles(app, token)).toEqual([]);
+
+      // A second resume's analysis suggests the same job, spelled
+      // differently. Exact-text matching offered it again; keying on
+      // jobTitleKey does not.
+      await linkedResume(user.id, {
+        createdAt: "2026-02-01T00:00:00Z",
+        suggestedTitles: [later, "Genuinely New"],
+      });
+
+      expect(await offeredTitles(app, token)).toEqual(["Genuinely New"]);
+    },
+  );
+
+  it.each(SPELLING_VARIANTS)(
+    "the %s variant is suppressed even when the dismissed form was TYPED, never suggested",
+    async (_name, dismissed, later) => {
+      const app = buildApp({ logger: false });
+      const user = await createUser("variant-typed@example.com");
+      const token = await signInAs(user.id);
+
+      // No resume, no suggestion: she types it, then removes it. One rule,
+      // no provenance -- the key is recorded either way.
+      await putTitles(app, token, [dismissed]);
+      await putTitles(app, token, []);
+
+      await linkedResume(user.id, {
+        createdAt: "2026-02-01T00:00:00Z",
+        suggestedTitles: [later, "Genuinely New"],
+      });
+
+      expect(await offeredTitles(app, token)).toEqual(["Genuinely New"]);
+    },
+  );
+
+  it("keeps ONE row for two spellings of one title, with the first spelling she saw kept for display", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("one-row-two-spellings@example.com");
+    const token = await signInAs(user.id);
+    // Two resumes, two spellings -- exactly what the real pipeline
+    // produces, since each resume only dedupes within itself.
+    await linkedResume(user.id, {
+      createdAt: "2026-01-01T00:00:00Z",
+      suggestedTitles: ["Software Engineer"],
+    });
+    await linkedResume(user.id, {
+      createdAt: "2026-02-01T00:00:00Z",
+      suggestedTitles: ["software engineer"],
+    });
+
+    // fcd575c's union still offers both, unchanged by this ticket.
+    expect(await offeredTitles(app, token)).toEqual(["Software Engineer", "software engineer"]);
+
+    const rows = await pool.query<{ title_key: string; title: string }>(
+      "SELECT title_key, title FROM seen_job_titles WHERE user_id = $1",
+      [user.id],
+    );
+    expect(rows.rows).toEqual([{ title_key: "software engineer", title: "Software Engineer" }]);
+
+    // And one deletion covers both, rather than leaving a dismissed row
+    // next to a live one for the other spelling -- the exact state the
+    // review found.
+    await putTitles(app, token, []);
+    expect(await offeredTitles(app, token)).toEqual([]);
+  });
+
+  it("does not fail when ONE save contains two spellings of the same title", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("two-spellings-one-save@example.com");
+    const token = await signInAs(user.id);
+
+    // parseStringList dedupes titleInclude EXACTLY, so both of these
+    // really do reach the write path, with one key between them. Without
+    // deduping by key, statement 1's ON CONFLICT ... DO UPDATE names the
+    // same row twice and Postgres raises "cannot affect row a second
+    // time" -- a 500 on an ordinary save.
+    await putTitles(app, token, ["Software Engineer", "software engineer"]);
+    expect(await savedTitles(app, token)).toEqual(["Software Engineer", "software engineer"]);
+
+    const rows = await pool.query<{ title: string; dismissed: boolean }>(
+      `SELECT title, dismissed_at IS NOT NULL AS dismissed
+         FROM seen_job_titles WHERE user_id = $1`,
+      [user.id],
+    );
+    expect(rows.rows).toEqual([{ title: "Software Engineer", dismissed: false }]);
+
+    // Removing ONE of the two spellings leaves the other saved, so the
+    // shared key is still hers and nothing is dismissed.
+    await putTitles(app, token, ["software engineer"]);
+    expect(await offeredTitles(app, token)).toEqual([]);
+    const after = await pool.query<{ dismissed: boolean }>(
+      "SELECT dismissed_at IS NOT NULL AS dismissed FROM seen_job_titles WHERE user_id = $1",
+      [user.id],
+    );
+    expect(after.rows).toEqual([{ dismissed: false }]);
+  });
+});
