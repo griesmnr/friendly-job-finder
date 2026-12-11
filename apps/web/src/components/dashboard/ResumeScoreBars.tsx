@@ -40,6 +40,16 @@ const BAR_GRID_COLUMNS = "grid-cols-[8.6ch_1fr_3.25rem]";
  * `resumeScores` -- a brand-new account before its first resume is
  * auto-selected, or a user who has unchecked everything) -- there is
  * nothing to compare yet, so no track is drawn at all.
+ *
+ * Ticket 01c4324 removed this component's own "How well did your
+ * resume(s) score against this job?" label. It used to render here,
+ * unconditionally, on every card -- a column header that got copied into
+ * every row, costing +19px per card (+950px/+21.2% over a 50-card list)
+ * for zero per-card information. Nicole's call: one header, above the
+ * whole list, not one per card (see DashboardPage, which now owns that
+ * text and its own render condition). This component no longer renders
+ * or knows about that sentence at all -- there is exactly one copy of it
+ * in the codebase, in DashboardPage.tsx.
  */
 export function ResumeScoreBars({
   resumeScores,
@@ -81,32 +91,6 @@ export function ResumeScoreBars({
 
   return (
     <div data-testid="resume-score-bars" className="mt-1.5 flex min-w-0 flex-col gap-1">
-      {/*
-        Ticket 36edbc2: the "resume(s)" device is Nicole's own idea, kept
-        verbatim -- it does double duty, explaining a single checked
-        resume AND advertising that more than one can be scored against
-        the same job (epic 2876bb5). Deliberately quieter than either the
-        resume name (11px) or the score (11.5px) text in the rows below:
-        this labels the section, it doesn't compete with the data in it.
-        Rendered unconditionally -- on every card, regardless of how many
-        resumes are checked -- per the PM's explicit ruling over the
-        implementation's own first-cut "only while exactly one checked"
-        (progressive disclosure): the "(s)" construction exists
-        specifically to read correctly in both the singular and plural
-        case in one string, so hiding it in the plural case would make
-        that device dead weight; and a card whose shape changes the
-        moment a second resume gets checked removes the label from
-        exactly the user who is still learning what the bars mean. The
-        vertical-noise-at-50-cards cost this adds is real and was flagged
-        to Nicole for her to judge against the rendered result, not
-        decided for her here.
-      */}
-      <p
-        data-testid="resume-score-label"
-        className="text-center text-[10px] uppercase tracking-wide text-muted-foreground"
-      >
-        How well did your resume(s) score against this job?
-      </p>
       {/*
         ONE shared grid for every row -- see BAR_GRID_COLUMNS' own comment
         for why this, not a grid-per-row, is what makes track widths

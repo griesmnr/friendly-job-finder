@@ -85,8 +85,14 @@ export interface SearchSchedulerDeps {
    * nothing configured yet" contract searchSources={} and resumeAnalyzer's
    * disabledResumeAnalyzer default already use. src/server.ts is the one
    * place that passes the real, ANTHROPIC_API_KEY-backed client -- the
-   * SAME client instance createClaudeResumeAnalyzer is built from there,
-   * mirroring that file's disabledResumeAnalyzer-vs-
+   * same UNDERLYING client createClaudeResumeAnalyzer is built from there,
+   * wrapped with the `match_scoring` feature label so every call through it
+   * records its own token usage (ticket 838fca8;
+   * src/integrations/anthropic/wiring.ts). Nothing in this file changed for
+   * that -- what arrives here is still structurally a plain
+   * AnthropicMessagesClient, because the recording is a decorator around
+   * it, not a new type. It otherwise
+   * mirrors that file's disabledResumeAnalyzer-vs-
    * createClaudeResumeAnalyzer decision pattern exactly, just one level
    * further out (a client, not an already-built analyzer/scorer),
    * because a scorer additionally needs THIS user's resume bytes -- one

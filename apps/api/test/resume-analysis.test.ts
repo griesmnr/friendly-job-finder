@@ -4,6 +4,7 @@ import {
   type AnthropicMessagesClient,
   createAnthropicClientFromEnv,
 } from "../src/integrations/anthropic/client.js";
+import { noopUsageRecorder } from "../src/integrations/anthropic/usage.js";
 import {
   MAX_FEDERAL_TITLES,
   MAX_SUGGESTED_TITLES,
@@ -528,17 +529,27 @@ describe("sanitizeTitles", () => {
 });
 
 describe("createAnthropicClientFromEnv", () => {
+  // Ticket 838fca8 changed the shape: this now returns a PROVIDER of
+  // labelled clients and takes a required recorder (noopUsageRecorder here
+  // -- these tests never make a call, so there is nothing to record).
+  // Attribution itself is covered in test/ai-usage.test.ts.
+  const fromEnv = (env: NodeJS.ProcessEnv) =>
+    createAnthropicClientFromEnv({ recorder: noopUsageRecorder, env });
+
   it("returns null (feature off) when ANTHROPIC_API_KEY is unset or blank", () => {
-    expect(createAnthropicClientFromEnv({})).toBeNull();
-    expect(createAnthropicClientFromEnv({ ANTHROPIC_API_KEY: "   " })).toBeNull();
+    expect(fromEnv({})).toBeNull();
+    expect(fromEnv({ ANTHROPIC_API_KEY: "   " })).toBeNull();
   });
 
   it("does not fall back to ANTHROPIC_AUTH_TOKEN -- only an explicit API key turns the feature on", () => {
-    expect(createAnthropicClientFromEnv({ ANTHROPIC_AUTH_TOKEN: "tok" })).toBeNull();
+    expect(fromEnv({ ANTHROPIC_AUTH_TOKEN: "tok" })).toBeNull();
   });
 
-  it("builds a client when a key is set (construction makes no request)", () => {
-    expect(createAnthropicClientFromEnv({ ANTHROPIC_API_KEY: "sk-ant-test" })).not.toBeNull();
+  it("builds a provider when a key is set (construction makes no request)", () => {
+    const provider = fromEnv({ ANTHROPIC_API_KEY: "sk-ant-test" });
+    expect(provider).not.toBeNull();
+    // And what it hands out is a client -- labelled, by construction.
+    expect(typeof provider?.forFeature("resume_analysis").beta.messages.create).toBe("function");
   });
 });
 

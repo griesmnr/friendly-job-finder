@@ -104,7 +104,28 @@ Every ticket gets its own worktree and branch. Agents never work in /workspace d
 
 ## Agent Orchestration
 
-- **Maximum 4–6 agents in flight.** Prefer 4.
+- **Maximum 4–6 agents in flight.** Prefer 4. **Count by weight, not by
+  number:** four concurrent `opus`/`fable` agents exhausted the session rate
+  limit on 2026-12-10 and killed three of them mid-work (one mid-build, one
+  mid-test-write, one just starting a review). Prefer at most **two** heavy
+  agents at once, filling the remaining slots with `haiku`/`sonnet` work.
+  Nothing was lost — the WIP was recoverable — but an hour of three agents'
+  work was in limbo, and a dead agent still has to be briefed back to where
+  it was.
+- **Allocate migration timestamps before dispatch, not in the agent.** Two
+  tickets dispatched in parallel on 2026-12-10 both created
+  `1797500000000_*`, because each correctly picked "later than the newest
+  migration on main" and neither could see the other's branch. The one
+  already in review kept the slot; the other had to rename. When dispatching
+  any ticket that may add a migration, state its reserved timestamp in the
+  prompt, and bump the reservation for each subsequent dispatch.
+- **Never dispatch a foundation and its consumer at the same time.** Same
+  day: the usage-recording decorator (838fca8) and the ApplyBot field-mapping
+  call site that records through it (1a7b0e8) went out together, and both
+  started editing `src/integrations/anthropic/`. The consumer had begun
+  inventing its own version of the seam. Serialize: the foundation lands, the
+  consumer adopts it. A file-overlap check catches this only if you run it
+  against what the tickets will CREATE, not just what they will edit.
 - **Every agent's description names its model**, like `[sonnet] implement config loader` or `[opus] adversarial review auth`. The model parameter must match the description and the ticket's `model:` label.
 - Each agent prompt states the bug ID, worktree path and branch, acceptance criteria, and to commit on that branch only.
 - Agents do not merge, do not create tickets, and report back.

@@ -37,6 +37,7 @@
 //   sessions.user_id            -> users  CASCADE  (..._create-sessions.ts)
 //   google_oauth_tokens.user_id -> users  CASCADE  (..._create-google-oauth-tokens.ts)
 //   search_preferences.user_id  -> users  CASCADE  (..._create-search-preferences.ts)
+//   seen_job_titles.user_id     -> users  CASCADE  (..._create-seen-job-titles.ts)
 //   resumes.user_id             -> users  CASCADE  (..._create-resumes.ts)
 //   search_runs.user_id         -> users  CASCADE  (..._create-search-runs.ts)
 //   application_preferences.user_id -> users CASCADE (..._create-application-preferences.ts)
@@ -147,6 +148,12 @@ export interface UserDataCounts {
   applicationResumeScores: number;
   resumes: number;
   searchPreferences: number;
+  /**
+   * Job titles this user has been offered or has saved, with whether she
+   * removed each one (ticket 43b1ee8) -- written both by GET
+   * /preferences/suggested-titles and by every preferences save.
+   */
+  seenJobTitles: number;
   searchRuns: number;
   applicationPreferences: number;
   voluntaryDisclosures: number;
@@ -178,6 +185,7 @@ export const EXPECTED_CASCADE_FOREIGN_KEYS: readonly string[] = [
   "resumes.user_id -> users",
   "search_preferences.user_id -> users",
   "search_runs.user_id -> users",
+  "seen_job_titles.user_id -> users",
   "sessions.user_id -> users",
   "status_events.application_id -> applications",
   "voluntary_disclosures.user_id -> users",
@@ -190,6 +198,7 @@ const USER_DATA_TABLES = [
   "application_resume_scores",
   "resumes",
   "search_preferences",
+  "seen_job_titles",
   "search_runs",
   "application_preferences",
   "voluntary_disclosures",
@@ -259,9 +268,16 @@ async function lockUserData(client: PoolClient, userId: string): Promise<void> {
   // the user deleting just their voluntary_disclosures row
   // (deleteVoluntaryDisclosures) or re-saving application preferences:
   // neither takes a lock on the users row.
+  // seen_job_titles is locked IMMEDIATELY AFTER search_preferences, and
+  // that ordering is deliberate: upsertSearchPreferences (ticket 43b1ee8)
+  // writes those two tables in ONE transaction, search_preferences first,
+  // so acquiring them in the same order here means that save and this
+  // reset can never each hold what the other is waiting for. Same
+  // lock-order reasoning as application_resume_scores below.
   for (const table of [
     "resumes",
     "search_preferences",
+    "seen_job_titles",
     "search_runs",
     "application_preferences",
     "voluntary_disclosures",
@@ -306,6 +322,7 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
     application_resume_scores: number;
     resumes: number;
     search_preferences: number;
+    seen_job_titles: number;
     search_runs: number;
     application_preferences: number;
     voluntary_disclosures: number;
@@ -323,6 +340,7 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
           WHERE a.user_id = $1)::int AS application_resume_scores,
        (SELECT count(*) FROM resumes WHERE user_id = $1)::int AS resumes,
        (SELECT count(*) FROM search_preferences WHERE user_id = $1)::int AS search_preferences,
+       (SELECT count(*) FROM seen_job_titles WHERE user_id = $1)::int AS seen_job_titles,
        (SELECT count(*) FROM search_runs WHERE user_id = $1)::int AS search_runs,
        (SELECT count(*) FROM application_preferences WHERE user_id = $1)::int AS application_preferences,
        (SELECT count(*) FROM voluntary_disclosures WHERE user_id = $1)::int AS voluntary_disclosures,
@@ -338,6 +356,7 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
     applicationResumeScores: row.application_resume_scores,
     resumes: row.resumes,
     searchPreferences: row.search_preferences,
+    seenJobTitles: row.seen_job_titles,
     searchRuns: row.search_runs,
     applicationPreferences: row.application_preferences,
     voluntaryDisclosures: row.voluntary_disclosures,
@@ -462,6 +481,7 @@ export function formatResult(result: ResetUserResult): string {
     ["application_resume_scores", counts.applicationResumeScores],
     ["resumes", counts.resumes],
     ["search_preferences", counts.searchPreferences],
+    ["seen_job_titles", counts.seenJobTitles],
     ["search_runs", counts.searchRuns],
     ["application_preferences", counts.applicationPreferences],
     ["voluntary_disclosures", counts.voluntaryDisclosures],

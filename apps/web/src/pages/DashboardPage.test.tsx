@@ -2139,10 +2139,17 @@ describe("DashboardPage", () => {
       });
     });
 
-    it("centres the score-bar label and the rationale toggle, reserves the toggle's longer string's width so it holds its horizontal position across both button states, and leaves the rationale prose and bar-grid cells left/right-aligned as before -- ticket 845838f", async () => {
-      // Ticket 845838f: Nicole asked to centre exactly two elements
-      // (`resume-score-label`, `resume-score-rationale-toggle`) and
-      // explicitly NOT the rationale prose or anything in the bar grid.
+    it("centres the rationale toggle, reserves its longer string's width so it holds its horizontal position across both button states, and leaves the rationale prose and bar-grid cells left/right-aligned as before -- ticket 845838f", async () => {
+      // Ticket 845838f centred TWO elements: this toggle, and the
+      // per-card "How well did your resume(s) score against this job?"
+      // label. Ticket 01c4324 removed that label from the card entirely
+      // (it is now a single header above the whole list -- see the
+      // "resume score list header" describe block below, which pins its
+      // OWN class-level alignment: it shipped left-aligned, not centred
+      // -- a separate call made for a single list-level header, not a
+      // per-card repeated one). So this test now covers only what's
+      // still here: the toggle.
+      //
       // jsdom does no layout, so it cannot see the pixel claim that
       // matters most here (the toggle's `getBoundingClientRect().left`
       // staying put across the text swap) -- that was verified by
@@ -2150,9 +2157,9 @@ describe("DashboardPage", () => {
       // Tailwind (`left` was 118 before the click, 118 after opening,
       // and 118 after closing again; width was a constant 107px in all
       // three states). This test only pins the CLASS-LEVEL mechanism
-      // (`text-center` on the label, `min-w-[107px] self-center
-      // text-center` on the toggle, present and unchanged across both of
-      // the toggle's text states) and the exclusions, not the pixels.
+      // (`min-w-[107px] self-center text-center` on the toggle, present
+      // and unchanged across both of its text states) and the
+      // exclusions, not the pixels.
       const body: ListApplicationsResponse = {
         applications: [
           makeApplication({
@@ -2181,9 +2188,7 @@ describe("DashboardPage", () => {
         expect(screen.getAllByTestId("application-row")).toHaveLength(1);
       });
 
-      // IN: the two elements Nicole asked to centre.
-      expect(screen.getByTestId("resume-score-label")).toHaveClass("text-center");
-
+      // IN: the element this test still owns.
       const toggle = screen.getByTestId("resume-score-rationale-toggle");
       expect(toggle).toHaveClass("text-center");
       expect(toggle).toHaveClass("self-center");
@@ -2321,68 +2326,6 @@ describe("DashboardPage", () => {
       });
     });
 
-    it("labels the section when exactly ONE resume is checked -- ticket 36edbc2, so a first-time user can tell what the bar measures without hovering or expanding", async () => {
-      const body: ListApplicationsResponse = {
-        applications: [
-          makeApplication({
-            id: "1",
-            company: "Solo Resume Co",
-            role: "A",
-            resumeScores: [
-              makeResumeScore({ resumeId: "r1", resumeName: "Latest Impact", matchScore: 78 }),
-            ],
-            bestMatchScore: 78,
-          }),
-        ],
-        pagination: { limit: 20, offset: 0, total: 1 },
-      };
-      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
-
-      render(<DashboardPage />);
-
-      await waitFor(() => {
-        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
-      });
-
-      const label = screen.getByTestId("resume-score-label");
-      // The exact string, not a loose substring match -- opus review:
-      // a mutation to "Bananas resume(s) wombat job plz" passed every
-      // `toContain` assertion here, 120/120. The wording is Nicole's own,
-      // dictated verbatim, and is the one thing this ticket shipped that
-      // a loose match left unpinned. `uppercase` is CSS-only, so
-      // `textContent` is the sentence-case source string, not what's
-      // visually rendered.
-      expect(label.textContent).toBe("How well did your resume(s) score against this job?");
-    });
-
-    it("also renders the label on a card with TWO checked resumes -- the PM's explicit ruling over this ticket's first-cut 'only while exactly one checked' guard, kept so the 'resume(s)' wording never goes dead in the plural case and the card's shape never changes out from under a user who is still learning what the bars mean", async () => {
-      const body: ListApplicationsResponse = {
-        applications: [
-          makeApplication({
-            id: "1",
-            company: "Two Resumes Co",
-            role: "A",
-            resumeScores: [
-              makeResumeScore({ resumeId: "r1", resumeName: "Senior Frontend", matchScore: 91 }),
-              makeResumeScore({ resumeId: "r2", resumeName: "Eng Manager", matchScore: 64 }),
-            ],
-            bestMatchScore: 91,
-          }),
-        ],
-        pagination: { limit: 20, offset: 0, total: 1 },
-      };
-      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
-
-      render(<DashboardPage />);
-
-      await waitFor(() => {
-        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
-      });
-
-      const label = screen.getByTestId("resume-score-label");
-      expect(label.textContent).toContain("resume(s)");
-    });
-
     it("renders the bar track and fill thinner than the mockup's original 9px, with a radius scaled to match (ticket 36edbc2) -- never shrinking the name/score text alongside it", async () => {
       const body: ListApplicationsResponse = {
         applications: [
@@ -2453,6 +2396,171 @@ describe("DashboardPage", () => {
         expect(secondTooltip).toBeVisible();
       });
       expect(firstTooltip).not.toBeVisible();
+    });
+  });
+
+  describe("resume score list header (ticket 01c4324)", () => {
+    // Ticket 01c4324, Call 1 of 09b0bf4: the per-card "How well did your
+    // resume(s) score against this job?" label used to render inside
+    // EVERY application card (+19px/card, +950px/+21.2% over a 50-card
+    // list). Nicole's decision ("just one header above the list"): one
+    // copy, above the whole list, not one per card. These tests cover
+    // the three things that ticket's acceptance criteria call out as the
+    // easiest to get wrong: the count (exactly one, not N), the exact
+    // wording (unpinned once already, per the per-card label's own
+    // history below), and the render condition (nothing above an empty
+    // or all-unscored list).
+    it("renders the header exactly once above a multi-card list, with the exact dictated wording -- not once per card", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Solo Resume Co", role: "A", matchScore: 78 }),
+          makeApplication({
+            id: "2",
+            company: "Two Resumes Co",
+            role: "B",
+            resumeScores: [
+              makeResumeScore({ resumeId: "r1", resumeName: "Senior Frontend", matchScore: 91 }),
+              makeResumeScore({ resumeId: "r2", resumeName: "Eng Manager", matchScore: 64 }),
+            ],
+            bestMatchScore: 91,
+          }),
+          makeApplication({ id: "3", company: "Third Co", role: "C", matchScore: 55 }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 3 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(3);
+      });
+
+      // Exactly once -- the whole point of this ticket, and the easiest
+      // thing to get wrong (e.g. accidentally rendering it per-card again).
+      const headers = screen.getAllByTestId("resume-score-list-header");
+      expect(headers).toHaveLength(1);
+
+      // The exact string, not a loose substring match -- opus review on
+      // the per-card predecessor: a mutation to "Bananas resume(s)
+      // wombat job plz" passed every `toContain` assertion there, 120/120.
+      // The wording is Nicole's own, dictated verbatim; `toBe` is
+      // preserved here, moved to the header's new location.
+      expect(headers[0].textContent).toBe("How well did your resume(s) score against this job?");
+
+      // Pin BOTH design calls this ticket exists to decide -- opus
+      // review found that swapping this exact className back to the old
+      // per-card treatment (`text-center text-[10px] uppercase
+      // tracking-wide`) passed every other test in this file, silently
+      // reverting the one thing the ticket shipped. Left-aligned, not
+      // centred; text-sm (14px), not the old text-[10px]; sentence case,
+      // not uppercase.
+      expect(headers[0]).not.toHaveClass("text-center");
+      expect(headers[0]).toHaveClass("text-sm");
+      expect(headers[0]).not.toHaveClass("uppercase");
+
+      // No card renders the label any more -- it has exactly one source
+      // in the codebase now, and it isn't inside any card.
+      expect(screen.queryAllByTestId("resume-score-label")).toHaveLength(0);
+    });
+
+    it("does not render when no visible application has a checked resume, even though applications exist", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Nothing Checked Co", role: "A" }),
+          makeApplication({ id: "2", company: "Also Nothing Co", role: "B" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+
+      expect(screen.queryByTestId("resume-score-list-header")).not.toBeInTheDocument();
+    });
+
+    it("does not render on the empty dashboard (zero applications)", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [],
+        pagination: { limit: 20, offset: 0, total: 0 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("dashboard-empty-state")).toBeInTheDocument();
+      });
+
+      expect(screen.queryByTestId("resume-score-list-header")).not.toBeInTheDocument();
+    });
+
+    it("still renders when only SOME visible applications have a checked resume -- it describes the list, not every row in it", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Nothing Checked Co", role: "A" }),
+          makeApplication({ id: "2", company: "Scored Co", role: "B", matchScore: 60 }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+
+      expect(screen.getAllByTestId("resume-score-list-header")).toHaveLength(1);
+    });
+
+    it("hides the header once a status filter narrows the list down to only unscored applications -- pinning `visibleApplications`, not raw `applications`, as the render condition", async () => {
+      // Opus review: `visibleApplications` -> `applications` in the
+      // render condition survives all other tests in this file. This is
+      // the most considered call in the diff (a 13-line comment on the
+      // condition itself) and the one most worth guarding: a status
+      // filter/search can legitimately narrow the rendered list down to
+      // zero bar-bearing cards even while OTHER, filtered-out
+      // applications still have scores -- the header must track what's
+      // actually on screen, not the full unfiltered dataset.
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Scored On Applied",
+            role: "A",
+            currentStatus: "applied",
+            matchScore: 80,
+          }),
+          makeApplication({
+            id: "2",
+            company: "Unscored On Offer",
+            role: "B",
+            currentStatus: "offer",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+      expect(screen.getAllByTestId("resume-score-list-header")).toHaveLength(1);
+
+      fireEvent.click(screen.getByTestId("status-filter-offer"));
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+      expect(screen.getByText("Unscored On Offer")).toBeInTheDocument();
+      expect(screen.queryByTestId("resume-score-list-header")).not.toBeInTheDocument();
     });
   });
 
@@ -2557,6 +2665,148 @@ describe("DashboardPage", () => {
       // child of the row itself.
       expect(rowOne.children).toHaveLength(2);
       expect(rowTwo.children).toHaveLength(2);
+    });
+  });
+
+  describe("mobile header wrapping (ticket d2449cf)", () => {
+    /**
+     * jsdom does not run layout, so this suite cannot assert the actual
+     * pixel claim ("no horizontal page scroll at any real width") -- that
+     * was measured directly in real Chromium (via a throwaway harness,
+     * since deleted) against the compiled Tailwind output, at eight
+     * widths (320/375/414/641/768/784/900/1280), including a worst-case
+     * fixture (needs_action, all three buttons, the longest badge label,
+     * the toast showing, two score bars, rationale open). What this suite
+     * CAN and does assert is the mechanism that measurement depends on:
+     *
+     *  - The INNER `flex-wrap` on the actions div, with its old `shrink-0`
+     *    removed, is what actually stops the overflow (ablation-confirmed
+     *    in Chromium: reverting either one alone reintroduces it). The
+     *    OUTER `flex-wrap` on the header line is NOT load-bearing for
+     *    overflow -- it earns its place on legibility (keeps company/role
+     *    from being crushed into a sliver next to the actions cluster)
+     *    instead, confirmed by the same ablation showing no overflow
+     *    re-appears with only the outer wrap removed.
+     *  - `ml-auto` on the actions div, which keeps it right-aligned once
+     *    it wraps onto its own full-width line in the 560-783px band
+     *    (iPad-portrait / half-screen-laptop widths) -- `justify-between`
+     *    on the OUTER row left a lone wrapped item at flex-start there,
+     *    a real alignment regression this suite would otherwise miss
+     *    entirely, since it only exists in a width band no device-preset
+     *    viewport (320/375/414/1280) passes through.
+     *  - The 44px-at-narrow/36px-at-`sm` touch-target classes on every
+     *    action button.
+     *
+     * None of this is a re-measurement of layout this test runner cannot
+     * perform -- it is a guard against a future edit silently reverting
+     * one of the specific classes the Chromium measurement already
+     * verified.
+     */
+    function headerDivs(row: HTMLElement) {
+      const badge = within(row).getByTestId("status-badge");
+      const actionsDiv = badge.parentElement as HTMLElement;
+      const headerDiv = actionsDiv.parentElement as HTMLElement;
+      return { headerDiv, actionsDiv };
+    }
+
+    it("renders the header row with flex-wrap, not a single non-wrapping line", () => {
+      const application = makeApplication({ id: "1", company: "Acme", role: "Engineer" });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      const { headerDiv } = headerDivs(screen.getByTestId("application-row"));
+      expect(headerDiv.className.split(/\s+/)).toContain("flex-wrap");
+    });
+
+    it("renders the actions cluster (buttons + badge) with flex-wrap and WITHOUT shrink-0 -- shrink-0 is what pinned it to an unwrapped, overflowing width", () => {
+      // backlog + a jobUrl renders all three action elements (apply-
+      // manually, apply-for-me, not-interested) alongside the badge --
+      // the worst-case, widest cluster this header ever has to fit.
+      const application = makeApplication({
+        id: "1",
+        company: "Acme",
+        role: "Engineer",
+        currentStatus: "backlog",
+        jobUrl: "https://example.com/job",
+      });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      const { actionsDiv } = headerDivs(screen.getByTestId("application-row"));
+      const classes = actionsDiv.className.split(/\s+/);
+      expect(classes).toContain("flex-wrap");
+      expect(classes).not.toContain("shrink-0");
+      // Ticket d2449cf review fix: `ml-auto` is what keeps this cluster
+      // right-aligned in the 560-783px band, where it wraps onto its own
+      // full-width line below the title but `justify-end` (which governs
+      // only ITS OWN children's wrapping, not its position as an item of
+      // the outer row) can't right-align the div itself against its
+      // sibling.
+      expect(classes).toContain("ml-auto");
+      // All three buttons and the badge are still present -- this is a
+      // wrapping fix, not a content-removal one.
+      expect(screen.getByTestId("apply-manually-button")).toBeInTheDocument();
+      expect(screen.getByTestId("apply-for-me-button")).toBeInTheDocument();
+      expect(screen.getByTestId("not-interested-button")).toBeInTheDocument();
+      expect(screen.getByTestId("status-badge")).toBeInTheDocument();
+    });
+
+    it("gives every action button a 44px-tall touch target below the `sm` breakpoint, reverting to the original 36px (`h-9`) height at `sm` and up -- 1280px must render exactly as it did before this ticket", () => {
+      const application = makeApplication({
+        id: "1",
+        company: "Acme",
+        role: "Engineer",
+        currentStatus: "backlog",
+        jobUrl: "https://example.com/job",
+      });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      for (const testId of [
+        "apply-manually-button",
+        "apply-for-me-button",
+        "not-interested-button",
+      ]) {
+        const classes = screen.getByTestId(testId).className.split(/\s+/);
+        expect(classes).toContain("h-11");
+        expect(classes).toContain("sm:h-9");
+      }
+    });
+
+    it("keeps each button's full accessible name (text content) -- not icon-only -- regardless of viewport, since jsdom renders one DOM for every width", () => {
+      const application = makeApplication({
+        id: "1",
+        company: "Acme",
+        role: "Engineer",
+        currentStatus: "backlog",
+        jobUrl: "https://example.com/job",
+      });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      expect(screen.getByTestId("apply-manually-button")).toHaveAccessibleName("Open job page");
+      expect(screen.getByTestId("apply-for-me-button")).toHaveAccessibleName("Apply with ApplyBot");
+      expect(screen.getByTestId("not-interested-button")).toHaveAccessibleName("Not interested");
     });
   });
 

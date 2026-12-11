@@ -48,6 +48,7 @@ import {
   type AnthropicMessagesClient,
   createAnthropicClientFromEnv,
 } from "../src/integrations/anthropic/client.js";
+import { noopUsageRecorder } from "../src/integrations/anthropic/usage.js";
 import { createClaudeResumeAnalyzer } from "../src/resumes/analysis.js";
 
 interface RawReply {
@@ -314,8 +315,12 @@ async function main(): Promise<void> {
     return;
   }
 
-  const real = createAnthropicClientFromEnv();
-  if (real === null) throw new Error("ANTHROPIC_API_KEY is not set");
+  // noopUsageRecorder: this eval needs no database (ticket 838fca8). The
+  // feature label is still required, and these calls really are resume
+  // analysis -- they go through createClaudeResumeAnalyzer below.
+  const provider = createAnthropicClientFromEnv({ recorder: noopUsageRecorder });
+  if (provider === null) throw new Error("ANTHROPIC_API_KEY is not set");
+  const real = provider.forFeature("resume_analysis");
   const { client, state } = recordingClient(real);
   const analyzer = createClaudeResumeAnalyzer(client);
 
