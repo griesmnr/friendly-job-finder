@@ -993,13 +993,14 @@ describe("DashboardPage", () => {
       expect(screen.getByTestId("status-filter-backlog")).toBeInTheDocument();
     });
 
-    it("renders when two funnel statuses have a count", async () => {
+    it("renders when two funnel statuses have a count with correct max-normalisation", async () => {
       const body: ListApplicationsResponse = {
         applications: [
           makeApplication({ id: "1", company: "A", role: "x", currentStatus: "backlog" }),
           makeApplication({ id: "2", company: "B", role: "y", currentStatus: "applied" }),
+          makeApplication({ id: "3", company: "C", role: "z", currentStatus: "applied" }),
         ],
-        pagination: { limit: 20, offset: 0, total: 2 },
+        pagination: { limit: 20, offset: 0, total: 3 },
       };
       vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
 
@@ -1010,6 +1011,44 @@ describe("DashboardPage", () => {
       });
       expect(screen.getByTestId("status-funnel-bar-backlog")).toBeInTheDocument();
       expect(screen.getByTestId("status-funnel-bar-applied")).toBeInTheDocument();
+
+      // Max count is 2 (applied), so applied bar should be 100%, backlog 50%.
+      // This distinguishes max-normalisation from sum-normalisation (which would give 33% and 67%).
+      const backlogBar = screen.getByTestId("status-funnel-bar-backlog") as HTMLElement;
+      const appliedBar = screen.getByTestId("status-funnel-bar-applied") as HTMLElement;
+      expect(backlogBar.style.width).toBe("50%");
+      expect(appliedBar.style.width).toBe("100%");
+    });
+
+    it("renders when three or more funnel statuses have a count with correct max-normalisation", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "A", role: "x", currentStatus: "backlog" }),
+          makeApplication({ id: "2", company: "B", role: "y", currentStatus: "applied" }),
+          makeApplication({ id: "3", company: "C", role: "z", currentStatus: "applied" }),
+          makeApplication({ id: "4", company: "D", role: "w", currentStatus: "heard_back" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 4 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("status-funnel")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("status-funnel-bar-backlog")).toBeInTheDocument();
+      expect(screen.getByTestId("status-funnel-bar-applied")).toBeInTheDocument();
+      expect(screen.getByTestId("status-funnel-bar-heard_back")).toBeInTheDocument();
+
+      // Max count is 2 (applied), so applied should be 100%, backlog and heard_back 50%.
+      // Sum-normalisation would give 25%, 50%, 25% respectively.
+      const backlogBar = screen.getByTestId("status-funnel-bar-backlog") as HTMLElement;
+      const appliedBar = screen.getByTestId("status-funnel-bar-applied") as HTMLElement;
+      const heardBackBar = screen.getByTestId("status-funnel-bar-heard_back") as HTMLElement;
+      expect(backlogBar.style.width).toBe("50%");
+      expect(appliedBar.style.width).toBe("100%");
+      expect(heardBackBar.style.width).toBe("50%");
     });
   });
 
