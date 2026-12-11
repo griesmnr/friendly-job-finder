@@ -1879,6 +1879,19 @@ export async function createAnonymousResumeUpload(
 }
 
 /**
+ * The "this correlation token hash names a still-PENDING (unlinked)
+ * upload" predicate -- the one security-relevant filter every pre-auth,
+ * cookie-authenticated lookup on `resumes` must share. Extracted to a
+ * constant (ticket 5069124) specifically so a second caller needing the
+ * same guarantee can reuse this exact WHERE clause instead of writing a
+ * second predicate that could drift from it -- see
+ * renamePendingResumeByCorrelationTokenHash below, the first such second
+ * caller. `$1` is always the correlation token hash in any query that
+ * interpolates this.
+ */
+const PENDING_RESUME_WHERE = "correlation_token_hash = $1 AND user_id IS NULL";
+
+/**
  * Whether a PENDING (unlinked) anonymous upload exists for this correlation
  * token hash -- the gate GET /auth/google checks before starting a Google
  * sign-in at all (see src/auth/routes.ts): no resume on file for this
@@ -1903,8 +1916,45 @@ export async function findPendingResumeByCorrelationTokenHash(
   const result = await getPool().query<ResumeRow>(
     `SELECT ${RESUME_SELECT}
      FROM resumes
-     WHERE correlation_token_hash = $1 AND user_id IS NULL`,
+     WHERE ${PENDING_RESUME_WHERE}`,
     [correlationTokenHash],
+  );
+  return result.rows.length > 0 ? mapResumeRow(result.rows[0]) : null;
+}
+
+/**
+ * Renames the PENDING (unlinked) resume identified by this correlation
+ * token hash -- the query layer for PATCH /onboarding/resume/name (ticket
+ * 5069124, epic 2876bb5 decision 2's second revision). Touches ONLY the
+ * `name` column, in a single UPDATE guarded by the exact same
+ * PENDING_RESUME_WHERE predicate findPendingResumeByCorrelationTokenHash
+ * uses above -- not a separate "find, then update" pair, so there is no
+ * window between a check and a write for a concurrent link to slip into,
+ * and no second hand-written predicate that could drift from the first.
+ *
+ * Returns the updated row, or null if nothing matched -- a missing cookie,
+ * a garbage/forged token, a token whose row has already been linked to a
+ * user, and a token for a real but different pending row are all exactly
+ * this same "no match" outcome. The route above must not (and does not)
+ * try to tell these apart in its response: see that route's doc comment
+ * for why collapsing them is the point, not an oversight.
+ */
+export async function renamePendingResumeByCorrelationTokenHash(
+  correlationTokenHash: string,
+  name: string,
+): Promise<Resume | null> {
+  if (name.trim() === "") {
+    // Same belt-and-suspenders posture as renameResume's own guard below
+    // -- should be unreachable given the route's validateResumeName call,
+    // but this column's NOT NULL/non-blank invariant must never silently
+    // go blank through this path either.
+    throw new Error("renamePendingResumeByCorrelationTokenHash: name must not be empty");
+  }
+  const result = await getPool().query<ResumeRow>(
+    `UPDATE resumes SET name = $2
+     WHERE ${PENDING_RESUME_WHERE}
+     RETURNING ${RESUME_SELECT}`,
+    [correlationTokenHash, name],
   );
   return result.rows.length > 0 ? mapResumeRow(result.rows[0]) : null;
 }

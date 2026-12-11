@@ -6,6 +6,7 @@ import type {
   DataSourceId,
   ListApplicationsResponse,
   ListResumesResponse,
+  OnboardingResumeNameResponse,
   ResumeSummaryResponse,
   SearchPreferencesResponse,
   SearchStatusResponse,
@@ -676,6 +677,58 @@ export async function uploadResume(file: File): Promise<UploadResumeResult> {
   });
 
   return { ok: response.ok, status: response.status };
+}
+
+export type UpdateOnboardingResumeNameResult =
+  | { ok: true; data: OnboardingResumeNameResponse }
+  | { ok: false; status: number; message?: string };
+
+/**
+ * Pre-auth, name-only rename for the resume uploadResume() above just
+ * stored (ticket 5069124, epic 2876bb5 decision 2's second revision).
+ * Hits PATCH /onboarding/resume/name, authenticated purely by the
+ * `fjf_resume_token` cookie the upload set -- no file, no resume id, no
+ * re-POST of anything. Same relative API_BASE_URL and default
+ * same-origin `credentials` as every other call in this module, so that
+ * cookie rides along automatically.
+ *
+ * `keepalive: true` matters here specifically: SplashPage.tsx calls this
+ * on the name field's `blur`, and the most likely reason that field loses
+ * focus is the visitor clicking "Sign in with Google" -- a real top-level
+ * navigation away from this origin (see googleSignInUrl's doc comment).
+ * Without keepalive, that navigation can abort this fetch before the
+ * browser finishes sending it, which is exactly the "silently discards
+ * the edit" failure 7d905d5's review found. keepalive tells the browser
+ * to let the request complete in the background even after the page that
+ * started it is gone, same mechanism analytics "beacon" calls rely on --
+ * safe here because the body is a few bytes of JSON, nowhere near the
+ * keepalive request-size ceiling browsers enforce.
+ */
+export async function updateOnboardingResumeName(
+  name: string,
+): Promise<UpdateOnboardingResumeNameResult> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}/onboarding/resume/name`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name }),
+      keepalive: true,
+    });
+  } catch {
+    return { ok: false, status: 0 };
+  }
+
+  if (!response.ok) {
+    return { ok: false, status: response.status, message: await readBadRequestMessage(response) };
+  }
+
+  try {
+    const data = (await response.json()) as OnboardingResumeNameResponse;
+    return { ok: true, data };
+  } catch {
+    return { ok: false, status: 0 };
+  }
 }
 
 // --------------------------------------------------------------------------

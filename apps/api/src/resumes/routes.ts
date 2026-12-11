@@ -1,5 +1,6 @@
 import type {
   ListResumesResponse,
+  OnboardingResumeNameResponse,
   OnboardingResumeResponse,
   ResumeSummaryResponse,
 } from "@friendly-job-finder/shared";
@@ -10,6 +11,7 @@ import {
   createAnonymousResumeUpload,
   createResumeForUser,
   listResumesForUser,
+  renamePendingResumeByCorrelationTokenHash,
   renameResume,
   setSelectedResumesForScoring,
   userHasResume,
@@ -31,6 +33,7 @@ import { validateResumeName } from "./name.js";
  * count toward scoring.
  *
  *     POST /onboarding/resume                 -- pre-auth, unauthenticated
+ *     PATCH /onboarding/resume/name            -- pre-auth, cookie-authenticated (ticket 5069124)
  *     GET  /resumes                           -- requireSession
  *     POST /resumes                           -- requireSession
  *     PATCH /resumes/:id                      -- requireSession
@@ -305,6 +308,104 @@ export function registerResumeRoutes(app: FastifyInstance, options: ResumeRouteO
       return { status: "received" };
     },
   );
+
+  /**
+   * Renames the PENDING (pre-auth) resume the splash page just uploaded --
+   * ticket 5069124, epic 2876bb5 decision 2's SECOND revision. Nicole
+   * wanted a name choosable "from the getgo" but also objected to paying
+   * for it with an extra click on the upload flow; this route is how both
+   * are true at once, by NOT re-running the upload. It is a name-only
+   * sibling of POST /onboarding/resume above, not a replacement for
+   * anything there -- that route's own `name` field, default, and
+   * behavior are all unchanged (see its own comment).
+   *
+   * THE TRUST MODEL is identical to two callers this app already ships
+   * and already relies on for the same cookie: GET /auth/google's gate
+   * and the Google OAuth callback (both in src/auth/routes.ts), via
+   * hashToken(cookie) -> findPendingResumeByCorrelationTokenHash /
+   * linkPendingResumeToUser. This route is the same shape, one step
+   * narrower: hashToken(cookie) -> renamePendingResumeByCorrelationTokenHash
+   * (src/db/queries.ts), which reuses that same function's PENDING_RESUME_WHERE
+   * predicate rather than a second hand-written one that could drift from
+   * it. No new row, no cookie rotation (this handler never calls
+   * reply.setCookie/clearCookie), no file bytes anywhere near this
+   * request.
+   *
+   * WHY THIS IS SAFE TO LEAVE UNAUTHENTICATED (it has no preHandler, same
+   * as the upload route above) -- the four questions this ticket asked to
+   * be answered explicitly, rather than assumed:
+   *
+   *  1. Can this rename a row belonging to a signed-in user? No --
+   *     renamePendingResumeByCorrelationTokenHash's WHERE clause is
+   *     `user_id IS NULL`, so a linked row simply never matches, and the
+   *     function returns null. See that function's own comment for why
+   *     it's the SAME predicate findPendingResumeByCorrelationTokenHash
+   *     already uses, not a parallel one.
+   *  2. Can this rename someone else's still-pending row? No -- the only
+   *     handle into this table from here is `correlation_token_hash`, a
+   *     32-byte random value (generateToken) nobody can guess, forge, or
+   *     enumerate, and the UPDATE matches at most the one row whose hash
+   *     equals the caller's own cookie's hash.
+   *  3. Does a missing/garbage/already-linked/someone-else's-row cookie
+   *     leak which of those it was? No -- all four answer the exact same
+   *     404 below. Telling them apart (e.g. "that resume is already
+   *     linked" vs "no such resume") would let a caller use this route to
+   *     probe whether ANY given token value is live, for no product
+   *     reason this route has.
+   *  4. Does this need its own rate limit, beyond reusing the upload
+   *     route's deliberate lack of one? Concluded no: a request here is
+   *     bounded by validateResumeName's 200-character cap, several orders
+   *     smaller than the 10MB the upload route already accepts
+   *     unauthenticated and unrate-limited (see that route's own
+   *     comment), and it can only ever touch the one row whose unguessable
+   *     token the caller already holds -- there is no account, email, or
+   *     file-storage cost to amplify by looping this, unlike the upload
+   *     route (which that comment is about) or an Anthropic-calling route.
+   *     If that stops being true (e.g. this starts doing anything the
+   *     upload route doesn't), revisit.
+   *
+   * RE-UPLOAD ORPHANS (the resumes migration's documented, accepted gap):
+   * uploading again before signing in mints a NEW token/cookie and a NEW
+   * row, leaving the previous row orphaned under its now-unreachable old
+   * cookie value. This route does not change that -- it only ever acts on
+   * whatever row the CURRENT cookie's hash matches, i.e. the most recent
+   * upload, and creates no row of its own, so it introduces no new
+   * orphan and does not touch any that already exist.
+   */
+  app.patch<{ Body: unknown }>("/onboarding/resume/name", async (request, reply) => {
+    const bodyResult = requireBodyObject(request.body);
+    if (!bodyResult.ok) {
+      return badRequest(reply, "invalid_body", bodyResult.message);
+    }
+
+    const nameResult = validateResumeName(bodyResult.value.name);
+    if (!nameResult.ok) {
+      return badRequest(reply, "invalid_name", nameResult.message);
+    }
+
+    const rawToken = request.cookies[RESUME_TOKEN_COOKIE_NAME];
+    const notFound = () =>
+      reply.code(404).send({
+        error: "resume_not_found",
+        message: "No pending resume upload was found for this browser.",
+      });
+
+    // No cookie at all answers the SAME 404 as a cookie that fails to
+    // match below -- see this route's doc comment, point 3.
+    if (rawToken === undefined || rawToken === "") {
+      return notFound();
+    }
+
+    const updated = await renamePendingResumeByCorrelationTokenHash(
+      hashToken(rawToken),
+      nameResult.value,
+    );
+    if (updated === null) {
+      return notFound();
+    }
+
+    return { name: updated.name } satisfies OnboardingResumeNameResponse;
+  });
 
   /**
    * Uploads an ADDITIONAL resume for an already-signed-in user (ticket

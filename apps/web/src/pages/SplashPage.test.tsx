@@ -471,15 +471,43 @@ describe("SplashPage", () => {
       });
     });
 
-    it("shows the upload as read-only, named 'Resume 1', with no input or save control to edit it", async () => {
-      // Epic 2876bb5 decision 2, REVISED 2026-12-09: no filename
-      // inference, no pre-auth editable name field -- a rejected earlier
-      // version of this ticket built one, and the fix cost re-uploading
-      // the whole file just to save an edit. The first pre-auth upload is
-      // always literally "Resume 1"; renaming happens later, with a
-      // session, in preferences (child E).
-      await renderSplash();
+  });
 
+  /**
+   * Epic 2876bb5 decision 2's SECOND revision (ticket 5069124). An earlier
+   * version of this suite asserted the opposite -- that the name was
+   * read-only, with no input anywhere -- which was correct for the design
+   * that shipped in between (7d905d5's rejected re-POST-on-save attempt
+   * led Nicole to cut pre-auth editing entirely). It's back because
+   * apps/api now exposes a pre-auth, cookie-authenticated,
+   * name-only PATCH /onboarding/resume/name -- see that route's doc
+   * comment in apps/api/src/resumes/routes.ts -- so an edit no longer
+   * costs a re-upload of the file. The upload-on-pick flow itself is
+   * UNCHANGED: these tests upload exactly the way the tests above do and
+   * then act on the field that appears afterward.
+   */
+  describe("editable resume name after a successful upload (ticket 5069124)", () => {
+    /**
+     * Routes fetch by URL, like the later "landing-page decision tree"
+     * describe block below -- needed here because, unlike most of this
+     * file, a single test now legitimately makes two DIFFERENT real
+     * requests (the upload, then the name save) that must get different
+     * canned responses.
+     */
+    function stubUploadAndNameSave(nameSaveBody: unknown = { name: "Frontend Resume" }) {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/onboarding/resume/name")) {
+            return Promise.resolve(jsonResponse(nameSaveBody));
+          }
+          return Promise.resolve(new Response(null, { status: 200 }));
+        }),
+      );
+    }
+
+    async function uploadAndGetNameInput() {
       const file = new File(["%PDF-1.4 fake resume"], "Frontend_Resume.pdf", {
         type: "application/pdf",
       });
@@ -490,14 +518,120 @@ describe("SplashPage", () => {
         expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it/i);
       });
 
-      expect(screen.getByTestId("resume-name-display")).toHaveTextContent("Resume 1");
-      expect(screen.queryByRole("textbox", { name: /resume name/i })).not.toBeInTheDocument();
-      expect(screen.queryByRole("button", { name: /save/i })).not.toBeInTheDocument();
+      return screen.getByRole("textbox", { name: /resume name/i }) as HTMLInputElement;
+    }
 
-      // Read-only display must never gate "Sign in with Google" either --
-      // that's governed purely by uploadState === "success" (ticket
-      // 95e99a7).
+    it("shows the assigned name in an editable field prefilled with 'Resume 1', not a read-only label", async () => {
+      stubUploadAndNameSave();
+      await renderSplash();
+
+      const nameInput = await uploadAndGetNameInput();
+
+      expect(nameInput).toBeInTheDocument();
+      expect(nameInput.value).toBe("Resume 1");
+      expect(screen.queryByTestId("resume-name-display")).not.toBeInTheDocument();
+    });
+
+    it("saves an edit through exactly one name-only PATCH request, carrying no file bytes -- the file is NOT re-sent", async () => {
+      stubUploadAndNameSave({ name: "Frontend Resume" });
+      await renderSplash();
+
+      const nameInput = await uploadAndGetNameInput();
+
+      fireEvent.change(nameInput, { target: { value: "Frontend Resume" } });
+      fireEvent.blur(nameInput);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-name-save-status").textContent).toMatch(/saved/i);
+      });
+
+      const calls = vi.mocked(fetch).mock.calls;
+      const urlOf = (call: (typeof calls)[number]) => {
+        const [input] = call;
+        return typeof input === "string" ? input : (input as URL).toString();
+      };
+
+      // The upload endpoint was hit exactly once -- the original pick,
+      // and NOT again to save this edit. This is precisely the defect
+      // (re-POSTing the whole file to save a name) that got 7d905d5's
+      // first attempt rejected, so it's asserted by absence here rather
+      // than merely asserting the new path's success.
+      const uploadCalls = calls.filter(
+        (call) => urlOf(call).includes("/onboarding/resume") && !urlOf(call).includes("/name"),
+      );
+      expect(uploadCalls).toHaveLength(1);
+
+      const nameCalls = calls.filter((call) => urlOf(call).includes("/onboarding/resume/name"));
+      expect(nameCalls).toHaveLength(1);
+
+      const [, nameInit] = nameCalls[0] as [RequestInfo | URL, RequestInit];
+      expect(nameInit.method).toBe("PATCH");
+      // Not FormData/multipart -- a bare JSON string body, carrying only
+      // the name.
+      expect(nameInit.body).not.toBeInstanceOf(FormData);
+      expect(typeof nameInit.body).toBe("string");
+      expect(JSON.parse(nameInit.body as string)).toEqual({ name: "Frontend Resume" });
+
+      expect(nameInput.value).toBe("Frontend Resume");
+    });
+
+    it("sends no save request when the field is blurred unchanged", async () => {
+      stubUploadAndNameSave();
+      await renderSplash();
+
+      const nameInput = await uploadAndGetNameInput();
+      fireEvent.blur(nameInput);
+      await Promise.resolve();
+
+      const nameCalls = vi
+        .mocked(fetch)
+        .mock.calls.filter(([input]) =>
+          (typeof input === "string" ? input : (input as URL).toString()).includes(
+            "/onboarding/resume/name",
+          ),
+        );
+      expect(nameCalls).toHaveLength(0);
+    });
+
+    it("sends no save request when the field is blurred empty, and does not gate sign-in", async () => {
+      stubUploadAndNameSave();
+      await renderSplash();
+
+      const nameInput = await uploadAndGetNameInput();
+      fireEvent.change(nameInput, { target: { value: "   " } });
+      fireEvent.blur(nameInput);
+      await Promise.resolve();
+
+      const nameCalls = vi
+        .mocked(fetch)
+        .mock.calls.filter(([input]) =>
+          (typeof input === "string" ? input : (input as URL).toString()).includes(
+            "/onboarding/resume/name",
+          ),
+        );
+      expect(nameCalls).toHaveLength(0);
+
       const cta = screen.getByTestId("google-sign-in-cta");
+      expect(cta.tagName).toBe("A");
+      expect(cta).toHaveAttribute("href", "/api/auth/google");
+    });
+
+    it("keeps Sign in with Google reachable whether the name field is left untouched or emptied (epic 2876bb5 decision 2's non-blocking rule)", async () => {
+      stubUploadAndNameSave();
+      await renderSplash();
+
+      const nameInput = await uploadAndGetNameInput();
+
+      // Untouched.
+      let cta = screen.getByTestId("google-sign-in-cta");
+      expect(cta.tagName).toBe("A");
+      expect(cta).toHaveAttribute("href", "/api/auth/google");
+
+      // Emptied -- still must not disable or remove the real link. Sign-in
+      // is gated purely on uploadState === "success" (ticket 95e99a7),
+      // never on this field.
+      fireEvent.change(nameInput, { target: { value: "" } });
+      cta = screen.getByTestId("google-sign-in-cta");
       expect(cta.tagName).toBe("A");
       expect(cta).toHaveAttribute("href", "/api/auth/google");
     });
