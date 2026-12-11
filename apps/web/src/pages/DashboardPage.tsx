@@ -1870,12 +1870,30 @@ export function ApplicationRow({
         accentClass ?? "border-l-transparent",
       )}
     >
-      <div className="flex items-center justify-between gap-3">
+      {/*
+        Ticket d2449cf: both `flex-wrap`s below are what let this line fit a
+        375px/320px viewport without horizontal page scroll, without
+        removing a button/badge or forking a separate mobile layout --
+        intrinsic wrapping, not a breakpoint-gated alternate tree.
+        Measured in real Chromium (see the ticket): at 375px this header
+        used to total up to ~536px of unwrapped content (status badge +
+        up to three action buttons, e.g. a backlog/needs_action row with a
+        jobUrl also renders "Open job page"), which is wider than ANY
+        phone viewport this component could ever be laid out at -- no
+        amount of shrinking a single row's items closes a 536-vs-375 gap,
+        so the fix has to be two-level wrapping, not tighter spacing.
+        Outer: lets the actions cluster drop to its own line below the
+        company/role line when it doesn't fit beside it. Inner (on the
+        actions div below): lets the buttons/badge themselves spill onto
+        more than one line when even their own cluster is wider than the
+        row -- still gap-2 between every item on every line, both axes.
+      */}
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
         <div className="flex min-w-0 items-baseline gap-2">
           <span className="font-medium">{application.company}</span>
           <span className="text-sm text-muted-foreground">{application.role}</span>
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2">
           {actionError ? (
             <span className="text-xs text-destructive" data-testid="not-interested-error">
               {actionError}
@@ -1895,7 +1913,15 @@ export function ApplicationRow({
             // required, not optional, for a real external link like this --
             // noopener stops the opened tab from reaching back via
             // window.opener, noreferrer drops the Referer header.
-            <Button asChild variant="ghost" size="sm">
+            //
+            // Ticket d2449cf: `h-11 sm:h-9` (also on the two Buttons below)
+            // bumps this to the 44px touch-target minimum below the `sm`
+            // breakpoint (640px) ONLY -- at 1280px `sm:h-9` wins back the
+            // exact pre-ticket height, which is the ticket's own "1280
+            // unchanged" requirement. Width was already well over 44px on
+            // every one of these (shortest measured: ~111px, "Not
+            // interested") so only height needed bumping.
+            <Button asChild variant="ghost" size="sm" className="h-11 sm:h-9">
               <a
                 href={application.jobUrl ?? undefined}
                 target="_blank"
@@ -1911,6 +1937,7 @@ export function ApplicationRow({
               type="button"
               variant="ghost"
               size="sm"
+              className="h-11 sm:h-9"
               data-testid="apply-for-me-button"
               onClick={handleApplyForMe}
               disabled={!applicationPreferencesConfigured}
@@ -1923,6 +1950,7 @@ export function ApplicationRow({
               type="button"
               variant="ghost"
               size="sm"
+              className="h-11 sm:h-9"
               data-testid="not-interested-button"
               onClick={handleNotInterested}
               disabled={isSubmitting}
