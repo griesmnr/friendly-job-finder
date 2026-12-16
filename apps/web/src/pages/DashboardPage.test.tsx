@@ -2375,6 +2375,19 @@ describe("DashboardPage", () => {
       // winnerId derivation) is unguarded: Array.prototype.find already
       // returns the first match, so this only fails if that call is ever
       // changed to something order-insensitive (opus review, M6).
+      //
+      // Opus review (round 1, ticket b1c1c02): the resumeIds here are
+      // DELIBERATELY chosen so that "newest"'s id sorts AFTER "oldest"'s id
+      // alphabetically ("zzz-newest-resume" > "aaa-oldest-resume") -- the
+      // previous ids ("newest"/"oldest") happened to sort the OTHER way,
+      // so this test passed even during the one review round where
+      // ResumeScoreBars' display tie-break was (incorrectly) keyed on
+      // `resumeId` ascending, purely by alphabetical coincidence with
+      // those specific strings. These ids make that coincidence
+      // impossible: this only passes if the winner is actually derived
+      // from array order (the server's own tie-break, mirrored via
+      // `sortResumeScoresForDisplay`'s original-index key), not from
+      // `resumeId` sorting.
       const body: ListApplicationsResponse = {
         applications: [
           makeApplication({
@@ -2382,8 +2395,16 @@ describe("DashboardPage", () => {
             company: "Tied Co",
             role: "A",
             resumeScores: [
-              makeResumeScore({ resumeId: "newest", resumeName: "Newest Resume", matchScore: 80 }),
-              makeResumeScore({ resumeId: "oldest", resumeName: "Oldest Resume", matchScore: 80 }),
+              makeResumeScore({
+                resumeId: "zzz-newest-resume",
+                resumeName: "Newest Resume",
+                matchScore: 80,
+              }),
+              makeResumeScore({
+                resumeId: "aaa-oldest-resume",
+                resumeName: "Oldest Resume",
+                matchScore: 80,
+              }),
             ],
             bestMatchScore: 80,
           }),
@@ -2403,6 +2424,14 @@ describe("DashboardPage", () => {
       const [newestRow, oldestRow] = rows;
       expect(newestRow).toHaveAttribute("data-best", "true");
       expect(oldestRow).toHaveAttribute("data-best", "false");
+
+      // The gold fill, not just the data-best marker -- the winner and the
+      // TOP bar must be the same bar (ticket b1c1c02's handover finding 1:
+      // a `resumeId`-keyed tie-break painted the gold fill on the BOTTOM
+      // bar of a tied pair).
+      const fills = screen.getAllByTestId("resume-score-bar-fill");
+      expect(fills[0]).toHaveClass("bg-[#caa569]");
+      expect(fills[1]).toHaveClass("bg-[#5d574f]");
     });
 
     describe("display order tracks matchScore, best first (ticket b1c1c02)", () => {
@@ -2467,7 +2496,26 @@ describe("DashboardPage", () => {
         expect(screen.getByTestId("resume-score-bar-number").textContent).toBe("0%");
       });
 
-      it("keeps a stable order across re-renders when two resumes are tied at the same score", async () => {
+      it("keeps a stable order across re-renders when two resumes are tied at the same score, and puts the gold winner on the TOP bar, not just the right name", async () => {
+        // Opus review (round 1, ticket b1c1c02) ran this exact fixture
+        // through a data-best probe and found the gold fill on row 2
+        // while row 1 (the top bar) was muted -- two identical-length
+        // bars, and the gold one was the lower one. That happened because
+        // the first version's tie-break (`resumeId` ascending) disagreed
+        // with `winnerId`'s own tie-break (first entry in the ORIGINAL,
+        // server-given order -- apps/api's queries.ts:1105, `ORDER BY
+        // a.id, r.created_at DESC, r.id DESC`): "r-alpha" < "r-zebra"
+        // alphabetically, but Zebra is the one listed FIRST in
+        // `resumeScores` below (i.e. the one the server -- and therefore
+        // `winnerId` -- treats as "newest"/first-among-equals).
+        //
+        // The fix ties display order to the entry's OWN INDEX in the
+        // original array (see sortResumeScoresForDisplay's doc comment),
+        // so this test now asserts BOTH halves of "just look, don't
+        // compare": the name order (names-only was all the previous
+        // version of this test checked -- the gap that let the defect
+        // above ship unguarded) AND that the gold fill lands on the same,
+        // TOP row.
         const body: ListApplicationsResponse = {
           applications: [
             makeApplication({
@@ -2491,15 +2539,28 @@ describe("DashboardPage", () => {
           expect(screen.getAllByTestId("application-row")).toHaveLength(1);
         });
 
-        // Tie-break is `resumeId` ascending -- "r-alpha" < "r-zebra" -- not
-        // the order the two entries happened to arrive in.
+        // Tie-break is each entry's ORIGINAL INDEX -- Zebra was listed
+        // FIRST in `resumeScores` above, so it stays first here, matching
+        // the server's own order and `winnerId`'s own pick.
         const namesBefore = screen.getAllByTestId("resume-name-label").map((el) => el.textContent);
-        expect(namesBefore).toEqual(["Alpha", "Zebra"]);
+        expect(namesBefore).toEqual(["Zebra", "Alpha"]);
+
+        // The gold winner is the TOP bar, not merely "a correctly-labelled
+        // bar somewhere on the card" -- the exact property the handover
+        // finding showed missing.
+        let rows = screen.getAllByTestId("resume-score-bar-row");
+        expect(rows[0]).toHaveAttribute("data-best", "true");
+        expect(rows[1]).toHaveAttribute("data-best", "false");
+        let fills = screen.getAllByTestId("resume-score-bar-fill");
+        expect(fills[0]).toHaveClass("bg-[#caa569]");
+        expect(fills[0]).not.toHaveClass("bg-[#5d574f]");
+        expect(fills[1]).toHaveClass("bg-[#5d574f]");
+        expect(fills[1]).not.toHaveClass("bg-[#caa569]");
 
         // Force ResumeScoreBars to re-render with the exact same (still
         // tied) data -- opening the rationale disclosure re-renders the
-        // whole card without touching any score -- and confirm the order
-        // did not shuffle between renders.
+        // whole card without touching any score -- and confirm neither the
+        // order nor the gold placement shuffled between renders.
         fireEvent.click(screen.getByTestId("resume-score-rationale-toggle"));
         await waitFor(() => {
           expect(screen.getByTestId("resume-score-rationale")).toBeInTheDocument();
@@ -2507,21 +2568,53 @@ describe("DashboardPage", () => {
 
         const namesAfter = screen.getAllByTestId("resume-name-label").map((el) => el.textContent);
         expect(namesAfter).toEqual(namesBefore);
+        rows = screen.getAllByTestId("resume-score-bar-row");
+        expect(rows[0]).toHaveAttribute("data-best", "true");
+        expect(rows[1]).toHaveAttribute("data-best", "false");
+        fills = screen.getAllByTestId("resume-score-bar-fill");
+        expect(fills[0]).toHaveClass("bg-[#caa569]");
+        expect(fills[1]).toHaveClass("bg-[#5d574f]");
       });
 
       // The fourth AC -- a resume scored AFTER first paint floating to the
       // top via the refetch loop, with no reload -- is pinned alongside
       // the rest of that loop's own tests, in the "score refetch loop"
       // describe below (ticket 8535a56's own home in this file), not here.
-      // Placing a `vi.useFakeTimers({ shouldAdvanceTime: true })` test in
-      // the middle of THIS describe measurably starved the very next
-      // real-timer `waitFor` assertions of CPU for long enough to trip
-      // their default 1000ms timeout -- reproduced three times in a row,
-      // isolated (no concurrent vitest processes), by moving just this one
-      // test earlier in the file. The "score refetch loop" describe
-      // already runs a dozen fake-timer tests back to back with nothing
-      // timing-fragile immediately downstream of it, so that is where this
-      // one belongs too.
+      //
+      // That relocation is real and still correct, but an earlier version
+      // of this comment misdiagnosed WHY: it blamed "CPU starvation" of
+      // the immediately-next real-timer tests. Opus review (round 1)
+      // disproved that directly -- a minimal probe
+      // (`vi.useFakeTimers({ shouldAdvanceTime: true })`, one
+      // `advanceTimersByTimeAsync(5500)`, `useRealTimers()`) placed in
+      // this exact spot passes 152/152, and adding an explicit
+      // `cleanup()` after the fake-timer test still fails 3/3 -- ruling
+      // out both timer-mock cost and a mount/poll-loop leak.
+      //
+      // THE REAL MECHANISM: mounting Framer Motion components (this page
+      // wraps its header in a `<motion.div initial={{opacity:0,y:12}}>`,
+      // DashboardPage.tsx:1768-1770) while fake timers are installed, then
+      // advancing the clock, leaves Framer's own animation frameloop
+      // holding a fake-clock timestamp. Once real timers come back, that
+      // ancestor's entry animation never progresses in LATER tests, so it
+      // stays stuck at `opacity: 0` -- hidden/visibility/isConnected/
+      // aria-expanded all read correctly, but `toBeVisible()` is the one
+      // matcher in this file that also checks computed opacity, which is
+      // exactly why only the two tests using it ever failed. SELECTION IS
+      // BY MATCHER, NOT ADJACENCY: the actual victims sit 5 and 7 tests
+      // downstream of the fake-timer test, not immediately next to it, so
+      // "move it away from the very next tests" was the right fix for the
+      // wrong reason -- it happens to also move it away from every
+      // `toBeVisible()` assertion in this describe.
+      //
+      // THIS IS PRE-EXISTING ON MAIN, not introduced by this ticket: the
+      // same probe run against main's copy of this file -- where
+      // 8535a56's own dozen fake-timer tests already exist and this
+      // ticket's test does not -- fails identically. This branch inherits
+      // the landmine, it doesn't create it. The harness-level fix (make
+      // Framer Motion's frameloop tolerate a fake-to-real timer handoff,
+      // or give these entry animations a test-only escape hatch) is
+      // tracked separately as ticket bfd78bd -- do not fix it here.
     });
 
     it("keeps the rationale for every checked resume hidden until the disclosure is opened, then shows all of them, then hides them again", async () => {
