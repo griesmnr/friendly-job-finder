@@ -705,9 +705,7 @@ export interface VoluntaryDisclosures {
  * client -- GET /resumes, PATCH /resumes/:id (the single resume acted on),
  * and PUT /resumes/selected-for-scoring (the whole updated list -- see
  * ListResumesResponse). Deliberately never includes file bytes (see
- * Resume's own doc comment in apps/api/src/db/types.ts). The field set is
- * unchanged from child A's original local declaration -- this move is a
- * relocation, not a redesign.
+ * Resume's own doc comment in apps/api/src/db/types.ts).
  */
 export interface ResumeSummaryResponse {
   id: string;
@@ -717,6 +715,21 @@ export interface ResumeSummaryResponse {
   fileSize: number;
   selectedForScoring: boolean;
   createdAt: string;
+  /**
+   * Ticket b16765a: true when `contentType` is a format the resume-analysis
+   * and match-scoring pipeline understands (PDF or .docx today) -- see
+   * apps/api/src/resumes/analysis.ts's isSupportedResumeContentType, the
+   * single source of truth this is computed from. false means suggested
+   * titles and a match score will NEVER arrive for this resume, no matter
+   * how long the caller waits or re-polls -- that was previously silent
+   * (a resume of an unrecognized format just sat with no titles and no
+   * score, indistinguishable from "analysis hasn't finished yet"). apps/web
+   * does not yet render this field anywhere; see that ticket's PM report
+   * for why (an unrelated change was active in the one page that would
+   * show it) -- it is here so a web change can read it without any further
+   * apps/api work.
+   */
+  formatSupported: boolean;
 }
 
 /** The wire contract for GET /resumes and the 200 body of PUT /resumes/selected-for-scoring. */

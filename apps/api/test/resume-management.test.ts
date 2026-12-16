@@ -169,6 +169,8 @@ describe("GET /resumes", () => {
         // Not the user's first resume -- nothing auto-checks a second one.
         selectedForScoring: false,
         createdAt: newer.createdAt.toISOString(),
+        // Ticket b16765a: a PDF is always formatSupported.
+        formatSupported: true,
       },
       {
         id: older.id,
@@ -179,6 +181,7 @@ describe("GET /resumes", () => {
         // The user's first resume, checked at link time (ticket 2d37e3f).
         selectedForScoring: true,
         createdAt: older.createdAt.toISOString(),
+        formatSupported: true,
       },
     ]);
     // Never leaks the raw bytes.

@@ -15,6 +15,7 @@ import {
   parseScoringResponse,
 } from "../src/matching/scoring.js";
 import type { NormalizedJob } from "../src/sources/types.js";
+import { buildTestDocx, buildZipWithoutDocumentXml } from "./helpers/docx-fixture.js";
 
 // --------------------------------------------------------------------------
 // Pure unit tests: no Postgres, no network. Every Anthropic interaction
@@ -259,6 +260,16 @@ describe("createClaudeScoreJob", () => {
     expect(calls).toHaveLength(0);
   });
 
+  it("resolves with UNSCORED, making no API call, for a byte sequence that is a zip but not a readable .docx", async () => {
+    const { client, calls } = fakeClient(textReply(GOOD_REPLY));
+    const scoreJob = createClaudeScoreJob(client, buildZipWithoutDocumentXml());
+
+    const scored = await scoreJob(job());
+
+    expect(scored).toEqual(UNSCORED);
+    expect(calls).toHaveLength(0);
+  });
+
   it("propagates a malformed reply as a rejection rather than crashing synchronously (run.ts's dispatchScoring absorbs it)", async () => {
     const { client } = fakeClient(textReply("Sure! Here is a score:"));
     const scoreJob = createClaudeScoreJob(client, PDF_BYTES);
@@ -272,6 +283,77 @@ describe("createClaudeScoreJob", () => {
     const { client, calls } = fakeClient(failure);
 
     await expect(createClaudeScoreJob(client, PDF_BYTES)(job())).rejects.toBe(failure);
+    expect(calls).toHaveLength(1);
+  });
+});
+
+// ----------------------------------------------------------------------
+// .docx (ticket b16765a). createClaudeScoreJob's signature is UNCHANGED --
+// it still takes only (client, resumeFileBytes), no contentType -- so a
+// .docx resume is recognized purely by its bytes (looksLikeDocxZip), the
+// same way the PDF path already recognizes a PDF purely by looksLikePdf.
+// Every fixture is an in-memory .docx from test/helpers/docx-fixture.ts,
+// built from plain string literals (all invented), never a committed
+// binary file.
+// ----------------------------------------------------------------------
+describe("createClaudeScoreJob (.docx)", () => {
+  const DOCX_BYTES = buildTestDocx([
+    "Jordan Avery",
+    "Backend Engineer with six years of distributed-systems experience.",
+  ]);
+
+  it("sends the preamble and the cached resume TEXT block ahead of the job suffix, in one user message", async () => {
+    const { client, calls } = fakeClient(textReply(GOOD_REPLY));
+    const scoreJob = createClaudeScoreJob(client, DOCX_BYTES);
+
+    const scored = await scoreJob(job());
+
+    expect(calls).toHaveLength(1);
+    const content = calls[0].messages[0].content as Anthropic.Beta.Messages.BetaContentBlockParam[];
+    expect(content).toHaveLength(3);
+    expect(content[0]).toEqual({ type: "text", text: SCORING_PREAMBLE });
+    expect(content[1]).toEqual({
+      type: "text",
+      text: "Jordan Avery\nBackend Engineer with six years of distributed-systems experience.",
+      cache_control: { type: "ephemeral" },
+    });
+    expect(content[2]).toEqual({ type: "text", text: buildJobSuffix(job()) });
+
+    expect(scored.matchScore).toBe(GOOD_REPLY.matchScore);
+  });
+
+  it("sends the SAME extracted text on every call for one scorer, so the prefix stays byte-identical (cacheable)", async () => {
+    const { client, calls } = fakeClient(textReply(GOOD_REPLY));
+    const scoreJob = createClaudeScoreJob(client, DOCX_BYTES);
+
+    await scoreJob(job({ title: "Backend Engineer" }));
+    await scoreJob(job({ title: "Platform Engineer" }));
+
+    expect(calls).toHaveLength(2);
+    const firstDoc = (
+      calls[0].messages[0].content as Anthropic.Beta.Messages.BetaContentBlockParam[]
+    )[1];
+    const secondDoc = (
+      calls[1].messages[0].content as Anthropic.Beta.Messages.BetaContentBlockParam[]
+    )[1];
+    expect(firstDoc).toEqual(secondDoc);
+  });
+
+  it("resolves with UNSCORED, making no API call, for a .docx with no visible text", async () => {
+    const { client, calls } = fakeClient(textReply(GOOD_REPLY));
+    const scoreJob = createClaudeScoreJob(client, buildTestDocx([]));
+
+    const scored = await scoreJob(job());
+
+    expect(scored).toEqual(UNSCORED);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("propagates API failures the same way as the PDF path", async () => {
+    const failure = new Anthropic.APIConnectionTimeoutError();
+    const { client, calls } = fakeClient(failure);
+
+    await expect(createClaudeScoreJob(client, DOCX_BYTES)(job())).rejects.toBe(failure);
     expect(calls).toHaveLength(1);
   });
 });

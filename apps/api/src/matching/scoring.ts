@@ -2,6 +2,7 @@ import type Anthropic from "@anthropic-ai/sdk";
 import { type LevelFit, isLevelFit } from "@friendly-job-finder/shared";
 import type { AnthropicMessagesClient } from "../integrations/anthropic/client.js";
 import { buildPdfDocumentBlock, looksLikePdf } from "../resumes/analysis.js";
+import { extractDocxText, looksLikeDocxZip } from "../resumes/docx-text.js";
 import type { NormalizedJob } from "../sources/types.js";
 
 /**
@@ -435,41 +436,66 @@ export function parseScoringResponse(
  * per-resume, problem and is allowed to reject normally -- see
  * parseScoringResponse and this file's ScoreJobFn doc comment on why that
  * is still safe (dispatchScoring already catches and swallows it).
+ *
+ * OR A .DOCX (ticket b16765a): checked the same way, by bytes alone
+ * (looksLikeDocxZip), not by a contentType parameter -- this function's
+ * signature is unchanged by this ticket, so every existing PDF-path call
+ * site and test keeps working without modification. A resume whose bytes
+ * are neither a PDF nor a readable .docx still resolves with UNSCORED, the
+ * same catch-all this function already had. See
+ * src/resumes/docx-text.ts's header comment for why extracting text (not
+ * converting to PDF) is this app's chosen way to read a .docx at all, and
+ * src/resumes/analysis.ts's analyze() for the sibling resolution of the
+ * identical question for resume analysis.
  */
 export function createClaudeScoreJob(
   client: AnthropicMessagesClient,
   resumeFileBytes: Buffer,
 ): ScoreJobFn {
-  if (!looksLikePdf(resumeFileBytes)) {
+  // Built ONCE per resume (not per job): this block's content must stay
+  // byte-identical across every call for the cache_control breakpoint
+  // below to actually hit a warm cache on the second and later calls in a
+  // search's batch -- true whether it is a PDF document block or a .docx's
+  // extracted-text block.
+  let resumeContentBlock: Anthropic.Beta.Messages.BetaContentBlockParam;
+  if (looksLikePdf(resumeFileBytes)) {
+    resumeContentBlock = {
+      ...buildPdfDocumentBlock(resumeFileBytes),
+      // Ticket aff284b (reference app) -- everything up to and including
+      // this block is the cache breakpoint. Default TTL (5 minutes) is
+      // fine here: a search's whole scoring batch finishes in well under
+      // that window. See buildPdfDocumentBlock's own doc comment and this
+      // file's header comment for why this is a `document` block rather
+      // than the reference's single cache_control-marked text block.
+      //
+      // CACHE_MIN_PREFIX_TOKENS (reference's name for the real API's minimum
+      // cacheable-prefix length, ~1,024 tokens for a text prefix) is NOT
+      // reproduced as a constant here, deliberately: this file sends
+      // `cache_control` unconditionally, the same way the reference's own
+      // makeClaudeScorer does, and relies on the live API's own documented
+      // behavior for a too-short prefix -- silently creating no cache entry
+      // (`cache_creation_input_tokens: 0`, scored normally at full price)
+      // rather than erroring. See test/scoring.test.ts's "too short to
+      // cache" coverage, and this ticket's manual live-API verification,
+      // for confirmation that a PDF document block degrades the same way a
+      // text block does.
+      cache_control: { type: "ephemeral" },
+    };
+  } else if (looksLikeDocxZip(resumeFileBytes)) {
+    const text = extractDocxText(resumeFileBytes);
+    if (text === null) {
+      return async () => UNSCORED;
+    }
+    // Same cache-breakpoint reasoning as the PDF branch above, just on a
+    // `text` block instead of a `document` block -- this is exactly the
+    // reference app's OWN original prefix shape (this file's header
+    // comment), so the "degrades the same way" confirmation the PDF branch
+    // cites does not even apply here: a cache_control-marked text block is
+    // the reference's well-measured case, not an adaptation.
+    resumeContentBlock = { type: "text", text, cache_control: { type: "ephemeral" } };
+  } else {
     return async () => UNSCORED;
   }
-
-  // Built ONCE per resume (not per job): this object's bytes are what must
-  // stay byte-identical across every call for the cache_control breakpoint
-  // below to actually hit a warm cache on the second and later calls in a
-  // search's batch.
-  const resumeDocument: Anthropic.Beta.Messages.BetaRequestDocumentBlock = {
-    ...buildPdfDocumentBlock(resumeFileBytes),
-    // Ticket aff284b (reference app) -- everything up to and including
-    // this block is the cache breakpoint. Default TTL (5 minutes) is
-    // fine here: a search's whole scoring batch finishes in well under
-    // that window. See buildPdfDocumentBlock's own doc comment and this
-    // file's header comment for why this is a `document` block rather
-    // than the reference's single cache_control-marked text block.
-    //
-    // CACHE_MIN_PREFIX_TOKENS (reference's name for the real API's minimum
-    // cacheable-prefix length, ~1,024 tokens for a text prefix) is NOT
-    // reproduced as a constant here, deliberately: this file sends
-    // `cache_control` unconditionally, the same way the reference's own
-    // makeClaudeScorer does, and relies on the live API's own documented
-    // behavior for a too-short prefix -- silently creating no cache entry
-    // (`cache_creation_input_tokens: 0`, scored normally at full price)
-    // rather than erroring. See test/scoring.test.ts's "too short to
-    // cache" coverage, and this ticket's manual live-API verification,
-    // for confirmation that a PDF document block degrades the same way a
-    // text block does.
-    cache_control: { type: "ephemeral" },
-  };
 
   return async function scoreJob(job: ScorableJob): Promise<ScoredJobFields> {
     const response = await client.beta.messages.create({
@@ -509,7 +535,7 @@ export function createClaudeScoreJob(
           role: "user",
           content: [
             { type: "text", text: SCORING_PREAMBLE },
-            resumeDocument,
+            resumeContentBlock,
             { type: "text", text: buildJobSuffix(job) },
           ],
         },

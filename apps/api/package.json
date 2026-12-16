@@ -21,6 +21,7 @@
     "@fastify/multipart": "^10.1.9",
     "@friendly-job-finder/shared": "workspace:*",
     "fastify": "^5.1.0",
+    "fflate": "0.8.4",
     "pg": "^8.13.1",
     "playwright": "1.65.2"
   },

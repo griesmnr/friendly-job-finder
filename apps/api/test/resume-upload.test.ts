@@ -214,6 +214,8 @@ describe("POST /resumes -- the happy path", () => {
       "createdAt",
       "fileName",
       "fileSize",
+      // Ticket b16765a: formatSupported joined the field set.
+      "formatSupported",
       "id",
       "name",
       "selectedForScoring",
@@ -222,6 +224,7 @@ describe("POST /resumes -- the happy path", () => {
     expect(created.fileName).toBe("tailored.pdf");
     expect(created.contentType).toBe("application/pdf");
     expect(created.selectedForScoring).toBe(false);
+    expect(created.formatSupported).toBe(true);
     expect(created.fileSize).toBe(
       Buffer.from("%PDF-1.4 fake resume bytes for test purposes only").length,
     );

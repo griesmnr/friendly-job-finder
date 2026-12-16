@@ -13,12 +13,15 @@ import {
   type ResumeAnalyzer,
   createClaudeResumeAnalyzer,
   disabledResumeAnalyzer,
+  isSupportedResumeContentType,
   mergeTitleSuggestions,
   parseAnalysisResponse,
   runResumeAnalysis,
   sanitizeTitles,
   splitConjoinedTitles,
 } from "../src/resumes/analysis.js";
+import { DOCX_CONTENT_TYPE } from "../src/resumes/docx-text.js";
+import { buildTestDocx, buildZipWithoutDocumentXml } from "./helpers/docx-fixture.js";
 
 // --------------------------------------------------------------------------
 // Pure unit tests: no Postgres, no network. Every Anthropic interaction
@@ -233,12 +236,18 @@ describe("createClaudeResumeAnalyzer", () => {
     expect(calls).toHaveLength(1);
   });
 
-  it("skips non-PDF uploads (e.g. .docx) without making any API call", async () => {
+  // Ticket b16765a: .docx moved from "always skipped" to "analyzed via
+  // extracted text" -- see the "createClaudeResumeAnalyzer (.docx)" describe
+  // block below for that behavior. This test now pins the STILL-skipped
+  // case: a format that is neither PDF nor .docx (e.g. legacy .doc, which
+  // the splash page's file picker also accepts -- see analyze()'s own
+  // comment on why upload does no content-type validation at all).
+  it("skips a still-unsupported format (e.g. legacy .doc) without making any API call", async () => {
     const { client, calls } = fakeClient(textReply(GOOD_REPLY));
 
     const outcome = await createClaudeResumeAnalyzer(client).analyze({
-      fileBytes: Buffer.from("PK\u0003\u0004 a docx is a zip"),
-      contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      fileBytes: Buffer.from("legacy .doc bytes (not actually valid OLE2, for this test)"),
+      contentType: "application/msword",
     });
 
     expect(outcome).toEqual({ status: "skipped", reason: "unsupported_content_type" });
@@ -281,6 +290,119 @@ describe("createClaudeResumeAnalyzer", () => {
       }),
     ).rejects.toBe(failure);
     expect(calls).toHaveLength(1);
+  });
+});
+
+// ----------------------------------------------------------------------
+// .docx (ticket b16765a). Text is extracted locally (src/resumes/
+// docx-text.ts) and sent as a `text` content block instead of a
+// `document` block -- see that module's header comment for why text
+// extraction, not server-side PDF conversion, was chosen. Every fixture
+// here is an in-memory .docx built by test/helpers/docx-fixture.ts from
+// plain string literals (all invented), never a committed binary file.
+// ----------------------------------------------------------------------
+describe("createClaudeResumeAnalyzer (.docx)", () => {
+  const DOCX_BYTES = buildTestDocx([
+    "Jordan Avery",
+    "jordan.avery@example.com -- 555-0101",
+    "Backend Engineer with six years of distributed-systems experience.",
+  ]);
+
+  it("extracts the .docx's text and sends it as a `text` content block, not a `document` block", async () => {
+    const { client, calls } = fakeClient(textReply(GOOD_REPLY));
+
+    const outcome = await createClaudeResumeAnalyzer(client).analyze({
+      fileBytes: DOCX_BYTES,
+      contentType: DOCX_CONTENT_TYPE,
+    });
+
+    expect(calls).toHaveLength(1);
+    const content = calls[0].messages[0].content as Anthropic.Beta.Messages.BetaContentBlockParam[];
+    expect(content[0]).toEqual({
+      type: "text",
+      text: "Jordan Avery\njordan.avery@example.com -- 555-0101\nBackend Engineer with six years of distributed-systems experience.",
+    });
+    // Same second block (the fixed instruction) as the PDF path -- only
+    // the resume-delivery mechanism differs by format.
+    expect(content[1]).toEqual({ type: "text", text: expect.any(String) });
+
+    expect(outcome).toEqual({
+      status: "analyzed",
+      analysis: { suggestedTitles: GOOD_TITLES, summary: GOOD_REPLY.summary },
+    });
+  });
+
+  it("accepts a .docx content type with parameters and different casing, same as the PDF path", async () => {
+    const { client, calls } = fakeClient(textReply(GOOD_REPLY));
+    await createClaudeResumeAnalyzer(client).analyze({
+      fileBytes: DOCX_BYTES,
+      contentType: `${DOCX_CONTENT_TYPE.toUpperCase()} ; charset=binary`,
+    });
+    expect(calls).toHaveLength(1);
+  });
+
+  it("skips a file labelled .docx whose bytes cannot be read as one (not a zip), without making any API call", async () => {
+    const { client, calls } = fakeClient(textReply(GOOD_REPLY));
+
+    const outcome = await createClaudeResumeAnalyzer(client).analyze({
+      fileBytes: Buffer.from("definitely not a docx"),
+      contentType: DOCX_CONTENT_TYPE,
+    });
+
+    expect(outcome).toEqual({ status: "skipped", reason: "not_a_docx" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("skips a file labelled .docx that is a valid zip but has no word/document.xml part, without making any API call", async () => {
+    const { client, calls } = fakeClient(textReply(GOOD_REPLY));
+
+    const outcome = await createClaudeResumeAnalyzer(client).analyze({
+      fileBytes: buildZipWithoutDocumentXml(),
+      contentType: DOCX_CONTENT_TYPE,
+    });
+
+    expect(outcome).toEqual({ status: "skipped", reason: "not_a_docx" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("skips a .docx with no visible text, without making any API call", async () => {
+    const { client, calls } = fakeClient(textReply(GOOD_REPLY));
+
+    const outcome = await createClaudeResumeAnalyzer(client).analyze({
+      fileBytes: buildTestDocx([]),
+      contentType: DOCX_CONTENT_TYPE,
+    });
+
+    expect(outcome).toEqual({ status: "skipped", reason: "not_a_docx" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("propagates API failures for a .docx the same way as for a PDF", async () => {
+    const failure = new Anthropic.APIConnectionTimeoutError();
+    const { client, calls } = fakeClient(failure);
+
+    await expect(
+      createClaudeResumeAnalyzer(client).analyze({
+        fileBytes: DOCX_BYTES,
+        contentType: DOCX_CONTENT_TYPE,
+      }),
+    ).rejects.toBe(failure);
+    expect(calls).toHaveLength(1);
+  });
+});
+
+describe("isSupportedResumeContentType", () => {
+  it("accepts PDF and .docx, with parameters and any casing", () => {
+    expect(isSupportedResumeContentType("application/pdf")).toBe(true);
+    expect(isSupportedResumeContentType("Application/PDF; charset=binary")).toBe(true);
+    expect(isSupportedResumeContentType(DOCX_CONTENT_TYPE)).toBe(true);
+    expect(isSupportedResumeContentType(`${DOCX_CONTENT_TYPE.toUpperCase()}; x=1`)).toBe(true);
+  });
+
+  it("rejects anything else, including legacy .doc", () => {
+    expect(isSupportedResumeContentType("application/msword")).toBe(false);
+    expect(isSupportedResumeContentType("text/plain")).toBe(false);
+    expect(isSupportedResumeContentType("image/png")).toBe(false);
   });
 });
 

@@ -17,7 +17,7 @@ import {
   userHasResume,
 } from "../db/queries.js";
 import type { Resume } from "../db/types.js";
-import type { ResumeAnalysisScheduler } from "./analysis.js";
+import { type ResumeAnalysisScheduler, isSupportedResumeContentType } from "./analysis.js";
 import {
   MAX_RESUME_SIZE_BYTES,
   MAX_SELECTED_RESUMES_FOR_SCORING,
@@ -108,6 +108,9 @@ function toResumeSummaryResponse(resume: Resume): ResumeSummaryResponse {
     fileSize: resume.fileSize,
     selectedForScoring: resume.selectedForScoring,
     createdAt: resume.createdAt.toISOString(),
+    // Ticket b16765a: computed from contentType alone, not stored -- see
+    // ResumeSummaryResponse.formatSupported's own doc comment.
+    formatSupported: isSupportedResumeContentType(resume.contentType),
   };
 }
 
