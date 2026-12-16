@@ -2175,14 +2175,18 @@ export default function PreferencesPage() {
                       // `@media (prefers-reduced-motion: reduce)` variant
                       // (no config needed, enabled by default) -- it wins
                       // over animate-spin for anyone who has asked their
-                      // OS/browser for less motion, while the label change
-                      // above (which already carries the meaning, per the
+                      // OS/browser for less motion, while the pending-reason
+                      // paragraph below (which explains the state, per the
                       // ticket) still applies either way.
                       className="h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent motion-reduce:animate-none"
                     />
                   )}
                 </span>
                 {saveState === "saving" ? "Saving..." : "Save search preferences"}
+                <span
+                  aria-hidden="true"
+                  className="ml-2 inline-flex h-4 w-4 shrink-0 items-center justify-center"
+                />
               </Button>
               <output data-testid="save-preferences-status" aria-live="polite" className="text-sm">
                 {saveState === "error" && "Something went wrong. Mind trying again?"}
