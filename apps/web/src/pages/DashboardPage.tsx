@@ -2270,7 +2270,7 @@ function ApplicationPreferencesNudge({ onDismiss }: { onDismiss: () => void }) {
 }
 
 /**
- * A user with no applications yet. Matches the splash page's voice
+ * A user with no jobs to apply for yet. Matches the splash page's voice
  * (warm, first-person, no corporate "No data available") rather than a
  * blank page or a generic placeholder.
  *
@@ -2317,7 +2317,7 @@ function EmptyState({
           <CardTitle className="text-xl">Nothing to show yet</CardTitle>
           {searchPreferencesConfigured === true && (
             <CardDescription className="max-w-sm text-base">
-              No applications yet -- try running a search.
+              No jobs to apply for yet -- try running a search.
             </CardDescription>
           )}
           {searchPreferencesConfigured === false && (
