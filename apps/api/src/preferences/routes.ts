@@ -544,7 +544,7 @@ export function registerPreferencesRoutes(
    * whatever the answer would have been. df070c1's design deliberately
    * breaks never-asking (new titles from a new resume will arrive
    * directly in the chip field of a user who has already curated it), so
-   * the guarantee has to live in stored state instead. Two changes here:
+   * the guarantee has to live in stored state instead. Three changes here:
    *
    *  - DISMISSED TITLES ARE SUBTRACTED from the union
    *    (findDismissedJobTitleKeys). A title this user has ever removed is
@@ -562,6 +562,42 @@ export function registerPreferencesRoutes(
    *    resurrected every one of those against an exact-text match. See
    *    src/validation/jobTitleKey.ts.
    *
+   *  - TITLES SHE ALREADY HAS ARE ALSO SUBTRACTED from the union (ticket
+   *    edda5df), by the same jobTitleKey and for a related but distinct
+   *    reason: MAX_UNION_SUGGESTED_TITLES was never meant to bound how
+   *    many titles she may accumulate, only how many are thrown at her at
+   *    once. Before this, a title she KEPT (saved in
+   *    search_preferences.title_include) stayed in the union and went on
+   *    consuming a cap slot forever -- not dismissed (no row is written
+   *    for a title she keeps), just permanently in the way. A user
+   *    holding 16 kept titles had all 16 slots occupied by titles she
+   *    already had, so a newly analyzed resume's genuinely new 17th title
+   *    was never reachable. THIS IS A PRE-EMPTIVE FIX: the silence is not
+   *    user-visible today. b5ab1b8's client, which merges this answer into
+   *    her chip field and highlights whatever is new, only runs for a user
+   *    who is not yet `configured` -- and such a user has no saved
+   *    title_include at all, so kept titles cannot have consumed her cap in
+   *    that flow. It becomes user-visible when df070c1's child 2 lifts
+   *    f1e686b's gate and starts serving suggestions to a CONFIGURED user,
+   *    who does have saved titles: then "new" would always be empty and
+   *    nothing would ever highlight -- indistinguishable from "this resume
+   *    had nothing new to offer". Fixed now so that ticket inherits a
+   *    working endpoint rather than a silent one.
+   *
+   *    "ALREADY HAS" MEANS HER SAVED title_include, NOT an unsaved
+   *    client-side draft. The server has no visibility into chips she has
+   *    added or removed in the browser but not yet saved -- there is no
+   *    endpoint that reports a draft, and this ticket deliberately does
+   *    not add one. Consequence: a title she is drafting-but-has-not-
+   *    saved-yet can still be offered here as though she did not have it
+   *    (it is, as far as the server knows, not yet hers), and a title she
+   *    has drafted OUT (removed from the chip field, not yet saved) is
+   *    still subtracted, because her last SAVE still has it. Either way
+   *    this is a transient disagreement that resolves itself the moment
+   *    she saves; it is no worse than the pre-existing gap where this
+   *    route already has no idea what is in an unsaved draft for any
+   *    other reason (e.g. dismissal only ever acts on saves, too).
+   *
    *  - WHAT THIS ROUTE SERVES IS RECORDED as seen (recordSeenJobTitles),
    *    which is what later lets PUT /preferences tell "she removed this"
    *    from "she never saw this". Recording at serve time is the whole
@@ -569,14 +605,15 @@ export function registerPreferencesRoutes(
    *    1797500000000_create-seen-job-titles.ts header for the two traps
    *    that rule out reconstructing it at save time.
    *
-   * ORDER MATTERS, AND THE CAP GOES LAST: subtract the dismissed titles
-   * from the UNCAPPED union, then cap. Capping first would let a title
-   * the user already dismissed consume one of the
-   * MAX_UNION_SUGGESTED_TITLES slots and silently cost her a genuinely
-   * new suggestion she has never seen. Only the post-cap list is
-   * recorded, for the same reason in the other direction: a title the cap
-   * dropped was never shown to her, so it must not count as seen, or her
-   * next save would dismiss it.
+   * ORDER MATTERS, AND THE CAP GOES LAST: subtract BOTH the dismissed
+   * titles and the already-kept titles from the UNCAPPED union, then cap.
+   * Capping first would let a title the user already dismissed OR already
+   * has consume one of the MAX_UNION_SUGGESTED_TITLES slots and silently
+   * cost her a genuinely new suggestion she has never seen -- capping
+   * first is exactly how edda5df's bug happened. Only the post-cap list
+   * is recorded, for the same reason in the other direction: a title the
+   * cap dropped was never shown to her, so it must not count as seen, or
+   * her next save would dismiss it.
    *
    * THE RECORDING IS AWAITED, not fire-and-forget: if it fails, this
    * route fails. A 500 here is a blank chip field (apps/web treats any
@@ -607,13 +644,21 @@ export function registerPreferencesRoutes(
   app.get("/preferences/suggested-titles", { preHandler: requireSession }, async (request) => {
     const user = request.authUser as NonNullable<typeof request.authUser>;
 
-    const [{ suggestedTitles, unanalyzedResumeIds }, dismissedKeys] = await Promise.all([
-      findResumeTitleSuggestionsForUser(user.id),
-      findDismissedJobTitleKeys(user.id),
-    ]);
-    // Subtract by KEY, THEN cap -- see the two notes above.
+    const [{ suggestedTitles, unanalyzedResumeIds }, dismissedKeys, preferences] =
+      await Promise.all([
+        findResumeTitleSuggestionsForUser(user.id),
+        findDismissedJobTitleKeys(user.id),
+        findSearchPreferences(user.id),
+      ]);
+    // Titles she already has, keyed the same way dismissals are (ticket
+    // edda5df). SAVED, not drafted: see the big comment above for why.
+    const keptKeys = new Set((preferences?.titleInclude ?? []).map(jobTitleKey));
+    // Subtract (dismissed, then kept) by KEY, THEN cap -- see the notes above.
     const offeredTitles = suggestedTitles
-      .filter((title) => !dismissedKeys.has(jobTitleKey(title)))
+      .filter((title) => {
+        const key = jobTitleKey(title);
+        return !dismissedKeys.has(key) && !keptKeys.has(key);
+      })
       .slice(0, MAX_UNION_SUGGESTED_TITLES);
 
     await recordSeenJobTitles(user.id, offeredTitles.filter(isRecordableTitle));

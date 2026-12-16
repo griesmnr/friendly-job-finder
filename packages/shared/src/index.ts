@@ -344,12 +344,17 @@ export interface SearchPreferencesResponse {
 /**
  * The wire contract for GET /preferences/suggested-titles
  * (apps/api/src/preferences/routes.ts, ticket c025609): job titles
- * inferred from the signed-in user's most recent resume, for the
- * preferences page to pre-fill as title chips.
+ * inferred from the union of the signed-in user's analyzed resumes
+ * (ticket fcd575c), for the preferences page to pre-fill as title chips.
  *
- * `suggestedTitles` is always an array, never null: "no resume", "not
- * analyzed yet", "analysis failed" and "nothing to suggest" all answer
- * `[]`.
+ * `suggestedTitles` holds titles the user does NOT already have and has
+ * never dismissed (tickets 43b1ee8 and edda5df) -- titles she has
+ * dismissed, and titles already saved in her own title_include, are both
+ * subtracted before the cap is applied, so a user who already holds a
+ * full set of kept titles can still be offered a genuinely new one from a
+ * later resume. It is always an array, never null: "no resume", "not
+ * analyzed yet", "analysis failed" and "nothing [new] to suggest" all
+ * answer `[]`.
  */
 export interface SuggestedTitlesResponse {
   suggestedTitles: string[];
