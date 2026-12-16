@@ -2306,6 +2306,72 @@ describe("PreferencesPage", () => {
       expect(screen.queryByTestId("save-preferences-spinner")).not.toBeInTheDocument();
     });
 
+    it("an uncommitted keystroke followed by a suggestions request that never settles still releases Save via the wall-clock backstop, with no leaked timer (ticket d1cf7b0, required fix F1)", async () => {
+      // THE PROOF ticket d1cf7b0 was missing. The suppression swap in
+      // that ticket (prefillStillPossible now reads
+      // titlesEmptiedByUserRef, not titlesTouchedRef) makes the
+      // suggestions retry loop MORE PERMISSIVE after an uncommitted
+      // keystroke than it used to be: before that ticket, the same
+      // keystroke set titlesTouchedRef and made prefillStillPossible
+      // return false, ending the loop early (`setSuggestedTitles([])`)
+      // instead of letting it run its full course. That means
+      // `suggestedTitles` can now stay `null` for LONGER after a
+      // keystroke than before -- and `suggestedTitles === null` is one
+      // of `suggestionsLoading`'s two conjuncts (the same flag that
+      // disables Save). The reason this is still safe is a four-step
+      // argument (markTitlesTouched runs before the setter inside
+      // handleTitleChange; the draft restore sets the ref and the state
+      // together; every case where the loop is now more permissive is
+      // therefore already a case where `titlesTouched` is true; `true`
+      // kills `suggestionsLoading`'s OTHER conjunct regardless of how
+      // long `suggestedTitles` stays null) -- and a four-step argument
+      // is exactly what this project's own history says to test, not
+      // trust: the Save gate has survived five prior reviews on this
+      // exact property for that reason.
+      //
+      // Same hung-fetch technique as the backstop test immediately
+      // above (no AbortController/deadline on getSuggestedTitles, so a
+      // request that never resolves or rejects can only be released by
+      // the independent wall-clock gateBackstop) -- with an uncommitted
+      // keystroke typed first, which is the one new way this ticket
+      // lets the loop stay alive longer than it used to.
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((url: string) =>
+          url === SUGGESTIONS_URL
+            ? new Promise<Response>(() => {})
+            : Promise.resolve(jsonResponse(EMPTY_PREFERENCES)),
+        ),
+      );
+
+      await renderReady();
+      expect(screen.getByTestId("save-preferences-button")).toBeDisabled();
+
+      fireEvent.change(screen.getByTestId("title-chip-input"), { target: { value: "s" } });
+
+      // Enabled immediately -- titlesTouched's own, UNCHANGED Save-gate
+      // job (suggestionsLoading's second conjunct), independent of
+      // whether the retry loop itself is still running underneath.
+      expect(screen.getByTestId("save-preferences-button")).not.toBeDisabled();
+      expect(screen.queryByTestId("save-preferences-pending-reason")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
+
+      // 600,000ms: the same long-horizon bound this project's prior
+      // never-stuck proofs use (ticket 5d018d4's own "NEVER leaves Save
+      // stuck disabled" tests above, ~14.6x the retry schedule). Save
+      // must stay enabled THROUGHOUT, not just at the two endpoints.
+      await advance(600_000);
+
+      expect(screen.getByTestId("save-preferences-button")).not.toBeDisabled();
+      expect(screen.queryByTestId("save-preferences-pending-reason")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
+      // No timer is left running in the background -- the hung fetch
+      // never produced a second loop iteration (there was never a
+      // result to react to), and the mount-time gateBackstop fired
+      // exactly once and is gone, same as the backstop test above.
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
     it("pins titlesTouched as a Save re-enable path: one keystroke in the title field mid-analysis re-enables Save (required fix 2 -- correct, must not change)", async () => {
       // This is NOT a bug and must not be "fixed" by a future refactor.
       // That same keystroke cancels the suggestions fetch outright,
