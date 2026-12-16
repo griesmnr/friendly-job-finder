@@ -346,13 +346,19 @@ export function createSearchScheduler(
   const scoringInFlight = new Set<Promise<void>>();
 
   app.addHook("onClose", async () => {
-    // STEP 1: drain every in-flight SEARCH run first. A search run is the
-    // ONLY thing that ever dispatches a new scoring call (runOneSource's
-    // dispatchScoring, src/search/run.ts), so in the NORMAL case -- every
-    // run tracked here actually finishes inside
-    // SEARCH_RUN_DRAIN_TIMEOUT_MS -- `scoringInFlight` has stopped growing
-    // by the time this await returns, making step 2's snapshot-and-wait
-    // exact, not a race against new arrivals.
+    // STEP 1: drain every in-flight SEARCH run first. There are now TWO
+    // dispatchers of scoring calls, not one: a run's own dispatchScoring
+    // (runOneSource, src/search/run.ts), and the post-run re-score sweep
+    // it kicks off via sweep() below (ticket 50c8135). The promise tracked
+    // here per user is run()'s own promise, which resolves as soon as it
+    // CALLS sweep() -- not once the sweep it starts has finished
+    // dispatching (sweep() is fire-and-forget by design; see its own doc
+    // comment). So even in the NORMAL case where every run tracked here
+    // finishes inside SEARCH_RUN_DRAIN_TIMEOUT_MS, `scoringInFlight` can
+    // still be growing from an in-progress sweep by the time this await
+    // returns -- step 2's snapshot-and-wait below is NOT exact, and does
+    // race against those arrivals. See step 2's own comment for how that
+    // gap is handled.
     //
     // Bounded by SEARCH_RUN_DRAIN_TIMEOUT_MS (ticket ff08ead) so a
     // genuinely stuck search run can't block shutdown past this drain's

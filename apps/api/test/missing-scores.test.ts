@@ -17,8 +17,12 @@ import {
 } from "../src/db/queries.js";
 import type { AnthropicMessagesClient } from "../src/integrations/anthropic/client.js";
 import { AI_FEATURES } from "../src/integrations/anthropic/usage.js";
+import {
+  createBoundedScoreJob,
+  createScoringConcurrencyLimiter,
+} from "../src/matching/scoreBatch.js";
 import { SCORING_MODEL } from "../src/matching/scoring.js";
-import type { ScorableJob, ScoredJobFields } from "../src/matching/scoring.js";
+import type { ScorableJob, ScoreJobFn, ScoredJobFields } from "../src/matching/scoring.js";
 import { type ScoringClaims, createScoringClaims } from "../src/matching/scoringClaims.js";
 import {
   MISSING_SCORE_SWEEP_CAP,
@@ -1372,6 +1376,83 @@ describe("sweepMissingScores concurrency: a pair is never scored twice", () => {
     expect(calls).toEqual([]);
     expect(await scoredPairs()).toEqual([]);
     expect(claims).toBeDefined();
+  });
+});
+
+describe("sweepMissingScores: bounded concurrency under the shared limiter (ticket 50c8135)", () => {
+  it("acceptance criterion: six missing pairs dispatched at once never exceed the shared limiter's cap of 2 in-flight calls", async () => {
+    // Every other sweep test in this file wraps its scorer in a plain
+    // un-limited fake (fakeScorers above) -- that proves the sweep's
+    // RESULTS are correct, but proves nothing about concurrency, because
+    // nothing in those fakes can ever be exceeded. This test uses the
+    // REAL createBoundedScoreJob + createScoringConcurrencyLimiter pair
+    // (src/matching/scoreBatch.ts) -- the same thing
+    // MissingScoreSweepDeps.scoring's own doc comment says every
+    // production ScoringTarget is already wrapped in -- so a regression
+    // that let the sweep bypass the limiter (e.g. by calling the
+    // underlying scorer directly, or building its own per-pair limiter)
+    // would show up here as `maxActive` exceeding the cap.
+    const app = loggingApp([]);
+    const user = await createUser("bounded-sweep@example.com");
+    const [resumeId] = await checkedResumes(user.id, 1);
+    const total = 6;
+    for (let i = 0; i < total; i += 1) {
+      await searchApplication(user.id);
+    }
+
+    let active = 0;
+    let maxActive = 0;
+    const releases: Array<() => void> = [];
+    const fakeScoreJob: ScoreJobFn = async () => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise<void>((resolve) => releases.push(resolve));
+      active -= 1;
+      return FULL_SCORE;
+    };
+
+    const concurrency = 2;
+    const limiter = createScoringConcurrencyLimiter(concurrency);
+    const bounded = createBoundedScoreJob(fakeScoreJob, limiter);
+    const targets: ScoringTarget[] = [{ resumeId, scoreJob: bounded }];
+
+    const outcomePromise = sweepMissingScores(app, user.id, {
+      scoring: targets,
+      claims: createScoringClaims(),
+      createdBefore: AFTER_EVERYTHING,
+    });
+
+    // All six pairs are dispatched together (sweepMissingScores's own
+    // dispatch loop never awaits one pair before starting the next), so
+    // only `concurrency` of them should ever be inside the fake scorer at
+    // once, however many are queued behind the limiter.
+    await waitUntil(() => active === concurrency);
+    expect(active).toBe(concurrency);
+    expect(maxActive).toBe(concurrency);
+
+    // Release the in-flight calls one at a time, exactly like
+    // scoreBatch.test.ts's own limiter proof: each release frees one slot,
+    // which the semaphore immediately hands to the next queued pair, so
+    // `active` dips by one and climbs straight back to `concurrency`
+    // (never above it) until the queue runs out.
+    let released = 0;
+    while (released < total) {
+      const release = releases.shift();
+      expect(release).toBeDefined();
+      release?.();
+      released += 1;
+      const remaining = total - released;
+      const expectedActive = Math.min(concurrency, remaining);
+      await waitUntil(() => active === expectedActive);
+      expect(active).toBeLessThanOrEqual(concurrency);
+    }
+
+    const outcome = await outcomePromise;
+    expect(outcome.attempted).toBe(total);
+    expect(outcome.scored).toBe(total);
+    expect(maxActive).toBe(concurrency);
+    expect(await scoredPairs()).toHaveLength(total);
+    await app.close();
   });
 });
 
