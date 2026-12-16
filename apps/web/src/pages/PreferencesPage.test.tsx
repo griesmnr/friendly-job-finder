@@ -2273,6 +2273,456 @@ describe("PreferencesPage", () => {
   });
 
   // --------------------------------------------------------------------
+  // A resume added ON the preferences page (ticket 5d018d4). Ticket
+  // 4c74773's scope item 5 claimed this case and did not deliver it:
+  // Nicole hit it within minutes of that merge, saved ungated, and never
+  // saw the five new titles her second resume produced. Two independent
+  // causes, both pinned below:
+  //   (a) the suggestions effect was keyed on [loadState, configured]
+  //       alone, so once the mount-time loop had ended, a resume added
+  //       here started a server-side analysis NOTHING was polling for;
+  //   (b) the gate flag required an EMPTY title field, so it was
+  //       structurally false forever once any chips existed -- fixing (a)
+  //       alone would have changed nothing about Save.
+  // These tests therefore assert the poll AND the gate, including for a
+  // field that is already full of the first resume's chips, which is the
+  // case the old flag could not express.
+  // --------------------------------------------------------------------
+  describe("a resume added ON the preferences page (ticket 5d018d4)", () => {
+    const BOUND_MS = SUGGESTION_RETRY_DELAYS_MS.reduce((total, ms) => total + ms, 0);
+
+    beforeEach(() => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    async function advance(ms: number) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    }
+
+    /**
+     * A fetch stub whose GET /preferences/suggested-titles answers out of
+     * MUTABLE server state rather than a canned sequence, because the two
+     * facts this ticket turns on are both properties of that endpoint's
+     * real behaviour (apps/api/src/preferences/routes.ts):
+     *
+     *  1. It answers the UNION of every analysed resume's titles. While
+     *     resume 2 is being analysed it therefore keeps answering resume
+     *     1's titles with `pending: true` -- a NON-EMPTY answer that means
+     *     "still working". A canned sequence of empty-then-full bodies
+     *     would quietly hide that, and it is exactly what made the gate
+     *     release instantly for a later resume.
+     *  2. `pending` is true while any of the user's unanalysed resumes is
+     *     being analysed in-process, and POST /resumes claims that
+     *     synchronously inside schedule() BEFORE it answers -- so the
+     *     first poll after a successful upload already sees it. The POST
+     *     handler below flips `pending` for the same reason, instead of
+     *     leaving the test to simulate a server-side fact the client is
+     *     entitled to rely on.
+     *
+     * `finishAnalysis` is the other half: the analysis stored its titles,
+     * so the union now carries them and `pending` drops.
+     */
+    function stubAnalysisApi(
+      initial: { suggestedTitles: string[]; pending: boolean },
+      options: {
+        preferences?: SearchPreferencesResponse;
+        /** 1-based call index from which the suggestions fetch never settles. */
+        hangFromCall?: number;
+        /** 1-based call index from which the suggestions fetch answers 500. */
+        failFromCall?: number;
+        /** Status for POST /resumes, when it must fail (no analysis starts). */
+        uploadStatus?: number;
+      } = {},
+    ) {
+      const server = { ...initial };
+      let suggestionCalls = 0;
+      let uploads = 0;
+      const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+        const method = (init?.method ?? "GET").toUpperCase();
+
+        if (url === SUGGESTIONS_URL) {
+          suggestionCalls += 1;
+          if (options.hangFromCall !== undefined && suggestionCalls >= options.hangFromCall) {
+            return new Promise<Response>(() => {});
+          }
+          if (options.failFromCall !== undefined && suggestionCalls >= options.failFromCall) {
+            return Promise.resolve(jsonResponse({ error: "internal" }, 500));
+          }
+          return Promise.resolve(
+            jsonResponse({ suggestedTitles: server.suggestedTitles, pending: server.pending }),
+          );
+        }
+
+        if (url === RESUMES_URL && method === "GET") {
+          return Promise.resolve(jsonResponse({ resumes: [] }));
+        }
+
+        if (url === RESUMES_URL && method === "POST") {
+          if (options.uploadStatus !== undefined) {
+            return Promise.resolve(
+              jsonResponse(
+                {
+                  statusCode: options.uploadStatus,
+                  code: "FST_REQ_FILE_TOO_LARGE",
+                  error: "Payload Too Large",
+                  message: "request file too large, please check multipart config",
+                },
+                options.uploadStatus,
+              ),
+            );
+          }
+          uploads += 1;
+          // See 2. above -- the analysis is already claimed by the time
+          // the client sees this response.
+          server.pending = true;
+          return Promise.resolve(
+            jsonResponse(makeResume({ id: `added-resume-${uploads}`, name: `Resume ${uploads}` })),
+          );
+        }
+
+        return Promise.resolve(jsonResponse(options.preferences ?? EMPTY_PREFERENCES));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      return {
+        suggestionCalls: () => suggestionCalls,
+        finishAnalysis(titles: string[]) {
+          server.suggestedTitles = titles;
+          server.pending = false;
+        },
+      };
+    }
+
+    async function renderReady() {
+      const mounted = render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("add-resume-submit")).toBeInTheDocument();
+      });
+      return mounted;
+    }
+
+    /** Uploads one resume through the page's own "Add a resume" form. */
+    async function addResumeOnPage(expectedRowCount: number) {
+      const file = new File(["%PDF-1.4"], "resume.pdf", { type: "application/pdf" });
+      fireEvent.change(screen.getByTestId("add-resume-file-input"), {
+        target: { files: [file] },
+      });
+      fireEvent.click(screen.getByTestId("add-resume-submit"));
+      await waitFor(() => {
+        expect(screen.getAllByTestId(/^resume-row-/)).toHaveLength(expectedRowCount);
+      });
+    }
+
+    function chipTexts(): string[] {
+      return screen
+        .queryAllByTestId("title-chip")
+        .map((chip) => chip.firstChild?.textContent ?? "");
+    }
+
+    function saveButton(): HTMLElement {
+      return screen.getByTestId("save-preferences-button");
+    }
+
+    it("polls for the analysis, gates Save with its reason, and renders the chips -- for a resume added here AFTER the mount-time loop already ended", async () => {
+      // The exact failing timeline from the ticket. Mount answers
+      // pending:false with nothing to suggest, so the mount-time loop ends
+      // on its first answer and Save is live -- the state Nicole's page
+      // was in at 02:50:23, before she uploaded resume 2 at 02:50:40.
+      const api = stubAnalysisApi({ suggestedTitles: [], pending: false });
+      await renderReady();
+      await waitFor(() => {
+        expect(api.suggestionCalls()).toBe(1);
+      });
+      expect(saveButton()).not.toBeDisabled();
+
+      await addResumeOnPage(1);
+
+      // Re-armed: a poll goes out at once (on main, 02:50:40..50 saw NO
+      // POLLS AT ALL), and Save is gated with the visible reason 4c74773
+      // requires. Both awaited, not asserted bare: the gate flips in the
+      // same commit as the resume row addResumeOnPage waits for, while
+      // the poll is issued by the effect React runs after that commit.
+      await waitFor(() => {
+        expect(saveButton()).toBeDisabled();
+      });
+      await waitFor(() => {
+        expect(api.suggestionCalls()).toBe(2);
+      });
+      const reason = screen.getByTestId("save-preferences-pending-reason");
+      expect(reason).toBeVisible();
+      expect(reason).toHaveTextContent(/usually about 10 seconds/i);
+      expect(saveButton()).toHaveAccessibleDescription(/usually about 10 seconds/i);
+
+      // Keeps asking while the analysis runs, on the same ~2s cadence.
+      await advance(SUGGESTION_RETRY_DELAYS_MS[0]);
+      expect(api.suggestionCalls()).toBe(3);
+      expect(saveButton()).toBeDisabled();
+
+      // Her resume-2 titles, stored at 02:50:53 -- 3s after she had
+      // already saved and been redirected away on main.
+      api.finishAnalysis(["Business Systems Analyst", "Operations Analyst"]);
+      await advance(SUGGESTION_RETRY_DELAYS_MS[1]);
+
+      await waitFor(() => {
+        expect(chipTexts()).toEqual(["Business Systems Analyst", "Operations Analyst"]);
+      });
+      expect(saveButton()).not.toBeDisabled();
+      expect(screen.queryByTestId("save-preferences-pending-reason")).not.toBeInTheDocument();
+    });
+
+    it("gates Save for a later resume even though the field is ALREADY full of the first resume's chips, and keeps polling through a non-empty pending answer", async () => {
+      // Cause (b). Nicole: "it appeared that the chips from the first
+      // resume were there" -- and on main that alone made the gate
+      // impossible, since it required titleInclude to be empty. It also
+      // makes every poll answer non-empty from here on, which the loop's
+      // old `titles.length === 0` condition read as "done".
+      const api = stubAnalysisApi({
+        suggestedTitles: ["Backend Engineer", "Platform Engineer"],
+        pending: false,
+      });
+      await renderReady();
+      await waitFor(() => {
+        expect(chipTexts()).toEqual(["Backend Engineer", "Platform Engineer"]);
+      });
+      expect(saveButton()).not.toBeDisabled();
+
+      await addResumeOnPage(1);
+
+      await waitFor(() => {
+        expect(saveButton()).toBeDisabled();
+      });
+      // Gated WITH chips present: the two were mutually exclusive before.
+      expect(chipTexts()).toEqual(["Backend Engineer", "Platform Engineer"]);
+      // And the field says so too, for the same reason the button does --
+      // the two share one flag. Nothing new will actually land in these
+      // chips until ticket b5ab1b8 adds the merge-and-mark; what is true
+      // today, and what this says, is that a resume is being looked at.
+      expect(screen.getByTestId("title-suggestions-loading")).toBeInTheDocument();
+
+      // One poll on mount, one the upload armed.
+      await waitFor(() => {
+        expect(api.suggestionCalls()).toBe(2);
+      });
+      await advance(SUGGESTION_RETRY_DELAYS_MS[0]);
+      await advance(SUGGESTION_RETRY_DELAYS_MS[1]);
+      expect(api.suggestionCalls()).toBe(4);
+      expect(saveButton()).toBeDisabled();
+
+      api.finishAnalysis([
+        "Backend Engineer",
+        "Platform Engineer",
+        "Operations Analyst",
+        "Management Analyst",
+      ]);
+      await advance(SUGGESTION_RETRY_DELAYS_MS[2]);
+
+      await waitFor(() => {
+        expect(saveButton()).not.toBeDisabled();
+      });
+      // The chips themselves are deliberately UNCHANGED. Additively
+      // merging a later resume's titles into an already-curated field,
+      // with a visible marker for the new ones, is ticket b5ab1b8 (and
+      // Nicole's decision recorded on this one); what this ticket owes is
+      // that the analysis is polled for and Save is held while it runs.
+      expect(chipTexts()).toEqual(["Backend Engineer", "Platform Engineer"]);
+    });
+
+    it("NEVER leaves Save stuck disabled after an added resume: a request that never settles still releases the gate, 600,000ms later", async () => {
+      // The trap 4c74773's reviewer proved and this ticket's scope
+      // correction calls out: the old flag could not stick because it
+      // required an empty title field, and the new one no longer does.
+      // So the new signal needs its own long-horizon proof, not an
+      // argument by analogy. Mount answers normally; the poll the UPLOAD
+      // arms (call 2) never resolves or rejects at all -- a resumed
+      // sleeping laptop, a dead keep-alive socket, a hung body read --
+      // so no loop exit can ever run and only the re-armed loop's own
+      // wall-clock backstop can release Save.
+      const api = stubAnalysisApi({ suggestedTitles: [], pending: false }, { hangFromCall: 2 });
+      await renderReady();
+      expect(saveButton()).not.toBeDisabled();
+
+      await addResumeOnPage(1);
+      await waitFor(() => {
+        expect(saveButton()).toBeDisabled();
+      });
+      await waitFor(() => {
+        expect(api.suggestionCalls()).toBe(2);
+      });
+
+      // 600,000ms: ~14.6x the 41,000ms backstop, ~14.6x the whole retry
+      // schedule, and past every other bound in this component.
+      await advance(600_000);
+
+      await waitFor(() => {
+        expect(saveButton()).not.toBeDisabled();
+      });
+      expect(screen.queryByTestId("save-preferences-pending-reason")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
+      // Nothing spun in the background to get there: the hung request is
+      // still the only one outstanding.
+      expect(api.suggestionCalls()).toBe(2);
+      // And no timer is left behind once the gate has been released.
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("NEVER leaves Save stuck disabled with chips already in the field either -- the case the old flag could not have stuck on", async () => {
+      // The companion proof to the one above, on the state that actually
+      // matters for the new signal. The old flag was held safe partly by
+      // `titleInclude.length === 0`, which is false here, so this is the
+      // configuration where a careless in-flight signal would strand Save
+      // forever. Mount pre-fills chips, the upload arms a poll that never
+      // settles, and only the re-armed loop's own wall-clock backstop can
+      // let go.
+      const api = stubAnalysisApi(
+        { suggestedTitles: ["Backend Engineer", "Platform Engineer"], pending: false },
+        { hangFromCall: 2 },
+      );
+      await renderReady();
+      await waitFor(() => {
+        expect(chipTexts()).toEqual(["Backend Engineer", "Platform Engineer"]);
+      });
+
+      await addResumeOnPage(1);
+      await waitFor(() => {
+        expect(saveButton()).toBeDisabled();
+      });
+      await waitFor(() => {
+        expect(api.suggestionCalls()).toBe(2);
+      });
+
+      await advance(600_000);
+
+      await waitFor(() => {
+        expect(saveButton()).not.toBeDisabled();
+      });
+      expect(screen.queryByTestId("save-preferences-pending-reason")).not.toBeInTheDocument();
+      expect(chipTexts()).toEqual(["Backend Engineer", "Platform Engineer"]);
+      expect(api.suggestionCalls()).toBe(2);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("releases the gate when the retry window exhausts with the added resume's analysis still pending", async () => {
+      const api = stubAnalysisApi({ suggestedTitles: [], pending: false });
+      await renderReady();
+      await addResumeOnPage(1);
+      await waitFor(() => {
+        expect(saveButton()).toBeDisabled();
+      });
+
+      await advance(BOUND_MS * 2);
+
+      await waitFor(() => {
+        expect(saveButton()).not.toBeDisabled();
+      });
+      // The mount answer, the poll the upload armed, and one per scheduled
+      // retry -- then it stops asking for good.
+      const expectedCalls = 2 + SUGGESTION_RETRY_DELAYS_MS.length;
+      expect(api.suggestionCalls()).toBe(expectedCalls);
+      await advance(BOUND_MS * 2);
+      expect(api.suggestionCalls()).toBe(expectedCalls);
+    });
+
+    it("releases the gate when the re-armed suggestions fetch fails outright, and the user can still save", async () => {
+      const api = stubAnalysisApi({ suggestedTitles: [], pending: false }, { failFromCall: 2 });
+      await renderReady();
+      await addResumeOnPage(1);
+
+      await waitFor(() => {
+        expect(saveButton()).not.toBeDisabled();
+      });
+      expect(api.suggestionCalls()).toBe(2);
+      expect(screen.queryByTestId("save-preferences-pending-reason")).not.toBeInTheDocument();
+
+      fireEvent.click(saveButton());
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/dashboard");
+      });
+    });
+
+    it("supersedes the running loop when a second resume is added mid-analysis instead of running two, and leaks no timer on unmount", async () => {
+      const api = stubAnalysisApi({ suggestedTitles: [], pending: false });
+      const mounted = await renderReady();
+
+      await addResumeOnPage(1);
+      await waitFor(() => {
+        expect(api.suggestionCalls()).toBe(2);
+      });
+      await advance(SUGGESTION_RETRY_DELAYS_MS[0]);
+      expect(api.suggestionCalls()).toBe(3);
+
+      // Second resume while the first loop is still polling.
+      await addResumeOnPage(2);
+      await waitFor(() => {
+        expect(api.suggestionCalls()).toBe(4);
+      });
+
+      // If the superseded loop were still alive, each elapsed delay would
+      // now produce TWO requests instead of one.
+      await advance(SUGGESTION_RETRY_DELAYS_MS[0]);
+      expect(api.suggestionCalls()).toBe(5);
+      await advance(SUGGESTION_RETRY_DELAYS_MS[1]);
+      expect(api.suggestionCalls()).toBe(6);
+      expect(saveButton()).toBeDisabled();
+
+      // One loop's worth of pending timers -- its next retry and its one
+      // wall-clock backstop -- not two loops' worth.
+      expect(vi.getTimerCount()).toBe(2);
+
+      mounted.unmount();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("does not gate Save when the upload itself failed -- nothing is being analysed", async () => {
+      const api = stubAnalysisApi({ suggestedTitles: [], pending: false }, { uploadStatus: 413 });
+      await renderReady();
+      await waitFor(() => {
+        expect(api.suggestionCalls()).toBe(1);
+      });
+
+      const file = new File(["%PDF-1.4"], "huge.pdf", { type: "application/pdf" });
+      Object.defineProperty(file, "size", { value: 12_000_000 });
+      fireEvent.change(screen.getByTestId("add-resume-file-input"), {
+        target: { files: [file] },
+      });
+      fireEvent.click(screen.getByTestId("add-resume-submit"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("add-resume-error")).toBeInTheDocument();
+      });
+      expect(saveButton()).not.toBeDisabled();
+      expect(screen.queryByTestId("save-preferences-pending-reason")).not.toBeInTheDocument();
+      expect(api.suggestionCalls()).toBe(1);
+    });
+
+    it("does not gate Save for an already-configured user who adds a resume -- they are never offered suggestions at all", async () => {
+      // Ticket f1e686b / design 56050f5: a user with a saved preferences
+      // row never has suggestions fetched, so there is nothing for Save
+      // to wait on and holding it would be a wait with no payoff.
+      // Re-offering suggestions to a configured user is ticket df070c1,
+      // deliberately not decided here.
+      const api = stubAnalysisApi(
+        { suggestedTitles: [], pending: false },
+        { preferences: CLEARED_AND_SAVED_PREFERENCES },
+      );
+      await renderReady();
+      expect(api.suggestionCalls()).toBe(0);
+      expect(saveButton()).not.toBeDisabled();
+
+      await addResumeOnPage(1);
+      await advance(BOUND_MS);
+
+      expect(saveButton()).not.toBeDisabled();
+      expect(screen.queryByTestId("save-preferences-pending-reason")).not.toBeInTheDocument();
+      expect(api.suggestionCalls()).toBe(0);
+    });
+  });
+
+  // --------------------------------------------------------------------
   // Resume selection picker + "Add a resume" (ticket 7dff538, epic
   // 2876bb5 child E; POST /resumes itself landed with ticket 0c56e1f).
   // See stubResumeApi's own doc comment above for how these tests
