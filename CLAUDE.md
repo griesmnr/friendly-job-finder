@@ -126,6 +126,13 @@ Every ticket gets its own worktree and branch. Agents never work in /workspace d
   inventing its own version of the seam. Serialize: the foundation lands, the
   consumer adopts it. A file-overlap check catches this only if you run it
   against what the tickets will CREATE, not just what they will edit.
+- **Never let an agent background a long test run and then wait for it.** Five
+  agents stranded themselves this way on 2026-12-15/16: each backgrounded a
+  suite, then stopped to wait for a completion notification that never came
+  because nothing was tracking the job. Every one had to be pinged back. The
+  apps/api suite takes about three minutes and apps/web takes seconds, so
+  backgrounding buys nothing. Say so in the dispatch prompt: run tests in the
+  FOREGROUND and wait for them.
 - **Every agent's description names its model**, like `[sonnet] implement config loader` or `[opus] adversarial review auth`. The model parameter must match the description and the ticket's `model:` label.
 - Each agent prompt states the bug ID, worktree path and branch, acceptance criteria, and to commit on that branch only.
 - Agents do not merge, do not create tickets, and report back.
@@ -183,6 +190,21 @@ Claude, as PM, makes the final merge decision and performs the merge. It merges 
 5. `main` is green before the merge and green after it. If `main` is already red,
    the fix for that goes first, as its own ticket — never merge on top of a red
    `main` and plan to sort it out later.
+
+   **Run the gate with no agents active, and never trust a red main until you
+   have checked for concurrent test runs.** On 2026-12-16 a post-merge gate
+   came back red -- one apps/api failure and four apps/web failures -- with
+   seven concurrent vitest processes on the machine because another agent was
+   running its own suite. Both files passed in isolation (79/79 and 134/134)
+   and the re-run with the machine quiet was fully green. apps/web tests touch
+   no database at all, so this is not only the shared-Postgres problem in
+   ticket fcfd39a: concurrent suites cause CPU and timeout contention that
+   fails `waitFor`-based React tests too. The danger is specific -- rule 5 says
+   a red main is fixed before anything else, so the disciplined response to
+   that false red was to revert a correct, fully reviewed merge. Before acting
+   on a red gate: check `ps` for other vitest processes, re-run the failing
+   file in isolation, and re-run the suite once the machine is quiet. A red
+   that only appears under load is a contention report, not a defect report.
 
    git merge --no-ff ticket/<branch>
    git worktree remove .worktrees/<id>
