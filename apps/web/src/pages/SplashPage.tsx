@@ -433,6 +433,43 @@ export default function SplashPage() {
   // for why the real enforcement lives server-side instead.
   const canSignIn = uploadState === "success";
 
+  // Drives the Save button added by ticket dba7bb4, right beside the
+  // resume-name input. Deliberately mirrors the exact no-op condition
+  // handleNameBlur already uses (trimmed-empty, or unchanged from
+  // savedResumeName) rather than inventing a second notion of "nothing to
+  // save" -- the two must agree, or a button that looks clickable could
+  // fire a request handleNameBlur would have silently skipped, and vice
+  // versa.
+  const trimmedResumeName = resumeName.trim();
+  const hasUnsavedNameChange = trimmedResumeName !== "" && trimmedResumeName !== savedResumeName;
+  // Chosen behaviour for "nothing to save" (ticket dba7bb4): DISABLED,
+  // not enabled-and-harmless. handleNameBlur already no-ops in this same
+  // case, so an enabled button would either have to duplicate that no-op
+  // (pointless click) or fire a request the field's own blur path
+  // wouldn't -- disabling keeps the button and the field making the same
+  // promise. Ticket 4c74773 made "say why" a house rule for any disabled
+  // Save button rather than a silent grey-out, so nameSaveButtonReason
+  // below is rendered whenever this is why the button is disabled (not
+  // for the separate "a save is already in flight" case, which the
+  // "Saving..." label already explains -- NOR for a just-failed save:
+  // handleNameBlur's catch/else branch reverts resumeName to
+  // savedResumeName on failure, making hasUnsavedNameChange false for a
+  // reason that has nothing to do with "nothing to save". Without this
+  // exclusion (review finding, Fix A) the button would sit there
+  // claiming "No changes to save." directly beneath a status line
+  // saying the save just failed -- a contradiction, and exactly the
+  // moment the retry affordance this ticket exists to add would most
+  // be wanted. The button stays disabled either way (there genuinely
+  // is nothing different from savedResumeName to send until the user
+  // retypes), but it no longer states the WRONG reason why.
+  const isNameSaveButtonDisabled = nameSaveState === "saving" || !hasUnsavedNameChange;
+  const nameSaveButtonReason =
+    !hasUnsavedNameChange && nameSaveState !== "saving" && nameSaveState !== "error"
+      ? trimmedResumeName === ""
+        ? "Name can't be empty."
+        : "No changes to save."
+      : null;
+
   if (gateState === "checking") {
     // Deliberately bare, matching DashboardPage's own initial loading
     // state (ticket 6fd665c) -- this is either a brief fetch-in-flight
@@ -868,17 +905,72 @@ export default function SplashPage() {
                   <label htmlFor="resume-name" className="text-xs text-muted-foreground">
                     Saved as
                   </label>
-                  <input
-                    id="resume-name"
-                    data-testid="resume-name-input"
-                    type="text"
-                    aria-label="Resume name"
-                    value={resumeName}
-                    onChange={handleNameChange}
-                    onBlur={handleNameBlur}
-                    onKeyDown={handleNameKeyDown}
-                    className="mt-1 block w-full rounded-md border border-border bg-background px-2 py-1 text-sm font-medium text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
-                  />
+                  <div className="mt-1 flex items-center gap-2">
+                    <input
+                      id="resume-name"
+                      data-testid="resume-name-input"
+                      type="text"
+                      aria-label="Resume name"
+                      value={resumeName}
+                      onChange={handleNameChange}
+                      onBlur={handleNameBlur}
+                      onKeyDown={handleNameKeyDown}
+                      className="block w-full rounded-md border border-border bg-background px-2 py-1 text-sm font-medium text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
+                    />
+                    {/*
+                      Ticket dba7bb4: an explicit Save control beside the
+                      input, since Enter (handleNameKeyDown above, which
+                      just blurs) and blur (handleNameBlur) both already
+                      save but neither READS as saving to a visitor who
+                      hasn't been told that. This button calls
+                      handleNameBlur directly -- the SAME function, not a
+                      reimplementation -- so there is exactly one save
+                      path with three triggers, not two paths that could
+                      drift apart.
+
+                      onMouseDown here preventDefault()s so clicking this
+                      button doesn't itself blur the input first: without
+                      it, a real click fires mousedown (blurring the
+                      input, which fires handleNameBlur via onBlur) and
+                      THEN click (firing handleNameBlur again via
+                      onClick), sending the same PATCH twice. Keeping
+                      focus in the input means only the click's own call
+                      fires. type="button" keeps it from doing anything
+                      form-submission-shaped, though this page has no
+                      <form> today.
+
+                      Disabled/reason state is bound to the exact same
+                      nameSaveState and hasUnsavedNameChange the status
+                      line and the derived consts above use -- see their
+                      comments for why "nothing to save" is DISABLED
+                      rather than enabled-and-harmless, and why the
+                      reason text only appears for that case and not
+                      while a save is already in flight.
+                    */}
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      data-testid="resume-name-save-button"
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={handleNameBlur}
+                      disabled={isNameSaveButtonDisabled}
+                      aria-describedby={
+                        nameSaveButtonReason ? "resume-name-save-button-reason" : undefined
+                      }
+                    >
+                      {nameSaveState === "saving" ? "Saving..." : "Save"}
+                    </Button>
+                  </div>
+                  {nameSaveButtonReason && (
+                    <p
+                      id="resume-name-save-button-reason"
+                      data-testid="resume-name-save-button-reason"
+                      className="mt-1 text-xs text-muted-foreground"
+                    >
+                      {nameSaveButtonReason}
+                    </p>
+                  )}
                   <p
                     data-testid="resume-name-save-status"
                     className="mt-1 min-h-4 text-xs text-muted-foreground"
