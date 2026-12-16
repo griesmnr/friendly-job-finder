@@ -1977,7 +1977,10 @@ describe("dismissed titles (ticket 43b1ee8)", () => {
     // sees a titleInclude that simply never contained "Project Manager".
     await putTitles(app, token, ["Software Engineer"]);
 
-    expect(await offeredTitles(app, token)).toEqual(["Software Engineer"]);
+    // "Project Manager" is dismissed; "Software Engineer" is not
+    // dismissed but is now subtracted too, because she already has it
+    // (ticket edda5df) -- nothing left to offer from this resume.
+    expect(await offeredTitles(app, token)).toEqual([]);
   });
 
   it("never re-offers a dismissed title, not even when a NEWLY ANALYZED resume suggests it again", async () => {
@@ -2001,8 +2004,11 @@ describe("dismissed titles (ticket 43b1ee8)", () => {
 
     // The new one is offered. The deleted one is not, and this is the
     // assertion df070c1's whole design depends on: child 2 drops whatever
-    // this route answers straight into her chip field.
-    expect(await offeredTitles(app, token)).toEqual(["Software Engineer", "Data Analyst"]);
+    // this route answers straight into her chip field. "Software
+    // Engineer" is also absent, but for a different reason than
+    // "Project Manager" -- it is not dismissed, she still has it
+    // (ticket edda5df subtracts kept titles too).
+    expect(await offeredTitles(app, token)).toEqual(["Data Analyst"]);
   });
 
   it("still offers a title she NEVER SAW -- analysis finished after her save -- while dismissing the one she did remove", async () => {
@@ -2092,25 +2098,45 @@ describe("dismissed titles (ticket 43b1ee8)", () => {
     // dismissal never edits it.
     await putTitles(app, token, ["Project Manager"]);
     expect(await savedTitles(app, token)).toEqual(["Project Manager"]);
-    // And the record no longer calls it dismissed, because this table
-    // must never contradict her saved row. Offering a title she already
-    // has is a no-op for the client (it is already a chip), which is why
-    // un-dismissing is the unsurprising answer rather than leaving a
-    // title that is simultaneously saved and dismissed.
-    expect(await offeredTitles(app, token)).toEqual(["Project Manager"]);
+    // The record no longer calls it dismissed, because this table must
+    // never contradict her saved row -- un-dismissing is the unsurprising
+    // answer rather than leaving a title that is simultaneously saved and
+    // dismissed. But the suggestions route now offers [] anyway: she
+    // already has "Project Manager" (it is in her saved title_include),
+    // so edda5df's kept-title subtraction removes it regardless of its
+    // (now un-set) dismissed state -- there is nothing left in the union
+    // to confirm the un-dismissal with directly, so the DB assertion
+    // below is what actually proves it.
+    expect(await offeredTitles(app, token)).toEqual([]);
+    const notDismissed = await pool.query<{ dismissed: boolean }>(
+      "SELECT dismissed_at IS NOT NULL AS dismissed FROM seen_job_titles WHERE user_id = $1",
+      [user.id],
+    );
+    expect(notDismissed.rows).toEqual([{ dismissed: false }]);
 
     // THE CASE THAT MUST NOT SURPRISE HER: saving again (she edits an
-    // unrelated field) does not make the title she just re-added vanish.
+    // unrelated field) does not make the title she just re-added vanish
+    // from her SAVED titles, and does not re-dismiss it.
     await putTitles(app, token, ["Project Manager"]);
     expect(await savedTitles(app, token)).toEqual(["Project Manager"]);
-    expect(await offeredTitles(app, token)).toEqual(["Project Manager"]);
+    expect(await offeredTitles(app, token)).toEqual([]);
+    const stillNotDismissed = await pool.query<{ dismissed: boolean }>(
+      "SELECT dismissed_at IS NOT NULL AS dismissed FROM seen_job_titles WHERE user_id = $1",
+      [user.id],
+    );
+    expect(stillNotDismissed.rows).toEqual([{ dismissed: false }]);
 
     // Removing it again dismisses it again -- her latest decision wins.
     await putTitles(app, token, []);
     expect(await offeredTitles(app, token)).toEqual([]);
+    const dismissedAgain = await pool.query<{ dismissed: boolean }>(
+      "SELECT dismissed_at IS NOT NULL AS dismissed FROM seen_job_titles WHERE user_id = $1",
+      [user.id],
+    );
+    expect(dismissedAgain.rows).toEqual([{ dismissed: true }]);
   });
 
-  it("applies the 16-title cap AFTER subtracting dismissals, so a dismissed title never consumes a slot", async () => {
+  it("applies the 16-title cap AFTER subtracting BOTH dismissals and kept titles, so neither consumes a slot that could go to something new", async () => {
     const app = buildApp({ logger: false });
     const user = await createUser("cap-after-subtraction@example.com");
     const token = await signInAs(user.id);
@@ -2127,26 +2153,29 @@ describe("dismissed titles (ticket 43b1ee8)", () => {
     const served = await offeredTitles(app, token);
     expect(served).toEqual([...slate("Oldest"), ...slate("Middle")]);
 
-    // She keeps 15 of the 16 and saves, removing exactly one.
+    // She keeps 15 of the 16 and saves, removing exactly one -- so one
+    // title is DISMISSED ("Oldest 1") and the other fifteen are KEPT
+    // (ticket edda5df: saved in title_include, not dismissed).
     await putTitles(
       app,
       token,
       served.filter((title) => title !== "Oldest 1"),
     );
 
-    // The freed slot goes to the next title the cap was holding back --
-    // "Newest 1" -- rather than being spent on the dismissed title. Cap
-    // BEFORE subtraction would answer only 15 titles here and keep
-    // "Newest 1" invisible forever.
+    // Every one of the 16 she was served a moment ago is gone from this
+    // answer now -- one because it is dismissed, fifteen because she
+    // already has them -- and the THIRD resume's full slate, previously
+    // invisible behind the cap, is what fills the answer instead.
+    // Capping BEFORE subtracting would take the union's first 16 (all of
+    // which are now either dismissed or kept), subtract from THAT, and
+    // answer with nothing -- "Newest" would stay invisible forever even
+    // though it is exactly the kind of genuinely new title this ticket
+    // exists to surface.
     const after = await offeredTitles(app, token);
-    expect(after).toHaveLength(MAX_SUGGESTED_TITLES * 2);
-    expect(after).toEqual([...slate("Oldest").slice(1), ...slate("Middle"), "Newest 1"]);
-    expect(after).not.toContain("Oldest 1");
-    // And the rest of the third resume's slate is still untouched: those
-    // titles were beyond the cap when she saved, so they were never shown
-    // and are not dismissed -- the same trap as a late analysis, reached
-    // through the cap instead.
-    expect(await offeredTitles(app, token)).toContain("Newest 1");
+    expect(after).toEqual(slate("Newest"));
+    for (const title of [...slate("Oldest"), ...slate("Middle")]) {
+      expect(after).not.toContain(title);
+    }
   });
 
   it("keeps dismissals per user: one user's deletion never suppresses another's suggestion", async () => {
@@ -2269,6 +2298,116 @@ describe("dismissed titles (ticket 43b1ee8)", () => {
     // dismissed exactly as any other title would be.
     await putTitles(app, token, []);
     expect(await offeredTitles(app, token)).toEqual([huge]);
+  });
+});
+
+// --------------------------------------------------------------------------
+// KEPT TITLES DO NOT CONSUME THE SUGGESTION CAP -- ticket edda5df.
+//
+// The bug, measured: GET /preferences/suggested-titles capped the union at
+// MAX_UNION_SUGGESTED_TITLES (16) WITHOUT subtracting titles the user
+// already has saved (search_preferences.title_include). They are not
+// dismissed -- keeping a suggestion writes no row -- so they stayed in the
+// union and went on occupying a cap slot forever. A user who kept all 16
+// served titles had every slot taken by titles she already had, so a later
+// resume's genuinely new 17th title could never be offered.
+//
+// NICOLE'S DECISION (2026-12-16): do not count kept titles against the
+// cap. Serve up to 16 titles she does NOT already have, so a new resume
+// can always surface something new. The subtraction matches by
+// jobTitleKey, the same normalised key dismissals already use, and runs
+// BEFORE the cap -- exactly the shape the dismissal subtraction above
+// already has, extended rather than replaced.
+//
+// "Already has" means her SAVED title_include, not an unsaved client-side
+// draft -- this route has no way to see a draft, and this ticket does not
+// add one. See src/preferences/routes.ts's route-level comment for the
+// consequence that leaves.
+// --------------------------------------------------------------------------
+
+describe("kept titles do not consume the suggestion cap (ticket edda5df)", () => {
+  it("still offers a genuinely new title from a later resume to a user who kept all 16 titles she was served -- this is the bug", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("keeps-all-16@example.com");
+    const token = await signInAs(user.id);
+    const slate = (prefix: string) =>
+      Array.from({ length: MAX_SUGGESTED_TITLES }, (_, i) => `${prefix} ${i + 1}`);
+    await linkedResume(user.id, {
+      createdAt: "2026-01-01T00:00:00Z",
+      suggestedTitles: slate("First"),
+    });
+    await linkedResume(user.id, {
+      createdAt: "2026-02-01T00:00:00Z",
+      suggestedTitles: slate("Second"),
+    });
+
+    // 16 titles served -- exactly the cap -- and she keeps every one of
+    // them. Before this ticket, these 16 kept titles would go on
+    // occupying every slot forever.
+    const served = await offeredTitles(app, token);
+    expect(served).toHaveLength(MAX_SUGGESTED_TITLES * 2);
+    await putTitles(app, token, served);
+    expect(await savedTitles(app, token)).toEqual(served);
+
+    // A third, later resume is analyzed with a genuinely new title.
+    await linkedResume(user.id, {
+      createdAt: "2026-03-01T00:00:00Z",
+      suggestedTitles: ["Brand New Role"],
+    });
+
+    // THE BUG this ticket closes: this used to answer [] no matter what
+    // a later resume suggested, because the 16 kept titles were still in
+    // the union and still consumed the whole cap. b5ab1b8's client (out
+    // of this ticket's scope, already merged) drops this answer straight
+    // into her chip field and highlights whatever is new -- an empty
+    // answer here means that highlight can never fire, indistinguishable
+    // from "this resume had nothing new to offer".
+    expect(await offeredTitles(app, token)).toEqual(["Brand New Role"]);
+  });
+
+  it('subtracts a kept title by NORMALISED KEY, not exact text -- a saved "Software Engineer" suppresses an offered "software engineer"', async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("kept-key-match@example.com");
+    const token = await signInAs(user.id);
+    await linkedResume(user.id, {
+      createdAt: "2026-01-01T00:00:00Z",
+      suggestedTitles: ["Software Engineer"],
+    });
+    await putTitles(app, token, ["Software Engineer"]);
+
+    // A later resume suggests a different SPELLING of the exact title she
+    // already has -- the real pipeline's own failure mode, since
+    // mergeTitleSuggestions (src/resumes/analysis.ts) dedupes
+    // case-insensitively only WITHIN one resume -- plus a title she
+    // genuinely does not have.
+    await linkedResume(user.id, {
+      createdAt: "2026-02-01T00:00:00Z",
+      suggestedTitles: ["software engineer", "Data Analyst"],
+    });
+
+    // Exact-text matching would offer "software engineer" back to her --
+    // it is not byte-identical to her saved "Software Engineer" -- which
+    // is exactly the half-fix Nicole's decision comment warns against.
+    expect(await offeredTitles(app, token)).toEqual(["Data Analyst"]);
+  });
+
+  it("an unsaved draft is invisible to this route: a title only removed from the client's chip field, never saved, is still offered again", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("unsaved-draft@example.com");
+    const token = await signInAs(user.id);
+    await linkedResume(user.id, {
+      createdAt: "2026-01-01T00:00:00Z",
+      suggestedTitles: ["Software Engineer"],
+    });
+    await putTitles(app, token, ["Software Engineer"]);
+
+    // She removes the chip in her browser but never saves -- the server
+    // never hears about it, by design (see the route's comment for why
+    // this ticket does not add a way for the client to report a draft).
+    // Her last SAVE still has "Software Engineer", so it is still
+    // subtracted: the stale server-side view is the stated consequence,
+    // and it self-corrects the moment she actually saves.
+    expect(await offeredTitles(app, token)).toEqual([]);
   });
 });
 
