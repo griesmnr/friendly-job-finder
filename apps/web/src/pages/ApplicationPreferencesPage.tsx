@@ -766,7 +766,28 @@ export default function ApplicationPreferencesPage() {
             </fieldset>
 
             <div className="flex flex-col gap-1">
-              <span className="text-sm font-medium">AI tools you've used</span>
+              {/*
+                Ticket 6a18ebe: same gap as PreferencesPage's Cities/Job
+                titles ChipInputs had -- this was a plain <span>, visually
+                identical to a label but not programmatically one.
+                ChipInput's draft input already carries
+                id="ai-tool-chip-input" (derived from testIdPrefix), so
+                htmlFor only needs to match that.
+
+                No visual change: verified by reading layout, not by
+                rendering in a browser. <span> and <label> are the same
+                default display (inline), both become flex items (hence
+                stacked, not inline) because their parent here is
+                `flex flex-col gap-1`, and the className string passed is
+                character-for-character unchanged ("text-sm font-medium")
+                -- the same className already used on this page's other
+                <label> elements (e.g. the `howDidYouHearAboutUs` label a
+                few lines down, also inside `flex flex-col gap-1`), which
+                render with no visual distinction from this one.
+              */}
+              <label htmlFor="ai-tool-chip-input" className="text-sm font-medium">
+                AI tools you've used
+              </label>
               <ChipInput
                 values={form.aiToolsUsed}
                 onChange={(values) => update("aiToolsUsed", values)}

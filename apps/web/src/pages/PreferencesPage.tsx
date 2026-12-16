@@ -855,7 +855,9 @@ export default function PreferencesPage() {
         <div className="flex flex-col gap-6">
           <Card>
             <CardHeader>
-              <CardTitle className="text-xl">Cities</CardTitle>
+              <CardTitle htmlFor="city-chip-input" className="text-xl">
+                Cities
+              </CardTitle>
               <CardDescription>Places you'd consider commuting to.</CardDescription>
             </CardHeader>
             <CardContent>
@@ -864,6 +866,7 @@ export default function PreferencesPage() {
                 onChange={setNearLocations}
                 placeholder="Type a city and press Enter"
                 testIdPrefix="city"
+                ariaDescribedBy={nearbyCityWarnings.length > 0 ? "nearby-city-warnings" : undefined}
               />
               {/*
                 Opt-in, UNCHECKED by default (ticket eb99ac9, epic d62da24):
@@ -896,6 +899,7 @@ export default function PreferencesPage() {
               */}
               {nearbyCityWarnings.length > 0 && (
                 <ul
+                  id="nearby-city-warnings"
                   data-testid="nearby-city-warnings"
                   role="alert"
                   className="mt-3 list-disc space-y-1 pl-5 text-sm text-destructive"
@@ -930,7 +934,9 @@ export default function PreferencesPage() {
 
           <Card>
             <CardHeader>
-              <CardTitle className="text-xl">Minimum salary</CardTitle>
+              <CardTitle htmlFor="min-annual-salary-input" className="text-xl">
+                Minimum salary
+              </CardTitle>
               <CardDescription>
                 Only excludes postings that explicitly state a lower salary. Postings with no stated
                 salary are still shown.
@@ -940,9 +946,13 @@ export default function PreferencesPage() {
               <input
                 type="text"
                 inputMode="numeric"
+                id="min-annual-salary-input"
                 data-testid="min-annual-salary-input"
                 value={minAnnualSalaryDraft}
                 aria-invalid={minAnnualSalaryError !== null}
+                aria-describedby={
+                  minAnnualSalaryError !== null ? "min-annual-salary-error" : undefined
+                }
                 onChange={(event) => {
                   const raw = event.target.value;
                   setMinAnnualSalaryDraft(raw);
@@ -969,6 +979,7 @@ export default function PreferencesPage() {
               />
               {minAnnualSalaryError !== null && (
                 <p
+                  id="min-annual-salary-error"
                   data-testid="min-annual-salary-error"
                   role="alert"
                   className="mt-2 text-sm text-destructive"
@@ -1096,6 +1107,15 @@ export default function PreferencesPage() {
                               <>
                                 <input
                                   type="text"
+                                  // No visible label text to borrow here
+                                  // (ticket 6a18ebe): this input replaces
+                                  // the resume's own name span in place,
+                                  // same row as the Save/Cancel buttons,
+                                  // so there is nothing else to wrap it
+                                  // in a <label> with -- same reasoning
+                                  // as the row's own checkbox aria-label
+                                  // above.
+                                  aria-label={`New name for ${resume.name}`}
                                   data-testid={`resume-rename-input-${resume.id}`}
                                   value={renameDraft}
                                   onChange={(event) => setRenameDraft(event.target.value)}
@@ -1217,8 +1237,17 @@ export default function PreferencesPage() {
                   <div className="mt-6 border-t border-border pt-4">
                     <p className="mb-2 text-sm font-medium">Add a resume</p>
                     <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                      {/*
+                        Both inputs below use aria-label, not a <label>
+                        (ticket 6a18ebe): the visible "Add a resume" text
+                        above describes the whole mini-form (name + file
+                        + submit), not either field alone, so it can't be
+                        wired to just one of them without being wrong for
+                        the other.
+                      */}
                       <input
                         type="text"
+                        aria-label="Resume name"
                         data-testid="add-resume-name-input"
                         value={addResumeName}
                         onChange={(event) => setAddResumeName(event.target.value)}
@@ -1228,6 +1257,7 @@ export default function PreferencesPage() {
                       />
                       <input
                         type="file"
+                        aria-label="Resume file"
                         data-testid="add-resume-file-input"
                         accept=".pdf,.doc,.docx"
                         ref={addResumeFileInputRef}
@@ -1270,7 +1300,9 @@ export default function PreferencesPage() {
           */}
           <Card data-testid="title-card">
             <CardHeader>
-              <CardTitle className="text-xl">Job titles</CardTitle>
+              <CardTitle htmlFor="title-chip-input" className="text-xl">
+                Job titles
+              </CardTitle>
               <CardDescription>
                 Phrases that qualify a role, e.g. "Staff Engineer". Any match passes.
               </CardDescription>
@@ -1331,6 +1363,13 @@ interface ChipInputProps {
   onDraftInput?: () => void;
   placeholder: string;
   testIdPrefix: string;
+  /**
+   * id of an element describing this field (e.g. a validation message),
+   * wired to the draft input's aria-describedby (ticket 6a18ebe). Omitted
+   * entirely -- not just left undefined on the DOM node -- when there is
+   * nothing to describe it with right now.
+   */
+  ariaDescribedBy?: string;
 }
 
 /**
@@ -1348,6 +1387,7 @@ export function ChipInput({
   onDraftInput,
   placeholder,
   testIdPrefix,
+  ariaDescribedBy,
 }: ChipInputProps) {
   const [draft, setDraft] = useState("");
 
@@ -1382,6 +1422,7 @@ export function ChipInput({
     <div>
       <input
         type="text"
+        id={`${testIdPrefix}-chip-input`}
         data-testid={`${testIdPrefix}-chip-input`}
         value={draft}
         onChange={(event) => {
@@ -1391,6 +1432,7 @@ export function ChipInput({
         onKeyDown={handleKeyDown}
         onBlur={commitDraft}
         placeholder={placeholder}
+        aria-describedby={ariaDescribedBy}
         className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
       />
       {values.length > 0 && (

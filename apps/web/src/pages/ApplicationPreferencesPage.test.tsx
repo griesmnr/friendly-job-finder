@@ -1124,4 +1124,22 @@ describe("ApplicationPreferencesPage", () => {
       expect(sent.city).toBe("Portland, OR");
     });
   });
+
+  // Ticket 6a18ebe's audit of this page: everything else here already
+  // used a real <label htmlFor> (TextInput), a <fieldset>/<legend> radio
+  // group (ChoiceGroup), or an aria-label where no single piece of
+  // visible text could serve as one (the skill name/rating row, for the
+  // same "adjacent interactive sibling" reason as PreferencesPage's
+  // resume checkbox). The one gap matching PreferencesPage's own ChipInput
+  // gap: "AI tools you've used" was a plain <span>, not a <label>.
+  describe("accessible labels (ticket 6a18ebe)", () => {
+    it("the AI-tools chip input is reachable by its label", async () => {
+      stubApi();
+      await renderReady();
+
+      expect(screen.getByLabelText("AI tools you've used")).toBe(
+        screen.getByTestId("ai-tool-chip-input"),
+      );
+    });
+  });
 });
