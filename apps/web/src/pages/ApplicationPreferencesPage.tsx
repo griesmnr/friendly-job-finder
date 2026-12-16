@@ -555,12 +555,12 @@ export default function ApplicationPreferencesPage() {
             {form.salaryAsk === "fixed_amount" &&
               integerInput(
                 "fixedSalaryAskUsd",
-                "Fixed amount to ask for (annual salary, US dollars)",
+                "Ask for (annual salary, US dollars)",
                 "e.g. 140000",
               )}
             {integerInput(
               "minAnnualSalaryUsd",
-              "Never under (annual salary, US dollars)",
+              "Never accept less than (annual salary, US dollars)",
               "e.g. 100000",
             )}
           </Section>

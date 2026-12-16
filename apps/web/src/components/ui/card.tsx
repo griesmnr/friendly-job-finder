@@ -28,7 +28,7 @@ CardHeader.displayName = "CardHeader";
  * resulting className string is guaranteed identical -- as a real
  * <label> instead, for the common case on a form page where a card's
  * title text IS the single field's label (e.g. PreferencesPage's
- * "Minimum salary" card). Only call sites that opt in via a truthy
+ * "Hide jobs paying under" card). Only call sites that opt in via a truthy
  * `htmlFor` are affected; every other CardTitle in the app keeps
  * rendering a <div>, unchanged.
  */
