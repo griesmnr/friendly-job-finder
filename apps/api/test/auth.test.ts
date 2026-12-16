@@ -31,6 +31,8 @@ import {
   createClaudeResumeAnalyzer,
 } from "../src/resumes/analysis.js";
 import { RESUME_TOKEN_COOKIE_NAME } from "../src/resumes/config.js";
+import { DOCX_CONTENT_TYPE } from "../src/resumes/docx-text.js";
+import { buildTestDocx } from "./helpers/docx-fixture.js";
 import {
   ALL_SCOPES_GRANTED,
   TEST_CLIENT_ID,
@@ -128,16 +130,25 @@ interface SignInAttempt {
  * real browser would via the splash page's upload-before-sign-in flow.
  */
 async function uploadTestResume(app: ReturnType<typeof buildApp>): Promise<string> {
+  // A REAL .docx, built in memory from invented strings. Ticket 87295d9
+  // made .docx the only format POST /onboarding/resume accepts (enforced
+  // server-side), so the ASCII "%PDF-1.4 fake resume bytes" this used to
+  // send is now refused with a 400 -- and every test that needs past GET
+  // /auth/google's resume gate depends on this upload SUCCEEDING.
   const boundary = "test-boundary";
-  const payload = [
-    `--${boundary}`,
-    'Content-Disposition: form-data; name="resume"; filename="resume.pdf"',
-    "Content-Type: application/pdf",
-    "",
-    "%PDF-1.4 fake resume bytes for test purposes only",
-    `--${boundary}--`,
-    "",
-  ].join("\r\n");
+  const payload = Buffer.concat([
+    Buffer.from(
+      [
+        `--${boundary}`,
+        'Content-Disposition: form-data; name="resume"; filename="resume.docx"',
+        `Content-Type: ${DOCX_CONTENT_TYPE}`,
+        "",
+        "",
+      ].join("\r\n"),
+    ),
+    buildTestDocx(["Jordan Avery", "Backend Engineer"]),
+    Buffer.from(`\r\n--${boundary}--\r\n`),
+  ]);
 
   const response = await app.inject({
     method: "POST",
@@ -437,15 +448,19 @@ describe("GET /auth/google", () => {
           method: "POST",
           url: "/onboarding/resume",
           headers: { "content-type": "multipart/form-data; boundary=test-boundary" },
-          payload: [
-            "--test-boundary",
-            'Content-Disposition: form-data; name="resume"; filename="resume.pdf"',
-            "Content-Type: application/pdf",
-            "",
-            "%PDF-1.4 fake resume bytes",
-            "--test-boundary--",
-            "",
-          ].join("\r\n"),
+          payload: Buffer.concat([
+            Buffer.from(
+              [
+                "--test-boundary",
+                'Content-Disposition: form-data; name="resume"; filename="resume.docx"',
+                `Content-Type: ${DOCX_CONTENT_TYPE}`,
+                "",
+                "",
+              ].join("\r\n"),
+            ),
+            buildTestDocx(["Jordan Avery", "Backend Engineer"]),
+            Buffer.from("\r\n--test-boundary--\r\n"),
+          ]),
         })
       ).statusCode,
     ).toBe(200);
@@ -1367,7 +1382,7 @@ describe("GET /auth/google/callback", () => {
     );
     expect(resumeRows.rows).toHaveLength(1);
     expect(resumeRows.rows[0].user_id).toBe(user?.id);
-    expect(resumeRows.rows[0].file_name).toBe("resume.pdf");
+    expect(resumeRows.rows[0].file_name).toBe("resume.docx");
 
     // The resume cookie is spent -- no further use for it once linked.
     expect(setCookieHeader(response.headers) ?? "").toMatch(

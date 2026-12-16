@@ -1,3 +1,4 @@
+import { UNSUPPORTED_RESUME_FORMAT_MESSAGE } from "@friendly-job-finder/shared";
 import Fastify from "fastify";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
@@ -15,6 +16,7 @@ import {
   setSelectedResumesForScoring,
 } from "../src/db/queries.js";
 import type { AnthropicMessagesClient } from "../src/integrations/anthropic/client.js";
+import { createClaudeScoreJob } from "../src/matching/scoring.js";
 import {
   createClaudeResumeAnalyzer,
   createResumeAnalysisScheduler,
@@ -24,7 +26,27 @@ import {
   MAX_SELECTED_RESUMES_FOR_SCORING,
   RESUME_TOKEN_COOKIE_NAME,
 } from "../src/resumes/config.js";
+import { DOCX_CONTENT_TYPE } from "../src/resumes/docx-text.js";
+import { buildTestDocx, buildXlsxShapedZip } from "./helpers/docx-fixture.js";
 import { truncateTestTables } from "./helpers/test-db-guard.js";
+
+/**
+ * The default upload fixture for every test in this file that goes
+ * through the real HTTP route: a genuine, minimal .docx built in memory
+ * from invented string literals (test/helpers/docx-fixture.ts -- no
+ * committed binary, nothing to unzip to check the data rule).
+ *
+ * It used to be the ASCII string "%PDF-1.4 fake resume bytes...". Ticket
+ * 87295d9 made .docx the ONLY accepted upload format, enforced
+ * server-side on this route, so a PDF -- or any ASCII stand-in for one --
+ * is now refused with a 400 and these tests would have been asserting
+ * against the refusal path instead of the behavior they are each about.
+ */
+const TEST_DOCX = buildTestDocx([
+  "Jordan Avery",
+  "jordan.avery@example.com",
+  "Backend Engineer with six years of distributed-systems experience.",
+]);
 
 // --------------------------------------------------------------------------
 // Runs against a REAL Postgres, migrated with apps/api's migrate:up -- same
@@ -78,9 +100,9 @@ function multipartResumeBody(options: {
   content?: string | Buffer;
 }): { boundary: string; payload: Buffer } {
   const boundary = options.boundary ?? "test-boundary";
-  const fileName = options.fileName ?? "resume.pdf";
-  const contentType = options.contentType ?? "application/pdf";
-  const content = options.content ?? "%PDF-1.4 fake resume bytes for test purposes only";
+  const fileName = options.fileName ?? "resume.docx";
+  const contentType = options.contentType ?? DOCX_CONTENT_TYPE;
+  const content = options.content ?? TEST_DOCX;
 
   const head = Buffer.from(
     [
@@ -114,7 +136,7 @@ describe("POST /onboarding/resume", () => {
   it("accepts a multipart resume upload, stores it, and sets a resume correlation cookie", async () => {
     const app = buildApp({ logger: false });
 
-    const response = await uploadResume(app, { fileName: "resume.pdf", content: "%PDF-1.4 ..." });
+    const response = await uploadResume(app, { fileName: "resume.docx", content: TEST_DOCX });
 
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({ status: "received" });
@@ -135,10 +157,15 @@ describe("POST /onboarding/resume", () => {
     }>("SELECT user_id, file_name, content_type, file_size, file_bytes FROM resumes");
     expect(rows.rows).toHaveLength(1);
     expect(rows.rows[0].user_id).toBeNull();
-    expect(rows.rows[0].file_name).toBe("resume.pdf");
-    expect(rows.rows[0].content_type).toBe("application/pdf");
-    expect(rows.rows[0].file_bytes.toString()).toBe("%PDF-1.4 ...");
-    expect(rows.rows[0].file_size).toBe(Buffer.from("%PDF-1.4 ...").length);
+    expect(rows.rows[0].file_name).toBe("resume.docx");
+    expect(rows.rows[0].content_type).toBe(DOCX_CONTENT_TYPE);
+    // Byte-for-byte, not just the right length: these bytes are a real
+    // zip, so a multipart or bytea round trip that mangled ANY of them
+    // would leave a stored "resume" that analysis and scoring can no
+    // longer read (ticket 87295d9 -- the old fixture was ASCII, which
+    // could never have caught that).
+    expect(rows.rows[0].file_bytes.equals(TEST_DOCX)).toBe(true);
+    expect(rows.rows[0].file_size).toBe(TEST_DOCX.length);
   });
 
   it("never stores the raw correlation token -- only its hash, matching the cookie's value", async () => {
@@ -205,7 +232,7 @@ describe("POST /onboarding/resume", () => {
     const app = buildApp({ logger: false });
 
     const response = await uploadResume(app, {
-      fileName: "huge-resume.pdf",
+      fileName: "huge-resume.docx",
       content: Buffer.alloc(11 * 1024 * 1024, "x"),
     });
 
@@ -268,8 +295,8 @@ describe("POST /onboarding/resume", () => {
     // comment and src/resumes/routes.ts).
     const app = buildApp({ logger: false });
 
-    const first = await uploadResume(app, { fileName: "v1.pdf" });
-    const second = await uploadResume(app, { fileName: "v2.pdf" });
+    const first = await uploadResume(app, { fileName: "v1.docx" });
+    const second = await uploadResume(app, { fileName: "v2.docx" });
 
     const firstToken = cookieValue(first.headers, RESUME_TOKEN_COOKIE_NAME);
     const secondToken = cookieValue(second.headers, RESUME_TOKEN_COOKIE_NAME);
@@ -278,7 +305,7 @@ describe("POST /onboarding/resume", () => {
     const rows = await pool.query<{ file_name: string }>(
       "SELECT file_name FROM resumes ORDER BY created_at",
     );
-    expect(rows.rows.map((row) => row.file_name)).toEqual(["v1.pdf", "v2.pdf"]);
+    expect(rows.rows.map((row) => row.file_name)).toEqual(["v1.docx", "v2.docx"]);
   });
 });
 
@@ -308,7 +335,7 @@ describe("PATCH /onboarding/resume/name", () => {
 
   it("saves a name-only edit, returning the updated name and changing only the name column", async () => {
     const app = buildApp({ logger: false });
-    const upload = await uploadResume(app, { fileName: "resume.pdf" });
+    const upload = await uploadResume(app, { fileName: "resume.docx" });
     const token = cookieValue(upload.headers, RESUME_TOKEN_COOKIE_NAME) as string;
 
     const response = await renameRequest(app, { name: "My Frontend Resume" }, token);
@@ -323,13 +350,13 @@ describe("PATCH /onboarding/resume/name", () => {
     expect(row.rows[0].name).toBe("My Frontend Resume");
     // Only the name changed -- the file itself is completely untouched by
     // this request (it carries no file bytes at all).
-    expect(row.rows[0].file_name).toBe("resume.pdf");
+    expect(row.rows[0].file_name).toBe("resume.docx");
     expect(row.rows[0].user_id).toBeNull();
   });
 
   it("issues no Set-Cookie on a successful edit -- the correlation cookie must not rotate", async () => {
     const app = buildApp({ logger: false });
-    const upload = await uploadResume(app, { fileName: "resume.pdf" });
+    const upload = await uploadResume(app, { fileName: "resume.docx" });
     const token = cookieValue(upload.headers, RESUME_TOKEN_COOKIE_NAME) as string;
 
     const response = await renameRequest(app, { name: "Renamed" }, token);
@@ -340,7 +367,7 @@ describe("PATCH /onboarding/resume/name", () => {
 
   it("does not change the resumes row count -- no new row, no orphan, for an edit", async () => {
     const app = buildApp({ logger: false });
-    const upload = await uploadResume(app, { fileName: "resume.pdf" });
+    const upload = await uploadResume(app, { fileName: "resume.docx" });
     const token = cookieValue(upload.headers, RESUME_TOKEN_COOKIE_NAME) as string;
 
     await renameRequest(app, { name: "Renamed" }, token);
@@ -351,7 +378,7 @@ describe("PATCH /onboarding/resume/name", () => {
 
   it("rejects a request with no correlation cookie at all, with the same response a mismatched cookie gets", async () => {
     const app = buildApp({ logger: false });
-    await uploadResume(app, { fileName: "resume.pdf" });
+    await uploadResume(app, { fileName: "resume.docx" });
 
     const response = await renameRequest(app, { name: "Renamed" });
 
@@ -367,7 +394,7 @@ describe("PATCH /onboarding/resume/name", () => {
 
   it("rejects a cookie that matches no row at all, identically to a missing cookie, and changes nothing", async () => {
     const app = buildApp({ logger: false });
-    await uploadResume(app, { fileName: "resume.pdf" });
+    await uploadResume(app, { fileName: "resume.docx" });
 
     const response = await renameRequest(app, { name: "Renamed" }, "totally-made-up-token-value");
 
@@ -383,7 +410,7 @@ describe("PATCH /onboarding/resume/name", () => {
 
   it("cannot rename a row that is already linked to a signed-in user -- the user_id IS NULL guard, exercised against a REAL linked row", async () => {
     const app = buildApp({ logger: false });
-    const upload = await uploadResume(app, { fileName: "resume.pdf" });
+    const upload = await uploadResume(app, { fileName: "resume.docx" });
     const token = cookieValue(upload.headers, RESUME_TOKEN_COOKIE_NAME) as string;
 
     const user = await createUser("already-linked@example.com");
@@ -414,8 +441,8 @@ describe("PATCH /onboarding/resume/name", () => {
     // row must never reach a DIFFERENT one.
     const app = buildApp({ logger: false });
 
-    const uploadA = await uploadResume(app, { fileName: "a.pdf" });
-    const uploadB = await uploadResume(app, { fileName: "b.pdf" });
+    const uploadA = await uploadResume(app, { fileName: "a.docx" });
+    const uploadB = await uploadResume(app, { fileName: "b.docx" });
     const tokenA = cookieValue(uploadA.headers, RESUME_TOKEN_COOKIE_NAME) as string;
     const tokenB = cookieValue(uploadB.headers, RESUME_TOKEN_COOKIE_NAME) as string;
     expect(tokenA).not.toBe(tokenB);
@@ -427,8 +454,8 @@ describe("PATCH /onboarding/resume/name", () => {
       "SELECT file_name, name FROM resumes ORDER BY created_at",
     );
     // A's row (and only A's) picked up the edit; B's is untouched.
-    expect(rows.rows.find((r) => r.file_name === "a.pdf")?.name).toBe("Renamed via A's cookie");
-    expect(rows.rows.find((r) => r.file_name === "b.pdf")?.name).toBe("Resume 1");
+    expect(rows.rows.find((r) => r.file_name === "a.docx")?.name).toBe("Renamed via A's cookie");
+    expect(rows.rows.find((r) => r.file_name === "b.docx")?.name).toBe("Resume 1");
 
     // And B's own cookie cannot be used to read/affect A's row either --
     // sending it renames only B's.
@@ -437,17 +464,17 @@ describe("PATCH /onboarding/resume/name", () => {
     const rowsAfterB = await pool.query<{ file_name: string; name: string }>(
       "SELECT file_name, name FROM resumes ORDER BY created_at",
     );
-    expect(rowsAfterB.rows.find((r) => r.file_name === "a.pdf")?.name).toBe(
+    expect(rowsAfterB.rows.find((r) => r.file_name === "a.docx")?.name).toBe(
       "Renamed via A's cookie",
     );
-    expect(rowsAfterB.rows.find((r) => r.file_name === "b.pdf")?.name).toBe(
+    expect(rowsAfterB.rows.find((r) => r.file_name === "b.docx")?.name).toBe(
       "Renamed via B's cookie",
     );
   });
 
   it("validates the name through the same validateResumeName rules as every other naming route, rejecting whitespace-only input before writing anything", async () => {
     const app = buildApp({ logger: false });
-    const upload = await uploadResume(app, { fileName: "resume.pdf" });
+    const upload = await uploadResume(app, { fileName: "resume.docx" });
     const token = cookieValue(upload.headers, RESUME_TOKEN_COOKIE_NAME) as string;
 
     const response = await renameRequest(app, { name: "   " }, token);
@@ -461,7 +488,7 @@ describe("PATCH /onboarding/resume/name", () => {
 
   it("rejects a name over MAX_RESUME_NAME_LENGTH, same as every other naming route", async () => {
     const app = buildApp({ logger: false });
-    const upload = await uploadResume(app, { fileName: "resume.pdf" });
+    const upload = await uploadResume(app, { fileName: "resume.docx" });
     const token = cookieValue(upload.headers, RESUME_TOKEN_COOKIE_NAME) as string;
 
     const response = await renameRequest(app, { name: "a".repeat(201) }, token);
@@ -472,7 +499,7 @@ describe("PATCH /onboarding/resume/name", () => {
 
   it("rejects a non-object body the same way every other JSON route in this module does", async () => {
     const app = buildApp({ logger: false });
-    const upload = await uploadResume(app, { fileName: "resume.pdf" });
+    const upload = await uploadResume(app, { fileName: "resume.docx" });
     const token = cookieValue(upload.headers, RESUME_TOKEN_COOKIE_NAME) as string;
 
     const response = await renameRequest(app, "just a string", token);
@@ -487,7 +514,7 @@ describe("PATCH /onboarding/resume/name", () => {
     // uses (src/auth/routes.ts), without standing up a full Google OAuth
     // round trip.
     const app = buildApp({ logger: false });
-    const upload = await uploadResume(app, { fileName: "resume.pdf" });
+    const upload = await uploadResume(app, { fileName: "resume.docx" });
     const token = cookieValue(upload.headers, RESUME_TOKEN_COOKIE_NAME) as string;
 
     const renameResponse = await renameRequest(app, { name: "Edited Before Sign-In" }, token);
@@ -943,7 +970,7 @@ describe("POST /onboarding/resume does not analyze (ticket c025609)", () => {
     });
 
     for (let i = 0; i < 5; i += 1) {
-      const response = await uploadResume(app, { content: REAL_PDF_HEADER });
+      const response = await uploadResume(app, { content: TEST_DOCX });
       expect(response.statusCode).toBe(200);
     }
     // Drains anything that might have been scheduled in the background.
@@ -1430,9 +1457,9 @@ function multipartResumeBodyWithName(options: {
   nameFirst?: boolean;
 }): { boundary: string; payload: Buffer } {
   const boundary = options.boundary ?? "test-boundary-name";
-  const fileName = options.fileName ?? "resume.pdf";
-  const contentType = options.contentType ?? "application/pdf";
-  const content = options.content ?? "%PDF-1.4 fake resume bytes for test purposes only";
+  const fileName = options.fileName ?? "resume.docx";
+  const contentType = options.contentType ?? DOCX_CONTENT_TYPE;
+  const content = options.content ?? TEST_DOCX;
   const contentBuffer = typeof content === "string" ? Buffer.from(content) : content;
   const nameFirst = options.nameFirst ?? true;
 
@@ -1491,12 +1518,12 @@ describe("POST /onboarding/resume -- the optional `name` field (epic 2876bb5 dec
   it("falls back to the literal 'Resume 1' when `name` is omitted entirely, regardless of the filename", async () => {
     const app = buildApp({ logger: false });
 
-    const response = await uploadResumeWithName(app, { fileName: "Frontend_Resume_v3.pdf" });
+    const response = await uploadResumeWithName(app, { fileName: "Frontend_Resume_v3.docx" });
 
     expect(response.statusCode).toBe(200);
     const row = await pool.query<{ name: string }>("SELECT name FROM resumes");
     expect(row.rows).toHaveLength(1);
-    // Deliberately NOT anything derived from "Frontend_Resume_v3.pdf" --
+    // Deliberately NOT anything derived from "Frontend_Resume_v3.docx" --
     // proves there is no filename inference left anywhere on this path.
     expect(row.rows[0].name).toBe("Resume 1");
   });
@@ -1505,7 +1532,7 @@ describe("POST /onboarding/resume -- the optional `name` field (epic 2876bb5 dec
     const app = buildApp({ logger: false });
 
     const response = await uploadResumeWithName(app, {
-      fileName: "resume.pdf",
+      fileName: "resume.docx",
       name: "  My Custom Resume  ",
       nameFirst: true,
     });
@@ -1533,7 +1560,7 @@ describe("POST /onboarding/resume -- the optional `name` field (epic 2876bb5 dec
     const app = buildApp({ logger: false });
 
     const response = await uploadResumeWithName(app, {
-      fileName: "resume.pdf",
+      fileName: "resume.docx",
       name: "Sent After The File",
       nameFirst: false,
     });
@@ -1547,7 +1574,7 @@ describe("POST /onboarding/resume -- the optional `name` field (epic 2876bb5 dec
     const app = buildApp({ logger: false });
 
     const response = await uploadResumeWithName(app, {
-      fileName: "resume.pdf",
+      fileName: "resume.docx",
       name: "   ",
     });
 
@@ -1565,7 +1592,7 @@ describe("POST /onboarding/resume -- the optional `name` field (epic 2876bb5 dec
     const app = buildApp({ logger: false });
 
     const response = await uploadResumeWithName(app, {
-      fileName: "resume.pdf",
+      fileName: "resume.docx",
       name: "resume\u0007name",
     });
 
@@ -1578,7 +1605,7 @@ describe("POST /onboarding/resume -- the optional `name` field (epic 2876bb5 dec
     const app = buildApp({ logger: false });
 
     const response = await uploadResumeWithName(app, {
-      fileName: "resume.pdf",
+      fileName: "resume.docx",
       name: "a".repeat(201),
     });
 
@@ -1612,15 +1639,15 @@ describe("POST /onboarding/resume -- two file parts (behavior change, ticket 63b
       [
         `--${boundary}`,
         `Content-Disposition: form-data; name="resume"; filename="${fileName}"`,
-        "Content-Type: application/pdf",
+        `Content-Type: ${DOCX_CONTENT_TYPE}`,
         "",
         content,
       ].join("\r\n");
 
     const payload = Buffer.from(
       [
-        filePart("first.pdf", "first file bytes"),
-        filePart("second.pdf", "second file bytes"),
+        filePart("first.docx", "first file bytes"),
+        filePart("second.docx", "second file bytes"),
         `--${boundary}--`,
         "",
       ].join("\r\n"),
@@ -1636,5 +1663,525 @@ describe("POST /onboarding/resume -- two file parts (behavior change, ticket 63b
     expect(response.statusCode).toBe(413);
     expect((response.json() as { code?: string }).code).toBe("FST_FILES_LIMIT");
     expect((await pool.query("SELECT id FROM resumes")).rows).toHaveLength(0);
+  });
+});
+
+// --------------------------------------------------------------------------
+// THE .docx-ONLY UPLOAD POLICY, ENFORCED ON THE SERVER (ticket 87295d9;
+// decided by Nicole on ticket ccec216, 2026-12-16).
+//
+// Everything below drives the REAL ROUTE with a real multipart body, never
+// src/resumes/upload-format.ts in isolation and certainly never the file
+// picker's `accept` attribute: that attribute is a hint a user bypasses by
+// dragging a file in or renaming one, and this ticket exists precisely
+// because the SERVER accepted anything -- a text/plain part was stored as a
+// resume with a 200, any field name became the resume file, and a zero-byte
+// file was stored with file_size 0.
+//
+// Each case asserts THREE things, because the ticket's failure modes are
+// different for each: the status code, a message that actually says what
+// happened (a silent 400 is the failure mode this project keeps filing
+// tickets about, and this is the PRE-AUTH surface -- a brand-new visitor's
+// first interaction), and that NOTHING was stored.
+// --------------------------------------------------------------------------
+
+/** One part of a hand-built multipart body: a file part, or a plain field. */
+type PolicyPart =
+  | {
+      kind: "file";
+      fieldName: string;
+      fileName: string;
+      /** Omitted entirely emits NO Content-Type header for the part --
+       * busboy then defaults the part's mimetype to `text/plain`, which is
+       * what a client that sends no per-part type actually produces. */
+      contentType?: string;
+      content: Buffer;
+    }
+  | { kind: "field"; fieldName: string; value: string; contentType?: string };
+
+const POLICY_BOUNDARY = "test-boundary-docx-policy";
+
+function policyBody(parts: PolicyPart[]): Buffer {
+  const segments = parts.map((part) => {
+    if (part.kind === "file") {
+      const headers = [
+        `--${POLICY_BOUNDARY}`,
+        `Content-Disposition: form-data; name="${part.fieldName}"; filename="${part.fileName}"`,
+      ];
+      if (part.contentType !== undefined) headers.push(`Content-Type: ${part.contentType}`);
+      return Buffer.concat([
+        Buffer.from([...headers, "", ""].join("\r\n")),
+        part.content,
+        Buffer.from("\r\n"),
+      ]);
+    }
+    const headers = [
+      `--${POLICY_BOUNDARY}`,
+      `Content-Disposition: form-data; name="${part.fieldName}"`,
+    ];
+    // A field part with an explicit JSON content type is how a client
+    // reaches @fastify/multipart's own JSON parsing -- and so how a
+    // NON-STRING `name` value gets here at all (see that case below).
+    if (part.contentType !== undefined) headers.push(`Content-Type: ${part.contentType}`);
+    return Buffer.from([...headers, "", `${part.value}\r\n`].join("\r\n"));
+  });
+
+  return Buffer.concat([...segments, Buffer.from(`--${POLICY_BOUNDARY}--\r\n`)]);
+}
+
+function postPolicyUpload(app: ReturnType<typeof buildApp>, parts: PolicyPart[]) {
+  return app.inject({
+    method: "POST",
+    url: "/onboarding/resume",
+    headers: { "content-type": `multipart/form-data; boundary=${POLICY_BOUNDARY}` },
+    payload: policyBody(parts),
+  });
+}
+
+/** A `resume` file part, .docx by default, overridable per hostile case.
+ * Pass `contentType: undefined` explicitly to omit the header entirely. */
+function resumePart(
+  overrides: Partial<Omit<Extract<PolicyPart, { kind: "file" }>, "kind">> = {},
+): PolicyPart {
+  return {
+    kind: "file" as const,
+    fieldName: "resume",
+    fileName: "resume.docx",
+    contentType: DOCX_CONTENT_TYPE,
+    content: TEST_DOCX,
+    ...overrides,
+  };
+}
+
+/**
+ * A REAL PDF, not an ASCII stand-in: the magic header plus a trailer, which
+ * is what src/resumes/analysis.ts's looksLikePdf recognizes. Invented
+ * content, like every fixture in this file.
+ */
+const REAL_PDF = Buffer.from("%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n");
+
+async function storedResumeCount(): Promise<number> {
+  const rows = await pool.query("SELECT id FROM resumes");
+  return rows.rows.length;
+}
+
+describe("POST /onboarding/resume -- .docx only, enforced server-side (ticket 87295d9)", () => {
+  it("refuses a real PDF, naming the format it wants and why, and stores nothing", async () => {
+    const app = buildApp({ logger: false });
+
+    const response = await postPolicyUpload(app, [
+      resumePart({ fileName: "resume.pdf", contentType: "application/pdf", content: REAL_PDF }),
+    ]);
+
+    expect(response.statusCode).toBe(400);
+    const body = response.json() as { error: string; message: string };
+    expect(body.error).toBe("unsupported_format");
+    // The refusal has to carry the benefit, not just the restriction --
+    // Nicole's condition on this change (ccec216).
+    expect(body.message).toBe(UNSUPPORTED_RESUME_FORMAT_MESSAGE);
+    expect(body.message).toMatch(/\.docx/);
+    expect(body.message).toMatch(/without you reformatting it/);
+    expect(await storedResumeCount()).toBe(0);
+  });
+
+  it("refuses a PDF RENAMED to .docx and sent with a .docx content type -- the bytes decide, not the label", async () => {
+    // The case the whole ticket turns on: `accept=".docx"` on the input and
+    // an allowlist on the DECLARED content type are both client-controlled.
+    // Only the magic bytes are not.
+    const app = buildApp({ logger: false });
+
+    const response = await postPolicyUpload(app, [
+      resumePart({ fileName: "resume.docx", contentType: DOCX_CONTENT_TYPE, content: REAL_PDF }),
+    ]);
+
+    expect(response.statusCode).toBe(400);
+    const body = response.json() as { error: string; message: string };
+    expect(body.error).toBe("not_a_docx");
+    expect(body.message).toMatch(/resume\.docx/);
+    expect(body.message).toMatch(/isn't a Word \(\.docx\) document/);
+    expect(await storedResumeCount()).toBe(0);
+  });
+
+  it("refuses a zero-byte .docx, and says it is EMPTY rather than blaming the format", async () => {
+    const app = buildApp({ logger: false });
+
+    const response = await postPolicyUpload(app, [
+      resumePart({ fileName: "empty.docx", content: Buffer.alloc(0) }),
+    ]);
+
+    expect(response.statusCode).toBe(400);
+    const body = response.json() as { error: string; message: string };
+    expect(body.error).toBe("empty_file");
+    expect(body.message).toMatch(/empty\.docx is empty/);
+    // Not "that isn't a Word document", which would be true-but-misleading
+    // about a file Word itself may well have written -- see
+    // checkResumeUploadFormat's ordering comment.
+    expect(body.error).not.toBe("not_a_docx");
+    expect(await storedResumeCount()).toBe(0);
+  });
+
+  it("refuses a valid zip that is NOT a .docx -- an xlsx-shaped package with xl/workbook.xml", async () => {
+    // b16765a's reviewer probed the extractor with exactly this class; the
+    // door has to refuse it too. It passes "is it a zip" and unzips
+    // cleanly, so only the word/document.xml check catches it.
+    const app = buildApp({ logger: false });
+
+    const response = await postPolicyUpload(app, [
+      resumePart({ fileName: "budget.docx", content: buildXlsxShapedZip() }),
+    ]);
+
+    expect(response.statusCode).toBe(400);
+    expect((response.json() as { error: string }).error).toBe("not_a_docx");
+    expect(await storedResumeCount()).toBe(0);
+  });
+
+  it("refuses text/plain -- the exact repro the 63b9edb reviewer filed this ticket with (it used to 200)", async () => {
+    const app = buildApp({ logger: false });
+
+    const response = await postPolicyUpload(app, [
+      resumePart({
+        fileName: "Not_A_Resume.txt",
+        contentType: "text/plain",
+        content: Buffer.from("I am not a resume."),
+      }),
+    ]);
+
+    expect(response.statusCode).toBe(400);
+    expect((response.json() as { error: string }).error).toBe("unsupported_format");
+    expect(await storedResumeCount()).toBe(0);
+  });
+
+  it("refuses legacy .doc (application/msword), which the picker used to offer and the app never scored", async () => {
+    const app = buildApp({ logger: false });
+
+    const response = await postPolicyUpload(app, [
+      resumePart({
+        fileName: "resume.doc",
+        contentType: "application/msword",
+        content: Buffer.from("\xd0\xcf\x11\xe0 legacy compound file", "latin1"),
+      }),
+    ]);
+
+    expect(response.statusCode).toBe(400);
+    expect((response.json() as { error: string }).error).toBe("unsupported_format");
+    expect(await storedResumeCount()).toBe(0);
+  });
+
+  it("refuses a .docx arriving under a field name other than `resume`, instead of storing it as the resume", async () => {
+    // Pre-existing finding 2: ANY part carrying a filename became the
+    // resume -- including a part called `name`. The file is still read off
+    // the wire (the stream must drain) and then discarded.
+    const app = buildApp({ logger: false });
+
+    const response = await postPolicyUpload(app, [
+      resumePart({ fieldName: "name", fileName: "sneaky.docx" }),
+    ]);
+
+    expect(response.statusCode).toBe(400);
+    const body = response.json() as { error: string; message: string };
+    expect(body.error).toBe("missing_file");
+    expect(body.message).toMatch(/`resume`/);
+    expect(await storedResumeCount()).toBe(0);
+  });
+
+  it("413s a foreign file part sent ALONGSIDE a real resume part, rather than storing either", async () => {
+    // The obvious follow-up to the case above: smuggling a second file in
+    // under another field name. @fastify/multipart's plugin-level
+    // `files: 1` (app.ts) trips first -- before this route's own field-name
+    // check ever runs -- so such a request answers 413 FST_FILES_LIMIT and
+    // stores nothing. Pinned because it is the plugin, not this ticket's
+    // code, that produces it: a future change to that limit would silently
+    // hand the decision back to the loop.
+    const app = buildApp({ logger: false });
+
+    const response = await postPolicyUpload(app, [
+      resumePart({ fieldName: "attachment", fileName: "decoy.docx" }),
+      resumePart(),
+    ]);
+
+    expect(response.statusCode).toBe(413);
+    expect((response.json() as { code?: string }).code).toBe("FST_FILES_LIMIT");
+    expect(await storedResumeCount()).toBe(0);
+  });
+
+  it("400s a non-string `name` field instead of silently ignoring it and storing the default name", async () => {
+    // Pre-existing finding noted on this ticket: a `name` part sent as
+    // application/json with a non-string value was dropped and the resume
+    // stored as "Resume 1", contradicting the route's own contract.
+    const app = buildApp({ logger: false });
+
+    const response = await postPolicyUpload(app, [
+      resumePart(),
+      { kind: "field", fieldName: "name", value: "42", contentType: "application/json" },
+    ]);
+
+    expect(response.statusCode).toBe(400);
+    const body = response.json() as { error: string; message: string };
+    expect(body.error).toBe("invalid_name");
+    expect(body.message).toBe("name must be a string.");
+    expect(await storedResumeCount()).toBe(0);
+  });
+
+  it("still accepts a JSON-typed `name` field whose value IS a string (the working case stays working)", async () => {
+    const app = buildApp({ logger: false });
+
+    const response = await postPolicyUpload(app, [
+      resumePart(),
+      {
+        kind: "field",
+        fieldName: "name",
+        value: '"Tailored for Acme"',
+        contentType: "application/json",
+      },
+    ]);
+
+    expect(response.statusCode).toBe(200);
+    const rows = await pool.query<{ name: string }>("SELECT name FROM resumes");
+    expect(rows.rows.map((row) => row.name)).toEqual(["Tailored for Acme"]);
+  });
+
+  it("accepts a legitimate .docx, with the content type's casing and parameters as a browser may send them", async () => {
+    const app = buildApp({ logger: false });
+
+    const response = await postPolicyUpload(app, [
+      resumePart({ contentType: `${DOCX_CONTENT_TYPE.toUpperCase()}; charset=binary` }),
+    ]);
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ status: "received" });
+    expect(await storedResumeCount()).toBe(1);
+  });
+
+  it("says 'That file is empty' -- not 'undefined is empty' -- for a nameless octet-stream part", async () => {
+    // Fable review of 87295d9, finding 3 (cosmetic, non-browser only).
+    // busboy classifies a part as a FILE when it has a filename OR when it
+    // declares application/octet-stream, so this nameless field arrives as
+    // a file part with `filename === undefined` -- which the message used
+    // to interpolate verbatim.
+    const app = buildApp({ logger: false });
+
+    const response = await postPolicyUpload(app, [
+      { kind: "field", fieldName: "resume", value: "", contentType: "application/octet-stream" },
+    ]);
+
+    expect(response.statusCode).toBe(400);
+    const body = response.json() as { error: string; message: string };
+    expect(body.error).toBe("empty_file");
+    expect(body.message).toMatch(/^That file is empty \(0 bytes\)/);
+    expect(body.message).not.toMatch(/undefined/);
+    expect(await storedResumeCount()).toBe(0);
+  });
+
+  it("refuses a NON-empty nameless octet-stream part rather than storing a row with no file name", async () => {
+    // The other half of the same busboy quirk: there is no filename to put
+    // in a NOT NULL column, and no client of this app sends a resume this
+    // way, so it answers the same "no resume file was provided" that `main`
+    // answered for it before this ticket -- never a 500 from the insert.
+    const app = buildApp({ logger: false });
+
+    const response = await postPolicyUpload(app, [
+      {
+        kind: "field",
+        fieldName: "resume",
+        value: "not a resume, and nameless",
+        contentType: "application/octet-stream",
+      },
+    ]);
+
+    expect(response.statusCode).toBe(400);
+    expect((response.json() as { error: string }).error).toBe("missing_file");
+    expect(await storedResumeCount()).toBe(0);
+  });
+
+  it("drains the whole multipart body on a refusal -- the `name` field after the rejected file is still read", async () => {
+    // The drain property the 7d905d5 review verified and this ticket must
+    // not break: an abandoned stream on an UNAUTHENTICATED endpoint is an
+    // availability problem. Proven here by sending a field AFTER the file
+    // part and observing the route answer the FILE's rejection (not a
+    // parse error or a hang), which it can only do after walking past that
+    // trailing field. test/resume-upload.test.ts additionally asserts the
+    // socket-level version of this on the sibling route.
+    const app = buildApp({ logger: false });
+
+    const response = await postPolicyUpload(app, [
+      resumePart({ fileName: "resume.pdf", contentType: "application/pdf", content: REAL_PDF }),
+      { kind: "field", fieldName: "name", value: "Trailing field" },
+    ]);
+
+    expect(response.statusCode).toBe(400);
+    expect((response.json() as { error: string }).error).toBe("unsupported_format");
+    expect(await storedResumeCount()).toBe(0);
+  });
+});
+
+// --------------------------------------------------------------------------
+// ...AND THE ACCEPTED .docx IS STILL FULLY USABLE (ticket 87295d9 acceptance
+// criterion: do not regress b16765a, which is what makes this policy
+// coherent at all -- before it merged, requiring .docx would have required a
+// format the app could neither title nor score).
+//
+// This drives the whole path the policy now funnels every user through:
+// upload over real multipart -> stored bytes read back out of Postgres ->
+// resume ANALYSIS (suggested titles) and match SCORING (a score) over those
+// exact bytes. Both Anthropic calls go through a hand-written fake, same as
+// every other test in this repo (test/setup/no-live-anthropic.ts makes a
+// real one impossible).
+//
+// The part this proves that no unit test can: a .docx is BINARY, so it is
+// the first fixture in this file whose bytes can be corrupted by the
+// multipart parser or the bytea round trip without the stored row looking
+// wrong. The extractor reads it back only if every byte survived.
+// --------------------------------------------------------------------------
+describe("an accepted .docx still gets suggested titles and a match score (ticket 87295d9 / b16765a)", () => {
+  const ANALYSIS_REPLY = {
+    readable: true,
+    suggested_titles: ["Backend Engineer", "Platform Engineer"],
+    federal_titles: [],
+    summary: "A backend engineer with distributed-systems experience.",
+  };
+
+  const SCORING_REPLY = {
+    matchScore: 82,
+    rationale: "Strong backend overlap.",
+    levelFit: "well_matched",
+    levelFitNote: "The posting's leveling matches the resume.",
+    strengths: ["Node.js"],
+    gaps: ["Kubernetes"],
+  };
+
+  /** Answers every call with `payload` as a single JSON text block. */
+  function replyingClient(payload: unknown): AnthropicMessagesClient {
+    return {
+      beta: {
+        messages: {
+          async create() {
+            return {
+              id: "msg_test",
+              type: "message",
+              role: "assistant",
+              model: "claude-test",
+              content: [{ type: "text", text: JSON.stringify(payload), citations: null }],
+              stop_reason: "end_turn",
+              stop_sequence: null,
+              stop_details: null,
+              usage: { input_tokens: 1, output_tokens: 1 },
+              // biome-ignore lint/suspicious/noExplicitAny: a hand-built stand-in for one SDK reply shape, same cast the sibling suites use.
+            } as any;
+          },
+        },
+      },
+    };
+  }
+
+  /**
+   * Uploads `file`, then asserts the row stored the CANONICAL .docx content
+   * type and that analysis -- which dispatches on exactly that stored type
+   * -- reports "analyzed" rather than "skipped".
+   */
+  async function expectStoredCanonicallyAndAnalysed(
+    app: ReturnType<typeof buildApp>,
+    file: PolicyPart,
+  ) {
+    const upload = await postPolicyUpload(app, [file]);
+    expect(upload.statusCode).toBe(200);
+
+    const rows = await pool.query<{ file_bytes: Buffer; content_type: string }>(
+      "SELECT file_bytes, content_type FROM resumes",
+    );
+    expect(rows.rows).toHaveLength(1);
+    // THE FIX: whatever was declared, the row carries the type the bytes
+    // actually are.
+    expect(rows.rows[0].content_type).toBe(DOCX_CONTENT_TYPE);
+
+    const analysis = await createClaudeResumeAnalyzer(replyingClient(ANALYSIS_REPLY)).analyze({
+      fileBytes: rows.rows[0].file_bytes,
+      contentType: rows.rows[0].content_type,
+    });
+    // Not merely "not an error": "skipped" is what a wrongly-stored
+    // content type produces, and it is a 200 for the user and no titles
+    // ever -- the accepted-but-never-analysed outcome this whole policy
+    // exists to remove.
+    expect(analysis.status).toBe("analyzed");
+    return analysis;
+  }
+
+  it("accepts a genuine .docx declared application/octet-stream, stores the CANONICAL type, and still analyses it", async () => {
+    // Fable review of 87295d9, finding 2. This exact request used to be
+    // refused 400 "Only Word (.docx) resumes are accepted" -- about a real
+    // .docx -- because the door required the DECLARED type to be the .docx
+    // one. `curl -F` sends octet-stream, as do some
+    // Windows-without-Office/Firefox paths and any extension-less file.
+    // The bytes had already proven what the file was; the label had not.
+    const app = buildApp({ logger: false });
+
+    const analysis = await expectStoredCanonicallyAndAnalysed(
+      app,
+      resumePart({ fileName: "jordan-avery.docx", contentType: "application/octet-stream" }),
+    );
+    expect(analysis).toEqual({
+      status: "analyzed",
+      analysis: {
+        suggestedTitles: ANALYSIS_REPLY.suggested_titles,
+        summary: ANALYSIS_REPLY.summary,
+      },
+    });
+  });
+
+  it("accepts a genuine .docx sent with NO part Content-Type at all (busboy defaults it to text/plain)", async () => {
+    // The second half of finding 2: a part carrying no Content-Type header
+    // is handed to this route as `text/plain`, which the old rule refused
+    // with the same unactionable message. Note the fixture omits the header
+    // entirely rather than sending "text/plain" -- the point is what a
+    // client that sends nothing produces, not what the default string is.
+    const app = buildApp({ logger: false });
+
+    await expectStoredCanonicallyAndAnalysed(
+      app,
+      resumePart({ fileName: "jordan-avery.docx", contentType: undefined }),
+    );
+  });
+
+  it("round-trips the uploaded bytes and produces BOTH titles and a score from them", async () => {
+    const app = buildApp({ logger: false });
+
+    const upload = await postPolicyUpload(app, [resumePart({ fileName: "jordan-avery.docx" })]);
+    expect(upload.statusCode).toBe(200);
+
+    const rows = await pool.query<{ file_bytes: Buffer; content_type: string }>(
+      "SELECT file_bytes, content_type FROM resumes",
+    );
+    expect(rows.rows).toHaveLength(1);
+    const storedBytes = rows.rows[0].file_bytes;
+    expect(storedBytes.equals(TEST_DOCX)).toBe(true);
+
+    // 1. Suggested titles, the way the OAuth callback's scheduler gets
+    //    them: analyze() over the STORED bytes and the STORED content type.
+    const analysis = await createClaudeResumeAnalyzer(replyingClient(ANALYSIS_REPLY)).analyze({
+      fileBytes: storedBytes,
+      contentType: rows.rows[0].content_type,
+    });
+    expect(analysis).toEqual({
+      status: "analyzed",
+      analysis: {
+        suggestedTitles: ANALYSIS_REPLY.suggested_titles,
+        summary: ANALYSIS_REPLY.summary,
+      },
+    });
+
+    // 2. A match score, which dispatches on the BYTES alone (scoring.ts
+    //    deliberately does not consult isSupportedResumeContentType).
+    const scored = await createClaudeScoreJob(
+      replyingClient(SCORING_REPLY),
+      storedBytes,
+    )({
+      externalId: "ext-1",
+      dataSource: "greenhouse",
+      title: "Backend Engineer",
+      description: "Build and operate backend services.",
+      company: "Acme",
+      jobUrl: "https://acme.example/jobs/1",
+      postedAt: new Date("2026-12-01T00:00:00Z"),
+    });
+    expect(scored.matchScore).toBe(SCORING_REPLY.matchScore);
   });
 });

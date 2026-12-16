@@ -37,6 +37,22 @@ const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "/api";
 export interface UploadResumeResult {
   ok: boolean;
   status: number;
+  /**
+   * The server's own explanation when it REFUSED the file (ticket
+   * 87295d9) -- present only for a 400 carrying a `message`, which today
+   * means one of the upload door's refusals: not a .docx, an empty file,
+   * no `resume` part. Undefined for every other failure (a 500, a 413, a
+   * network error), where the caller's own generic copy is the honest
+   * thing to show.
+   *
+   * It exists because the splash page is the app's PRE-AUTH surface: a
+   * brand-new visitor who drags in a PDF gets refused, and "Something went
+   * wrong. Mind trying again?" would be both wrong (nothing went wrong)
+   * and useless (retrying the same PDF can never work). Same posture, and
+   * the same readBadRequestMessage helper, as addResume and
+   * updateOnboardingResumeName below already use.
+   */
+  message?: string;
 }
 
 /**
@@ -663,9 +679,15 @@ export function dismissApplicationPreferencesNudge(): Promise<NudgeDismissedResu
 }
 
 /**
- * Sends the resume file to the stub onboarding endpoint. The endpoint does
- * not parse or persist the file yet (future ticket) -- this call only
- * confirms the upload round-tripped.
+ * Sends the resume file to POST /onboarding/resume, the pre-auth upload.
+ * (This comment used to say the endpoint "does not parse or persist the
+ * file yet (future ticket)" -- long since false: it stores the file and,
+ * once sign-in links it, analyses it. Corrected here rather than left to
+ * mislead the next reader of a function ticket 87295d9 was already
+ * changing.)
+ *
+ * The server ACCEPTS ONLY .docx and refuses anything else with a 400 whose
+ * `message` this function returns -- see UploadResumeResult.message.
  *
  * `signal` (ticket 371974b) lets the caller abort an in-flight upload --
  * SplashPage.tsx uses this to cancel a PREVIOUS pick's request the moment a
@@ -683,7 +705,15 @@ export async function uploadResume(file: File, signal?: AbortSignal): Promise<Up
     signal,
   });
 
-  return { ok: response.ok, status: response.status };
+  if (!response.ok) {
+    return {
+      ok: false,
+      status: response.status,
+      message: await readBadRequestMessage(response),
+    };
+  }
+
+  return { ok: true, status: response.status };
 }
 
 export type UpdateOnboardingResumeNameResult =

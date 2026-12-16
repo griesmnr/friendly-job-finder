@@ -1,4 +1,5 @@
 import type { ResumeSummaryResponse, SearchPreferencesResponse } from "@friendly-job-finder/shared";
+import { RESUME_FORMAT_HINT, UNSUPPORTED_RESUME_FORMAT_MESSAGE } from "@friendly-job-finder/shared";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -3314,6 +3315,65 @@ describe("PreferencesPage", () => {
       });
       fireEvent.click(screen.getByTestId("add-resume-submit"));
     }
+
+    it("offers ONLY .docx in the picker and says why in one short line (ticket 87295d9)", async () => {
+      // The picker used to offer ".pdf,.doc,.docx". Nicole's decision
+      // (ccec216, 2026-12-16) is .docx only, at BOTH upload surfaces, with
+      // the benefit named -- not the restriction -- in one line. The
+      // `accept` attribute is only a hint (a drag-in or a renamed file
+      // walks past it), which is why apps/api enforces the same policy on
+      // POST /resumes itself; this test pins the surface, not the gate.
+      stubResumeApi({ initialResumes: [] });
+      await renderResumesReady();
+
+      expect(screen.getByTestId("add-resume-file-input")).toHaveAttribute("accept", ".docx");
+      const hint = screen.getByTestId("add-resume-format-hint").textContent ?? "";
+      expect(hint).toBe(RESUME_FORMAT_HINT);
+      expect(hint).toContain("without you reformatting it");
+      // One line, not a paragraph: brevity was the condition attached to
+      // explaining the requirement at all.
+      expect(hint.length).toBeLessThan(120);
+    });
+
+    it("shows the server's own refusal when a non-.docx upload is rejected, not the generic retry copy", async () => {
+      // A PDF dragged past the picker reaches the server and comes back
+      // 400 with the reason. handleAddResume already surfaces a 400's
+      // message (ticket 7dff538's F3 fix), so this is a regression guard
+      // on the path that now actually produces one.
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((url: string, init?: RequestInit) => {
+          const method = (init?.method ?? "GET").toUpperCase();
+          if (url === SUGGESTIONS_URL) {
+            return Promise.resolve(jsonResponse({ suggestedTitles: [] }));
+          }
+          if (url === RESUMES_URL && method === "GET") {
+            return Promise.resolve(jsonResponse({ resumes: [] }));
+          }
+          if (url === RESUMES_URL && method === "POST") {
+            return Promise.resolve(
+              jsonResponse(
+                { error: "unsupported_format", message: UNSUPPORTED_RESUME_FORMAT_MESSAGE },
+                400,
+              ),
+            );
+          }
+          return Promise.resolve(jsonResponse(EMPTY_PREFERENCES));
+        }),
+      );
+      await renderResumesReady();
+
+      await submitOneResume("resume.pdf", 1024);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("add-resume-error")).toHaveTextContent(
+          UNSUPPORTED_RESUME_FORMAT_MESSAGE,
+        );
+      });
+      const message = screen.getByTestId("add-resume-error").textContent ?? "";
+      expect(message).not.toContain("Mind trying again?");
+      expect(screen.queryAllByTestId(/^resume-row-/)).toHaveLength(0);
+    });
 
     it("tells the user a 413 upload is too large, naming the 10MB limit, instead of inviting a retry of the same file", async () => {
       // Fable review on ticket 0c56e1f: readBadRequestMessage only parses

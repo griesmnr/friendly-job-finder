@@ -1,3 +1,4 @@
+import { RESUME_FORMAT_HINT, UNSUPPORTED_RESUME_FORMAT_MESSAGE } from "@friendly-job-finder/shared";
 import { act, createEvent, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import SplashPage from "./SplashPage.tsx";
@@ -224,6 +225,97 @@ describe("SplashPage", () => {
     });
   });
 
+  it("offers ONLY .docx in the picker and says why in one short line (ticket 87295d9)", async () => {
+    // Nicole's decision (ccec216, 2026-12-16): .docx only, at BOTH upload
+    // surfaces, with the BENEFIT named rather than the restriction, in one
+    // line. Legacy .doc went too -- it was offered here and yielded
+    // neither suggested titles nor a match score.
+    await renderSplash();
+
+    const input = screen.getByTestId("resume-upload-input") as HTMLInputElement;
+    expect(input).toHaveAttribute("accept", ".docx");
+    // Specifically gone, not merely "docx is mentioned somewhere".
+    expect(input.getAttribute("accept")).not.toMatch(/pdf|\.doc(?!x)/);
+
+    const hint = screen.getByTestId("resume-format-hint").textContent ?? "";
+    expect(hint).toBe(RESUME_FORMAT_HINT);
+    expect(hint).toContain("without you reformatting it");
+    // One line, not a paragraph -- brevity was the condition she attached
+    // to explaining the requirement at all.
+    expect(hint.length).toBeLessThan(120);
+  });
+
+  it("shows the SERVER's reason when an upload is refused, instead of the generic retry line (ticket 87295d9)", async () => {
+    // The picker's `accept` is a hint: a visitor who DRAGS a PDF in gets
+    // here, and this is a brand-new visitor's first interaction with the
+    // app. "Something went wrong. Mind trying again?" would be untrue
+    // (nothing went wrong) and useless (the same PDF can never succeed).
+    await renderSplash();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            error: "unsupported_format",
+            message: UNSUPPORTED_RESUME_FORMAT_MESSAGE,
+          }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        ),
+      ),
+    );
+
+    const input = screen.getByTestId("resume-upload-input") as HTMLInputElement;
+    fireEvent.change(input, {
+      target: { files: [new File(["%PDF-1.7"], "resume.pdf", { type: "application/pdf" })] },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("resume-upload-status").textContent).toContain(
+        UNSUPPORTED_RESUME_FORMAT_MESSAGE,
+      );
+    });
+    expect(screen.getByTestId("resume-upload-status").textContent).not.toMatch(
+      /something went wrong/i,
+    );
+    // Still gated: a refused upload is not an upload.
+    expect(screen.getByTestId("google-sign-in-cta")).toBeDisabled();
+
+    // And a later, accepted file clears the refusal rather than leaving it
+    // on screen next to a success.
+    vi.mocked(fetch).mockResolvedValue(new Response(null, { status: 200 }));
+    fireEvent.change(input, {
+      target: {
+        files: [new File(["PK\u0003\u0004"], "resume.docx", { type: "application/octet-stream" })],
+      },
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it/i);
+    });
+    expect(screen.getByTestId("resume-upload-status").textContent).not.toContain(
+      UNSUPPORTED_RESUME_FORMAT_MESSAGE,
+    );
+  });
+
+  it("falls back to the generic retry line for a failure the server did NOT explain (500)", async () => {
+    // The counterpart to the test above: the generic copy is still right
+    // for a transient failure, so surfacing the server's message must not
+    // have replaced it everywhere. (The 500 path is also covered by the
+    // retry test below; this one pins specifically that an unexplained
+    // failure does not render an empty message.)
+    await renderSplash();
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 500 })));
+
+    fireEvent.change(screen.getByTestId("resume-upload-input"), {
+      target: { files: [new File(["x"], "resume.docx", { type: "application/octet-stream" })] },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("resume-upload-status").textContent).toBe(
+        "Something went wrong. Mind trying again?",
+      );
+    });
+  });
+
   it("shows an error state if the upload request fails, and lets the same file be retried", async () => {
     await renderSplash();
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 500 })));
@@ -374,12 +466,16 @@ describe("SplashPage", () => {
 
     const dropzone = screen.getByTestId("resume-upload-dropzone");
     const primaryText = screen.getByText(/click to choose a file, or drag one here/i);
-    const secondaryText = screen.getByText(/pdf, doc, or docx, up to 10mb/i);
+    // The format line, which ticket 87295d9 rewrote from "PDF, DOC, or
+    // DOCX, up to 10MB" to the .docx-only reason (plus a separate size
+    // line) -- any of the zone's inner spans works for this test, which is
+    // about dragleave bubbling, not about the copy.
+    const secondaryText = screen.getByTestId("resume-format-hint");
 
     fireEvent.dragOver(dropzone, { dataTransfer: { files: [] } });
     expect(dropzone).toHaveAttribute("data-drag-over", "true");
 
-    // The drop zone is a <label> with two <span> children. "dragleave"
+    // The drop zone is a <label> with several <span> children. "dragleave"
     // bubbles, so moving the cursor from one inner span to the other fires
     // dragleave on the zone's handler even though the pointer never left
     // the zone -- relatedTarget (the span being moved onto) is still a

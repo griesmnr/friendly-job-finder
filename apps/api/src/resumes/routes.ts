@@ -4,7 +4,12 @@ import type {
   OnboardingResumeResponse,
   ResumeSummaryResponse,
 } from "@friendly-job-finder/shared";
-import type { FastifyInstance, FastifyReply, preHandlerAsyncHookHandler } from "fastify";
+import type {
+  FastifyInstance,
+  FastifyReply,
+  FastifyRequest,
+  preHandlerAsyncHookHandler,
+} from "fastify";
 import { requireSession } from "../auth/session.js";
 import { generateToken, hashToken } from "../auth/tokens.js";
 import {
@@ -25,6 +30,12 @@ import {
   resumeTokenCookieOptions,
 } from "./config.js";
 import { validateResumeName } from "./name.js";
+import {
+  MISSING_RESUME_FILE_MESSAGE,
+  RESUME_UPLOAD_FILE_FIELD,
+  type ResumeUploadRejection,
+  checkResumeUploadFormat,
+} from "./upload-format.js";
 
 /**
  * Resume routes: the pre-auth upload step (ticket 95e99a7) plus, as of
@@ -142,6 +153,167 @@ function requireBodyObject(
   return { ok: true, value: raw as Record<string, unknown> };
 }
 
+/**
+ * One uploaded resume file, as read off the wire -- NOT yet validated, and
+ * not yet the row's shape: `contentType` here is what the CLIENT declared,
+ * which gateResumeUpload below replaces with the type the bytes actually
+ * are before anything is stored.
+ *
+ * `fileName` is optional because @fastify/multipart's own type for it
+ * lies: busboy treats a part as a FILE when it carries a filename OR when
+ * it declares `application/octet-stream`, so a nameless octet-stream field
+ * arrives as a file part with `filename === undefined` (fable review of
+ * 87295d9, finding 3). Typing it honestly is what keeps `undefined` out of
+ * the NOT NULL file_name column and out of user-facing copy.
+ */
+interface UploadedResumeFile {
+  fileName: string | undefined;
+  contentType: string;
+  bytes: Buffer;
+}
+
+/** An upload the gate has accepted: a real filename, and the content type
+ * to STORE (the canonical .docx type, not whatever was declared). */
+interface AcceptedResumeFile {
+  fileName: string;
+  contentType: string;
+  bytes: Buffer;
+}
+
+interface CollectedResumeUpload {
+  /** The `resume` file part, or null if no file arrived under that field. */
+  file: UploadedResumeFile | null;
+  /**
+   * Whatever the `name` field carried, UNVALIDATED and deliberately typed
+   * `unknown`: `undefined` means the part never arrived (no JSON literal
+   * can produce `undefined`, and a non-JSON field is always a string), and
+   * anything else goes to validateResumeName, which rejects a non-string
+   * with "name must be a string."
+   *
+   * Ticket 87295d9: this used to be `typeof part.value === "string" ?
+   * part.value : (ignored)`, so a `name` part sent with
+   * `Content-Type: application/json` and a non-string value (e.g. `42`)
+   * was SILENTLY DROPPED and the resume stored under the default name --
+   * contradicting the route's own documented contract. Passing the raw
+   * value through makes that a 400 without inventing a second error
+   * message for it.
+   */
+  rawName: unknown;
+}
+
+/**
+ * Reads a resume upload's multipart parts -- shared verbatim by both
+ * upload routes (ticket 87295d9), which had identical hand-written copies
+ * of this loop before. One copy matters here beyond tidiness: the ".docx
+ * only" policy and the hardening below have to hold on BOTH surfaces, and
+ * two loops are two places for one of them to quietly not.
+ *
+ * THE FILE PART MUST ARRIVE UNDER `resume` (RESUME_UPLOAD_FILE_FIELD).
+ * Before this ticket, ANY part carrying a `filename` became the resume
+ * regardless of its field name -- a part named `name` that happened to
+ * carry one was stored as the resume file. A foreign file part is now read
+ * and discarded (never stored), which leaves the request looking like one
+ * with no file at all: the 400 below names the field it wanted.
+ *
+ * THE WHOLE STREAM IS DRAINED BEFORE ANYTHING CAN REJECT. This function
+ * only ever returns after its `for await` has run to completion, and every
+ * rejection happens in the caller, afterwards -- the property the 7d905d5
+ * review verified and this ticket must not break (an abandoned stream on
+ * an UNAUTHENTICATED endpoint is an availability problem). That is why
+ * nothing here returns early, however much more naturally it would read.
+ *
+ * `part.toBuffer()` can still throw @fastify/multipart's
+ * RequestFileTooLargeError, which Fastify's default error handler maps to
+ * 413 -- deliberately left uncaught, exactly as both routes did before.
+ */
+async function collectResumeUploadParts(request: FastifyRequest): Promise<CollectedResumeUpload> {
+  let file: UploadedResumeFile | null = null;
+  let rawName: unknown;
+
+  for await (const part of request.parts()) {
+    if (part.type === "file") {
+      if (part.fieldname !== RESUME_UPLOAD_FILE_FIELD || file !== null) {
+        // Either a file under the wrong field name (dropped, see above) or
+        // a second `resume` part -- the plugin's own `files: 1` limit
+        // (app.ts) 413s that before this runs, so the second case is
+        // defensive "keep the first" rather than silently overwriting it.
+        // Both must still consume the part's bytes so the stream drains.
+        await part.toBuffer();
+        continue;
+      }
+      file = {
+        fileName: part.filename,
+        contentType: part.mimetype,
+        bytes: await part.toBuffer(),
+      };
+    } else if (part.fieldname === "name") {
+      rawName = part.value;
+    }
+    // Any other field (including a `userId` a client might try on the
+    // signed-in route) is read off the wire and ignored.
+  }
+
+  return { file, rawName };
+}
+
+/**
+ * The format gate itself: the one place either upload route decides
+ * whether a file is acceptable at all. Same discriminated-result shape as
+ * validateResumeName's FieldResult (src/resumes/name.ts) rather than a
+ * nullable return plus a cast, so the accepted branch carries the
+ * NON-NULL, fully-checked file and the caller cannot reach the database
+ * with an unchecked one.
+ *
+ * IT ALSO CANONICALIZES THE CONTENT TYPE (fable review of 87295d9,
+ * finding 2): an accepted file is stored as DOCX_CONTENT_TYPE whatever the
+ * client declared, because passing the byte check has already PROVEN it is
+ * a Word package -- and analysis dispatches on the stored type, so storing
+ * a client's guess (`application/octet-stream`, or the `text/plain`
+ * busboy defaults to when a part sends no Content-Type at all) would
+ * produce a resume that is accepted and then never analysed. See
+ * src/resumes/upload-format.ts for the full reasoning and the measured
+ * cases.
+ *
+ * See that module for the policy itself (.docx only; the BYTES decide and
+ * the declared type only words the refusal; structure, not readability).
+ * The 400s are deliberately 400s and not 415s even though
+ * "unsupported media type" is the closer HTTP word: 415 on these routes
+ * already means "this request was not multipart at all", and apps/web's
+ * readBadRequestMessage (lib/api.ts) only parses a server message out of a
+ * 400 -- so answering 415 here would hand a refused user the generic
+ * "something went wrong, try again" invitation to retry a file that can
+ * never be accepted, which is the exact misleading-copy bug the 0c56e1f
+ * fable review already caught once on the 413 path.
+ */
+function gateResumeUpload(
+  file: UploadedResumeFile | null,
+): { ok: true; file: AcceptedResumeFile } | { ok: false; rejection: ResumeUploadRejection } {
+  if (file === null) {
+    return {
+      ok: false,
+      rejection: { error: "missing_file", message: MISSING_RESUME_FILE_MESSAGE },
+    };
+  }
+
+  const checked = checkResumeUploadFormat(file.fileName, file.contentType, file.bytes);
+  if (!checked.ok) {
+    return { ok: false, rejection: checked.rejection };
+  }
+
+  return {
+    ok: true,
+    file: {
+      // Both come back from the check, not from `file`: `fileName` so it
+      // arrives already narrowed to a string (a nameless file part is
+      // refused above), and `contentType` because it is the CANONICAL
+      // type, not the declared one -- see this function's doc comment.
+      fileName: checked.fileName,
+      contentType: checked.contentType,
+      bytes: file.bytes,
+    },
+  };
+}
+
 export interface ResumeRouteOptions {
   /**
    * Starts background title/summary analysis for a resume this module has
@@ -204,9 +376,10 @@ export function registerResumeRoutes(app: FastifyInstance, options: ResumeRouteO
    * correctly every time at every delay, because each `for await` step
    * only advances once that part has actually fully arrived.
    * @fastify/multipart's plugin-level `files: 1` limit (app.ts) still
-   * applies no matter which API reads the stream -- see the `continue`
-   * branch below for the (now redundant, defensive) effect of a second
-   * file part, and this ticket's test suite for the behavior change that
+   * applies no matter which API reads the stream -- see
+   * collectResumeUploadParts above for the (now redundant, defensive)
+   * effect of a second file part, and this ticket's test suite for the
+   * behavior change that
    * limit now has on a request with two file parts: on `main`,
    * request.file() only ever looks at the FIRST file part it finds and
    * never notices a second one, so such a request answers 200 and stores
@@ -216,6 +389,16 @@ export function registerResumeRoutes(app: FastifyInstance, options: ResumeRouteO
    * (a client sending two files is almost certainly a bug on its end),
    * but a real, deliberate behavior change worth calling out rather than
    * leaving unflagged.
+   *
+   * WHAT THIS ROUTE ACCEPTS, as of ticket 87295d9: a `.docx` file, under
+   * the field name `resume`, with at least one byte in it, and nothing
+   * else. Before that ticket it accepted ANY file part under ANY field
+   * name at ANY size including zero -- all three findings pre-existing,
+   * found by the opus reviewer of 63b9edb. The gate lives in
+   * collectResumeUploadParts / gateResumeUpload above (and
+   * src/resumes/upload-format.ts for the policy and Nicole's reasoning);
+   * both upload routes share it, by construction, rather than each
+   * carrying their own copy.
    */
   app.post(
     "/onboarding/resume",
@@ -228,35 +411,18 @@ export function registerResumeRoutes(app: FastifyInstance, options: ResumeRouteO
         });
       }
 
-      let fileName: string | undefined;
-      let contentType: string | undefined;
-      let fileBytes: Buffer | undefined;
-      let rawName: string | undefined;
+      const { file, rawName } = await collectResumeUploadParts(request);
 
-      for await (const part of request.parts()) {
-        if (part.type === "file") {
-          if (fileBytes !== undefined) {
-            // The plugin's own files:1 limit already rejects a second
-            // file part before this ever runs; this is just a defensive
-            // "keep the first" rather than silently overwriting it.
-            continue;
-          }
-          fileName = part.filename;
-          contentType = part.mimetype;
-          // Can throw @fastify/multipart's RequestFileTooLargeError
-          // (413) -- deliberately left uncaught; see this function's doc
-          // comment.
-          fileBytes = await part.toBuffer();
-        } else if (part.fieldname === "name" && typeof part.value === "string") {
-          rawName = part.value;
-        }
-      }
-
-      if (fileBytes === undefined || fileName === undefined || contentType === undefined) {
-        return reply
-          .code(400)
-          .send({ error: "missing_file", message: "No resume file was provided." });
-      }
+      // THE .docx GATE (ticket 87295d9). Nothing at all was checked here
+      // before: a text/plain part was stored as a resume with a 200. See
+      // gateResumeUpload and src/resumes/upload-format.ts.
+      // This is the app's only UNAUTHENTICATED write endpoint, so it is
+      // also the surface where a refusal most has to explain itself -- the
+      // person reading that message is a brand-new visitor whose first
+      // interaction with this app just failed.
+      const gate = gateResumeUpload(file);
+      if (!gate.ok) return badRequest(reply, gate.rejection.error, gate.rejection.message);
+      const resumeFile = gate.file;
 
       // An EXPLICITLY-sent `name` field is validated and can fail the
       // request (epic 2876bb5 decision 2's server-side half: "the server
@@ -292,9 +458,9 @@ export function registerResumeRoutes(app: FastifyInstance, options: ResumeRouteO
       const token = generateToken();
       await createAnonymousResumeUpload({
         correlationTokenHash: hashToken(token),
-        fileName,
-        contentType,
-        fileBytes,
+        fileName: resumeFile.fileName,
+        contentType: resumeFile.contentType,
+        fileBytes: resumeFile.bytes,
         name,
       });
 
@@ -539,9 +705,17 @@ export function registerResumeRoutes(app: FastifyInstance, options: ResumeRouteO
    * plus findUnanalyzedLinkedResumeFile's "both columns still null"
    * filter) mean one resume is never paid for twice.
    *
+   * THE SAME .docx GATE AS THE PRE-AUTH ROUTE (ticket 87295d9): the file
+   * part must arrive under `resume`, be non-empty, and be a real Word
+   * package by both its declared content type and its bytes. Shared
+   * through collectResumeUploadParts / gateResumeUpload
+   * above, not re-implemented here -- the policy names both surfaces, and
+   * enforcing it on one would only move the hole.
+   *
    * THE MULTIPART STREAM IS FULLY DRAINED BEFORE ANY VALIDATION CAN
-   * REJECT. The `for await` loop below runs to completion first and every
-   * rejection happens AFTER it, so a bad name or a missing file part
+   * REJECT. collectResumeUploadParts' `for await` runs to completion
+   * first and every rejection happens AFTER it, so a bad name, a
+   * refused format or a missing file part
    * never abandons a half-read upload -- the same property the 7d905d5
    * review verified on the pre-auth route, and the reason validation is
    * not folded into the loop where an early `return` would read more
@@ -566,38 +740,15 @@ export function registerResumeRoutes(app: FastifyInstance, options: ResumeRouteO
         });
       }
 
-      let fileName: string | undefined;
-      let contentType: string | undefined;
-      let fileBytes: Buffer | undefined;
-      let rawName: string | undefined;
+      const { file, rawName } = await collectResumeUploadParts(request);
 
-      for await (const part of request.parts()) {
-        if (part.type === "file") {
-          if (fileBytes !== undefined) {
-            // Unreachable while app.ts keeps `files: 1` (the plugin 413s a
-            // second file part before this runs) -- defensive "keep the
-            // first" rather than silently overwriting it, same as the
-            // pre-auth route.
-            continue;
-          }
-          fileName = part.filename;
-          contentType = part.mimetype;
-          // Can throw @fastify/multipart's RequestFileTooLargeError, which
-          // Fastify's default error handler maps to 413 -- deliberately
-          // left uncaught, same as the pre-auth route.
-          fileBytes = await part.toBuffer();
-        } else if (part.fieldname === "name" && typeof part.value === "string") {
-          rawName = part.value;
-        }
-        // Any other field (including a `userId` a client might try) is
-        // read off the wire and ignored -- see this route's doc comment.
-      }
-
-      if (fileBytes === undefined || fileName === undefined || contentType === undefined) {
-        return reply
-          .code(400)
-          .send({ error: "missing_file", message: "No resume file was provided." });
-      }
+      // THE SAME .docx GATE as the pre-auth route, through the same
+      // function (ticket 87295d9) -- Nicole's decision names BOTH upload
+      // surfaces, and enforcing it on one of them would simply move the
+      // hole rather than close it.
+      const gate = gateResumeUpload(file);
+      if (!gate.ok) return badRequest(reply, gate.rejection.error, gate.rejection.message);
+      const resumeFile = gate.file;
 
       // Omitted gets its own error code and message rather than falling
       // through to validateResumeName's "name must be a string.", which
@@ -616,9 +767,9 @@ export function registerResumeRoutes(app: FastifyInstance, options: ResumeRouteO
 
       const resume = await createResumeForUser({
         userId: user.id,
-        fileName,
-        contentType,
-        fileBytes,
+        fileName: resumeFile.fileName,
+        contentType: resumeFile.contentType,
+        fileBytes: resumeFile.bytes,
         name: nameResult.value,
       });
 

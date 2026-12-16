@@ -795,6 +795,39 @@ export interface OnboardingResumeNameResponse {
  */
 export const MAX_SELECTED_RESUMES_FOR_SCORING = 3;
 
+/**
+ * WHY only .docx is accepted, in the one short line Nicole authorised
+ * (ticket ccec216, decided 2026-12-16; implemented by 87295d9). It names
+ * the BENEFIT, not the restriction, on purpose -- "the copy is most of the
+ * difference between this reading as fair and reading as arbitrary" -- and
+ * it is deliberately a clause, not a paragraph: brevity was the condition
+ * she attached to saying why at all ("if you want to say why very, very
+ * briefly, you can").
+ *
+ * Lives here, in shared, for the same reason
+ * MAX_SELECTED_RESUMES_FOR_SCORING above does: it is used by BOTH apps.
+ * apps/web shows it at both upload surfaces (SplashPage's dropzone and
+ * PreferencesPage's "Add a resume"), and apps/api puts it in the 400 a
+ * refused upload answers with -- which, on the pre-auth splash path, is the
+ * ONLY thing a brand-new visitor who dragged in a PDF will ever read. Three
+ * copies of one sentence in three files would drift; one clause, composed
+ * into each message below, cannot.
+ */
+export const RESUME_FORMAT_REASON =
+  "so we can tailor your resume to a job without you reformatting it";
+
+/** The agreed one-liner itself, rendered verbatim at both upload surfaces. */
+export const RESUME_FORMAT_HINT = `Word (.docx) — ${RESUME_FORMAT_REASON}.`;
+
+/**
+ * What the server says when it refuses a non-.docx upload -- the same
+ * reason clause, phrased for someone who has already been told no. A PDF is
+ * REFUSED, not accepted-with-a-warning (ccec216: she weighed blocked
+ * against warned and chose blocked), so this message has to carry the whole
+ * explanation on its own.
+ */
+export const UNSUPPORTED_RESUME_FORMAT_MESSAGE = `Only Word (.docx) resumes are accepted — ${RESUME_FORMAT_REASON}.`;
+
 // --------------------------------------------------------------------------
 // ApplyBot fill plan (ticket 1a7b0e8, child 2 of the form-filling design in
 // docs/applybot-form-filling.md). The plan is what ApplyBot decided to do

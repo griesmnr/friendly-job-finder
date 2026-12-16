@@ -55,6 +55,26 @@ export function buildZipWithoutDocumentXml(): Buffer {
   return Buffer.from(zipSync({ "[Content_Types].xml": strToU8('<?xml version="1.0"?><Types/>') }));
 }
 
+/**
+ * A valid OOXML package that is a SPREADSHEET, not a Word document: the
+ * same zip container and the same `PK\x03\x04` magic bytes as a .docx,
+ * carrying `xl/workbook.xml` where a .docx carries `word/document.xml`.
+ *
+ * This is the hostile input b16765a's reviewer probed the extractor with,
+ * and ticket 87295d9's upload door has to refuse it too -- it is the one
+ * shape that passes every CHEAP check (magic bytes, "is it a zip", even
+ * "does it unzip cleanly") and is still not a resume. A renamed .xlsx sent
+ * with a .docx content type is exactly how a user reaches it by accident.
+ */
+export function buildXlsxShapedZip(): Buffer {
+  return Buffer.from(
+    zipSync({
+      "[Content_Types].xml": strToU8('<?xml version="1.0"?><Types/>'),
+      "xl/workbook.xml": strToU8('<?xml version="1.0"?><workbook><sheets/></workbook>'),
+    }),
+  );
+}
+
 function escapeXml(text: string): string {
   return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
