@@ -122,6 +122,13 @@ import type { DataSourceId } from "@friendly-job-finder/shared";
  * Nothing else in this module needs to change for the ADD case. RENAME and
  * REMOVE are different operations this policy does not cover -- see below.
  *
+ * WORKED EXAMPLE, FOR REAL (ticket b5ab1b8): `newlyAddedTitles` below is
+ * the first field actually added under this policy. It is the easy case
+ * step 4 describes -- its value doesn't depend on any sibling field, so
+ * `[]` (meaning "no chip is marked as having just arrived from a later
+ * resume") stands alone as the default, exactly like a draft that never
+ * carried the field at all. No step-4 derivation was needed.
+ *
  * WHAT THIS POLICY DOES NOT COVER: renaming or repurposing a field in
  * place. Forward tolerance drops an unrecognised key and defaults a
  * missing one, so renaming a field silently converts every in-flight
@@ -135,6 +142,22 @@ import type { DataSourceId } from "@friendly-job-finder/shared";
  * or repurpose a field in place -- add a new one and leave the old one
  * readable (even if nothing reads it anymore) instead.
  */
+/**
+ * One title chip that a later resume's analysis added to an
+ * already-curated title field, and the name of the resume it came from
+ * (ticket b5ab1b8 -- Nicole's decision recorded on ticket 5d018d4's
+ * comment thread: later resumes' suggested titles are auto-added exactly
+ * like the first resume's, but visibly marked with which resume produced
+ * them). `fromResumeName` is the resume's own display name (what "Add a
+ * resume" was given, or its default "Resume N"), not a resume id -- the
+ * UI's whole job here is to show that name back to the user, and holding
+ * the id would mean re-looking it up every render for no benefit.
+ */
+export interface NewlyAddedTitle {
+  title: string;
+  fromResumeName: string;
+}
+
 export interface PreferencesDraft {
   titleInclude: string[];
   nearLocations: string[];
@@ -144,6 +167,20 @@ export interface PreferencesDraft {
   minAnnualSalaryUsd: number | null;
   minAnnualSalaryDraft: string;
   titlesTouched: boolean;
+  // Which of titleInclude's CURRENT chips are marked "just added from a
+  // later resume", and which resume each came from (ticket b5ab1b8). Not
+  // derived from titleInclude -- a chip can be in titleInclude without
+  // being in here (typed by hand, loaded from the server, or added by an
+  // earlier visit's merge whose marker has since been dropped on removal;
+  // see PreferencesPage's handleTitleChange) -- so this has to round-trip
+  // through the draft independently, same as titlesTouched above, or the
+  // marker vanishes the instant a reload restores the rest of the draft.
+  // Entries for a chip no longer present in titleInclude are meaningless
+  // and are pruned eagerly (handleTitleChange, discardDraft) rather than
+  // left to accumulate, but nothing here assumes that pruning is perfect
+  // -- a render only ever shows a marker for a title that is in BOTH this
+  // list and titleInclude.
+  newlyAddedTitles: NewlyAddedTitle[];
 }
 
 /**
@@ -168,6 +205,14 @@ const DRAFT_FIELD_GUARDS: {
     value === null || typeof value === "number",
   minAnnualSalaryDraft: (value): value is string => typeof value === "string",
   titlesTouched: (value): value is boolean => typeof value === "boolean",
+  // Shape-only, same depth as every other array field above (titleInclude,
+  // nearLocations, dataSources): this module validates "is it an array",
+  // never each element's own fields. A malformed entry (missing `title` or
+  // `fromResumeName`, or not an object at all) just renders no marker for
+  // that chip -- see the render-time `title-chip-note` per-chip lookup,
+  // which reads these fields defensively -- rather than invalidating the
+  // whole draft over a field that never reaches the server either way.
+  newlyAddedTitles: (value): value is NewlyAddedTitle[] => Array.isArray(value),
 };
 
 /**
@@ -178,10 +223,12 @@ const DRAFT_FIELD_GUARDS: {
  * compile. Each default is chosen to match what that field's absence
  * already meant before it existed: an empty list of cities/titles/data
  * sources, salary unset (both the parsed value and its draft text), the
- * two checkboxes off, and `titlesTouched: false` -- exactly the "user
- * hasn't reached titles yet" reading PreferencesPage used before
- * titlesTouched was introduced, which is the correct reading for a draft
- * old enough not to carry it.
+ * two checkboxes off, `titlesTouched: false` -- exactly the "user hasn't
+ * reached titles yet" reading PreferencesPage used before titlesTouched
+ * was introduced, which is the correct reading for a draft old enough not
+ * to carry it -- and `newlyAddedTitles: []`, which for a draft that old
+ * means exactly what it means for a brand new one: no chip is marked as
+ * having just arrived from a later resume.
  *
  * A FACTORY, deliberately, not a module-level constant object: this
  * module is per-user by design (see the privacy comment on
@@ -207,6 +254,7 @@ function draftFieldDefaults(): PreferencesDraft {
     minAnnualSalaryUsd: null,
     minAnnualSalaryDraft: "",
     titlesTouched: false,
+    newlyAddedTitles: [],
   };
 }
 

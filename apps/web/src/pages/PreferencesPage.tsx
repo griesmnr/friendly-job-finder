@@ -15,7 +15,7 @@ import {
   savePreferences,
   saveSelectedResumesForScoring,
 } from "@/lib/api";
-import type { PreferencesDraft } from "@/lib/prefsDraft";
+import type { NewlyAddedTitle, PreferencesDraft } from "@/lib/prefsDraft";
 import { clearPrefsDraft, loadPrefsDraft, savePrefsDraft } from "@/lib/prefsDraft";
 import { Link, navigate } from "@/lib/router";
 
@@ -377,6 +377,42 @@ export default function PreferencesPage() {
   // produce a DISTINCT value, or two adds in one visit would not re-arm
   // the effect the second time.
   const [resumeAnalysisNonce, setResumeAnalysisNonce] = useState(0);
+  // The resume name to attribute the NEXT later-resume merge to (ticket
+  // b5ab1b8), set by handleAddResume right alongside the nonce bump that
+  // re-arms the effect above. A ref, not state: it only needs to be read
+  // once, synchronously, by the pre-fill effect's merge branch when that
+  // analysis finally resolves, and nothing here needs it to trigger a
+  // render on its own -- resumeAnalysisNonce already does that.
+  const pendingAddedResumeNameRef = useRef<string | null>(null);
+  // The last answer `suggestedTitles` held BEFORE handleAddResume reset it
+  // to `null` to re-arm the loop for a newly added resume -- i.e. the
+  // union this visit already knew about, prior to the resume that is
+  // about to produce the next one. The pre-fill effect's merge branch
+  // diffs the NEW answer against this to find "titles new since the last
+  // answer", which is what ticket b5ab1b8's attribution is built on (the
+  // PM's preferred, no-API-change option (a): GET /preferences/suggested-
+  // titles answers with the union, never which resume contributed what,
+  // so the only resume-specific fact available here is "what changed
+  // between the answer before this add and the answer after it").
+  // Diffing against the CURRENT titleInclude instead (simpler, no ref
+  // needed) was considered and rejected: titleInclude can lose a title
+  // the user removed this very visit without yet saving (not a formal
+  // f1e686b/43b1ee8 dismissal, since nothing has been saved), and diffing
+  // against it would read that removal as "missing, therefore new" on the
+  // very next merge and silently re-add it. Diffing against the previous
+  // ANSWER never does that: a title already present in the previous
+  // answer is never "new" again just because the user removed its chip.
+  // Starts at `[]`, matching "no previous answer" for the very first
+  // resume added on this page -- see handleAddResume's own comment for
+  // when this is (and, deliberately, is not) updated.
+  const previousSuggestedTitlesRef = useRef<string[]>([]);
+  // Which of titleInclude's chips are marked "just added from a later
+  // resume" (ticket b5ab1b8), and which resume each came from. See
+  // prefsDraft.ts's NewlyAddedTitle for why this is an array of
+  // {title, fromResumeName} rather than a Set of titles alone, and
+  // PreferencesDraft's own field comment for the pruning invariant
+  // handleTitleChange and discardDraft both maintain.
+  const [newlyAddedTitles, setNewlyAddedTitles] = useState<NewlyAddedTitle[]>([]);
   // Whether the signed-in user has ANY saved preferences row, read once
   // from GET /preferences' `configured` field (ticket f1e686b). True means
   // the user has saved before -- even with an empty titleInclude, which
@@ -517,6 +553,12 @@ export default function PreferencesPage() {
           // this cluster of local interaction flags -- it doesn't reset
           // `configured`, `suggestedTitles` or `prefilled` either.
           titlesTouched: false,
+          // Unlike titlesTouched above, THIS one IS reset by discardDraft
+          // (ticket b5ab1b8): it describes which of the chips about to be
+          // reverted to are marked "just added", and after a discard those
+          // chips are the server's, none of which this visit's merge ever
+          // touched. `[]` here is what makes that reset correct.
+          newlyAddedTitles: [],
         };
         serverSnapshotRef.current = serverSnapshot;
 
@@ -613,6 +655,12 @@ export default function PreferencesPage() {
             // too.
             titlesTouchedRef.current = draft.titlesTouched;
             setTitlesTouched(draft.titlesTouched);
+            // ticket b5ab1b8: restores which chips are marked "just added
+            // from a later resume". Same synchronous-pass treatment as
+            // every other restored field above -- this is what makes the
+            // marker survive a reload (one of this ticket's own
+            // acceptance criteria), not just the chips it's attached to.
+            setNewlyAddedTitles(draft.newlyAddedTitles);
             setDraftRestored(true);
           }
         }
@@ -673,6 +721,17 @@ export default function PreferencesPage() {
   // a stray keystroke that's never committed into a chip and never
   // touches any other field must not arm a persist on its own. If
   // `titlesTouched` were a dependency, it would.
+  //
+  // `newlyAddedTitles` (ticket b5ab1b8) IS a dependency here, unlike
+  // titlesTouchedRef above -- it's read from the `newlyAddedTitles` STATE
+  // value, not a ref, because every writer of it (the pre-fill effect's
+  // merge branch, handleTitleChange's pruning, discardDraft's reset) is
+  // already a normal setState the component re-renders for, so there's no
+  // async-loop reason to need a ref mirror the way titlesTouched does for
+  // the suggestions retry loop. Needing it in the dependency array is the
+  // whole point: a later-resume merge must persist its marker the same
+  // visit it happens, or a reload before the user's next keystroke would
+  // restore the merged chips with no marker at all.
   useEffect(() => {
     if (loadState !== "ready" || userId === null) return;
     if (!persistArmedRef.current) {
@@ -688,6 +747,7 @@ export default function PreferencesPage() {
       minAnnualSalaryUsd,
       minAnnualSalaryDraft,
       titlesTouched: titlesTouchedRef.current,
+      newlyAddedTitles,
     });
   }, [
     loadState,
@@ -699,6 +759,7 @@ export default function PreferencesPage() {
     dataSources,
     minAnnualSalaryUsd,
     minAnnualSalaryDraft,
+    newlyAddedTitles,
   ]);
 
   // Loads the signed-in user's resumes (ticket 7dff538). Deliberately a
@@ -893,10 +954,11 @@ export default function PreferencesPage() {
     };
   }, [loadState, configured, resumeAnalysisNonce]);
 
-  // Pre-fill, once both requests have finished. Only for a user whose
-  // loaded titleInclude is EMPTY (first time through onboarding, or never
-  // set any) and who has not touched the title field yet: a user's own
-  // saved or freshly typed titles are never replaced or merged into.
+  // Pre-fill, once both requests have finished -- EXCEPT for ticket
+  // b5ab1b8's branch below, this is still only for a user whose loaded
+  // titleInclude is EMPTY (first time through onboarding, or never set
+  // any) and who has not touched the title field yet: a user's own saved
+  // or freshly typed titles are never replaced by this branch.
   //
   // Whichever of the two requests finishes last triggers the decision;
   // either order works. Suggestions become ordinary chips (removable, and
@@ -906,28 +968,108 @@ export default function PreferencesPage() {
     if (loadState !== "ready" || suggestedTitles === null || prefillDecidedRef.current) return;
     prefillDecidedRef.current = true;
 
-    if (titlesTouchedRef.current || titleInclude.length > 0 || suggestedTitles.length === 0) {
+    // A resume added ON THIS PAGE is what distinguishes "plain pre-fill
+    // into an empty field" (unchanged since before ticket b5ab1b8) from
+    // "a later resume's titles, merged into an already-curated field,
+    // with attribution" (that ticket's own job) -- see
+    // resumeAnalysisNonce's own comment for why this is the right signal:
+    // it is only ever bumped by a user action (handleAddResume) that
+    // started a known analysis, never by the ordinary mount-time fetch.
+    const addedResumeThisVisit = resumeAnalysisNonce > 0;
+
+    if (!addedResumeThisVisit) {
+      if (titlesTouchedRef.current || titleInclude.length > 0 || suggestedTitles.length === 0) {
+        return;
+      }
+      // Review fix 1 on ticket bcbb1ee: re-disarm the auto-persist effect
+      // before setting titleInclude here, the same treatment discardDraft
+      // gives its own field resets and for the identical reason. Without
+      // this, a first-time user whose suggestions arrive AFTER the
+      // auto-persist effect's first ("ready") run has already been
+      // consumed -- which is the common case, since this pre-fill can only
+      // run once loadState is "ready" -- would have this setTitleInclude
+      // trip that effect immediately, writing out a "draft" consisting
+      // entirely of the machine pre-fill, even though the user typed
+      // nothing at all. On the next load, that produces a false "Restored
+      // your unsaved changes" banner over changes the user never made, AND
+      // (worse) a non-empty titleInclude that suppresses the
+      // "Started from your resume" note, mislabelling the provenance of
+      // these exact chips. Re-arming happens naturally on the next real
+      // edit, same as it does after discardDraft.
+      persistArmedRef.current = false;
+      setTitleInclude(suggestedTitles);
+      setPrefilled(true);
       return;
     }
-    // Review fix 1 on ticket bcbb1ee: re-disarm the auto-persist effect
-    // before setting titleInclude here, the same treatment discardDraft
-    // gives its own field resets and for the identical reason. Without
-    // this, a first-time user whose suggestions arrive AFTER the
-    // auto-persist effect's first ("ready") run has already been
-    // consumed -- which is the common case, since this pre-fill can only
-    // run once loadState is "ready" -- would have this setTitleInclude
-    // trip that effect immediately, writing out a "draft" consisting
-    // entirely of the machine pre-fill, even though the user typed
-    // nothing at all. On the next load, that produces a false "Restored
-    // your unsaved changes" banner over changes the user never made, AND
-    // (worse) a non-empty titleInclude that suppresses the
-    // "Started from your resume" note, mislabelling the provenance of
-    // these exact chips. Re-arming happens naturally on the next real
-    // edit, same as it does after discardDraft.
-    persistArmedRef.current = false;
-    setTitleInclude(suggestedTitles);
-    setPrefilled(true);
-  }, [loadState, suggestedTitles, titleInclude]);
+
+    // From here, resumeAnalysisNonce > 0: this decision was triggered by a
+    // resume added on this page.
+    if (titleInclude.length === 0 && !titlesTouchedRef.current) {
+      // Nothing curated yet when the (possibly consolidated) answer for
+      // the add arrives -- the 5d018d4 review's finding F3: resume 2 was
+      // added while resume 1's MOUNT-TIME loop was still polling, so by
+      // the time the merged answer lands, titleInclude never got the
+      // chance to hold anything. Treated exactly like the plain
+      // first-time pre-fill above (same note, no attribution): there is
+      // nothing "already there" for a later title to be added NEXT TO, so
+      // every chip here arrived at once and "just added from <resume>"
+      // would misdescribe titles that are just as much resume 1's.
+      if (suggestedTitles.length === 0) return;
+      persistArmedRef.current = false;
+      setTitleInclude(suggestedTitles);
+      setPrefilled(true);
+      return;
+    }
+
+    // THE b5ab1b8 CASE: a resume was added on this page, and the title
+    // field already holds curated chips -- typed by hand, pre-filled from
+    // an earlier resume, or restored from a draft. Nicole's decision,
+    // recorded on ticket 5d018d4's comment thread: a later resume's
+    // suggested titles are auto-added exactly like the first resume's
+    // already are, visibly marked with which resume produced them.
+    // Deliberately NOT gated on titlesTouchedRef.current, unlike the
+    // branches above -- per that decision's constraint 2, bcbb1ee's
+    // titlesTouched is a per-FIELD "never touch this field again" bit,
+    // and honouring it here would mean the users who have curated
+    // anything never receive later-resume titles at all. The rule that
+    // DOES still hold (constraint 1, f1e686b/43b1ee8) is per-TITLE, and
+    // it's enforced below without this component doing anything extra to
+    // enforce it -- see the comment on `toAdd`.
+    const previousAnswer = previousSuggestedTitlesRef.current;
+    // "The titles that are new since the last answer" -- see
+    // previousSuggestedTitlesRef's own comment for why the diff is
+    // against the PREVIOUS API ANSWER, not against titleInclude.
+    const newlyArrivedFromThisResume = suggestedTitles.filter(
+      (title) => !previousAnswer.includes(title),
+    );
+    // Only actually ADD what isn't already a chip -- additive means "add
+    // what's missing", not "risk a literal duplicate chip" for a title
+    // that already arrived (from an earlier resume, or typed by hand) and
+    // also happens to be in this resume's answer. A previously-CLEARED
+    // title is never a concern here: GET /preferences/suggested-titles
+    // already subtracts every dismissed title, by normalised key (ticket
+    // 43b1ee8), from the union before this component ever sees it -- so
+    // `suggestedTitles`, and therefore `newlyArrivedFromThisResume`, can
+    // never contain one. f1e686b's rule holds with no client-side
+    // re-check needed; this component simply never receives a cleared
+    // title to resurrect.
+    const toAdd = newlyArrivedFromThisResume.filter((title) => !titleInclude.includes(title));
+    if (toAdd.length === 0) return;
+
+    const fromResumeName = pendingAddedResumeNameRef.current ?? "a resume you just added";
+    // Deliberately NOT re-disarming persistArmedRef here, unlike both
+    // plain-pre-fill branches above: this write must SURVIVE A RELOAD
+    // (one of this ticket's own acceptance criteria), so -- unlike a
+    // machine pre-fill into an empty, never-touched field, which a fresh
+    // mount can always reproduce on its own -- it has to persist as an
+    // ordinary draft edit, not be treated as a no-op echo of what was
+    // just loaded.
+    setTitleInclude([...titleInclude, ...toAdd]);
+    setNewlyAddedTitles((current) => [
+      ...current.filter((entry) => entry?.title != null && !toAdd.includes(entry.title)),
+      ...toAdd.map((title) => ({ title, fromResumeName })),
+    ]);
+  }, [loadState, suggestedTitles, titleInclude, resumeAnalysisNonce]);
 
   function markTitlesTouched() {
     if (titlesTouchedRef.current) return;
@@ -938,6 +1080,18 @@ export default function PreferencesPage() {
   function handleTitleChange(values: string[]) {
     markTitlesTouched();
     setTitleInclude(values);
+    // Prunes newlyAddedTitles (ticket b5ab1b8) to exactly the chips still
+    // present -- the invariant PreferencesDraft's own field comment
+    // states. `values` is the FULL next list (ChipInput's contract,
+    // whether this run is an add or a remove), so a marked title that's
+    // no longer in it was just removed and its marker is now meaningless;
+    // leaving it would let the marker reappear, wearing the old
+    // attribution, if the exact same text were ever typed back in by
+    // hand -- a small but needless resurrection this keeps from
+    // happening.
+    setNewlyAddedTitles((current) =>
+      current.filter((entry) => entry?.title != null && values.includes(entry.title)),
+    );
   }
 
   // Only worth showing while suggestions could still land in the field --
@@ -1031,6 +1185,10 @@ export default function PreferencesPage() {
       setMinAnnualSalaryUsd(snapshot.minAnnualSalaryUsd);
       setMinAnnualSalaryDraft(snapshot.minAnnualSalaryDraft);
       setMinAnnualSalaryError(null);
+      // ticket b5ab1b8: resets to the snapshot's `[]` (see its own
+      // comment above) -- the chips being reverted to are the server's,
+      // none of which this visit's later-resume merge ever touched.
+      setNewlyAddedTitles(snapshot.newlyAddedTitles);
     }
     setDraftRestored(false);
   }
@@ -1223,13 +1381,31 @@ export default function PreferencesPage() {
     //    the UNION over every analysed resume, so it is a superset of
     //    what this held.
     //  - `prefillDecidedRef` back to false re-opens the once-per-analysis
-    //    pre-fill decision, so titles from THIS resume can still fill an
-    //    empty, untouched field. The pre-fill effect's own guards are
-    //    untouched, so a populated or touched field is still never
-    //    written over (auto-adding into a curated field, with a marker,
-    //    is ticket b5ab1b8's job, not this one's).
+    //    pre-fill decision, so titles from THIS resume can still land --
+    //    into an empty, untouched field exactly as before, or additively
+    //    merged into an already-curated one with a visible marker (ticket
+    //    b5ab1b8). The pre-fill effect's own guards against overwriting a
+    //    populated/touched field without that marker are untouched.
     //  - the nonce is what actually re-runs the effect and tells the gate
     //    an analysis is in flight even with chips already present.
+    //  - `previousSuggestedTitlesRef` (ticket b5ab1b8) snapshots whatever
+    //    `suggestedTitles` already held, so the pre-fill effect's merge
+    //    branch can later diff the NEXT answer against it to find "titles
+    //    new since the last answer" -- i.e. attributable to THIS resume.
+    //    Only when `suggestedTitles` is actually non-null: if a PREVIOUS
+    //    add's loop is still running (this is the second add before the
+    //    first one's analysis finished), `suggestedTitles` is already
+    //    `null` and there is nothing newer to snapshot -- the existing
+    //    baseline, from before either add, is still the right one to
+    //    diff the eventual combined answer against.
+    //  - `pendingAddedResumeNameRef` (ticket b5ab1b8) records which
+    //    resume's name to attribute that merge to, for the chip-level
+    //    "just added from <resume>" note. Only set when `suggestedTitles`
+    //    is non-null, for the same reason as the baseline above: a SECOND
+    //    add landing before the first one's analysis has settled nulls
+    //    this out instead of overwriting it, because the name slot is a
+    //    single value that can't correctly name two pending adds at once
+    //    -- see that branch's own comment (review F1).
     //
     // ONLY FOR A NOT-YET-`configured` USER, matching the suggestions
     // effect's own f1e686b early return exactly: a user with a saved
@@ -1239,6 +1415,19 @@ export default function PreferencesPage() {
     // no payoff. Re-offering suggestions to a configured user is ticket
     // df070c1, deliberately not decided here.
     if (!configured) {
+      if (suggestedTitles !== null) {
+        previousSuggestedTitlesRef.current = suggestedTitles;
+        pendingAddedResumeNameRef.current = trimmedName;
+      } else {
+        // A second add before the first one's analysis finished -- the
+        // baseline above is deliberately left alone (see comment above),
+        // but the name slot is a single value that can only hold ONE
+        // resume's name. With two adds pending, naming either one here
+        // would misattribute the other's titles once both land. Fall back
+        // to the generic label instead (see its use below) rather than
+        // guess.
+        pendingAddedResumeNameRef.current = null;
+      }
       prefillDecidedRef.current = false;
       setSuggestedTitles(null);
       setResumeAnalysisNonce((current) => current + 1);
@@ -1870,6 +2059,21 @@ export default function PreferencesPage() {
                 onDraftInput={markTitlesTouched}
                 placeholder="Type a title and press Enter"
                 testIdPrefix="title"
+                // ticket b5ab1b8: names the source resume right on the
+                // chip itself for any title a later resume's analysis
+                // added to an already-curated field -- "these were just
+                // added from <resume>", not merely "these are new".
+                // Every other ChipInput on this page (cities) omits this
+                // prop entirely, so it is completely unaffected.
+                chipNote={(value) => {
+                  const entry = newlyAddedTitles.find((candidate) => candidate?.title === value);
+                  if (!entry) return undefined;
+                  const name =
+                    typeof entry.fromResumeName === "string"
+                      ? entry.fromResumeName
+                      : "a resume you just added";
+                  return `· just added from ${name}`;
+                }}
               />
               {suggestionsLoading && (
                 <output
@@ -2022,6 +2226,17 @@ interface ChipInputProps {
    * nothing to describe it with right now.
    */
   ariaDescribedBy?: string;
+  /**
+   * Optional per-chip attribution text (ticket b5ab1b8) -- called with
+   * each chip's own value; a non-empty return renders inline next to
+   * that chip, naming where it came from. Returning `undefined`/`null`
+   * (the default when this prop is omitted entirely) renders nothing
+   * extra, which is every OTHER caller's behavior today: the city
+   * ChipInput never passes this, so city chips are completely
+   * unaffected. Used by the title field to mark a later resume's
+   * auto-added titles -- see PreferencesPage's `newlyAddedTitles`.
+   */
+  chipNote?: (value: string) => string | null | undefined;
 }
 
 /**
@@ -2040,6 +2255,7 @@ export function ChipInput({
   placeholder,
   testIdPrefix,
   ariaDescribedBy,
+  chipNote,
 }: ChipInputProps) {
   const [draft, setDraft] = useState("");
 
@@ -2089,30 +2305,49 @@ export function ChipInput({
       />
       {values.length > 0 && (
         <div className="mt-3 flex flex-wrap gap-2" data-testid={`${testIdPrefix}-chip-list`}>
-          {values.map((value) => (
-            // Keyed on the value alone: biome's array-index-key rule
-            // rightly objects to index-based keys, and it's correct here
-            // because duplicates genuinely cannot reach this list anymore
-            // -- this component already refuses to add one locally
-            // (commitDraft above), and the API dedupes server-side before
-            // storing (apps/api/src/preferences/routes.ts), so a value
-            // loaded from GET can't contain one either. If either of
-            // those guarantees is ever removed, this key needs revisiting
-            // too (a key collision here means removing one duplicate chip
-            // removes both -- the review finding this component used to
-            // guard against with an index).
-            <Badge key={value} className="gap-1 pr-1" data-testid={`${testIdPrefix}-chip`}>
-              {value}
-              <button
-                type="button"
-                aria-label={`Remove ${value}`}
-                onClick={() => removeValue(value)}
-                className="ml-1 rounded-full px-1 hover:bg-background/50"
-              >
-                &times;
-              </button>
-            </Badge>
-          ))}
+          {values.map((value) => {
+            const note = chipNote?.(value);
+            return (
+              // Keyed on the value alone: biome's array-index-key rule
+              // rightly objects to index-based keys, and it's correct
+              // here because duplicates genuinely cannot reach this list
+              // anymore -- this component already refuses to add one
+              // locally (commitDraft above), and the API dedupes
+              // server-side before storing (apps/api/src/preferences/
+              // routes.ts), so a value loaded from GET can't contain one
+              // either. If either of those guarantees is ever removed,
+              // this key needs revisiting too (a key collision here means
+              // removing one duplicate chip removes both -- the review
+              // finding this component used to guard against with an
+              // index).
+              <Badge key={value} className="gap-1 pr-1" data-testid={`${testIdPrefix}-chip`}>
+                {value}
+                {/*
+                  ticket b5ab1b8: a separate child node, deliberately
+                  AFTER the plain `{value}` text above rather than
+                  concatenated into it -- existing tests (and any future
+                  one) that read a chip's own text via its FIRST child
+                  node still see exactly the title, nothing appended.
+                */}
+                {note != null && note !== "" && (
+                  <span
+                    data-testid={`${testIdPrefix}-chip-note`}
+                    className="text-[11px] font-normal text-muted-foreground"
+                  >
+                    {note}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  aria-label={`Remove ${value}`}
+                  onClick={() => removeValue(value)}
+                  className="ml-1 rounded-full px-1 hover:bg-background/50"
+                >
+                  &times;
+                </button>
+              </Badge>
+            );
+          })}
         </div>
       )}
     </div>

@@ -22,6 +22,7 @@ function makeDraft() {
     minAnnualSalaryUsd: 120_000,
     minAnnualSalaryDraft: "120,000",
     titlesTouched: true,
+    newlyAddedTitles: [{ title: "Staff Engineer", fromResumeName: "Resume 2" }],
   };
 }
 
@@ -81,6 +82,30 @@ describe("prefsDraft", () => {
       // The field the old shape never had: defaulted, not left undefined
       // and not used to reject the draft.
       expect(restored?.titlesTouched).toBe(false);
+      expect(restored?.newlyAddedTitles).toEqual([]);
+    });
+
+    it("restores a draft literally serialised in the pre-newlyAddedTitles shape (ticket bcbb1ee's shape, before b5ab1b8 added this field), defaulting newlyAddedTitles to []", () => {
+      // Same reasoning as the pre-titlesTouched fixture above: a literal
+      // JSON string of the shape this module had immediately before this
+      // ticket, not derived from today's PreferencesDraft/makeDraft().
+      const preB5ab1b8DraftJson =
+        '{"titleInclude":["Staff Engineer"],"nearLocations":["Seattle, WA"],' +
+        '"remoteOk":true,"expandNearbyCities":true,"dataSources":["greenhouse"],' +
+        '"minAnnualSalaryUsd":120000,"minAnnualSalaryDraft":"120,000",' +
+        '"titlesTouched":true}';
+      window.localStorage.setItem(KEY_USER_1, preB5ab1b8DraftJson);
+
+      const restored = loadPrefsDraft("user-1");
+
+      expect(restored).not.toBeNull();
+      expect(restored?.titleInclude).toEqual(["Staff Engineer"]);
+      expect(restored?.titlesTouched).toBe(true);
+      // The field this shape never had: defaulted to "nothing is marked
+      // newly added", not left undefined and not used to reject the draft
+      // -- the whole point of the forward-tolerance policy this ticket
+      // relies on (ticket db2bfa0).
+      expect(restored?.newlyAddedTitles).toEqual([]);
     });
 
     it("restores a draft missing EVERY field (an empty object) as the full set of defaults", () => {
@@ -95,6 +120,7 @@ describe("prefsDraft", () => {
         minAnnualSalaryUsd: null,
         minAnnualSalaryDraft: "",
         titlesTouched: false,
+        newlyAddedTitles: [],
       });
     });
 
@@ -178,6 +204,14 @@ describe("prefsDraft", () => {
       window.localStorage.setItem(
         KEY_USER_1,
         JSON.stringify({ ...makeDraft(), titlesTouched: "true" }),
+      );
+      expect(loadPrefsDraft("user-1")).toBeNull();
+    });
+
+    it("newlyAddedTitles present but not an array", () => {
+      window.localStorage.setItem(
+        KEY_USER_1,
+        JSON.stringify({ ...makeDraft(), newlyAddedTitles: "Staff Engineer" }),
       );
       expect(loadPrefsDraft("user-1")).toBeNull();
     });
