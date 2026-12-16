@@ -477,6 +477,15 @@ export default function PreferencesPage() {
           dataSources: result.data.dataSources,
           minAnnualSalaryUsd: result.data.minAnnualSalaryUsd ?? null,
           minAnnualSalaryDraft: formatSalaryForDisplay(result.data.minAnnualSalaryUsd ?? null),
+          // GET /preferences has no concept of "touched" -- that's a
+          // client-only, this-visit fact about the title field, never
+          // something the server answers. `false` here only exists to
+          // satisfy PreferencesDraft's shape; discardDraft (below) does
+          // not read it, deliberately: that function's scope has always
+          // been exactly the fields it resets (titleInclude et al.), not
+          // this cluster of local interaction flags -- it doesn't reset
+          // `configured`, `suggestedTitles` or `prefilled` either.
+          titlesTouched: false,
         };
         serverSnapshotRef.current = serverSnapshot;
 
@@ -520,17 +529,34 @@ export default function PreferencesPage() {
         //   3. Title suggestions (the separate effect further below)
         //      only ever reach titleInclude through the EXISTING pre-fill
         //      effect, whose own guard already requires titleInclude to
-        //      be EMPTY before touching it. Restoring the draft first
-        //      means a draft with a non-empty titleInclude (even one the
-        //      user never saved) blocks suggestions from overwriting it,
-        //      exactly like a saved or freshly-typed title already does
-        //      -- no new rule needed, just making sure the draft lands
-        //      before that effect's one-shot decision does (guaranteed
-        //      by #1 above: a title fetch takes at least one more network
-        //      round trip than this synchronous block can). A draft with
-        //      an EMPTY titleInclude (user hadn't reached titles yet)
-        //      leaves that guard's condition exactly as it would be with
-        //      no draft at all, so suggestions still pre-fill normally.
+        //      be EMPTY before touching it, AND titlesTouchedRef.current
+        //      to be false. Restoring the draft first means:
+        //        - a draft with a non-empty titleInclude (even one the
+        //          user never saved) blocks suggestions from overwriting
+        //          it, exactly like a saved or freshly-typed title
+        //          already does;
+        //        - a draft with an EMPTY titleInclude and
+        //          titlesTouched: true (the user populated the field,
+        //          by hand or from a suggestion, then removed every chip
+        //          ON PURPOSE) ALSO blocks suggestions -- this is the
+        //          bcbb1ee adversarial review's one blocking finding.
+        //          Before titlesTouched was part of the draft, this case
+        //          was indistinguishable from the one below, and the
+        //          pre-fill effect would silently resurrect the chips the
+        //          user had just deleted the moment suggestions arrived,
+        //          under a banner claiming it had "restored your unsaved
+        //          changes" -- it had, but then also undid one of them;
+        //        - a draft with an EMPTY titleInclude and
+        //          titlesTouched: false (the user hadn't reached titles
+        //          yet) leaves that guard's condition exactly as it would
+        //          be with no draft at all, so suggestions still pre-fill
+        //          normally.
+        //      No new rule needed beyond restoring titlesTouchedRef
+        //      itself here, before setLoadState("ready") just like every
+        //      other field -- guaranteed by #1 above (a title fetch takes
+        //      at least one more network round trip than this synchronous
+        //      block can) to land before the pre-fill effect's one-shot
+        //      decision does.
         if (currentUserId !== null) {
           const draft = loadPrefsDraft(currentUserId);
           if (draft !== null) {
@@ -545,6 +571,17 @@ export default function PreferencesPage() {
             // stored -- same posture the field's own onChange/onBlur
             // handlers already have toward minAnnualSalaryDraft.
             setMinAnnualSalaryError(parseSalaryInput(draft.minAnnualSalaryDraft).error);
+            // THE BLOCKING FIX (bcbb1ee review). The ref is what actually
+            // guards the pre-fill effect and the suggestions effect's
+            // retry loop (both read titlesTouchedRef.current, not the
+            // state value), so it must be set here, synchronously, in the
+            // same pass as titleInclude above -- not left to catch up via
+            // a later render. Setting it to `false` when the draft itself
+            // says `false` is a no-op (it's already false on a fresh
+            // mount), so this is safe for the "never reached titles" case
+            // too.
+            titlesTouchedRef.current = draft.titlesTouched;
+            setTitlesTouched(draft.titlesTouched);
             setDraftRestored(true);
           }
         }
@@ -589,6 +626,22 @@ export default function PreferencesPage() {
   // and without re-disarming, this effect would otherwise fire right
   // after discardDraft's own setState calls and immediately write the
   // just-cleared draft straight back into localStorage.
+  //
+  // titlesTouchedRef.current (bcbb1ee review's blocking fix), not the
+  // `titlesTouched` state value, and deliberately NOT in the dependency
+  // array below. Reading the ref still sees the latest value on every run
+  // of this effect that DOES fire: markTitlesTouched sets the ref and the
+  // state together, synchronously, so whenever a chip is actually added or
+  // removed (which changes titleInclude -- already a dependency here), the
+  // render this effect runs against already has the updated ref value
+  // closed over. What the ref buys over the state value is NOT re-arming
+  // this effect on its own: onDraftInput also calls markTitlesTouched on
+  // every keystroke into the title field's half-typed text, before any
+  // chip is committed, and that half-typed text is never itself part of
+  // the draft (see PreferencesDraft's own comment on titlesTouched) -- so
+  // a stray keystroke that's never committed into a chip and never
+  // touches any other field must not arm a persist on its own. If
+  // `titlesTouched` were a dependency, it would.
   useEffect(() => {
     if (loadState !== "ready" || userId === null) return;
     if (!persistArmedRef.current) {
@@ -603,6 +656,7 @@ export default function PreferencesPage() {
       dataSources,
       minAnnualSalaryUsd,
       minAnnualSalaryDraft,
+      titlesTouched: titlesTouchedRef.current,
     });
   }, [
     loadState,
@@ -823,6 +877,15 @@ export default function PreferencesPage() {
   // (`configured` true, or a non-empty titleInclude already loaded). So
   // this can never stay `true` once the loop itself is done, which is
   // what keeps the Save button from ever being permanently stuck.
+  //
+  // `titlesTouched` itself (bcbb1ee) now has a THIRD way to become `true`
+  // beyond the two above (a keystroke in the title field; adding/removing
+  // a chip): restored from a draft at load time, before this page's first
+  // render. That can only ever make this flag resolve to `false` SOONER
+  // (a restored-touched draft disables the gate from the very first
+  // render, same as an in-session touch already did) -- it adds no new
+  // way for `suggestionsLoading` to become or stay `true`, so the
+  // never-permanently-stuck property above is unaffected.
   const suggestionsLoading =
     suggestedTitles === null && titleInclude.length === 0 && !titlesTouched;
 

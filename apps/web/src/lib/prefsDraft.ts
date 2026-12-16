@@ -20,6 +20,18 @@ import type { DataSourceId } from "@friendly-job-finder/shared";
  * never needs to carry (`configured`, `nearbyCityWarnings`): both are
  * server-computed facts about the last load/save round-trip, never
  * something a draft restores.
+ *
+ * `titlesTouched` is NOT a form field -- it never appears on screen -- but
+ * it is part of the draft anyway, added by the bcbb1ee adversarial review's
+ * one blocking finding. Without it, a draft can only say WHAT titleInclude
+ * is, never WHY it's empty, and PreferencesPage's pre-fill effect reads an
+ * empty titleInclude as "the user hasn't reached titles yet" and refills it
+ * from resume suggestions. That reading is correct for a user who never
+ * touched the field, and wrong -- silently undoing a deliberate action --
+ * for one who populated it (from suggestions or by hand) and then removed
+ * every chip on purpose. Both end up with the same `titleInclude: []`; only
+ * `titlesTouched` tells them apart, so it has to survive the round trip
+ * through this module exactly like the fields that are actually rendered.
  */
 export interface PreferencesDraft {
   titleInclude: string[];
@@ -29,6 +41,7 @@ export interface PreferencesDraft {
   dataSources: DataSourceId[];
   minAnnualSalaryUsd: number | null;
   minAnnualSalaryDraft: string;
+  titlesTouched: boolean;
 }
 
 /**
@@ -43,12 +56,30 @@ export interface PreferencesDraft {
  * caused it. Every function below takes the signed-in user's id as an
  * explicit, required parameter rather than reading it from some ambient
  * global, so there is no code path in this module that can touch an
- * unscoped key by accident.
+ * unscoped key by accident -- including an empty-string userId, which
+ * draftKey below rejects itself rather than leaving that guard to live
+ * only in whichever component happens to call this module (bcbb1ee review
+ * finding: it used to live solely in PreferencesPage.tsx, which made this
+ * paragraph's claim true of that one caller and false of this module's own
+ * boundary). Latent today -- real Postgres-issued session user ids are
+ * never empty -- but ticket 5d018d4 adds a second caller to this exact
+ * module next, and the guard needs to hold regardless of how many callers
+ * there end up being.
  */
 const DRAFT_KEY_PREFIX = "friendly-job-finder:prefs-draft:";
 
-function draftKey(userId: string): string {
-  return `${DRAFT_KEY_PREFIX}${userId}`;
+/**
+ * Builds the storage key for a user's draft, or `null` for an empty-string
+ * `userId` -- which must never produce a key at all, not even the bare
+ * `DRAFT_KEY_PREFIX` with nothing appended (that bare prefix IS an
+ * unscoped key: every signed-out-ish/malformed-session caller already
+ * treats "" the same as "no user", so the key this function would
+ * otherwise return is reachable by any of them, not just a userId that
+ * happens to be deliberately empty). Every public function below checks
+ * for `null` before touching localStorage.
+ */
+function draftKey(userId: string): string | null {
+  return userId === "" ? null : `${DRAFT_KEY_PREFIX}${userId}`;
 }
 
 /**
@@ -71,7 +102,8 @@ function isPreferencesDraft(value: unknown): value is PreferencesDraft {
     typeof candidate.expandNearbyCities === "boolean" &&
     Array.isArray(candidate.dataSources) &&
     (candidate.minAnnualSalaryUsd === null || typeof candidate.minAnnualSalaryUsd === "number") &&
-    typeof candidate.minAnnualSalaryDraft === "string"
+    typeof candidate.minAnnualSalaryDraft === "string" &&
+    typeof candidate.titlesTouched === "boolean"
   );
 }
 
@@ -88,7 +120,9 @@ function isPreferencesDraft(value: unknown): value is PreferencesDraft {
  */
 export function loadPrefsDraft(userId: string): PreferencesDraft | null {
   try {
-    const raw = window.localStorage.getItem(draftKey(userId));
+    const key = draftKey(userId);
+    if (key === null) return null;
+    const raw = window.localStorage.getItem(key);
     if (raw === null) return null;
     const parsed: unknown = JSON.parse(raw);
     return isPreferencesDraft(parsed) ? parsed : null;
@@ -105,7 +139,9 @@ export function loadPrefsDraft(userId: string): PreferencesDraft | null {
  */
 export function savePrefsDraft(userId: string, draft: PreferencesDraft): void {
   try {
-    window.localStorage.setItem(draftKey(userId), JSON.stringify(draft));
+    const key = draftKey(userId);
+    if (key === null) return;
+    window.localStorage.setItem(key, JSON.stringify(draft));
   } catch {
     // Ignored -- see module comment above.
   }
@@ -120,7 +156,9 @@ export function savePrefsDraft(userId: string, draft: PreferencesDraft): void {
  */
 export function clearPrefsDraft(userId: string): void {
   try {
-    window.localStorage.removeItem(draftKey(userId));
+    const key = draftKey(userId);
+    if (key === null) return;
+    window.localStorage.removeItem(key);
   } catch {
     // Ignored -- see module comment above.
   }

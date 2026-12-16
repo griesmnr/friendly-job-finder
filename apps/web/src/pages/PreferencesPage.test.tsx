@@ -3133,6 +3133,7 @@ describe("PreferencesPage", () => {
         dataSources: [],
         minAnnualSalaryUsd: null,
         minAnnualSalaryDraft: "",
+        titlesTouched: false,
       });
 
       stubApi({ sessionUserId: "user-1" });
@@ -3222,6 +3223,7 @@ describe("PreferencesPage", () => {
         dataSources: [],
         minAnnualSalaryUsd: null,
         minAnnualSalaryDraft: "",
+        titlesTouched: true,
       });
 
       let resolveSuggestions: (response: Response) => void = () => {};
@@ -3255,7 +3257,7 @@ describe("PreferencesPage", () => {
       expect(screen.getByTestId("save-preferences-button")).toBeEnabled();
     });
 
-    it("a restored draft with an EMPTY titleInclude still gates Save while suggestions are in flight, same as ticket 4c74773 requires with no draft at all", async () => {
+    it("a restored draft with an EMPTY titleInclude and titlesTouched: false (never reached titles) still gates Save while suggestions are in flight, same as ticket 4c74773 requires with no draft at all", async () => {
       savePrefsDraft("user-1", {
         titleInclude: [],
         nearLocations: ["Austin, TX"],
@@ -3264,6 +3266,7 @@ describe("PreferencesPage", () => {
         dataSources: [],
         minAnnualSalaryUsd: null,
         minAnnualSalaryDraft: "",
+        titlesTouched: false,
       });
 
       // Never resolves during this test -- same technique as the
@@ -3278,6 +3281,136 @@ describe("PreferencesPage", () => {
       });
       expect(screen.getByText("Austin, TX")).toBeInTheDocument();
       expect(screen.getByTestId("save-preferences-button")).toBeDisabled();
+    });
+
+    it("preserves a DELIBERATELY emptied title list across reload, even though resume suggestions would otherwise refill it (bcbb1ee adversarial review's blocking finding)", async () => {
+      // The reviewer's exact end-to-end repro: a first-time user
+      // (EMPTY_PREFERENCES, configured: false) whose suggestions pre-fill
+      // two chips, who removes BOTH of them on purpose, then types
+      // something unrelated (arming auto-persist), then reloads.
+      stubApi({
+        suggestions: ["Backend Engineer", "Data Engineer"],
+        sessionUserId: "user-1",
+      });
+
+      const firstMount = render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByText("Backend Engineer")).toBeInTheDocument();
+      });
+      expect(screen.getByText("Data Engineer")).toBeInTheDocument();
+
+      // Removes every chip -- they don't want either suggestion.
+      fireEvent.click(screen.getByRole("button", { name: "Remove Backend Engineer" }));
+      fireEvent.click(screen.getByRole("button", { name: "Remove Data Engineer" }));
+      expect(screen.queryAllByTestId("title-chip")).toHaveLength(0);
+
+      // Types a city, which arms (and this time, fires) auto-persist.
+      const cityInput = screen.getByTestId("city-chip-input");
+      fireEvent.change(cityInput, { target: { value: "Seattle, WA" } });
+      fireEvent.keyDown(cityInput, { key: "Enter" });
+
+      const draft = loadPrefsDraft("user-1");
+      expect(draft).not.toBeNull();
+      expect(draft?.titleInclude).toEqual([]);
+      // The premise of the whole bug: the draft alone cannot tell "never
+      // reached titles" apart from "emptied them on purpose" unless this
+      // is also true.
+      expect(draft?.titlesTouched).toBe(true);
+
+      firstMount.unmount();
+      window.history.pushState({}, "", "/preferences");
+      // Reload: same never-saved server state and the SAME suggestions
+      // still on offer -- the exact scenario where the bug resurrected
+      // the deleted chips the instant suggestions re-arrived.
+      stubApi({
+        suggestions: ["Backend Engineer", "Data Engineer"],
+        sessionUserId: "user-1",
+      });
+      render(<PreferencesPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("prefs-draft-restored-banner")).toBeInTheDocument();
+      });
+      expect(screen.getByText("Seattle, WA")).toBeInTheDocument();
+
+      // Save must not be stuck gated either -- a restored, deliberately-
+      // touched draft disables the "finding title suggestions" gate from
+      // the very first render, the same way an in-session touch already
+      // does.
+      expect(screen.getByTestId("save-preferences-button")).toBeEnabled();
+      expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
+
+      // Give the suggestions fetch (which still runs -- configured is
+      // still false) every chance to resolve and reach the pre-fill
+      // effect, and keep re-checking until it settles. Before the fix,
+      // THIS is exactly where the deleted chips came back -- this assertion
+      // would fail (and, unlike a one-shot assertion made immediately
+      // after render, could not pass merely by running before the
+      // suggestions fetch resolves).
+      await waitFor(() => {
+        expect(screen.queryAllByTestId("title-chip")).toHaveLength(0);
+      });
+      expect(screen.queryByText("Backend Engineer")).not.toBeInTheDocument();
+      expect(screen.queryByText("Data Engineer")).not.toBeInTheDocument();
+      // The chips' provenance note must not appear either -- nothing was
+      // (re-)pre-filled from a resume this visit.
+      expect(screen.queryByTestId("title-suggestions-note")).not.toBeInTheDocument();
+    });
+
+    it("a restored draft that never reached titles still unsticks Save via the wall-clock backstop when the suggestions request hangs forever (the blocking fix does not reintroduce a stuck gate)", async () => {
+      // Proof, not argument, that restoring titlesTouched cannot defeat
+      // ticket 4c74773's wall-clock backstop for the case it's supposed
+      // to keep protecting: a draft that never touched titles at all
+      // (titlesTouched: false, same as having no draft), combined with a
+      // suggestions request that never settles (no AbortController, no
+      // deadline of its own -- see the suggestions effect's own
+      // gateBackstop comment). Fake timers at the same 600,000ms-plus
+      // scale as the pre-existing non-draft backstop test.
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        savePrefsDraft("user-1", {
+          titleInclude: [],
+          nearLocations: ["Austin, TX"],
+          remoteOk: false,
+          expandNearbyCities: false,
+          dataSources: [],
+          minAnnualSalaryUsd: null,
+          minAnnualSalaryDraft: "",
+          titlesTouched: false,
+        });
+
+        vi.stubGlobal(
+          "fetch",
+          vi.fn((url: string) => {
+            if (url === SUGGESTIONS_URL) return new Promise<Response>(() => {});
+            if (url === SESSION_URL) {
+              return Promise.resolve(jsonResponse({ user: { id: "user-1", email: "a@test.com" } }));
+            }
+            return Promise.resolve(jsonResponse(EMPTY_PREFERENCES));
+          }),
+        );
+
+        render(<PreferencesPage />);
+        await waitFor(() => {
+          expect(screen.getByTestId("prefs-draft-restored-banner")).toBeInTheDocument();
+        });
+        // Still gated, same as the no-draft case -- this draft's
+        // titlesTouched is false, so nothing about restoring it should
+        // have changed this.
+        expect(screen.getByTestId("save-preferences-button")).toBeDisabled();
+
+        const BOUND_MS = SUGGESTION_RETRY_DELAYS_MS.reduce((total, ms) => total + ms, 0);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(BOUND_MS * 15);
+        });
+
+        await waitFor(() => {
+          expect(screen.getByTestId("save-preferences-button")).not.toBeDisabled();
+        });
+        expect(screen.queryByTestId("save-preferences-pending-reason")).not.toBeInTheDocument();
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 });
