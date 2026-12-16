@@ -503,10 +503,17 @@ export function registerPreferencesRoutes(
    * than one resume it means "at least one analysis is still running",
    * and it can now be true ALONGSIDE a non-empty suggestedTitles: an
    * older resume's titles are already here while a newly added resume's
-   * analysis is still in flight. apps/web only keeps re-asking while the
-   * titles are still EMPTY (see PreferencesPage.tsx's loadSuggestions),
-   * so that combination is a stable, finished answer for it, not a reason
-   * to poll.
+   * analysis is still in flight. apps/web's MOUNT-TIME loop still treats
+   * that combination as a stable, finished answer and stops -- it only
+   * keeps re-asking while titles are still EMPTY. But a loop armed by a
+   * resume added ON the preferences page (ticket 5d018d4; see
+   * PreferencesPage.tsx's loadSuggestions) polls straight through it,
+   * re-asking for as long as `pending` stays true no matter how many
+   * titles are already in the answer, bounded only by its own retry
+   * schedule (SUGGESTION_RETRY_DELAYS_MS, 21 steps / ~41s). That is the
+   * whole point of the change: a non-empty, `pending: true` answer
+   * during a second resume's analysis means "still working", not
+   * "done".
    *
    * Deliberately the in-process tracker and not a time-based guess ("null
    * and linked within the last N seconds"): with one API process it is
@@ -587,9 +594,15 @@ export function registerPreferencesRoutes(
    * needs the client to be trusted and to not crash between the two
    * calls, and the client half does not exist yet (child 2). The write is
    * idempotent (ON CONFLICT DO NOTHING), so re-serving the same titles
-   * costs one statement that changes nothing -- and the polling this route
-   * is subject to while an analysis runs costs not even that, since
-   * apps/web only keeps asking while the answer is still empty.
+   * costs one statement that changes nothing -- which is what keeps the
+   * REPEATED polling this route is now subject to cheap rather than
+   * free: a loop armed by a resume added on the preferences page
+   * (ticket 5d018d4) polls through non-empty, `pending: true` answers
+   * too, so this handler -- and this write with it -- can run up to 22
+   * times for one added resume (the initial call plus
+   * SUGGESTION_RETRY_DELAYS_MS's 21 retries), not once. Each of those
+   * calls re-records the same already-seen titles, and DO NOTHING is
+   * exactly why that costs nothing.
    */
   app.get("/preferences/suggested-titles", { preHandler: requireSession }, async (request) => {
     const user = request.authUser as NonNullable<typeof request.authUser>;

@@ -344,8 +344,39 @@ export default function PreferencesPage() {
   // Latest titleInclude, for the same async loop: once saved titles have
   // loaded (non-empty), there is nothing to pre-fill, so stop re-fetching.
   const titleIncludeRef = useRef<string[]>([]);
-  // The pre-fill decision is made exactly once per page visit.
+  // The pre-fill decision is made exactly once per ANALYSIS, not once per
+  // page visit as it was before ticket 5d018d4: handleAddResume resets
+  // this when a resume added ON this page starts a new analysis, because
+  // the decision made for the previous one ("nothing came back", or
+  // "nothing to fill -- the field is already populated") says nothing
+  // about the titles the new analysis is about to produce. Everything the
+  // pre-fill effect itself guards on (an empty, untouched field) is
+  // unchanged, so resetting this re-opens the SAME decision, it does not
+  // grant a new power to overwrite anything.
   const prefillDecidedRef = useRef(false);
+  // Bumped by handleAddResume for each resume added ON this page whose
+  // upload actually succeeded (ticket 5d018d4). Two jobs, both of which
+  // that bug needed:
+  //
+  //  1. RE-ARMS the suggestions effect below. That effect is keyed on
+  //     [loadState, configured] alone, so before this it ran once per
+  //     visit: a resume added here started a server-side analysis that
+  //     NOTHING was polling for, once the mount-time retry loop had
+  //     already ended. Adding this to its dependency array makes React
+  //     tear the old loop down (its cleanup cancels it and clears both of
+  //     its timers) and start exactly one new one -- which is also what
+  //     makes "a second resume added while a loop is still running"
+  //     supersede cleanly instead of racing a second loop alongside it.
+  //
+  //  2. Tells `suggestionsLoading` below that an analysis is genuinely in
+  //     flight even though `titleInclude` is already populated. See that
+  //     flag's own comment: before this, the gate was structurally dead
+  //     from the first resume onward.
+  //
+  // A plain monotonic counter, not a boolean: each added resume must
+  // produce a DISTINCT value, or two adds in one visit would not re-arm
+  // the effect the second time.
+  const [resumeAnalysisNonce, setResumeAnalysisNonce] = useState(0);
   // Whether the signed-in user has ANY saved preferences row, read once
   // from GET /preferences' `configured` field (ticket f1e686b). True means
   // the user has saved before -- even with an empty titleInclude, which
@@ -738,6 +769,28 @@ export default function PreferencesPage() {
   // request fails, the user starts typing or editing titles, saved titles
   // turn out to exist, or the schedule runs out (bounded, never forever).
   // Unmounting stops it too.
+  //
+  // RE-ARMED BY A RESUME ADDED ON THIS PAGE (ticket 5d018d4), via
+  // `resumeAnalysisNonce` in the dependency array below -- see that
+  // state's own comment. React's own effect teardown is what serialises
+  // the loops: the cleanup below runs before the next run of this effect,
+  // cancelling the old loop and clearing both of its timers, so two adds
+  // in quick succession produce one live loop, not two, and no orphaned
+  // timer. The fresh run also gets its OWN `gateBackstop` below, which is
+  // what keeps the never-stuck guarantee true per analysis rather than
+  // only for the first one.
+  //
+  // A RE-ARMED LOOP WAITS ON A DIFFERENT CONDITION, and it has to --
+  // `keepPolling` below. The mount-time loop only ever polls while a
+  // pre-fill is still possible, which is right for it: with nothing to
+  // fill, the answer cannot be shown anywhere. But a resume added here is
+  // a user ACTION that started a known analysis, and by then the field is
+  // usually already populated (from the first resume, from a saved row,
+  // or from a restored bcbb1ee draft), so the mount-time condition would
+  // abandon the poll on its first iteration and the gate would release
+  // immediately -- which is precisely Nicole's bug. For that loop the
+  // server's `pending` flag alone decides, and the schedule's length
+  // still bounds it.
   useEffect(() => {
     if (loadState !== "ready") return;
 
@@ -778,6 +831,15 @@ export default function PreferencesPage() {
     const prefillStillPossible = () =>
       !titlesTouchedRef.current && titleIncludeRef.current.length === 0;
 
+    // True only for a loop armed by a resume added ON this page (ticket
+    // 5d018d4). Deliberately NOT a function of titlesTouched: a loop the
+    // user started by uploading a resume must not be killed by a stray
+    // keystroke in the title field (see ticket d1cf7b0 -- titlesTouched
+    // goes true on an uncommitted keystroke, which is a known bug in its
+    // own right and not something to build a new poll-abandon rule on).
+    const startedByAddedResume = resumeAnalysisNonce > 0;
+    const keepPolling = () => startedByAddedResume || prefillStillPossible();
+
     async function loadSuggestions() {
       for (let attempt = 0; ; attempt += 1) {
         // getSuggestedTitles never rejects. A 401 here is ignored on
@@ -790,10 +852,21 @@ export default function PreferencesPage() {
         }
 
         const { suggestedTitles: titles, pending } = result.data;
+        // `titles.length === 0` is deliberately NOT part of the re-armed
+        // loop's condition (ticket 5d018d4). GET /preferences/suggested-
+        // titles answers with the UNION over every analysed resume, so
+        // while resume 2 is being analysed it keeps answering resume 1's
+        // titles with `pending: true` -- a non-empty answer that means
+        // "still working", not "done". Treating it as done is why the
+        // gate released instantly for a second resume even once the loop
+        // re-armed. `pending` is the only honest signal here, and it is
+        // reliable: POST /resumes claims the analysis synchronously in
+        // schedule() before it answers (apps/api/src/resumes/analysis.ts),
+        // so the first poll after a successful upload already sees it.
         const keepWaiting =
           pending &&
-          titles.length === 0 &&
-          prefillStillPossible() &&
+          (startedByAddedResume || titles.length === 0) &&
+          keepPolling() &&
           attempt < SUGGESTION_RETRY_DELAYS_MS.length;
         if (!keepWaiting) {
           setSuggestedTitles(titles);
@@ -804,7 +877,7 @@ export default function PreferencesPage() {
           timer = setTimeout(resolve, SUGGESTION_RETRY_DELAYS_MS[attempt]);
         });
         if (cancelled) return;
-        if (!prefillStillPossible()) {
+        if (!keepPolling()) {
           setSuggestedTitles([]);
           return;
         }
@@ -818,7 +891,7 @@ export default function PreferencesPage() {
       if (timer !== undefined) clearTimeout(timer);
       clearTimeout(gateBackstop);
     };
-  }, [loadState, configured]);
+  }, [loadState, configured, resumeAnalysisNonce]);
 
   // Pre-fill, once both requests have finished. Only for a user whose
   // loaded titleInclude is EMPTY (first time through onboarding, or never
@@ -867,8 +940,12 @@ export default function PreferencesPage() {
     setTitleInclude(values);
   }
 
-  // Only worth showing while a pre-fill could still happen. Ticket
-  // 4c74773 also uses this exact condition to gate the Save button
+  // Only worth showing while suggestions could still land in the field --
+  // which until ticket 5d018d4 meant exactly "while a pre-fill could
+  // still happen", and now also covers an analysis started by a resume
+  // added on this page (see the nonce disjunct at the end of this
+  // comment). Ticket 4c74773 also uses this exact condition to gate the
+  // Save button
   // (below): `suggestedTitles` only stays `null` while the suggestions
   // effect's retry loop above is actually still running -- it is set to
   // a real value (titles, or `[]` for "nothing to suggest") the instant
@@ -886,8 +963,39 @@ export default function PreferencesPage() {
   // render, same as an in-session touch already did) -- it adds no new
   // way for `suggestionsLoading` to become or stay `true`, so the
   // never-permanently-stuck property above is unaffected.
+  //
+  // THE `resumeAnalysisNonce` DISJUNCT (ticket 5d018d4) is what makes this
+  // flag mean "an analysis is in flight" rather than only "we have no
+  // titles yet and might get some". Those two readings coincide for the
+  // FIRST resume and for nothing after it: once any titles exist --
+  // pre-filled from resume 1, loaded from a saved row, or restored from a
+  // bcbb1ee draft -- `titleInclude.length === 0` can never be true again
+  // this visit, so before this ticket no later resume could gate Save at
+  // all, which is exactly the bug Nicole hit minutes after 4c74773
+  // merged. A resume added ON this page is a user action that starts a
+  // known analysis, so from the first such add onward the extra "and we
+  // have nothing yet" precondition is simply dropped.
+  //
+  // IT DOES NOT WEAKEN THE NEVER-STUCK GUARANTEE, and that is the whole
+  // reason it is shaped as an extra disjunct on the EXISTING
+  // `suggestedTitles === null` term rather than as a parallel
+  // "analysisInFlight" boolean of its own. The guarantee rests entirely
+  // on the invariant stated above -- `suggestedTitles` is set to a
+  // non-null value on every exit from the suggestions effect, including
+  // the `configured` early return, every loop exit (titles arrived, the
+  // answer says done, a fetch failed, the schedule ran out) and, for a
+  // request that never settles at all, `gateBackstop`'s unconditional
+  // wall-clock fire -- and a re-armed loop is a full re-run of that same
+  // effect, so it re-establishes every one of those exits, its own
+  // backstop included. handleAddResume re-opens the gate by setting
+  // `suggestedTitles` back to `null`; nothing else in this component ever
+  // does, so there is no second mechanism that has to be kept in sync.
+  // A separate boolean would have had to be released correctly by hand on
+  // each of those paths, which is the trap ticket 4c74773's reviewer
+  // found and this deliberately avoids.
   const suggestionsLoading =
-    suggestedTitles === null && titleInclude.length === 0 && !titlesTouched;
+    suggestedTitles === null &&
+    (resumeAnalysisNonce > 0 || (titleInclude.length === 0 && !titlesTouched));
 
   function toggleDataSource(id: DataSourceId) {
     setDataSources((current) =>
@@ -1102,6 +1210,39 @@ export default function PreferencesPage() {
       return;
     }
 
+    // THE RESUME JUST UPLOADED IS BEING ANALYSED RIGHT NOW (ticket
+    // 5d018d4). POST /resumes schedules that analysis synchronously
+    // before it answers, so by the time this line runs the server will
+    // already report `pending: true` -- but nothing on this page was
+    // asking. Re-open the gate and re-arm the suggestions effect:
+    //
+    //  - `suggestedTitles` back to `null` is the gate itself (see
+    //    `suggestionsLoading`): "we are waiting on an analysis". Nothing
+    //    is lost by dropping the previous answer -- the chips it produced
+    //    live in `titleInclude`, not here, and the next loop's answer is
+    //    the UNION over every analysed resume, so it is a superset of
+    //    what this held.
+    //  - `prefillDecidedRef` back to false re-opens the once-per-analysis
+    //    pre-fill decision, so titles from THIS resume can still fill an
+    //    empty, untouched field. The pre-fill effect's own guards are
+    //    untouched, so a populated or touched field is still never
+    //    written over (auto-adding into a curated field, with a marker,
+    //    is ticket b5ab1b8's job, not this one's).
+    //  - the nonce is what actually re-runs the effect and tells the gate
+    //    an analysis is in flight even with chips already present.
+    //
+    // ONLY FOR A NOT-YET-`configured` USER, matching the suggestions
+    // effect's own f1e686b early return exactly: a user with a saved
+    // preferences row is never offered suggestions at all (design ticket
+    // 56050f5), so gating Save on an analysis whose results this page
+    // would then refuse to show would disable the button for a wait with
+    // no payoff. Re-offering suggestions to a configured user is ticket
+    // df070c1, deliberately not decided here.
+    if (!configured) {
+      prefillDecidedRef.current = false;
+      setSuggestedTitles(null);
+      setResumeAnalysisNonce((current) => current + 1);
+    }
     const nextResumes = [result.data, ...resumes];
     setResumes(nextResumes);
     setAddResumeFile(null);
@@ -1772,7 +1913,14 @@ export default function PreferencesPage() {
                 // out), or no analysis ever being in flight (`configured`
                 // true, or titleInclude already non-empty on load) -- so
                 // gating on it directly, rather than inventing a second
-                // flag, can't drift out of sync with those cases.
+                // flag, can't drift out of sync with those cases. Ticket
+                // 5d018d4 extends it to an analysis started by a resume
+                // added on THIS page -- which, with chips already in the
+                // field, the original condition could never gate for --
+                // and does so by widening that same flag rather than
+                // adding the second flag this comment warns about; see
+                // `suggestionsLoading`'s own comment for why that is what
+                // keeps the never-stuck property intact.
                 disabled={
                   saveState === "saving" || minAnnualSalaryError !== null || suggestionsLoading
                 }
