@@ -129,6 +129,17 @@ import type { DataSourceId } from "@friendly-job-finder/shared";
  * resume") stands alone as the default, exactly like a draft that never
  * carried the field at all. No step-4 derivation was needed.
  *
+ * WORKED EXAMPLE, FOR REAL (ticket d1cf7b0): `titlesEmptiedByUser`, added
+ * right below `titlesTouched` on the interface above, IS the step-4 hard
+ * case this comment predicted before it was built -- its honest value
+ * for a draft missing the field is `titleInclude.length === 0 &&
+ * titlesTouched`, read off the narrowed `draft` alias AFTER the loop in
+ * normalizePreferencesDraft, not a constant. See that field's own
+ * interface comment and normalizePreferencesDraft's derivation for the
+ * two wrong constants it avoids and why this derivation is only a
+ * stand-in for a pre-existing draft's missing data, never a replacement
+ * for the field's own stored value once a draft actually carries it.
+ *
  * WHAT THIS POLICY DOES NOT COVER: renaming or repurposing a field in
  * place. Forward tolerance drops an unrecognised key and defaults a
  * missing one, so renaming a field silently converts every in-flight
@@ -167,6 +178,43 @@ export interface PreferencesDraft {
   minAnnualSalaryUsd: number | null;
   minAnnualSalaryDraft: string;
   titlesTouched: boolean;
+  // Whether the user emptied a PREVIOUSLY NON-EMPTY titleInclude list by
+  // their own action (removing every chip) -- ticket d1cf7b0. This is
+  // NOT the same question titlesTouched above answers. titlesTouched
+  // means "the field was touched at all" and goes true on a single
+  // keystroke that is never committed into a chip (markTitlesTouched
+  // fires on onDraftInput); that's the right answer for titlesTouched's
+  // OWN job (PreferencesPage's Save gate: an analysis in flight must
+  // stop blocking Save the moment the user shows any sign of interacting
+  // with the field, uncommitted keystroke included -- see
+  // suggestionsLoading's comment in PreferencesPage.tsx, UNCHANGED by
+  // this ticket). But bcbb1ee's pre-fill-suppression guard was built on
+  // titlesTouched too, and for THAT question -- "should an empty
+  // titleInclude still be pre-filled from resume suggestions?" -- a
+  // keystroke that never became a chip is not a decision at all, and
+  // conflating the two meant a typo the user immediately deleted
+  // silently and permanently suppressed suggestions that should have
+  // arrived. This field is the narrower signal the suppression guard
+  // actually needs: true only once titleInclude has gone from non-empty
+  // to empty via handleTitleChange (an actual chip removal, by the user),
+  // never merely from typing. PreferencesPage's pre-fill effect and the
+  // suggestions retry loop's `prefillStillPossible` both read this
+  // instead of titlesTouched; titlesTouched keeps doing exactly its
+  // current job for the Save gate and nothing here changes that.
+  //
+  // Like titlesTouched, this never resets once true (not even via
+  // discardDraft -- see that function's own comment on titlesTouched for
+  // why: both are local interaction flags this visit, not form fields
+  // Discard's job is to revert), and every read of it in PreferencesPage
+  // is already paired with its own `titleInclude.length === 0` check, so
+  // a later refill (the user types a title back in) just makes this
+  // field irrelevant again rather than needing to be reset to false.
+  //
+  // See this module's header comment (FORWARD-TOLERANCE POLICY, step 4)
+  // for how a draft written before this field existed restores it: NOT
+  // the `false` default below taken at face value, but a derived value
+  // computed after the loop in normalizePreferencesDraft.
+  titlesEmptiedByUser: boolean;
   // Which of titleInclude's CURRENT chips are marked "just added from a
   // later resume", and which resume each came from (ticket b5ab1b8). Not
   // derived from titleInclude -- a chip can be in titleInclude without
@@ -205,6 +253,7 @@ const DRAFT_FIELD_GUARDS: {
     value === null || typeof value === "number",
   minAnnualSalaryDraft: (value): value is string => typeof value === "string",
   titlesTouched: (value): value is boolean => typeof value === "boolean",
+  titlesEmptiedByUser: (value): value is boolean => typeof value === "boolean",
   // Shape-only, same depth as every other array field above (titleInclude,
   // nearLocations, dataSources): this module validates "is it an array",
   // never each element's own fields. A malformed entry (missing `title` or
@@ -254,6 +303,14 @@ function draftFieldDefaults(): PreferencesDraft {
     minAnnualSalaryUsd: null,
     minAnnualSalaryDraft: "",
     titlesTouched: false,
+    // Merely a VALID placeholder (step 4 of the "add a field" recipe
+    // above) -- this is NOT the value a draft missing this field
+    // actually restores with. normalizePreferencesDraft overwrites this
+    // default, after the loop below, with a value derived from
+    // titleInclude and titlesTouched -- see this field's own comment on
+    // the PreferencesDraft interface above for why a constant here would
+    // be wrong in both directions.
+    titlesEmptiedByUser: false,
     newlyAddedTitles: [],
   };
 }
@@ -349,7 +406,36 @@ function normalizePreferencesDraft(value: unknown): PreferencesDraft | null {
     if (!DRAFT_FIELD_GUARDS[key](raw)) return null; // present but wrong type -> reject the whole draft
     result[key] = raw;
   }
-  return result as PreferencesDraft;
+  // Narrowed alias, per this module's header comment (step 4 of the "add a
+  // field" recipe): every key above is either a value DRAFT_FIELD_GUARDS
+  // already accepted, or its draftFieldDefaults() default, so the cast is
+  // sound -- and reading `draft.titleInclude.length` below needs it, since
+  // `result` itself is typed `Record<keyof PreferencesDraft, unknown>` and
+  // would make that read TS18046 ("of type 'unknown'").
+  const draft = result as PreferencesDraft;
+  // titlesEmptiedByUser (ticket d1cf7b0) does NOT stand alone -- see its
+  // own comment on the PreferencesDraft interface above. Only overridden
+  // when the stored draft never carried the field at all (predates this
+  // ticket): a draft that DOES carry it was written by code that tracks
+  // the real user action, and that stored value must win, not be
+  // second-guessed by a derivation meant only to stand in for data that
+  // was never recorded. The derivation itself is explicitly the SAFE
+  // (not merely plausible) choice for a pre-existing draft:
+  // `titleInclude.length === 0 && titlesTouched` treats "field touched at
+  // all AND currently empty" as "emptied on purpose" for every draft
+  // already in flight at deploy, which is the only reading that can
+  // never resurrect a deliberately emptied list (titlesTouched false
+  // there is impossible). It is not perfect going forward -- an old
+  // draft that only ever had an uncommitted keystroke looks identical in
+  // stored shape to one that had a chip removed, and this derivation
+  // reads both as "emptied on purpose" -- but that ambiguity exists only
+  // in data written before this field did; every draft saved by the
+  // patched component carries the field's own precise value and never
+  // reaches this branch.
+  if (!Object.hasOwn(candidate, "titlesEmptiedByUser")) {
+    draft.titlesEmptiedByUser = draft.titleInclude.length === 0 && draft.titlesTouched;
+  }
+  return draft;
 }
 
 /**
