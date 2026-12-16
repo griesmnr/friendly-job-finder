@@ -13,7 +13,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { STATUS_ROW_ACCENT_CLASS } from "@/components/dashboard/statusVisuals";
 import { FIRST_SEARCH_PREFS_SAVE_FLAG } from "@/pages/PreferencesPage";
-import DashboardPage, { ApplicationRow, SEARCH_STATUS_POLL_DELAYS_MS } from "./DashboardPage.tsx";
+import DashboardPage, {
+  ApplicationRow,
+  SCORE_REFETCH_INTERVAL_MS,
+  SCORE_REFETCH_TIMEOUT_MS,
+  SEARCH_STATUS_POLL_DELAYS_MS,
+} from "./DashboardPage.tsx";
 
 // Ticket 028607b: ApplyBot's UI is hidden behind APPLYBOT_UI_ENABLED
 // (lib/features.ts), which ships `false`. Every pre-existing test in this
@@ -5900,6 +5905,456 @@ describe("DashboardPage", () => {
           // ...while the run is still shown as in progress.
           expect(screen.getByTestId("run-search-now-button")).toBeDisabled();
           expect(screen.getByTestId("run-search-now-spinner")).toBeInTheDocument();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+    });
+
+    describe("score refetch loop: keeps refetching while scores are outstanding, independent of the search run (ticket 8535a56)", () => {
+      /** Every test below uses this for GET /preferences. */
+      function preferencesResponse() {
+        return jsonResponse({
+          configured: true,
+          titleInclude: [],
+          nearLocations: [],
+          remoteOk: false,
+          dataSources: [],
+        });
+      }
+
+      /**
+       * Advances fake timers by `totalMs`, but in `chunkMs`-sized steps,
+       * each inside its own `act()`. Only the 600,000ms-scale backstop
+       * test below needs this -- every other test here advances a small
+       * handful of SCORE_REFETCH_INTERVAL_MS ticks in one single
+       * `vi.advanceTimersByTimeAsync` call, same as every other poll-loop
+       * test in this file. A single multi-hundred-thousand-ms jump in one
+       * call, with `shouldAdvanceTime: true`, lets React's own effect-flush
+       * scheduling (itself timer-based, and therefore itself inside this
+       * same fake clock) fall arbitrarily far behind a tight loop's
+       * repeated `setApplications` calls -- observed directly in this
+       * test as a `useEffect` run clocking in tens of SECONDS after the
+       * `setApplications` call that should have triggered it. Smaller
+       * chunks, each flushed via its own `act()`, keep React's effects
+       * caught up with the fake clock throughout.
+       */
+      async function advanceInChunks(totalMs: number, chunkMs: number) {
+        let advanced = 0;
+        while (advanced < totalMs) {
+          const step = Math.min(chunkMs, totalMs - advanced);
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(step);
+          });
+          advanced += step;
+        }
+      }
+
+      it("shows a score written AFTER the search run completes, with no reload -- pollSearchStatus's own loop has already stopped by then", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          const completedRun = makeSearchRun({ newApplicationCount: 0 });
+          // Mirrors the ticket's own dogfooding evidence exactly: the run
+          // completes while the (application, resume) pair is STILL
+          // unscored (matchScore: null) -- scoring is a separate process
+          // that outlives the run, so the completion refetch's own
+          // response can perfectly well still show "Scoring...".
+          const unscored: ListApplicationsResponse = {
+            applications: [
+              makeApplication({
+                id: "app-1",
+                company: "Acme Co",
+                role: "Engineer",
+                resumeScores: [
+                  makeResumeScore({ resumeId: "r1", resumeName: "Resume A", matchScore: null }),
+                ],
+                bestMatchScore: null,
+              }),
+            ],
+            pagination: { limit: 20, offset: 0, total: 1 },
+          };
+          // The SAME pair, now scored -- what the loop this ticket adds
+          // must pick up on its own, with no reload.
+          const scored: ListApplicationsResponse = {
+            applications: [
+              makeApplication({
+                id: "app-1",
+                company: "Acme Co",
+                role: "Engineer",
+                resumeScores: [
+                  makeResumeScore({
+                    resumeId: "r1",
+                    resumeName: "Resume A",
+                    matchScore: 87,
+                    scoredAt: "2026-12-16T01:00:00.000Z",
+                  }),
+                ],
+                bestMatchScore: 87,
+              }),
+            ],
+            pagination: { limit: 20, offset: 0, total: 1 },
+          };
+
+          const statusSequence: SearchStatusResponse[] = [
+            statusResponse({ running: true, lastRun: null }), // mount-time check
+            statusResponse({ running: true, lastRun: null }), // pollSearchStatus attempt 0
+            statusResponse({ running: false, lastRun: completedRun }), // attempt 1: run finishes
+          ];
+          let statusCallIndex = 0;
+          let applicationsCallCount = 0;
+
+          const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+              return Promise.resolve(preferencesResponse());
+            }
+            if (url.includes("/search/status")) {
+              const next = statusSequence[Math.min(statusCallIndex, statusSequence.length - 1)];
+              statusCallIndex += 1;
+              return Promise.resolve(jsonResponse(next));
+            }
+            if (url.includes("/applications")) {
+              applicationsCallCount += 1;
+              // Call 1: the page's own mount-time load. Call 2:
+              // pollSearchStatus's completion refetch, issued the instant
+              // the run is found finished. Both still unscored -- matching
+              // the ticket's evidence that scoring lags run completion.
+              // Call 3+ is this ticket's own new loop, by which point the
+              // pair has scored.
+              return Promise.resolve(jsonResponse(applicationsCallCount <= 2 ? unscored : scored));
+            }
+            return Promise.resolve(jsonResponse(unscored));
+          });
+          vi.stubGlobal("fetch", fetchMock);
+
+          render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("resume-score-bar-pending")).toBeInTheDocument();
+          });
+
+          // Advance past pollSearchStatus's attempt-0 wait so attempt 1
+          // finds the run finished -- its own completion refetch fires
+          // here, and the pair is STILL unscored at this exact moment.
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(SEARCH_STATUS_POLL_DELAYS_MS[0] + 500);
+          });
+
+          await waitFor(() => {
+            expect(screen.getByTestId("run-search-now-button")).not.toBeDisabled();
+          });
+          // The run is over, pollSearchStatus's own loop has stopped (the
+          // button re-enabled proves it), and the score is STILL shown as
+          // pending -- exactly the moment Nicole was looking at.
+          expect(screen.getByTestId("resume-score-bar-pending")).toBeInTheDocument();
+          expect(applicationsCallCount).toBe(2);
+
+          // Advance past this ticket's OWN loop's first tick --
+          // SCORE_REFETCH_INTERVAL_MS, nothing to do with
+          // SEARCH_STATUS_POLL_DELAYS_MS or pollSearchStatus at all.
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(SCORE_REFETCH_INTERVAL_MS + 500);
+          });
+
+          // The score appears with NO reload -- this is the ticket's core
+          // acceptance criterion, not the weaker "already scored at mount"
+          // case.
+          await waitFor(() => {
+            expect(screen.getByTestId("resume-score-bar-number")).toHaveTextContent("87%");
+          });
+          expect(screen.queryByTestId("resume-score-bar-pending")).not.toBeInTheDocument();
+          expect(applicationsCallCount).toBe(3);
+
+          // And it stops polling once scored -- advancing well past
+          // several more would-be ticks makes no further requests.
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(SCORE_REFETCH_INTERVAL_MS * 5);
+          });
+          expect(applicationsCallCount).toBe(3);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("keeps polling as long as ANY checked pair remains unscored, and stops only once every pair has a score", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          const oneScoredOnePending: ListApplicationsResponse = {
+            applications: [
+              makeApplication({
+                id: "app-a",
+                company: "A Co",
+                role: "Engineer",
+                resumeScores: [makeResumeScore({ resumeId: "r1", matchScore: 70 })],
+                bestMatchScore: 70,
+              }),
+              makeApplication({
+                id: "app-b",
+                company: "B Co",
+                role: "Designer",
+                resumeScores: [makeResumeScore({ resumeId: "r2", matchScore: null })],
+                bestMatchScore: null,
+              }),
+            ],
+            pagination: { limit: 20, offset: 0, total: 2 },
+          };
+          const bothScored: ListApplicationsResponse = {
+            applications: [
+              makeApplication({
+                id: "app-a",
+                company: "A Co",
+                role: "Engineer",
+                resumeScores: [makeResumeScore({ resumeId: "r1", matchScore: 70 })],
+                bestMatchScore: 70,
+              }),
+              makeApplication({
+                id: "app-b",
+                company: "B Co",
+                role: "Designer",
+                resumeScores: [makeResumeScore({ resumeId: "r2", matchScore: 55 })],
+                bestMatchScore: 55,
+              }),
+            ],
+            pagination: { limit: 20, offset: 0, total: 2 },
+          };
+
+          let applicationsCallCount = 0;
+          const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+              return Promise.resolve(preferencesResponse());
+            }
+            if (url.includes("/search/status")) {
+              return Promise.resolve(
+                jsonResponse(statusResponse({ running: false, lastRun: null })),
+              );
+            }
+            if (url.includes("/applications")) {
+              applicationsCallCount += 1;
+              // Call 1 (mount) and call 2 (this loop's first tick) still
+              // show app-b unscored. Call 3 (second tick) is fully scored.
+              return Promise.resolve(
+                jsonResponse(applicationsCallCount < 3 ? oneScoredOnePending : bothScored),
+              );
+            }
+            return Promise.resolve(jsonResponse(oneScoredOnePending));
+          });
+          vi.stubGlobal("fetch", fetchMock);
+
+          render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getAllByTestId("resume-score-bar-pending")).toHaveLength(1);
+          });
+          expect(applicationsCallCount).toBe(1);
+
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(SCORE_REFETCH_INTERVAL_MS + 500);
+          });
+          // One pair still outstanding -- the loop must keep going, not
+          // stop just because SOME pair scored.
+          expect(applicationsCallCount).toBe(2);
+          expect(screen.getAllByTestId("resume-score-bar-pending")).toHaveLength(1);
+
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(SCORE_REFETCH_INTERVAL_MS + 500);
+          });
+          // Now every pair is scored -- the loop stops.
+          await waitFor(() => {
+            expect(screen.queryByTestId("resume-score-bar-pending")).not.toBeInTheDocument();
+          });
+          expect(applicationsCallCount).toBe(3);
+
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(SCORE_REFETCH_INTERVAL_MS * 10);
+          });
+          expect(applicationsCallCount).toBe(3);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("never starts the loop at all when every checked pair is already scored at mount (no search run involved)", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          const fullyScored: ListApplicationsResponse = {
+            applications: [
+              makeApplication({
+                id: "app-1",
+                company: "Acme Co",
+                role: "Engineer",
+                resumeScores: [makeResumeScore({ resumeId: "r1", matchScore: 92 })],
+                bestMatchScore: 92,
+              }),
+            ],
+            pagination: { limit: 20, offset: 0, total: 1 },
+          };
+
+          let applicationsCallCount = 0;
+          const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+              return Promise.resolve(preferencesResponse());
+            }
+            if (url.includes("/search/status")) {
+              return Promise.resolve(
+                jsonResponse(statusResponse({ running: false, lastRun: null })),
+              );
+            }
+            if (url.includes("/applications")) {
+              applicationsCallCount += 1;
+            }
+            return Promise.resolve(jsonResponse(fullyScored));
+          });
+          vi.stubGlobal("fetch", fetchMock);
+
+          render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("resume-score-bar-number")).toHaveTextContent("92%");
+          });
+          expect(applicationsCallCount).toBe(1);
+
+          // A fully-scored dashboard must never poll on its own -- ticket
+          // 8535a56's explicit "do not leave a permanent poll loop running
+          // on an idle dashboard" requirement.
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(SCORE_REFETCH_INTERVAL_MS * 20);
+          });
+          expect(applicationsCallCount).toBe(1);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("stops making further requests once unmounted mid-loop, same cancellation mechanism the rest of this page already uses", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          const stillUnscored: ListApplicationsResponse = {
+            applications: [
+              makeApplication({
+                id: "app-1",
+                company: "Acme Co",
+                role: "Engineer",
+                resumeScores: [makeResumeScore({ resumeId: "r1", matchScore: null })],
+                bestMatchScore: null,
+              }),
+            ],
+            pagination: { limit: 20, offset: 0, total: 1 },
+          };
+
+          let applicationsCallCount = 0;
+          const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+              return Promise.resolve(preferencesResponse());
+            }
+            if (url.includes("/search/status")) {
+              return Promise.resolve(
+                jsonResponse(statusResponse({ running: false, lastRun: null })),
+              );
+            }
+            if (url.includes("/applications")) {
+              applicationsCallCount += 1;
+            }
+            return Promise.resolve(jsonResponse(stillUnscored));
+          });
+          vi.stubGlobal("fetch", fetchMock);
+
+          const { unmount } = render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("resume-score-bar-pending")).toBeInTheDocument();
+          });
+
+          // Let the loop genuinely tick at least once while still mounted.
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(SCORE_REFETCH_INTERVAL_MS + 500);
+          });
+          const callsBeforeUnmount = applicationsCallCount;
+          expect(callsBeforeUnmount).toBeGreaterThan(1);
+
+          unmount();
+
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(SCORE_REFETCH_INTERVAL_MS * 10);
+          });
+
+          expect(applicationsCallCount).toBe(callsBeforeUnmount);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("gives up after SCORE_REFETCH_TIMEOUT_MS even if a pair never resolves, proving the loop cannot poll forever", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          const neverScored: ListApplicationsResponse = {
+            applications: [
+              makeApplication({
+                id: "app-1",
+                company: "Acme Co",
+                role: "Engineer",
+                resumeScores: [makeResumeScore({ resumeId: "r1", matchScore: null })],
+                bestMatchScore: null,
+              }),
+            ],
+            pagination: { limit: 20, offset: 0, total: 1 },
+          };
+
+          let applicationsCallCount = 0;
+          const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+              return Promise.resolve(preferencesResponse());
+            }
+            if (url.includes("/search/status")) {
+              return Promise.resolve(
+                jsonResponse(statusResponse({ running: false, lastRun: null })),
+              );
+            }
+            if (url.includes("/applications")) {
+              applicationsCallCount += 1;
+            }
+            // Every single response, forever, still shows the pair
+            // unscored -- this is the "scoring failed and will never be
+            // retried" edge case the backstop exists for.
+            return Promise.resolve(jsonResponse(neverScored));
+          });
+          vi.stubGlobal("fetch", fetchMock);
+
+          render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("resume-score-bar-pending")).toBeInTheDocument();
+          });
+          expect(applicationsCallCount).toBe(1);
+
+          // Advance past the full wall-clock backstop plus a healthy
+          // buffer -- nothing in this test ever resolves the score, so
+          // only the backstop itself can be what eventually stops this.
+          // In chunks -- see advanceInChunks' own doc comment for why a
+          // single ~10-minute jump here is the wrong tool.
+          await advanceInChunks(
+            SCORE_REFETCH_TIMEOUT_MS + 5 * SCORE_REFETCH_INTERVAL_MS,
+            SCORE_REFETCH_INTERVAL_MS,
+          );
+
+          const callsAfterBackstop = applicationsCallCount;
+          // Genuinely polled many times across that ten-minute window --
+          // this is not a loop that happened to never start.
+          expect(callsAfterBackstop).toBeGreaterThan(50);
+          // Still shown as pending -- the backstop gives up silently, it
+          // never fabricates a score.
+          expect(screen.getByTestId("resume-score-bar-pending")).toBeInTheDocument();
+
+          // Advance a long way further -- well past where an unbounded
+          // loop would have made many more calls. The count must not
+          // move again: this is the actual proof the loop cannot run
+          // forever, not merely an argument that it shouldn't.
+          await advanceInChunks(600_000, SCORE_REFETCH_INTERVAL_MS);
+
+          expect(applicationsCallCount).toBe(callsAfterBackstop);
         } finally {
           vi.useRealTimers();
         }
