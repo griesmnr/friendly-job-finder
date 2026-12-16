@@ -4,6 +4,7 @@ import { findUnanalyzedLinkedResumeFile, saveResumeAnalysis } from "../db/querie
 import type { AnthropicMessagesClient } from "../integrations/anthropic/client.js";
 import { drainWithTimeout } from "../shutdown-drain.js";
 import { CONTROL_CHARACTER_PATTERN, MAX_ENTRY_LENGTH } from "../validation/constants.js";
+import { DOCX_CONTENT_TYPE, extractDocxTextWithReason } from "./docx-text.js";
 
 /**
  * Resume analysis (ticket c025609, design e2887a7): ONE Anthropic API call
@@ -59,7 +60,21 @@ export type ResumeAnalysisOutcome =
   /** The model read the document and found no usable resume content (e.g. a blank scan). */
   | { status: "unreadable" }
   /** No API call was made. `reason` is a fixed code, safe to log. */
-  | { status: "skipped"; reason: "disabled" | "unsupported_content_type" | "not_a_pdf" };
+  | {
+      status: "skipped";
+      reason:
+        | "disabled"
+        | "unsupported_content_type"
+        | "not_a_pdf"
+        | "not_a_docx"
+        // A valid .docx that tripped one of docx-text.ts's size caps
+        // (review follow-up on b16765a, 2026-12-15) -- kept distinct from
+        // "not_a_docx" because it isn't one: collapsing the two told a
+        // debugging human "this isn't a resume" about a real CV that was
+        // simply too large, which is the opposite of what's wrong. See
+        // DocxExtractionFailure's own doc comment (docx-text.ts).
+        | "docx_too_large";
+    };
 
 export interface ResumeAnalysisInput {
   fileBytes: Buffer;
@@ -270,20 +285,43 @@ const USER_INSTRUCTION =
 export function createClaudeResumeAnalyzer(client: AnthropicMessagesClient): ResumeAnalyzer {
   return {
     async analyze({ fileBytes, contentType }) {
-      // Only PDFs are sent: they are the one resume format Claude reads
-      // natively as a `document` block. The splash page also accepts
-      // .doc/.docx, and upload does no content-type validation at all
-      // (unchanged, and out of this ticket's scope) -- anything else is
-      // skipped without spending an API call, i.e. treated like any other
-      // "no suggestions" case.
-      if (normalizeContentType(contentType) !== "application/pdf") {
+      // Two formats are understood: PDF, sent natively as Claude's
+      // `document` block (unchanged from before ticket b16765a -- see
+      // buildPdfDocumentBlock below), and .docx, whose TEXT is extracted
+      // locally and sent as a plain `text` block instead (ticket b16765a;
+      // see src/resumes/docx-text.ts's header comment for why extraction
+      // was chosen over server-side PDF conversion). The splash page also
+      // accepts legacy .doc, and upload does no content-type validation at
+      // all (unchanged, and out of this ticket's scope) -- anything else
+      // is skipped without spending an API call, i.e. treated like any
+      // other "no suggestions" case.
+      const normalized = normalizeContentType(contentType);
+      let resumeContentBlock: Anthropic.Beta.Messages.BetaContentBlockParam;
+      if (normalized === "application/pdf") {
+        // The declared type is whatever the browser said; the magic bytes
+        // are what the API will actually check. Catching a mislabelled
+        // file here costs nothing and avoids a guaranteed 400.
+        if (!looksLikePdf(fileBytes)) {
+          return { status: "skipped", reason: "not_a_pdf" };
+        }
+        resumeContentBlock = buildPdfDocumentBlock(fileBytes);
+      } else if (normalized === DOCX_CONTENT_TYPE) {
+        // extractDocxTextWithReason itself checks the zip magic bytes and
+        // the presence of word/document.xml -- same "declared type vs.
+        // actual bytes" mismatch the PDF branch guards against, just
+        // folded into one call since extraction and validation can't be
+        // split apart here the way looksLikePdf/buildPdfDocumentBlock are
+        // two steps. Uses the WithReason variant (not plain
+        // extractDocxText) so a size-cap trip reports "docx_too_large"
+        // rather than the misleading "not_a_docx" -- see
+        // DocxExtractionFailure's own doc comment in docx-text.ts.
+        const { text, failure } = extractDocxTextWithReason(fileBytes);
+        if (text === null) {
+          return { status: "skipped", reason: failure ?? "not_a_docx" };
+        }
+        resumeContentBlock = { type: "text", text };
+      } else {
         return { status: "skipped", reason: "unsupported_content_type" };
-      }
-      // The declared type is whatever the browser said; the magic bytes are
-      // what the API will actually check. Catching a mislabelled file here
-      // costs nothing and avoids a guaranteed 400.
-      if (!looksLikePdf(fileBytes)) {
-        return { status: "skipped", reason: "not_a_pdf" };
       }
 
       const response = await client.beta.messages.create({
@@ -325,7 +363,7 @@ export function createClaudeResumeAnalyzer(client: AnthropicMessagesClient): Res
         messages: [
           {
             role: "user",
-            content: [buildPdfDocumentBlock(fileBytes), { type: "text", text: USER_INSTRUCTION }],
+            content: [resumeContentBlock, { type: "text", text: USER_INSTRUCTION }],
           },
         ],
       });
@@ -337,6 +375,42 @@ export function createClaudeResumeAnalyzer(client: AnthropicMessagesClient): Res
 
 function normalizeContentType(contentType: string): string {
   return contentType.split(";")[0].trim().toLowerCase();
+}
+
+/**
+ * Whether `contentType` is one this module's analyze() will actually
+ * attempt (PDF or .docx) -- the DECLARED type only, same as the check
+ * analyze() itself does first; it says nothing about whether the bytes
+ * genuinely match (looksLikePdf/extractDocxText still decide that once an
+ * attempt is made). Exported (ticket b16765a) so a resume's upload
+ * response can tell the caller UP FRONT, synchronously and without
+ * spending an API call, whether this resume will ever get suggested
+ * titles -- see src/resumes/routes.ts's toResumeSummaryResponse, which is
+ * this function's only caller today.
+ *
+ * NOT A PREDICTOR OF MATCH SCORING (review fix on b16765a, 2026-12-15):
+ * src/matching/scoring.ts's createClaudeScoreJob does not call this
+ * function at all -- it dispatches on the resume's actual BYTES
+ * (looksLikePdf/looksLikeDocxZip), independent of the declared content
+ * type this function reads. A resume this function reports as
+ * unsupported can still be scored if its bytes are a readable PDF or
+ * .docx regardless of label (e.g. a .docm, which is a zip containing
+ * word/document.xml); the two pipelines are deliberately not unified --
+ * see ResumeSummaryResponse.formatSupported's own doc comment
+ * (packages/shared/src/index.ts) for why.
+ *
+ * WHY THIS MATTERS (the ticket's "make the skip visible" requirement):
+ * before this ticket, a resume of an unsupported format got no titles,
+ * and the only way to learn that was to wait for chips that would never
+ * arrive. This function lets ResumeSummaryResponse.formatSupported say so
+ * immediately, straight from the upload response, with no new database
+ * column and no race against the async analysis scheduler
+ * (createResumeAnalysisScheduler) -- support is a property of the content
+ * type alone, decidable before any analysis even runs.
+ */
+export function isSupportedResumeContentType(contentType: string): boolean {
+  const normalized = normalizeContentType(contentType);
+  return normalized === "application/pdf" || normalized === DOCX_CONTENT_TYPE;
 }
 
 /**

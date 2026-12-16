@@ -116,6 +116,10 @@ function makeResume(overrides: Partial<ResumeSummaryResponse> = {}): ResumeSumma
     fileSize: 12_345,
     selectedForScoring: false,
     createdAt: "2026-12-01T00:00:00.000Z",
+    // Ticket b16765a: default fixtures to a PDF, which is always
+    // formatSupported -- a test that cares about the unsupported case
+    // overrides both contentType and this field together.
+    formatSupported: true,
     ...overrides,
   };
 }
