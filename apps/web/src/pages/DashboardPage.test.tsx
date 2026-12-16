@@ -536,7 +536,8 @@ describe("DashboardPage", () => {
   describe("per-row error boundary (ticket 60ddc47)", () => {
     it("still renders sibling rows and the search box when one row's render throws", async () => {
       // Mirrors the real-world contract-drift crash this ticket exists for
-      // (see tickets 9f4da16/6d1d223): a missing/undefined `resumeScores`
+      // (see ticket 9f4da16, fixed by commit 6d1d223): a missing/undefined
+      // `resumeScores`
       // on ONE application makes ResumeScoreBars's `resumeScores.length`
       // throw during render. Cast through `unknown` because this is
       // deliberately an INVALID ApplicationResponse -- the whole point is
@@ -588,8 +589,17 @@ describe("DashboardPage", () => {
       expect(screen.getByTestId("settings-link")).toBeInTheDocument();
 
       // The real error is logged with enough detail to debug, not
-      // swallowed silently.
-      expect(errorSpy).toHaveBeenCalled();
+      // swallowed silently. Pinned to ErrorBoundary's OWN
+      // `componentDidCatch` call specifically (not just "console.error was
+      // called at all," which React's own dev-mode render-error logging
+      // would satisfy regardless of whether this boundary logs anything --
+      // see ErrorBoundary.test.tsx for the empirical proof that a looser
+      // assertion here does not actually pin this).
+      expect(errorSpy).toHaveBeenCalledWith(
+        "ErrorBoundary caught a render error:",
+        expect.any(Error),
+        expect.anything(),
+      );
 
       errorSpy.mockRestore();
     });

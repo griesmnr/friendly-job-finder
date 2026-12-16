@@ -9,9 +9,9 @@ import { Component, type ErrorInfo, type ReactNode } from "react";
  * no staged rollout will hit) can throw during render deep inside one
  * dashboard row. With NO boundary anywhere, React unmounts the entire root
  * on an uncaught render error -- the whole dashboard, search box and all,
- * becomes an empty `<div />`. See ticket 9f4da16/6d1d223 for a real
- * instance of exactly this throw (`resumeScores.length` in
- * ResumeScoreBars.tsx) reaching all the way up and taking out a test's
+ * becomes an empty `<div />`. See ticket 9f4da16 (fixed by commit
+ * 6d1d223) for a real instance of exactly this throw (`resumeScores.length`
+ * in ResumeScoreBars.tsx) reaching all the way up and taking out a test's
  * entire render.
  *
  * This is deliberately a small, local, hand-written class component, not a
@@ -27,24 +27,36 @@ import { Component, type ErrorInfo, type ReactNode } from "react";
  * `children`'s own root node. See DashboardPage.tsx's call site for how
  * this keeps the per-row list geometry byte-identical.
  *
+ * What this DOES catch, beyond the obvious case of a component's own
+ * function body throwing synchronously while React builds the tree:
+ * errors thrown from that same subtree's `useEffect` and
+ * `useLayoutEffect` bodies also reach this boundary. React treats a throw
+ * during the commit phase the same as a render-phase throw and routes it
+ * to the nearest boundary above the component that threw
+ * (`captureCommitPhaseError`) -- this is not an edge case this
+ * implementation happens to handle, it is documented React behavior.
+ * Verified empirically against this exact component on React 18.3.1: a
+ * child whose `useEffect` throws, and a child whose `useLayoutEffect`
+ * throws, both trip this boundary's fallback and its `componentDidCatch`,
+ * exactly like a render-phase throw does.
+ *
  * What this does NOT catch (React's own documented limits on error
  * boundaries, not a gap specific to this implementation):
- *  - Errors in event handlers (e.g. a row's own onClick) -- those are
- *    ordinary JS exceptions in a callback, not a render-phase throw, and
- *    are entirely unrelated to this mechanism.
- *  - Errors in asynchronous code (`setTimeout`, promise rejections, a
- *    `fetch` callback) -- same reason; by the time that code runs, the
- *    render that would have been "wrapped" has already committed.
- *  - Errors in effects that run AFTER commit (`useEffect`/`useLayoutEffect`
- *    bodies) -- these run after React has already committed the tree this
- *    boundary covers, outside the render phase this class component's
- *    lifecycle methods observe.
+ *  - Errors in event handlers (e.g. a row's own onClick) -- confirmed
+ *    empirically alongside the effect cases above: an onClick that throws
+ *    does not trip this boundary, does not log via `componentDidCatch`,
+ *    and leaves the clicked element exactly as it was. These are ordinary
+ *    JS exceptions in a callback invoked by the browser, not by React
+ *    while it is building or committing a tree -- wrap anything that can
+ *    throw in an event handler in its own try/catch.
+ *  - Errors in asynchronous code (`setTimeout` callbacks, promise
+ *    rejections, a `fetch` callback) -- same reason: that code runs on its
+ *    own turn of the event loop, outside any render or commit React is
+ *    actively performing, so there is no render for React to decline to
+ *    commit and no commit for it to roll back.
  *  - Errors thrown during server-side rendering, and errors thrown in the
  *    boundary's own `render` (here, trivial by construction -- it only
  *    ever returns `fallback` or `children`).
- * Only a genuine render-phase throw -- a component's own function body (or
- * something it calls synchronously during render) throwing while building
- * the tree -- is caught.
  *
  * No automatic recovery: once a given mounted instance catches an error,
  * it keeps rendering `fallback` for the rest of its lifetime, even if a

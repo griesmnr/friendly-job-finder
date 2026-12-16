@@ -1713,9 +1713,10 @@ export default function DashboardPage() {
                   Ticket 60ddc47: one ErrorBoundary PER ROW, not one around
                   this whole list. A throw inside a single application's
                   render (contract drift between the deployed web bundle
-                  and the API -- see ticket 9f4da16/6d1d223 for a real
-                  instance) must cost that one row, not every other row and
-                  not the search box above. A boundary wrapping the whole
+                  and the API -- see ticket 9f4da16, fixed by commit
+                  6d1d223, for a real instance) must cost that one row, not
+                  every other row and not the search box above. A boundary
+                  wrapping the whole
                   `<motion.div data-testid="application-list">` (or higher)
                   would "fix" the crash by replacing the entire list with
                   one fallback -- that's the exact anti-pattern the ticket
@@ -1731,12 +1732,14 @@ export default function DashboardPage() {
                   which is the one that has reproducibly been true.
 
                   ErrorBoundary renders `children` with NO wrapper element
-                  on the happy path (see its own doc comment) -- so this
+                  on the happy path (see its own doc comment, and
+                  ErrorBoundary.test.tsx's "no extra DOM element" case,
+                  which asserts this directly by diffing rendered
+                  `innerHTML` against the unwrapped children) -- so this
                   introduces zero new DOM nodes into `application-list`'s
-                  flex layout when nothing throws. Confirmed with a
-                  Chromium harness: `application-list`'s own rect, each
-                  surviving row's rect, and the list's `scrollHeight` are
-                  byte-identical before/after at 375px and 1280px.
+                  flex layout when nothing throws, and therefore changes
+                  nothing about this list's flex geometry on the happy
+                  path.
                 */}
                 {visibleApplications.map((application) => (
                   <ErrorBoundary
