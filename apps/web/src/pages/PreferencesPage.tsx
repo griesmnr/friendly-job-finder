@@ -21,14 +21,27 @@ type LoadState = "loading" | "redirecting" | "error" | "ready";
 /**
  * How long to wait before each re-fetch of title suggestions while the
  * server says analysis is still pending (see the suggestions effect in
- * PreferencesPage). Backs off from 1s; about 42s in total, then gives up
- * and leaves the chips blank. One Claude call over a resume normally
+ * PreferencesPage). Tightened by ticket 4c74773: Nicole's own dogfooding
+ * session measured the underlying Claude call at 8,163ms and 13,259ms,
+ * both landing in what was the coarsest part of the old backoff
+ * ([1000,2000,3000,5000,5000,8000,8000,10000], cumulative 1/3/6/11/16/
+ * 24/32/42s) -- her 13.3s analysis was not picked up by the 11s poll and
+ * sat finished-but-unshown until the 16s poll, ~3s of dead time. The
+ * endpoint itself is 6ms median / 139ms max, so polling costs nothing;
+ * only the user-visible delay matters. Now: a quick first check, then a
+ * steady ~2s cadence (cumulative 1/3/5/7/9/11/13/15/17/19/21/23/25/27/
+ * 29/31/33/35/37/39/41s) -- same ~42s-ish ceiling as before, then gives
+ * up and leaves the chips blank. One Claude call over a resume normally
  * finishes well inside this, and the title field is the last thing on
  * the form, so the user is usually still filling in the rest anyway.
+ * Also gates PreferencesPage's "Save search preferences" button (see
+ * `suggestionsLoading` below) -- the same ~2s cadence bounds how long
+ * that button can stay disabled, not just how long the chips look empty.
  * Exported for tests.
  */
 export const SUGGESTION_RETRY_DELAYS_MS: readonly number[] = [
-  1000, 2000, 3000, 5000, 5000, 8000, 8000, 10000,
+  1000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000,
+  2000, 2000, 2000, 2000, 2000,
 ];
 type SaveState = "idle" | "saving" | "error";
 
@@ -480,6 +493,27 @@ export default function PreferencesPage() {
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
+    // Wall-clock backstop, independent of loadSuggestions' retry loop
+    // below. SUGGESTION_RETRY_DELAYS_MS bounds the GAPS BETWEEN ANSWERS --
+    // it says nothing about how long any ONE `getSuggestedTitles()` call
+    // may take to answer, and that call has no AbortController or
+    // deadline of its own. A request that never settles (a resumed
+    // sleeping laptop, a dead-but-open keep-alive socket, a captive
+    // portal, a hung body read) would otherwise leave `suggestedTitles`
+    // `null` forever, which since this ticket means Save stays disabled
+    // forever -- exactly the "button must never be permanently stuck"
+    // failure mode this whole gate is conditioned on not having. This
+    // timer fires once, in wall time, at the same total the retry
+    // schedule would take if every answer came back instantly, and only
+    // ever WIDENS what's already there (`current ?? []`): it can never
+    // clobber titles that did arrive, and if a real answer lands after
+    // this fires, prefillDecidedRef is already set, so it's a no-op --
+    // identical to today's window-exhausted semantics.
+    const gateBackstop = setTimeout(
+      () => setSuggestedTitles((current) => current ?? []),
+      SUGGESTION_RETRY_DELAYS_MS.reduce((total, ms) => total + ms, 0),
+    );
+
     const prefillStillPossible = () =>
       !titlesTouchedRef.current && titleIncludeRef.current.length === 0;
 
@@ -521,6 +555,7 @@ export default function PreferencesPage() {
     return () => {
       cancelled = true;
       if (timer !== undefined) clearTimeout(timer);
+      clearTimeout(gateBackstop);
     };
   }, [loadState, configured]);
 
@@ -555,7 +590,16 @@ export default function PreferencesPage() {
     setTitleInclude(values);
   }
 
-  // Only worth showing while a pre-fill could still happen.
+  // Only worth showing while a pre-fill could still happen. Ticket
+  // 4c74773 also uses this exact condition to gate the Save button
+  // (below): `suggestedTitles` only stays `null` while the suggestions
+  // effect's retry loop above is actually still running -- it is set to
+  // a real value (titles, or `[]` for "nothing to suggest") the instant
+  // that loop stops, for ANY reason: titles arrived, a fetch failed, the
+  // retry schedule ran out, or there was never a loop to begin with
+  // (`configured` true, or a non-empty titleInclude already loaded). So
+  // this can never stay `true` once the loop itself is done, which is
+  // what keeps the Save button from ever being permanently stuck.
   const suggestionsLoading =
     suggestedTitles === null && titleInclude.length === 0 && !titlesTouched;
 
@@ -1334,21 +1378,60 @@ export default function PreferencesPage() {
             </CardContent>
           </Card>
 
-          <div className="flex items-center gap-3">
-            <Button
-              data-testid="save-preferences-button"
-              onClick={handleSave}
-              // Review fix 2 on ticket 575d166: also disabled while the
-              // minimum-salary field has a visible error -- see
-              // handleSave's own guard above for why this can't be the
-              // only gate.
-              disabled={saveState === "saving" || minAnnualSalaryError !== null}
-            >
-              {saveState === "saving" ? "Saving..." : "Save search preferences"}
-            </Button>
-            <output data-testid="save-preferences-status" aria-live="polite" className="text-sm">
-              {saveState === "error" && "Something went wrong. Mind trying again?"}
-            </output>
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center gap-3">
+              <Button
+                data-testid="save-preferences-button"
+                onClick={handleSave}
+                // Review fix 2 on ticket 575d166: also disabled while the
+                // minimum-salary field has a visible error -- see
+                // handleSave's own guard above for why this can't be the
+                // only gate. `suggestionsLoading` is ticket 4c74773: while
+                // a resume analysis is in flight and its title suggestions
+                // haven't rendered yet, saving redirects straight to the
+                // dashboard (ticket 95b350a) and the user would never see
+                // them. `suggestionsLoading` ALREADY resolves to false the
+                // moment any of the "never permanently stuck" conditions
+                // the ticket requires are met -- suggestions arriving
+                // (titleInclude becomes non-empty, via the pre-fill
+                // effect), the fetch failing (the suggestions effect
+                // treats a failure as `setSuggestedTitles([])`, same as a
+                // real empty answer), the retry window exhausting (same
+                // `setSuggestedTitles([])` path once the schedule runs
+                // out), or no analysis ever being in flight (`configured`
+                // true, or titleInclude already non-empty on load) -- so
+                // gating on it directly, rather than inventing a second
+                // flag, can't drift out of sync with those cases.
+                disabled={
+                  saveState === "saving" || minAnnualSalaryError !== null || suggestionsLoading
+                }
+                aria-describedby={
+                  suggestionsLoading ? "save-preferences-pending-reason" : undefined
+                }
+              >
+                {saveState === "saving" ? "Saving..." : "Save search preferences"}
+              </Button>
+              <output data-testid="save-preferences-status" aria-live="polite" className="text-sm">
+                {saveState === "error" && "Something went wrong. Mind trying again?"}
+              </output>
+            </div>
+            {suggestionsLoading && (
+              // The visible reason ticket 4c74773 requires -- a silently
+              // greyed-out button is what made the slow analysis read as
+              // broken rather than as a short, explained wait. `id` is
+              // only ever rendered while this is true, matching the
+              // aria-describedby target above, so the reference is never
+              // dangling (same pattern as minAnnualSalaryError's
+              // "min-annual-salary-error" above).
+              <p
+                id="save-preferences-pending-reason"
+                data-testid="save-preferences-pending-reason"
+                className="text-sm text-muted-foreground"
+              >
+                Finding title suggestions from your resume, usually about 10 seconds — Save turns on
+                once they're ready (or if nothing comes back).
+              </p>
+            )}
           </div>
         </div>
       </div>
