@@ -572,12 +572,17 @@ export function registerPreferencesRoutes(
    *    for a title she keeps), just permanently in the way. A user
    *    holding 16 kept titles had all 16 slots occupied by titles she
    *    already had, so a newly analyzed resume's genuinely new 17th title
-   *    was never reachable. That silence became user-visible the moment
-   *    ticket b5ab1b8's client started merging this answer straight into
-   *    her chip field and highlighting whatever was new: with the cap
-   *    already consumed by kept titles, "new" was always empty, and
-   *    nothing ever highlighted -- indistinguishable from "this resume
-   *    had nothing new to offer".
+   *    was never reachable. THIS IS A PRE-EMPTIVE FIX: the silence is not
+   *    user-visible today. b5ab1b8's client, which merges this answer into
+   *    her chip field and highlights whatever is new, only runs for a user
+   *    who is not yet `configured` -- and such a user has no saved
+   *    title_include at all, so kept titles cannot have consumed her cap in
+   *    that flow. It becomes user-visible when df070c1's child 2 lifts
+   *    f1e686b's gate and starts serving suggestions to a CONFIGURED user,
+   *    who does have saved titles: then "new" would always be empty and
+   *    nothing would ever highlight -- indistinguishable from "this resume
+   *    had nothing new to offer". Fixed now so that ticket inherits a
+   *    working endpoint rather than a silent one.
    *
    *    "ALREADY HAS" MEANS HER SAVED title_include, NOT an unsaved
    *    client-side draft. The server has no visibility into chips she has

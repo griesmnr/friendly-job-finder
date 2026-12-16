@@ -2357,11 +2357,13 @@ describe("kept titles do not consume the suggestion cap (ticket edda5df)", () =>
 
     // THE BUG this ticket closes: this used to answer [] no matter what
     // a later resume suggested, because the 16 kept titles were still in
-    // the union and still consumed the whole cap. b5ab1b8's client (out
-    // of this ticket's scope, already merged) drops this answer straight
-    // into her chip field and highlights whatever is new -- an empty
-    // answer here means that highlight can never fire, indistinguishable
-    // from "this resume had nothing new to offer".
+    // the union and still consumed the whole cap. Note the fix is
+    // PRE-EMPTIVE -- b5ab1b8's client (already merged) only merges-and-
+    // highlights for a not-yet-`configured` user, who has no saved titles,
+    // so this could not bite today. It bites once df070c1's child 2 serves
+    // suggestions to a configured user, for whom an empty answer makes the
+    // highlight unable to fire at all -- indistinguishable from "this
+    // resume had nothing new to offer".
     expect(await offeredTitles(app, token)).toEqual(["Brand New Role"]);
   });
 
