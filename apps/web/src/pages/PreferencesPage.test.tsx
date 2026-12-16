@@ -499,7 +499,7 @@ describe("PreferencesPage", () => {
   // /preferences replaces the whole row, so every save from this page must
   // carry minAnnualSalaryUsd, not just a save that edited this field.
   describe("minimum salary input", () => {
-    it("shows helper text making clear this only filters postings that state a salary", async () => {
+    it("shows helper text that is true for a straddling range, a no-salary posting, and a non-USD posting (ticket 919b07d)", async () => {
       stubApi();
 
       render(<PreferencesPage />);
@@ -508,9 +508,32 @@ describe("PreferencesPage", () => {
       });
 
       expect(screen.getByTestId("min-annual-salary-input")).toBeInTheDocument();
+      // The exact string this ticket exists to fix -- the old copy
+      // ("Only excludes postings that explicitly state a lower salary.
+      // Postings with no stated salary are still shown.") was false for a
+      // posting like $90,000-$130,000 at a $120,000 threshold: it DOES
+      // explicitly state a lower salary (its $90,000 floor) and is still
+      // shown, because passesMinSalary (apps/api/src/search/filter.ts:327)
+      // compares the threshold against salaryRange.MAX, not MIN
+      // (filter.ts:321-325). This assertion is the only way this test file
+      // can "pin" that claim -- PreferencesPage never calls passesMinSalary
+      // itself, it only renders this copy, so the correctness of the three
+      // classes below is verified by reading filter.ts directly (its own
+      // doc comment at lines 303-325), not re-derived here:
+      //   - no stated salary at all -> passesMinSalary returns true early
+      //     (`if (!salaryRange) return true;`, filter.ts ~313)
+      //   - explicitly non-USD, or an unrecognized/unannualizable interval
+      //     -> also returns true early (isExplicitlyNonUsd / multiplier
+      //     === null guards, filter.ts ~318-322)
+      //   - a straddling range (max clears the threshold, min does not)
+      //     -> annualMax >= minAnnualSalaryUsd, so it returns true too
+      // In all three, the posting is shown, which is exactly what "clearly
+      // below this amount" / "everything else is still shown" claims and
+      // what the old "explicitly state a lower salary" wording denied for
+      // the third case.
       expect(
         screen.getByText(
-          "Only excludes postings that explicitly state a lower salary. Postings with no stated salary are still shown.",
+          "Only excludes postings whose stated USD salary is clearly below this amount; everything else is still shown.",
         ),
       ).toBeInTheDocument();
     });
@@ -3654,7 +3677,32 @@ describe("PreferencesPage", () => {
       );
     });
 
-    it("associates the minimum-salary error with its input via aria-describedby once the error appears", async () => {
+    it("announces the salary caveat with the field even with no error (ticket 919b07d)", async () => {
+      stubApi();
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      // Problem 2 from 919b07d: this attribute used to be set ONLY once
+      // there was a validation error, so a screen-reader user never heard
+      // the caveat at all -- the sighted reading (label + caveat) and the
+      // accessible reading (label alone) diverged, and the accessible one
+      // was the one that overclaimed. There is no error here, yet the
+      // field must still be described.
+      const input = screen.getByTestId("min-annual-salary-input");
+      const description = screen.getByText(
+        "Only excludes postings whose stated USD salary is clearly below this amount; everything else is still shown.",
+      );
+      expect(description).toHaveAttribute("id");
+      expect(input).toHaveAttribute("aria-describedby", description.id);
+      // toHaveAccessibleDescription resolves aria-describedby the same way
+      // a user agent does -- same pattern as the save-button pending-
+      // reason assertion above, applied to this field.
+      expect(input).toHaveAccessibleDescription(/clearly below this amount/i);
+    });
+
+    it("appends the minimum-salary error to aria-describedby once it appears, rather than replacing the caveat", async () => {
       stubApi();
       render(<PreferencesPage />);
       await waitFor(() => {
@@ -3662,7 +3710,9 @@ describe("PreferencesPage", () => {
       });
 
       const input = screen.getByTestId("min-annual-salary-input");
-      expect(input).not.toHaveAttribute("aria-describedby");
+      const description = screen.getByText(
+        "Only excludes postings whose stated USD salary is clearly below this amount; everything else is still shown.",
+      );
 
       // "120.000" is review fix 1's rejected-decimal-point case (see
       // parseSalaryInput's own doc comment) -- any of this field's four
@@ -3671,10 +3721,19 @@ describe("PreferencesPage", () => {
 
       const error = screen.getByTestId("min-annual-salary-error");
       expect(error).toHaveAttribute("id");
-      expect(input).toHaveAttribute("aria-describedby", error.id);
+      // Both ids, description first -- the error is APPENDED, never swaps
+      // the caveat out. A screen reader must announce both: the caveat it
+      // already had, and now also the error.
+      expect(input).toHaveAttribute("aria-describedby", `${description.id} ${error.id}`);
+      // toHaveAccessibleDescription concatenates every element the
+      // describedby list points at, in order -- so this is the direct
+      // proof that BOTH the caveat and the error are announced together,
+      // not that the error replaced the caveat.
+      expect(input).toHaveAccessibleDescription(/clearly below this amount/i);
+      expect(input).toHaveAccessibleDescription(/whole dollar amount/i);
     });
 
-    it("removes aria-describedby from the minimum-salary input once the error is corrected", async () => {
+    it("keeps announcing the caveat (minus the error) once the error is corrected", async () => {
       stubApi();
       render(<PreferencesPage />);
       await waitFor(() => {
@@ -3682,20 +3741,28 @@ describe("PreferencesPage", () => {
       });
 
       const input = screen.getByTestId("min-annual-salary-input");
+      const description = screen.getByText(
+        "Only excludes postings whose stated USD salary is clearly below this amount; everything else is still shown.",
+      );
 
       // Raise the error first (same case as the test above), then correct
       // it. The regression this guards against: if a refactor made the
       // error condition sticky, aria-describedby would keep pointing at a
       // removed element id and announce nothing -- the exact silent
-      // failure this ticket exists to prevent.
+      // failure this ticket exists to prevent. Unlike before this ticket,
+      // correcting the error must NOT remove aria-describedby entirely --
+      // the caveat is still there and must still be announced.
       fireEvent.change(input, { target: { value: "120.000" } });
       expect(screen.getByTestId("min-annual-salary-error")).toBeInTheDocument();
-      expect(input).toHaveAttribute("aria-describedby");
+      expect(input).toHaveAttribute(
+        "aria-describedby",
+        `${description.id} min-annual-salary-error`,
+      );
 
       fireEvent.change(input, { target: { value: "120000" } });
 
       expect(screen.queryByTestId("min-annual-salary-error")).not.toBeInTheDocument();
-      expect(input).not.toHaveAttribute("aria-describedby");
+      expect(input).toHaveAttribute("aria-describedby", description.id);
     });
 
     it("the Cities and Job titles chip inputs are reachable by their card headings", async () => {
