@@ -270,6 +270,38 @@ describe("SplashPage", () => {
     expect(input.value).toBe("");
   });
 
+  /**
+   * Review fix (ticket 371974b, F6): on main, `setFileName` ran BEFORE the
+   * size check, so an oversized pick from idle -- no previous upload --
+   * still named the rejected file in the dropzone label. This ticket moved
+   * `setFileName` below the check (for residual 1's sake: a previous
+   * SUCCESS must not be clobbered), which also changed this idle case as
+   * an unstated side effect. Decided to keep the new behavior (see
+   * handleFile's own comment on the size check for why) and pin it here
+   * rather than leave it untested either way.
+   */
+  it("leaves the dropzone label on its placeholder text for an oversized pick from idle, rather than naming the rejected file there too", async () => {
+    await renderSplash();
+    vi.mocked(fetch).mockClear();
+
+    const oversizedFile = new File([new Uint8Array(11 * 1024 * 1024)], "huge-resume.pdf", {
+      type: "application/pdf",
+    });
+    const input = screen.getByTestId("resume-upload-input") as HTMLInputElement;
+
+    fireEvent.change(input, { target: { files: [oversizedFile] } });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/over 10mb/i);
+    });
+    expect(screen.getByTestId("resume-upload-dropzone").textContent).toMatch(
+      /click to choose a file/i,
+    );
+    expect(screen.getByTestId("resume-upload-dropzone").textContent).not.toMatch(
+      /huge-resume\.pdf/,
+    );
+  });
+
   it("uploads a file dropped onto the drop zone via the same flow as click-to-browse", async () => {
     await renderSplash();
     vi.mocked(fetch).mockClear();
@@ -832,12 +864,29 @@ describe("SplashPage", () => {
    * regardless of which file was actually on screen. Found by the opus
    * re-review of 5069124, pre-existing and identical on main.
    *
-   * Each test here drives multiple concurrent uploads by holding their
-   * fetch responses open and resolving them in a chosen order, the same
-   * technique the overlapping-rename tests above use for
-   * /onboarding/resume/name.
+   * ticket 371974b went further: that generation guard is correct for
+   * RENDERING, but it cannot reach a side effect that lives outside React
+   * state entirely. CORRECTED (review): an earlier draft of this comment
+   * claimed the server decides which upload "sticks" by whichever
+   * request IT finishes last -- apps/api/src/resumes/routes.ts says
+   * otherwise: POST /onboarding/resume creates a fresh anonymous row and
+   * a fresh correlation token on every upload, with nothing shared for
+   * two requests to race over server-side. The real race is in the
+   * BROWSER -- whichever response's Set-Cookie the browser happens to
+   * apply last to its cookie jar is the upload that ends up linked, once
+   * sign-in completes. handleFile now also aborts the previous request and
+   * waits for it to fully settle before sending the next one (see
+   * handleFile's and `uploadQueueRef`'s own comments in SplashPage.tsx),
+   * which is what most of the tests below actually exercise -- they
+   * assert REQUEST SEQUENCING (when fetch was called, and with which
+   * file's bytes), not just the eventual render, because a test that only
+   * checks the final DOM state can't tell a correctly serialized sequence
+   * of requests from two requests that happened to race and still land in
+   * the right order by luck. That's exactly how the old three-pick test
+   * here passed even with the generation guard deleted outright -- see
+   * the replacement below.
    */
-  describe("overlapping resume uploads (ticket dbfdf5a)", () => {
+  describe("overlapping resume uploads (ticket dbfdf5a, serialized by 371974b)", () => {
     type PendingUpload = {
       file: string;
       resolve: (response: Response) => void;
@@ -852,6 +901,18 @@ describe("SplashPage", () => {
      * resolve whichever one it wants, in whatever order it wants. Any
      * other request (the mount-time session check, or a name-save PATCH)
      * gets the same benign 200 the rest of this file uses by default.
+     *
+     * Deliberately does NOT react to the `AbortSignal` handleFile passes
+     * in -- a held-open entry stays open even after its own controller is
+     * aborted, exactly the residual risk ticket 371974b names and accepts
+     * ("abort() rejects locally... [but does not guarantee] the server
+     * stops"): this is what lets a test simulate a request that was
+     * nominally aborted but still goes on to settle with a real response,
+     * which is precisely the scenario the generation guard (kept
+     * alongside the new serialization, not replaced by it) has to keep
+     * handling. Tests that want the realistic, spec-compliant shape
+     * instead -- an aborted fetch's promise actually rejecting -- do that
+     * explicitly via `rejectUpload` with an `AbortError`, below.
      */
     function stubOverlappingUploads() {
       const pending: PendingUpload[] = [];
@@ -890,13 +951,10 @@ describe("SplashPage", () => {
 
     /**
      * Rejects the held-open upload for `fileName` and flushes it through
-     * React -- the network-level failure path (a dropped connection, not
-     * a non-2xx response), which is what `uploadResume`'s bare `await
-     * fetch(...)` actually propagates as (see lib/api.ts) and what
-     * handleFile's `catch` block exists to handle. A multi-megabyte
-     * upload abandoned mid-flight because the visitor picked a different
-     * file is, if anything, MORE likely to end this way than with a
-     * clean 500.
+     * React. Used both for a genuine network-level failure (a dropped
+     * connection, not a non-2xx response) and, with an `AbortError`, to
+     * simulate the realistic outcome of this component's own abort()
+     * call -- see `isAbortError` in SplashPage.tsx.
      */
     async function rejectUpload(pending: PendingUpload[], fileName: string, error: unknown) {
       const index = pending.findIndex((entry) => entry.file === fileName);
@@ -914,127 +972,241 @@ describe("SplashPage", () => {
       fireEvent.change(input, { target: { files: [file] } });
     }
 
-    it("the reviewer's exact scenario -- B's 200 lands, then A's stale 500 lands -- reports SUCCESS, shows b.pdf, keeps canSignIn true, and keeps the name field mounted", async () => {
+    function uploadCallCount() {
+      return vi
+        .mocked(fetch)
+        .mock.calls.filter(
+          ([url, init]) =>
+            url === "/api/onboarding/resume" &&
+            (init as RequestInit | undefined)?.method === "POST",
+        ).length;
+    }
+
+    it("aborts A's request and does not issue B's until A's has fully settled -- request sequencing, not just the eventual render (ticket 371974b)", async () => {
       const pending = stubOverlappingUploads();
       await renderSplash();
       const input = screen.getByTestId("resume-upload-input") as HTMLInputElement;
 
       pickFile(input, "a.pdf");
       await waitFor(() => expect(pending).toHaveLength(1));
+      expect(pending[0].file).toBe("a.pdf");
+      expect(uploadCallCount()).toBe(1);
+
+      // Capture the actual AbortSignal handleFile passed into A's fetch
+      // call (via uploadResume -> api.ts), so the next assertion pins BOTH
+      // the `abort()` call below AND the `signal` forwarding in api.ts --
+      // delete either one and `signalA` either never flips or doesn't
+      // exist to check.
+      const [, initA] = vi
+        .mocked(fetch)
+        .mock.calls.find(
+          ([url, init]) =>
+            url === "/api/onboarding/resume" &&
+            (init as RequestInit | undefined)?.method === "POST",
+        ) as [string, RequestInit];
+      const signalA = initA.signal as AbortSignal;
+      expect(signalA.aborted).toBe(false);
+
+      // B is picked while A is still open. This must abort A's signal
+      // SYNCHRONOUSLY -- handleFile's abort() call runs before its first
+      // `await`, so no flush is needed to observe it -- but must NOT, by
+      // itself, let a second request go out: fix (a)'s second half is
+      // exactly this, wait for A's own promise to settle before B's
+      // request is sent at all.
       pickFile(input, "b.pdf");
-      await waitFor(() => expect(pending).toHaveLength(2));
 
-      // B's 200 lands first.
-      await resolveUpload(pending, "b.pdf", 200);
-      expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it — b\.pdf/i);
+      expect(signalA.aborted).toBe(true);
 
-      // THEN A's stale 500 lands.
-      await resolveUpload(pending, "a.pdf", 500);
+      // Drain two full MACROTASK turns -- not just a bare microtask --
+      // while A is deliberately left unsettled (this stub never reacts to
+      // the abort signal, so A's fetch promise stays open until this test
+      // explicitly rejects it below). The only thing standing between B's
+      // pick and firing its own request is `await previousTurn` in
+      // handleFile/uploadQueueRef genuinely waiting on A's promise to
+      // settle; weakening that to `await Promise.resolve()` lets B's
+      // request slip out within a single microtask, which two macrotask
+      // turns gives ample room to surface.
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
 
-      // All four, per the ticket: still SUCCESS, still b.pdf, canSignIn
-      // still true, name field still mounted -- A's late failure must not
-      // have touched any of it.
-      expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it — b\.pdf/i);
-      expect(screen.getByTestId("resume-upload-dropzone").textContent).toMatch(/b\.pdf/);
-      const cta = screen.getByTestId("google-sign-in-cta");
-      expect(cta.tagName).toBe("A");
-      expect(cta).toHaveAttribute("href", "/api/auth/google");
-      expect(screen.getByTestId("resume-name-input")).toBeInTheDocument();
-    });
-
-    it("the reviewer's exact scenario through the NETWORK-FAILURE path -- B's 200 lands, then A's stale request REJECTS -- still reports SUCCESS, shows b.pdf, keeps canSignIn true, and keeps the name field mounted", async () => {
-      // uploadResume's `await fetch(...)` (lib/api.ts) has no try/catch of
-      // its own, so a dropped connection propagates as a REJECTED promise,
-      // not a resolved non-ok Response -- that's what handleFile's `catch`
-      // block exists for. The test above only ever resolves with a status
-      // code, so it can't exercise -- or protect -- that branch's own
-      // generation check.
-      const pending = stubOverlappingUploads();
-      await renderSplash();
-      const input = screen.getByTestId("resume-upload-input") as HTMLInputElement;
-
-      pickFile(input, "a.pdf");
-      await waitFor(() => expect(pending).toHaveLength(1));
-      pickFile(input, "b.pdf");
-      await waitFor(() => expect(pending).toHaveLength(2));
-
-      // B's 200 lands first.
-      await resolveUpload(pending, "b.pdf", 200);
-      expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it — b\.pdf/i);
-
-      // THEN A's stale request REJECTS (network-level failure, not a 500).
-      await rejectUpload(pending, "a.pdf", new TypeError("Failed to fetch"));
-
-      // Same four assertions as the 500 version above -- A's late network
-      // failure must not have touched any of it either.
-      expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it — b\.pdf/i);
-      expect(screen.getByTestId("resume-upload-dropzone").textContent).toMatch(/b\.pdf/);
-      const cta = screen.getByTestId("google-sign-in-cta");
-      expect(cta.tagName).toBe("A");
-      expect(cta).toHaveAttribute("href", "/api/auth/google");
-      expect(screen.getByTestId("resume-name-input")).toBeInTheDocument();
-    });
-
-    it("the mirror -- B's error lands first, then A's LATE success must not flip the page back to claiming success for a row the cookie no longer points at", async () => {
-      // A is the file still uploading when B is picked; B is what's on
-      // screen and what the (real) fjf_resume_token cookie would point at
-      // if B's own request is the one that actually created a row. A's
-      // success arrives later purely due to network timing, even though
-      // B -- the LAST-STARTED upload -- is the one the visitor is looking
-      // at and the one whose own outcome must win.
-      const pending = stubOverlappingUploads();
-      await renderSplash();
-      const input = screen.getByTestId("resume-upload-input") as HTMLInputElement;
-
-      pickFile(input, "a.pdf");
-      await waitFor(() => expect(pending).toHaveLength(1));
-      pickFile(input, "b.pdf");
-      await waitFor(() => expect(pending).toHaveLength(2));
-
-      // B -- the file on screen -- fails first.
-      await resolveUpload(pending, "b.pdf", 500);
-      expect(screen.getByTestId("resume-upload-status").textContent).toMatch(
+      expect(pending).toHaveLength(1);
+      expect(pending[0].file).toBe("a.pdf");
+      expect(uploadCallCount()).toBe(1);
+      expect(screen.getByTestId("resume-upload-status").textContent).not.toMatch(
         /something went wrong/i,
       );
+
+      // A's request now settles exactly the way a real aborted fetch
+      // does -- rejecting locally with AbortError.
+      await rejectUpload(
+        pending,
+        "a.pdf",
+        new DOMException("The operation was aborted.", "AbortError"),
+      );
+
+      // That abort must not surface as an error either -- it is
+      // expected, caused by this component itself, not a failure.
+      expect(screen.getByTestId("resume-upload-status").textContent).not.toMatch(
+        /something went wrong/i,
+      );
+
+      // ONLY NOW should B's request have gone out.
+      await waitFor(() => expect(pending).toHaveLength(1));
+      expect(pending[0].file).toBe("b.pdf");
+      expect(uploadCallCount()).toBe(2);
+
+      await resolveUpload(pending, "b.pdf", 200);
+
+      // B ends up both displayed and (per the request that just actually
+      // landed) linked.
+      expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it — b\.pdf/i);
+      const cta = screen.getByTestId("google-sign-in-cta");
+      expect(cta.tagName).toBe("A");
+      expect(cta).toHaveAttribute("href", "/api/auth/google");
+      expect(screen.getByTestId("resume-name-input")).toBeInTheDocument();
+      expect(uploadCallCount()).toBe(2);
+    });
+
+    it("carries B's own file bytes on the one request that actually succeeds, never A's (ticket 371974b)", async () => {
+      const pending = stubOverlappingUploads();
+      await renderSplash();
+      const input = screen.getByTestId("resume-upload-input") as HTMLInputElement;
+
+      const fileA = new File(["A bytes"], "a.pdf", { type: "application/pdf" });
+      const fileB = new File(["B bytes"], "b.pdf", { type: "application/pdf" });
+
+      fireEvent.change(input, { target: { files: [fileA] } });
+      await waitFor(() => expect(pending).toHaveLength(1));
+
+      fireEvent.change(input, { target: { files: [fileB] } });
+      await rejectUpload(
+        pending,
+        "a.pdf",
+        new DOMException("The operation was aborted.", "AbortError"),
+      );
+      await waitFor(() => expect(pending).toHaveLength(1));
+
+      const uploadCalls = vi
+        .mocked(fetch)
+        .mock.calls.filter(([url]) => url === "/api/onboarding/resume");
+      expect(uploadCalls).toHaveLength(2);
+      const [, requestInit] = uploadCalls[1] as [string, RequestInit];
+      expect((requestInit.body as FormData).get("resume")).toBe(fileB);
+
+      await resolveUpload(pending, "b.pdf", 200);
+      expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it — b\.pdf/i);
+    });
+
+    it("drops a stale SUCCESS that arrives for an aborted pick after a newer one has already superseded it -- the residual risk fix (a) accepts, since abort() rejects locally but does not guarantee the server (or an already in-flight response) actually stops (ticket 371974b)", async () => {
+      const pending = stubOverlappingUploads();
+      await renderSplash();
+      const input = screen.getByTestId("resume-upload-input") as HTMLInputElement;
+
+      pickFile(input, "a.pdf");
+      await waitFor(() => expect(pending).toHaveLength(1));
+
+      // B supersedes A. This stub (unlike a real fetch) does not react
+      // to the abort signal at all, so A's held-open promise is
+      // completely unaffected by it -- exactly modelling a request whose
+      // abort did not actually stop it from eventually completing.
+      pickFile(input, "b.pdf");
+
+      // A's request resolves as a genuine SUCCESS, arriving well after B
+      // was already picked.
+      await resolveUpload(pending, "a.pdf", 200);
+
+      // Must NOT show success for a resume nobody confirmed is "b.pdf"
+      // -- A's response describes a pick that is no longer the one on
+      // screen, and B's own request has not even been sent yet (it is
+      // still queued, per fix (a)'s serialization). If this fails, the
+      // generation guard that's supposed to drop A's stale result is
+      // gone.
+      expect(screen.getByTestId("resume-upload-status").textContent).not.toMatch(/got it/i);
       expect(screen.getByTestId("google-sign-in-cta")).toBeDisabled();
 
-      // A's success lands LATE. Applying it would make the page claim
-      // success for b.pdf (the file still shown) while putting the
-      // visitor behind a row (A's) that nothing on screen refers to --
-      // the exact "quieter and worse" case the ticket describes. It must
-      // be dropped: A is not the last-started upload.
-      await resolveUpload(pending, "a.pdf", 200);
+      // B's own request must be the only thing now on the wire.
+      await waitFor(() => expect(pending).toHaveLength(1));
+      expect(pending[0].file).toBe("b.pdf");
 
-      expect(screen.getByTestId("resume-upload-status").textContent).toMatch(
-        /something went wrong/i,
-      );
-      expect(screen.getByTestId("resume-upload-dropzone").textContent).toMatch(/b\.pdf/);
-      const cta = screen.getByTestId("google-sign-in-cta");
-      expect(cta.tagName).toBe("BUTTON");
-      expect(cta).toBeDisabled();
-      expect(screen.queryByTestId("resume-name-input")).not.toBeInTheDocument();
+      await resolveUpload(pending, "b.pdf", 200);
+      expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it — b\.pdf/i);
     });
 
-    it("three overlapping picks resolving out of order end on the last-started file, same as the name-save flow already does for saves", async () => {
+    it("drops a stale network FAILURE the same way, via the catch branch's own generation check (ticket 371974b)", async () => {
       const pending = stubOverlappingUploads();
       await renderSplash();
       const input = screen.getByTestId("resume-upload-input") as HTMLInputElement;
 
       pickFile(input, "a.pdf");
       await waitFor(() => expect(pending).toHaveLength(1));
-      pickFile(input, "b.pdf");
-      await waitFor(() => expect(pending).toHaveLength(2));
-      pickFile(input, "c.pdf");
-      await waitFor(() => expect(pending).toHaveLength(3));
 
-      // Resolve out of order: the middle pick fails, then the first
-      // pick succeeds, then -- last -- the last-started pick succeeds.
-      await resolveUpload(pending, "b.pdf", 404);
-      await resolveUpload(pending, "a.pdf", 200);
+      pickFile(input, "b.pdf");
+
+      // A rejects with a genuine network error (not an abort) arriving
+      // late, after B has already superseded it.
+      await rejectUpload(pending, "a.pdf", new TypeError("Failed to fetch"));
+
+      expect(screen.getByTestId("resume-upload-status").textContent).not.toMatch(
+        /something went wrong/i,
+      );
+
+      await waitFor(() => expect(pending).toHaveLength(1));
+      expect(pending[0].file).toBe("b.pdf");
+
+      await resolveUpload(pending, "b.pdf", 200);
+      expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it — b\.pdf/i);
+    });
+
+    /**
+     * Residual 2 (ticket 371974b): the three-pick test this replaces
+     * (`three overlapping picks resolving out of order end on the
+     * last-started file`, from ticket dbfdf5a) asserted three picks and
+     * resolved them in an order that still happened to match pick order
+     * for the WINNING response -- it passed even with the generation
+     * guard deleted outright, because the mock settled the last-picked
+     * file last regardless. This version forces a genuinely out-of-order
+     * settlement (A -- the FIRST pick -- settles LAST, after both B and
+     * C have already been picked) against a gap a naive "just abort the
+     * one immediately-previous pick" fix misses entirely: C's single
+     * abort() call lands on A (still the active request when C is
+     * picked -- B never got the chance to become active, since it was
+     * still queued behind A), so B has nothing aborting it. B must
+     * recognise, once its own turn in the queue arrives, that a newer
+     * pick (C) has already superseded it, and step aside without ever
+     * sending its own request -- otherwise B's request has nothing left
+     * that will ever abort it, and C's request never gets a turn either.
+     */
+    it("three rapid picks settling out of order (the FIRST pick's response lands LAST, after both others have been picked) end on the last-started file, with the middle pick's own request never even sent", async () => {
+      const pending = stubOverlappingUploads();
+      await renderSplash();
+      const input = screen.getByTestId("resume-upload-input") as HTMLInputElement;
+
+      pickFile(input, "a.pdf");
+      await waitFor(() => expect(pending).toHaveLength(1));
+
+      // B is picked while A is still open -- queued, not yet active.
+      pickFile(input, "b.pdf");
+      // C is picked immediately after, while B is STILL queued behind A
+      // -- this is the exact gap described above.
+      pickFile(input, "c.pdf");
+
+      // A settles last, chronologically, among the three picks' own
+      // start times.
+      await resolveUpload(pending, "a.pdf", 404);
+
+      // Only C's request must ever reach the wire -- B's must never be
+      // sent at all.
+      await waitFor(() => {
+        expect(pending).toHaveLength(1);
+        expect(pending[0].file).toBe("c.pdf");
+      });
+      expect(uploadCallCount()).toBe(2);
+
       await resolveUpload(pending, "c.pdf", 200);
 
       expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it — c\.pdf/i);
-      expect(screen.getByTestId("resume-upload-dropzone").textContent).toMatch(/c\.pdf/);
       const cta = screen.getByTestId("google-sign-in-cta");
       expect(cta.tagName).toBe("A");
       expect(cta).toHaveAttribute("href", "/api/auth/google");
@@ -1089,25 +1261,97 @@ describe("SplashPage", () => {
     });
 
     /**
-     * The bump-before-the-size-check-vs-after ordering (preserved
-     * unchanged from 5069124, where review ruled it correct) means an
-     * oversized pick never invalidates a rename genuinely still in
-     * flight for the CURRENT (unchanged) resume -- nothing was uploaded,
-     * so there is no new generation to bump to. This can't be observed
-     * by re-reading the name field's saved state afterward: picking an
-     * oversized file flips uploadState to "too-large", which (correctly,
-     * unrelated to this ticket) unmounts the name field until a valid
-     * file is chosen again, so there is no further DOM state to assert
-     * against. What this test CAN and does assert: the oversized pick
-     * itself still behaves exactly as it does with no rename in flight
-     * (rejected client-side, no second network call), and the earlier
-     * rename's response, once it lands, resolves cleanly with no
-     * unhandled rejection or thrown error -- i.e. handleNameBlur's own
-     * generation check still runs against an UNCHANGED ref and does not
-     * blow up reading it. The placement itself (bump strictly after the
-     * size check's early return) is otherwise unchanged from the
-     * reviewed-correct 5069124 code and is visible directly in the diff.
+     * Residual 1 (ticket 371974b): an oversized pick must leave a
+     * previous SUCCESSFUL upload fully intact -- uploadState, fileName,
+     * canSignIn, and the name field all stay exactly as they were -- and
+     * show the size error ALONGSIDE it, not instead of it. This replaces
+     * the old assertion (from ticket dbfdf5a, before 371974b's review
+     * raised this as a residual) that the name field unmounted; it must
+     * now stay mounted, because the successful resume it belongs to is
+     * never cleared. Decided this way, not the other way, on Nicole's
+     * standing position that more information is better and density is
+     * not a concern.
      */
+    it("an oversized pick leaves a previous successful upload fully intact and shows the size error alongside it, rather than clearing the success (ticket 371974b, residual 1)", async () => {
+      const pending = stubOverlappingUploads();
+      await renderSplash();
+      const input = screen.getByTestId("resume-upload-input") as HTMLInputElement;
+
+      pickFile(input, "resume.pdf");
+      await waitFor(() => expect(pending).toHaveLength(1));
+      await resolveUpload(pending, "resume.pdf", 200);
+      expect(screen.getByTestId("resume-upload-status").textContent).toMatch(
+        /got it — resume\.pdf/i,
+      );
+
+      vi.mocked(fetch).mockClear();
+      const oversized = new File([new Uint8Array(11 * 1024 * 1024)], "huge-resume.pdf", {
+        type: "application/pdf",
+      });
+      fireEvent.change(input, { target: { files: [oversized] } });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/over 10mb/i);
+      });
+      // The success message is still there too -- both shown together.
+      expect(screen.getByTestId("resume-upload-status").textContent).toMatch(
+        /got it — resume\.pdf/i,
+      );
+      expect(fetch).not.toHaveBeenCalled();
+
+      // The previous success is untouched: still the real link, still
+      // enabled, still showing the name field for the resume that
+      // actually succeeded.
+      const cta = screen.getByTestId("google-sign-in-cta");
+      expect(cta.tagName).toBe("A");
+      expect(cta).toHaveAttribute("href", "/api/auth/google");
+      expect(screen.getByTestId("resume-name-input")).toBeInTheDocument();
+      expect(screen.getByTestId("resume-upload-dropzone").textContent).toMatch(/resume\.pdf/);
+    });
+
+    /**
+     * Review fix (ticket 371974b): the oversized-message separator used to
+     * check only `uploadState === "success" || "uploading"`, so the ERROR
+     * branch got none. Concrete repro this pins: upload a resume, have the
+     * server reject it with a 500, then pick an oversized file -- the
+     * status paragraph (which is `aria-live="polite"`, so a screen reader
+     * hits this too) used to read
+     * "Something went wrong. Mind trying again?huge-resume.pdf is over
+     * 10MB..." with no space or punctuation between the two sentences.
+     * Residual 1's own test above only ever exercises the success +
+     * oversized combination; this is the error + oversized one.
+     */
+    it("separates the error message from the oversized-file message instead of mashing them together (ticket 371974b review fix)", async () => {
+      const pending = stubOverlappingUploads();
+      await renderSplash();
+      const input = screen.getByTestId("resume-upload-input") as HTMLInputElement;
+
+      pickFile(input, "resume.pdf");
+      await waitFor(() => expect(pending).toHaveLength(1));
+      await resolveUpload(pending, "resume.pdf", 500);
+      expect(screen.getByTestId("resume-upload-status").textContent).toMatch(
+        /something went wrong/i,
+      );
+
+      vi.mocked(fetch).mockClear();
+      const oversized = new File([new Uint8Array(11 * 1024 * 1024)], "huge-resume.pdf", {
+        type: "application/pdf",
+      });
+      fireEvent.change(input, { target: { files: [oversized] } });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/over 10mb/i);
+      });
+      const statusText = screen.getByTestId("resume-upload-status").textContent ?? "";
+      // Both messages are present...
+      expect(statusText).toMatch(/something went wrong\. mind trying again\?/i);
+      expect(statusText).toMatch(/huge-resume\.pdf is over 10mb/i);
+      // ...and NOT mashed together with no separator between them.
+      expect(statusText).not.toMatch(/again\?huge-resume\.pdf/i);
+      expect(statusText).toMatch(/again\?\s+huge-resume\.pdf/i);
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
     it("an oversized file picked mid-rename does not trigger a second upload call or throw when the in-flight rename later resolves", async () => {
       let resolveNameSave: (value: Response) => void = () => {};
       const namePromise = new Promise<Response>((resolve) => {
@@ -1149,13 +1393,14 @@ describe("SplashPage", () => {
         expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/over 10mb/i);
       });
       expect(fetch).not.toHaveBeenCalled();
-      expect(screen.queryByTestId("resume-name-input")).not.toBeInTheDocument();
+      // Ticket 371974b, residual 1: the previous success (and its name
+      // field) must stay mounted now -- the oversized pick shows
+      // alongside it, not instead of it.
+      expect(screen.queryByTestId("resume-name-input")).toBeInTheDocument();
 
-      // The rename's response, still held open from before the oversized
-      // pick, must resolve without throwing -- whether its own generation
-      // check decides to apply or drop it. A throw here would fail this
-      // test on its own; there is nothing further to assert against once
-      // the oversized pick has unmounted the name field.
+      // The rename's response, still held open from before the
+      // oversized pick, must resolve without throwing -- whether its own
+      // generation check decides to apply or drop it.
       await act(async () => {
         resolveNameSave(jsonResponse({ name: "New name" }));
         await namePromise;
