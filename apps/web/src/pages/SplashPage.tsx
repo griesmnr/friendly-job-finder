@@ -91,20 +91,29 @@ function readSignInError(): string | null {
 /**
  * True for the specific rejection `fetch` produces when the request it was
  * given an `AbortSignal` for gets `.abort()`ed (ticket 371974b) -- NOT for
- * every rejection. handleFile below deliberately aborts a resume upload's
- * own request the moment a newer pick supersedes it (see that function's
- * comment), and that abort must read as "this request was superseded," not
- * as "the upload failed" -- those are different things with different UI
- * (silently drop vs. show the error state). A real network failure (a
- * dropped connection, a DNS error) rejects with a different `name` and must
- * still fall through to the error state, so this checks the name
- * specifically rather than treating every catch as a cancellation.
+ * every rejection. A real network failure (a dropped connection, a DNS
+ * error) rejects with a different `name` and must still fall through to
+ * the error state, so this checks the name specifically rather than
+ * treating every catch as a cancellation.
  *
  * Checked structurally (name on an object), not via `instanceof
  * DOMException`: that constructor's relationship to `Error` isn't
  * consistent across every environment this code runs in (a real browser's
  * `fetch` vs. Node's `undici` in tests), but every spec-compliant abort
  * rejection -- in both -- carries `name === "AbortError"`.
+ *
+ * RECAPTIONED (review): this used to claim the branch below that reads
+ * this function's result is what stops a superseded pick's abort from
+ * flashing "error" -- overstated. handleFile only ever calls `.abort()`
+ * AFTER bumping `requestGenerationRef`, so by the time an AbortError
+ * reaches the catch block, `requestGenerationRef.current` has already
+ * moved past `requestId` -- the generation check immediately below this
+ * one in handleFile would drop the exact same response identically, abort
+ * or not. This check is defense-in-depth, not the thing actually doing
+ * the work: it returns one step earlier for the abort case specifically,
+ * which matters only if a future edit ever reorders the two checks or
+ * adds a path that aborts before bumping the generation. Kept for that
+ * reason, not because deleting it currently breaks anything observable.
  */
 function isAbortError(error: unknown): boolean {
   return (
@@ -273,13 +282,24 @@ export default function SplashPage() {
 
   // ticket 371974b. The generation counter above is correct for RENDERING
   // -- it stops a stale response from painting over a newer one -- but it
-  // cannot stop a side effect that lives outside React state: the parse
-  // endpoint associates the uploaded resume with the visitor's session
-  // cookie, and that association happens on the SERVER, as a side effect
-  // of whichever request the server finishes last, regardless of what
-  // this component decides to render. Picking resume A then quickly
-  // picking resume B could show B on screen while the server's last write
-  // links A to the account -- a wrong-data bug, not a flicker.
+  // cannot stop a side effect that lives outside React state.
+  //
+  // CORRECTED (review): an earlier draft of this comment, and of the test
+  // file's own header, claimed the server resolves which upload "sticks"
+  // by whichever request IT finishes last -- that is not how
+  // apps/api/src/resumes/routes.ts actually works, and the reviewer
+  // caught it by reading that file rather than trusting this comment.
+  // POST /onboarding/resume creates a FRESH anonymous row and a FRESH,
+  // random correlation token on EVERY upload, unconditionally -- there is
+  // no shared row for two requests to race over, and nothing server-side
+  // is ever overwritten by a later request. What actually decides which
+  // upload gets linked, once sign-in completes, is which response's
+  // Set-Cookie the BROWSER happens to apply last to its own cookie jar --
+  // a client-side race, not a server-side one. Picking resume A then
+  // quickly picking resume B could show B on screen while A's response
+  // (and its Set-Cookie) simply arrives at the browser after B's does,
+  // leaving the cookie -- and so the eventual account link -- pointing at
+  // A's row, not B's: a wrong-data bug, not a flicker.
   //
   // The fix is to never let two upload requests be in flight at once:
   // every pick aborts whatever request is currently on the wire
@@ -299,14 +319,35 @@ export default function SplashPage() {
   // queued is skipped entirely and never fires a request for anyone to
   // abort.
   //
+  // This closes the wrong-link race above completely, not just narrows
+  // it: B's own fetch is never even SENT until A's fetch promise has
+  // settled (resolved OR rejected), so by the time B's request reaches
+  // the wire, A's request can no longer deliver a response -- there is no
+  // Set-Cookie from A left for the browser to apply after B's. B's cookie
+  // is always the one that lands last.
+  //
   // `AbortController.abort()` itself only guarantees the LOCAL fetch
   // promise rejects -- it does not wait for, or guarantee, that the
-  // server stops processing the request it already received. Awaiting
-  // the queue is what actually keeps two requests from being open on the
-  // wire at once; it is not a guarantee about server-side processing time
-  // for a request already fully sent before it was aborted. The ticket
-  // this implements accepted that residual risk explicitly rather than
-  // changing the server to make the association idempotent.
+  // server stops processing the request it already received, so A's
+  // upload can still run to completion server-side (apps/api has no
+  // cancellation of its own) and insert A's anonymous row even though no
+  // browser cookie jar will ever point at it again. That -- an ORPHAN
+  // PENDING ROW under a correlation token nothing references any more --
+  // is the full extent of the residual risk this ticket accepts, and it
+  // is a strictly smaller gap than the wrong-link race above: it costs a
+  // dead row, never a wrong account link. apps/api/src/resumes/
+  // routes.ts's own comment on createAnonymousResumeUpload already
+  // accepts this identical shape of gap for "uploaded, then never signed
+  // in" -- this is not a new category of risk, just a new way to reach
+  // the same one.
+  //
+  // (The `fjf_resume_token` cookie itself is written by the browser when
+  // a response's headers arrive -- outside React's control, and outside
+  // this component entirely. Before this ticket's serialization existed,
+  // two genuinely successful uploads resolving out of arrival order could
+  // leave that cookie pointing at a row this page never displayed; the
+  // FIFO queue above closes that race by construction, per the paragraph
+  // right above this one.)
   //
   // No unbounded hang: the fetch spec guarantees `abort()` rejects the
   // aborted request's promise promptly and LOCALLY -- it does not wait on
@@ -417,6 +458,22 @@ export default function SplashPage() {
     // successful upload stays fully intact and on screen -- see
     // `oversizedFileName`'s own comment above for why (decided: more
     // information is better than silently losing a success to a mis-click).
+    //
+    // STATED EXPLICITLY (review): this also means `fileName` -- and so the
+    // dropzone's own label -- no longer updates for an oversized pick made
+    // from IDLE, with no previous upload to protect. On main (before this
+    // ticket), `setFileName` ran before this check, so the dropzone label
+    // named the rejected file even though nothing was accepted. This
+    // ticket's `setFileName` call moved below the check (next statement),
+    // changing that: the dropzone label now stays on its placeholder text
+    // for an oversized pick from idle, same as for one that lands on top
+    // of a previous success. Kept this way, deliberately, rather than
+    // special-cased back to the old behavior for idle only: the dropzone
+    // label's job is to say what's currently ACCEPTED, and the oversized
+    // message right below it already names the rejected file -- so
+    // conflating the two in the same label buys nothing and risks reading
+    // as "this file was accepted" at a glance. See the sibling test for
+    // this exact case.
     if (file.size > MAX_RESUME_SIZE_BYTES) {
       setOversizedFileName(file.name);
       return;
@@ -772,7 +829,21 @@ export default function SplashPage() {
                 */}
                 {oversizedFileName !== null && (
                   <>
-                    {(uploadState === "success" || uploadState === "uploading") && " "}
+                    {/*
+                      Review fix (ticket 371974b): this used to check only
+                      `success`/`uploading`, so the `error` branch above --
+                      "Something went wrong. Mind trying again?" -- got NO
+                      separator before this text, and `aria-live="polite"`
+                      means a screen reader read the mashed-together result
+                      too (and so did a sighted user, visually). Checking
+                      `!== "idle"` instead of enumerating the other three
+                      states covers all of them the same way and stays
+                      correct if a future state is added here that also
+                      renders text above: every non-"idle" branch above
+                      renders something, so a separator is owed whenever
+                      one of them did, not just two of the three.
+                    */}
+                    {uploadState !== "idle" && " "}
                     {`${oversizedFileName} is over 10MB — try a smaller file, or a plain-text export of it.`}
                   </>
                 )}

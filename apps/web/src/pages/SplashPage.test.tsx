@@ -270,6 +270,38 @@ describe("SplashPage", () => {
     expect(input.value).toBe("");
   });
 
+  /**
+   * Review fix (ticket 371974b, F6): on main, `setFileName` ran BEFORE the
+   * size check, so an oversized pick from idle -- no previous upload --
+   * still named the rejected file in the dropzone label. This ticket moved
+   * `setFileName` below the check (for residual 1's sake: a previous
+   * SUCCESS must not be clobbered), which also changed this idle case as
+   * an unstated side effect. Decided to keep the new behavior (see
+   * handleFile's own comment on the size check for why) and pin it here
+   * rather than leave it untested either way.
+   */
+  it("leaves the dropzone label on its placeholder text for an oversized pick from idle, rather than naming the rejected file there too", async () => {
+    await renderSplash();
+    vi.mocked(fetch).mockClear();
+
+    const oversizedFile = new File([new Uint8Array(11 * 1024 * 1024)], "huge-resume.pdf", {
+      type: "application/pdf",
+    });
+    const input = screen.getByTestId("resume-upload-input") as HTMLInputElement;
+
+    fireEvent.change(input, { target: { files: [oversizedFile] } });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/over 10mb/i);
+    });
+    expect(screen.getByTestId("resume-upload-dropzone").textContent).toMatch(
+      /click to choose a file/i,
+    );
+    expect(screen.getByTestId("resume-upload-dropzone").textContent).not.toMatch(
+      /huge-resume\.pdf/,
+    );
+  });
+
   it("uploads a file dropped onto the drop zone via the same flow as click-to-browse", async () => {
     await renderSplash();
     vi.mocked(fetch).mockClear();
@@ -833,11 +865,16 @@ describe("SplashPage", () => {
    * re-review of 5069124, pre-existing and identical on main.
    *
    * ticket 371974b went further: that generation guard is correct for
-   * RENDERING, but the parse endpoint's association with the visitor's
-   * session cookie is a SERVER-side side effect the guard cannot reach --
-   * an abandoned request still completes on the server, and whichever one
-   * finishes last there is the one that sticks, regardless of what this
-   * page renders. handleFile now also aborts the previous request and
+   * RENDERING, but it cannot reach a side effect that lives outside React
+   * state entirely. CORRECTED (review): an earlier draft of this comment
+   * claimed the server decides which upload "sticks" by whichever
+   * request IT finishes last -- apps/api/src/resumes/routes.ts says
+   * otherwise: POST /onboarding/resume creates a fresh anonymous row and
+   * a fresh correlation token on every upload, with nothing shared for
+   * two requests to race over server-side. The real race is in the
+   * BROWSER -- whichever response's Set-Cookie the browser happens to
+   * apply last to its cookie jar is the upload that ends up linked, once
+   * sign-in completes. handleFile now also aborts the previous request and
    * waits for it to fully settle before sending the next one (see
    * handleFile's and `uploadQueueRef`'s own comments in SplashPage.tsx),
    * which is what most of the tests below actually exercise -- they
@@ -955,11 +992,44 @@ describe("SplashPage", () => {
       expect(pending[0].file).toBe("a.pdf");
       expect(uploadCallCount()).toBe(1);
 
-      // B is picked while A is still open. This must abort A locally but
-      // must NOT, by itself, let a second request go out -- fix (a)'s
-      // second half is exactly this: wait for A's own promise to settle
-      // before B's request is sent at all.
+      // Capture the actual AbortSignal handleFile passed into A's fetch
+      // call (via uploadResume -> api.ts), so the next assertion pins BOTH
+      // the `abort()` call below AND the `signal` forwarding in api.ts --
+      // delete either one and `signalA` either never flips or doesn't
+      // exist to check.
+      const [, initA] = vi
+        .mocked(fetch)
+        .mock.calls.find(
+          ([url, init]) =>
+            url === "/api/onboarding/resume" &&
+            (init as RequestInit | undefined)?.method === "POST",
+        ) as [string, RequestInit];
+      const signalA = initA.signal as AbortSignal;
+      expect(signalA.aborted).toBe(false);
+
+      // B is picked while A is still open. This must abort A's signal
+      // SYNCHRONOUSLY -- handleFile's abort() call runs before its first
+      // `await`, so no flush is needed to observe it -- but must NOT, by
+      // itself, let a second request go out: fix (a)'s second half is
+      // exactly this, wait for A's own promise to settle before B's
+      // request is sent at all.
       pickFile(input, "b.pdf");
+
+      expect(signalA.aborted).toBe(true);
+
+      // Drain two full MACROTASK turns -- not just a bare microtask --
+      // while A is deliberately left unsettled (this stub never reacts to
+      // the abort signal, so A's fetch promise stays open until this test
+      // explicitly rejects it below). The only thing standing between B's
+      // pick and firing its own request is `await previousTurn` in
+      // handleFile/uploadQueueRef genuinely waiting on A's promise to
+      // settle; weakening that to `await Promise.resolve()` lets B's
+      // request slip out within a single microtask, which two macrotask
+      // turns gives ample room to surface.
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
 
       expect(pending).toHaveLength(1);
       expect(pending[0].file).toBe("a.pdf");
@@ -1237,6 +1307,49 @@ describe("SplashPage", () => {
       expect(cta).toHaveAttribute("href", "/api/auth/google");
       expect(screen.getByTestId("resume-name-input")).toBeInTheDocument();
       expect(screen.getByTestId("resume-upload-dropzone").textContent).toMatch(/resume\.pdf/);
+    });
+
+    /**
+     * Review fix (ticket 371974b): the oversized-message separator used to
+     * check only `uploadState === "success" || "uploading"`, so the ERROR
+     * branch got none. Concrete repro this pins: upload a resume, have the
+     * server reject it with a 500, then pick an oversized file -- the
+     * status paragraph (which is `aria-live="polite"`, so a screen reader
+     * hits this too) used to read
+     * "Something went wrong. Mind trying again?huge-resume.pdf is over
+     * 10MB..." with no space or punctuation between the two sentences.
+     * Residual 1's own test above only ever exercises the success +
+     * oversized combination; this is the error + oversized one.
+     */
+    it("separates the error message from the oversized-file message instead of mashing them together (ticket 371974b review fix)", async () => {
+      const pending = stubOverlappingUploads();
+      await renderSplash();
+      const input = screen.getByTestId("resume-upload-input") as HTMLInputElement;
+
+      pickFile(input, "resume.pdf");
+      await waitFor(() => expect(pending).toHaveLength(1));
+      await resolveUpload(pending, "resume.pdf", 500);
+      expect(screen.getByTestId("resume-upload-status").textContent).toMatch(
+        /something went wrong/i,
+      );
+
+      vi.mocked(fetch).mockClear();
+      const oversized = new File([new Uint8Array(11 * 1024 * 1024)], "huge-resume.pdf", {
+        type: "application/pdf",
+      });
+      fireEvent.change(input, { target: { files: [oversized] } });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/over 10mb/i);
+      });
+      const statusText = screen.getByTestId("resume-upload-status").textContent ?? "";
+      // Both messages are present...
+      expect(statusText).toMatch(/something went wrong\. mind trying again\?/i);
+      expect(statusText).toMatch(/huge-resume\.pdf is over 10mb/i);
+      // ...and NOT mashed together with no separator between them.
+      expect(statusText).not.toMatch(/again\?huge-resume\.pdf/i);
+      expect(statusText).toMatch(/again\?\s+huge-resume\.pdf/i);
+      expect(fetch).not.toHaveBeenCalled();
     });
 
     it("an oversized file picked mid-rename does not trigger a second upload call or throw when the in-flight rename later resolves", async () => {
