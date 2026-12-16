@@ -1,0 +1,92 @@
+# Every visible string in the committed fixtures (audit list).
+# All names, employers, schools, emails and phone numbers are INVENTED.
+# Emails use example.com (RFC 2606 reserved); phones use the 555-01xx
+# range reserved for fiction. No real resume and nothing from the
+# jobsearch database was read, copied or derived from.
+
+## 1-plain-single-column.docx
+  [body] Dana Whitfield-Acheson
+  [body] Fernhollow, OR  |  dana.whitfield-acheson@example.com  |  (555) 0147
+  [body] Summary
+  [body] Operations analyst with nine years in regional freight scheduling, reporting into the planning lead at Vantrell Freight and partnering with depot supervisors across four states.
+  [body] Experience
+  [body] Senior Operations Analyst, Vantrell Freight  —  Fernhollow, OR  —  2021–2026
+  [body] Rebuilt the weekly load-planning model, cutting empty-mile cost by 18% across the Fernhollow depot network.
+  [body] Coordinated a twelve-person dispatch team through a carrier-management system migration with no missed service windows.
+  [body] Authored the depot escalation runbook now used by all four regional planners.
+  [body] Logistics Analyst, Quillmark Analytics  —  Baysend, OR  —  2017–2021
+  [body] Built the reporting pack the planning team still runs every Monday, replacing four hand-maintained spreadsheets.
+  [body] Skills
+  [body] SQL, Python, route optimisation, carrier contract analysis, Tableau, stakeholder reporting
+  [body] Education
+  [body] B.S. Industrial Engineering, Cantrell State University  —  2017
+
+## 2-two-column-cols.docx
+  [body] Priya Ramanathan-Boyle
+  [body] Product Designer  |  priya.ramanathan-boyle@example.com  |  (555) 0162
+  [body] Profile
+  [body] Product designer focused on complex internal tools, most recently the claims console at Birchgate Health Partners, where I owned research through to shipped interaction patterns.
+  [body] Selected work
+  [body] Led the redesign of the claims intake flow, which cut average handling time from eleven minutes to under seven.
+  [body] Ran a fortnightly usability cadence with eight adjusters and turned the findings into a shared component library.
+  [body] Tools
+  [body] Figma, Protopie, Dovetail, HTML/CSS, design tokens, accessibility audits
+  [body] Education
+  [body] B.A. Human-Computer Interaction, Marrowfield College  —  2016
+
+## 3-table-layout.docx
+  [tbl] Contact
+  [tbl] marcus.oyelaran@example.com
+  [tbl] (555) 0188
+  [tbl] Thessaly, NM
+  [tbl] Skills
+  [tbl] Kubernetes
+  [tbl] Terraform
+  [tbl] Go, Python
+  [tbl] Incident command
+  [tbl] Marcus Oyelaran
+  [tbl] Site Reliability Engineer
+  [tbl] Experience
+  [tbl] Senior SRE, Cobalt Field Systems  —  2022–2026
+  [tbl] Took the platform from 99.5% to 99.95% availability by rebuilding the deployment pipeline and introducing progressive rollouts.
+  [tbl] Acted as incident commander for twenty-two Sev1 events and wrote the postmortem template the whole platform group now uses.
+  [tbl] SRE, Vantrell Freight  —  2019–2022
+  [tbl] Cut nightly batch failures by two thirds by moving scheduling onto a queue with idempotent retries.
+  [tbl] Education
+  [tbl] B.S. Computer Science, Cantrell State University  —  2019
+
+## 4-text-boxes.docx
+  [txbx] Noor Haddad-Lindqvist
+  [txbx] Technical Program Manager
+  [txbx] noor.haddad-lindqvist@example.com
+  [txbx] (555) 0173  |  Baysend, OR
+  [txbx-fallback] Noor Haddad-Lindqvist
+  [txbx-fallback] Technical Program Manager
+  [txbx-fallback] noor.haddad-lindqvist@example.com
+  [txbx-fallback] (555) 0173  |  Baysend, OR
+  [body] Experience
+  [body] Technical Program Manager, Thessaly Robotics  —  2020–2026
+  [body] Ran the launch program for three hardware generations, holding schedule across six engineering teams and two contract manufacturers.
+  [body] Built the dependency-tracking process the hardware org still uses for every gate review.
+  [txbx] Core strengths
+  [txbx] Cross-team delivery planning, vendor management, risk reporting to executives, and hardware/software launch coordination.
+  [txbx-fallback] Core strengths
+  [txbx-fallback] Cross-team delivery planning, vendor management, risk reporting to executives, and hardware/software launch coordination.
+  [body] Education
+  [body] B.Eng. Mechanical Engineering, Marrowfield College  —  2014
+
+## 5-google-docs-export.docx
+  [body] Theo Brennan-Wu
+  [body] theo.brennan-wu@example.com · (555) 0109 · Fernhollow, OR
+  [body] SUMMARY
+  [body] Data engineer with seven years building batch and streaming pipelines, most recently the customer-events platform at Quillmark Analytics.
+  [body] EXPERIENCE
+  [body] Senior Data Engineer, Quillmark Analytics — 2022–2026
+  [body] Migrated the nightly warehouse load to dbt, cutting the critical path from six hours to ninety minutes.
+  [body] Owned the on-call rota for the ingestion platform and reduced paging volume by half over two quarters.
+  [body] Data Engineer, Birchgate Health Partners — 2019–2022
+  [body] Built the claims-event pipeline that now backs every operational dashboard in the business.
+  [body] SKILLS
+  [body] Python, SQL, dbt, Airflow, Kafka, BigQuery, Terraform
+  [body] EDUCATION
+  [body] B.S. Statistics, Cantrell State University — 2019

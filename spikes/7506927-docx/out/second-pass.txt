@@ -1,0 +1,18 @@
+# Second pass: re-editing a file this engine already produced
+  source ............................ out/1-plain-single-column.trim-affixes.docx
+  edit status ....................... applied
+  runs spanned ...................... 5
+  distinct rPr spanned .............. 1
+  zip integrity ..................... ok 9
+  every XML part well formed ........ ok
+  parts changed vs first pass ....... ["word/document.xml"]
+  paragraph count ................... 15 -> 15
+  independent reader warnings ....... none
+  resulting paragraph ............... "Supply-chain operations analyst, nine years in regional freight scheduling and network design at Vantrell Freight."
+
+  NOTE: the first pass emptied the runs it superseded, leaving <w:t/> in
+  place. Those empty runs accumulate across passes. They are harmless to
+  Word but they are debris, and a tailoring flow that can be re-run needs
+  either a cleanup step or a policy of always re-editing the ORIGINAL file
+  from a stored edit list rather than the previous output. The latter is
+  simpler and is what the engine ticket should specify.

@@ -1,0 +1,19 @@
+
+# fixtures
+
+1-plain-single-column.docx  ->  SAFE-TO-EDIT
+  hazards: none
+
+2-two-column-cols.docx  ->  EDIT-WITH-WARNING
+  hazards: multiColumnSection
+  degraded: multi-column section: longer text reflows across the column break and can add a page
+
+3-table-layout.docx  ->  SAFE-TO-EDIT
+  hazards: tables
+
+4-text-boxes.docx  ->  EDIT-WITH-WARNING
+  hazards: textBoxes, fixedHeightTextBoxes=1, vmlFallbackDuplication
+  degraded: 1 fixed-height text box(es): longer text is clipped with no error
+
+5-google-docs-export.docx  ->  SAFE-TO-EDIT
+  hazards: none

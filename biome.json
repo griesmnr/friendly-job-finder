@@ -10,6 +10,7 @@
       "**/.worktrees/**",
       "**/coverage/**",
       "**/.reference/**",
+      "spikes/**",
       "docker/seccomp-chromium.json"
     ]
   },
