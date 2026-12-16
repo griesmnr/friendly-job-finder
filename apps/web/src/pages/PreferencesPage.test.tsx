@@ -2091,6 +2091,24 @@ describe("PreferencesPage", () => {
       expect(reason).toHaveTextContent(/usually about 10 seconds/i);
     });
 
+    it("ticket 1251388: shows a spinner inside the Save button while gated, bound to the exact same flag as the disabled state", async () => {
+      stubPendingApi([{ suggestedTitles: [], pending: true }]);
+
+      await renderReady();
+
+      expect(screen.getByTestId("save-preferences-button")).toBeDisabled();
+      const spinner = screen.getByTestId("save-preferences-spinner");
+      // jsdom cannot observe the CSS animation actually running, so this
+      // asserts on the element and its classes rather than on motion:
+      // animate-spin is the visible spin itself, and motion-reduce:
+      // animate-none is Tailwind's built-in `prefers-reduced-motion:
+      // reduce` media-query variant that overrides it -- present
+      // statically on the element regardless of the viewer's OS setting,
+      // which is what makes it assertable here at all.
+      expect(spinner.className).toContain("animate-spin");
+      expect(spinner.className).toContain("motion-reduce:animate-none");
+    });
+
     it("makes the disabled button's reason reachable the way a screen reader would resolve it", async () => {
       stubPendingApi([{ suggestedTitles: [], pending: true }]);
 
@@ -2122,6 +2140,9 @@ describe("PreferencesPage", () => {
         expect(screen.getByTestId("save-preferences-button")).not.toBeDisabled();
       });
       expect(screen.queryByTestId("save-preferences-pending-reason")).not.toBeInTheDocument();
+      // ticket 1251388: the spinner must go with the gate on every
+      // release path, titles-arrive included -- not outlive it.
+      expect(screen.queryByTestId("save-preferences-spinner")).not.toBeInTheDocument();
     });
 
     it("enables Save when the analysis fails outright, and a save actually succeeds", async () => {
@@ -2140,6 +2161,9 @@ describe("PreferencesPage", () => {
         expect(screen.getByTestId("save-preferences-button")).not.toBeDisabled();
       });
       expect(screen.queryByTestId("save-preferences-pending-reason")).not.toBeInTheDocument();
+      // ticket 1251388: the analysis failing outright is a release path
+      // too -- the spinner must not survive it.
+      expect(screen.queryByTestId("save-preferences-spinner")).not.toBeInTheDocument();
 
       // Not just that the attribute is gone -- the user who already typed
       // their preferences can actually save them now.
@@ -2172,6 +2196,8 @@ describe("PreferencesPage", () => {
       // the pre-existing assertion of this same shape near line 1847
       // above for the identical "stops at the bound" scenario.
       expect(api.suggestionCalls()).toBe(1 + SUGGESTION_RETRY_DELAYS_MS.length);
+      // ticket 1251388: the retry window exhausting is a release path too.
+      expect(screen.queryByTestId("save-preferences-spinner")).not.toBeInTheDocument();
     });
 
     it("never disables Save at all when no analysis is in flight (behaves exactly as today)", async () => {
@@ -2189,6 +2215,8 @@ describe("PreferencesPage", () => {
 
       expect(screen.getByTestId("save-preferences-button")).not.toBeDisabled();
       expect(screen.queryByTestId("save-preferences-pending-reason")).not.toBeInTheDocument();
+      // ticket 1251388: no analysis in flight means no spinner either.
+      expect(screen.queryByTestId("save-preferences-spinner")).not.toBeInTheDocument();
     });
 
     it("never disables Save for a returning user who deliberately saved an empty title list (configured, titleInclude: [])", async () => {
@@ -2209,6 +2237,9 @@ describe("PreferencesPage", () => {
       expect(screen.getByTestId("save-preferences-button")).not.toBeDisabled();
       expect(screen.queryByTestId("save-preferences-pending-reason")).not.toBeInTheDocument();
       expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
+      // ticket 1251388: a deliberately-cleared, already-configured user
+      // never saw the gate, so never sees the spinner either.
+      expect(screen.queryByTestId("save-preferences-spinner")).not.toBeInTheDocument();
     });
 
     it("re-enables Save via the wall-clock backstop when a suggestions request never settles at all (required fix 1)", async () => {
@@ -2236,6 +2267,9 @@ describe("PreferencesPage", () => {
 
       await renderReady();
       expect(screen.getByTestId("save-preferences-button")).toBeDisabled();
+      // ticket 1251388: spinner on from the start, same as the disabled
+      // state -- same flag, same moment.
+      expect(screen.getByTestId("save-preferences-spinner")).toBeInTheDocument();
 
       await advance(BOUND_MS * 15);
 
@@ -2243,6 +2277,12 @@ describe("PreferencesPage", () => {
         expect(screen.getByTestId("save-preferences-button")).not.toBeDisabled();
       });
       expect(screen.queryByTestId("save-preferences-pending-reason")).not.toBeInTheDocument();
+      // ticket 1251388: the wall-clock backstop is the release path this
+      // ticket calls out explicitly -- a spinner that outlived the
+      // backstop (because it was driven by separate state) is the exact
+      // failure mode to avoid. It must be gone the instant the backstop
+      // releases the gate, not merely "eventually".
+      expect(screen.queryByTestId("save-preferences-spinner")).not.toBeInTheDocument();
     });
 
     it("pins titlesTouched as a Save re-enable path: one keystroke in the title field mid-analysis re-enables Save (required fix 2 -- correct, must not change)", async () => {
@@ -2261,6 +2301,7 @@ describe("PreferencesPage", () => {
       await renderReady();
       expect(screen.getByTestId("save-preferences-button")).toBeDisabled();
       expect(screen.getByTestId("title-suggestions-loading")).toBeInTheDocument();
+      expect(screen.getByTestId("save-preferences-spinner")).toBeInTheDocument();
 
       fireEvent.change(screen.getByTestId("title-chip-input"), {
         target: { value: "Staff Eng" },
@@ -2269,6 +2310,8 @@ describe("PreferencesPage", () => {
       expect(screen.getByTestId("save-preferences-button")).not.toBeDisabled();
       expect(screen.queryByTestId("save-preferences-pending-reason")).not.toBeInTheDocument();
       expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
+      // ticket 1251388: a touch-triggered release is also a release path.
+      expect(screen.queryByTestId("save-preferences-spinner")).not.toBeInTheDocument();
     });
   });
 
@@ -2553,6 +2596,10 @@ describe("PreferencesPage", () => {
       await waitFor(() => {
         expect(api.suggestionCalls()).toBe(2);
       });
+      // ticket 1251388: the re-armed loop's own backstop is a second,
+      // independent instance of the gate -- the spinner must track it
+      // too, not just the mount-time loop's backstop.
+      expect(screen.getByTestId("save-preferences-spinner")).toBeInTheDocument();
 
       // 600,000ms: ~14.6x the 41,000ms backstop, ~14.6x the whole retry
       // schedule, and past every other bound in this component.
@@ -2568,6 +2615,7 @@ describe("PreferencesPage", () => {
       expect(api.suggestionCalls()).toBe(2);
       // And no timer is left behind once the gate has been released.
       expect(vi.getTimerCount()).toBe(0);
+      expect(screen.queryByTestId("save-preferences-spinner")).not.toBeInTheDocument();
     });
 
     it("NEVER leaves Save stuck disabled with chips already in the field either -- the case the old flag could not have stuck on", async () => {
