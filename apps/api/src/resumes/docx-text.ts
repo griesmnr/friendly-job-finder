@@ -141,6 +141,54 @@ export function looksLikeDocxZip(bytes: Buffer): boolean {
 }
 
 /**
+ * Whether `bytes` is STRUCTURALLY a Word package: a readable zip whose
+ * central directory contains a `word/document.xml` entry. Added by ticket
+ * 87295d9, which enforces ".docx only" at both upload doors
+ * (src/resumes/upload-format.ts) and needs a byte-level check a renamed
+ * file cannot talk its way past -- the declared content type is
+ * client-controlled, so an allowlist on it alone is a usability guard, not
+ * a security one.
+ *
+ * STRUCTURE ONLY, DELIBERATELY -- this is not extractDocxTextWithReason
+ * with the text thrown away, and it must not become that. The door's
+ * question is "is this the format we accept?", which is decidable from the
+ * package's shape; "could we read any words out of it?" and "is it too big
+ * to send to Claude?" are ANALYSIS outcomes (`not_a_docx`,
+ * `docx_too_large`), reported after a file is accepted and surfaced to the
+ * user by ticket b112061. Refusing an oversized-but-genuine .docx at the
+ * door would also quietly re-scope MAX_DOCUMENT_XML_INFLATED_BYTES from
+ * "what we will parse" into "what we will store", which nobody decided.
+ *
+ * INFLATES NOTHING. The `filter` callback below always returns false, so
+ * fflate reads every entry's NAME from the zip's central directory and
+ * decompresses none of them -- the same pre-inflation filter seam review
+ * fix 1 added above, used here for its cheapest possible case. Measured on
+ * the probe for this ticket: zero entries inflated for a real .docx, and
+ * `unzipSync` throws "invalid zip data" (caught below) for a PDF, an empty
+ * buffer and a truncated zip alike.
+ */
+export function hasDocxDocumentPart(bytes: Buffer): boolean {
+  if (!looksLikeDocxZip(bytes)) return false;
+
+  let found = false;
+  try {
+    unzipSync(bytes, {
+      filter: (file) => {
+        if (file.name === DOCUMENT_XML_PART) found = true;
+        // Never true: presence is read off the central directory, and
+        // inflating the part to answer "does it exist" would hand an
+        // unauthenticated caller the exact memory/event-loop cost review
+        // fix 1 removed.
+        return false;
+      },
+    });
+  } catch {
+    return false;
+  }
+  return found;
+}
+
+/**
  * Why a .docx failed to produce text -- a FIXED code, safe to log, same
  * posture as ResumeAnalysisError/ResumeAnalysisOutcome's reason codes in
  * src/resumes/analysis.ts. Exported (cheap follow-up on b16765a's review,

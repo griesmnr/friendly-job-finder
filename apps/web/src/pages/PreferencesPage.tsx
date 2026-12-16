@@ -1,5 +1,9 @@
 import type { DataSourceId, ResumeSummaryResponse } from "@friendly-job-finder/shared";
-import { DATA_SOURCE_IDS, MAX_SELECTED_RESUMES_FOR_SCORING } from "@friendly-job-finder/shared";
+import {
+  DATA_SOURCE_IDS,
+  MAX_SELECTED_RESUMES_FOR_SCORING,
+  RESUME_FORMAT_HINT,
+} from "@friendly-job-finder/shared";
 import { type ChangeEvent, type KeyboardEvent, useEffect, useRef, useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
@@ -1981,6 +1985,22 @@ export default function PreferencesPage() {
                   */}
                   <div className="mt-6 border-t border-border pt-4">
                     <p className="mb-2 text-sm font-medium">Add a resume</p>
+                    {/*
+                      THE ONE SHORT LINE SAYING WHY (ticket 87295d9;
+                      Nicole's decision and wording on ccec216), shown at
+                      BOTH upload surfaces -- this one and SplashPage's
+                      dropzone -- from the single shared constant, which
+                      apps/api also composes its refusal message from. It
+                      names the benefit, not the restriction, and stays one
+                      clause: brevity was the condition attached to saying
+                      why at all.
+                    */}
+                    <p
+                      data-testid="add-resume-format-hint"
+                      className="mb-2 text-sm text-muted-foreground"
+                    >
+                      {RESUME_FORMAT_HINT}
+                    </p>
                     <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
                       {/*
                         Both inputs below use aria-label, not a <label>
@@ -2004,7 +2024,13 @@ export default function PreferencesPage() {
                         type="file"
                         aria-label="Resume file"
                         data-testid="add-resume-file-input"
-                        accept=".pdf,.doc,.docx"
+                        // .docx only, and legacy .doc dropped with .pdf
+                        // (ticket 87295d9) -- .doc yielded neither
+                        // suggested titles nor a match score, so offering
+                        // it over-promised. A hint only: apps/api enforces
+                        // the same policy on POST /resumes itself, which is
+                        // what a dragged-in or renamed file meets.
+                        accept=".docx"
                         ref={addResumeFileInputRef}
                         onChange={handleAddResumeFileChange}
                         className="text-sm"

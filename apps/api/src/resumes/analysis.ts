@@ -373,7 +373,17 @@ export function createClaudeResumeAnalyzer(client: AnthropicMessagesClient): Res
   };
 }
 
-function normalizeContentType(contentType: string): string {
+/**
+ * A declared content type reduced to its bare media type: parameters
+ * dropped, trimmed, lower-cased -- so `Application/PDF; charset=binary`
+ * compares equal to `application/pdf`. Exported (ticket 87295d9) rather
+ * than copied a third time: src/resumes/upload-format.ts's upload-door
+ * allowlist has to normalize EXACTLY the way isSupportedResumeContentType
+ * below does, or a file the door accepts could still be one analyze()
+ * refuses to look at -- the accepted-but-never-analysed outcome that
+ * policy exists to remove.
+ */
+export function normalizeContentType(contentType: string): string {
   return contentType.split(";")[0].trim().toLowerCase();
 }
 

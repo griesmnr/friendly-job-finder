@@ -14,6 +14,7 @@ import {
   savePreferences,
   saveVoluntaryDisclosures,
   updateOnboardingResumeName,
+  uploadResume,
 } from "./api.ts";
 
 describe("googleSignInUrl", () => {
@@ -181,6 +182,73 @@ describe("updateOnboardingResumeName", () => {
     await expect(updateOnboardingResumeName("New Name")).resolves.toEqual({
       ok: false,
       status: 0,
+    });
+  });
+});
+
+/**
+ * uploadResume -- the client for POST /onboarding/resume. Ticket 87295d9
+ * gave it a `message`, because that route now REFUSES anything that is not
+ * a .docx and the splash page has to be able to say why: it is the app's
+ * pre-auth surface, so a refusal there is a brand-new visitor's first
+ * interaction, and "something went wrong, try again" about a PDF is both
+ * untrue and unactionable.
+ */
+describe("uploadResume", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("posts the file as a `resume` part and reports success with no message", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 200 })));
+    const file = new File(["PK\u0003\u0004"], "resume.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+
+    const result = await uploadResume(file);
+
+    expect(result).toEqual({ ok: true, status: 200 });
+    const [url, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/onboarding/resume");
+    expect(init.method).toBe("POST");
+    // The field name the server now REQUIRES (apps/api's
+    // RESUME_UPLOAD_FILE_FIELD): a file under any other field is refused.
+    expect((init.body as FormData).get("resume")).toBe(file);
+  });
+
+  it("carries the server's own reason for a 400 refusal", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            error: "unsupported_format",
+            message: "Only Word (.docx) resumes are accepted — so we can tailor it.",
+          }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        ),
+      ),
+    );
+
+    const result = await uploadResume(new File(["%PDF-1.7"], "resume.pdf"));
+
+    expect(result).toEqual({
+      ok: false,
+      status: 400,
+      message: "Only Word (.docx) resumes are accepted — so we can tailor it.",
+    });
+  });
+
+  it("leaves `message` undefined for a failure the server did not explain (500, 413)", async () => {
+    // readBadRequestMessage parses a 400 body only -- a 413 body is
+    // Fastify's own FST_REQ_FILE_TOO_LARGE shape, which the caller has
+    // better copy for (SplashPage's own over-10MB line).
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 500 })));
+
+    await expect(uploadResume(new File(["x"], "resume.docx"))).resolves.toEqual({
+      ok: false,
+      status: 500,
+      message: undefined,
     });
   });
 });

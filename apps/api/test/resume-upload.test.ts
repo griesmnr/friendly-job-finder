@@ -1,4 +1,5 @@
 import net from "node:net";
+import { UNSUPPORTED_RESUME_FORMAT_MESSAGE } from "@friendly-job-finder/shared";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildApp } from "../src/app.js";
 import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
@@ -19,8 +20,47 @@ import type {
   ResumeAnalyzer,
 } from "../src/resumes/analysis.js";
 import { MAX_RESUME_SIZE_BYTES, MAX_SELECTED_RESUMES_FOR_SCORING } from "../src/resumes/config.js";
+import { DOCX_CONTENT_TYPE } from "../src/resumes/docx-text.js";
 import { MAX_RESUME_NAME_LENGTH } from "../src/resumes/name.js";
+import { buildTestDocx, buildXlsxShapedZip } from "./helpers/docx-fixture.js";
 import { truncateTestTables } from "./helpers/test-db-guard.js";
+
+/**
+ * The default upload fixture for every test in this file that goes through
+ * the real route: a genuine, minimal .docx built in memory from invented
+ * string literals (test/helpers/docx-fixture.ts -- no committed binary).
+ *
+ * It used to be the ASCII string "%PDF-1.4 fake resume bytes...". Ticket
+ * 87295d9 made .docx the only accepted upload format, enforced server-side
+ * on BOTH upload routes, so a PDF (or an ASCII stand-in for one) is now
+ * refused with a 400 -- every test below would otherwise be asserting
+ * against the refusal path instead of the behavior it is about.
+ */
+const TEST_DOCX = buildTestDocx([
+  "Jordan Avery",
+  "Backend Engineer with six years of distributed-systems experience.",
+]);
+
+/**
+ * A real .docx of at least `targetBytes`, padded by repeating invented
+ * resume lines until the ZIP itself is big enough. Used by the real-socket
+ * drain tests, which need a body large enough to span two TCP chunks AND
+ * (since ticket 87295d9) a file the server will actually accept -- 64KB of
+ * filler bytes is no longer a valid upload.
+ */
+function paddedTestDocx(targetBytes: number): Buffer {
+  const paragraphs = ["Jordan Avery", "Backend Engineer"];
+  let docx = buildTestDocx(paragraphs);
+  while (docx.length < targetBytes) {
+    // Distinct lines, so zip compression can't collapse the padding to
+    // nothing and leave the body too small to split.
+    for (let i = 0; i < 200; i += 1) {
+      paragraphs.push(`Delivered project ${paragraphs.length}-${i} for an invented employer.`);
+    }
+    docx = buildTestDocx(paragraphs);
+  }
+  return docx;
+}
 
 // --------------------------------------------------------------------------
 // POST /resumes -- the AUTHENTICATED resume upload (ticket 0c56e1f, epic
@@ -146,9 +186,9 @@ function resumeUploadBody(
   const parts: MultipartPart[] = [
     {
       fieldName: "resume",
-      filename: options.fileName ?? "resume.pdf",
-      contentType: options.contentType ?? "application/pdf",
-      content: options.content ?? "%PDF-1.4 fake resume bytes for test purposes only",
+      filename: options.fileName ?? "resume.docx",
+      contentType: options.contentType ?? DOCX_CONTENT_TYPE,
+      content: options.content ?? TEST_DOCX,
     },
   ];
   if (options.name !== undefined) {
@@ -201,7 +241,7 @@ describe("POST /resumes -- the happy path", () => {
 
     const response = await postResume(app, {
       sessionToken: session,
-      body: resumeUploadBody({ name: "Resume 2", fileName: "tailored.pdf" }),
+      body: resumeUploadBody({ name: "Resume 2", fileName: "tailored.docx" }),
     });
 
     expect(response.statusCode).toBe(200);
@@ -221,13 +261,11 @@ describe("POST /resumes -- the happy path", () => {
       "selectedForScoring",
     ]);
     expect(created.name).toBe("Resume 2");
-    expect(created.fileName).toBe("tailored.pdf");
-    expect(created.contentType).toBe("application/pdf");
+    expect(created.fileName).toBe("tailored.docx");
+    expect(created.contentType).toBe(DOCX_CONTENT_TYPE);
     expect(created.selectedForScoring).toBe(false);
     expect(created.formatSupported).toBe(true);
-    expect(created.fileSize).toBe(
-      Buffer.from("%PDF-1.4 fake resume bytes for test purposes only").length,
-    );
+    expect(created.fileSize).toBe(TEST_DOCX.length);
 
     // Owned by this user in the TABLE, with the bytes actually stored --
     // not merely echoed back in the response.
@@ -237,9 +275,9 @@ describe("POST /resumes -- the happy path", () => {
     );
     expect(rows.rows).toHaveLength(1);
     expect(rows.rows[0].user_id).toBe(user.id);
-    expect(rows.rows[0].file_bytes.toString()).toBe(
-      "%PDF-1.4 fake resume bytes for test purposes only",
-    );
+    // Byte-for-byte: a .docx is binary, so this is the first fixture here
+    // whose bytes a multipart or bytea round trip could corrupt invisibly.
+    expect(rows.rows[0].file_bytes.equals(TEST_DOCX)).toBe(true);
 
     // And it is immediately visible through the route child A shipped,
     // which is the whole point of the ticket.
@@ -372,9 +410,9 @@ describe("POST /resumes -- ownership (a real second user, not inspection)", () =
       { fieldName: "name", content: "Planted" },
       {
         fieldName: "resume",
-        filename: "planted.pdf",
-        contentType: "application/pdf",
-        content: "%PDF-1.4 planted",
+        filename: "planted.docx",
+        contentType: DOCX_CONTENT_TYPE,
+        content: TEST_DOCX,
       },
     ]);
 
@@ -406,11 +444,11 @@ describe("POST /resumes -- ownership (a real second user, not inspection)", () =
 
     const aliceUpload = await postResume(app, {
       sessionToken: aliceSession,
-      body: resumeUploadBody({ name: "Alice Resume", fileName: "alice.pdf" }),
+      body: resumeUploadBody({ name: "Alice Resume", fileName: "alice.docx" }),
     });
     const bobUpload = await postResume(app, {
       sessionToken: bobSession,
-      body: resumeUploadBody({ name: "Bob Resume", fileName: "bob.pdf" }),
+      body: resumeUploadBody({ name: "Bob Resume", fileName: "bob.docx" }),
     });
     expect(aliceUpload.statusCode).toBe(200);
     expect(bobUpload.statusCode).toBe(200);
@@ -527,7 +565,7 @@ describe("POST /resumes -- the name is REQUIRED (unlike the pre-auth route)", ()
 
       const response = await postResume(app, {
         sessionToken: session,
-        body: resumeUploadBody({ name: testCase.name, fileName: "Frontend_Resume_v3.pdf" }),
+        body: resumeUploadBody({ name: testCase.name, fileName: "Frontend_Resume_v3.docx" }),
       });
 
       expect(response.statusCode).toBe(400);
@@ -536,7 +574,7 @@ describe("POST /resumes -- the name is REQUIRED (unlike the pre-auth route)", ()
       expect(body.message).not.toBe("");
       // No filename inference anywhere (epic 2876bb5 decision 2 as
       // revised): a bad name rejects the upload outright rather than
-      // falling back to something derived from "Frontend_Resume_v3.pdf" or
+      // falling back to something derived from "Frontend_Resume_v3.docx" or
       // to the pre-auth route's "Resume 1" literal.
       expect(await allResumeRows()).toHaveLength(0);
     });
@@ -549,7 +587,7 @@ describe("POST /resumes -- the name is REQUIRED (unlike the pre-auth route)", ()
 
     const response = await postResume(app, {
       sessionToken: session,
-      body: resumeUploadBody({ fileName: "resume.pdf" }),
+      body: resumeUploadBody({ fileName: "resume.docx" }),
     });
 
     expect(response.statusCode).toBe(400);
@@ -601,7 +639,7 @@ describe("POST /resumes -- malformed and oversize requests", () => {
       sessionToken: session,
       body: resumeUploadBody({
         name: "Resume 2",
-        fileName: "huge.pdf",
+        fileName: "huge.docx",
         content: Buffer.alloc(MAX_RESUME_SIZE_BYTES + 1024 * 1024, "x"),
       }),
     });
@@ -621,14 +659,14 @@ describe("POST /resumes -- malformed and oversize requests", () => {
         { fieldName: "name", content: "Resume 2" },
         {
           fieldName: "resume",
-          filename: "first.pdf",
-          contentType: "application/pdf",
+          filename: "first.docx",
+          contentType: DOCX_CONTENT_TYPE,
           content: "first",
         },
         {
           fieldName: "resume",
-          filename: "second.pdf",
-          contentType: "application/pdf",
+          filename: "second.docx",
+          contentType: DOCX_CONTENT_TYPE,
           content: "second",
         },
       ]),
@@ -637,6 +675,187 @@ describe("POST /resumes -- malformed and oversize requests", () => {
     expect(response.statusCode).toBe(413);
     expect((response.json() as { code?: string }).code).toBe("FST_FILES_LIMIT");
     expect(await allResumeRows()).toHaveLength(0);
+  });
+});
+
+// --------------------------------------------------------------------------
+// THE .docx-ONLY POLICY ON THE SIGNED-IN UPLOAD (ticket 87295d9; decided by
+// Nicole on ccec216, 2026-12-16). The pre-auth surface's own version of
+// these cases lives in test/onboarding-resume.test.ts; BOTH exist because
+// the decision names both surfaces, and because a gate enforced on one
+// route only moves the hole rather than closing it.
+//
+// Driven through the real route with real multipart bodies -- never the
+// picker's `accept` attribute, which is a hint any user bypasses by
+// dragging a file in or renaming one.
+// --------------------------------------------------------------------------
+
+/** A real PDF header + trailer, which looksLikePdf recognizes. Invented. */
+const REAL_PDF = Buffer.from("%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n");
+
+describe("POST /resumes -- .docx only, enforced server-side (ticket 87295d9)", () => {
+  async function postAs(
+    app: ReturnType<typeof buildApp>,
+    sessionToken: string,
+    file: { fileName: string; contentType: string; content: Buffer },
+  ) {
+    return postResume(app, {
+      sessionToken,
+      body: multipartBody([
+        { fieldName: "name", content: "Resume 2" },
+        {
+          fieldName: "resume",
+          filename: file.fileName,
+          contentType: file.contentType,
+          content: file.content,
+        },
+      ]),
+    });
+  }
+
+  async function signedIn(email: string) {
+    const app = buildApp({ logger: false });
+    const user = await createUser(email);
+    return { app, user, session: await signInAs(user.id) };
+  }
+
+  it("refuses a real PDF with the reason, and stores nothing", async () => {
+    const { app, session } = await signedIn("docx-pdf@example.com");
+
+    const response = await postAs(app, session, {
+      fileName: "resume.pdf",
+      contentType: "application/pdf",
+      content: REAL_PDF,
+    });
+
+    expect(response.statusCode).toBe(400);
+    const body = response.json() as { error: string; message: string };
+    expect(body.error).toBe("unsupported_format");
+    expect(body.message).toBe(UNSUPPORTED_RESUME_FORMAT_MESSAGE);
+    expect(await allResumeRows()).toHaveLength(0);
+  });
+
+  it("refuses a PDF renamed .docx and labelled as one -- the bytes decide", async () => {
+    const { app, session } = await signedIn("docx-renamed@example.com");
+
+    const response = await postAs(app, session, {
+      fileName: "resume.docx",
+      contentType: DOCX_CONTENT_TYPE,
+      content: REAL_PDF,
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect((response.json() as { error: string }).error).toBe("not_a_docx");
+    expect(await allResumeRows()).toHaveLength(0);
+  });
+
+  it("refuses a zero-byte .docx as EMPTY, not as a bad format", async () => {
+    const { app, session } = await signedIn("docx-empty@example.com");
+
+    const response = await postAs(app, session, {
+      fileName: "empty.docx",
+      contentType: DOCX_CONTENT_TYPE,
+      content: Buffer.alloc(0),
+    });
+
+    expect(response.statusCode).toBe(400);
+    const body = response.json() as { error: string; message: string };
+    expect(body.error).toBe("empty_file");
+    expect(body.message).toMatch(/empty\.docx is empty/);
+    expect(await allResumeRows()).toHaveLength(0);
+  });
+
+  it("refuses a valid zip that is not a .docx (an xlsx-shaped package)", async () => {
+    const { app, session } = await signedIn("docx-xlsx@example.com");
+
+    const response = await postAs(app, session, {
+      fileName: "budget.docx",
+      contentType: DOCX_CONTENT_TYPE,
+      content: buildXlsxShapedZip(),
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect((response.json() as { error: string }).error).toBe("not_a_docx");
+    expect(await allResumeRows()).toHaveLength(0);
+  });
+
+  it("refuses legacy .doc, which this page's picker used to offer", async () => {
+    const { app, session } = await signedIn("docx-legacy@example.com");
+
+    const response = await postAs(app, session, {
+      fileName: "resume.doc",
+      contentType: "application/msword",
+      content: Buffer.from("\xd0\xcf\x11\xe0 legacy compound file", "latin1"),
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect((response.json() as { error: string }).error).toBe("unsupported_format");
+    expect(await allResumeRows()).toHaveLength(0);
+  });
+
+  it("refuses a .docx sent under a field name other than `resume`", async () => {
+    const { app, session } = await signedIn("docx-field@example.com");
+
+    const response = await postResume(app, {
+      sessionToken: session,
+      body: multipartBody([
+        { fieldName: "name", content: "Resume 2" },
+        {
+          fieldName: "attachment",
+          filename: "sneaky.docx",
+          contentType: DOCX_CONTENT_TYPE,
+          content: TEST_DOCX,
+        },
+      ]),
+    });
+
+    expect(response.statusCode).toBe(400);
+    const body = response.json() as { error: string; message: string };
+    expect(body.error).toBe("missing_file");
+    expect(body.message).toMatch(/`resume`/);
+    expect(await allResumeRows()).toHaveLength(0);
+  });
+
+  it("400s a non-string `name` field instead of ignoring it", async () => {
+    const { app, session } = await signedIn("docx-name@example.com");
+
+    const response = await postResume(app, {
+      sessionToken: session,
+      body: multipartBody([
+        { fieldName: "name", contentType: "application/json", content: "42" },
+        {
+          fieldName: "resume",
+          filename: "resume.docx",
+          contentType: DOCX_CONTENT_TYPE,
+          content: TEST_DOCX,
+        },
+      ]),
+    });
+
+    expect(response.statusCode).toBe(400);
+    const body = response.json() as { error: string; message: string };
+    expect(body.error).toBe("invalid_name");
+    expect(body.message).toBe("name must be a string.");
+    expect(await allResumeRows()).toHaveLength(0);
+  });
+
+  it("accepts a real .docx, including an upper-cased content type with parameters", async () => {
+    const { app, user, session } = await signedIn("docx-ok@example.com");
+
+    const response = await postAs(app, session, {
+      fileName: "resume.docx",
+      contentType: `${DOCX_CONTENT_TYPE.toUpperCase()}; charset=binary`,
+      content: TEST_DOCX,
+    });
+
+    expect(response.statusCode).toBe(200);
+    const created = response.json() as { formatSupported: boolean };
+    // b16765a's promise, which this policy depends on: an accepted .docx
+    // is a format analysis understands, so titles are actually coming.
+    expect(created.formatSupported).toBe(true);
+    const rows = await allResumeRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].user_id).toBe(user.id);
   });
 });
 
@@ -853,14 +1072,18 @@ describe("POST /resumes -- the multipart stream is drained on every rejection pa
       { fieldName: "name", content: name },
       {
         fieldName: "resume",
-        filename: "resume.pdf",
-        contentType: "application/pdf",
-        content: Buffer.alloc(64 * 1024, "z"),
+        filename: "resume.docx",
+        contentType: DOCX_CONTENT_TYPE,
+        // A REAL .docx padded out to ~64KB, so this body is still big
+        // enough to span two chunks AND still passes the .docx gate
+        // (ticket 87295d9) -- the control case in this block has to reach
+        // a 200, and 64KB of "z" no longer can.
+        content: paddedTestDocx(64 * 1024),
       },
     ]);
     // Split inside the file part's bytes: the name part, the file part's
     // headers and some of its bytes land in chunk one.
-    const splitAt = whole.indexOf("application/pdf") + 2048;
+    const splitAt = whole.indexOf(DOCX_CONTENT_TYPE) + 2048;
     return { first: whole.subarray(0, splitAt), second: whole.subarray(splitAt) };
   }
 
@@ -922,6 +1145,40 @@ describe("POST /resumes -- the multipart stream is drained on every rejection pa
     expect((JSON.parse(outcome.first.body) as { name: string }).name).toBe("Split Across Chunks");
     expect(outcome.respondedBeforeBodyFinished).toBe(false);
     expect(outcome.second.statusCode).toBe(200);
+  });
+
+  it("drains the whole body before REFUSING a non-.docx file, and leaves the connection usable (ticket 87295d9)", async () => {
+    // The newest rejection path, held to the same standard as the ones
+    // above: the .docx gate runs AFTER the parts loop has finished, so a
+    // refused PDF must not abandon a half-read stream. This is the
+    // property most at risk from "reject as soon as you see the content
+    // type", which is the obvious -- and wrong -- way to implement this
+    // ticket.
+    const user = await createUser("drain-format@example.com");
+    const session = await signInAs(user.id);
+    const whole = multipartBody([
+      { fieldName: "name", content: "Resume 2" },
+      {
+        fieldName: "resume",
+        filename: "resume.pdf",
+        contentType: "application/pdf",
+        content: Buffer.concat([Buffer.from("%PDF-1.7\n"), Buffer.alloc(64 * 1024, "z")]),
+      },
+    ]);
+    const splitAt = whole.indexOf("application/pdf") + 2048;
+
+    const outcome = await postInTwoChunksThenReuseConnection({
+      app,
+      sessionToken: session,
+      firstChunkBody: whole.subarray(0, splitAt),
+      secondChunkBody: whole.subarray(splitAt),
+    });
+
+    expect(outcome.first.statusCode).toBe(400);
+    expect((JSON.parse(outcome.first.body) as { error: string }).error).toBe("unsupported_format");
+    expect(outcome.respondedBeforeBodyFinished).toBe(false);
+    expect(outcome.second.statusCode).toBe(200);
+    expect(await allResumeRows()).toHaveLength(0);
   });
 
   it("leaves the connection usable after a 401, which answers BEFORE reading the body (deliberately)", async () => {
@@ -1034,7 +1291,10 @@ describe("POST /resumes -- resume analysis (ticket fcd575c)", () => {
     // for a wrongly-scheduled pass).
     const existingId = await createLinkedResume(user.id, "Resume 1");
 
-    const uploaded = "%PDF-1.4 the second resume's very own bytes";
+    // This resume's OWN bytes, distinguishable from TEST_DOCX so the
+    // assertion below proves which file was analysed, not merely that one
+    // was.
+    const uploaded = buildTestDocx(["Dana Reyes", "Platform Engineer, second resume"]);
     const response = await postResume(app, {
       sessionToken: session,
       body: resumeUploadBody({ name: "Resume 2", content: uploaded }),
@@ -1049,8 +1309,8 @@ describe("POST /resumes -- resume analysis (ticket fcd575c)", () => {
 
     // Exactly one analysis, of exactly the bytes this request uploaded.
     expect(inputs).toHaveLength(1);
-    expect(inputs[0].contentType).toBe("application/pdf");
-    expect(inputs[0].fileBytes.toString()).toBe(uploaded);
+    expect(inputs[0].contentType).toBe(DOCX_CONTENT_TYPE);
+    expect(inputs[0].fileBytes.equals(uploaded)).toBe(true);
 
     // Scheduled with the NEW resume's id, proven at the row the result
     // landed on rather than by inspection: the scheduler loads and stores

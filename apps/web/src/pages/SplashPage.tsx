@@ -1,3 +1,4 @@
+import { RESUME_FORMAT_HINT } from "@friendly-job-finder/shared";
 import { motion } from "framer-motion";
 import {
   type ChangeEvent,
@@ -230,6 +231,22 @@ export default function SplashPage() {
   // better" (Nicole's standing position on density) argues for keeping the
   // success visible rather than silently losing it to a mis-click.
   const [oversizedFileName, setOversizedFileName] = useState<string | null>(null);
+  // The server's own reason for refusing the most recent upload, when it
+  // gave one (ticket 87295d9) -- today that means the .docx gate: a PDF,
+  // a renamed PDF, a zero-byte file. Null for a failure the server did not
+  // explain (a 500, a dropped connection), which still gets the generic
+  // "something went wrong" line below.
+  //
+  // WHY THIS EXISTS AT ALL: this page is the app's pre-auth surface, so a
+  // refusal here is a brand-new visitor's first interaction. Telling them
+  // "Something went wrong. Mind trying again?" about a PDF that can never
+  // be accepted is both untrue and an invitation to retry the one thing
+  // guaranteed to fail again -- the same misleading-retry bug the 0c56e1f
+  // review already found on the over-10MB path (see PreferencesPage's 413
+  // branch). The `accept=".docx"` attribute on the input below is only a
+  // hint a user bypasses by dragging a file in; this message is what they
+  // read when they do.
+  const [uploadErrorMessage, setUploadErrorMessage] = useState<string | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
   const [signInError] = useState<string | null>(readSignInError);
   const [gateState, setGateState] = useState<SplashGateState>("checking");
@@ -519,6 +536,10 @@ export default function SplashPage() {
 
     setFileName(file.name);
     setUploadState("uploading");
+    // A new pick supersedes the previous pick's refusal reason: it was
+    // about a different file, and leaving it up while this one uploads
+    // would read as this file having been refused too.
+    setUploadErrorMessage(null);
 
     // Bump the shared request generation FIRST, before touching anything
     // else, and capture the new value in the same expression (ticket
@@ -597,6 +618,11 @@ export default function SplashPage() {
           return;
         }
         setUploadState(result.ok ? "success" : "error");
+        // Generation-guarded above, so this can only ever describe the
+        // CURRENT pick. `?? null` on purpose: a failure the server did not
+        // explain (500, 413) must fall back to the generic line rather
+        // than keep a previous refusal's reason on screen.
+        setUploadErrorMessage(result.ok ? null : (result.message ?? null));
       } catch (error) {
         // This request was deliberately aborted, above, by a NEWER pick --
         // not a real failure. It must not show "error" (which would
@@ -611,6 +637,9 @@ export default function SplashPage() {
           return;
         }
         setUploadState("error");
+        // fetch() itself rejected: there is no server message to show, and
+        // the generic line below is the honest one.
+        setUploadErrorMessage(null);
       } finally {
         if (activeUploadControllerRef.current === controller) {
           activeUploadControllerRef.current = null;
@@ -833,13 +862,37 @@ export default function SplashPage() {
                 <span className="text-sm font-medium">
                   {fileName ?? "Click to choose a file, or drag one here"}
                 </span>
-                <span className="text-xs text-muted-foreground">PDF, DOC, or DOCX, up to 10MB</span>
+                {/*
+                  THE ONE SHORT LINE SAYING WHY (ticket 87295d9; Nicole's
+                  decision and wording on ccec216). It names the BENEFIT,
+                  not the restriction, and it is one clause because
+                  brevity was the condition she attached to saying why at
+                  all -- do not grow this into a paragraph. The text comes
+                  from @friendly-job-finder/shared so this surface, the
+                  preferences page's "Add a resume", and apps/api's own
+                  refusal message cannot drift apart.
+
+                  The size cue stays on its own line rather than being
+                  folded in: the over-10MB message below refers to it, and
+                  merging the two would cost the agreed sentence its
+                  shape.
+                */}
+                <span data-testid="resume-format-hint" className="text-xs text-muted-foreground">
+                  {RESUME_FORMAT_HINT}
+                </span>
+                <span className="text-xs text-muted-foreground">Up to 10MB</span>
               </label>
               <input
                 id="resume-upload"
                 data-testid="resume-upload-input"
                 type="file"
-                accept=".pdf,.doc,.docx"
+                // Legacy .doc dropped along with .pdf (ticket 87295d9): it
+                // was offered here and yielded neither suggested titles
+                // nor a match score, so the picker was promising something
+                // the app never delivered. This attribute is a HINT only --
+                // a drag-and-drop or a renamed file walks straight past it,
+                // which is why apps/api enforces the same policy itself.
+                accept=".docx"
                 className="sr-only"
                 onChange={handleFileChange}
               />
@@ -851,7 +904,14 @@ export default function SplashPage() {
                 {uploadState === "uploading" && "Uploading..."}
                 {uploadState === "success" &&
                   `Got it — ${fileName} is in. You can add more resumes later.`}
-                {uploadState === "error" && "Something went wrong. Mind trying again?"}
+                {/*
+                  The server's own reason when it gave one (ticket
+                  87295d9) -- see `uploadErrorMessage`'s comment for why a
+                  refused .docx must not be told "something went wrong,
+                  try again".
+                */}
+                {uploadState === "error" &&
+                  (uploadErrorMessage ?? "Something went wrong. Mind trying again?")}
                 {/*
                   Ticket 371974b, residual 1: an oversized pick is rendered
                   ALONGSIDE whatever `uploadState` above is already

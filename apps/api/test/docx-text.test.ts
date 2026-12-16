@@ -4,11 +4,13 @@ import {
   MAX_DOCUMENT_XML_INFLATED_BYTES,
   MAX_EXTRACTED_TEXT_CHARS,
   extractDocxText,
+  hasDocxDocumentPart,
   looksLikeDocxZip,
 } from "../src/resumes/docx-text.js";
 import {
   buildTestDocx,
   buildTestDocxWithBody,
+  buildXlsxShapedZip,
   buildZipWithoutDocumentXml,
 } from "./helpers/docx-fixture.js";
 
@@ -30,6 +32,52 @@ describe("looksLikeDocxZip", () => {
     expect(looksLikeDocxZip(Buffer.from("%PDF-1.7\nnot a docx\n%%EOF"))).toBe(false);
     expect(looksLikeDocxZip(Buffer.from("plain text"))).toBe(false);
     expect(looksLikeDocxZip(Buffer.alloc(0))).toBe(false);
+  });
+});
+
+// ----------------------------------------------------------------------
+// hasDocxDocumentPart (ticket 87295d9): the STRUCTURAL check the upload
+// door asks -- "is this a Word package?" -- as opposed to extraction's
+// "can we read words out of it?". It must say yes to a .docx whose text
+// extraction would later fail (empty, or over a size cap), because those
+// are ANALYSIS outcomes reported after acceptance (ticket b112061), not
+// reasons to refuse a file at the door.
+// ----------------------------------------------------------------------
+describe("hasDocxDocumentPart", () => {
+  it("accepts a real .docx", () => {
+    expect(hasDocxDocumentPart(buildTestDocx(["Jordan Avery"]))).toBe(true);
+  });
+
+  it("accepts a VALID .docx with no visible text -- emptiness is analysis's problem, not the door's", () => {
+    const blank = buildTestDocx([]);
+    expect(extractDocxText(blank)).toBeNull();
+    expect(hasDocxDocumentPart(blank)).toBe(true);
+  });
+
+  it("rejects a PDF, plain text, and an empty buffer", () => {
+    expect(hasDocxDocumentPart(Buffer.from("%PDF-1.7\nnot a docx\n%%EOF"))).toBe(false);
+    expect(hasDocxDocumentPart(Buffer.from("I am not a resume."))).toBe(false);
+    expect(hasDocxDocumentPart(Buffer.alloc(0))).toBe(false);
+  });
+
+  it("rejects a valid zip with no word/document.xml, including an xlsx-shaped one", () => {
+    expect(hasDocxDocumentPart(buildZipWithoutDocumentXml())).toBe(false);
+    expect(hasDocxDocumentPart(buildXlsxShapedZip())).toBe(false);
+  });
+
+  it("rejects a truncated .docx, whose central directory can no longer be read", () => {
+    const docx = buildTestDocx(["Jordan Avery"]);
+    expect(hasDocxDocumentPart(docx.subarray(0, docx.length - 10))).toBe(false);
+  });
+
+  it("accepts a .docx whose document.xml is over the EXTRACTION size cap -- the door must not become that cap", () => {
+    // A perfectly real, if unusually large, Word file: extraction refuses
+    // it with "docx_too_large", but refusing it at upload would silently
+    // re-scope MAX_DOCUMENT_XML_INFLATED_BYTES from "what we will parse"
+    // into "what we will store", which nobody decided.
+    const huge = buildTestDocx(["x".repeat(MAX_DOCUMENT_XML_INFLATED_BYTES + 1)]);
+    expect(extractDocxText(huge)).toBeNull();
+    expect(hasDocxDocumentPart(huge)).toBe(true);
   });
 });
 
