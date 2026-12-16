@@ -102,7 +102,13 @@ import type { DataSourceId } from "@friendly-job-finder/shared";
  *      Give the field a default there that is merely VALID (compiles,
  *      passes its guard), then derive the real value AFTER the loop in
  *      normalizePreferencesDraft, from the other already-resolved fields
- *      on `result`, and overwrite it. Worked example (ticket d1cf7b0):
+ *      -- but derive it on a NARROWED alias, `const draft = result as
+ *      PreferencesDraft`, not on `result` itself: `result` is annotated
+ *      Record<keyof PreferencesDraft, unknown>, so reading
+ *      `result.titleInclude.length` is TS18046 ("of type 'unknown'").
+ *      That failure is a compile error rather than silent wrongness, but
+ *      it reads as "this derivation doesn't work", which is exactly the
+ *      wrong nudge back toward guessing a constant. Overwrite on `draft`. Worked example (ticket d1cf7b0):
  *      the field means "the user emptied a previously non-empty title
  *      list on purpose"; for a draft written by today's shape (which
  *      doesn't carry that bit at all) the honest value is

@@ -5,7 +5,7 @@ import { clearPrefsDraft, loadPrefsDraft, savePrefsDraft } from "@/lib/prefsDraf
 /**
  * A complete, valid draft -- every test below starts from a copy of this.
  * Every field here is deliberately set to a value DIFFERENT from that
- * field's default (see prefsDraft.ts's DRAFT_FIELD_DEFAULTS), so that the
+ * field's default (see prefsDraft.ts's draftFieldDefaults()), so that the
  * plain round-trip test below ("round-trips a valid draft exactly") is
  * itself sufficient to catch a deleted per-field guard: if a field's guard
  * clause is removed, that field is silently skipped and ends up back at
@@ -239,5 +239,23 @@ describe("prefsDraft", () => {
     getItemSpy.mockRestore();
     setItemSpy.mockRestore();
     removeItemSpy.mockRestore();
+  });
+
+  // Pins the F1 fix from this ticket's second review: draftFieldDefaults() is a
+  // FACTORY, not a shared module-level constant. Under the constant form every
+  // draft that omitted an array field received the SAME array instance, so one
+  // user's mutation leaked into the next user's restored draft -- in the module
+  // whose headline guarantee is that it never does that. Nothing else in the
+  // suite catches a refactor back to the constant form: the reviewer restored
+  // it and all 527 other tests stayed green, which is why this test exists.
+  it("gives each restored draft its own arrays: mutating one user's restored draft never changes another's", () => {
+    window.localStorage.setItem(KEY_USER_1, "{}");
+    window.localStorage.setItem("friendly-job-finder:prefs-draft:user-2", "{}");
+
+    const userOne = loadPrefsDraft("user-1");
+    userOne?.nearLocations.push("Seattle, WA");
+
+    expect(loadPrefsDraft("user-2")?.nearLocations).toEqual([]);
+    expect(loadPrefsDraft("user-1")?.nearLocations).toEqual([]);
   });
 });
