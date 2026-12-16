@@ -1687,7 +1687,16 @@ describe("POST /onboarding/resume -- two file parts (behavior change, ticket 63b
 
 /** One part of a hand-built multipart body: a file part, or a plain field. */
 type PolicyPart =
-  | { kind: "file"; fieldName: string; fileName: string; contentType: string; content: Buffer }
+  | {
+      kind: "file";
+      fieldName: string;
+      fileName: string;
+      /** Omitted entirely emits NO Content-Type header for the part --
+       * busboy then defaults the part's mimetype to `text/plain`, which is
+       * what a client that sends no per-part type actually produces. */
+      contentType?: string;
+      content: Buffer;
+    }
   | { kind: "field"; fieldName: string; value: string; contentType?: string };
 
 const POLICY_BOUNDARY = "test-boundary-docx-policy";
@@ -1695,16 +1704,13 @@ const POLICY_BOUNDARY = "test-boundary-docx-policy";
 function policyBody(parts: PolicyPart[]): Buffer {
   const segments = parts.map((part) => {
     if (part.kind === "file") {
+      const headers = [
+        `--${POLICY_BOUNDARY}`,
+        `Content-Disposition: form-data; name="${part.fieldName}"; filename="${part.fileName}"`,
+      ];
+      if (part.contentType !== undefined) headers.push(`Content-Type: ${part.contentType}`);
       return Buffer.concat([
-        Buffer.from(
-          [
-            `--${POLICY_BOUNDARY}`,
-            `Content-Disposition: form-data; name="${part.fieldName}"; filename="${part.fileName}"`,
-            `Content-Type: ${part.contentType}`,
-            "",
-            "",
-          ].join("\r\n"),
-        ),
+        Buffer.from([...headers, "", ""].join("\r\n")),
         part.content,
         Buffer.from("\r\n"),
       ]);
@@ -1732,8 +1738,11 @@ function postPolicyUpload(app: ReturnType<typeof buildApp>, parts: PolicyPart[])
   });
 }
 
-/** A `resume` file part, .docx by default, overridable per hostile case. */
-function resumePart(overrides: Partial<Omit<PolicyPart & { kind: "file" }, "kind">> = {}) {
+/** A `resume` file part, .docx by default, overridable per hostile case.
+ * Pass `contentType: undefined` explicitly to omit the header entirely. */
+function resumePart(
+  overrides: Partial<Omit<Extract<PolicyPart, { kind: "file" }>, "kind">> = {},
+): PolicyPart {
   return {
     kind: "file" as const,
     fieldName: "resume",
@@ -1943,6 +1952,47 @@ describe("POST /onboarding/resume -- .docx only, enforced server-side (ticket 87
     expect(await storedResumeCount()).toBe(1);
   });
 
+  it("says 'That file is empty' -- not 'undefined is empty' -- for a nameless octet-stream part", async () => {
+    // Fable review of 87295d9, finding 3 (cosmetic, non-browser only).
+    // busboy classifies a part as a FILE when it has a filename OR when it
+    // declares application/octet-stream, so this nameless field arrives as
+    // a file part with `filename === undefined` -- which the message used
+    // to interpolate verbatim.
+    const app = buildApp({ logger: false });
+
+    const response = await postPolicyUpload(app, [
+      { kind: "field", fieldName: "resume", value: "", contentType: "application/octet-stream" },
+    ]);
+
+    expect(response.statusCode).toBe(400);
+    const body = response.json() as { error: string; message: string };
+    expect(body.error).toBe("empty_file");
+    expect(body.message).toMatch(/^That file is empty \(0 bytes\)/);
+    expect(body.message).not.toMatch(/undefined/);
+    expect(await storedResumeCount()).toBe(0);
+  });
+
+  it("refuses a NON-empty nameless octet-stream part rather than storing a row with no file name", async () => {
+    // The other half of the same busboy quirk: there is no filename to put
+    // in a NOT NULL column, and no client of this app sends a resume this
+    // way, so it answers the same "no resume file was provided" that `main`
+    // answered for it before this ticket -- never a 500 from the insert.
+    const app = buildApp({ logger: false });
+
+    const response = await postPolicyUpload(app, [
+      {
+        kind: "field",
+        fieldName: "resume",
+        value: "not a resume, and nameless",
+        contentType: "application/octet-stream",
+      },
+    ]);
+
+    expect(response.statusCode).toBe(400);
+    expect((response.json() as { error: string }).error).toBe("missing_file");
+    expect(await storedResumeCount()).toBe(0);
+  });
+
   it("drains the whole multipart body on a refusal -- the `name` field after the rejected file is still read", async () => {
     // The drain property the 7d905d5 review verified and this ticket must
     // not break: an abandoned stream on an UNAUTHENTICATED endpoint is an
@@ -2022,6 +2072,74 @@ describe("an accepted .docx still gets suggested titles and a match score (ticke
       },
     };
   }
+
+  /**
+   * Uploads `file`, then asserts the row stored the CANONICAL .docx content
+   * type and that analysis -- which dispatches on exactly that stored type
+   * -- reports "analyzed" rather than "skipped".
+   */
+  async function expectStoredCanonicallyAndAnalysed(
+    app: ReturnType<typeof buildApp>,
+    file: PolicyPart,
+  ) {
+    const upload = await postPolicyUpload(app, [file]);
+    expect(upload.statusCode).toBe(200);
+
+    const rows = await pool.query<{ file_bytes: Buffer; content_type: string }>(
+      "SELECT file_bytes, content_type FROM resumes",
+    );
+    expect(rows.rows).toHaveLength(1);
+    // THE FIX: whatever was declared, the row carries the type the bytes
+    // actually are.
+    expect(rows.rows[0].content_type).toBe(DOCX_CONTENT_TYPE);
+
+    const analysis = await createClaudeResumeAnalyzer(replyingClient(ANALYSIS_REPLY)).analyze({
+      fileBytes: rows.rows[0].file_bytes,
+      contentType: rows.rows[0].content_type,
+    });
+    // Not merely "not an error": "skipped" is what a wrongly-stored
+    // content type produces, and it is a 200 for the user and no titles
+    // ever -- the accepted-but-never-analysed outcome this whole policy
+    // exists to remove.
+    expect(analysis.status).toBe("analyzed");
+    return analysis;
+  }
+
+  it("accepts a genuine .docx declared application/octet-stream, stores the CANONICAL type, and still analyses it", async () => {
+    // Fable review of 87295d9, finding 2. This exact request used to be
+    // refused 400 "Only Word (.docx) resumes are accepted" -- about a real
+    // .docx -- because the door required the DECLARED type to be the .docx
+    // one. `curl -F` sends octet-stream, as do some
+    // Windows-without-Office/Firefox paths and any extension-less file.
+    // The bytes had already proven what the file was; the label had not.
+    const app = buildApp({ logger: false });
+
+    const analysis = await expectStoredCanonicallyAndAnalysed(
+      app,
+      resumePart({ fileName: "jordan-avery.docx", contentType: "application/octet-stream" }),
+    );
+    expect(analysis).toEqual({
+      status: "analyzed",
+      analysis: {
+        suggestedTitles: ANALYSIS_REPLY.suggested_titles,
+        summary: ANALYSIS_REPLY.summary,
+      },
+    });
+  });
+
+  it("accepts a genuine .docx sent with NO part Content-Type at all (busboy defaults it to text/plain)", async () => {
+    // The second half of finding 2: a part carrying no Content-Type header
+    // is handed to this route as `text/plain`, which the old rule refused
+    // with the same unactionable message. Note the fixture omits the header
+    // entirely rather than sending "text/plain" -- the point is what a
+    // client that sends nothing produces, not what the default string is.
+    const app = buildApp({ logger: false });
+
+    await expectStoredCanonicallyAndAnalysed(
+      app,
+      resumePart({ fileName: "jordan-avery.docx", contentType: undefined }),
+    );
+  });
 
   it("round-trips the uploaded bytes and produces BOTH titles and a score from them", async () => {
     const app = buildApp({ logger: false });

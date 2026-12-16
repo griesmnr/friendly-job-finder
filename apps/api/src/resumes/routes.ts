@@ -31,6 +31,7 @@ import {
 } from "./config.js";
 import { validateResumeName } from "./name.js";
 import {
+  MISSING_RESUME_FILE_MESSAGE,
   RESUME_UPLOAD_FILE_FIELD,
   type ResumeUploadRejection,
   checkResumeUploadFormat,
@@ -153,9 +154,27 @@ function requireBodyObject(
 }
 
 /**
- * One uploaded resume file, as read off the wire.
+ * One uploaded resume file, as read off the wire -- NOT yet validated, and
+ * not yet the row's shape: `contentType` here is what the CLIENT declared,
+ * which gateResumeUpload below replaces with the type the bytes actually
+ * are before anything is stored.
+ *
+ * `fileName` is optional because @fastify/multipart's own type for it
+ * lies: busboy treats a part as a FILE when it carries a filename OR when
+ * it declares `application/octet-stream`, so a nameless octet-stream field
+ * arrives as a file part with `filename === undefined` (fable review of
+ * 87295d9, finding 3). Typing it honestly is what keeps `undefined` out of
+ * the NOT NULL file_name column and out of user-facing copy.
  */
 interface UploadedResumeFile {
+  fileName: string | undefined;
+  contentType: string;
+  bytes: Buffer;
+}
+
+/** An upload the gate has accepted: a real filename, and the content type
+ * to STORE (the canonical .docx type, not whatever was declared). */
+interface AcceptedResumeFile {
   fileName: string;
   contentType: string;
   bytes: Buffer;
@@ -242,12 +261,22 @@ async function collectResumeUploadParts(request: FastifyRequest): Promise<Collec
  * whether a file is acceptable at all. Same discriminated-result shape as
  * validateResumeName's FieldResult (src/resumes/name.ts) rather than a
  * nullable return plus a cast, so the accepted branch carries the
- * NON-NULL file and the caller cannot reach the database with an
- * unchecked one.
+ * NON-NULL, fully-checked file and the caller cannot reach the database
+ * with an unchecked one.
  *
- * See src/resumes/upload-format.ts for the policy and the reasoning behind
- * it (.docx only, declared type AND magic bytes, structure not
- * readability). The 400s are deliberately 400s and not 415s even though
+ * IT ALSO CANONICALIZES THE CONTENT TYPE (fable review of 87295d9,
+ * finding 2): an accepted file is stored as DOCX_CONTENT_TYPE whatever the
+ * client declared, because passing the byte check has already PROVEN it is
+ * a Word package -- and analysis dispatches on the stored type, so storing
+ * a client's guess (`application/octet-stream`, or the `text/plain`
+ * busboy defaults to when a part sends no Content-Type at all) would
+ * produce a resume that is accepted and then never analysed. See
+ * src/resumes/upload-format.ts for the full reasoning and the measured
+ * cases.
+ *
+ * See that module for the policy itself (.docx only; the BYTES decide and
+ * the declared type only words the refusal; structure, not readability).
+ * The 400s are deliberately 400s and not 415s even though
  * "unsupported media type" is the closer HTTP word: 415 on these routes
  * already means "this request was not multipart at all", and apps/web's
  * readBadRequestMessage (lib/api.ts) only parses a server message out of a
@@ -258,23 +287,31 @@ async function collectResumeUploadParts(request: FastifyRequest): Promise<Collec
  */
 function gateResumeUpload(
   file: UploadedResumeFile | null,
-): { ok: true; file: UploadedResumeFile } | { ok: false; rejection: ResumeUploadRejection } {
+): { ok: true; file: AcceptedResumeFile } | { ok: false; rejection: ResumeUploadRejection } {
   if (file === null) {
     return {
       ok: false,
-      rejection: {
-        error: "missing_file",
-        message: `No resume file was provided. Send the file as a \`${RESUME_UPLOAD_FILE_FIELD}\` part.`,
-      },
+      rejection: { error: "missing_file", message: MISSING_RESUME_FILE_MESSAGE },
     };
   }
 
-  const rejection = checkResumeUploadFormat(file.fileName, file.contentType, file.bytes);
-  if (rejection !== null) {
-    return { ok: false, rejection };
+  const checked = checkResumeUploadFormat(file.fileName, file.contentType, file.bytes);
+  if (!checked.ok) {
+    return { ok: false, rejection: checked.rejection };
   }
 
-  return { ok: true, file };
+  return {
+    ok: true,
+    file: {
+      // Both come back from the check, not from `file`: `fileName` so it
+      // arrives already narrowed to a string (a nameless file part is
+      // refused above), and `contentType` because it is the CANONICAL
+      // type, not the declared one -- see this function's doc comment.
+      fileName: checked.fileName,
+      contentType: checked.contentType,
+      bytes: file.bytes,
+    },
+  };
 }
 
 export interface ResumeRouteOptions {

@@ -23,30 +23,54 @@ import { DOCX_CONTENT_TYPE, hasDocxDocumentPart } from "./docx-text.js";
  * tests that prove the policy drive the SERVER path (app.inject /a real
  * socket), never the picker's `accept` attribute.
  *
- * TWO CHECKS, AND WHY BOTH:
+ * TWO CHECKS, WITH VERY DIFFERENT JOBS:
  *
- *  1. THE DECLARED CONTENT TYPE must be exactly DOCX_CONTENT_TYPE (modulo
- *     case and `; charset=...` parameters -- normalizeContentType). This is
- *     a USABILITY guard, not a security one: `content_type` comes off the
- *     multipart part header and the client chooses it freely.
- *  2. THE BYTES must actually be a Word package -- hasDocxDocumentPart: a
- *     readable zip carrying `word/document.xml`. This is the check that
- *     cannot be talked past, and it is why a PDF renamed to `resume.docx`
+ *  1. THE BYTES must be a Word package -- hasDocxDocumentPart: a readable
+ *     zip carrying `word/document.xml`. THIS IS THE GATE, and the only
+ *     check that decides anything, because it is the only one a client
+ *     cannot talk its way past. It is why a PDF renamed to `resume.docx`
  *     and sent with the right content type is still refused.
+ *  2. THE DECLARED CONTENT TYPE (normalized for case and `; charset=...`
+ *     parameters) only chooses the WORDING of a refusal: a file that claims
+ *     to be a .docx and isn't gets `not_a_docx` ("even though it is
+ *     labelled as one"), anything else gets `unsupported_format`. It
+ *     decides nothing, because `content_type` comes off the multipart part
+ *     header and the client chooses it freely.
  *
- * WHY NOT ACCEPT A GENUINE .docx SENT AS application/octet-stream (the
- * obvious loosening, considered and rejected): a few OS/browser
- * combinations with no .docx association send `application/octet-stream`,
- * and check 2 would prove such a file genuinely IS a .docx. But
- * src/resumes/analysis.ts's analyze() dispatches on the DECLARED type
- * (isSupportedResumeContentType), so a resume stored under any other label
- * is one analysis will refuse to parse -- it would be accepted, listed, and
- * silently never produce suggested titles. "Accepted but never analysed" is
- * precisely the over-promise this policy removes (it is why legacy .doc
- * came out of the pickers), so the door's allowlist is kept IDENTICAL to
- * what analysis understands. If a real user ever hits this, the fix is to
- * teach analysis to sniff bytes the way src/matching/scoring.ts already
- * does -- not to widen the door ahead of it.
+ * When check 1 passes, this module reports DOCX_CONTENT_TYPE back as the
+ * type to STORE, whatever the client declared -- see the next paragraph.
+ *
+ * WHY CANONICALIZE RATHER THAN EITHER TRUST OR REQUIRE THE DECLARED TYPE
+ * (fable review of 87295d9, finding 2 -- required fix). This module's first
+ * version required the declared type to BE DOCX_CONTENT_TYPE, on the
+ * reasoning that src/resumes/analysis.ts's analyze() dispatches on the
+ * declared type (isSupportedResumeContentType), so storing a .docx under
+ * any other label would re-create the accepted-but-never-analysed
+ * over-promise this whole policy exists to remove. That reasoning is
+ * CORRECT and the reviewer proved it empirically: a .docx stored as
+ * `application/octet-stream` makes analyze() return `status: "skipped"`.
+ * But the conclusion was wrong, because by the time check 2 has passed THE
+ * DOOR HAS ALREADY PROVEN BY BYTES that the file is a Word package -- so
+ * the honest thing to store is the true type, not the client's guess at it.
+ * Analysis then dispatches correctly with ZERO changes to analysis.ts and
+ * no byte-sniffing there.
+ *
+ * What the old rule actually cost, confirmed against the real route: a
+ * GENUINE .docx was refused with "Only Word (.docx) resumes are accepted"
+ * -- about the .docx the user had just uploaded, which is unactionable, on
+ * the PRE-AUTH door -- when declared `application/octet-stream`, when the
+ * part carried NO Content-Type at all (busboy defaults that to
+ * `text/plain`), or when mislabelled any other way. Chromium, Firefox,
+ * macOS, iOS and Android all map .docx correctly, so exposure is low but
+ * not zero: an extension-less file, some Windows-without-Office/Firefox
+ * paths, and ANY non-browser client (`curl -F` sends octet-stream). Nicole
+ * will not hit it; a friend will. The tell-tale the reviewer spotted is
+ * that this branch's own SplashPage.test.tsx types its accepted .docx File
+ * as `application/octet-stream`.
+ *
+ * CANONICALIZING IS NOT WIDENING: a PDF declared octet-stream still fails
+ * check 2 and is still refused. The only files this accepts that the strict
+ * rule refused are ones already proven to be .docx packages.
  *
  * WHY NOT isSupportedResumeContentType (which already exists): it answers
  * a different question -- "will analysis attempt this?" -- and still says
@@ -90,8 +114,29 @@ export interface ResumeUploadRejection {
 }
 
 /**
- * Checks one uploaded file against the policy above. Returns `null` when
- * the file is acceptable, or the rejection to answer with.
+ * What the door decided: either the file as it should be STORED (its
+ * filename, plus the content type the bytes prove it to be -- always
+ * DOCX_CONTENT_TYPE, see this module's "WHY CANONICALIZE" note), or the
+ * rejection to answer with. Same discriminated-result shape as
+ * validateResumeName's FieldResult (src/resumes/name.ts).
+ */
+export type ResumeUploadFormatCheck =
+  | { ok: true; fileName: string; contentType: string }
+  | { ok: false; rejection: ResumeUploadRejection };
+
+/**
+ * What a refused upload is told when nothing usable arrived under the
+ * `resume` field -- no file part at all, a file part under some other
+ * field name (read and discarded by collectResumeUploadParts), or a part
+ * busboy only classified as a file because it declared
+ * `application/octet-stream` with no filename at all. Shared by all three
+ * so there is exactly one way to say it.
+ */
+export const MISSING_RESUME_FILE_MESSAGE = `No resume file was provided. Send the file as a \`${RESUME_UPLOAD_FILE_FIELD}\` part.`;
+
+/**
+ * Checks one uploaded file against the policy above, answering with the
+ * content type to STORE or with the rejection to send.
  *
  * ORDER MATTERS, and is "most specific first": a zero-byte file named
  * `resume.docx` is reported as EMPTY rather than as not-a-.docx, because
@@ -99,32 +144,63 @@ export interface ResumeUploadRejection {
  * their own file (they picked a placeholder, or a sync that never
  * finished), where "that isn't a Word document" about a file Word itself
  * wrote would read as the app being broken.
+ *
+ * `fileName` is `string | undefined` because @fastify/multipart's type for
+ * it lies: busboy classifies a part as a FILE when it has a filename OR
+ * when it declares `application/octet-stream`, so a nameless
+ * octet-stream field arrives here as a file with `filename === undefined`
+ * (fable review, finding 3, cosmetic). An empty one of those used to
+ * produce "undefined is empty (0 bytes)"; a non-empty one has no name to
+ * store in a NOT NULL column, and is not a resume upload any client of
+ * this app makes -- so it answers the same MISSING_RESUME_FILE_MESSAGE a
+ * request with no file part at all gets, which is also exactly what `main`
+ * answered for it before this ticket.
  */
 export function checkResumeUploadFormat(
-  fileName: string,
+  fileName: string | undefined,
   contentType: string,
   bytes: Buffer,
-): ResumeUploadRejection | null {
+): ResumeUploadFormatCheck {
   if (bytes.length === 0) {
     return {
-      // Zero-byte uploads were accepted outright before this ticket
-      // (file_size=0), and resume analysis on an empty file is guaranteed
-      // waste -- an Anthropic call that can only fail or hallucinate.
-      error: "empty_file",
-      message: `${fileName} is empty (0 bytes). Pick the file again, or re-save it from Word as .docx.`,
+      ok: false,
+      rejection: {
+        // Zero-byte uploads were accepted outright before this ticket
+        // (file_size=0), and resume analysis on an empty file is guaranteed
+        // waste -- an Anthropic call that can only fail or hallucinate.
+        error: "empty_file",
+        message: `${fileName ?? "That file"} is empty (0 bytes). Pick the file again, or re-save it from Word as .docx.`,
+      },
     };
   }
 
-  if (normalizeContentType(contentType) !== DOCX_CONTENT_TYPE) {
-    return { error: "unsupported_format", message: UNSUPPORTED_RESUME_FORMAT_MESSAGE };
-  }
-
-  if (!hasDocxDocumentPart(bytes)) {
+  if (fileName === undefined || fileName === "") {
     return {
-      error: "not_a_docx",
-      message: `${fileName} isn't a Word (.docx) document, even though it is labelled as one. Open it in Word or Google Docs and save it as .docx, then try again.`,
+      ok: false,
+      rejection: { error: "missing_file", message: MISSING_RESUME_FILE_MESSAGE },
     };
   }
 
-  return null;
+  // THE CHECK THAT DECIDES. Everything the declared type contributes is
+  // below, and only to word the refusal. `fileName` is echoed back so the
+  // caller gets it already narrowed to a string by the check above, rather
+  // than asserting that narrowing itself.
+  if (hasDocxDocumentPart(bytes)) {
+    return { ok: true, fileName, contentType: DOCX_CONTENT_TYPE };
+  }
+
+  if (normalizeContentType(contentType) === DOCX_CONTENT_TYPE) {
+    return {
+      ok: false,
+      rejection: {
+        error: "not_a_docx",
+        message: `${fileName} isn't a Word (.docx) document, even though it is labelled as one. Open it in Word or Google Docs and save it as .docx, then try again.`,
+      },
+    };
+  }
+
+  return {
+    ok: false,
+    rejection: { error: "unsupported_format", message: UNSUPPORTED_RESUME_FORMAT_MESSAGE },
+  };
 }

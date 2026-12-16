@@ -839,6 +839,33 @@ describe("POST /resumes -- .docx only, enforced server-side (ticket 87295d9)", (
     expect(await allResumeRows()).toHaveLength(0);
   });
 
+  it("accepts a genuine .docx declared application/octet-stream and STORES the canonical .docx type (fable review, finding 2)", async () => {
+    // The same canonicalization as the pre-auth door, through the same
+    // gate: the bytes have already proven the format, so the declared type
+    // is not allowed to decide -- and must not be what gets stored, since
+    // analysis dispatches on the STORED type and would otherwise skip this
+    // resume forever. `curl -F` and some Windows/Firefox paths send
+    // octet-stream for a real .docx.
+    const { app, session } = await signedIn("docx-octet@example.com");
+
+    const response = await postAs(app, session, {
+      fileName: "resume.docx",
+      contentType: "application/octet-stream",
+      content: TEST_DOCX,
+    });
+
+    expect(response.statusCode).toBe(200);
+    const created = response.json() as { contentType: string; formatSupported: boolean };
+    expect(created.contentType).toBe(DOCX_CONTENT_TYPE);
+    // formatSupported is computed from the stored contentType, so this is
+    // the same promise the pre-auth path's analysis assertion makes: titles
+    // are actually coming for this resume.
+    expect(created.formatSupported).toBe(true);
+
+    const rows = await pool.query<{ content_type: string }>("SELECT content_type FROM resumes");
+    expect(rows.rows.map((row) => row.content_type)).toEqual([DOCX_CONTENT_TYPE]);
+  });
+
   it("accepts a real .docx, including an upper-cased content type with parameters", async () => {
     const { app, user, session } = await signedIn("docx-ok@example.com");
 
