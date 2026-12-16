@@ -493,6 +493,27 @@ export default function PreferencesPage() {
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
+    // Wall-clock backstop, independent of loadSuggestions' retry loop
+    // below. SUGGESTION_RETRY_DELAYS_MS bounds the GAPS BETWEEN ANSWERS --
+    // it says nothing about how long any ONE `getSuggestedTitles()` call
+    // may take to answer, and that call has no AbortController or
+    // deadline of its own. A request that never settles (a resumed
+    // sleeping laptop, a dead-but-open keep-alive socket, a captive
+    // portal, a hung body read) would otherwise leave `suggestedTitles`
+    // `null` forever, which since this ticket means Save stays disabled
+    // forever -- exactly the "button must never be permanently stuck"
+    // failure mode this whole gate is conditioned on not having. This
+    // timer fires once, in wall time, at the same total the retry
+    // schedule would take if every answer came back instantly, and only
+    // ever WIDENS what's already there (`current ?? []`): it can never
+    // clobber titles that did arrive, and if a real answer lands after
+    // this fires, prefillDecidedRef is already set, so it's a no-op --
+    // identical to today's window-exhausted semantics.
+    const gateBackstop = setTimeout(
+      () => setSuggestedTitles((current) => current ?? []),
+      SUGGESTION_RETRY_DELAYS_MS.reduce((total, ms) => total + ms, 0),
+    );
+
     const prefillStillPossible = () =>
       !titlesTouchedRef.current && titleIncludeRef.current.length === 0;
 
@@ -534,6 +555,7 @@ export default function PreferencesPage() {
     return () => {
       cancelled = true;
       if (timer !== undefined) clearTimeout(timer);
+      clearTimeout(gateBackstop);
     };
   }, [loadState, configured]);
 

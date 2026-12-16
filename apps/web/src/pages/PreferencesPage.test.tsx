@@ -1539,10 +1539,26 @@ describe("PreferencesPage", () => {
     });
 
     it("renders the whole form immediately while suggestions are still loading, gating only Save (ticket 4c74773)", async () => {
-      // Never resolves during this test.
-      stubApi({ suggestions: new Promise<Response>(() => {}) });
+      // Never resolves during this test. Also stubs GET /resumes with one
+      // resume (stubApi's own fallback would hand back the preferences
+      // body for ANY other URL, including this one, which has no
+      // `resumes` field and so resolves to an empty list -- too empty to
+      // assert a resume checkbox is enabled below).
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((url: string, init?: RequestInit) => {
+          if (url === SUGGESTIONS_URL) return new Promise<Response>(() => {});
+          if (url === RESUMES_URL && (init?.method ?? "GET") === "GET") {
+            return Promise.resolve(jsonResponse({ resumes: [makeResume()] }));
+          }
+          return Promise.resolve(jsonResponse(EMPTY_PREFERENCES));
+        }),
+      );
 
       await renderReady();
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-checkbox-resume-1")).toBeInTheDocument();
+      });
 
       expect(screen.getByTestId("city-chip-input")).toBeInTheDocument();
       expect(screen.getByTestId("city-chip-input")).toBeEnabled();
@@ -1552,6 +1568,8 @@ describe("PreferencesPage", () => {
       expect(screen.getByTestId("data-source-checkbox-greenhouse")).toBeEnabled();
       expect(screen.getByTestId("title-chip-input")).toBeInTheDocument();
       expect(screen.getByTestId("title-chip-input")).toBeEnabled();
+      expect(screen.getByTestId("min-annual-salary-input")).toBeEnabled();
+      expect(screen.getByTestId("resume-checkbox-resume-1")).toBeEnabled();
       // Ticket 4c74773 deliberately changes this from the old
       // `toBeEnabled()` here: Save is now the ONE control gated while
       // analysis is in flight and suggestions haven't rendered yet --
@@ -1559,6 +1577,15 @@ describe("PreferencesPage", () => {
       // is precisely the "missed the chip moment" bug Nicole reported.
       // Cities/remote/data sources/titles above stay live, per the
       // ticket's "only Save is gated" scope.
+      //
+      // This check is a POINT IN TIME, immediately after render, with
+      // real (unadvanced) timers -- it asserts "disabled while pending",
+      // not "disabled forever". It stays true whether or not the
+      // wall-clock backstop below exists, since no time has passed for
+      // the backstop to fire. The "disabled forever" failure mode -- a
+      // suggestions request that never settles, with no backstop to
+      // bound it in wall time -- is covered, and proven, by its own test
+      // below with fake timers advanced past the bound.
       expect(screen.getByTestId("save-preferences-button")).toBeDisabled();
 
       const loading = screen.getByTestId("title-suggestions-loading");
@@ -2079,7 +2106,7 @@ describe("PreferencesPage", () => {
     });
 
     it("enables Save when the retry window exhausts with no suggestions", async () => {
-      stubPendingApi([{ suggestedTitles: [], pending: true }]);
+      const api = stubPendingApi([{ suggestedTitles: [], pending: true }]);
 
       await renderReady();
       expect(screen.getByTestId("save-preferences-button")).toBeDisabled();
@@ -2090,6 +2117,14 @@ describe("PreferencesPage", () => {
         expect(screen.getByTestId("save-preferences-button")).not.toBeDisabled();
       });
       expect(screen.queryByTestId("save-preferences-pending-reason")).not.toBeInTheDocument();
+      // Not just "Save ended up enabled" -- that's also what a fetch
+      // failure or a stray pending:false would produce, for the wrong
+      // reason, with the same green assertions above. Pin WHY: the retry
+      // loop actually ran its full schedule (the initial request plus one
+      // retry per entry in SUGGESTION_RETRY_DELAYS_MS), exactly matching
+      // the pre-existing assertion of this same shape near line 1847
+      // above for the identical "stops at the bound" scenario.
+      expect(api.suggestionCalls()).toBe(1 + SUGGESTION_RETRY_DELAYS_MS.length);
     });
 
     it("never disables Save at all when no analysis is in flight (behaves exactly as today)", async () => {
@@ -2107,6 +2142,86 @@ describe("PreferencesPage", () => {
 
       expect(screen.getByTestId("save-preferences-button")).not.toBeDisabled();
       expect(screen.queryByTestId("save-preferences-pending-reason")).not.toBeInTheDocument();
+    });
+
+    it("never disables Save for a returning user who deliberately saved an empty title list (configured, titleInclude: [])", async () => {
+      // CLEARED_AND_SAVED_PREFERENCES (design ticket 56050f5): `configured`
+      // is true with an EMPTY titleInclude -- the user saw suggested
+      // chips once, removed every one, and saved that on purpose. The
+      // suggestions effect's own `configured` short-circuit (above
+      // `prefillStillPossible`) must take this branch regardless of
+      // titleInclude's length, so this is a distinct case from both the
+      // non-empty-titleInclude test above (which could short-circuit on
+      // `titleInclude.length === 0` being false and never reach the
+      // `configured` check at all) and EMPTY_PREFERENCES (which is NOT
+      // configured and starts a real polling loop).
+      stubPendingApi([{ suggestedTitles: [], pending: true }], CLEARED_AND_SAVED_PREFERENCES);
+
+      await renderReady();
+
+      expect(screen.getByTestId("save-preferences-button")).not.toBeDisabled();
+      expect(screen.queryByTestId("save-preferences-pending-reason")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
+    });
+
+    it("re-enables Save via the wall-clock backstop when a suggestions request never settles at all (required fix 1)", async () => {
+      // Not "the retry window exhausts with no suggestions" above -- that
+      // scenario gets an ANSWER each time (pending: true) and exhausts the
+      // SCHEDULE. This is the different failure the schedule cannot catch:
+      // a single getSuggestedTitles() call that never resolves or rejects
+      // (a resumed sleeping laptop, a dead-but-open keep-alive socket, a
+      // captive portal, a hung body read). SUGGESTION_RETRY_DELAYS_MS
+      // bounds the GAPS BETWEEN answers, not how long any one answer may
+      // take, and getSuggestedTitles has no AbortController/deadline of
+      // its own -- so without a backstop that is independent of the
+      // retry loop, `suggestedTitles` stays `null` forever and Save stays
+      // disabled forever. Advancing well past BOUND_MS (15x, matching the
+      // reviewer's own 600,000ms proof) and asserting Save becomes
+      // enabled is what makes this test fail without the backstop.
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((url: string) =>
+          url === SUGGESTIONS_URL
+            ? new Promise<Response>(() => {})
+            : Promise.resolve(jsonResponse(EMPTY_PREFERENCES)),
+        ),
+      );
+
+      await renderReady();
+      expect(screen.getByTestId("save-preferences-button")).toBeDisabled();
+
+      await advance(BOUND_MS * 15);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).not.toBeDisabled();
+      });
+      expect(screen.queryByTestId("save-preferences-pending-reason")).not.toBeInTheDocument();
+    });
+
+    it("pins titlesTouched as a Save re-enable path: one keystroke in the title field mid-analysis re-enables Save (required fix 2 -- correct, must not change)", async () => {
+      // This is NOT a bug and must not be "fixed" by a future refactor.
+      // That same keystroke cancels the suggestions fetch outright,
+      // upstream and pre-existing (prefillStillPossible =
+      // !titlesTouchedRef.current && ..., ticket c025609): polling stops
+      // at the next check and the pre-fill effect refuses to touch a
+      // touched field even if titles do arrive later. So after this
+      // keystroke there are no suggestions left to miss, and holding Save
+      // disabled would show a reason ("Finding title suggestions...")
+      // that is no longer true -- nothing is going to render into this
+      // field now, touched or not.
+      stubPendingApi([{ suggestedTitles: [], pending: true }]);
+
+      await renderReady();
+      expect(screen.getByTestId("save-preferences-button")).toBeDisabled();
+      expect(screen.getByTestId("title-suggestions-loading")).toBeInTheDocument();
+
+      fireEvent.change(screen.getByTestId("title-chip-input"), {
+        target: { value: "Staff Eng" },
+      });
+
+      expect(screen.getByTestId("save-preferences-button")).not.toBeDisabled();
+      expect(screen.queryByTestId("save-preferences-pending-reason")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
     });
   });
 

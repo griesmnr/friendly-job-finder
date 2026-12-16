@@ -135,12 +135,15 @@ function SortOrderToggle({
 
 /**
  * How long to wait between each re-poll of GET /search/status while a run
- * is in progress (ticket 8d8d3d1). Same bounded-backoff SHAPE as
+ * is in progress (ticket 8d8d3d1). Same bounded-RETRY structure as
  * PreferencesPage's SUGGESTION_RETRY_DELAYS_MS (first check happens
  * immediately, with no delay -- see pollSearchStatus below -- then each
  * subsequent check waits this array's next entry; stops the moment the
  * run completes, on any fetch failure, or once the schedule runs out,
- * whichever comes first). Sums to ~97s rather than Preferences' ~42s: a
+ * whichever comes first) -- but no longer the same SHAPE: ticket 4c74773
+ * retimed Preferences' array to a flat ~2s cadence (it was a genuine
+ * backoff before that), while this array is still one. Sums to ~97s
+ * rather than Preferences' ~42s: a
  * live search run fans out across up to 8 external job-board adapters
  * (DATA_SOURCE_IDS) sequentially within runJobSearch, not one Claude call
  * over a single resume, so it's reasonable for it to take meaningfully
