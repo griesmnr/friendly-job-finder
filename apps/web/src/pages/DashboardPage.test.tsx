@@ -15,6 +15,19 @@ import { STATUS_ROW_ACCENT_CLASS } from "@/components/dashboard/statusVisuals";
 import { FIRST_SEARCH_PREFS_SAVE_FLAG } from "@/pages/PreferencesPage";
 import DashboardPage, { ApplicationRow, SEARCH_STATUS_POLL_DELAYS_MS } from "./DashboardPage.tsx";
 
+// Ticket 028607b: ApplyBot's UI is hidden behind APPLYBOT_UI_ENABLED
+// (lib/features.ts), which ships `false`. Every pre-existing test in this
+// file exercises the ENABLED behaviour, so the flag is forced ON here by
+// default -- that is what keeps the hidden feature covered (and therefore
+// not silently rotting) until it is switched back on. The "ApplyBot hidden"
+// describe at the bottom flips it off.
+const featureFlags = vi.hoisted(() => ({ applybotUiEnabled: true }));
+vi.mock("@/lib/features", () => ({
+  get APPLYBOT_UI_ENABLED() {
+    return featureFlags.applybotUiEnabled;
+  },
+}));
+
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -91,6 +104,7 @@ function makeApplication(
 
 describe("DashboardPage", () => {
   beforeEach(() => {
+    featureFlags.applybotUiEnabled = true;
     window.history.pushState({}, "", "/dashboard");
   });
 
@@ -6050,6 +6064,87 @@ describe("DashboardPage", () => {
         expect(buttonClasses).toContain("h-11");
         expect(buttonClasses).toContain("sm:h-9");
       });
+    });
+  });
+
+  describe("ApplyBot hidden (ticket 028607b, APPLYBOT_UI_ENABLED = false)", () => {
+    beforeEach(() => {
+      featureFlags.applybotUiEnabled = false;
+    });
+
+    function mockUnconfiguredUser(body: ListApplicationsResponse): ReturnType<typeof vi.fn> {
+      // Exactly the state in which every ApplyBot surface WOULD show with
+      // the flag on: applications exist, preferences unconfigured, nudge
+      // not dismissed.
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/application-preferences/nudge-dismissed")) {
+          return Promise.resolve(jsonResponse({ dismissed: false }));
+        }
+        if (url.includes("/application-preferences")) {
+          return Promise.resolve(jsonResponse({ configured: false }));
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      return fetchMock;
+    }
+
+    it("renders no ApplyBot surface on the dashboard", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [makeApplication({ id: "1", currentStatus: "backlog" })],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      mockUnconfiguredUser(body);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-row")).toBeInTheDocument();
+      });
+      // Let the preferences GETs settle so absence is not just "not loaded yet".
+      await waitFor(() => {
+        expect(screen.getByTestId("preferences-link")).toBeInTheDocument();
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      // 1. the card button
+      expect(screen.queryByTestId("apply-for-me-button")).not.toBeInTheDocument();
+      // 2. the card's "coming soon" line
+      expect(screen.queryByTestId("apply-for-me-toast")).not.toBeInTheDocument();
+      // 3. the nudge card
+      expect(screen.queryByTestId("application-preferences-nudge")).not.toBeInTheDocument();
+      // 4. the nudge's CTA
+      expect(screen.queryByTestId("application-preferences-nudge-cta")).not.toBeInTheDocument();
+      // 5. the header link
+      expect(screen.queryByTestId("application-preferences-link")).not.toBeInTheDocument();
+      // And by accessible name, not just test id.
+      expect(screen.queryByRole("button", { name: /apply with applybot/i })).toBeNull();
+      expect(screen.queryByRole("link", { name: /applybot preferences/i })).toBeNull();
+      // Non-ApplyBot neighbours are untouched.
+      expect(screen.getByTestId("settings-link")).toBeInTheDocument();
+      expect(screen.getByTestId("preferences-link")).toBeInTheDocument();
+    });
+
+    it("hides the 'coming soon' line even if the toast state had been set", () => {
+      const application = makeApplication({ id: "1", currentStatus: "backlog" });
+      const props = {
+        application,
+        applicationPreferencesConfigured: true,
+        onMarkedNotInterested: () => {},
+        onStatusConflict: async () => {},
+      };
+      featureFlags.applybotUiEnabled = true;
+      const { rerender } = render(<ApplicationRow {...props} />);
+      fireEvent.click(screen.getByTestId("apply-for-me-button"));
+      expect(screen.getByTestId("apply-for-me-toast")).toBeInTheDocument();
+
+      featureFlags.applybotUiEnabled = false;
+      rerender(<ApplicationRow {...props} />);
+      expect(screen.queryByTestId("apply-for-me-toast")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("apply-for-me-button")).not.toBeInTheDocument();
     });
   });
 });

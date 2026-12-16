@@ -34,6 +34,7 @@ import {
   runSearchNow,
 } from "@/lib/api";
 import { deriveDisplayName } from "@/lib/displayName";
+import { APPLYBOT_UI_ENABLED } from "@/lib/features";
 import { getTimeOfDayGreeting } from "@/lib/greeting";
 import { Link, navigate } from "@/lib/router";
 import { cn } from "@/lib/utils";
@@ -1484,13 +1485,15 @@ export default function DashboardPage() {
                 >
                   Search preferences
                 </Link>
-                <Link
-                  to="/application-preferences"
-                  data-testid="application-preferences-link"
-                  className="flex min-h-11 items-center justify-end text-right text-sm font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline sm:min-h-0"
-                >
-                  ApplyBot preferences
-                </Link>
+                {APPLYBOT_UI_ENABLED ? (
+                  <Link
+                    to="/application-preferences"
+                    data-testid="application-preferences-link"
+                    className="flex min-h-11 items-center justify-end text-right text-sm font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline sm:min-h-0"
+                  >
+                    ApplyBot preferences
+                  </Link>
+                ) : null}
               </div>
               {/*
                 "Run search now" (ticket 8d8d3d1, epic c8d2314's final
@@ -1632,7 +1635,8 @@ export default function DashboardPage() {
           still in flight (a flash on every load) or forever if it fails
           (opus review, df4a5db).
         */}
-        {applications.length > 0 &&
+        {APPLYBOT_UI_ENABLED &&
+          applications.length > 0 &&
           applicationPreferencesConfigured === false &&
           applicationPreferencesNudgeDismissed === false && (
             <ApplicationPreferencesNudge onDismiss={handleDismissApplicationPreferencesNudge} />
@@ -2129,7 +2133,7 @@ export function ApplicationRow({
               {actionError}
             </span>
           ) : null}
-          {showApplyForMeToast ? (
+          {APPLYBOT_UI_ENABLED && showApplyForMeToast ? (
             <span className="text-xs text-muted-foreground" data-testid="apply-for-me-toast">
               ApplyBot isn't built yet -- coming soon
             </span>
@@ -2162,7 +2166,7 @@ export function ApplicationRow({
               </a>
             </Button>
           ) : null}
-          {showApplyForMe ? (
+          {APPLYBOT_UI_ENABLED && showApplyForMe ? (
             <Button
               type="button"
               variant="ghost"
