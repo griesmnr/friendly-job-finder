@@ -370,17 +370,28 @@ function normalizeContentType(contentType: string): string {
  * attempt is made). Exported (ticket b16765a) so a resume's upload
  * response can tell the caller UP FRONT, synchronously and without
  * spending an API call, whether this resume will ever get suggested
- * titles or a match score -- see src/resumes/routes.ts's
- * toResumeSummaryResponse, which is this function's only caller today.
+ * titles -- see src/resumes/routes.ts's toResumeSummaryResponse, which is
+ * this function's only caller today.
+ *
+ * NOT A PREDICTOR OF MATCH SCORING (review fix on b16765a, 2026-12-15):
+ * src/matching/scoring.ts's createClaudeScoreJob does not call this
+ * function at all -- it dispatches on the resume's actual BYTES
+ * (looksLikePdf/looksLikeDocxZip), independent of the declared content
+ * type this function reads. A resume this function reports as
+ * unsupported can still be scored if its bytes are a readable PDF or
+ * .docx regardless of label (e.g. a .docm, which is a zip containing
+ * word/document.xml); the two pipelines are deliberately not unified --
+ * see ResumeSummaryResponse.formatSupported's own doc comment
+ * (packages/shared/src/index.ts) for why.
  *
  * WHY THIS MATTERS (the ticket's "make the skip visible" requirement):
- * before this ticket, a resume of an unsupported format got no titles and
- * no score, and the only way to learn that was to wait for chips that
- * would never arrive. This function lets ResumeSummaryResponse.
- * formatSupported say so immediately, straight from the upload response,
- * with no new database column and no race against the async analysis
- * scheduler (createResumeAnalysisScheduler) -- support is a property of
- * the content type alone, decidable before any analysis even runs.
+ * before this ticket, a resume of an unsupported format got no titles,
+ * and the only way to learn that was to wait for chips that would never
+ * arrive. This function lets ResumeSummaryResponse.formatSupported say so
+ * immediately, straight from the upload response, with no new database
+ * column and no race against the async analysis scheduler
+ * (createResumeAnalysisScheduler) -- support is a property of the content
+ * type alone, decidable before any analysis even runs.
  */
 export function isSupportedResumeContentType(contentType: string): boolean {
   const normalized = normalizeContentType(contentType);

@@ -716,18 +716,35 @@ export interface ResumeSummaryResponse {
   selectedForScoring: boolean;
   createdAt: string;
   /**
-   * Ticket b16765a: true when `contentType` is a format the resume-analysis
-   * and match-scoring pipeline understands (PDF or .docx today) -- see
-   * apps/api/src/resumes/analysis.ts's isSupportedResumeContentType, the
-   * single source of truth this is computed from. false means suggested
-   * titles and a match score will NEVER arrive for this resume, no matter
-   * how long the caller waits or re-polls -- that was previously silent
-   * (a resume of an unrecognized format just sat with no titles and no
-   * score, indistinguishable from "analysis hasn't finished yet"). apps/web
-   * does not yet render this field anywhere; see that ticket's PM report
-   * for why (an unrelated change was active in the one page that would
-   * show it) -- it is here so a web change can read it without any further
-   * apps/api work.
+   * Ticket b16765a: true when `contentType` is a format the resume-ANALYSIS
+   * step (suggested titles/summary) understands (PDF or .docx today) -- see
+   * apps/api/src/resumes/analysis.ts's isSupportedResumeContentType, which
+   * this is computed from directly, and which analysis.ts's own analyze()
+   * dispatches on the same way, so for ANALYSIS this is a reliable
+   * predictor: false means suggested titles will never arrive for this
+   * resume, no matter how long the caller waits or re-polls -- that was
+   * previously silent (a resume of an unrecognized format just sat with no
+   * titles, indistinguishable from "analysis hasn't finished yet").
+   *
+   * NOT a reliable predictor for MATCH SCORING (review fix on b16765a,
+   * 2026-12-15): src/matching/scoring.ts's createClaudeScoreJob does NOT
+   * consult isSupportedResumeContentType -- it dispatches on the resume's
+   * actual BYTES (looksLikePdf / looksLikeDocxZip), ignoring the declared
+   * contentType entirely. So a resume whose declared contentType makes this
+   * false (e.g. a .docm, or any mislabelled upload) can still score if its
+   * bytes happen to be a readable PDF or a valid .docx zip -- formatSupported
+   * false here does NOT mean "no match score", only "no suggested titles".
+   * Narrowing this field to one pipeline rather than unifying the two
+   * dispatch paths was a deliberate choice: scoring's byte-sniffing exists
+   * to score a resume correctly labelled OR mislabelled, which is a
+   * genuinely different question from "what did the upload declare", and
+   * collapsing them would change scoring's own behavior, which is out of
+   * this ticket's scope.
+   *
+   * apps/web does not yet render this field anywhere; see that ticket's PM
+   * report for why (an unrelated change was active in the one page that
+   * would show it) -- it is here so a web change can read it without any
+   * further apps/api work.
    */
   formatSupported: boolean;
 }

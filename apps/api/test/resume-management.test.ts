@@ -81,13 +81,13 @@ async function signInAs(userId: string): Promise<string> {
  * itself returns. */
 async function createLinkedResume(
   userId: string,
-  overrides: { name?: string; fileName?: string } = {},
+  overrides: { name?: string; fileName?: string; contentType?: string } = {},
 ): Promise<Resume> {
   const correlationTokenHash = `resume-mgmt-test-${randomUUID()}`;
   const created = await createAnonymousResumeUpload({
     correlationTokenHash,
     fileName: overrides.fileName ?? "resume.pdf",
-    contentType: "application/pdf",
+    contentType: overrides.contentType ?? "application/pdf",
     fileBytes: Buffer.from("test resume bytes"),
     name: overrides.name,
   });
@@ -186,6 +186,38 @@ describe("GET /resumes", () => {
     ]);
     // Never leaks the raw bytes.
     expect(JSON.stringify(body)).not.toContain("test resume bytes");
+  });
+
+  it("reports formatSupported: false for a resume of an unsupported content type (b16765a review fix 2)", async () => {
+    // The adversarial review on b16765a found this field had ZERO route
+    // coverage: hardcoding `formatSupported: true` in
+    // toResumeSummaryResponse (src/resumes/routes.ts) left the full api
+    // suite unchanged -- 1864 passed / 14 skipped either way. This test
+    // is what makes that mutation fail: an image upload (a real,
+    // supported-by-the-file-picker case -- upload does no content-type
+    // validation, ticket b16765a's own notes) must come back false, not
+    // true, so a hardcoded/dropped formatSupported is caught here.
+    const app = buildApp({ logger: false });
+    const user = await createUser("unsupported-format@example.com");
+    const token = await signInAs(user.id);
+
+    const resume = await createLinkedResume(user.id, {
+      name: "Photo Of My Resume",
+      fileName: "resume.png",
+      contentType: "image/png",
+    });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/resumes",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as { resumes: Array<{ id: string; formatSupported: boolean }> };
+    const found = body.resumes.find((r) => r.id === resume.id);
+    expect(found).toBeDefined();
+    expect(found?.formatSupported).toBe(false);
   });
 
   it("never returns another user's resumes (ownership, tested with a real second user)", async () => {

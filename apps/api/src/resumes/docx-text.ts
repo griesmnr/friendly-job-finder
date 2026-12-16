@@ -42,7 +42,9 @@ import { strFromU8, unzipSync } from "fflate";
  * spacing INSIDE each run's own text (`xml:space="preserve"`) -- there is
  * no need to know where one run ends and the next begins, only that they
  * are read in order. That is what makes extraction simple where editing
- * is not.
+ * is not. (Fixes 3 and 4 below, from the b16765a adversarial review, DO
+ * need a little more care about nesting than that paragraph suggests --
+ * see extractBodyText and stripMcFallback.)
  *
  * WHAT THIS DELIBERATELY DOES NOT DO:
  *  - Headers, footers, footnotes, endnotes. A resume's contact details
@@ -58,6 +60,37 @@ import { strFromU8, unzipSync } from "fflate";
  *    alongside the DrawingML original -- spike finding 4(a)): stripped
  *    before extraction, specifically to avoid reading every text box's
  *    content TWICE and duplicating it in the prompt.
+ *
+ * SIZE LIMITS (review fix 1, 2026-12-15 -- blocking, denial-of-service).
+ * Before this fix, extractDocxText called `unzipSync(bytes)` with no
+ * filter, so EVERY entry in the zip was eagerly inflated into memory,
+ * including the ~99% of a .docx this module never reads (media, fonts,
+ * embedded objects). The reviewer measured a 409 KB upload (one tiny
+ * document.xml, one padded word/media/pad.bin) costing +403 MB RSS and
+ * ~1s of BLOCKED EVENT LOOP -- at MAX_RESUME_SIZE_BYTES (10 MB,
+ * src/resumes/config.ts) that extrapolates to an OOM of the whole API
+ * process, i.e. denial of service for every user, not just the one
+ * uploading. Separately, a 150 KB upload with a 44 MB document.xml
+ * produced tens of millions of characters of extracted text, sent
+ * verbatim to Anthropic in a text block, once per job in a scoring batch.
+ * This is exactly the hazard this module's own header above cites to
+ * justify rejecting LibreOffice ("a new attack surface for arbitrary user
+ * files") -- it just hadn't been applied to itself.
+ *
+ * Two independent caps now exist, both BEFORE the expensive step they
+ * guard:
+ *  - MAX_DOCUMENT_XML_INFLATED_BYTES, checked via fflate's `filter` using
+ *    the zip entry's declared (pre-inflation) `originalSize`, so an
+ *    oversized or non-document.xml entry is never decompressed at all --
+ *    this is what fixes the RSS/event-loop hazard.
+ *  - MAX_EXTRACTED_TEXT_CHARS, checked on the decoded text BEFORE the
+ *    final trim/empty check, so an adversarial document.xml that is
+ *    almost entirely one giant `<w:t>` run (and so stays under the first
+ *    cap while still producing an enormous string) can't reach the
+ *    Anthropic call either.
+ * Both limits are generous relative to a real resume and nowhere near the
+ * sizes that caused the measured damage -- see each constant's own
+ * comment for the specific numbers.
  */
 
 /** The content type a browser/OS sends for a modern Word document. */
@@ -65,6 +98,37 @@ export const DOCX_CONTENT_TYPE =
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 
 const DOCUMENT_XML_PART = "word/document.xml";
+
+/**
+ * Upper bound on word/document.xml's INFLATED (uncompressed) size, checked
+ * against the zip entry's declared `originalSize` before fflate inflates
+ * anything (see this module's header comment, "SIZE LIMITS").
+ *
+ * 5 MiB. A real resume's document.xml -- even a multi-page one with tables,
+ * headers and heavy formatting -- is virtually always well under 1 MB: the
+ * bulk of a resume's visible text is a few thousand characters, and OOXML's
+ * per-run markup overhead, while real, doesn't multiply that into megabytes.
+ * 5 MiB leaves an order of magnitude of headroom for a document.xml
+ * genuinely more complex than anything a resume plausibly is, while being
+ * tiny next to MAX_RESUME_SIZE_BYTES (10 MB, the whole upload's cap) -- so
+ * even a crafted entry that lies about its declared size up to this limit
+ * inflates to something the process can absorb trivially, nowhere near the
+ * 403 MB/~1s the reviewer measured with no cap at all.
+ */
+export const MAX_DOCUMENT_XML_INFLATED_BYTES = 5 * 1024 * 1024;
+
+/**
+ * Upper bound on the FINAL extracted text's length, checked after decoding
+ * and paragraph extraction, before the empty-string check (see this
+ * module's header comment, "SIZE LIMITS"). A resume's visible text is
+ * normally a few thousand characters; 200,000 is generous enough to never
+ * reject a real one (even an unusually long multi-page CV) while staying
+ * far below the token cost of the 44 MB/tens-of-millions-of-characters
+ * case the reviewer demonstrated, and far below MAX_DOCUMENT_XML_INFLATED_BYTES
+ * itself, so a document.xml that is almost entirely one oversized `<w:t>`
+ * run still gets caught here even though it passed the first cap.
+ */
+export const MAX_EXTRACTED_TEXT_CHARS = 200_000;
 
 /**
  * Cheap pre-check: every zip (and so every .docx) starts with this local
@@ -79,8 +143,13 @@ export function looksLikeDocxZip(bytes: Buffer): boolean {
 /**
  * Extracts the visible body text of a .docx file's main document part, one
  * paragraph per line, or `null` when `bytes` cannot be read as a resume at
- * all: not a zip, a zip with no `word/document.xml` part, or one whose
- * extracted text is empty/whitespace-only.
+ * all: not a zip, a zip with no `word/document.xml` part, that part
+ * declaring a larger-than-allowed inflated size, one whose extracted text
+ * is empty/whitespace-only, or one whose extracted text is implausibly
+ * long (see MAX_DOCUMENT_XML_INFLATED_BYTES/MAX_EXTRACTED_TEXT_CHARS above
+ * -- those two cases are indistinguishable from "unreadable" to every
+ * caller, which is the right outcome: this module's job is producing a
+ * resume's text, and a file that fails either cap isn't behaving like one).
  *
  * THE GUARD THIS FUNCTION EXISTS TO ENFORCE (spike finding, "guard-test"):
  * fflate's `unzipSync` does NOT throw for a well-formed zip that simply
@@ -88,14 +157,29 @@ export function looksLikeDocxZip(bytes: Buffer): boolean {
  * `undefined`, which would otherwise silently become an empty string
  * rather than a caught error, and callers would see "a resume with no
  * text" instead of "this upload could not be read". Checked explicitly
- * below rather than trusted to naturally throw.
+ * below rather than trusted to naturally throw. The SAME `files[...]
+ * === undefined` check also now covers "document.xml exists but declared
+ * an inflated size over MAX_DOCUMENT_XML_INFLATED_BYTES" -- the `filter`
+ * callback below excludes it from `files` for that reason too, so it's
+ * indistinguishable from "not present" by the time this line runs.
  */
 export function extractDocxText(bytes: Buffer): string | null {
   if (!looksLikeDocxZip(bytes)) return null;
 
   let files: Record<string, Uint8Array>;
   try {
-    files = unzipSync(bytes);
+    // Review fix 1: filter BEFORE inflating, not after. Only
+    // word/document.xml is ever decompressed -- every other entry (media,
+    // fonts, embedded objects, the ~99% of a real .docx this module never
+    // reads) is skipped by fflate without being touched, and even
+    // document.xml itself is skipped if its DECLARED (pre-inflation) size
+    // already exceeds the cap. `originalSize` comes straight from the
+    // zip's central directory, so this check costs nothing -- no bytes
+    // are inflated to make it.
+    files = unzipSync(bytes, {
+      filter: (file) =>
+        file.name === DOCUMENT_XML_PART && file.originalSize <= MAX_DOCUMENT_XML_INFLATED_BYTES,
+    });
   } catch {
     return null;
   }
@@ -111,7 +195,8 @@ export function extractDocxText(bytes: Buffer): string | null {
   }
 
   const text = extractBodyText(xml).trim();
-  return text === "" ? null : text;
+  if (text === "" || text.length > MAX_EXTRACTED_TEXT_CHARS) return null;
+  return text;
 }
 
 /**
@@ -122,29 +207,159 @@ export function extractDocxText(bytes: Buffer): string | null {
  * complexity", since nothing is written back, but the pattern-matching
  * approach is kept for consistency and because it is genuinely simpler
  * than standing up a DOM for a read-only walk of one part.
+ *
+ * DEPTH-AWARE, not a flat split (review fix 3, 2026-12-15 -- blocking).
+ * The previous implementation split the whole XML on every `<w:p...>` it
+ * saw and truncated each resulting chunk at its FIRST `</w:p>`. That's
+ * wrong whenever a `<w:p>` is NESTED inside another one -- which happens
+ * for every inline text box: its content lives in its own paragraph(s)
+ * inside a `<w:txbxContent>` that sits INSIDE the enclosing paragraph's
+ * own `<w:p>...</w:p>` span. A flat split can't tell the inner
+ * paragraph's close tag from the outer one's, so it truncates the OUTER
+ * paragraph's raw XML at the inner paragraph's close -- silently
+ * dropping any outer text that came after the text box in the same
+ * paragraph (e.g. "BEFORE <text box> AFTER" loses " AFTER" entirely).
+ *
+ * The walk below tracks paragraph nesting with an explicit stack: each
+ * `<w:p>` is pushed into the output as soon as it's SEEN OPENING (so
+ * output order follows where each paragraph starts, not which one
+ * happens to close first), and its raw XML is accumulated from
+ * possibly-discontiguous slices as the walk passes over it -- the
+ * enclosing paragraph's capture simply PAUSES while a nested one is open
+ * and RESUMES right after it closes, which is exactly the text the old
+ * code lost.
  */
 function extractBodyText(xml: string): string {
-  // mc:AlternateContent wraps a text box as TWO copies of the same visible
-  // text: mc:Choice (DrawingML, what modern Word renders) and mc:Fallback
-  // (VML, for older readers). Drop the fallback copy before reading --
-  // spike finding 4(a): a naive read sees text-box content twice (18
-  // paragraphs where the document has 12), which would hand the model the
-  // same resume bullet twice.
-  const withoutFallback = xml.replace(/<mc:Fallback\b[^>]*>[\s\S]*?<\/mc:Fallback>/g, "");
+  const withoutFallback = stripMcFallback(xml);
 
-  // Every paragraph starts with a `<w:p` element (optionally with
-  // attributes, e.g. `<w:p w:rsidR="...">`, or none, `<w:p>`); `<w:pPr>`
-  // (paragraph PROPERTIES) and `<w:ppr>`-like tags never match because the
-  // character right after "<w:p" is neither a space nor ">" for them.
-  const paragraphChunks = withoutFallback.split(/<w:p[ >]/).slice(1);
+  // Matches `<w:p>`, `<w:p w:rsidR="...">`, `</w:p>` and the self-closing
+  // `<w:p/>`/`<w:p w:rsidR="..."/>`, but never `<w:pPr>` (paragraph
+  // PROPERTIES) or similar: after the literal "w:p", the next character
+  // must be whitespace, "/" or ">" for any of these alternatives to
+  // match, and "P" (as in "pPr") is none of those, so the attempt fails
+  // at that position and the regex simply doesn't match there.
+  const tagPattern = /<(\/)?w:p(?:\s[^>]*)?(\/)?>/g;
 
-  const paragraphs = paragraphChunks.map((chunk) => {
-    const closeIndex = chunk.indexOf("</w:p>");
-    const body = closeIndex === -1 ? chunk : chunk.slice(0, closeIndex);
-    return extractParagraphText(body);
-  });
+  interface ParagraphFrame {
+    raw: string[];
+  }
+  const paragraphs: ParagraphFrame[] = [];
+  const stack: ParagraphFrame[] = [];
+  let cursor = 0;
+  let match: RegExpExecArray | null;
 
-  return paragraphs.join("\n");
+  // biome-ignore lint/suspicious/noAssignInExpressions: standard matchAll-free regex walk, needed to track open/close pairs with a stack (matchAll can't express that).
+  while ((match = tagPattern.exec(withoutFallback)) !== null) {
+    const isClose = match[1] === "/";
+    const isVoid = match[2] === "/";
+    const tagStart = match.index;
+    const tagEnd = tagPattern.lastIndex;
+
+    if (isVoid) {
+      // `<w:p/>` -- an empty paragraph with no body of its own. Whatever
+      // came since the last tag belongs to the innermost paragraph still
+      // open, if any (same as for a real open/close pair below); if none
+      // is open, that text is outside any paragraph (e.g. between
+      // `<w:body>` and the first `<w:p>`) and has never been kept.
+      if (stack.length > 0) {
+        stack[stack.length - 1].raw.push(withoutFallback.slice(cursor, tagStart));
+      }
+      paragraphs.push({ raw: [] });
+      cursor = tagEnd;
+      continue;
+    }
+
+    if (!isClose) {
+      // Opening a paragraph. Flush the text since the last tag into
+      // whichever paragraph is currently innermost (the one THIS new
+      // paragraph is nested inside), then start a new frame for it.
+      if (stack.length > 0) {
+        stack[stack.length - 1].raw.push(withoutFallback.slice(cursor, tagStart));
+      }
+      const frame: ParagraphFrame = { raw: [] };
+      paragraphs.push(frame);
+      stack.push(frame);
+      cursor = tagEnd;
+    } else {
+      // Closing a paragraph. Flush the text since the last tag into the
+      // paragraph that's closing (always the innermost one open), then
+      // pop it so the ENCLOSING paragraph, if any, resumes capturing
+      // right after this close tag -- that resumed capture is exactly
+      // what fix 3 restores.
+      const closing = stack.pop();
+      closing?.raw.push(withoutFallback.slice(cursor, tagStart));
+      cursor = tagEnd;
+    }
+  }
+
+  return paragraphs.map((p) => extractParagraphText(p.raw.join(""))).join("\n");
+}
+
+/**
+ * Removes every `<mc:Fallback>...</mc:Fallback>` span from `xml` --
+ * mc:AlternateContent wraps a text box (or any feature with an
+ * older-reader fallback: grouped shapes, charts) as TWO copies of the
+ * same visible text: mc:Choice (DrawingML, what modern Word renders) and
+ * mc:Fallback (VML, for older readers). Dropping the fallback copy avoids
+ * reading every such element's content TWICE and duplicating it in the
+ * prompt (spike finding 4(a): a naive read saw text-box content twice, 18
+ * paragraphs where the document has 12).
+ *
+ * DEPTH-AWARE, not a non-greedy regex (review fix 4, 2026-12-15 --
+ * blocking). The previous implementation was
+ * `xml.replace(/<mc:Fallback\b[^>]*>[\s\S]*?<\/mc:Fallback>/g, "")` --
+ * non-greedy, so for a Fallback that itself contains a NESTED
+ * mc:AlternateContent/mc:Choice/mc:Fallback (a grouped shape, or a chart
+ * inside a text box), the match stops at the INNER `</mc:Fallback>`
+ * instead of the outer one, leaving everything the outer fallback had
+ * AFTER that point -- the rest of the VML duplicate this function exists
+ * to remove -- sitting in the text untouched. That is the exact
+ * duplication this function exists to prevent, reappearing one level
+ * deeper.
+ *
+ * Fixed by counting depth on `<mc:Fallback>`/`</mc:Fallback>` tags alone
+ * (ignoring mc:Choice/mc:AlternateContent, which don't need tracking for
+ * this): a removal span starts at the first open tag seen at depth 0 and
+ * ends at the close tag that brings the count back to 0, i.e. the TRUE
+ * matching close, however many Fallback-within-Fallback levels sit
+ * between them -- so everything nested inside an outer Fallback is
+ * removed along with it regardless of its own internal structure.
+ */
+function stripMcFallback(xml: string): string {
+  const tagPattern = /<\/?mc:Fallback\b[^>]*>/g;
+  let result = "";
+  let cursor = 0;
+  let depth = 0;
+  let match: RegExpExecArray | null;
+
+  // biome-ignore lint/suspicious/noAssignInExpressions: regex walk needs the match object to decide open/close/self-closing, matchAll can't branch mid-iteration this way.
+  while ((match = tagPattern.exec(xml)) !== null) {
+    const tag = match[0];
+    const isClose = tag.startsWith("</");
+    const isSelfClosing = !isClose && tag.endsWith("/>");
+
+    if (isSelfClosing) {
+      // `<mc:Fallback/>` -- an empty fallback with no body. Nothing to
+      // strip inside it and it carries no visible text itself, so it's
+      // left exactly where it is; depth is unaffected.
+      continue;
+    }
+
+    if (!isClose) {
+      if (depth === 0) {
+        result += xml.slice(cursor, match.index);
+      }
+      depth++;
+    } else {
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) {
+        cursor = match.index + tag.length;
+      }
+    }
+  }
+
+  result += xml.slice(cursor);
+  return result;
 }
 
 /**

@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { DOCX_CONTENT_TYPE, extractDocxText, looksLikeDocxZip } from "../src/resumes/docx-text.js";
+import {
+  DOCX_CONTENT_TYPE,
+  MAX_DOCUMENT_XML_INFLATED_BYTES,
+  MAX_EXTRACTED_TEXT_CHARS,
+  extractDocxText,
+  looksLikeDocxZip,
+} from "../src/resumes/docx-text.js";
 import {
   buildTestDocx,
   buildTestDocxWithBody,
@@ -130,6 +136,107 @@ describe("extractDocxText", () => {
   it("returns null for a document whose body has no visible text", () => {
     expect(extractDocxText(buildTestDocx([]))).toBeNull();
     expect(extractDocxText(buildTestDocx(["   ", ""]))).toBeNull();
+  });
+
+  // ------------------------------------------------------------------------
+  // Adversarial review fixes (b16765a, 2026-12-15, MERGE WITH FIXES). Each
+  // block below pins one of the four BLOCKING findings with the reviewer's
+  // own probe shape, rebuilt as an invented in-memory fixture per this
+  // file's own fixture-realism rule.
+  // ------------------------------------------------------------------------
+
+  describe("fix 1 -- size caps (unbounded decompression / unbounded extracted text, DoS)", () => {
+    it("rejects a word/document.xml whose declared inflated size exceeds the cap, without inflating it", () => {
+      // A real document.xml this large would already have been rejected by
+      // extraction failing outright before this fix existed to measure
+      // against -- what this pins is that the REJECTION happens, not what
+      // it costs (that's measured separately, outside the suite, against
+      // the reviewer's own hostile fixtures -- see the PM report for the
+      // RSS/time numbers). `filter` sees this size from the zip's central
+      // directory before any inflation, so this fixture is cheap to build
+      // and cheap to run despite the large declared size.
+      const filler = "x".repeat(MAX_DOCUMENT_XML_INFLATED_BYTES + 1024);
+      const body = `<w:p><w:r><w:t xml:space="preserve">${filler}</w:t></w:r></w:p>`;
+      expect(extractDocxText(buildTestDocxWithBody(body))).toBeNull();
+    });
+
+    it("rejects extracted text over the character cap even when word/document.xml itself is well under the byte cap", () => {
+      // Proves the two caps in docx-text.ts are independent guards, not
+      // one check wearing two names: this document.xml is a few hundred
+      // KB, nowhere near MAX_DOCUMENT_XML_INFLATED_BYTES, but its single
+      // run's visible text alone exceeds MAX_EXTRACTED_TEXT_CHARS.
+      const filler = "y".repeat(MAX_EXTRACTED_TEXT_CHARS + 1);
+      const body = `<w:p><w:r><w:t xml:space="preserve">${filler}</w:t></w:r></w:p>`;
+      const bytes = buildTestDocxWithBody(body);
+      expect(filler.length + 100).toBeLessThan(MAX_DOCUMENT_XML_INFLATED_BYTES);
+      expect(extractDocxText(bytes)).toBeNull();
+    });
+
+    it("still extracts text comfortably under both caps", () => {
+      // A real resume is nowhere near either limit -- this just confirms
+      // the caps above aren't so tight they reject ordinary input.
+      const text = "x".repeat(10_000);
+      const body = `<w:p><w:r><w:t xml:space="preserve">${text}</w:t></w:r></w:p>`;
+      expect(extractDocxText(buildTestDocxWithBody(body))).toBe(text);
+    });
+  });
+
+  describe("fix 3 -- text after an inline text box in the same paragraph is no longer dropped", () => {
+    it("keeps the enclosing paragraph's text both before AND after a nested text box paragraph", () => {
+      // The reviewer's repro, rebuilt with real OOXML wrapper elements:
+      // one outer <w:p> whose first run says "BEFORE ", then a text box
+      // (<w:drawing><wps:txbx><w:txbxContent>) whose OWN <w:p> says
+      // "INSIDEBOX", then the outer paragraph's THIRD run says " AFTER".
+      // The previous split-on-every-<w:p> implementation truncated the
+      // outer paragraph's raw XML at the text box's closing </w:p> --
+      // the FIRST </w:p> found -- so " AFTER" was silently dropped. Fixed:
+      // " AFTER" survives (concatenated onto the end of the outer
+      // paragraph's text, following this module's existing "no inserted
+      // spaces between runs" rule), and the text box's own paragraph
+      // appears as its own separate line, not merged into the outer one.
+      const body =
+        '<w:p><w:r><w:t xml:space="preserve">BEFORE </w:t></w:r>' +
+        "<w:r><w:drawing><wps:txbx><w:txbxContent>" +
+        '<w:p><w:r><w:t xml:space="preserve">INSIDEBOX</w:t></w:r></w:p>' +
+        "</w:txbxContent></wps:txbx></w:drawing></w:r>" +
+        '<w:r><w:t xml:space="preserve"> AFTER</w:t></w:r></w:p>';
+      const text = extractDocxText(buildTestDocxWithBody(body));
+      expect(text).toBe("BEFORE  AFTER\nINSIDEBOX");
+      // The specific regression this fixes: " AFTER" must appear somewhere.
+      expect(text).toContain("AFTER");
+    });
+  });
+
+  describe("fix 4 -- nested mc:AlternateContent no longer re-duplicates the fallback copy", () => {
+    it("strips an outer mc:Fallback in its entirety, including a nested mc:AlternateContent inside it", () => {
+      // The reviewer's repro: an mc:Choice with its own text, and an
+      // mc:Fallback that -- instead of being plain VML -- itself contains
+      // a NESTED mc:AlternateContent (a grouped shape or chart-in-a-text-box
+      // would produce this), followed by more fallback-only text after
+      // that nested element closes. The previous non-greedy regex
+      // (`[\s\S]*?<\/mc:Fallback>`) stopped at the INNER </mc:Fallback>,
+      // leaving everything after it -- OUTER-FALLBACK-TEXT, the rest of
+      // the VML duplicate this function exists to remove -- in the
+      // output. Fixed: depth-aware counting finds the TRUE matching close
+      // of the OUTER mc:Fallback, so the whole span, nested content
+      // included, is removed and only the mc:Choice text survives.
+      const body =
+        "<w:p><w:r><mc:AlternateContent>" +
+        '<mc:Choice Requires="wps"><w:r><w:t xml:space="preserve">CHOICE-TEXT</w:t></w:r></mc:Choice>' +
+        "<mc:Fallback>" +
+        "<mc:AlternateContent>" +
+        '<mc:Choice Requires="wps"><w:r><w:t xml:space="preserve">INNER-CHOICE-TEXT</w:t></w:r></mc:Choice>' +
+        '<mc:Fallback><w:r><w:t xml:space="preserve">INNER-FALLBACK-TEXT</w:t></w:r></mc:Fallback>' +
+        "</mc:AlternateContent>" +
+        '<w:r><w:t xml:space="preserve">OUTER-FALLBACK-TEXT</w:t></w:r>' +
+        "</mc:Fallback>" +
+        "</mc:AlternateContent></w:r></w:p>";
+      const text = extractDocxText(buildTestDocxWithBody(body));
+      expect(text).toBe("CHOICE-TEXT");
+      // The specific regression this fixes: none of the fallback copy's
+      // text -- inner or outer -- may leak into the result.
+      expect(text).not.toContain("FALLBACK-TEXT");
+    });
   });
 });
 
