@@ -8,12 +8,15 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import {
   addResume,
   getPreferences,
+  getSession,
   getSuggestedTitles,
   listResumes,
   renameResume,
   savePreferences,
   saveSelectedResumesForScoring,
 } from "@/lib/api";
+import type { PreferencesDraft } from "@/lib/prefsDraft";
+import { clearPrefsDraft, loadPrefsDraft, savePrefsDraft } from "@/lib/prefsDraft";
 import { Link, navigate } from "@/lib/router";
 
 type LoadState = "loading" | "redirecting" | "error" | "ready";
@@ -353,6 +356,33 @@ export default function PreferencesPage() {
   // and the same underlying "saved row exists" signal.
   const [configured, setConfigured] = useState(false);
 
+  // Unsaved-draft persistence (ticket bcbb1ee). `userId` is resolved
+  // alongside GET /preferences in the load effect below, purely to KEY
+  // the localStorage draft per signed-in user -- see prefsDraft.ts's
+  // module comment for why that's a privacy requirement, not a nicety.
+  // `null` covers both "not yet known" and "couldn't be determined" --
+  // every draft feature below (restore, auto-persist, clear-on-save,
+  // clear-on-sign-out) is simply disabled while this is null, which is
+  // the SAFE failure mode: guessing a user id wrong risks showing one
+  // user another's draft, skipping the feature for one visit doesn't.
+  const [userId, setUserId] = useState<string | null>(null);
+  // True only once an actual stored draft was found and applied for this
+  // user this visit -- see the load effect below. Drives the "Restored
+  // your unsaved changes" banner; never set merely because a draft
+  // COULD have existed, so a user who never had one sees nothing new.
+  const [draftRestored, setDraftRestored] = useState(false);
+  // The server-derived snapshot (GET /preferences, before any draft
+  // overlay is applied), captured once in the load effect so
+  // "Discard" (next to the restored-draft banner) can revert to it
+  // without a second network round trip.
+  const serverSnapshotRef = useRef<PreferencesDraft | null>(null);
+  // Guards the auto-persist effect below against writing a no-op draft
+  // (one identical to whatever was just loaded) the moment the page
+  // becomes ready -- see that effect's own comment for the full
+  // reasoning. Also reset to false by discardDraft, for the same reason:
+  // the fields it resets are a SYNC to server state, not a new edit.
+  const persistArmedRef = useRef(false);
+
   useEffect(() => {
     titleIncludeRef.current = titleInclude;
   }, [titleInclude]);
@@ -362,7 +392,11 @@ export default function PreferencesPage() {
 
     async function load() {
       try {
-        const result = await getPreferences();
+        // Fetched TOGETHER with GET /preferences, not after it -- see the
+        // draft-restore block below for why a user id that resolved a
+        // render or two late would break the precedence this ticket cares
+        // about.
+        const [result, sessionResult] = await Promise.all([getPreferences(), getSession()]);
         if (cancelled) return;
 
         if (!result.ok) {
@@ -371,6 +405,13 @@ export default function PreferencesPage() {
             // 401 redirect (router.tsx's module comment): an unasked-for
             // redirect should not leave "/preferences" as a Back-able
             // history entry.
+            //
+            // No known user id to clear a draft for at this point -- this
+            // is the FIRST load of the visit, so `userId` state has never
+            // been set yet. That's fine: the per-user key (prefsDraft.ts)
+            // is what actually prevents one user from ever being shown
+            // another's draft, not this clear -- see this component's
+            // `userId` state comment above.
             setLoadState("redirecting");
             navigate("/", { replace: true });
             return;
@@ -396,6 +437,91 @@ export default function PreferencesPage() {
         setMinAnnualSalaryDraft(formatSalaryForDisplay(result.data.minAnnualSalaryUsd ?? null));
         setMinAnnualSalaryError(null);
         setConfigured(result.data.configured);
+
+        // Resolves the signed-in user id, purely to KEY the draft below
+        // (see this component's `userId` state comment above). Same
+        // never-validated posture as result.data throughout this effect:
+        // a failed session fetch, or a 200 body missing `user.id` (an
+        // older/mocked response shape), just leaves `currentUserId` null,
+        // which disables every draft feature for this visit -- the safe
+        // failure mode.
+        const currentUserId =
+          sessionResult.ok && typeof sessionResult.data?.user?.id === "string"
+            ? sessionResult.data.user.id
+            : null;
+        setUserId(currentUserId);
+
+        // The server snapshot, captured BEFORE any draft overlay below --
+        // this is what "Discard" (next to the restored-draft banner)
+        // reverts to, without a second network round trip.
+        const serverSnapshot: PreferencesDraft = {
+          titleInclude: result.data.titleInclude,
+          nearLocations: result.data.nearLocations,
+          remoteOk: result.data.remoteOk,
+          expandNearbyCities: result.data.expandNearbyCities ?? false,
+          dataSources: result.data.dataSources,
+          minAnnualSalaryUsd: result.data.minAnnualSalaryUsd ?? null,
+          minAnnualSalaryDraft: formatSalaryForDisplay(result.data.minAnnualSalaryUsd ?? null),
+        };
+        serverSnapshotRef.current = serverSnapshot;
+
+        // DRAFT RESTORE -- the real correctness question this ticket
+        // calls out. Applied HERE, inside the same setState pass as the
+        // server values above and strictly BEFORE setLoadState("ready"),
+        // rather than in a later effect keyed off loadState === "ready":
+        // that's what guarantees the form the user first sees already
+        // reflects the merged (server + draft) state, with no
+        // intermediate render of empty/server-only fields, and what makes
+        // this deterministic against the suggestions/pre-fill effects
+        // below -- neither does anything until loadState flips to
+        // "ready", so by the time they can run, the draft has already
+        // landed.
+        //
+        // PRECEDENCE, spelled out:
+        //   1. Server (GET /preferences) answers first, always -- every
+        //      field above is set from it unconditionally, exactly as
+        //      before this ticket.
+        //   2. A restored draft, if one exists for this user, OVERWRITES
+        //      every field it carries, unconditionally -- including over
+        //      a non-empty server value. Deliberate: a draft only ever
+        //      exists because the user edited something after the last
+        //      load/save and never clicked Save, so by definition it is
+        //      MORE RECENT than whatever the server has. (A successful
+        //      save always clears the draft -- see handleSave below --
+        //      so a draft and a freshly-saved server value can never
+        //      both be "current" at once.)
+        //   3. Title suggestions (the separate effect further below)
+        //      only ever reach titleInclude through the EXISTING pre-fill
+        //      effect, whose own guard already requires titleInclude to
+        //      be EMPTY before touching it. Restoring the draft first
+        //      means a draft with a non-empty titleInclude (even one the
+        //      user never saved) blocks suggestions from overwriting it,
+        //      exactly like a saved or freshly-typed title already does
+        //      -- no new rule needed, just making sure the draft lands
+        //      before that effect's one-shot decision does (guaranteed
+        //      by #1 above: a title fetch takes at least one more network
+        //      round trip than this synchronous block can). A draft with
+        //      an EMPTY titleInclude (user hadn't reached titles yet)
+        //      leaves that guard's condition exactly as it would be with
+        //      no draft at all, so suggestions still pre-fill normally.
+        if (currentUserId !== null) {
+          const draft = loadPrefsDraft(currentUserId);
+          if (draft !== null) {
+            setTitleInclude(draft.titleInclude);
+            setNearLocations(draft.nearLocations);
+            setRemoteOk(draft.remoteOk);
+            setExpandNearbyCities(draft.expandNearbyCities);
+            setDataSources(draft.dataSources);
+            setMinAnnualSalaryUsd(draft.minAnnualSalaryUsd);
+            setMinAnnualSalaryDraft(draft.minAnnualSalaryDraft);
+            // Recomputed from the restored draft string, never trusted as
+            // stored -- same posture the field's own onChange/onBlur
+            // handlers already have toward minAnnualSalaryDraft.
+            setMinAnnualSalaryError(parseSalaryInput(draft.minAnnualSalaryDraft).error);
+            setDraftRestored(true);
+          }
+        }
+
         setLoadState("ready");
       } catch {
         if (!cancelled) setLoadState("error");
@@ -408,6 +534,60 @@ export default function PreferencesPage() {
       cancelled = true;
     };
   }, []);
+
+  // Auto-persists the draft (ticket bcbb1ee) -- fires on every change to
+  // any field this ticket scopes in, once the page is `ready` and a
+  // `userId` is known (both null/"loading" mean there's nothing safe to
+  // key a write with yet). Writing straight from state on every change,
+  // rather than from each individual onChange handler, is deliberate:
+  // every one of these fields already funnels through plain `useState`
+  // setters, so watching the state itself is the one place that's
+  // guaranteed to see every edit, present and future, without having to
+  // remember to add a persist call to a new handler later.
+  //
+  // THE FIRST RUN AFTER "ready" IS DELIBERATELY SKIPPED (persistArmedRef).
+  // Without this, the very first time the page becomes ready, this
+  // effect would fire with the just-loaded (server + restored-draft)
+  // values and write them straight back out again -- a "draft" that is
+  // really just an echo of what was already loaded, with nothing unsaved
+  // in it. A user who changes nothing and reloads would then see the
+  // "Restored your unsaved changes" banner on every single visit, which
+  // is exactly the false alarm the ticket's "indicator appears only when
+  // a draft was actually restored" criterion rules out. Arming on the
+  // SECOND run (the first real edit, whenever it comes) fixes that.
+  //
+  // discardDraft (below) deliberately resets this ref back to `false`
+  // before it resets the fields to the server snapshot, for the identical
+  // reason: those resets are a SYNC back to server state, not a new edit,
+  // and without re-disarming, this effect would otherwise fire right
+  // after discardDraft's own setState calls and immediately write the
+  // just-cleared draft straight back into localStorage.
+  useEffect(() => {
+    if (loadState !== "ready" || userId === null) return;
+    if (!persistArmedRef.current) {
+      persistArmedRef.current = true;
+      return;
+    }
+    savePrefsDraft(userId, {
+      titleInclude,
+      nearLocations,
+      remoteOk,
+      expandNearbyCities,
+      dataSources,
+      minAnnualSalaryUsd,
+      minAnnualSalaryDraft,
+    });
+  }, [
+    loadState,
+    userId,
+    titleInclude,
+    nearLocations,
+    remoteOk,
+    expandNearbyCities,
+    dataSources,
+    minAnnualSalaryUsd,
+    minAnnualSalaryDraft,
+  ]);
 
   // Loads the signed-in user's resumes (ticket 7dff538). Deliberately a
   // SEPARATE fetch/effect from GET /preferences above, since it's a
@@ -609,6 +789,38 @@ export default function PreferencesPage() {
     );
   }
 
+  /**
+   * "Discard" next to the restored-draft banner (ticket bcbb1ee). Drops
+   * the stored draft and reverts every field it covers back to the
+   * server snapshot captured at load time (serverSnapshotRef) -- no
+   * second GET /preferences round trip needed, since that snapshot is
+   * exactly what the server last answered.
+   *
+   * Resets persistArmedRef to false BEFORE the field resets below: those
+   * resets are about to fire the auto-persist effect's dependencies
+   * (titleInclude et al. are all changing), and without re-disarming it
+   * first, that effect would immediately write the just-cleared draft
+   * straight back into localStorage -- see that effect's own comment.
+   */
+  function discardDraft() {
+    if (userId !== null) {
+      clearPrefsDraft(userId);
+    }
+    const snapshot = serverSnapshotRef.current;
+    if (snapshot !== null) {
+      persistArmedRef.current = false;
+      setTitleInclude(snapshot.titleInclude);
+      setNearLocations(snapshot.nearLocations);
+      setRemoteOk(snapshot.remoteOk);
+      setExpandNearbyCities(snapshot.expandNearbyCities);
+      setDataSources(snapshot.dataSources);
+      setMinAnnualSalaryUsd(snapshot.minAnnualSalaryUsd);
+      setMinAnnualSalaryDraft(snapshot.minAnnualSalaryDraft);
+      setMinAnnualSalaryError(null);
+    }
+    setDraftRestored(false);
+  }
+
   const selectedResumeCount = resumes.filter((resume) => resume.selectedForScoring).length;
   const atResumeSelectionCap = selectedResumeCount >= MAX_SELECTED_RESUMES_FOR_SCORING;
 
@@ -740,6 +952,17 @@ export default function PreferencesPage() {
         // Same handling as handleSave's own 401 below and as the GET
         // /preferences load above -- replace, not push, for the same
         // reason they give.
+        //
+        // Also clears this user's draft (ticket bcbb1ee): a 401 is this
+        // app's one actual signal that the session just ended (there is
+        // no separate sign-out flow in apps/web yet -- see prefsDraft.ts
+        // callers for the other two). `userId` is known here, unlike the
+        // GET /preferences load effect's own 401 branch, because this
+        // action only runs after that load already succeeded earlier in
+        // the same visit.
+        if (userId !== null) {
+          clearPrefsDraft(userId);
+        }
         setLoadState("redirecting");
         navigate("/", { replace: true });
         return;
@@ -812,12 +1035,28 @@ export default function PreferencesPage() {
       });
       if (!result.ok) {
         if (result.status === 401) {
+          // Clears this user's draft (ticket bcbb1ee) -- same reasoning
+          // as handleAddResume's own 401 branch above: this is this
+          // app's one actual "the session just ended" signal, and
+          // `userId` is already known by the time a save can happen.
+          if (userId !== null) {
+            clearPrefsDraft(userId);
+          }
           setLoadState("redirecting");
           navigate("/", { replace: true });
           return;
         }
         setSaveState("error");
         return;
+      }
+      // A successful save clears the draft (ticket bcbb1ee): PUT
+      // /preferences just persisted exactly these fields server-side, so
+      // a stale draft must never shadow them on the next load. Cleared
+      // here, not inside the load effect's "no draft" path, so there is
+      // no window where a reload between this line and the redirect
+      // below could still see the old draft.
+      if (userId !== null) {
+        clearPrefsDraft(userId);
       }
       setNearbyCityWarnings(result.data.nearbyCityWarnings ?? []);
       // Ticket 772ab97: `configured` here is still whatever GET
@@ -894,6 +1133,32 @@ export default function PreferencesPage() {
             Tell me what to look for, and I'll use this once job search execution exists -- for now
             this just saves.
           </p>
+          {/*
+            Restore indicator (ticket bcbb1ee). Only ever shown when the
+            load effect above actually found and applied a stored draft
+            for this user (`draftRestored`) -- never merely because one
+            COULD have existed -- so a user who never had unsaved typing
+            to lose sees nothing new here. "Discard" reverts every
+            draft-covered field back to the server snapshot captured at
+            load time, for a user who'd rather start clean than keep
+            typing over the restored values.
+          */}
+          {draftRestored && (
+            <output
+              data-testid="prefs-draft-restored-banner"
+              className="mt-4 block text-sm text-muted-foreground"
+            >
+              Restored your unsaved changes from last time.{" "}
+              <button
+                type="button"
+                data-testid="prefs-draft-discard-button"
+                onClick={discardDraft}
+                className="underline underline-offset-4 hover:text-foreground"
+              >
+                Discard
+              </button>
+            </output>
+          )}
         </div>
 
         <div className="flex flex-col gap-6">
