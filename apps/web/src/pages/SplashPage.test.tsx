@@ -857,6 +857,195 @@ describe("SplashPage", () => {
   });
 
   /**
+   * ticket dba7bb4: an explicit Save control beside the resume-name input,
+   * because Nicole found that pressing Enter "doesn't read as saving".
+   * The save behaviour itself (handleNameBlur, exercised by the describe
+   * block above) is UNCHANGED -- this button calls that exact function,
+   * so these tests are about the affordance: the button appearing, its
+   * enabled/disabled state and label tracking nameSaveState (the SAME
+   * state the status line above already uses), and Enter/blur continuing
+   * to work alongside it.
+   */
+  describe("Save button next to the resume name input (ticket dba7bb4)", () => {
+    function stubUploadAndNameSave(nameSaveBody: unknown = { name: "Frontend Resume" }) {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/onboarding/resume/name")) {
+            return Promise.resolve(jsonResponse(nameSaveBody));
+          }
+          return Promise.resolve(new Response(null, { status: 200 }));
+        }),
+      );
+    }
+
+    async function uploadAndGetNameInput() {
+      const file = new File(["%PDF-1.4 fake resume"], "Frontend_Resume.pdf", {
+        type: "application/pdf",
+      });
+      const input = screen.getByTestId("resume-upload-input") as HTMLInputElement;
+      fireEvent.change(input, { target: { files: [file] } });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-upload-status").textContent).toMatch(/got it/i);
+      });
+
+      return screen.getByRole("textbox", { name: /resume name/i }) as HTMLInputElement;
+    }
+
+    it("renders a Save button next to the name input, disabled with a visible reason when there is nothing to save yet", async () => {
+      stubUploadAndNameSave();
+      await renderSplash();
+      await uploadAndGetNameInput();
+
+      const saveButton = screen.getByTestId("resume-name-save-button") as HTMLButtonElement;
+      expect(saveButton).toBeInTheDocument();
+      expect(saveButton).toBeDisabled();
+      expect(saveButton.textContent).toMatch(/save/i);
+
+      // Ticket 4c74773's house rule: a disabled Save button must say why,
+      // not just grey out silently. The field hasn't been touched since
+      // the upload assigned it "Resume 1", so the reason is "nothing
+      // changed", not an empty-name rejection.
+      expect(screen.getByTestId("resume-name-save-button-reason").textContent).toMatch(
+        /no changes to save/i,
+      );
+    });
+
+    it("enables the button once the field differs from the last saved name, and saves on click -- without needing Enter or blur", async () => {
+      stubUploadAndNameSave({ name: "Frontend Resume" });
+      await renderSplash();
+      const nameInput = await uploadAndGetNameInput();
+      const saveButton = screen.getByTestId("resume-name-save-button") as HTMLButtonElement;
+
+      fireEvent.change(nameInput, { target: { value: "Frontend Resume" } });
+      expect(saveButton).not.toBeDisabled();
+      expect(screen.queryByTestId("resume-name-save-button-reason")).not.toBeInTheDocument();
+
+      fireEvent.click(saveButton);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-name-save-status").textContent).toMatch(/saved/i);
+      });
+
+      const nameCalls = vi
+        .mocked(fetch)
+        .mock.calls.filter(([input]) =>
+          (typeof input === "string" ? input : (input as URL).toString()).includes(
+            "/onboarding/resume/name",
+          ),
+        );
+      // Exactly one PATCH -- clicking Save does not also fire a second
+      // save via a stray blur (see the onMouseDown preventDefault on the
+      // button in SplashPage.tsx).
+      expect(nameCalls).toHaveLength(1);
+      expect(nameInput.value).toBe("Frontend Resume");
+
+      // Having just saved successfully, the field now matches
+      // savedResumeName again, so the button goes back to disabled with
+      // the same "nothing to save" reason -- the button and the "Saved."
+      // status line never disagree.
+      expect(saveButton).toBeDisabled();
+      expect(screen.getByTestId("resume-name-save-button-reason").textContent).toMatch(
+        /no changes to save/i,
+      );
+    });
+
+    it("shows 'Saving...' on the button itself while a save is in flight, matching nameSaveState, and disables it against a second click", async () => {
+      let resolveFetch: (value: Response) => void = () => {};
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/onboarding/resume/name")) {
+            return new Promise<Response>((resolve) => {
+              resolveFetch = resolve;
+            });
+          }
+          return Promise.resolve(new Response(null, { status: 200 }));
+        }),
+      );
+
+      await renderSplash();
+      const nameInput = await uploadAndGetNameInput();
+      const saveButton = screen.getByTestId("resume-name-save-button") as HTMLButtonElement;
+
+      fireEvent.change(nameInput, { target: { value: "In Flight" } });
+      fireEvent.click(saveButton);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-name-save-status").textContent).toMatch(/saving/i);
+      });
+      // Same state driving both: the button's own label and disabled-ness
+      // track nameSaveState exactly like the status line does, not a
+      // second piece of state that could drift from it.
+      expect(saveButton.textContent).toMatch(/saving/i);
+      expect(saveButton).toBeDisabled();
+      // Not the "nothing to save" reason -- a save already being in
+      // flight explains itself via the label, so no redundant reason
+      // text renders underneath while it is.
+      expect(screen.queryByTestId("resume-name-save-button-reason")).not.toBeInTheDocument();
+
+      await act(async () => {
+        resolveFetch(jsonResponse({ name: "In Flight" }));
+        await Promise.resolve();
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-name-save-status").textContent).toMatch(/saved/i);
+      });
+    });
+
+    it("Enter still saves -- the existing keydown-triggered blur path is untouched by the new button", async () => {
+      stubUploadAndNameSave({ name: "Enter Saved" });
+      await renderSplash();
+      const nameInput = await uploadAndGetNameInput();
+
+      nameInput.focus();
+      fireEvent.change(nameInput, { target: { value: "Enter Saved" } });
+      fireEvent.keyDown(nameInput, { key: "Enter" });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-name-save-status").textContent).toMatch(/saved/i);
+      });
+
+      const nameCalls = vi
+        .mocked(fetch)
+        .mock.calls.filter(([input]) =>
+          (typeof input === "string" ? input : (input as URL).toString()).includes(
+            "/onboarding/resume/name",
+          ),
+        );
+      expect(nameCalls).toHaveLength(1);
+      expect(nameInput.value).toBe("Enter Saved");
+    });
+
+    it("blur still saves with the button present -- tabbing away commits the edit same as before", async () => {
+      stubUploadAndNameSave({ name: "Blurred Save" });
+      await renderSplash();
+      const nameInput = await uploadAndGetNameInput();
+
+      fireEvent.change(nameInput, { target: { value: "Blurred Save" } });
+      fireEvent.blur(nameInput);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-name-save-status").textContent).toMatch(/saved/i);
+      });
+
+      const nameCalls = vi
+        .mocked(fetch)
+        .mock.calls.filter(([input]) =>
+          (typeof input === "string" ? input : (input as URL).toString()).includes(
+            "/onboarding/resume/name",
+          ),
+        );
+      expect(nameCalls).toHaveLength(1);
+      expect(nameInput.value).toBe("Blurred Save");
+    });
+  });
+
+  /**
    * ticket dbfdf5a: handleFile bumped requestGenerationRef (added by
    * 5069124, for the name-save flow) but never captured it to recheck
    * after its own `await uploadResume(file)`, so two overlapping uploads
