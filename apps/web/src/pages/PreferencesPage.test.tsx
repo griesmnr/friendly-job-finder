@@ -1705,25 +1705,32 @@ describe("PreferencesPage", () => {
       expect(screen.queryByTestId("preferences-error")).not.toBeInTheDocument();
     });
 
-    it("renders the job titles field at the bottom of the form, after every other field and just before Save", async () => {
+    it("renders the resume section immediately above job titles, after every other field and just before Save (ticket adafdf7)", async () => {
       stubApi();
       await renderReady();
 
+      const resumeCard = screen.getByTestId("resume-selection-card");
       const titleCard = screen.getByTestId("title-card");
       const follows = (earlier: HTMLElement, later: HTMLElement) =>
         Boolean(earlier.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING);
 
-      expect(follows(screen.getByTestId("city-chip-input"), titleCard)).toBe(true);
-      expect(follows(screen.getByTestId("remote-ok-checkbox"), titleCard)).toBe(true);
-      expect(follows(screen.getByTestId("data-source-checkbox-usajobs"), titleCard)).toBe(true);
+      expect(follows(screen.getByTestId("city-chip-input"), resumeCard)).toBe(true);
+      expect(follows(screen.getByTestId("remote-ok-checkbox"), resumeCard)).toBe(true);
+      expect(follows(screen.getByTestId("data-source-checkbox-usajobs"), resumeCard)).toBe(true);
+      expect(follows(resumeCard, titleCard)).toBe(true);
       expect(follows(titleCard, screen.getByTestId("save-preferences-button"))).toBe(true);
-      // Ticket 7dff538: the resume-selection card is the one thing between
-      // the title card and the save row now (it's a separate resource
-      // from SearchPreferencesResponse -- see ResumeLoadState's own doc
-      // comment in PreferencesPage.tsx for why it isn't folded into the
-      // same Save button) -- nothing else is unaccounted for.
-      expect(titleCard.nextElementSibling).toBe(screen.getByTestId("resume-selection-card"));
-      expect(screen.getByTestId("resume-selection-card").nextElementSibling).toContainElement(
+      // Ticket adafdf7 (item 1 of design df070c1): resume now renders
+      // immediately above job titles, with nothing else between them, so
+      // the titles the resume generates read directly below it. Job
+      // titles is still the last field before the save row -- see the
+      // "deliberately the LAST field" comment above the title Card in
+      // PreferencesPage.tsx. After this reorder it is last both on
+      // screen and among savePreferences's own fields, so that comment
+      // still holds as written (on main, the Resume card rendered below
+      // it, so the comment was arguably less true before this change
+      // than after).
+      expect(resumeCard.nextElementSibling).toBe(titleCard);
+      expect(titleCard.nextElementSibling).toContainElement(
         screen.getByTestId("save-preferences-button"),
       );
     });
@@ -2296,6 +2303,274 @@ describe("PreferencesPage", () => {
       });
 
       expect(screen.getByTestId("resume-rename-save-r1")).toBeDisabled();
+    });
+
+    // Ticket adafdf7: the resume section (this describe block) now
+    // renders immediately above the title card, above the main form's
+    // own fields too. A pure JSX reorder can still silently drop a field
+    // from the main PUT -- see this ticket's own "THE TEST THAT MATTERS"
+    // -- so this loads a fully-populated preferences object, edits EVERY
+    // field the main Save button sends, interacts with every resume
+    // control that moved (a selection toggle and a full add-a-resume
+    // submission), and only then asserts the main PUT body is exactly
+    // the edited object, with every field present and the two save paths
+    // (main form vs. resume endpoints) still independent.
+    it("saves every main-form field, byte-identical, after interacting with every resume control (ticket adafdf7)", async () => {
+      const STARTING_PREFERENCES: SearchPreferencesResponse = {
+        titleInclude: ["Staff Engineer"],
+        nearLocations: ["Portland, OR"],
+        remoteOk: true,
+        expandNearbyCities: false,
+        nearbyCityWarnings: [],
+        dataSources: ["usajobs", "greenhouse"],
+        minAnnualSalaryUsd: 100_000,
+        configured: true,
+      };
+      const api = stubResumeApi({
+        preferences: STARTING_PREFERENCES,
+        initialResumes: [
+          makeResume({ id: "r1", name: "Resume 1", selectedForScoring: false }),
+          makeResume({ id: "r2", name: "Resume 2", selectedForScoring: true }),
+        ],
+      });
+      await renderResumesReady();
+
+      // Exercise every resume control that moved, before touching the
+      // main form at all.
+      fireEvent.click(screen.getByTestId("resume-checkbox-r1"));
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-checkbox-r1")).toBeChecked();
+      });
+
+      const file = new File(["%PDF-1.4"], "resume.pdf", { type: "application/pdf" });
+      fireEvent.change(screen.getByTestId("add-resume-file-input"), {
+        target: { files: [file] },
+      });
+      fireEvent.click(screen.getByTestId("add-resume-submit"));
+      await waitFor(() => {
+        expect(screen.getAllByTestId(/^resume-row-/)).toHaveLength(3);
+      });
+
+      // Now edit every field the main Save button sends.
+      const titleInput = screen.getByTestId("title-chip-input");
+      fireEvent.change(titleInput, { target: { value: "Backend Engineer" } });
+      fireEvent.keyDown(titleInput, { key: "Enter" });
+
+      const cityInput = screen.getByTestId("city-chip-input");
+      fireEvent.change(cityInput, { target: { value: "Austin, TX" } });
+      fireEvent.keyDown(cityInput, { key: "Enter" });
+
+      fireEvent.click(screen.getByTestId("remote-ok-checkbox")); // true -> false
+      fireEvent.click(screen.getByTestId("expand-nearby-cities-checkbox")); // false -> true
+      fireEvent.click(screen.getByTestId("data-source-checkbox-greenhouse")); // drop greenhouse
+      fireEvent.click(screen.getByTestId("data-source-checkbox-ashby")); // add ashby
+      fireEvent.change(screen.getByTestId("min-annual-salary-input"), {
+        target: { value: "$150,000" },
+      });
+      expect(screen.queryByTestId("min-annual-salary-error")).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByTestId("save-preferences-button"));
+
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/dashboard");
+      });
+
+      const putCalls = api.fetchMock.mock.calls.filter(
+        ([url, init]) =>
+          url === "/api/preferences" &&
+          ((init as RequestInit | undefined)?.method ?? "GET") === "PUT",
+      );
+      expect(putCalls).toHaveLength(1);
+      const [, init] = putCalls[0] as [string, RequestInit];
+      expect(JSON.parse(init.body as string)).toEqual({
+        titleInclude: ["Staff Engineer", "Backend Engineer"],
+        nearLocations: ["Portland, OR", "Austin, TX"],
+        remoteOk: false,
+        expandNearbyCities: true,
+        dataSources: ["usajobs", "ashby"],
+        minAnnualSalaryUsd: 150_000,
+      });
+      // The resume interactions went through their own endpoints, not
+      // the main preferences PUT -- the two save paths stayed
+      // independent across the reorder (see ResumeLoadState's doc
+      // comment in PreferencesPage.tsx for why they must).
+      expect(api.getSelectedForScoringCalls()).toHaveLength(1);
+    });
+  });
+
+  // Ticket 6a18ebe: every control needs an accessible name computed the
+  // way a user agent/screen reader computes it. getByLabelText is the
+  // honest check -- it throws for exactly the inputs a screen reader
+  // would announce as bare, unlike asserting an attribute is merely
+  // present. Each test below resolves the SAME element two ways (by
+  // label text and by its existing data-testid) to prove the label is
+  // actually wired to that control, not just present somewhere on the
+  // page.
+  describe("accessible labels (ticket 6a18ebe)", () => {
+    it("the minimum-salary input is reachable by its visible label", async () => {
+      stubApi();
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      expect(screen.getByLabelText("Minimum salary")).toBe(
+        screen.getByTestId("min-annual-salary-input"),
+      );
+    });
+
+    it("associates the minimum-salary error with its input via aria-describedby once the error appears", async () => {
+      stubApi();
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      const input = screen.getByTestId("min-annual-salary-input");
+      expect(input).not.toHaveAttribute("aria-describedby");
+
+      // "120.000" is review fix 1's rejected-decimal-point case (see
+      // parseSalaryInput's own doc comment) -- any of this field's four
+      // tested error cases would do here, this just needs ONE.
+      fireEvent.change(input, { target: { value: "120.000" } });
+
+      const error = screen.getByTestId("min-annual-salary-error");
+      expect(error).toHaveAttribute("id");
+      expect(input).toHaveAttribute("aria-describedby", error.id);
+    });
+
+    it("removes aria-describedby from the minimum-salary input once the error is corrected", async () => {
+      stubApi();
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      const input = screen.getByTestId("min-annual-salary-input");
+
+      // Raise the error first (same case as the test above), then correct
+      // it. The regression this guards against: if a refactor made the
+      // error condition sticky, aria-describedby would keep pointing at a
+      // removed element id and announce nothing -- the exact silent
+      // failure this ticket exists to prevent.
+      fireEvent.change(input, { target: { value: "120.000" } });
+      expect(screen.getByTestId("min-annual-salary-error")).toBeInTheDocument();
+      expect(input).toHaveAttribute("aria-describedby");
+
+      fireEvent.change(input, { target: { value: "120000" } });
+
+      expect(screen.queryByTestId("min-annual-salary-error")).not.toBeInTheDocument();
+      expect(input).not.toHaveAttribute("aria-describedby");
+    });
+
+    it("the Cities and Job titles chip inputs are reachable by their card headings", async () => {
+      stubApi();
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      expect(screen.getByLabelText("Cities")).toBe(screen.getByTestId("city-chip-input"));
+      expect(screen.getByLabelText("Job titles")).toBe(screen.getByTestId("title-chip-input"));
+    });
+
+    it("associates the Cities input with its unresolved-location warnings via aria-describedby", async () => {
+      const saved: SearchPreferencesResponse = {
+        ...EMPTY_PREFERENCES,
+        nearLocations: ["Nowhereville"],
+        nearbyCityWarnings: ['Couldn\'t match "Nowhereville" to a real place.'],
+      };
+      stubApi({ preferences: saved });
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      const input = screen.getByTestId("city-chip-input");
+      const warnings = screen.getByTestId("nearby-city-warnings");
+      expect(warnings).toHaveAttribute("id");
+      expect(input).toHaveAttribute("aria-describedby", warnings.id);
+    });
+
+    it("removes aria-describedby from the Cities input once a save resolves the warnings", async () => {
+      const saved: SearchPreferencesResponse = {
+        ...EMPTY_PREFERENCES,
+        nearLocations: ["Nowhereville"],
+        nearbyCityWarnings: ['Couldn\'t match "Nowhereville" to a real place.'],
+      };
+      stubApi({ preferences: saved });
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      const input = screen.getByTestId("city-chip-input");
+      expect(screen.getByTestId("nearby-city-warnings")).toBeInTheDocument();
+      expect(input).toHaveAttribute("aria-describedby");
+
+      // Same "NEVER SILENT" shape as the test above, but this time the
+      // save response resolves the warning -- same regression concern as
+      // the minimum-salary test above: aria-describedby must disappear
+      // along with the warnings element, not keep pointing at a removed id.
+      const resolved: SearchPreferencesResponse = {
+        ...saved,
+        nearbyCityWarnings: [],
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(resolved)));
+      fireEvent.click(screen.getByTestId("save-preferences-button"));
+
+      await waitFor(() => {
+        expect(screen.queryByTestId("nearby-city-warnings")).not.toBeInTheDocument();
+      });
+      expect(input).not.toHaveAttribute("aria-describedby");
+    });
+
+    it("the add-a-resume name and file inputs have accessible names", async () => {
+      stubResumeApi();
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.queryByTestId("resume-list-loading")).not.toBeInTheDocument();
+      });
+
+      expect(screen.getByLabelText("Resume name")).toBe(
+        screen.getByTestId("add-resume-name-input"),
+      );
+      expect(screen.getByLabelText("Resume file")).toBe(
+        screen.getByTestId("add-resume-file-input"),
+      );
+    });
+
+    it("a resume's rename input has an accessible name naming that resume", async () => {
+      stubResumeApi({ initialResumes: [makeResume({ id: "r1", name: "Old Name" })] });
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-row-r1")).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByTestId("resume-rename-button-r1"));
+
+      expect(screen.getByLabelText("New name for Old Name")).toBe(
+        screen.getByTestId("resume-rename-input-r1"),
+      );
+    });
+
+    it("a CardTitle that did not opt in via htmlFor still renders a plain div", async () => {
+      // This is the entire safety argument for touching card.tsx's shared
+      // CardTitle at all: only call sites that pass htmlFor render a
+      // <label>, and every other CardTitle on the page (and the rest of
+      // the app -- e.g. DashboardPage's "Nothing to show yet",
+      // SplashPage's "Sign in with Google") must be completely unaffected.
+      // The "Remote" card on this page never opts in, so it's the
+      // concrete regression case: if a refactor ever defaulted htmlFor to
+      // "" instead of leaving it undefined, every CardTitle in the app
+      // would turn into a label pointing at nothing.
+      stubApi();
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      expect(screen.getByText("Remote").tagName).toBe("DIV");
     });
   });
 });

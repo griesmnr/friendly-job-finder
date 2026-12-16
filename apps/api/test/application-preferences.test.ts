@@ -639,6 +639,11 @@ describe("PUT /application-preferences validation: rejected with 400, nothing wr
     ["an ftp GitHub URL", { ...NICOLE, githubUrl: "ftp://github.com/example" }, "githubUrl"],
     ["a control character", { ...NICOLE, city: "Port\u0000land" }, "city"],
     ["an over-long name", { ...NICOLE, lastName: "x".repeat(201) }, "lastName"],
+    [
+      "exactly 101 astral-plane characters in firstName (101 code points, 202 UTF-16 units)",
+      { ...NICOLE, firstName: String.fromCodePoint(0x1d400).repeat(101) },
+      "firstName",
+    ],
     ["AI tools as a string", { ...NICOLE, aiToolsUsed: "Claude" }, "aiToolsUsed"],
     ["a blank AI tool", { ...NICOLE, aiToolsUsed: ["Claude", ""] }, "aiToolsUsed"],
     // Lone UTF-16 surrogates (not well-formed Unicode). As a skill name this
