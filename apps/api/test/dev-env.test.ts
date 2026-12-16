@@ -222,9 +222,14 @@ function hasLiveDollarOrBacktick(text: string): boolean {
 }
 
 // Returns the quoted content if `value` is EXACTLY one token wrapped in
-// `quoteChar` -- the closing quote must be the last character of `value`,
-// not merely present somewhere in it. That's the fix for the previous
-// version's whitelist, which only checked that the first and last
+// `quoteChar`, where the closing quote is either the last character of
+// `value` OR followed only by a trailing inline comment -- sh and
+// node:util's parseEnv agree that whitespace + `#` after a closed quote
+// drops the remainder of the line as a comment, so content there is never
+// evaluated (ticket e154e01, item A; found in review round 3 of 9627a52 as
+// follow-up A). Any OTHER trailing content after the close (a bare `b"`,
+// a redirect, a live `$(...)`) still returns null: that's the fix for the
+// previous version's whitelist, which only checked that the first and last
 // characters matched: `"a"b"` and `"foo" >file "bar"` both start and end
 // with `"` while containing real unquoted shell syntax in between: the
 // first is an unterminated-quote syntax error, the second redirects to a
@@ -243,7 +248,11 @@ function matchFullyQuotedToken(value: string, quoteChar: '"' | "'"): string | nu
       continue;
     }
     if (value[j] === quoteChar) {
-      return j === value.length - 1 ? value.slice(1, j) : null;
+      const trailing = value.slice(j + 1);
+      if (trailing === "" || /^[ \t]#.*$/.test(trailing)) {
+        return value.slice(1, j);
+      }
+      return null;
     }
   }
   return null; // opened but never closed
@@ -390,14 +399,27 @@ function findUnsafeDotenvAssignments(dotenvFileContents: string): UnsafeDotenvAs
     // line, reporting a key name that was really a line of secret body
     // content (F4).
     //
-    // Structural guarantee against F4: `key`/`match` above are captured
-    // ONLY from line `i`, the line ASSIGNMENT_LINE matched. The loop below
-    // only ever grows `endLine` forward and the outer `for` jumps straight
-    // to `i = endLine` afterwards, so lines i+1..endLine are never run
-    // through ASSIGNMENT_LINE on their own -- a reported key can only ever
-    // come from a value's opening line. That guarantee now holds for both
-    // quote kinds, not just double quotes, because the trigger condition
-    // below covers both.
+    // Structural guarantee against F4, FOR A VALUE QUOTED WITH A SINGLE
+    // QUOTE KIND (the realistic shape -- a secret is opened with one quote
+    // character, not both ' and " on the same line): `key`/`match` above
+    // are captured ONLY from line `i`, the line ASSIGNMENT_LINE matched.
+    // The loop below only ever grows `endLine` forward and the outer `for`
+    // jumps straight to `i = endLine` afterwards, so lines i+1..endLine are
+    // never run through ASSIGNMENT_LINE on their own -- a reported key
+    // cannot come from a continuation line. That guarantee now holds for
+    // both quote kinds taken separately, not just double quotes, because
+    // the trigger condition below covers both.
+    //
+    // It does NOT hold in general for a single line that MIXES both quote
+    // kinds: openingQuote/quoteCount above track only the one quote
+    // character the value opened with, so a line combining `'` and `"` can
+    // desynchronise that count from dash's real quoting state (a
+    // counterexample was constructed in round 3 of 9627a52's review, filed
+    // as follow-up B). Harmless in practice: the opening line is flagged
+    // anyway, and a continuation line can only be mis-reported as its own
+    // assignment if it independently matches ^[A-Za-z_]\w*= with an unsafe
+    // remainder -- real PEM/base64 body content contains `+`/`/` and does
+    // not.
     const openingQuote: '"' | "'" | null =
       rawValue[0] === '"' ? '"' : rawValue[0] === "'" ? "'" : null;
     const quoteCount = (text: string): number =>
@@ -700,6 +722,42 @@ describe("dotenv files contain no unquoted shell-metacharacter values (ticket 96
       expect(findUnsafeDotenvAssignments('BAD="\\\\`id`"\n')).toEqual([{ key: "BAD", line: 1 }]);
     });
 
+    // e154e01 item C (coverage gap flagged by round 3's reviewer as
+    // follow-up C): the two pinned tests above cover backslash runs of 1
+    // and 2 only. Runs 3-6 were measured correct in that review but
+    // nothing in the suite would catch a regression past run 2. Table-
+    // driven over every run 0-6, re-verified directly against real sh
+    // (dash) with a filesystem sentinel (`env -i sh -c ". file"`) rather
+    // than reasoned about:
+    //   - before '$(': parity alone decides it, since there is only ONE
+    //     '$' in the payload -- even runs execute (sentinel created,
+    //     flagged), odd runs are genuinely escaped (no sentinel, allowed).
+    //   - before a backtick: the payload has TWO backticks (`` `id` ``),
+    //     and the second is never backslash-preceded, so it is always
+    //     live regardless of the first backtick's parity. Measured against
+    //     real sh: every run 0-6 is hazardous (even runs execute; odd runs
+    //     abort the whole source with "Syntax error: EOF in backquote
+    //     substitution"), so the guard must flag all seven, not just the
+    //     even ones.
+    describe.each([0, 1, 2, 3, 4, 5, 6] as const)(
+      "backslash run of length %i before a substitution opener",
+      (n) => {
+        const backslashes = "\\".repeat(n);
+        const dollarIsFlagged = n % 2 === 0;
+
+        it(`'$(' is ${dollarIsFlagged ? "flagged (even run, live '$')" : "allowed (odd run, escaped '$')"}`, () => {
+          const expected = dollarIsFlagged ? [{ key: "BAD", line: 1 }] : [];
+          expect(findUnsafeDotenvAssignments(`BAD="${backslashes}$(touch S)"\n`)).toEqual(expected);
+        });
+
+        it("a backtick is flagged regardless of parity -- hazardous at every run length (the second backtick is never escaped)", () => {
+          expect(findUnsafeDotenvAssignments(`BAD="${backslashes}\`id\`"\n`)).toEqual([
+            { key: "BAD", line: 1 },
+          ]);
+        });
+      },
+    );
+
     // F3 (second review): a double-quoted value ending in an escaped
     // backslash (`\\` = one literal backslash, a complete escape pair)
     // must count as PROPERLY CLOSED, not as an unterminated quote that
@@ -724,6 +782,48 @@ describe("dotenv files contain no unquoted shell-metacharacter values (ticket 96
 
     it("still flags a genuinely unsafe value even with a trailing inline comment (the comment doesn't hide the hazard)", () => {
       expect(findUnsafeDotenvAssignments("BAD=foo bar # comment\n")).toEqual([
+        { key: "BAD", line: 1 },
+      ]);
+    });
+
+    // e154e01 item A: fix 5 only ever stripped a trailing comment in the
+    // FALL-THROUGH (unquoted) branch, because matchFullyQuotedToken
+    // required the closing quote to be the value's absolute last
+    // character. A QUOTED value with a trailing inline comment was still
+    // flagged even though dash and node:util's parseEnv agree exactly on
+    // the value -- this is this ticket's own motivating shape, and it
+    // red-lined the whole apps/api suite on a developer's machine for the
+    // single most natural annotated line in this file. Each of the three
+    // shapes below was verified directly against real sh (dash), not
+    // reasoned about: `env -i sh -c 'set -a; . file; set +a'` exits 0 and
+    // resolves the variable to exactly the string node:util's parseEnv
+    // reports for the same content.
+    it("allows a double-quoted value with a trailing inline comment, the ticket's own motivating shape (item A, verified against real sh)", () => {
+      expect(
+        findUnsafeDotenvAssignments(
+          'MAGIC_LINK_FROM_EMAIL="Friendly Job Finder <a@b.com>" # the sender address\n',
+        ),
+      ).toEqual([]);
+    });
+
+    it("allows a single-quoted value with a trailing inline comment (item A, verified against real sh)", () => {
+      expect(findUnsafeDotenvAssignments("SOME_KEY='single quoted' # a comment\n")).toEqual([]);
+    });
+
+    it("allows a double-quoted value with a glued (unquoted-looking) '#' plus a trailing inline comment (item A, verified against real sh)", () => {
+      // The '#' inside "a#b" is glued (no preceding whitespace) and sits
+      // INSIDE the quotes, so it is not itself a comment opener either way
+      // -- the only question item A fixes is whether the real trailing
+      // " # c" comment, AFTER the closing quote, is still wrongly flagged.
+      expect(findUnsafeDotenvAssignments('OTHER="a#b" # c\n')).toEqual([]);
+    });
+
+    it("still flags a quoted value followed by LIVE unquoted content after the close, not just a comment (the trailing-comment allowance is not a bypass)", () => {
+      // `"a # b" $(touch S)` is not "quoted value, then a comment": the
+      // content after the closing quote is live, unquoted command
+      // substitution. Verified against real sh: sourcing this creates the
+      // touched file, so this must stay flagged.
+      expect(findUnsafeDotenvAssignments('BAD="a # b" $(touch S)\n')).toEqual([
         { key: "BAD", line: 1 },
       ]);
     });
