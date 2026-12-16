@@ -149,6 +149,23 @@ The reviewer's job is to find reasons the change should NOT merge. It must repor
 
 The reviewer runs in the implementer's worktree and reads the actual diff (`git diff main...HEAD`), not the agent's summary.
 
+**Record the verdict in git-bug the moment the review returns — not at merge
+time, and not only when it is bad news.** One comment on the ticket: the
+verdict, the findings that drove it, and anything left unfixed. Until that
+comment exists the reviewer's reasoning lives only in the PM's session
+context, and that context does not survive a container recreate.
+
+This is not hypothetical. On 2026-12-15 `recreate.sh` replaced the dev
+container while two reviewed branches were waiting at the gate (9627a52 and
+bcbb1ee). Both came back with their worktrees clean and their review-fix
+commits intact, so the review demonstrably *had* happened — but with no
+verdict on either ticket there was nothing the gate could verify, and both
+had to be re-reviewed from scratch. The code was never at risk for a moment;
+only the decision about it was.
+
+Treat git and git-bug as the only durable state. Anything that exists only in
+conversation is already lost.
+
 ## Merge Authority
 
 Claude, as PM, makes the final merge decision and performs the merge. It merges only when:
@@ -172,6 +189,51 @@ Claude, as PM, makes the final merge decision and performs the merge. It merges 
    git-bug bug status close <BUG_ID>
 
 Always `--no-ff`: the merge commit is the record of the review decision. Rejections go back to open with the reviewer's findings as a git-bug comment.
+
+## Session Recovery
+
+Claude's session dies whenever the dev container is replaced — `recreate.sh`,
+a Docker Desktop restart, a crash. This has happened several times and will
+happen again, so treat it as routine, not as an incident. `/workspace` is a
+bind mount: git history, branches, worktrees, uncommitted WIP and git-bug
+tickets are all on disk and survive untouched. Only the conversation dies.
+
+A new PM session rebuilds its picture of the world from disk, in this order,
+before touching anything:
+
+1. `git config --global --add safe.directory '*'` — the rebuild changes UIDs,
+   so until this is set every git command fails with *"detected dubious
+   ownership"*. That error is a symptom of the recreate, not of damage, and
+   it is the first thing a recovering session will hit.
+2. `git log --oneline -20` and `git worktree list` — what landed, and what
+   was in flight when the lights went out.
+3. Per worktree: `git status --short` for uncommitted WIP, and
+   `git log --oneline main..HEAD` for committed-but-unmerged work.
+4. `git branch --merged main` — a worktree whose branch has no commits off
+   main was already merged and is only leftover housekeeping: remove the
+   worktree, close the ticket.
+5. `git-bug bug --status open`, cross-referenced against the branches from
+   step 2. A ticket open with a clean, committed, unmerged branch is work
+   sitting at the review gate.
+6. Re-establish the gate's precondition before merging anything —
+   `rtk pnpm -r build`, `rtk pnpm -r lint`, and the full suite:
+
+       ALLOW_TEST_DB_TRUNCATE=1 \
+       POSTGRES_HOST=postgres-test POSTGRES_PORT=5432 \
+       POSTGRES_USER=jobsearch_test POSTGRES_PASSWORD=jobsearch_test POSTGRES_DB=jobsearch_test \
+       rtk pnpm -r test
+
+   A bare `rtk pnpm -r test` will fail every DB-touching test with
+   *"REFUSING to truncate"* — that is the dc5fe83 guard doing its job
+   against the dev database, not a red `main`. Do not read it as breakage.
+   Note also that `rtk lint` and `rtk vitest` invoke `eslint`/`vitest`
+   directly and fail here; this project's entry points are the pnpm
+   workspace scripts above.
+
+What this procedure cannot recover is anything that was only ever spoken:
+review verdicts, dispatch rationale, a decision Nicole made in conversation,
+a reviewer's known-limitation caveat. Those have to be written to git-bug as
+they happen — see the verdict rule in the Adversarial Review Gate above.
 
 ## Reporting
 
