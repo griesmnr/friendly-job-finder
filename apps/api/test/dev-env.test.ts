@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -142,5 +143,36 @@ describe("mergeDotenvOverAmbient", () => {
     mergeDotenvOverAmbient("POSTGRES_HOST=localhost\n", ambient);
 
     expect(ambient.POSTGRES_HOST).toBe("postgres");
+  });
+});
+
+// Ticket 9627a52: an unquoted value containing a shell metacharacter --
+// the live .env's `MAGIC_LINK_FROM_EMAIL=Friendly Job Finder <email>` --
+// makes a POSIX shell parse `<` as an input redirect and abort the ENTIRE
+// source with a syntax error. That's invisible in this codebase because
+// nothing here sources .env with a shell: dev-env.ts above parses it with
+// node:util's parseEnv (a dotenv-style parser, not a shell), and parseEnv
+// would never catch this -- it does not run a shell at all. The actual
+// victim is up.sh (gitignored, not in this repo), Nicole's container
+// recovery script, whose data-check block does exactly
+// `set -a; . /workspace/.env 2>/dev/null; set +a`. The discarded stderr
+// means that check silently reports nothing the next time a line like
+// this reappears above whatever it needs to read.
+//
+// This guards the committed .env.example the same way up.sh actually
+// consumes a dotenv file: by sourcing it with a real POSIX shell.
+describe(".env.example POSIX-shell sourceability (ticket 9627a52)", () => {
+  it("sources cleanly with `set -a; . .env.example; set +a`, the same incantation up.sh's recovery check uses on the live .env", () => {
+    // execFileSync throws (with stderr attached to the error) on a
+    // non-zero exit, which is exactly what a shell produces on
+    // "syntax error near unexpected token `newline'" for an unquoted
+    // `<`/`>`/`|`/etc. in a value. Passing the path as "$1" rather than
+    // interpolating it into the -c script avoids a second, unrelated
+    // layer of shell-quoting entirely.
+    expect(() => {
+      execFileSync("sh", ["-c", 'set -a; . "$1"; set +a', "sh", REPO_ROOT_ENV_EXAMPLE], {
+        stdio: ["ignore", "ignore", "pipe"],
+      });
+    }).not.toThrow();
   });
 });
