@@ -6460,6 +6460,373 @@ describe("DashboardPage", () => {
           vi.useRealTimers();
         }
       });
+
+      it("re-arms a fresh episode for a genuinely new pair even after an old, never-scoring pair's episode expired -- the probe-2 fix (ticket 8535a56 round 2)", async () => {
+        // Round 1's fix cleared scorePollDeadlineRef only when
+        // hasOutstandingScores went false -- but a pair that never
+        // scores (scoring failure, queue backlog, rate-limit, not just
+        // "formally unscorable") keeps that true FOREVER, so the
+        // deadline was armed once, expired, and then just sat there,
+        // non-null. A LATER search run finding a genuinely different
+        // unscored pair arrived while that stale, expired deadline was
+        // still in place, and maybeStartScorePollLoop correctly refused
+        // to start a loop for an EXPIRED deadline -- except that
+        // deadline had nothing to do with the new pair. Net effect:
+        // Nicole's bug, recreated, for the rest of the mount. This test
+        // is PROBE2 from review round 2, inverted to the fixed
+        // expectation.
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          const deadApp = makeApplication({
+            id: "app-dead",
+            company: "Dead Co",
+            role: "Never Scores",
+            resumeScores: [makeResumeScore({ resumeId: "r-dead", matchScore: null })],
+            bestMatchScore: null,
+          });
+          const newAppUnscored = makeApplication({
+            id: "app-new",
+            company: "New Co",
+            role: "Fresh Pair",
+            resumeScores: [makeResumeScore({ resumeId: "r-new", matchScore: null })],
+            bestMatchScore: null,
+          });
+          const newAppScored = makeApplication({
+            id: "app-new",
+            company: "New Co",
+            role: "Fresh Pair",
+            resumeScores: [
+              makeResumeScore({
+                resumeId: "r-new",
+                matchScore: 87,
+                scoredAt: "2026-12-16T02:00:00.000Z",
+              }),
+            ],
+            bestMatchScore: 87,
+          });
+
+          let currentApplications: ListApplicationsResponse = {
+            applications: [deadApp],
+            pagination: { limit: 20, offset: 0, total: 1 },
+          };
+          let applicationsCallCount = 0;
+          let statusCallIndex = 0;
+          const completedRun = makeSearchRun({ newApplicationCount: 1 });
+          // Mount-time check finds nothing running; the immediate,
+          // no-delay check right after the click already finds the run
+          // finished (a fast run) -- no need to model an in-progress tick
+          // for what this test is actually about.
+          const statusSequence: SearchStatusResponse[] = [
+            statusResponse({ running: false, lastRun: null }),
+            statusResponse({ running: false, lastRun: completedRun }),
+          ];
+
+          const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+              return Promise.resolve(preferencesResponse());
+            }
+            if (url.includes("/search/run")) {
+              return Promise.resolve(jsonResponse({ started: true }, 202));
+            }
+            if (url.includes("/search/status")) {
+              const next = statusSequence[Math.min(statusCallIndex, statusSequence.length - 1)];
+              statusCallIndex += 1;
+              return Promise.resolve(jsonResponse(next));
+            }
+            if (url.includes("/applications")) {
+              applicationsCallCount += 1;
+            }
+            return Promise.resolve(jsonResponse(currentApplications));
+          });
+          vi.stubGlobal("fetch", fetchMock);
+
+          render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("resume-score-bar-pending")).toBeInTheDocument();
+          });
+          expect(applicationsCallCount).toBe(1);
+
+          // PROBE2 step 1: let the dead pair's episode run its full
+          // 10-minute course and expire (same proof shape as the
+          // termination tests above).
+          await advanceInChunks(
+            SCORE_REFETCH_TIMEOUT_MS + 5 * SCORE_REFETCH_INTERVAL_MS,
+            SCORE_REFETCH_INTERVAL_MS,
+          );
+          const callsAfterDeadExpiry = applicationsCallCount;
+          expect(callsAfterDeadExpiry).toBeGreaterThan(50);
+
+          // PROBE2 step 2: confirmed stopped, on its own, before anything
+          // else happens.
+          await advanceInChunks(5 * SCORE_REFETCH_INTERVAL_MS, SCORE_REFETCH_INTERVAL_MS);
+          expect(applicationsCallCount).toBe(callsAfterDeadExpiry);
+
+          // PROBE2 step 3: the user runs another search. It finds a
+          // genuinely new application with its own unscored pair. This is
+          // exactly where review round 2's reproduction landed: the stale,
+          // expired deadline from the dead pair's episode was still set,
+          // so the fix MUST be observed re-arming here, not refusing.
+          currentApplications = {
+            applications: [deadApp, newAppUnscored],
+            pagination: { limit: 20, offset: 0, total: 2 },
+          };
+          fireEvent.click(screen.getByTestId("run-search-now-button"));
+
+          await waitFor(() => {
+            expect(screen.getByTestId("search-status-last-run").textContent).toMatch(
+              /found 1 new/i,
+            );
+          });
+          await waitFor(() => {
+            expect(screen.getAllByTestId("resume-score-bar-pending")).toHaveLength(2);
+          });
+          const callsAfterNewRun = applicationsCallCount;
+
+          // PROBE2 step 4: the new pair's score lands. On the REJECTED
+          // round-2 code this never appears (PROBE2's "new score visible:
+          // false"). On the fix, this is a plain late-score case again --
+          // it must show up with no reload.
+          currentApplications = {
+            applications: [deadApp, newAppScored],
+            pagination: { limit: 20, offset: 0, total: 2 },
+          };
+          await advanceInChunks(SCORE_REFETCH_INTERVAL_MS + 500, SCORE_REFETCH_INTERVAL_MS);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("resume-score-bar-number")).toHaveTextContent("87%");
+          });
+          expect(applicationsCallCount).toBeGreaterThan(callsAfterNewRun);
+          // The dead pair's own badge is untouched by any of this.
+          expect(screen.getAllByTestId("resume-score-bar-pending")).toHaveLength(1);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("a dead pair permanently baked into the episode baseline does not stop a LATER, re-armed episode from terminating on its own schedule", async () => {
+        // The fix stores the full current key set (dead pair included) as
+        // the new baseline whenever it re-arms, specifically so the dead
+        // pair never AGAIN looks like "new" and re-arms by itself (see
+        // scorePollEpisodeKeysRef's own doc comment). This test is the
+        // other direction of that same guarantee: the dead pair's
+        // permanent presence in the baseline must not somehow keep a
+        // SECOND episode (armed for a different, ALSO-never-resolving
+        // pair) running past ITS OWN deadline either -- the bound still
+        // has to terminate once nothing further is genuinely new.
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          const deadApp = makeApplication({
+            id: "app-dead",
+            company: "Dead Co",
+            role: "Never Scores",
+            resumeScores: [makeResumeScore({ resumeId: "r-dead", matchScore: null })],
+            bestMatchScore: null,
+          });
+          const alsoDeadApp = makeApplication({
+            id: "app-also-dead",
+            company: "Also Dead Co",
+            role: "Also Never Scores",
+            resumeScores: [makeResumeScore({ resumeId: "r-also-dead", matchScore: null })],
+            bestMatchScore: null,
+          });
+
+          let currentApplications: ListApplicationsResponse = {
+            applications: [deadApp],
+            pagination: { limit: 20, offset: 0, total: 1 },
+          };
+          let applicationsCallCount = 0;
+          let statusCallIndex = 0;
+          const completedRun = makeSearchRun({ newApplicationCount: 1 });
+          const statusSequence: SearchStatusResponse[] = [
+            statusResponse({ running: false, lastRun: null }),
+            statusResponse({ running: false, lastRun: completedRun }),
+          ];
+
+          const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+              return Promise.resolve(preferencesResponse());
+            }
+            if (url.includes("/search/run")) {
+              return Promise.resolve(jsonResponse({ started: true }, 202));
+            }
+            if (url.includes("/search/status")) {
+              const next = statusSequence[Math.min(statusCallIndex, statusSequence.length - 1)];
+              statusCallIndex += 1;
+              return Promise.resolve(jsonResponse(next));
+            }
+            if (url.includes("/applications")) {
+              applicationsCallCount += 1;
+            }
+            return Promise.resolve(jsonResponse(currentApplications));
+          });
+          vi.stubGlobal("fetch", fetchMock);
+
+          render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("resume-score-bar-pending")).toBeInTheDocument();
+          });
+
+          // First episode (the dead pair alone) runs its course and
+          // expires.
+          await advanceInChunks(
+            SCORE_REFETCH_TIMEOUT_MS + 5 * SCORE_REFETCH_INTERVAL_MS,
+            SCORE_REFETCH_INTERVAL_MS,
+          );
+          const callsAfterFirstExpiry = applicationsCallCount;
+          await advanceInChunks(5 * SCORE_REFETCH_INTERVAL_MS, SCORE_REFETCH_INTERVAL_MS);
+          expect(applicationsCallCount).toBe(callsAfterFirstExpiry);
+
+          // A second search finds another pair that ALSO never resolves.
+          // This re-arms a second episode with baseline {dead, also-dead}.
+          currentApplications = {
+            applications: [deadApp, alsoDeadApp],
+            pagination: { limit: 20, offset: 0, total: 2 },
+          };
+          fireEvent.click(screen.getByTestId("run-search-now-button"));
+
+          await waitFor(() => {
+            expect(screen.getByTestId("search-status-last-run").textContent).toMatch(
+              /found 1 new/i,
+            );
+          });
+          await waitFor(() => {
+            expect(screen.getAllByTestId("resume-score-bar-pending")).toHaveLength(2);
+          });
+          const callsAfterSecondRun = applicationsCallCount;
+
+          // The second episode's own full 10 minutes, plus a buffer --
+          // NEITHER pair ever resolves, and nothing else introduces a new
+          // key. The dead pair's permanent membership in the baseline
+          // must not prevent THIS episode from ending on schedule.
+          await advanceInChunks(
+            SCORE_REFETCH_TIMEOUT_MS + 5 * SCORE_REFETCH_INTERVAL_MS,
+            SCORE_REFETCH_INTERVAL_MS,
+          );
+          const callsAfterSecondExpiry = applicationsCallCount;
+          expect(callsAfterSecondExpiry).toBeGreaterThan(callsAfterSecondRun + 50);
+
+          // Confirmed stopped: advancing further makes no more calls.
+          await advanceInChunks(5 * SCORE_REFETCH_INTERVAL_MS, SCORE_REFETCH_INTERVAL_MS);
+          expect(applicationsCallCount).toBe(callsAfterSecondExpiry);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("picks up a late score correctly when rendered inside React's own <StrictMode> (regression test for this loop's generation/cleanup machinery, mirroring the existing StrictMode test for pollSearchStatus above)", async () => {
+        // Review round 2 measured (not merely reasoned about) that
+        // today's StrictMode behavior is correct: 2 mount-time
+        // /applications loads (one per StrictMode's phantom-mount,
+        // cleanup, real-remount cycle -- see generationRef's own doc
+        // comment for that mechanic), one score-loop tick picks up the
+        // late score, the loop stops, no double-armed or reset deadline.
+        // But the review flagged that safety as INCIDENTAL: nothing
+        // starts a score-poll loop during the phantom window only
+        // because `applications` is still `[]` there (the mount-time
+        // GET /applications hasn't resolved yet) -- if some future
+        // change ever seeds `applications` with an outstanding pair
+        // SYNCHRONOUSLY at initial render, the phantom mount's own
+        // cleanup (which clears `scorePollTimerRef`, same as the
+        // existing generation-tracking effect does for `pollTimerRef`)
+        // would cancel a real, already-pending sleep -- its `resolve`
+        // then never fires, `pollOutstandingScores` sits suspended on
+        // that `await` forever, `finally` never runs, and
+        // `scorePollActiveRef` stays `true` for the rest of the mount,
+        // silently killing this feature in dev. This test pins TODAY's
+        // correct behavior as a regression guard, the same way the
+        // existing StrictMode test above (line ~5183) pins
+        // `pollSearchStatus`'s own history with this exact class of bug.
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          const unscored: ListApplicationsResponse = {
+            applications: [
+              makeApplication({
+                id: "app-1",
+                company: "Acme Co",
+                role: "Engineer",
+                resumeScores: [makeResumeScore({ resumeId: "r1", matchScore: null })],
+                bestMatchScore: null,
+              }),
+            ],
+            pagination: { limit: 20, offset: 0, total: 1 },
+          };
+          const scored: ListApplicationsResponse = {
+            applications: [
+              makeApplication({
+                id: "app-1",
+                company: "Acme Co",
+                role: "Engineer",
+                resumeScores: [
+                  makeResumeScore({
+                    resumeId: "r1",
+                    matchScore: 92,
+                    scoredAt: "2026-12-16T03:00:00.000Z",
+                  }),
+                ],
+                bestMatchScore: 92,
+              }),
+            ],
+            pagination: { limit: 20, offset: 0, total: 1 },
+          };
+
+          let applicationsCallCount = 0;
+          const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+              return Promise.resolve(preferencesResponse());
+            }
+            if (url.includes("/search/status")) {
+              return Promise.resolve(
+                jsonResponse(statusResponse({ running: false, lastRun: null })),
+              );
+            }
+            if (url.includes("/applications")) {
+              applicationsCallCount += 1;
+              // StrictMode mounts this component's effects twice in dev
+              // (phantom mount, cleanup, real remount) -- calls 1 and 2
+              // are both mount-time loads (one per pass), both still
+              // unscored; call 3+ is the score loop's own refetch, by
+              // which point the pair has scored.
+              return Promise.resolve(jsonResponse(applicationsCallCount <= 2 ? unscored : scored));
+            }
+            return Promise.resolve(jsonResponse(unscored));
+          });
+          vi.stubGlobal("fetch", fetchMock);
+
+          render(
+            <StrictMode>
+              <DashboardPage />
+            </StrictMode>,
+          );
+
+          await waitFor(() => {
+            expect(screen.getByTestId("resume-score-bar-pending")).toBeInTheDocument();
+          });
+          expect(applicationsCallCount).toBe(2);
+
+          // The score loop's own first tick. If the phantom mount's
+          // cleanup had cancelled a timer belonging to an already-started
+          // real loop, this would never fire and the score would never
+          // appear -- the exact failure mode this test exists to catch.
+          await advanceInChunks(SCORE_REFETCH_INTERVAL_MS + 500, SCORE_REFETCH_INTERVAL_MS);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("resume-score-bar-number")).toHaveTextContent("92%");
+          });
+          expect(screen.queryByTestId("resume-score-bar-pending")).not.toBeInTheDocument();
+
+          // And it stops -- same termination proof as every other test
+          // in this file, now also confirmed under StrictMode.
+          await advanceInChunks(5 * SCORE_REFETCH_INTERVAL_MS, SCORE_REFETCH_INTERVAL_MS);
+          expect(applicationsCallCount).toBe(3);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
     });
 
     describe("header right column fits a 375px viewport (ticket cdc84e2)", () => {

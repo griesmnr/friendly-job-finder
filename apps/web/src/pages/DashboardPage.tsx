@@ -177,13 +177,20 @@ export const SEARCH_STATUS_POLL_DELAYS_MS: readonly number[] = [
 const APPLICATIONS_REFETCH_EVERY_N_POLLS = 2;
 
 /**
- * Whether ANY application in `apps` has at least one checked-resume pair
- * that is still waiting to be scored (ticket 8535a56). Reads
- * `matchScore`, never `scoredAt`, for the exact same reason every other
- * reader of ApplicationResumeScoreResponse does -- see that type's own
- * doc comment in packages/shared: `matchScore` is 0-100 OR `null`, and 0
- * is a real, valid score that must never be treated the same as "not
- * scored yet."
+ * The identity of every (application, resume) pair in `apps` that is
+ * checked for scoring but still waiting on a score (ticket 8535a56;
+ * `outstandingScoreKeys`'s return value, not just its size, became
+ * load-bearing in the second review round -- see `scorePollEpisodeKeysRef`'s
+ * own doc comment for why). Each key is `${application.id}\0${score.resumeId}`
+ * -- `\0` can't appear in either id (both are server-generated UUIDs), so
+ * this can't collide two distinct pairs into the same key the way a plain
+ * `+`/`-` join risks if either id ever contained the separator.
+ *
+ * Reads `matchScore`, never `scoredAt`, for the exact same reason every
+ * other reader of ApplicationResumeScoreResponse does -- see that type's
+ * own doc comment in packages/shared: `matchScore` is 0-100 OR `null`,
+ * and 0 is a real, valid score that must never be treated the same as
+ * "not scored yet."
  *
  * THIS is the signal this ticket polls on, deliberately NOT "is a search
  * run in progress" (`searchPolling`/`pollSearchStatus`'s own, separate
@@ -198,24 +205,40 @@ const APPLICATIONS_REFETCH_EVERY_N_POLLS = 2;
  * from the search-run machinery at all.
  *
  * An application with an EMPTY `resumeScores` (nothing checked for
- * scoring) never counts as outstanding -- there is nothing to wait for.
+ * scoring) contributes no keys -- there is nothing to wait for.
  *
- * `application.resumeScores?.` (optional chaining, not a direct read): this
- * runs over every row in `applications` unconditionally, OUTSIDE any
- * per-row ErrorBoundary (ticket 60ddc47's own guard against exactly this
- * class of problem, which only wraps each row's RENDER). A single
- * malformed row from the API (missing/non-array `resumeScores`) must not
- * throw here and take down the whole poll-starting effect -- and, via the
- * uncaught promise rejection that would follow, the page itself -- just
- * because this function iterates ahead of where that boundary applies.
- * Treated as "nothing outstanding" for that one row rather than crashing;
+ * `application.resumeScores ?? []` (not a direct read): this runs over
+ * every row in `applications` unconditionally, OUTSIDE any per-row
+ * ErrorBoundary (ticket 60ddc47's own guard against exactly this class of
+ * problem, which only wraps each row's RENDER). A single malformed row
+ * from the API (missing/non-array `resumeScores`) must not throw here
+ * and take down the whole poll-starting effect -- and, via the uncaught
+ * promise rejection that would follow, the page itself -- just because
+ * this function iterates ahead of where that boundary applies. Treated
+ * as "contributes nothing" for that one row rather than crashing;
  * ApplicationRow's own render-time guard is still what actually surfaces
  * the problem to the user.
  */
+function outstandingScoreKeys(apps: readonly ApplicationResponse[]): Set<string> {
+  const keys = new Set<string>();
+  for (const application of apps) {
+    for (const score of application.resumeScores ?? []) {
+      if (score.matchScore === null) {
+        keys.add(`${application.id}\0${score.resumeId}`);
+      }
+    }
+  }
+  return keys;
+}
+
+/**
+ * Whether ANY application in `apps` has at least one checked-resume pair
+ * that is still waiting to be scored -- derived from
+ * `outstandingScoreKeys` rather than re-walking `apps` itself, so there
+ * is exactly one place that decides what counts as "outstanding."
+ */
 function hasOutstandingScores(apps: readonly ApplicationResponse[]): boolean {
-  return apps.some((application) =>
-    application.resumeScores?.some((score) => score.matchScore === null),
-  );
+  return outstandingScoreKeys(apps).size > 0;
 }
 
 /**
@@ -613,10 +636,9 @@ export default function DashboardPage() {
   /**
    * The absolute `Date.now()`-scale deadline for the CURRENT outstanding-
    * scores episode, or `null` when no episode is in progress. Ticket
-   * 8535a56, added in the fix round after this ticket's first merge
-   * attempt was REJECTED on adversarial review for exactly the bug this
-   * ref exists to prevent -- see git-bug 8535a56's review comment for the
-   * full trace; the short version:
+   * 8535a56, through TWO rejection/fix rounds on adversarial review --
+   * see git-bug 8535a56's review comments for the full traces of both.
+   * Short version of round 1 (merge attempt #1, REJECTED):
    *
    * The first version armed a fresh `SCORE_REFETCH_TIMEOUT_MS` timer on
    * every single ENTRY to `pollOutstandingScores`, as a function-local
@@ -630,26 +652,76 @@ export default function DashboardPage() {
    * fresh 600,000ms timer. Under any constant non-zero `/applications`
    * latency where the episode's own 600,000ms lands mid-request often
    * enough, this repeats forever -- proved by the reviewer reproducing it
-   * with a 4,000ms-latency mock (and, separately, by neutering the old
-   * per-loop timer entirely: the OLD termination test with zero-latency
-   * mocks could not tell the difference, because a zero-latency mock is
-   * never mid-request when a timer fires).
+   * with a 4,000ms-latency mock.
    *
-   * This ref is the fix: the deadline is computed ONCE, the first time an
-   * episode is observed (the `useEffect` below, on the `applications`
-   * change that first shows an outstanding pair, WHEN THIS REF IS STILL
-   * `null`), lives for the episode's entire span regardless of how many
-   * times `pollOutstandingScores` itself starts and stops within it, and
-   * is only ever cleared back to `null` on the transition to "nothing
-   * outstanding" (a genuine end of the episode, after which a LATER
-   * episode legitimately gets its own fresh 600,000ms). `maybeStartScorePollLoop`
-   * reads this ref -- never recomputes it -- and refuses to start a new
-   * loop run at all once `Date.now()` has passed it, even though
-   * `scorePollActiveRef` is free. That refusal is what makes the bound
-   * apply to THE EPISODE, not to whichever loop run happens to be
-   * running when time's up.
+   * Round 1's fix was this ref: a deadline computed ONCE per episode,
+   * surviving any number of individual loop runs within it. That part
+   * stayed correct through round 2 and is confirmed by mutation --
+   * removing the loop-internal `Date.now() >= deadline` checks in
+   * `pollOutstandingScores` fails both termination tests. What round 2
+   * (REJECTED again) found wrong was the EPISODE BOUNDARY itself -- when
+   * this ref gets cleared. The round-1 version cleared it only on
+   * `hasOutstandingScores` going false. But a pair that never scores
+   * (failed scoring, a queue backlog, a rate-limit -- NOT just "formally
+   * unscorable") keeps `hasOutstandingScores` true forever, so the
+   * deadline was NEVER cleared once armed by such a pair -- it just sat
+   * expired. A LATER, genuinely new unscored pair (a second search run
+   * finding a new application, e.g.) then arrived while this ref was
+   * still non-null-but-expired, and `maybeStartScorePollLoop` correctly
+   * refused to start a loop for an expired deadline -- except that
+   * deadline no longer had anything to do with the NEW pair at all. Net
+   * effect: Nicole's original bug, recreated -- a score lands, nothing
+   * ever fetches it, for the rest of the mount.
+   *
+   * The fix (this round) is `scorePollEpisodeKeysRef` alongside this ref
+   * -- see that ref's own doc comment for the actual mechanism. This ref
+   * itself is now set/cleared/re-armed by the `useEffect` below based on
+   * SET MEMBERSHIP (are there outstanding keys this ref's episode has
+   * never seen before), not merely on the BOOLEAN "is anything
+   * outstanding" the round-1 version used.
    */
   const scorePollDeadlineRef = useRef<number | null>(null);
+  /**
+   * The outstanding (application, resume) pair keys (`outstandingScoreKeys`'s
+   * return value) observed at the moment `scorePollDeadlineRef` was last
+   * armed or re-armed -- `null` exactly when that ref is `null`. Ticket
+   * 8535a56, round 2's fix for the defect described on `scorePollDeadlineRef`'s
+   * own doc comment: an episode must be keyed to WHICH pairs are
+   * outstanding, not merely to WHETHER any are, or a pair that never
+   * resolves permanently blocks every later, genuinely-different pair
+   * from ever getting its own episode once the first one's deadline
+   * expires.
+   *
+   * The `useEffect` below applies this policy on every `applications`
+   * update:
+   *  - no outstanding keys at all -> clear both this ref and the
+   *    deadline (the episode is genuinely over).
+   *  - no episode in progress (`scorePollDeadlineRef.current === null`)
+   *    -> arm a fresh deadline, store the current keys here.
+   *  - an episode IS in progress, and every currently-outstanding key is
+   *    already in this ref's set -> leave both refs untouched. This is
+   *    the case that has to hold for the fix to still bound anything:
+   *    `pollOutstandingScores`'s own refetches can only ever report a
+   *    SUBSET of the keys that were already outstanding (scoring only
+   *    ever REMOVES a pair from the outstanding set by completing it,
+   *    never adds one on its own) -- so the loop genuinely cannot re-arm
+   *    its own episode, which is the exact property round 1's version
+   *    lacked.
+   *  - an episode IS in progress, and at least one currently-outstanding
+   *    key is NOT in this ref's stored set -> a pair that did not exist
+   *    in the stored baseline is now outstanding (new work: another
+   *    search run, a scheduled run, another tab). Re-arm: fresh
+   *    deadline, replace this ref's stored keys with the full current
+   *    set (dead pairs included -- they stay in the baseline and so
+   *    never trigger a re-arm by themselves again).
+   *
+   * A pair that never resolves therefore keeps its OWN key in this set
+   * forever and, alone, never causes another re-arm -- its episode still
+   * expires on schedule. A pair that is new relative to the stored
+   * baseline is what re-arms, and only the SERVER producing a new pair
+   * can make that true.
+   */
+  const scorePollEpisodeKeysRef = useRef<Set<string> | null>(null);
 
   /**
    * Staleness guard for `refetchApplications` (ticket 0d3604f -- found by
@@ -851,53 +923,60 @@ export default function DashboardPage() {
    * Starts (or leaves running) `pollOutstandingScores` the moment the
    * currently-loaded `applications` snapshot itself shows an outstanding
    * (application, resume) pair (ticket 8535a56) -- see
-   * `hasOutstandingScores` and `pollOutstandingScores`'s own doc comments
-   * for the full mechanism and why this has to be keyed on `applications`
-   * directly rather than on `lastSearchRun`/`searchPolling`: those
-   * describe the SEARCH RUN, and this ticket exists precisely because
-   * scoring outlives it. Firing on every `applications` change (not just
-   * the mount-time load) is what makes a score written AFTER
-   * `pollSearchStatus`'s own loop has already stopped -- the exact gap
-   * Nicole found -- start this loop fresh off that same update, with no
-   * reload needed.
+   * `outstandingScoreKeys`/`hasOutstandingScores` and
+   * `pollOutstandingScores`'s own doc comments for the full mechanism and
+   * why this has to be keyed on `applications` directly rather than on
+   * `lastSearchRun`/`searchPolling`: those describe the SEARCH RUN, and
+   * this ticket exists precisely because scoring outlives it. Firing on
+   * every `applications` change (not just the mount-time load) is what
+   * makes a score written AFTER `pollSearchStatus`'s own loop has already
+   * stopped -- the exact gap Nicole found -- start this loop fresh off
+   * that same update, with no reload needed.
    *
    * `maybeStartScorePollLoop` no-ops if a loop is already active, so this
    * effect re-running on every `applications` update (including the ones
    * `pollOutstandingScores` produces via its own refetches) never spawns a
    * second, CONCURRENT loop -- that guard was verified correct on review
-   * and is untouched. What review 1 found is that the single-flight guard
-   * alone does not bound the polling, because `scorePollActiveRef` is
-   * released between a loop run ending and this effect re-firing, leaving
-   * a window where a fresh loop run (with, in the REJECTED version, its
-   * own fresh backstop) can start. See `scorePollDeadlineRef`'s own doc
-   * comment for the full defect and the fix: this effect is where that
-   * ref's episode boundaries are actually drawn.
+   * and is untouched.
    *
-   * `scorePollDeadlineRef.current === null` is read-then-maybe-written
-   * HERE, not inside `maybeStartScorePollLoop`, specifically so it is set
-   * exactly ONCE per episode -- the first `applications` update this
-   * effect sees with an outstanding pair while no episode is already in
-   * progress -- and is never pushed forward by any later `applications`
-   * update within that same episode, including the ones this ticket's
-   * own loop produces via its own refetches. Cleared back to `null` only
-   * on the OTHER branch (nothing outstanding): that is the one legitimate
-   * "episode genuinely ended" signal, after which a later episode (e.g. a
-   * future search run's own new unscored rows) deserves its own fresh
-   * 600,000ms, not whatever happened to be left over.
+   * THIS is where `scorePollDeadlineRef`/`scorePollEpisodeKeysRef`'s
+   * episode boundaries are actually drawn -- see both refs' own doc
+   * comments for the full two-round history of why a plain "is anything
+   * outstanding" boolean was not enough (round 2's REJECT) on top of why
+   * a per-loop-run timer was not enough (round 1's REJECT). The policy,
+   * applied on every `applications` update:
    *
-   * maybeStartScorePollLoop/generationRef are intentionally omitted from
-   * the dependency array below for the same reason startPollLoop/
-   * isCurrentGeneration are omitted from `pollSearchStatus`'s own
-   * effect further down: stable function bodies, and generationRef is a
-   * ref -- only `applications` itself needs to be a dependency.
+   *  1. No outstanding keys at all -> the episode is genuinely over:
+   *     clear both refs. A later episode (a future search run's own new
+   *     unscored rows, etc.) gets a fully fresh deadline and baseline.
+   *  2. No episode in progress (`scorePollDeadlineRef.current === null`)
+   *     -> arm one: fresh deadline, store the current keys as the
+   *     baseline.
+   *  3. An episode IS in progress, and the current keys contain at least
+   *     one NOT in the stored baseline -> genuinely new work exists
+   *     (another search run, a scheduled run, another tab): re-arm with
+   *     a fresh deadline and a baseline replaced by the FULL current set
+   *     (so an old, still-dead pair's key is retained too, and therefore
+   *     never triggers a re-arm by itself again).
+   *  4. Otherwise (an episode is in progress and every current key was
+   *     already in the baseline) -> leave both refs untouched. This is
+   *     the branch `pollOutstandingScores`'s own refetches land in --
+   *     scoring only ever REMOVES keys from the outstanding set by
+   *     completing a pair, it never adds one -- which is what keeps the
+   *     loop unable to re-arm its own episode.
    */
   useEffect(() => {
-    if (!hasOutstandingScores(applications)) {
+    const keys = outstandingScoreKeys(applications);
+    if (keys.size === 0) {
       scorePollDeadlineRef.current = null;
+      scorePollEpisodeKeysRef.current = null;
       return;
     }
-    if (scorePollDeadlineRef.current === null) {
+    const baseline = scorePollEpisodeKeysRef.current;
+    const hasNewKey = baseline === null || [...keys].some((key) => !baseline.has(key));
+    if (scorePollDeadlineRef.current === null || hasNewKey) {
       scorePollDeadlineRef.current = Date.now() + SCORE_REFETCH_TIMEOUT_MS;
+      scorePollEpisodeKeysRef.current = keys;
     }
     maybeStartScorePollLoop(generationRef.current);
   }, [applications]);
@@ -1274,12 +1353,18 @@ export default function DashboardPage() {
    * ALSO refuses to start at all once the CURRENT episode's deadline
    * (`scorePollDeadlineRef`, set by the watcher effect above, never by
    * this function) has already passed, even though `scorePollActiveRef`
-   * is free to take -- this is the fix for the review-1 defect: a loop
-   * run ending and this function being called again for the SAME episode
-   * must not get a second chance just because the guard that blocks
-   * CONCURRENT loops has nothing to say about SEQUENTIAL ones. See
-   * `scorePollDeadlineRef`'s own doc comment for the full defect this
-   * closes.
+   * is free to take. NOT LOAD-BEARING for the bound itself (review-2
+   * finding against an earlier version of this comment, which
+   * overclaimed exactly this): removing this check still leaves every
+   * test green, because a loop run started after the deadline just
+   * takes one SCORE_REFETCH_INTERVAL_MS sleep and then returns at
+   * `pollOutstandingScores`'s own first `Date.now() >= deadline`
+   * checkpoint, without ever calling `refetchApplications`. THE ACTUAL
+   * BOUND is the episode-scoped `deadline` parameter and the
+   * loop-internal checks against it inside `pollOutstandingScores` --
+   * this check here is purely an optimization that skips spinning up a
+   * loop run (and its one wasted sleep) that would otherwise immediately
+   * no-op.
    */
   function maybeStartScorePollLoop(generation: number) {
     if (scorePollActiveRef.current) return;
