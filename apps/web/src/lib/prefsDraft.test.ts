@@ -108,6 +108,24 @@ describe("prefsDraft", () => {
       expect(restored?.dataSources).toEqual([]);
       expect(restored?.titleInclude).toEqual(["Staff Engineer"]);
     });
+
+    it("accepts a draft carrying unknown extra keys (a rollback, or a stale cached bundle from a NEWER shape), ignoring the unknown keys rather than rejecting the whole draft", () => {
+      // Deliberately NOT derived from PreferencesDraft/makeDraft() -- this
+      // is the other forward-compat direction from the old-shape fixture
+      // above: a draft written by a FUTURE version of this module that
+      // this version has never heard of.
+      window.localStorage.setItem(
+        KEY_USER_1,
+        '{"titleInclude":["a"],"someFutureField":"x","version":7}',
+      );
+
+      const restored = loadPrefsDraft("user-1");
+
+      expect(restored).not.toBeNull();
+      expect(restored?.titleInclude).toEqual(["a"]);
+      expect(restored).not.toHaveProperty("someFutureField");
+      expect(restored).not.toHaveProperty("version");
+    });
   });
 
   describe("still rejects the whole draft when a PRESENT field is the wrong type -- forward tolerance is about missing fields, not junk", () => {

@@ -69,22 +69,65 @@ import type { DataSourceId } from "@friendly-job-finder/shared";
  * default has no version number to collide on and no migration chain to
  * order: each addition is a fully independent, commutative change to this
  * module. The trade is that a default must make semantic sense standing
- * alone (see DRAFT_FIELD_DEFAULTS below) -- true of every field here today,
- * and the thing to weigh case by case if a future field's "it was missing"
- * state has no sensible stand-in value.
+ * alone (see draftFieldDefaults() below), and the thing to weigh case by
+ * case if a future field's "it was missing" state has no single sensible
+ * stand-in value that doesn't depend on another field -- see step 4 below,
+ * which is NOT true of every field here today: d1cf7b0 is the counter-
+ * example, not an instance of the easy case.
  *
- * ENFORCEMENT: DRAFT_FIELD_GUARDS and DRAFT_FIELD_DEFAULTS below are both
+ * ENFORCEMENT: DRAFT_FIELD_GUARDS and draftFieldDefaults() below are both
  * typed as exhaustive over `keyof PreferencesDraft`. Adding a field to the
  * interface above WITHOUT adding a matching entry to both is a compile
  * error, not a silent gap -- so the two things a future ticket must decide
  * (what shape is a valid value, what value stands in for "this draft
  * predates the field") are exactly the two things the compiler will refuse
  * to let it skip. TO ADD A FIELD SAFELY:
- *   1. Add it to the PreferencesDraft interface.
+ *   1. Add it to the PreferencesDraft interface as a REQUIRED field, even
+ *      if it feels optional. Optionality here is what the defaults map is
+ *      FOR -- spelling the interface field itself as `field?: T` instead
+ *      moves the compile error from the two maps below (where it names
+ *      exactly what's missing) to wherever the field is read, pointing at
+ *      the wrong line, and the fixes that make that error go away --
+ *      `field?.`, `field!`, or loosening a type to allow `undefined` --
+ *      each silently restore the gap this policy exists to close without
+ *      ever adding the map entries.
  *   2. Add a type guard for it to DRAFT_FIELD_GUARDS.
- *   3. Add a default for it to DRAFT_FIELD_DEFAULTS -- the value an old
- *      draft that predates this field should behave as having.
- * Nothing else in this module needs to change.
+ *   3. Add a default for it to draftFieldDefaults() -- the value an old
+ *      draft that predates this field should behave as having, IF that
+ *      value stands alone (doesn't depend on any other field's value in
+ *      the same draft).
+ *   4. If it DOESN'T stand alone -- the honest default is a function of
+ *      a sibling field -- draftFieldDefaults() cannot express that: it is
+ *      filled in before any other field is read, so it cannot see them.
+ *      Give the field a default there that is merely VALID (compiles,
+ *      passes its guard), then derive the real value AFTER the loop in
+ *      normalizePreferencesDraft, from the other already-resolved fields
+ *      on `result`, and overwrite it. Worked example (ticket d1cf7b0):
+ *      the field means "the user emptied a previously non-empty title
+ *      list on purpose"; for a draft written by today's shape (which
+ *      doesn't carry that bit at all) the honest value is
+ *      `result.titleInclude.length === 0 && result.titlesTouched`, a
+ *      function of two other fields -- not a constant. A constant
+ *      `false` resurrects bcbb1ee's bug (deliberately deleted chips
+ *      brought back under a "restored" banner) for every draft already
+ *      in flight at deploy; a constant `true` breaks every user who never
+ *      touched titles. Neither compiles-and-is-wrong mistake shows up in
+ *      this module's own tests -- only in a consumer's.
+ * Nothing else in this module needs to change for the ADD case. RENAME and
+ * REMOVE are different operations this policy does not cover -- see below.
+ *
+ * WHAT THIS POLICY DOES NOT COVER: renaming or repurposing a field in
+ * place. Forward tolerance drops an unrecognised key and defaults a
+ * missing one, so renaming a field silently converts every in-flight
+ * draft's old value into the NEW field's default, under a banner telling
+ * the user their changes were restored -- and PreferencesPage applies a
+ * restored draft unconditionally and shows that banner regardless, so a
+ * rename can overwrite real server state with empty defaults on the user's
+ * next save. A version scheme would have caught this; a per-field default
+ * cannot, because from this module's point of view a rename just looks
+ * like one field disappearing and an unrelated one appearing. Never rename
+ * or repurpose a field in place -- add a new one and leave the old one
+ * readable (even if nothing reads it anymore) instead.
  */
 export interface PreferencesDraft {
   titleInclude: string[];
@@ -105,7 +148,7 @@ export interface PreferencesDraft {
  * is actually PRESENT in a stored draft -- a field the guard rejects still
  * invalidates the whole draft (see normalizePreferencesDraft below); a
  * field that's simply absent never reaches its guard at all and gets its
- * DRAFT_FIELD_DEFAULTS entry instead.
+ * draftFieldDefaults() entry instead.
  */
 const DRAFT_FIELD_GUARDS: {
   [K in keyof PreferencesDraft]: (value: unknown) => value is PreferencesDraft[K];
@@ -133,17 +176,33 @@ const DRAFT_FIELD_GUARDS: {
  * hasn't reached titles yet" reading PreferencesPage used before
  * titlesTouched was introduced, which is the correct reading for a draft
  * old enough not to carry it.
+ *
+ * A FACTORY, deliberately, not a module-level constant object: this
+ * module is per-user by design (see the privacy comment on
+ * DRAFT_KEY_PREFIX below), so a constant object here would hand every
+ * draft missing an array/object field -- and every OTHER user's restored
+ * draft missing that same field -- the exact same array/object instance.
+ * A consumer that ever mutates one in place (`.push`, for instance; none
+ * does today) would silently corrupt this module's own defaults for the
+ * rest of the page session, including the next signed-in user on a
+ * shared browser. Calling this fresh on every normalizePreferencesDraft
+ * invocation gives each restored draft its own instances. Not
+ * `Object.freeze` instead: this is ESM strict mode, so a future mutating
+ * consumer would throw outside this module's own try/catch, turning a
+ * latent bug into a page crash rather than leaving it merely unreachable.
  */
-const DRAFT_FIELD_DEFAULTS: PreferencesDraft = {
-  titleInclude: [],
-  nearLocations: [],
-  remoteOk: false,
-  expandNearbyCities: false,
-  dataSources: [],
-  minAnnualSalaryUsd: null,
-  minAnnualSalaryDraft: "",
-  titlesTouched: false,
-};
+function draftFieldDefaults(): PreferencesDraft {
+  return {
+    titleInclude: [],
+    nearLocations: [],
+    remoteOk: false,
+    expandNearbyCities: false,
+    dataSources: [],
+    minAnnualSalaryUsd: null,
+    minAnnualSalaryDraft: "",
+    titlesTouched: false,
+  };
+}
 
 /**
  * localStorage key prefix. KEYED PER SIGNED-IN USER -- this is the
@@ -192,10 +251,19 @@ function draftKey(userId: string): string | null {
  * This is deliberately still only a SHAPE check (right fields, right
  * top-level types), the same depth GET /preferences' own response gets in
  * PreferencesPage's load effect (see its `?? []` / `?? false` guards) --
- * not a full runtime schema validation. A value that fails this (garbage,
- * a hand-edited localStorage entry, a draft from some future and
- * incompatible shape of this type) is treated as "no draft", never
- * partially applied -- see loadPrefsDraft below.
+ * not a full runtime schema validation. A value that fails the TOP-LEVEL
+ * shape check (not a plain object), or has any recognised field present
+ * with the wrong type, is rejected WHOLE and treated as "no draft" -- see
+ * loadPrefsDraft below. A value from some future, incompatible shape of
+ * this type is NOT necessarily in that bucket, though: unrecognised keys
+ * are silently ignored (there is no fourth, "unknown key" case -- only
+ * absent, present-and-valid, and present-and-wrong-type), so a draft
+ * carrying extra fields this version of the module doesn't know about IS
+ * partially applied -- every key it does recognise is taken, and only the
+ * keys it doesn't are dropped. That is deliberate: it is the shape a
+ * rollback, or a stale cached bundle on an old tab, produces, and it's
+ * the same forward-tolerant handling as a field that's simply missing,
+ * just from the other direction.
  */
 function normalizePreferencesDraft(value: unknown): PreferencesDraft | null {
   if (typeof value !== "object" || value === null) return null;
@@ -209,11 +277,21 @@ function normalizePreferencesDraft(value: unknown): PreferencesDraft | null {
   // `unknown`-valued slot sidesteps that without an `as any`; the cast to
   // PreferencesDraft on return is sound because every key was either copied
   // from a value DRAFT_FIELD_GUARDS[key] already accepted, or left at its
-  // DRAFT_FIELD_DEFAULTS default -- both are valid PreferencesDraft[K]s.
-  const result: Record<keyof PreferencesDraft, unknown> = { ...DRAFT_FIELD_DEFAULTS };
+  // draftFieldDefaults() default -- both are valid PreferencesDraft[K]s.
+  const result: Record<keyof PreferencesDraft, unknown> = draftFieldDefaults();
   for (const key of Object.keys(DRAFT_FIELD_GUARDS) as (keyof PreferencesDraft)[]) {
+    // Object.hasOwn, not `candidate[key] === undefined`: `candidate[key]`
+    // reads through the prototype chain, so for ANY JSON-parsed object
+    // `candidate["constructor"]`, `["toString"]`, `["valueOf"]` and
+    // `["hasOwnProperty"]` are all functions, never `undefined` -- a
+    // future field named after one of those Object.prototype members
+    // would take the present-but-wrong-type branch below for every
+    // stored draft and reject all of them whole, which is exactly the
+    // failure this ticket exists to close, and the compiler cannot catch
+    // it. hasOwn makes "absent" an explicit own-property check instead of
+    // a coincidence of what happens to be on the prototype.
+    if (!Object.hasOwn(candidate, key)) continue; // absent -> keep the default already in `result`
     const raw = candidate[key];
-    if (raw === undefined) continue; // absent -> keep the default already in `result`
     if (!DRAFT_FIELD_GUARDS[key](raw)) return null; // present but wrong type -> reject the whole draft
     result[key] = raw;
   }
