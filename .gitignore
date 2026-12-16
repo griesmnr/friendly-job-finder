@@ -1,6 +1,7 @@
 .env
 push.sh
 start.sh
+up.sh
 .worktrees/
 node_modules/
 dist/

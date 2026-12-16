@@ -838,6 +838,38 @@ describe("PUT /preferences", () => {
       expect((response.json() as { titleInclude: string[] }).titleInclude).toHaveLength(50);
       expect((response.json() as { nearLocations: string[] }).nearLocations[0]).toHaveLength(200);
     });
+
+    it("rejects exactly 200 astral-plane characters (400 UTF-16 code units, but exactly 200 code points) with a clean 400 -- the cap is UTF-16 units, not code points", async () => {
+      const app = buildApp({ logger: false });
+      const user = await createUser("astral-cap@example.com");
+      const token = await signInAs(user.id);
+
+      // U+1D400 (Mathematical Alphanumeric Symbols) is an astral-plane character:
+      // 1 code point, but 2 UTF-16 code units (surrogate pair).
+      // Exactly 200 of these = 200 code points, 400 UTF-16 code units.
+      // With the CORRECT UTF-16 metric: 400 > 200 cap, should REJECT.
+      // If (incorrectly) using code points: 200 == 200 cap, would ACCEPT.
+      // This test proves the actual metric is UTF-16, not code points.
+      const astralText = String.fromCodePoint(0x1d400).repeat(200);
+      expect(astralText.length).toBe(400); // UTF-16 code units
+      expect(Array.from(astralText).length).toBe(200); // Unicode code points
+
+      const response = await app.inject({
+        method: "PUT",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        payload: {
+          titleInclude: [astralText],
+          nearLocations: [],
+          remoteOk: false,
+          expandNearbyCities: false,
+          dataSources: [],
+        },
+      });
+
+      expect(response.statusCode).toBe(400);
+      expect((response.json() as { error: string }).error).toBe("invalid_title_include");
+    });
   });
 
   // ------------------------------------------------------------------------

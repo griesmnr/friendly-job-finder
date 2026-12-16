@@ -2397,4 +2397,180 @@ describe("PreferencesPage", () => {
       expect(api.getSelectedForScoringCalls()).toHaveLength(1);
     });
   });
+
+  // Ticket 6a18ebe: every control needs an accessible name computed the
+  // way a user agent/screen reader computes it. getByLabelText is the
+  // honest check -- it throws for exactly the inputs a screen reader
+  // would announce as bare, unlike asserting an attribute is merely
+  // present. Each test below resolves the SAME element two ways (by
+  // label text and by its existing data-testid) to prove the label is
+  // actually wired to that control, not just present somewhere on the
+  // page.
+  describe("accessible labels (ticket 6a18ebe)", () => {
+    it("the minimum-salary input is reachable by its visible label", async () => {
+      stubApi();
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      expect(screen.getByLabelText("Minimum salary")).toBe(
+        screen.getByTestId("min-annual-salary-input"),
+      );
+    });
+
+    it("associates the minimum-salary error with its input via aria-describedby once the error appears", async () => {
+      stubApi();
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      const input = screen.getByTestId("min-annual-salary-input");
+      expect(input).not.toHaveAttribute("aria-describedby");
+
+      // "120.000" is review fix 1's rejected-decimal-point case (see
+      // parseSalaryInput's own doc comment) -- any of this field's four
+      // tested error cases would do here, this just needs ONE.
+      fireEvent.change(input, { target: { value: "120.000" } });
+
+      const error = screen.getByTestId("min-annual-salary-error");
+      expect(error).toHaveAttribute("id");
+      expect(input).toHaveAttribute("aria-describedby", error.id);
+    });
+
+    it("removes aria-describedby from the minimum-salary input once the error is corrected", async () => {
+      stubApi();
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      const input = screen.getByTestId("min-annual-salary-input");
+
+      // Raise the error first (same case as the test above), then correct
+      // it. The regression this guards against: if a refactor made the
+      // error condition sticky, aria-describedby would keep pointing at a
+      // removed element id and announce nothing -- the exact silent
+      // failure this ticket exists to prevent.
+      fireEvent.change(input, { target: { value: "120.000" } });
+      expect(screen.getByTestId("min-annual-salary-error")).toBeInTheDocument();
+      expect(input).toHaveAttribute("aria-describedby");
+
+      fireEvent.change(input, { target: { value: "120000" } });
+
+      expect(screen.queryByTestId("min-annual-salary-error")).not.toBeInTheDocument();
+      expect(input).not.toHaveAttribute("aria-describedby");
+    });
+
+    it("the Cities and Job titles chip inputs are reachable by their card headings", async () => {
+      stubApi();
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      expect(screen.getByLabelText("Cities")).toBe(screen.getByTestId("city-chip-input"));
+      expect(screen.getByLabelText("Job titles")).toBe(screen.getByTestId("title-chip-input"));
+    });
+
+    it("associates the Cities input with its unresolved-location warnings via aria-describedby", async () => {
+      const saved: SearchPreferencesResponse = {
+        ...EMPTY_PREFERENCES,
+        nearLocations: ["Nowhereville"],
+        nearbyCityWarnings: ['Couldn\'t match "Nowhereville" to a real place.'],
+      };
+      stubApi({ preferences: saved });
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      const input = screen.getByTestId("city-chip-input");
+      const warnings = screen.getByTestId("nearby-city-warnings");
+      expect(warnings).toHaveAttribute("id");
+      expect(input).toHaveAttribute("aria-describedby", warnings.id);
+    });
+
+    it("removes aria-describedby from the Cities input once a save resolves the warnings", async () => {
+      const saved: SearchPreferencesResponse = {
+        ...EMPTY_PREFERENCES,
+        nearLocations: ["Nowhereville"],
+        nearbyCityWarnings: ['Couldn\'t match "Nowhereville" to a real place.'],
+      };
+      stubApi({ preferences: saved });
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      const input = screen.getByTestId("city-chip-input");
+      expect(screen.getByTestId("nearby-city-warnings")).toBeInTheDocument();
+      expect(input).toHaveAttribute("aria-describedby");
+
+      // Same "NEVER SILENT" shape as the test above, but this time the
+      // save response resolves the warning -- same regression concern as
+      // the minimum-salary test above: aria-describedby must disappear
+      // along with the warnings element, not keep pointing at a removed id.
+      const resolved: SearchPreferencesResponse = {
+        ...saved,
+        nearbyCityWarnings: [],
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(resolved)));
+      fireEvent.click(screen.getByTestId("save-preferences-button"));
+
+      await waitFor(() => {
+        expect(screen.queryByTestId("nearby-city-warnings")).not.toBeInTheDocument();
+      });
+      expect(input).not.toHaveAttribute("aria-describedby");
+    });
+
+    it("the add-a-resume name and file inputs have accessible names", async () => {
+      stubResumeApi();
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.queryByTestId("resume-list-loading")).not.toBeInTheDocument();
+      });
+
+      expect(screen.getByLabelText("Resume name")).toBe(
+        screen.getByTestId("add-resume-name-input"),
+      );
+      expect(screen.getByLabelText("Resume file")).toBe(
+        screen.getByTestId("add-resume-file-input"),
+      );
+    });
+
+    it("a resume's rename input has an accessible name naming that resume", async () => {
+      stubResumeApi({ initialResumes: [makeResume({ id: "r1", name: "Old Name" })] });
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-row-r1")).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByTestId("resume-rename-button-r1"));
+
+      expect(screen.getByLabelText("New name for Old Name")).toBe(
+        screen.getByTestId("resume-rename-input-r1"),
+      );
+    });
+
+    it("a CardTitle that did not opt in via htmlFor still renders a plain div", async () => {
+      // This is the entire safety argument for touching card.tsx's shared
+      // CardTitle at all: only call sites that pass htmlFor render a
+      // <label>, and every other CardTitle on the page (and the rest of
+      // the app -- e.g. DashboardPage's "Nothing to show yet",
+      // SplashPage's "Sign in with Google") must be completely unaffected.
+      // The "Remote" card on this page never opts in, so it's the
+      // concrete regression case: if a refactor ever defaulted htmlFor to
+      // "" instead of leaving it undefined, every CardTitle in the app
+      // would turn into a label pointing at nothing.
+      stubApi();
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      expect(screen.getByText("Remote").tagName).toBe("DIV");
+    });
+  });
 });
