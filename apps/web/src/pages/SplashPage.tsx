@@ -466,22 +466,20 @@ export default function SplashPage() {
   // wouldn't -- disabling keeps the button and the field making the same
   // promise. Ticket 4c74773 made "say why" a house rule for any disabled
   // Save button rather than a silent grey-out, so nameSaveButtonReason
-  // below is rendered whenever this is why the button is disabled (not
-  // for the separate "a save is already in flight" case, which the
-  // "Saving..." label already explains -- NOR for a just-failed save:
-  // handleNameBlur's catch/else branch reverts resumeName to
-  // savedResumeName on failure, making hasUnsavedNameChange false for a
-  // reason that has nothing to do with "nothing to save". Without this
-  // exclusion (review finding, Fix A) the button would sit there
-  // claiming "No changes to save." directly beneath a status line
-  // saying the save just failed -- a contradiction, and exactly the
-  // moment the retry affordance this ticket exists to add would most
-  // be wanted. The button stays disabled either way (there genuinely
-  // is nothing different from savedResumeName to send until the user
-  // retypes), but it no longer states the WRONG reason why.
+  // below is rendered whenever this is why the button is disabled. The
+  // reason line exists only to explain a disabled button that has NO OTHER
+  // explanation. Whenever nameSaveState is not "idle", a status line is
+  // already on screen explaining the button's state: "Saving..." for a
+  // save in flight, "Saved." for a successful save, and
+  // "Couldn't save that name..." for a failure. The reason must not
+  // render alongside any of these, as the status line is already the
+  // explanation. The button stays disabled either way (there genuinely
+  // is nothing different from savedResumeName to send while the state
+  // reflects prior activity), but it only states a reason when there is
+  // no status line saying it already.
   const isNameSaveButtonDisabled = nameSaveState === "saving" || !hasUnsavedNameChange;
   const nameSaveButtonReason =
-    !hasUnsavedNameChange && nameSaveState !== "saving" && nameSaveState !== "error"
+    nameSaveState === "idle" && !hasUnsavedNameChange
       ? trimmedResumeName === ""
         ? "Name can't be empty."
         : "No changes to save."
