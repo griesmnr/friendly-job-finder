@@ -236,6 +236,24 @@ function hasLiveDollarOrBacktick(text: string): boolean {
 // file and loses the assignment. Returns null for anything else, so the
 // caller falls through to the plain metacharacter scan over the whole
 // value.
+//
+// KNOWN OVER-FLAG, not a regression and not fixed here: a trailing comment
+// containing an ODD number of the value's own quote character --
+// `K='a' # it's fine` -- is STILL flagged, even though dash is perfectly
+// happy with it (verified: `env -i sh -c 'set -a; . file; set +a'` resolves
+// K to exactly "a", exit 0). Cause is upstream of this function: the
+// multi-line consumption loop in findUnsafeDotenvAssignments counts every
+// `'`/`"` in the raw line textually, including ones inside what will later
+// be recognised as a comment, so the lone apostrophe in "it's" makes the
+// count odd and the loop (wrongly) treats the value as unclosed and starts
+// swallowing subsequent lines -- after which this function's `$`-anchored
+// `trailing` regex can no longer match, since the swallowed text contains
+// an embedded `\n` that `.` does not cross. Main has the same behaviour
+// today for the pre-existing (unquoted/space) comment case, so this is
+// over-flagging only, never a bypass -- but it is a real, easy-to-hit
+// false positive ("# don't do X" is exactly the comment a developer
+// writes), worth knowing about even though fixing the quote-counting to be
+// comment-aware is out of scope for this ticket.
 function matchFullyQuotedToken(value: string, quoteChar: '"' | "'"): string | null {
   if (value.length < 2 || value[0] !== quoteChar) {
     return null;
@@ -416,10 +434,13 @@ function findUnsafeDotenvAssignments(dotenvFileContents: string): UnsafeDotenvAs
     // desynchronise that count from dash's real quoting state (a
     // counterexample was constructed in round 3 of 9627a52's review, filed
     // as follow-up B). Harmless in practice: the opening line is flagged
-    // anyway, and a continuation line can only be mis-reported as its own
-    // assignment if it independently matches ^[A-Za-z_]\w*= with an unsafe
-    // remainder -- real PEM/base64 body content contains `+`/`/` and does
-    // not.
+    // anyway, and even when a continuation line DOES independently match
+    // ^[A-Za-z_]\w*= -- a base64 PEM/JWT body line like `AAAA=` or
+    // `abcdefABCDEF0123=` matches that pattern fine, `+`/`/` are not
+    // required -- its remainder can never be judged unsafe, because the
+    // base64 alphabet (A-Za-z0-9+/=) contains no character in
+    // SHELL_METACHARACTERS at all. So a mis-scanned continuation line is
+    // never reported as a finding either, even though it can be scanned.
     const openingQuote: '"' | "'" | null =
       rawValue[0] === '"' ? '"' : rawValue[0] === "'" ? "'" : null;
     const quoteCount = (text: string): number =>
@@ -826,6 +847,51 @@ describe("dotenv files contain no unquoted shell-metacharacter values (ticket 96
       expect(findUnsafeDotenvAssignments('BAD="a # b" $(touch S)\n')).toEqual([
         { key: "BAD", line: 1 },
       ]);
+    });
+
+    // Adversarial review of e154e01 (F1, blocking): the two negative tests
+    // above do not actually exercise the new `trailing` branch in
+    // matchFullyQuotedToken -- `"a # b" $(touch S)` has its `#` INSIDE the
+    // quotes with nothing after the substitution, and `BAD=foo bar #
+    // comment` (elsewhere in this file) is unquoted and pre-existing on
+    // main. Both pass byte-identically whether or not item A's fix exists.
+    // These two close that gap, each pinned directly against the new
+    // branch and proven load-bearing by mutation (verified by hand,
+    // applying each mutation and re-running):
+    //   - glued '#' (no preceding whitespace) right after the closing
+    //     quote is NOT a comment opener in POSIX sh -- it's part of the
+    //     same word, so `BAD="a"# c` makes dash lose the assignment and
+    //     run `c` as a command, exactly like `BAD=foo bar`. Mutation M2
+    //     (`/^[ \t]#.*$/` -> `/^[ \t]*#.*$/`, treating a glued `#` as a
+    //     comment too) makes this pass as safe; the test below fails
+    //     under that mutation.
+    //   - `BAD="a" $(touch S) # a comment` is a LIVE EXECUTING bypass:
+    //     dash expands and runs $(touch S) as its own word -- separate
+    //     from the quoted "a" -- before it ever reaches the real comment
+    //     that follows. Verified directly: `sh -n` raises nothing and
+    //     `env -i sh -c '. file'` exits 0 and creates the touched file.
+    //     Mutation M6 (`/^[ \t]#.*$/` -> `/#/`, matching a `#` ANYWHERE in
+    //     the trailing content instead of requiring it to immediately
+    //     follow whitespace) makes this pass as safe too; the test below
+    //     fails under that mutation.
+    it("flags a quoted value immediately followed by a glued '#' with no separating whitespace (F1: glued '#' is not a comment opener)", () => {
+      expect(findUnsafeDotenvAssignments('BAD="a"# c\n')).toEqual([{ key: "BAD", line: 1 }]);
+    });
+
+    it("flags a quoted value followed by a live command substitution AND a trailing comment -- the comment does not retroactively make the substitution safe (F1: live executing bypass)", () => {
+      expect(findUnsafeDotenvAssignments('BAD="a" $(touch S) # a comment\n')).toEqual([
+        { key: "BAD", line: 1 },
+      ]);
+    });
+
+    // F3 (review follow-up, one line): the trailing-comment allowance must
+    // recognise a TAB separator, not just a space, same as
+    // stripTrailingUnquotedComment's own unquoted-branch regex does.
+    // Mutation M4 (`/^[ \t]#.*$/` -> `/^[ ]#.*$/`, dropping tab from the
+    // class) makes this fail -- the quoted branch then rejects it and the
+    // fallback raw scan flags the value's own quote characters instead.
+    it("allows a double-quoted value with a TAB (not just a space) before the trailing comment (F3: pin the tab separator)", () => {
+      expect(findUnsafeDotenvAssignments('GOOD="safe value"\t# comment\n')).toEqual([]);
     });
 
     it("never includes the value itself in the failure message, only the key and line", () => {
