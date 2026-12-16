@@ -2381,6 +2381,10 @@ describe("PreferencesPage", () => {
         failFromCall?: number;
         /** Status for POST /resumes, when it must fail (no analysis starts). */
         uploadStatus?: number;
+        // ticket b5ab1b8: opt-in, same reasoning as stubApi's own option
+        // above -- only the draft-persistence tests need GET /auth/session
+        // to answer with a real user id at all.
+        sessionUserId?: string;
       } = {},
     ) {
       const server = { ...initial };
@@ -2388,6 +2392,12 @@ describe("PreferencesPage", () => {
       let uploads = 0;
       const fetchMock = vi.fn((url: string, init?: RequestInit) => {
         const method = (init?.method ?? "GET").toUpperCase();
+
+        if (url === SESSION_URL && options.sessionUserId !== undefined) {
+          return Promise.resolve(
+            jsonResponse({ user: { id: options.sessionUserId, email: "test@example.com" } }),
+          );
+        }
 
         if (url === SUGGESTIONS_URL) {
           suggestionCalls += 1;
@@ -2542,9 +2552,7 @@ describe("PreferencesPage", () => {
       // Gated WITH chips present: the two were mutually exclusive before.
       expect(chipTexts()).toEqual(["Backend Engineer", "Platform Engineer"]);
       // And the field says so too, for the same reason the button does --
-      // the two share one flag. Nothing new will actually land in these
-      // chips until ticket b5ab1b8 adds the merge-and-mark; what is true
-      // today, and what this says, is that a resume is being looked at.
+      // the two share one flag.
       expect(screen.getByTestId("title-suggestions-loading")).toBeInTheDocument();
 
       // One poll on mount, one the upload armed.
@@ -2567,12 +2575,192 @@ describe("PreferencesPage", () => {
       await waitFor(() => {
         expect(saveButton()).not.toBeDisabled();
       });
-      // The chips themselves are deliberately UNCHANGED. Additively
-      // merging a later resume's titles into an already-curated field,
-      // with a visible marker for the new ones, is ticket b5ab1b8 (and
-      // Nicole's decision recorded on this one); what this ticket owes is
-      // that the analysis is polled for and Save is held while it runs.
+      // Ticket b5ab1b8, Nicole's decision: the two original chips are
+      // UNTOUCHED (still first, still in order), and the two genuinely
+      // new titles from this second resume are additively appended --
+      // not merged silently, not held back for accept/dismiss.
+      await waitFor(() => {
+        expect(chipTexts()).toEqual([
+          "Backend Engineer",
+          "Platform Engineer",
+          "Operations Analyst",
+          "Management Analyst",
+        ]);
+      });
+      // Only the two new ones carry a "just added from <resume>" marker,
+      // naming the resume that was added on this page (the default name
+      // for the first resume added here, "Resume 1") -- the original two
+      // chips are indistinguishable from any other chip, exactly as they
+      // were before this add.
+      const notes = screen.getAllByTestId("title-chip-note").map((el) => el.textContent);
+      expect(notes).toEqual(["· just added from Resume 1", "· just added from Resume 1"]);
+    });
+
+    it("attributes the merged titles to the resume's OWN given name, not a generic placeholder (ticket b5ab1b8)", async () => {
+      const api = stubAnalysisApi({ suggestedTitles: ["Backend Engineer"], pending: false });
+      await renderReady();
+      await waitFor(() => {
+        expect(chipTexts()).toEqual(["Backend Engineer"]);
+      });
+
+      // Names this resume something other than the page's own "Resume N"
+      // default, to prove the attribution reads back whatever the user
+      // actually typed for THIS resume, not a hardcoded label.
+      fireEvent.change(screen.getByTestId("add-resume-name-input"), {
+        target: { value: "My Old Day Job Resume" },
+      });
+      await addResumeOnPage(1);
+      await waitFor(() => {
+        expect(saveButton()).toBeDisabled();
+      });
+
+      api.finishAnalysis(["Backend Engineer", "Data Analyst"]);
+      await advance(SUGGESTION_RETRY_DELAYS_MS[0]);
+
+      await waitFor(() => {
+        expect(chipTexts()).toEqual(["Backend Engineer", "Data Analyst"]);
+      });
+      expect(screen.getByTestId("title-chip-note")).toHaveTextContent(
+        "· just added from My Old Day Job Resume",
+      );
+    });
+
+    it("does not resurrect a title the user removed THIS SESSION, even though the server's union still includes it (no save has happened yet to record a formal f1e686b/43b1ee8 dismissal)", async () => {
+      // The one reachable form of "never resurrect a cleared title" for
+      // THIS merge path: a formal, server-recorded dismissal only exists
+      // after a save, and a save makes the user `configured`, which
+      // permanently skips suggestions altogether (see the "already-
+      // configured user" test below) -- so the merge branch this ticket
+      // adds can only ever run for a user who has never saved, i.e. one
+      // for whom no title has ever been through that formal mechanism.
+      // What protects a title removed IN THIS SESSION, before any save,
+      // is previousSuggestedTitlesRef's diff-against-the-last-answer
+      // (see its own comment in PreferencesPage.tsx): a title already
+      // present in a PREVIOUS answer is never treated as "new" again just
+      // because its chip was removed.
+      const api = stubAnalysisApi({
+        suggestedTitles: ["Backend Engineer", "Platform Engineer"],
+        pending: false,
+      });
+      await renderReady();
+      await waitFor(() => {
+        expect(chipTexts()).toEqual(["Backend Engineer", "Platform Engineer"]);
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: "Remove Platform Engineer" }));
+      expect(chipTexts()).toEqual(["Backend Engineer"]);
+
+      await addResumeOnPage(1);
+      await waitFor(() => {
+        expect(saveButton()).toBeDisabled();
+      });
+
+      // The server's union is unchanged (it has no concept of an
+      // unsaved, in-session removal) plus one genuinely new title.
+      api.finishAnalysis(["Backend Engineer", "Platform Engineer", "Operations Analyst"]);
+      await advance(SUGGESTION_RETRY_DELAYS_MS[0]);
+
+      await waitFor(() => {
+        expect(saveButton()).not.toBeDisabled();
+      });
+      // Only the genuinely new title is added. "Platform Engineer" stays
+      // gone -- it was already in the previous answer, so it is never
+      // "new" again.
+      expect(chipTexts()).toEqual(["Backend Engineer", "Operations Analyst"]);
+      expect(screen.queryByText("Platform Engineer")).not.toBeInTheDocument();
+      expect(api.suggestionCalls()).toBeGreaterThan(0);
+    });
+
+    it("merges nothing and marks nothing when the later resume's analysis has no genuinely new titles to offer", async () => {
+      // Guards against a careless implementation that always writes
+      // newlyAddedTitles/titleInclude even when toAdd is empty -- that
+      // would still be additive-only (no removal), but it would trip the
+      // auto-persist effect (ticket bcbb1ee) for no real change, and it
+      // would leave a stale, empty-looking render path untested.
+      const api = stubAnalysisApi({
+        suggestedTitles: ["Backend Engineer", "Platform Engineer"],
+        pending: false,
+      });
+      await renderReady();
+      await waitFor(() => {
+        expect(chipTexts()).toEqual(["Backend Engineer", "Platform Engineer"]);
+      });
+
+      await addResumeOnPage(1);
+      await waitFor(() => {
+        expect(saveButton()).toBeDisabled();
+      });
+
+      // The second resume's analysis offers nothing beyond what the
+      // first already did.
+      api.finishAnalysis(["Backend Engineer", "Platform Engineer"]);
+      await advance(SUGGESTION_RETRY_DELAYS_MS[0]);
+
+      await waitFor(() => {
+        expect(saveButton()).not.toBeDisabled();
+      });
       expect(chipTexts()).toEqual(["Backend Engineer", "Platform Engineer"]);
+      expect(screen.queryByTestId("title-chip-note")).not.toBeInTheDocument();
+      expect(api.suggestionCalls()).toBeGreaterThan(0);
+    });
+
+    it("a draft restore survives a reload WITH the just-added marker intact, naming the same resume (ticket b5ab1b8)", async () => {
+      const api = stubAnalysisApi(
+        { suggestedTitles: ["Backend Engineer", "Platform Engineer"], pending: false },
+        { sessionUserId: "user-1" },
+      );
+      const firstMount = await renderReady();
+      await waitFor(() => {
+        expect(chipTexts()).toEqual(["Backend Engineer", "Platform Engineer"]);
+      });
+
+      await addResumeOnPage(1);
+      await waitFor(() => {
+        expect(saveButton()).toBeDisabled();
+      });
+
+      api.finishAnalysis(["Backend Engineer", "Platform Engineer", "Operations Analyst"]);
+      await advance(SUGGESTION_RETRY_DELAYS_MS[0]);
+
+      await waitFor(() => {
+        expect(chipTexts()).toEqual([
+          "Backend Engineer",
+          "Platform Engineer",
+          "Operations Analyst",
+        ]);
+      });
+      expect(screen.getByTestId("title-chip-note")).toHaveTextContent("· just added from Resume 1");
+
+      // A draft now exists -- the merge is a real edit for persistence
+      // purposes, unlike the plain first-resume pre-fill (see the
+      // pre-fill effect's own comment on persistArmedRef).
+      expect(loadPrefsDraft("user-1")).not.toBeNull();
+      expect(loadPrefsDraft("user-1")?.newlyAddedTitles).toEqual([
+        { title: "Operations Analyst", fromResumeName: "Resume 1" },
+      ]);
+
+      firstMount.unmount();
+      window.history.pushState({}, "", "/preferences");
+      // Fresh mount, server still answering the never-saved EMPTY state
+      // -- nothing about this was ever actually saved to the server, only
+      // to the browser's own draft.
+      stubAnalysisApi(
+        {
+          suggestedTitles: ["Backend Engineer", "Platform Engineer", "Operations Analyst"],
+          pending: false,
+        },
+        { sessionUserId: "user-1" },
+      );
+      render(<PreferencesPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("prefs-draft-restored-banner")).toBeInTheDocument();
+      });
+      expect(chipTexts()).toEqual(["Backend Engineer", "Platform Engineer", "Operations Analyst"]);
+      // The marker survived the reload, still naming the same resume --
+      // this is the acceptance criterion jsdom CAN verify (the note is
+      // rendered text, not a visual treatment).
+      expect(screen.getByTestId("title-chip-note")).toHaveTextContent("· just added from Resume 1");
     });
 
     it("NEVER leaves Save stuck disabled after an added resume: a request that never settles still releases the gate, 600,000ms later", async () => {
@@ -3632,6 +3820,7 @@ describe("PreferencesPage", () => {
         minAnnualSalaryUsd: null,
         minAnnualSalaryDraft: "",
         titlesTouched: false,
+        newlyAddedTitles: [],
       });
 
       stubApi({ sessionUserId: "user-1" });
@@ -3722,6 +3911,7 @@ describe("PreferencesPage", () => {
         minAnnualSalaryUsd: null,
         minAnnualSalaryDraft: "",
         titlesTouched: true,
+        newlyAddedTitles: [],
       });
 
       let resolveSuggestions: (response: Response) => void = () => {};
@@ -3765,6 +3955,7 @@ describe("PreferencesPage", () => {
         minAnnualSalaryUsd: null,
         minAnnualSalaryDraft: "",
         titlesTouched: false,
+        newlyAddedTitles: [],
       });
 
       // Never resolves during this test -- same technique as the
@@ -3875,6 +4066,7 @@ describe("PreferencesPage", () => {
           minAnnualSalaryUsd: null,
           minAnnualSalaryDraft: "",
           titlesTouched: false,
+          newlyAddedTitles: [],
         });
 
         vi.stubGlobal(
