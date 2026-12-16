@@ -3649,7 +3649,7 @@ describe("PreferencesPage", () => {
         expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
       });
 
-      expect(screen.getByLabelText("Minimum salary")).toBe(
+      expect(screen.getByLabelText("Hide jobs paying under")).toBe(
         screen.getByTestId("min-annual-salary-input"),
       );
     });

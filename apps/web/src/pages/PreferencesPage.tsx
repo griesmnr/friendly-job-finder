@@ -1763,7 +1763,7 @@ export default function PreferencesPage() {
           <Card>
             <CardHeader>
               <CardTitle htmlFor="min-annual-salary-input" className="text-xl">
-                Minimum salary
+                Hide jobs paying under
               </CardTitle>
               <CardDescription>
                 Only excludes postings that explicitly state a lower salary. Postings with no stated
