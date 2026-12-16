@@ -2,8 +2,18 @@ import { createEvent, fireEvent, render, screen, waitFor } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App.tsx";
 
+// Ticket 028607b: forced per test; the real constant ships `false`
+// (lib/features.ts).
+const featureFlags = vi.hoisted(() => ({ applybotUiEnabled: false }));
+vi.mock("@/lib/features", () => ({
+  get APPLYBOT_UI_ENABLED() {
+    return featureFlags.applybotUiEnabled;
+  },
+}));
+
 describe("App", () => {
   beforeEach(() => {
+    featureFlags.applybotUiEnabled = false;
     window.history.pushState({}, "", "/");
   });
 
@@ -23,6 +33,32 @@ describe("App", () => {
       expect(screen.getByText(/here to help you find a job/i)).toBeInTheDocument();
     });
     expect(screen.getByTestId("google-sign-in-cta")).toBeInTheDocument();
+  });
+
+  it("does not render the ApplyBot preferences page at /application-preferences while ApplyBot is hidden (ticket 028607b)", async () => {
+    window.history.pushState({}, "", "/application-preferences");
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("google-sign-in-cta")).toBeInTheDocument();
+    });
+    expect(screen.queryByRole("heading", { name: /applybot preferences/i })).toBeNull();
+  });
+
+  it("renders the ApplyBot preferences page at /application-preferences when ApplyBot is enabled (ticket 028607b)", async () => {
+    featureFlags.applybotUiEnabled = true;
+    // The page's own load-error state is enough to prove the route mounts
+    // it (its full behaviour is ApplicationPreferencesPage.test.tsx's job);
+    // the stubbed fetch deliberately returns a body that fails to parse as
+    // preferences.
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 500 })));
+    window.history.pushState({}, "", "/application-preferences");
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("application-preferences-error")).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId("google-sign-in-cta")).toBeNull();
   });
 
   it("falls back to the splash page on the route that used to hold the connect-email placeholder", async () => {

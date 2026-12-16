@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 
+import { APPLYBOT_UI_ENABLED } from "@/lib/features";
 import { usePathname } from "@/lib/router";
 import { applyDarkTheme } from "@/lib/theme";
 import ApplicationPreferencesPage from "@/pages/ApplicationPreferencesPage";
@@ -101,7 +102,9 @@ export default function App() {
   // CTA instead (DashboardPage.tsx's ApplicationPreferencesNudge), shown
   // only to a user with at least one application and unconfigured
   // preferences -- so this route is reachable, just not from the header.
-  if (pathname === "/application-preferences") {
+  // Hidden with the rest of ApplyBot (lib/features.ts): falls through to the
+  // default page below, like any unknown path.
+  if (APPLYBOT_UI_ENABLED && pathname === "/application-preferences") {
     return <ApplicationPreferencesPage />;
   }
 
