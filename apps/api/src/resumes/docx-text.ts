@@ -141,15 +141,44 @@ export function looksLikeDocxZip(bytes: Buffer): boolean {
 }
 
 /**
+ * Why a .docx failed to produce text -- a FIXED code, safe to log, same
+ * posture as ResumeAnalysisError/ResumeAnalysisOutcome's reason codes in
+ * src/resumes/analysis.ts. Exported (cheap follow-up on b16765a's review,
+ * 2026-12-15) so a caller that cares WHY -- today, analyze()'s "skipped"
+ * outcome -- can say so, rather than collapsing every failure into one
+ * reason.
+ *
+ *  - "not_a_docx": not a zip, a zip with no `word/document.xml` part, a
+ *    part that failed to decode, or one whose extracted text is
+ *    empty/whitespace-only (e.g. a blank page, or a file that's some
+ *    other zip-based format entirely). This resume genuinely has nothing
+ *    this module can read.
+ *  - "docx_too_large": `word/document.xml` declared an inflated size over
+ *    MAX_DOCUMENT_XML_INFLATED_BYTES, or its extracted text exceeded
+ *    MAX_EXTRACTED_TEXT_CHARS (see each constant's own comment). Kept
+ *    SEPARATE from "not_a_docx" because collapsing the two was actively
+ *    misleading: a resume that trips a cap is a perfectly valid .docx --
+ *    reporting "not_a_docx" for it told a debugging human the wrong thing
+ *    about a real CV that simply happens to be unusually large, not
+ *    unreadable.
+ */
+export type DocxExtractionFailure = "not_a_docx" | "docx_too_large";
+
+/** `extractDocxTextWithReason`'s result: either the extracted text, or
+ * `null` plus the specific `DocxExtractionFailure` that produced it. */
+export interface DocxExtractionResult {
+  text: string | null;
+  failure: DocxExtractionFailure | null;
+}
+
+/**
  * Extracts the visible body text of a .docx file's main document part, one
- * paragraph per line, or `null` when `bytes` cannot be read as a resume at
- * all: not a zip, a zip with no `word/document.xml` part, that part
- * declaring a larger-than-allowed inflated size, one whose extracted text
- * is empty/whitespace-only, or one whose extracted text is implausibly
- * long (see MAX_DOCUMENT_XML_INFLATED_BYTES/MAX_EXTRACTED_TEXT_CHARS above
- * -- those two cases are indistinguishable from "unreadable" to every
- * caller, which is the right outcome: this module's job is producing a
- * resume's text, and a file that fails either cap isn't behaving like one).
+ * paragraph per line, plus WHY extraction failed when it does -- see
+ * DocxExtractionFailure's own doc comment for the two reasons and why
+ * they're kept distinct. `extractDocxText` below is the same thing,
+ * collapsed to `string | null`, for the one caller (src/matching/
+ * scoring.ts) that only needs to know whether text came back, not why it
+ * didn't.
  *
  * THE GUARD THIS FUNCTION EXISTS TO ENFORCE (spike finding, "guard-test"):
  * fflate's `unzipSync` does NOT throw for a well-formed zip that simply
@@ -157,14 +186,17 @@ export function looksLikeDocxZip(bytes: Buffer): boolean {
  * `undefined`, which would otherwise silently become an empty string
  * rather than a caught error, and callers would see "a resume with no
  * text" instead of "this upload could not be read". Checked explicitly
- * below rather than trusted to naturally throw. The SAME `files[...]
- * === undefined` check also now covers "document.xml exists but declared
- * an inflated size over MAX_DOCUMENT_XML_INFLATED_BYTES" -- the `filter`
- * callback below excludes it from `files` for that reason too, so it's
- * indistinguishable from "not present" by the time this line runs.
+ * below rather than trusted to naturally throw.
  */
-export function extractDocxText(bytes: Buffer): string | null {
-  if (!looksLikeDocxZip(bytes)) return null;
+export function extractDocxTextWithReason(bytes: Buffer): DocxExtractionResult {
+  if (!looksLikeDocxZip(bytes)) return { text: null, failure: "not_a_docx" };
+
+  // Set by the filter callback below when word/document.xml exists but
+  // its DECLARED (pre-inflation) size already exceeds the cap -- the
+  // ONLY way, from here, to tell "document.xml is oversized" apart from
+  // "document.xml isn't present at all" once both have produced the same
+  // `files[DOCUMENT_XML_PART] === undefined` outcome below.
+  let oversizedDocumentXml = false;
 
   let files: Record<string, Uint8Array>;
   try {
@@ -177,26 +209,46 @@ export function extractDocxText(bytes: Buffer): string | null {
     // zip's central directory, so this check costs nothing -- no bytes
     // are inflated to make it.
     files = unzipSync(bytes, {
-      filter: (file) =>
-        file.name === DOCUMENT_XML_PART && file.originalSize <= MAX_DOCUMENT_XML_INFLATED_BYTES,
+      filter: (file) => {
+        if (file.name !== DOCUMENT_XML_PART) return false;
+        if (file.originalSize > MAX_DOCUMENT_XML_INFLATED_BYTES) {
+          oversizedDocumentXml = true;
+          return false;
+        }
+        return true;
+      },
     });
   } catch {
-    return null;
+    return { text: null, failure: "not_a_docx" };
   }
 
   const documentXmlBytes = files[DOCUMENT_XML_PART];
-  if (documentXmlBytes === undefined) return null;
+  if (documentXmlBytes === undefined) {
+    return { text: null, failure: oversizedDocumentXml ? "docx_too_large" : "not_a_docx" };
+  }
 
   let xml: string;
   try {
     xml = strFromU8(documentXmlBytes);
   } catch {
-    return null;
+    return { text: null, failure: "not_a_docx" };
   }
 
   const text = extractBodyText(xml).trim();
-  if (text === "" || text.length > MAX_EXTRACTED_TEXT_CHARS) return null;
-  return text;
+  if (text === "") return { text: null, failure: "not_a_docx" };
+  if (text.length > MAX_EXTRACTED_TEXT_CHARS) return { text: null, failure: "docx_too_large" };
+  return { text, failure: null };
+}
+
+/**
+ * Same extraction as extractDocxTextWithReason, collapsed to `string |
+ * null` for callers that only need to know whether text came back, not
+ * why it didn't -- today, src/matching/scoring.ts's createClaudeScoreJob,
+ * which already has its own catch-all UNSCORED resolution for any
+ * unreadable resume regardless of cause.
+ */
+export function extractDocxText(bytes: Buffer): string | null {
+  return extractDocxTextWithReason(bytes).text;
 }
 
 /**
@@ -238,7 +290,24 @@ function extractBodyText(xml: string): string {
   // must be whitespace, "/" or ">" for any of these alternatives to
   // match, and "P" (as in "pPr") is none of those, so the attempt fails
   // at that position and the regex simply doesn't match there.
-  const tagPattern = /<(\/)?w:p(?:\s[^>]*)?(\/)?>/g;
+  //
+  // The attribute group is NON-GREEDY -- `(?:\s[^>]*?)?`, not
+  // `(?:\s[^>]*)?` (review fix N1, 2026-12-15 -- required, not
+  // deferrable). A GREEDY attribute group swallows the tag's own trailing
+  // "/" into the attributes, leaving group 2 (the void marker) unmatched
+  // -- so `<w:p w:rsidR="1"/>`, which is exactly the form real Word
+  // writes for an empty paragraph (`<w:p w14:paraId="..."
+  // w:rsidR="..."/>`), was misclassified as an OPEN tag instead of void.
+  // That pushed a stack frame that was never popped by its own tag (there
+  // is no separate close for a self-closing element), leaving it to be
+  // popped by the NEXT enclosing `</w:p>` instead -- desynchronising the
+  // stack without losing any text (the previous comment here claimed
+  // this form already matched as void; it did not). Non-greedy stops at
+  // the FIRST position where `(\/)?>` can match, which -- since a
+  // well-formed attribute value never contains a literal unescaped ">" --
+  // is always the tag's true end, so the void slash right before it is
+  // found correctly regardless of what the attributes contain.
+  const tagPattern = /<(\/)?w:p(?:\s[^>]*?)?(\/)?>/g;
 
   interface ParagraphFrame {
     raw: string[];
@@ -324,6 +393,54 @@ function extractBodyText(xml: string): string {
  * matching close, however many Fallback-within-Fallback levels sit
  * between them -- so everything nested inside an outer Fallback is
  * removed along with it regardless of its own internal structure.
+ *
+ * TWO MORE BOOKKEEPING BUGS FOUND IN THAT REWRITE (review findings N2/N3,
+ * 2026-12-15 -- required; both need malformed XML a user can craft but
+ * Word never emits, so neither is reachable from genuine Word output):
+ *
+ *  - N2, an UNMATCHED open duplicated the document prefix. The previous
+ *    version appended `xml.slice(cursor, match.index)` to `result` on
+ *    every depth 0->1 transition but never moved `cursor` to match it --
+ *    so if that Fallback's matching close was never found (an
+ *    unterminated `<mc:Fallback>` running to end of string), the final
+ *    `result += xml.slice(cursor)` re-appended that SAME already-flushed
+ *    prefix a second time. Strictly worse than the regex this function
+ *    replaced, which would simply fail to match an unterminated span and
+ *    leave the text undoubled -- and it reintroduced exactly the
+ *    doubled-prompt-content failure this function exists to prevent.
+ *  - N3, a STRAY close (`</mc:Fallback>` with nothing open) dropped
+ *    everything before it. `Math.max(0, depth - 1)` left `depth` at 0
+ *    whether it had genuinely just closed something or was already 0, and
+ *    the `cursor = match.index + tag.length` line ran on EITHER case --
+ *    so a stray close jumped `cursor` past itself and silently discarded
+ *    every character before it that had never been flushed into `result`.
+ *
+ * Both are the same root cause: `cursor` must only move past text that
+ * has genuinely been accounted for (either kept, by being appended to
+ * `result`, or deliberately dropped as part of a REAL, balanced removal
+ * span) -- never past text whose fate hasn't been decided yet, and never
+ * past text already flushed once. Fixed by (a) committing `cursor` to the
+ * removal span's start THE MOMENT depth goes 0->1, not just appending to
+ * `result` and leaving `cursor` stale, and (b) ignoring a close outright
+ * (no cursor move, no append) when `depth` is already 0 -- it cannot be
+ * closing anything this walk opened.
+ *
+ * WHAT AN UNTERMINATED OPEN MEANS, DECIDED DELIBERATELY (the review asked
+ * for this explicitly): chosen is NO-OP, not strip-to-EOF. Per (a) above,
+ * `cursor` is committed to the span's start as soon as it opens but is
+ * only ADVANCED past it once a real matching close is found; if end of
+ * string is reached first, `cursor` never moved, so the final
+ * `result += xml.slice(cursor)` emits that entire unterminated span
+ * untouched -- i.e. it is left in place, same as this function's
+ * predecessor regex would (silently) do for the same input. Chosen over
+ * strip-to-EOF because an unterminated tag is a signal the XML is
+ * malformed, not a signal about what the author actually wanted removed;
+ * guessing "they meant to close it eventually" and discarding everything
+ * after risks losing real resume content that happens to follow a typo'd
+ * tag, where leaving it in place risks, at worst, a little stray VML-ish
+ * markup text surviving in the output -- the safer failure direction for
+ * a function whose job is extracting a resume's content, not validating
+ * its XML.
  */
 function stripMcFallback(xml: string): string {
   const tagPattern = /<\/?mc:Fallback\b[^>]*>/g;
@@ -347,11 +464,23 @@ function stripMcFallback(xml: string): string {
 
     if (!isClose) {
       if (depth === 0) {
+        // Entering a removal span: flush everything BEFORE it, then
+        // commit `cursor` to the span's own start (fix N2) -- NOT past
+        // the open tag itself, since whether the text inside this span
+        // gets dropped depends on finding a real matching close below.
         result += xml.slice(cursor, match.index);
+        cursor = match.index;
       }
       depth++;
     } else {
-      depth = Math.max(0, depth - 1);
+      if (depth === 0) {
+        // Fix N3: a stray close with nothing open. It cannot be closing
+        // anything this walk has opened, so it is ignored outright --
+        // no cursor movement, no append -- leaving whatever text
+        // surrounds it exactly where it already is.
+        continue;
+      }
+      depth--;
       if (depth === 0) {
         cursor = match.index + tag.length;
       }

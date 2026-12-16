@@ -238,6 +238,85 @@ describe("extractDocxText", () => {
       expect(text).not.toContain("FALLBACK-TEXT");
     });
   });
+
+  // ------------------------------------------------------------------------
+  // Adversarial RE-review findings (b16765a, 2026-12-15, MERGE WITH FIXES
+  // on commit 17864f5). Three new defects introduced by the fixes above,
+  // each pinned with the reviewer's own probe shape.
+  // ------------------------------------------------------------------------
+
+  describe("re-review fix N1 -- a self-closing <w:p> WITH attributes is correctly treated as void", () => {
+    it('reassembles the outer paragraph the same way for <w:p/> and the attributed <w:p w:rsidR="..."/>', () => {
+      // Real Word writes the ATTRIBUTED form for an empty paragraph
+      // (`<w:p w14:paraId="..." w:rsidR="..."/>`), never the bare one.
+      // The greedy attribute group `(?:\s[^>]*)?` swallowed the tag's own
+      // trailing "/" into the attributes, so this form was misclassified
+      // as an OPEN tag -- pushing a stack frame that was never popped by
+      // its own tag, only by the NEXT enclosing </w:p>, desynchronising
+      // the paragraph stack (no text lost, but the structure corrupted).
+      // Both forms below must produce the SAME reassembly: "X Y" (the
+      // enclosing paragraph's two runs, undisturbed by the empty
+      // paragraph nested between them), a blank line for that empty
+      // nested paragraph itself (consistent with how any other empty
+      // paragraph renders), then "BOXTEXT".
+      const bodyWithBareVoid =
+        '<w:p><w:r><w:t xml:space="preserve">X </w:t></w:r>' +
+        "<w:p/>" +
+        '<w:r><w:t xml:space="preserve">Y</w:t></w:r>' +
+        "<w:r><w:drawing><wps:txbx><w:txbxContent>" +
+        '<w:p><w:r><w:t xml:space="preserve">BOXTEXT</w:t></w:r></w:p>' +
+        "</w:txbxContent></wps:txbx></w:drawing></w:r></w:p>";
+      const bodyWithAttributedVoid = bodyWithBareVoid.replace(
+        "<w:p/>",
+        '<w:p w:rsidR="00AB12CD"/>',
+      );
+
+      const bareResult = extractDocxText(buildTestDocxWithBody(bodyWithBareVoid));
+      const attributedResult = extractDocxText(buildTestDocxWithBody(bodyWithAttributedVoid));
+
+      expect(bareResult).toBe("X Y\n\nBOXTEXT");
+      expect(attributedResult).toBe(bareResult);
+    });
+  });
+
+  describe("re-review fix N2 -- an unterminated <mc:Fallback> no longer duplicates the document prefix", () => {
+    it("does not double FIRST/SECOND when a later mc:Fallback never closes", () => {
+      // The previous rewrite appended the prefix to `result` on the
+      // depth 0->1 transition but never moved `cursor` to match, so the
+      // final `result += xml.slice(cursor)` re-appended that same prefix
+      // a second time when the Fallback's close was never found. A
+      // malformed shape a user can craft, Word never emits.
+      const body =
+        '<w:p><w:r><w:t xml:space="preserve">FIRST</w:t></w:r></w:p>' +
+        '<w:p><w:r><w:t xml:space="preserve">SECOND</w:t></w:r></w:p>' +
+        "<w:p><mc:Fallback><w:pict><v:shape><v:textbox><w:txbxContent>" +
+        '<w:p><w:r><w:t xml:space="preserve">DANGLING</w:t></w:r>';
+      // No closing tags at all from here on -- deliberately unterminated.
+      const text = extractDocxText(buildTestDocxWithBody(body));
+      expect(text).toBe("FIRST\nSECOND");
+      // The specific regression: neither paragraph may appear twice.
+      expect(text?.match(/FIRST/g)).toHaveLength(1);
+      expect(text?.match(/SECOND/g)).toHaveLength(1);
+    });
+  });
+
+  describe("re-review fix N3 -- a stray </mc:Fallback> with nothing open no longer drops preceding text", () => {
+    it("keeps both paragraphs when an unmatched close sits between them", () => {
+      // The previous rewrite's `depth = Math.max(0, depth - 1)` left
+      // depth at 0 whether a real close had just happened or depth was
+      // already 0, and unconditionally advanced `cursor` past any close
+      // that left depth at 0 -- so a stray close with nothing open jumped
+      // `cursor` forward, discarding everything before it that had never
+      // been flushed into `result`. A malformed shape a user can craft,
+      // Word never emits.
+      const body =
+        '<w:p><w:r><w:t xml:space="preserve">A</w:t></w:r></w:p>' +
+        "</mc:Fallback>" +
+        '<w:p><w:r><w:t xml:space="preserve">B</w:t></w:r></w:p>';
+      const text = extractDocxText(buildTestDocxWithBody(body));
+      expect(text).toBe("A\nB");
+    });
+  });
 });
 
 describe("DOCX_CONTENT_TYPE", () => {

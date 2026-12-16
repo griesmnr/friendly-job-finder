@@ -20,8 +20,12 @@ import {
   sanitizeTitles,
   splitConjoinedTitles,
 } from "../src/resumes/analysis.js";
-import { DOCX_CONTENT_TYPE } from "../src/resumes/docx-text.js";
-import { buildTestDocx, buildZipWithoutDocumentXml } from "./helpers/docx-fixture.js";
+import { DOCX_CONTENT_TYPE, MAX_DOCUMENT_XML_INFLATED_BYTES } from "../src/resumes/docx-text.js";
+import {
+  buildTestDocx,
+  buildTestDocxWithBody,
+  buildZipWithoutDocumentXml,
+} from "./helpers/docx-fixture.js";
 
 // --------------------------------------------------------------------------
 // Pure unit tests: no Postgres, no network. Every Anthropic interaction
@@ -374,6 +378,25 @@ describe("createClaudeResumeAnalyzer (.docx)", () => {
     });
 
     expect(outcome).toEqual({ status: "skipped", reason: "not_a_docx" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("skips a .docx whose document.xml trips the size cap with its OWN reason, not the misleading not_a_docx (b16765a re-review follow-up)", async () => {
+    // A perfectly valid .docx -- just one docx-text.ts judges too large to
+    // read (see MAX_DOCUMENT_XML_INFLATED_BYTES's own comment). Before this
+    // follow-up, this collapsed to the SAME "not_a_docx" reason as a file
+    // that isn't a resume at all, which actively misleads anyone debugging
+    // "why did this CV get no titles" -- this is not that case.
+    const { client, calls } = fakeClient(textReply(GOOD_REPLY));
+    const filler = "x".repeat(MAX_DOCUMENT_XML_INFLATED_BYTES + 1024);
+    const body = `<w:p><w:r><w:t xml:space="preserve">${filler}</w:t></w:r></w:p>`;
+
+    const outcome = await createClaudeResumeAnalyzer(client).analyze({
+      fileBytes: buildTestDocxWithBody(body),
+      contentType: DOCX_CONTENT_TYPE,
+    });
+
+    expect(outcome).toEqual({ status: "skipped", reason: "docx_too_large" });
     expect(calls).toHaveLength(0);
   });
 

@@ -4,7 +4,7 @@ import { findUnanalyzedLinkedResumeFile, saveResumeAnalysis } from "../db/querie
 import type { AnthropicMessagesClient } from "../integrations/anthropic/client.js";
 import { drainWithTimeout } from "../shutdown-drain.js";
 import { CONTROL_CHARACTER_PATTERN, MAX_ENTRY_LENGTH } from "../validation/constants.js";
-import { DOCX_CONTENT_TYPE, extractDocxText } from "./docx-text.js";
+import { DOCX_CONTENT_TYPE, extractDocxTextWithReason } from "./docx-text.js";
 
 /**
  * Resume analysis (ticket c025609, design e2887a7): ONE Anthropic API call
@@ -62,7 +62,18 @@ export type ResumeAnalysisOutcome =
   /** No API call was made. `reason` is a fixed code, safe to log. */
   | {
       status: "skipped";
-      reason: "disabled" | "unsupported_content_type" | "not_a_pdf" | "not_a_docx";
+      reason:
+        | "disabled"
+        | "unsupported_content_type"
+        | "not_a_pdf"
+        | "not_a_docx"
+        // A valid .docx that tripped one of docx-text.ts's size caps
+        // (review follow-up on b16765a, 2026-12-15) -- kept distinct from
+        // "not_a_docx" because it isn't one: collapsing the two told a
+        // debugging human "this isn't a resume" about a real CV that was
+        // simply too large, which is the opposite of what's wrong. See
+        // DocxExtractionFailure's own doc comment (docx-text.ts).
+        | "docx_too_large";
     };
 
 export interface ResumeAnalysisInput {
@@ -295,14 +306,18 @@ export function createClaudeResumeAnalyzer(client: AnthropicMessagesClient): Res
         }
         resumeContentBlock = buildPdfDocumentBlock(fileBytes);
       } else if (normalized === DOCX_CONTENT_TYPE) {
-        // extractDocxText itself checks the zip magic bytes and the
-        // presence of word/document.xml -- same "declared type vs. actual
-        // bytes" mismatch the PDF branch guards against, just folded into
-        // one call since extraction and validation can't be split apart
-        // here the way looksLikePdf/buildPdfDocumentBlock are two steps.
-        const text = extractDocxText(fileBytes);
+        // extractDocxTextWithReason itself checks the zip magic bytes and
+        // the presence of word/document.xml -- same "declared type vs.
+        // actual bytes" mismatch the PDF branch guards against, just
+        // folded into one call since extraction and validation can't be
+        // split apart here the way looksLikePdf/buildPdfDocumentBlock are
+        // two steps. Uses the WithReason variant (not plain
+        // extractDocxText) so a size-cap trip reports "docx_too_large"
+        // rather than the misleading "not_a_docx" -- see
+        // DocxExtractionFailure's own doc comment in docx-text.ts.
+        const { text, failure } = extractDocxTextWithReason(fileBytes);
         if (text === null) {
-          return { status: "skipped", reason: "not_a_docx" };
+          return { status: "skipped", reason: failure ?? "not_a_docx" };
         }
         resumeContentBlock = { type: "text", text };
       } else {
