@@ -17,6 +17,15 @@ services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    # Deliberately no `init: true` here (ticket 98485fe added it to `dev`
+    # below, for a real zombie-reaping problem there). The official
+    # postgres image's entrypoint execs `postgres` itself as PID 1, and
+    # postmaster already reaps its own backend children on SIGCHLD as part
+    # of normal operation -- that's a different, long-standing mechanism
+    # from tini, but it covers the same need. This container also never
+    # runs ApplyBot's crash-retry tests (or anything else that SIGKILLs a
+    # detached child and reparents its descendants onto PID 1), so there is
+    # no orphaning source here to reap in the first place.
     environment:
       # USER/PASSWORD/DB are read directly by this container (see
       # .env.example) to initialize the database on first boot. HOST/PORT
@@ -111,6 +120,9 @@ services:
   postgres-test:
     image: postgres:16-alpine
     restart: unless-stopped
+    # No `init: true` here either, same reasoning as `postgres` above:
+    # postmaster reaps its own children, and nothing SIGKILLs a detached
+    # child of THIS container.
     environment:
       POSTGRES_USER: jobsearch_test
       POSTGRES_PASSWORD: jobsearch_test
@@ -183,6 +195,29 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
+    # Ticket 98485fe: this container's PID 1 was just the Dockerfile's CMD,
+    # `sleep infinity` (see the comment there). `sleep` is not an init -- it
+    # never calls wait(), so any process reparented to PID 1 (a child whose
+    # own parent exited first) becomes a zombie and stays one forever, since
+    # nothing ever reaps it. ApplyBot's real-kill crash-retry tests
+    # (apps/api/test/applybot-crash-retry.test.ts, ticket c71be74) SIGKILL
+    # detached worker children that have launched a real Chromium -- that's
+    # the point of the test, proving a hard crash mid-submit is handled
+    # correctly -- so every run reparents and orphans a handful of Chromium
+    # processes onto PID 1. Measured live in this container: 2,177 zombies
+    # out of 2,204 processes before one restart, 547 of 583 after the next.
+    # It only ever grows until the container is recreated.
+    #
+    # `init: true` tells Docker to run a real init (tini, bundled with the
+    # Docker Engine itself, not installed in the image) as the container's
+    # actual PID 1. tini reaps those orphans and execs the Dockerfile's CMD
+    # (still `sleep infinity`) as its child, so this does NOT change what
+    # command runs or how the container is entered -- just who PID 1 is.
+    # Not a fix for the orphaning itself: the crash-retry tests are
+    # SUPPOSED to SIGKILL (that's the behavior under test), so the orphans
+    # are expected, and the fix belongs here, at the reaper, not in the
+    # tests.
+    init: true
     ports:
       # Loopback only -- same reasoning as postgres/postgres-test above. Neither
       # apps/api's Fastify server nor apps/web's Vite dev server is exposed
