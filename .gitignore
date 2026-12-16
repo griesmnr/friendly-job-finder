@@ -10,3 +10,4 @@ coverage/
 tracker-export-*.json
 tracker-export-README.md
 .reference/
+recreate.sh
