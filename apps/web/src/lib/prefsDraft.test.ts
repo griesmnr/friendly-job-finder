@@ -22,6 +22,7 @@ function makeDraft() {
     minAnnualSalaryUsd: 120_000,
     minAnnualSalaryDraft: "120,000",
     titlesTouched: true,
+    titlesEmptiedByUser: true,
     newlyAddedTitles: [{ title: "Staff Engineer", fromResumeName: "Resume 2" }],
   };
 }
@@ -82,6 +83,13 @@ describe("prefsDraft", () => {
       // The field the old shape never had: defaulted, not left undefined
       // and not used to reject the draft.
       expect(restored?.titlesTouched).toBe(false);
+      // titlesEmptiedByUser (ticket d1cf7b0) is ALSO missing from this
+      // shape (it postdates titlesTouched itself). Its derivation
+      // (titleInclude.length === 0 && titlesTouched) lands on `false`
+      // here purely because titleInclude is non-empty -- see the
+      // dedicated derivation tests below for the cases that actually
+      // exercise titlesTouched's role in it.
+      expect(restored?.titlesEmptiedByUser).toBe(false);
       expect(restored?.newlyAddedTitles).toEqual([]);
     });
 
@@ -101,11 +109,87 @@ describe("prefsDraft", () => {
       expect(restored).not.toBeNull();
       expect(restored?.titleInclude).toEqual(["Staff Engineer"]);
       expect(restored?.titlesTouched).toBe(true);
+      // titlesEmptiedByUser (ticket d1cf7b0) is also missing from this
+      // shape. Derived `false` here too, again because titleInclude is
+      // non-empty -- see the dedicated derivation tests below.
+      expect(restored?.titlesEmptiedByUser).toBe(false);
       // The field this shape never had: defaulted to "nothing is marked
       // newly added", not left undefined and not used to reject the draft
       // -- the whole point of the forward-tolerance policy this ticket
       // relies on (ticket db2bfa0).
       expect(restored?.newlyAddedTitles).toEqual([]);
+    });
+
+    describe("titlesEmptiedByUser (ticket d1cf7b0) restores DERIVED, not a constant, for a draft that predates the field", () => {
+      it("derives true for an old-shape draft with an EMPTY titleInclude and titlesTouched: true -- the safe reading for a draft already in flight at deploy", () => {
+        // A literal JSON string of the shape this module had immediately
+        // before this ticket (titlesTouched and newlyAddedTitles exist,
+        // titlesEmptiedByUser does not) -- not derived from today's
+        // PreferencesDraft/makeDraft(), so this actually exercises what a
+        // real pre-d1cf7b0 draft looks like. This is the ambiguous case
+        // the module header comment and normalizePreferencesDraft's own
+        // comment both call out: this shape cannot tell "committed a
+        // chip then removed it on purpose" apart from "typed and deleted
+        // a character, never committing one" -- both wrote exactly
+        // titleInclude: [], titlesTouched: true under the old shape. The
+        // derivation picks the SAFE reading (treat it as deliberate)
+        // because the alternative -- a constant `false` -- would
+        // resurrect every deliberately-emptied list already sitting in
+        // a user's browser the moment this ships.
+        const oldShapeDraftJson =
+          '{"titleInclude":[],"nearLocations":["Seattle, WA"],' +
+          '"remoteOk":true,"expandNearbyCities":true,"dataSources":["greenhouse"],' +
+          '"minAnnualSalaryUsd":120000,"minAnnualSalaryDraft":"120,000",' +
+          '"titlesTouched":true,"newlyAddedTitles":[]}';
+        window.localStorage.setItem(KEY_USER_1, oldShapeDraftJson);
+
+        const restored = loadPrefsDraft("user-1");
+
+        expect(restored).not.toBeNull();
+        expect(restored?.titleInclude).toEqual([]);
+        expect(restored?.titlesTouched).toBe(true);
+        expect(restored?.titlesEmptiedByUser).toBe(true);
+      });
+
+      it("derives false for an old-shape draft with an EMPTY titleInclude and titlesTouched: false -- a user who never reached titles at all", () => {
+        const oldShapeDraftJson =
+          '{"titleInclude":[],"nearLocations":["Seattle, WA"],' +
+          '"remoteOk":true,"expandNearbyCities":true,"dataSources":["greenhouse"],' +
+          '"minAnnualSalaryUsd":120000,"minAnnualSalaryDraft":"120,000",' +
+          '"titlesTouched":false,"newlyAddedTitles":[]}';
+        window.localStorage.setItem(KEY_USER_1, oldShapeDraftJson);
+
+        const restored = loadPrefsDraft("user-1");
+
+        expect(restored).not.toBeNull();
+        expect(restored?.titleInclude).toEqual([]);
+        expect(restored?.titlesTouched).toBe(false);
+        // The OTHER wrong constant this derivation avoids: `true` here
+        // would permanently suppress suggestions for every user who
+        // never touched the title field at all, re-inflicting ticket
+        // d1cf7b0's own bug via the default instead of via the
+        // keystroke.
+        expect(restored?.titlesEmptiedByUser).toBe(false);
+      });
+
+      it("a draft that DOES carry titlesEmptiedByUser keeps its own stored value, never overridden by the derivation", () => {
+        // titleInclude is empty and titlesTouched is false -- which would
+        // derive to `false` -- but the draft explicitly stored `true`
+        // (how that could happen is this module's business, not this
+        // test's; the point is that a PRESENT field's value always wins,
+        // exactly like every other field this module round-trips).
+        const currentShapeDraftJson =
+          '{"titleInclude":[],"nearLocations":[],' +
+          '"remoteOk":false,"expandNearbyCities":false,"dataSources":[],' +
+          '"minAnnualSalaryUsd":null,"minAnnualSalaryDraft":"",' +
+          '"titlesTouched":false,"titlesEmptiedByUser":true,"newlyAddedTitles":[]}';
+        window.localStorage.setItem(KEY_USER_1, currentShapeDraftJson);
+
+        const restored = loadPrefsDraft("user-1");
+
+        expect(restored).not.toBeNull();
+        expect(restored?.titlesEmptiedByUser).toBe(true);
+      });
     });
 
     it("restores a draft missing EVERY field (an empty object) as the full set of defaults", () => {
@@ -120,6 +204,7 @@ describe("prefsDraft", () => {
         minAnnualSalaryUsd: null,
         minAnnualSalaryDraft: "",
         titlesTouched: false,
+        titlesEmptiedByUser: false,
         newlyAddedTitles: [],
       });
     });
@@ -204,6 +289,14 @@ describe("prefsDraft", () => {
       window.localStorage.setItem(
         KEY_USER_1,
         JSON.stringify({ ...makeDraft(), titlesTouched: "true" }),
+      );
+      expect(loadPrefsDraft("user-1")).toBeNull();
+    });
+
+    it("titlesEmptiedByUser present but not a boolean", () => {
+      window.localStorage.setItem(
+        KEY_USER_1,
+        JSON.stringify({ ...makeDraft(), titlesEmptiedByUser: "true" }),
       );
       expect(loadPrefsDraft("user-1")).toBeNull();
     });

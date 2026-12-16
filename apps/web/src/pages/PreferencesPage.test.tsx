@@ -1933,7 +1933,18 @@ describe("PreferencesPage", () => {
       expect(api.suggestionCalls()).toBe(1 + SUGGESTION_RETRY_DELAYS_MS.length);
     });
 
-    it("stops asking the moment the user starts typing a title, and never pre-fills over them", async () => {
+    it("an uncommitted keystroke hides the loading indicator (titlesTouched's own Save-gate job) but no longer stops the retry loop or blocks pre-fill (ticket d1cf7b0 fix)", async () => {
+      // Before ticket d1cf7b0, this same keystroke also set
+      // titlesTouchedRef, which back then was the ONLY signal
+      // `prefillStillPossible` and the pre-fill effect's guard read --
+      // so the loop below would have stopped after the first call and
+      // "Backend Engineer" would never have arrived. That was the bug:
+      // an uncommitted keystroke is not a decision about the field, and
+      // must not permanently suppress a resume's suggestions. Only
+      // `titlesTouched` itself still reacts to this keystroke now,
+      // and only for the one job that's still its own: hiding the
+      // "Looking at your resume..." indicator and the Save-button gate
+      // immediately (suggestionsLoading, unchanged by this ticket).
       const api = stubPendingApi([
         { suggestedTitles: [], pending: true },
         { suggestedTitles: ["Backend Engineer"], pending: false },
@@ -1943,12 +1954,17 @@ describe("PreferencesPage", () => {
       expect(api.suggestionCalls()).toBe(1);
 
       fireEvent.change(screen.getByTestId("title-chip-input"), { target: { value: "My Own" } });
-      // The loading state goes away immediately, not at the next retry.
+      // The loading state goes away immediately, not at the next retry
+      // -- titlesTouched's Save-gate job, untouched by this ticket.
       expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
 
       await advance(BOUND_MS);
-      expect(api.suggestionCalls()).toBe(1);
-      expect(chipTexts()).toEqual([]);
+      // The retry loop kept going and the suggestion still pre-filled.
+      expect(api.suggestionCalls()).toBe(2);
+      expect(chipTexts()).toEqual(["Backend Engineer"]);
+      // The half-typed, uncommitted text is untouched either way -- it
+      // lives in ChipInput's own local draft state, independent of
+      // titleInclude, so pre-filling a chip next to it never clobbers it.
       expect((screen.getByTestId("title-chip-input") as HTMLInputElement).value).toBe("My Own");
     });
 
@@ -2288,6 +2304,72 @@ describe("PreferencesPage", () => {
       // failure mode to avoid. It must be gone the instant the backstop
       // releases the gate, not merely "eventually".
       expect(screen.queryByTestId("save-preferences-spinner")).not.toBeInTheDocument();
+    });
+
+    it("an uncommitted keystroke followed by a suggestions request that never settles still releases Save via the wall-clock backstop, with no leaked timer (ticket d1cf7b0, required fix F1)", async () => {
+      // THE PROOF ticket d1cf7b0 was missing. The suppression swap in
+      // that ticket (prefillStillPossible now reads
+      // titlesEmptiedByUserRef, not titlesTouchedRef) makes the
+      // suggestions retry loop MORE PERMISSIVE after an uncommitted
+      // keystroke than it used to be: before that ticket, the same
+      // keystroke set titlesTouchedRef and made prefillStillPossible
+      // return false, ending the loop early (`setSuggestedTitles([])`)
+      // instead of letting it run its full course. That means
+      // `suggestedTitles` can now stay `null` for LONGER after a
+      // keystroke than before -- and `suggestedTitles === null` is one
+      // of `suggestionsLoading`'s two conjuncts (the same flag that
+      // disables Save). The reason this is still safe is a four-step
+      // argument (markTitlesTouched runs before the setter inside
+      // handleTitleChange; the draft restore sets the ref and the state
+      // together; every case where the loop is now more permissive is
+      // therefore already a case where `titlesTouched` is true; `true`
+      // kills `suggestionsLoading`'s OTHER conjunct regardless of how
+      // long `suggestedTitles` stays null) -- and a four-step argument
+      // is exactly what this project's own history says to test, not
+      // trust: the Save gate has survived five prior reviews on this
+      // exact property for that reason.
+      //
+      // Same hung-fetch technique as the backstop test immediately
+      // above (no AbortController/deadline on getSuggestedTitles, so a
+      // request that never resolves or rejects can only be released by
+      // the independent wall-clock gateBackstop) -- with an uncommitted
+      // keystroke typed first, which is the one new way this ticket
+      // lets the loop stay alive longer than it used to.
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((url: string) =>
+          url === SUGGESTIONS_URL
+            ? new Promise<Response>(() => {})
+            : Promise.resolve(jsonResponse(EMPTY_PREFERENCES)),
+        ),
+      );
+
+      await renderReady();
+      expect(screen.getByTestId("save-preferences-button")).toBeDisabled();
+
+      fireEvent.change(screen.getByTestId("title-chip-input"), { target: { value: "s" } });
+
+      // Enabled immediately -- titlesTouched's own, UNCHANGED Save-gate
+      // job (suggestionsLoading's second conjunct), independent of
+      // whether the retry loop itself is still running underneath.
+      expect(screen.getByTestId("save-preferences-button")).not.toBeDisabled();
+      expect(screen.queryByTestId("save-preferences-pending-reason")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
+
+      // 600,000ms: the same long-horizon bound this project's prior
+      // never-stuck proofs use (ticket 5d018d4's own "NEVER leaves Save
+      // stuck disabled" tests above, ~14.6x the retry schedule). Save
+      // must stay enabled THROUGHOUT, not just at the two endpoints.
+      await advance(600_000);
+
+      expect(screen.getByTestId("save-preferences-button")).not.toBeDisabled();
+      expect(screen.queryByTestId("save-preferences-pending-reason")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
+      // No timer is left running in the background -- the hung fetch
+      // never produced a second loop iteration (there was never a
+      // result to react to), and the mount-time gateBackstop fired
+      // exactly once and is gone, same as the backstop test above.
+      expect(vi.getTimerCount()).toBe(0);
     });
 
     it("pins titlesTouched as a Save re-enable path: one keystroke in the title field mid-analysis re-enables Save (required fix 2 -- correct, must not change)", async () => {
@@ -3944,6 +4026,7 @@ describe("PreferencesPage", () => {
         minAnnualSalaryUsd: null,
         minAnnualSalaryDraft: "",
         titlesTouched: false,
+        titlesEmptiedByUser: false,
         newlyAddedTitles: [],
       });
 
@@ -3982,6 +4065,7 @@ describe("PreferencesPage", () => {
         minAnnualSalaryUsd: null,
         minAnnualSalaryDraft: "",
         titlesTouched: true,
+        titlesEmptiedByUser: false,
         newlyAddedTitles: [{ title: "Ops Analyst", fromResumeName: "Resume 1" }],
       });
 
@@ -4017,6 +4101,7 @@ describe("PreferencesPage", () => {
         minAnnualSalaryUsd: null,
         minAnnualSalaryDraft: "",
         titlesTouched: true,
+        titlesEmptiedByUser: false,
         newlyAddedTitles: [{ title: "Ops Analyst", fromResumeName: "Resume 1" }],
       });
 
@@ -4212,6 +4297,7 @@ describe("PreferencesPage", () => {
         minAnnualSalaryUsd: null,
         minAnnualSalaryDraft: "",
         titlesTouched: true,
+        titlesEmptiedByUser: false,
         newlyAddedTitles: [],
       });
 
@@ -4256,6 +4342,7 @@ describe("PreferencesPage", () => {
         minAnnualSalaryUsd: null,
         minAnnualSalaryDraft: "",
         titlesTouched: false,
+        titlesEmptiedByUser: false,
         newlyAddedTitles: [],
       });
 
@@ -4347,6 +4434,158 @@ describe("PreferencesPage", () => {
       expect(screen.queryByTestId("title-suggestions-note")).not.toBeInTheDocument();
     });
 
+    it("an UNCOMMITTED keystroke in Job titles must not suppress resume suggestions across a reload (ticket d1cf7b0)", async () => {
+      // The ticket's exact repro: a first-time user whose resume was
+      // already uploaded (so suggestions are on offer the moment this
+      // page loads -- EMPTY_PREFERENCES, configured: false) types a
+      // single character into Job titles and deletes it, WITHOUT ever
+      // committing a chip, then edits something unrelated (arming and
+      // firing auto-persist), then reloads. Before this fix,
+      // markTitlesTouched's keystroke-level `titlesTouched: true` was
+      // the only signal the pre-fill guard and the suggestions retry
+      // loop had, and a restored `titlesTouched: true` is
+      // indistinguishable from a deliberately emptied list -- so the
+      // resume's suggestions never arrived, silently and permanently,
+      // for a user who did nothing but type and delete a typo.
+      // Deferred, and deliberately never delivered during this first
+      // mount: the whole point is that the keystroke happens WHILE an
+      // analysis is still in flight (the ordinary case -- a resume
+      // upload's analysis routinely outlasts the moment the user starts
+      // typing), so nothing here depends on whether or when it
+      // resolves. Letting it dangle, uncommitted, through `unmount()`
+      // below is harmless -- the effect's own cleanup sets `cancelled`.
+      const firstMountSuggestionsPromise = new Promise<Response>(() => {});
+      stubApi({
+        suggestions: firstMountSuggestionsPromise,
+        sessionUserId: "user-1",
+      });
+
+      const firstMount = render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      const titleInput = screen.getByTestId("title-chip-input");
+      fireEvent.change(titleInput, { target: { value: "s" } });
+      fireEvent.change(titleInput, { target: { value: "" } });
+      // No chip was ever committed -- true unconditionally here, since
+      // the suggestions fetch above hasn't even resolved yet.
+      expect(screen.queryAllByTestId("title-chip")).toHaveLength(0);
+
+      // Types a city, which arms (and this time, fires) auto-persist --
+      // same technique as the deliberately-emptied test above.
+      const cityInput = screen.getByTestId("city-chip-input");
+      fireEvent.change(cityInput, { target: { value: "Seattle, WA" } });
+      fireEvent.keyDown(cityInput, { key: "Enter" });
+
+      const draft = loadPrefsDraft("user-1");
+      expect(draft).not.toBeNull();
+      expect(draft?.titleInclude).toEqual([]);
+      // The premise of the whole bug: titlesTouched alone cannot tell
+      // "touched but never committed anything" apart from "emptied a
+      // real list on purpose" -- both wrote `titlesTouched: true` here.
+      expect(draft?.titlesTouched).toBe(true);
+      // The fix: the field that actually decides suppression correctly
+      // records that nothing was ever committed, let alone deliberately
+      // removed.
+      expect(draft?.titlesEmptiedByUser).toBe(false);
+
+      firstMount.unmount();
+      window.history.pushState({}, "", "/preferences");
+      stubApi({
+        suggestions: ["Backend Engineer", "Data Engineer"],
+        sessionUserId: "user-1",
+      });
+      render(<PreferencesPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("prefs-draft-restored-banner")).toBeInTheDocument();
+      });
+      expect(screen.getByText("Seattle, WA")).toBeInTheDocument();
+
+      // THE BUG: before the fix, these suggestions never arrived, this
+      // provenance note never rendered, and the chip count stayed 0
+      // forever (not just transiently while the fetch was in flight).
+      await waitFor(() => {
+        expect(screen.queryAllByTestId("title-chip")).toHaveLength(2);
+      });
+      expect(screen.getByText("Backend Engineer")).toBeInTheDocument();
+      expect(screen.getByText("Data Engineer")).toBeInTheDocument();
+      expect(screen.getByTestId("title-suggestions-note")).toBeInTheDocument();
+      // Save must not be stuck disabled either.
+      expect(screen.getByTestId("save-preferences-button")).toBeEnabled();
+    });
+
+    describe("the four title-field states this ticket distinguishes (ticket d1cf7b0)", () => {
+      async function renderReadyWithDraftPersistence(sessionUserId = "user-1") {
+        stubApi({ sessionUserId });
+        render(<PreferencesPage />);
+        await waitFor(() => {
+          expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+        });
+      }
+
+      it("never touched: both titlesTouched and titlesEmptiedByUser stay false", async () => {
+        await renderReadyWithDraftPersistence();
+
+        const cityInput = screen.getByTestId("city-chip-input");
+        fireEvent.change(cityInput, { target: { value: "Seattle, WA" } });
+        fireEvent.keyDown(cityInput, { key: "Enter" });
+
+        const draft = loadPrefsDraft("user-1");
+        expect(draft?.titleInclude).toEqual([]);
+        expect(draft?.titlesTouched).toBe(false);
+        expect(draft?.titlesEmptiedByUser).toBe(false);
+      });
+
+      it("touched but never committed a chip: titlesTouched goes true, titlesEmptiedByUser stays false", async () => {
+        await renderReadyWithDraftPersistence();
+
+        const titleInput = screen.getByTestId("title-chip-input");
+        fireEvent.change(titleInput, { target: { value: "s" } });
+        fireEvent.change(titleInput, { target: { value: "" } });
+
+        const cityInput = screen.getByTestId("city-chip-input");
+        fireEvent.change(cityInput, { target: { value: "Seattle, WA" } });
+        fireEvent.keyDown(cityInput, { key: "Enter" });
+
+        const draft = loadPrefsDraft("user-1");
+        expect(draft?.titleInclude).toEqual([]);
+        expect(draft?.titlesTouched).toBe(true);
+        expect(draft?.titlesEmptiedByUser).toBe(false);
+      });
+
+      it("committed then emptied on purpose: both titlesTouched and titlesEmptiedByUser go true", async () => {
+        await renderReadyWithDraftPersistence();
+
+        const titleInput = screen.getByTestId("title-chip-input");
+        fireEvent.change(titleInput, { target: { value: "Staff Engineer" } });
+        fireEvent.keyDown(titleInput, { key: "Enter" });
+        expect(screen.queryAllByTestId("title-chip")).toHaveLength(1);
+
+        fireEvent.click(screen.getByRole("button", { name: "Remove Staff Engineer" }));
+        expect(screen.queryAllByTestId("title-chip")).toHaveLength(0);
+
+        const draft = loadPrefsDraft("user-1");
+        expect(draft?.titleInclude).toEqual([]);
+        expect(draft?.titlesTouched).toBe(true);
+        expect(draft?.titlesEmptiedByUser).toBe(true);
+      });
+
+      it("committed and kept: titlesTouched goes true, titlesEmptiedByUser stays false (titleInclude is non-empty)", async () => {
+        await renderReadyWithDraftPersistence();
+
+        const titleInput = screen.getByTestId("title-chip-input");
+        fireEvent.change(titleInput, { target: { value: "Staff Engineer" } });
+        fireEvent.keyDown(titleInput, { key: "Enter" });
+
+        const draft = loadPrefsDraft("user-1");
+        expect(draft?.titleInclude).toEqual(["Staff Engineer"]);
+        expect(draft?.titlesTouched).toBe(true);
+        expect(draft?.titlesEmptiedByUser).toBe(false);
+      });
+    });
+
     it("a restored draft that never reached titles still unsticks Save via the wall-clock backstop when the suggestions request hangs forever (the blocking fix does not reintroduce a stuck gate)", async () => {
       // Proof, not argument, that restoring titlesTouched cannot defeat
       // ticket 4c74773's wall-clock backstop for the case it's supposed
@@ -4367,6 +4606,7 @@ describe("PreferencesPage", () => {
           minAnnualSalaryUsd: null,
           minAnnualSalaryDraft: "",
           titlesTouched: false,
+          titlesEmptiedByUser: false,
           newlyAddedTitles: [],
         });
 

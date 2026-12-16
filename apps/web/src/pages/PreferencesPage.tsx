@@ -345,6 +345,22 @@ export default function PreferencesPage() {
   // renders).
   const [titlesTouched, setTitlesTouched] = useState(false);
   const titlesTouchedRef = useRef(false);
+  // Whether the user emptied a PREVIOUSLY NON-EMPTY titleInclude on
+  // purpose (ticket d1cf7b0) -- distinct from titlesTouched above, which
+  // also goes true on a single keystroke that's never committed into a
+  // chip. titlesTouched keeps doing its existing job below (the Save
+  // gate, suggestionsLoading); this ref is what the pre-fill decision
+  // (the suggestions retry loop's `prefillStillPossible`, and the
+  // pre-fill effect's own guard) reads instead, so an uncommitted
+  // keystroke can no longer permanently suppress a resume's suggestions
+  // the way it could before this ticket. Ref only (no state mirror,
+  // unlike titlesTouched): nothing here needs it to trigger a render of
+  // its own, every reader is either an async loop (needs the ref anyway)
+  // or already re-runs because titleInclude -- always changed in the same
+  // call that sets this -- is already its dependency. See prefsDraft.ts's
+  // PreferencesDraft.titlesEmptiedByUser for the full distinction and how
+  // an old draft that predates this field restores it.
+  const titlesEmptiedByUserRef = useRef(false);
   // Latest titleInclude, for the same async loop: once saved titles have
   // loaded (non-empty), there is nothing to pre-fill, so stop re-fetching.
   const titleIncludeRef = useRef<string[]>([]);
@@ -557,6 +573,12 @@ export default function PreferencesPage() {
           // this cluster of local interaction flags -- it doesn't reset
           // `configured`, `suggestedTitles` or `prefilled` either.
           titlesTouched: false,
+          // Same reasoning as titlesTouched immediately above: a local,
+          // this-visit interaction flag the server has no concept of at
+          // all, never actually read by discardDraft (see its own
+          // comment) -- `false` here exists only to satisfy
+          // PreferencesDraft's shape.
+          titlesEmptiedByUser: false,
           // Unlike titlesTouched above, THIS one IS reset by discardDraft
           // (ticket b5ab1b8): it describes which of the chips about to be
           // reverted to are marked "just added", and after a discard those
@@ -606,34 +628,43 @@ export default function PreferencesPage() {
         //   3. Title suggestions (the separate effect further below)
         //      only ever reach titleInclude through the EXISTING pre-fill
         //      effect, whose own guard already requires titleInclude to
-        //      be EMPTY before touching it, AND titlesTouchedRef.current
-        //      to be false. Restoring the draft first means:
+        //      be EMPTY before touching it, AND
+        //      titlesEmptiedByUserRef.current to be false (ticket d1cf7b0
+        //      -- originally titlesTouchedRef.current; see that ref's own
+        //      declaration comment for why this changed). Restoring the
+        //      draft first means:
         //        - a draft with a non-empty titleInclude (even one the
         //          user never saved) blocks suggestions from overwriting
         //          it, exactly like a saved or freshly-typed title
         //          already does;
         //        - a draft with an EMPTY titleInclude and
-        //          titlesTouched: true (the user populated the field,
-        //          by hand or from a suggestion, then removed every chip
-        //          ON PURPOSE) ALSO blocks suggestions -- this is the
-        //          bcbb1ee adversarial review's one blocking finding.
-        //          Before titlesTouched was part of the draft, this case
-        //          was indistinguishable from the one below, and the
-        //          pre-fill effect would silently resurrect the chips the
-        //          user had just deleted the moment suggestions arrived,
-        //          under a banner claiming it had "restored your unsaved
-        //          changes" -- it had, but then also undid one of them;
+        //          titlesEmptiedByUser: true (the user populated the
+        //          field, by hand or from a suggestion, then removed
+        //          every chip ON PURPOSE) ALSO blocks suggestions -- this
+        //          is the bcbb1ee adversarial review's one blocking
+        //          finding, as refined by d1cf7b0: before titlesTouched
+        //          was part of the draft, this case was indistinguishable
+        //          from the one below, and the pre-fill effect would
+        //          silently resurrect the chips the user had just deleted
+        //          the moment suggestions arrived, under a banner claiming
+        //          it had "restored your unsaved changes" -- it had, but
+        //          then also undid one of them. titlesTouched alone
+        //          overcorrected this (see ticket d1cf7b0): it also went
+        //          true on an uncommitted keystroke that never touched
+        //          titleInclude at all, which this field does not;
         //        - a draft with an EMPTY titleInclude and
-        //          titlesTouched: false (the user hadn't reached titles
-        //          yet) leaves that guard's condition exactly as it would
-        //          be with no draft at all, so suggestions still pre-fill
-        //          normally.
-        //      No new rule needed beyond restoring titlesTouchedRef
-        //      itself here, before setLoadState("ready") just like every
-        //      other field -- guaranteed by #1 above (a title fetch takes
-        //      at least one more network round trip than this synchronous
-        //      block can) to land before the pre-fill effect's one-shot
-        //      decision does.
+        //          titlesEmptiedByUser: false (the user hadn't reached
+        //          titles yet, OR had typed and deleted a character
+        //          without ever committing a chip) leaves that guard's
+        //          condition exactly as it would be with no draft at all,
+        //          so suggestions still pre-fill normally.
+        //      No new rule needed beyond restoring titlesTouchedRef and
+        //      titlesEmptiedByUserRef themselves here, before
+        //      setLoadState("ready") just like every other field --
+        //      guaranteed by #1 above (a title fetch takes at least one
+        //      more network round trip than this synchronous block can)
+        //      to land before the pre-fill effect's one-shot decision
+        //      does.
         if (currentUserId !== null) {
           const draft = loadPrefsDraft(currentUserId);
           if (draft !== null) {
@@ -648,17 +679,31 @@ export default function PreferencesPage() {
             // stored -- same posture the field's own onChange/onBlur
             // handlers already have toward minAnnualSalaryDraft.
             setMinAnnualSalaryError(parseSalaryInput(draft.minAnnualSalaryDraft).error);
-            // THE BLOCKING FIX (bcbb1ee review). The ref is what actually
-            // guards the pre-fill effect and the suggestions effect's
-            // retry loop (both read titlesTouchedRef.current, not the
-            // state value), so it must be set here, synchronously, in the
-            // same pass as titleInclude above -- not left to catch up via
-            // a later render. Setting it to `false` when the draft itself
-            // says `false` is a no-op (it's already false on a fresh
-            // mount), so this is safe for the "never reached titles" case
-            // too.
+            // THE BLOCKING FIX (bcbb1ee review). This ref still has to be
+            // restored synchronously here, in the same pass as
+            // titleInclude above -- not left to catch up via a later
+            // render -- even though titlesEmptiedByUserRef just below is
+            // what the pre-fill effect and the suggestions retry loop
+            // actually guard on now (ticket d1cf7b0): titlesTouched keeps
+            // doing its own job for the Save gate (suggestionsLoading),
+            // which reads the `titlesTouched` STATE value set just below,
+            // and that gate needs this ref/state pair in place from the
+            // very first render too. Setting it to `false` when the draft
+            // itself says `false` is a no-op (it's already false on a
+            // fresh mount), so this is safe for the "never reached
+            // titles" case too.
             titlesTouchedRef.current = draft.titlesTouched;
             setTitlesTouched(draft.titlesTouched);
+            // ticket d1cf7b0: same synchronous-pass treatment as
+            // titlesTouchedRef immediately above, and for the identical
+            // reason -- this is what the pre-fill effect and the
+            // suggestions retry loop actually guard on now, so it has to
+            // be in place before either can run. For an old-shape draft
+            // that predates this field, prefsDraft.ts's
+            // normalizePreferencesDraft already derived the value this
+            // restores, from that SAME draft's titleInclude and
+            // titlesTouched -- nothing here needs to know that happened.
+            titlesEmptiedByUserRef.current = draft.titlesEmptiedByUser;
             // ticket b5ab1b8: restores which chips are marked "just added
             // from a later resume". Same synchronous-pass treatment as
             // every other restored field above -- this is what makes the
@@ -751,6 +796,7 @@ export default function PreferencesPage() {
       minAnnualSalaryUsd,
       minAnnualSalaryDraft,
       titlesTouched: titlesTouchedRef.current,
+      titlesEmptiedByUser: titlesEmptiedByUserRef.current,
       newlyAddedTitles,
     });
   }, [
@@ -893,15 +939,23 @@ export default function PreferencesPage() {
       SUGGESTION_RETRY_DELAYS_MS.reduce((total, ms) => total + ms, 0),
     );
 
+    // titlesEmptiedByUserRef, not titlesTouchedRef (ticket d1cf7b0 fix):
+    // before this, a single keystroke that never became a chip set
+    // titlesTouchedRef and permanently ended this loop, the same visit,
+    // with `setSuggestedTitles([])` -- so even though the pre-fill
+    // effect's OWN guard might otherwise allow a pre-fill, there was
+    // nothing left to pre-fill WITH. titlesEmptiedByUserRef only goes
+    // true on an actual chip removal (handleTitleChange), never on a
+    // stray keystroke, so a typo the user deletes no longer abandons the
+    // poll.
     const prefillStillPossible = () =>
-      !titlesTouchedRef.current && titleIncludeRef.current.length === 0;
+      !titlesEmptiedByUserRef.current && titleIncludeRef.current.length === 0;
 
     // True only for a loop armed by a resume added ON this page (ticket
-    // 5d018d4). Deliberately NOT a function of titlesTouched: a loop the
-    // user started by uploading a resume must not be killed by a stray
-    // keystroke in the title field (see ticket d1cf7b0 -- titlesTouched
-    // goes true on an uncommitted keystroke, which is a known bug in its
-    // own right and not something to build a new poll-abandon rule on).
+    // 5d018d4). Deliberately NOT a function of titlesTouched OR
+    // titlesEmptiedByUser: a loop the user started by uploading a resume
+    // must not be killed by a stray keystroke in the title field, or by
+    // having emptied an earlier, unrelated set of chips.
     const startedByAddedResume = resumeAnalysisNonce > 0;
     const keepPolling = () => startedByAddedResume || prefillStillPossible();
 
@@ -982,7 +1036,19 @@ export default function PreferencesPage() {
     const addedResumeThisVisit = resumeAnalysisNonce > 0;
 
     if (!addedResumeThisVisit) {
-      if (titlesTouchedRef.current || titleInclude.length > 0 || suggestedTitles.length === 0) {
+      // titlesEmptiedByUserRef, not titlesTouchedRef (ticket d1cf7b0 fix):
+      // the question this guard answers is "did the user deliberately
+      // empty this field", not "did the user touch this field at all" --
+      // see titlesEmptiedByUserRef's own declaration comment. Before this
+      // fix, a keystroke that was typed and deleted without ever
+      // committing a chip set titlesTouchedRef and permanently blocked
+      // this branch, even though nothing the user did should be read as
+      // a decision about the suggestions.
+      if (
+        titlesEmptiedByUserRef.current ||
+        titleInclude.length > 0 ||
+        suggestedTitles.length === 0
+      ) {
         return;
       }
       // Review fix 1 on ticket bcbb1ee: re-disarm the auto-persist effect
@@ -1007,8 +1073,10 @@ export default function PreferencesPage() {
     }
 
     // From here, resumeAnalysisNonce > 0: this decision was triggered by a
-    // resume added on this page.
-    if (titleInclude.length === 0 && !titlesTouchedRef.current) {
+    // resume added on this page. titlesEmptiedByUserRef, not
+    // titlesTouchedRef, for the identical reason as the plain pre-fill
+    // branch above (ticket d1cf7b0).
+    if (titleInclude.length === 0 && !titlesEmptiedByUserRef.current) {
       // Nothing curated yet when the (possibly consolidated) answer for
       // the add arrives -- the 5d018d4 review's finding F3: resume 2 was
       // added while resume 1's MOUNT-TIME loop was still polling, so by
@@ -1083,6 +1151,17 @@ export default function PreferencesPage() {
 
   function handleTitleChange(values: string[]) {
     markTitlesTouched();
+    // ticket d1cf7b0: the ONE place titlesEmptiedByUserRef is ever set.
+    // `titleInclude` here is still the PREVIOUS value (this closure's
+    // render), so this is exactly the non-empty -> empty transition by
+    // user action that the field means -- never set merely because the
+    // field IS empty (a user who never added a chip reaches this
+    // function having removed nothing), and never unset once true (see
+    // its own declaration comment for why that's fine: every reader
+    // already pairs it with its own titleInclude.length === 0 check).
+    if (titleInclude.length > 0 && values.length === 0) {
+      titlesEmptiedByUserRef.current = true;
+    }
     setTitleInclude(values);
     // Prunes newlyAddedTitles (ticket b5ab1b8) to exactly the chips still
     // present -- the invariant PreferencesDraft's own field comment
