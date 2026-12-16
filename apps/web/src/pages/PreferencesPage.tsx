@@ -445,8 +445,23 @@ export default function PreferencesPage() {
         // older/mocked response shape), just leaves `currentUserId` null,
         // which disables every draft feature for this visit -- the safe
         // failure mode.
+        // Review fix 2 on ticket bcbb1ee: `=== ""` is excluded, not just
+        // `typeof ... === "string"`. An empty string passes the typeof
+        // check and produces an unscoped draftKey (prefsDraft.ts's
+        // DRAFT_KEY_PREFIX with nothing appended), which is exactly the
+        // ambient, unkeyed write that module's own comment claims cannot
+        // happen through this component -- confirmed empirically to
+        // produce a literal "friendly-job-finder:prefs-draft:" key in
+        // localStorage. Real Postgres-issued session user ids are never
+        // empty, so this is latent today, but treating "" the same as
+        // "not a string" (both become null, the same safe disabled state
+        // every other malformed-session case already falls back to) is
+        // what makes that module comment actually true rather than true
+        // only by accident of what the server happens to send.
         const currentUserId =
-          sessionResult.ok && typeof sessionResult.data?.user?.id === "string"
+          sessionResult.ok &&
+          typeof sessionResult.data?.user?.id === "string" &&
+          sessionResult.data.user.id !== ""
             ? sessionResult.data.user.id
             : null;
         setUserId(currentUserId);
@@ -486,10 +501,22 @@ export default function PreferencesPage() {
         //      a non-empty server value. Deliberate: a draft only ever
         //      exists because the user edited something after the last
         //      load/save and never clicked Save, so by definition it is
-        //      MORE RECENT than whatever the server has. (A successful
-        //      save always clears the draft -- see handleSave below --
-        //      so a draft and a freshly-saved server value can never
-        //      both be "current" at once.)
+        //      MORE RECENT than whatever the server has IN THIS BROWSER.
+        //      Review fix 3 on this ticket: the parenthetical this used
+        //      to carry here ("a draft and a freshly-saved server value
+        //      can never both be 'current' at once") was FALSE and has
+        //      been removed, not merely softened -- clearPrefsDraft is
+        //      per-browser, not server-side (out of scope; see this
+        //      module's header comment), so saving in tab B, or on a
+        //      phone, leaves tab A holding a now-stale draft. A's own
+        //      auto-persist effect rewrites that stale draft on A's very
+        //      next keystroke, and the NEXT time A reloads, this exact
+        //      precedence rule restores it OVER the newer server state
+        //      B just saved -- a real, reachable cross-tab/cross-device
+        //      staleness window, not a hypothetical one. Left unfixed
+        //      deliberately (out of scope: no storage-event listener, no
+        //      cross-tab sync, no server-side draft), but the risk is
+        //      real and must be stated as such, not defined away.
         //   3. Title suggestions (the separate effect further below)
         //      only ever reach titleInclude through the EXISTING pre-fill
         //      effect, whose own guard already requires titleInclude to
@@ -755,6 +782,22 @@ export default function PreferencesPage() {
     if (titlesTouchedRef.current || titleInclude.length > 0 || suggestedTitles.length === 0) {
       return;
     }
+    // Review fix 1 on ticket bcbb1ee: re-disarm the auto-persist effect
+    // before setting titleInclude here, the same treatment discardDraft
+    // gives its own field resets and for the identical reason. Without
+    // this, a first-time user whose suggestions arrive AFTER the
+    // auto-persist effect's first ("ready") run has already been
+    // consumed -- which is the common case, since this pre-fill can only
+    // run once loadState is "ready" -- would have this setTitleInclude
+    // trip that effect immediately, writing out a "draft" consisting
+    // entirely of the machine pre-fill, even though the user typed
+    // nothing at all. On the next load, that produces a false "Restored
+    // your unsaved changes" banner over changes the user never made, AND
+    // (worse) a non-empty titleInclude that suppresses the
+    // "Started from your resume" note, mislabelling the provenance of
+    // these exact chips. Re-arming happens naturally on the next real
+    // edit, same as it does after discardDraft.
+    persistArmedRef.current = false;
     setTitleInclude(suggestedTitles);
     setPrefilled(true);
   }, [loadState, suggestedTitles, titleInclude]);

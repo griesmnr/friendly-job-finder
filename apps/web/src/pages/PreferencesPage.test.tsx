@@ -3156,5 +3156,128 @@ describe("PreferencesPage", () => {
       // effect found, not live persistence.
       expect(loadPrefsDraft("user-1")).toBeNull();
     });
+
+    it("does not persist a draft, and the resume-suggestions note still renders, when a first-time user's suggestions pre-fill titles and they type nothing (required fix 1)", async () => {
+      // The exact scenario the reviewer reproduced end to end: a
+      // first-time user (EMPTY_PREFERENCES, configured: false) whose
+      // suggestions pre-fill the title chips, who never types anything
+      // at all. Before this fix, the pre-fill effect's own
+      // setTitleInclude tripped the already-armed auto-persist effect
+      // (its first run was consumed by the "ready" commit), writing a
+      // "draft" that was really just the machine pre-fill.
+      stubApi({ suggestions: ["Backend Engineer"], sessionUserId: "user-1" });
+
+      const firstMount = render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByText("Backend Engineer")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("title-suggestions-note")).toBeInTheDocument();
+
+      // The user types nothing at all. No draft should exist for them.
+      expect(loadPrefsDraft("user-1")).toBeNull();
+
+      firstMount.unmount();
+      window.history.pushState({}, "", "/preferences");
+      // Same server answer on the next visit -- still nothing saved.
+      stubApi({ suggestions: ["Backend Engineer"], sessionUserId: "user-1" });
+      render(<PreferencesPage />);
+
+      await waitFor(() => {
+        expect(screen.getByText("Backend Engineer")).toBeInTheDocument();
+      });
+      // No false "Restored your unsaved changes" banner over changes the
+      // user never made...
+      expect(screen.queryByTestId("prefs-draft-restored-banner")).not.toBeInTheDocument();
+      // ...and the chips' provenance is still correctly labelled as coming
+      // from the resume, not mislabelled as a restored draft (which would
+      // have suppressed this note, since titleInclude would be non-empty
+      // for a reason unrelated to a fresh suggestions fetch).
+      expect(screen.getByTestId("title-suggestions-note")).toBeInTheDocument();
+    });
+
+    it("treats a signed-in user with an empty-string id as having no signed-in user at all -- never writing an unscoped draft key (required fix 2)", async () => {
+      stubApi({ sessionUserId: "" });
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      const cityInput = screen.getByTestId("city-chip-input");
+      fireEvent.change(cityInput, { target: { value: "Denver, CO" } });
+      fireEvent.keyDown(cityInput, { key: "Enter" });
+
+      // No unscoped key (the bare DRAFT_KEY_PREFIX, with no user id
+      // appended) was ever written -- confirmed against the real
+      // localStorage keys, not just "no draft for user-1", since an
+      // empty-string id would produce a DIFFERENT key than that one.
+      expect(Object.keys(window.localStorage)).toHaveLength(0);
+    });
+
+    it("a restored draft with a non-empty titleInclude leaves Save enabled while suggestions are still in flight, and arriving suggestions never overwrite the restored titles (pins the bcbb1ee/4c74773 interaction)", async () => {
+      savePrefsDraft("user-1", {
+        titleInclude: ["Staff Engineer"],
+        nearLocations: [],
+        remoteOk: false,
+        expandNearbyCities: false,
+        dataSources: [],
+        minAnnualSalaryUsd: null,
+        minAnnualSalaryDraft: "",
+      });
+
+      let resolveSuggestions: (response: Response) => void = () => {};
+      const suggestionsPromise = new Promise<Response>((r) => {
+        resolveSuggestions = r;
+      });
+      stubApi({ sessionUserId: "user-1", suggestions: suggestionsPromise });
+
+      render(<PreferencesPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("prefs-draft-restored-banner")).toBeInTheDocument();
+      });
+      expect(screen.getByText("Staff Engineer")).toBeInTheDocument();
+      // The suggestions fetch is still unresolved at this point, yet Save
+      // is already enabled: a restored, non-empty titleInclude makes
+      // `suggestionsLoading` false from the very first render, exactly
+      // like a saved or freshly-typed title already does -- the pre-fill
+      // effect's own guard (titleInclude must be empty) means suggestions
+      // could never reach the chips here anyway.
+      expect(screen.getByTestId("save-preferences-button")).toBeEnabled();
+
+      await act(async () => {
+        resolveSuggestions(jsonResponse({ suggestedTitles: ["Backend Engineer"] }));
+        await suggestionsPromise;
+      });
+
+      // Arriving suggestions do not overwrite the restored titles.
+      expect(screen.getByText("Staff Engineer")).toBeInTheDocument();
+      expect(screen.queryByText("Backend Engineer")).not.toBeInTheDocument();
+      expect(screen.getByTestId("save-preferences-button")).toBeEnabled();
+    });
+
+    it("a restored draft with an EMPTY titleInclude still gates Save while suggestions are in flight, same as ticket 4c74773 requires with no draft at all", async () => {
+      savePrefsDraft("user-1", {
+        titleInclude: [],
+        nearLocations: ["Austin, TX"],
+        remoteOk: false,
+        expandNearbyCities: false,
+        dataSources: [],
+        minAnnualSalaryUsd: null,
+        minAnnualSalaryDraft: "",
+      });
+
+      // Never resolves during this test -- same technique as the
+      // ticket-4c74773 "renders the whole form immediately... gating
+      // only Save" test above.
+      stubApi({ sessionUserId: "user-1", suggestions: new Promise<Response>(() => {}) });
+
+      render(<PreferencesPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("prefs-draft-restored-banner")).toBeInTheDocument();
+      });
+      expect(screen.getByText("Austin, TX")).toBeInTheDocument();
+      expect(screen.getByTestId("save-preferences-button")).toBeDisabled();
+    });
   });
 });
