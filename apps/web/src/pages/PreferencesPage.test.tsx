@@ -2439,6 +2439,30 @@ describe("PreferencesPage", () => {
       expect(input).toHaveAttribute("aria-describedby", error.id);
     });
 
+    it("removes aria-describedby from the minimum-salary input once the error is corrected", async () => {
+      stubApi();
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      const input = screen.getByTestId("min-annual-salary-input");
+
+      // Raise the error first (same case as the test above), then correct
+      // it. The regression this guards against: if a refactor made the
+      // error condition sticky, aria-describedby would keep pointing at a
+      // removed element id and announce nothing -- the exact silent
+      // failure this ticket exists to prevent.
+      fireEvent.change(input, { target: { value: "120.000" } });
+      expect(screen.getByTestId("min-annual-salary-error")).toBeInTheDocument();
+      expect(input).toHaveAttribute("aria-describedby");
+
+      fireEvent.change(input, { target: { value: "120000" } });
+
+      expect(screen.queryByTestId("min-annual-salary-error")).not.toBeInTheDocument();
+      expect(input).not.toHaveAttribute("aria-describedby");
+    });
+
     it("the Cities and Job titles chip inputs are reachable by their card headings", async () => {
       stubApi();
       render(<PreferencesPage />);
@@ -2468,6 +2492,39 @@ describe("PreferencesPage", () => {
       expect(input).toHaveAttribute("aria-describedby", warnings.id);
     });
 
+    it("removes aria-describedby from the Cities input once a save resolves the warnings", async () => {
+      const saved: SearchPreferencesResponse = {
+        ...EMPTY_PREFERENCES,
+        nearLocations: ["Nowhereville"],
+        nearbyCityWarnings: ['Couldn\'t match "Nowhereville" to a real place.'],
+      };
+      stubApi({ preferences: saved });
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      const input = screen.getByTestId("city-chip-input");
+      expect(screen.getByTestId("nearby-city-warnings")).toBeInTheDocument();
+      expect(input).toHaveAttribute("aria-describedby");
+
+      // Same "NEVER SILENT" shape as the test above, but this time the
+      // save response resolves the warning -- same regression concern as
+      // the minimum-salary test above: aria-describedby must disappear
+      // along with the warnings element, not keep pointing at a removed id.
+      const resolved: SearchPreferencesResponse = {
+        ...saved,
+        nearbyCityWarnings: [],
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(resolved)));
+      fireEvent.click(screen.getByTestId("save-preferences-button"));
+
+      await waitFor(() => {
+        expect(screen.queryByTestId("nearby-city-warnings")).not.toBeInTheDocument();
+      });
+      expect(input).not.toHaveAttribute("aria-describedby");
+    });
+
     it("the add-a-resume name and file inputs have accessible names", async () => {
       stubResumeApi();
       render(<PreferencesPage />);
@@ -2495,6 +2552,25 @@ describe("PreferencesPage", () => {
       expect(screen.getByLabelText("New name for Old Name")).toBe(
         screen.getByTestId("resume-rename-input-r1"),
       );
+    });
+
+    it("a CardTitle that did not opt in via htmlFor still renders a plain div", async () => {
+      // This is the entire safety argument for touching card.tsx's shared
+      // CardTitle at all: only call sites that pass htmlFor render a
+      // <label>, and every other CardTitle on the page (and the rest of
+      // the app -- e.g. DashboardPage's "Nothing to show yet",
+      // SplashPage's "Sign in with Google") must be completely unaffected.
+      // The "Remote" card on this page never opts in, so it's the
+      // concrete regression case: if a refactor ever defaulted htmlFor to
+      // "" instead of leaving it undefined, every CardTitle in the app
+      // would turn into a label pointing at nothing.
+      stubApi();
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      expect(screen.getByText("Remote").tagName).toBe("DIV");
     });
   });
 });

@@ -21,22 +21,26 @@ const CardHeader = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDiv
 CardHeader.displayName = "CardHeader";
 
 /**
- * CardTitle renders a plain <div> by default (ticket 6a18ebe's premise:
- * this never carried heading semantics to begin with, so there was never
- * a heading-navigation regression to worry about here). Pass `htmlFor` to
- * render the SAME element -- same cn() call, so the resulting className
- * string is guaranteed identical either way -- as a real <label> instead,
- * for the common case on a form page where a card's title text IS the
- * single field's label (e.g. PreferencesPage's "Minimum salary" card).
- * Only call sites that opt in via `htmlFor` are affected; every other
- * CardTitle in the app keeps rendering a <div>, unchanged.
+ * CardTitle renders a plain <div> on main, and still does by default here
+ * -- it never carried heading semantics, so there is no heading-navigation
+ * regression to worry about in this ticket (6a18ebe). Pass `htmlFor` to
+ * render with the SAME className -- same cn() call either way, so the
+ * resulting className string is guaranteed identical -- as a real
+ * <label> instead, for the common case on a form page where a card's
+ * title text IS the single field's label (e.g. PreferencesPage's
+ * "Minimum salary" card). Only call sites that opt in via a truthy
+ * `htmlFor` are affected; every other CardTitle in the app keeps
+ * rendering a <div>, unchanged.
  */
 const CardTitle = React.forwardRef<
   HTMLDivElement | HTMLLabelElement,
   React.HTMLAttributes<HTMLDivElement> & { htmlFor?: string }
 >(({ className, htmlFor, ...props }, ref) => {
   const sharedClassName = cn("text-2xl font-semibold leading-none tracking-tight", className);
-  if (htmlFor !== undefined) {
+  // Truthiness, not `!== undefined`: an empty string must fall back to
+  // the <div> branch too, or `htmlFor=""` would render a <label>
+  // pointing at nothing -- announcing nothing to a screen reader.
+  if (htmlFor) {
     // `props` is typed against HTMLDivElement's event-handler generics
     // (e.g. onCopy: ClipboardEventHandler<HTMLDivElement>); every actual
     // call site only ever passes plain children/data-* props through
