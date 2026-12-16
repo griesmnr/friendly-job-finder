@@ -239,6 +239,18 @@ they happen — see the verdict rule in the Adversarial Review Gate above.
 
 Test failures, review rejections and abandoned work are reported plainly, with the output. A ticket is done only when merged and closed.
 
+**Lead with a TL;DR and keep it short.** Nicole said plainly on 2026-12-15
+that the PM's status reports are "a wall of text" and that she does not always
+read them. That is a reporting defect, not a reading one: during that session
+she missed a product question the PM had asked her and a known-bug warning
+issued just before she went to dogfood, and the PM then proceeded as though
+she had been told. A report she does not read is worse than no report.
+
+So: one-line TL;DR first, then the answer to what she actually asked. Anything
+that must persist belongs in a ticket or a git-bug comment, not in prose she
+has to scroll — she can read it there when she wants it. A decision that is
+hers goes on its own line near the top, never buried mid-paragraph.
+
 <!-- rtk-instructions v2 -->
 # RTK (Rust Token Killer) - Token-Optimized Commands
 
