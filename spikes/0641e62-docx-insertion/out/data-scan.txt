@@ -1,0 +1,23 @@
+ok   fixtures/1-plain-colour.docx: FICTION phone (expected, listed for the audit): 555) 0147
+ok   fixtures/2-two-column-colour.docx: FICTION phone (expected, listed for the audit): 555) 0162
+ok   fixtures/3-table-colour.docx: FICTION phone (expected, listed for the audit): 555) 0188
+ok   fixtures/4-text-box-colour.docx: FICTION phone (expected, listed for the audit): 555) 0173
+ok   fixtures/5-google-docs-export.docx: FICTION phone (expected, listed for the audit): 555) 0109
+ok   fixtures/6-exact-height-row.docx: FICTION phone (expected, listed for the audit): 555) 0121
+ok   fixtures/7-page-boundary.docx: FICTION phone (expected, listed for the audit): 555) 0134
+ok   out/1-plain-colour.BUG-stale-handles.docx: FICTION phone (expected, listed for the audit): 555) 0147
+ok   out/1-plain-colour.COMBINED-WRONG-ORDER.docx: FICTION phone (expected, listed for the audit): 555) 0147
+ok   out/1-plain-colour.COMBINED.docx: FICTION phone (expected, listed for the audit): 555) 0147
+ok   out/1-plain-colour.INSERTED.docx: FICTION phone (expected, listed for the audit): 555) 0147
+ok   out/1-plain-colour.NAIVE-no-pPr.docx: FICTION phone (expected, listed for the audit): 555) 0147
+ok   out/1-plain-colour.NAIVE-style-only.docx: FICTION phone (expected, listed for the audit): 555) 0147
+ok   out/1-plain-colour.SECOND-PASS.docx: FICTION phone (expected, listed for the audit): 555) 0147
+ok   out/2-two-column-colour.INSERTED.docx: FICTION phone (expected, listed for the audit): 555) 0162
+ok   out/3-table-colour.INSERTED.docx: FICTION phone (expected, listed for the audit): 555) 0188
+ok   out/4-text-box-colour.INSERTED.docx: FICTION phone (expected, listed for the audit): 555) 0173
+ok   out/5-google-docs-export.INSERTED.docx: FICTION phone (expected, listed for the audit): 555) 0109
+ok   out/5-google-docs-export.NAIVE-no-rPr.docx: FICTION phone (expected, listed for the audit): 555) 0109
+ok   out/6-exact-height-row.INSERTED.docx: FICTION phone (expected, listed for the audit): 555) 0121
+ok   out/7-page-boundary.INSERTED.docx: FICTION phone (expected, listed for the audit): 555) 0134
+
+0 finding(s) requiring attention

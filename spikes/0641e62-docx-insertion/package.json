@@ -1,0 +1,12 @@
+{
+  "name": "spike-0641e62-docx-insertion",
+  "private": true,
+  "type": "module",
+  "description": "Research spike for git-bug 0641e62: can content be ADDED to a user's .docx (new bullets, extra lines) rather than only substituted? Second spike; builds on 7506927. Not part of the pnpm workspace (pnpm-workspace.yaml globs apps/* and packages/* only), so `pnpm -r build/test/lint` never sees it.",
+  "dependencies": {
+    "fflate": "0.8.4"
+  },
+  "devDependencies": {
+    "mammoth": "^1.13.1"
+  }
+}

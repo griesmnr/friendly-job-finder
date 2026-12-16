@@ -1,0 +1,114 @@
+================================================================
+1. FIXTURE 7 -- WHAT ACTUALLY CROSSES ONTO PAGE 2
+================================================================
+  before: 643.4pt, 1 page(s), 40.6pt of slack at the bottom
+  after:  695.5pt, 2 page(s) -- over by 11.5pt
+  paragraphs now on page 2: 1
+     [Normal] "B.A. Accounting, Marrowfield College  —  2015"
+  last paragraph on page 1: [Heading1] "Education"
+
+  ORPHAN ANALYSIS. If the last thing on page 1 is a heading and its
+  body is on page 2, that is the orphaned-heading failure. Here the
+  heading styles carry <w:keepNext>, which tells Word to move a
+  heading onto the next page rather than leave it stranded -- so the
+  likely real outcome is 'Education and its one line both move to
+  page 2', not 'Education stranded alone'. That is MILDER than
+  orphaning and still means a one-page resume became two pages.
+  keepNext on Heading1/Heading2 in this fixture's styles.xml: yes
+  NOT EVERY RESUME HAS THAT. A resume whose headings are direct-
+  formatted rather than styled (very common in hand-built resumes and
+  in Google Docs exports -- see fixture 5, where every heading is a
+  plain paragraph with bold runs and NO pStyle) has no keepNext, and
+  will orphan.
+  fixture 5 paragraphs carrying a w:pStyle: 0 of 14
+
+================================================================
+2. FIXTURE 2 -- TWO-COLUMN REFLOW AT THE REAL COLUMN WIDTH
+================================================================
+  before: 9 flowing paragraphs, 18 wrapped lines, 347.6pt of column content
+          column height needed if balanced across 2 columns: ~173.8pt
+  after : 10 flowing paragraphs, 22 wrapped lines, 401.7pt of column content
+          column height needed if balanced across 2 columns: ~200.9pt
+
+  THE POINT, unchanged from spike 1 and sharper for insertion: there
+  is NO marker in the file saying which column a paragraph lands in.
+  Word decides at layout time. An inserted bullet near the foot of
+  column one pushes a line into column two, which pushes a line off
+  the page. The engine cannot see it and no validity check detects it.
+
+================================================================
+3. FIXTURE 4 -- DO THE mc:Choice AND mc:Fallback COPIES STILL AGREE?
+================================================================
+  before: 6 mc:Choice paragraphs, 6 mc:Fallback paragraphs -- IDENTICAL
+  after : 8 mc:Choice paragraphs, 8 mc:Fallback paragraphs -- IDENTICAL
+
+  An engine that wrote only the mc:Choice copy would leave a document
+  where Word 2010+ shows five lines in the box and an older Word, a
+  third-party reader or an ATS text extractor shows four. Nothing
+  reports it. This spike writes both (sites=2 in the main log).
+
+================================================================
+4. SECOND PASS -- editing a file the engine itself wrote
+================================================================
+  the bullet inserted in pass 1 is now paragraph index 9 (it was inserted after p8)
+  status: applied, anchor style=ListParagraph, numId=1, ilvl=0
+  zip integrity: ok 10
+  XML well formed: ok
+  child order: ok
+  parts changed vs pass 1 output: ["word/document.xml"]
+  -> a paragraph this engine wrote is a perfectly good anchor for the
+     next one, because it was cloned from a real one.
+
+================================================================
+5. FIXTURE 5 -- DOES AN INSERTION ABSORB A HYPERLINK?
+================================================================
+  inserted paragraph: "Added Airflow sensors so the warehouse load no longer starte"
+  runs inside <w:hyperlink>: 0
+  the hyperlink relationship is still intact: yes
+
+  SPIKE 1 FOUND THAT A SUBSTITUTION HERE ABSORBED THE HYPERLINK -- the
+  inserted words inherited the link. AN INSERTION DOES NOT, and the
+  reason is structural rather than lucky: the new <w:p> is a sibling of
+  the anchor paragraph, so it is outside the <w:hyperlink> element
+  entirely. There is no way for it to be inside one. This is a real
+  respect in which insertion is SAFER than substitution.
+
+================================================================
+6. SUBSTITUTION + INSERTION IN ONE PASS -- ORDER IS LOAD-BEARING
+================================================================
+  (a) substitutions then insertions: 3/3 substitutions, 4/4 insertions
+      the short-find substitution landed in: "Cut regional depot overtime spend by a fifth in the first full plannin"
+      approved paragraph was:                "Cut depot overtime spend by a fifth in the first full planning cycle."
+      -> CORRECT
+      zip ok 10, XML ok
+      paragraph count 21 -> 25
+      landed after p8: "Authored the depot escalation runbook now used"
+      landed after p11: "Standardised the carrier scorecard inputs acro"
+      landed after p14: "Took the regional on-time rate from 91% to 96%"
+      landed after p17: "Tools:  SQL, Python, route optimisation, carri"
+
+  (b) insertions then substitutions, SAME handles:
+      applied  "cutting empty-mile cost by 18% across the Fernholl"
+      applied  "Operations analyst with nine years"
+      applied  "depot"
+      zip ok 10, XML ok
+      the short-find substitution landed in: "Documented the scorecard definitions so the regional depots stopped re"
+      approved paragraph was:                "Cut depot overtime spend by a fifth in the first full planning cycle."
+      -> WRONG PARAGRAPH -- a change the user never approved, in a file that opens cleanly
+      READ THAT CAREFULLY. The first two substitutions still applied
+      correctly -- but only because their handles (p3, p6) sit BEFORE
+      every insertion point, so nothing shifted them. The third was
+      downstream of two insertions, its handle moved by two, and the
+      paragraph it landed on happened to contain the word it was
+      looking for. So it was rewritten silently, in a file that opens
+      cleanly and passes every check in this spike.
+      Short find strings are not an edge case: affix trimming is spike
+      1's RECOMMENDED policy and it produces them by design (it cut the
+      average span from 3.85 runs to 1.69 by shrinking it to the words
+      that changed). The safety of the whole scheme rests on handle
+      discipline, not on the find string being distinctive.
+
+  RULE FOR THE ENGINE: resolve every handle against the pristine
+  document, apply all SUBSTITUTIONS first (they preserve paragraph
+  indices), then apply all INSERTIONS bottom-up. Never the reverse, and
+  never interleaved.
