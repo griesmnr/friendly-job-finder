@@ -1,4 +1,6 @@
-import { existsSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseEnv } from "node:util";
@@ -148,55 +150,105 @@ describe("mergeDotenvOverAmbient", () => {
   });
 });
 
-// Ticket 9627a52, review-fix round: an unquoted value containing a shell
-// metacharacter -- the live .env's
-// `MAGIC_LINK_FROM_EMAIL=Friendly Job Finder <email>` -- makes a POSIX
-// shell parse `<` as an input redirect and abort the ENTIRE source with a
-// syntax error. up.sh (gitignored, not in this repo), Nicole's container
-// recovery script, sources .env exactly that way:
+// Ticket 9627a52: an unquoted value containing a shell metacharacter --
+// the live .env's `MAGIC_LINK_FROM_EMAIL=Friendly Job Finder <email>` --
+// makes a POSIX shell parse `<` as an input redirect and abort the ENTIRE
+// source with a syntax error. up.sh (gitignored, not in this repo),
+// Nicole's container recovery script, sources .env exactly that way:
 // `set -a; . /workspace/.env 2>/dev/null; set +a`, with stderr discarded,
 // so that abort is silent.
 //
-// The first version of this guard also sourced the file with a real
-// shell to "prove" it was safe. Adversarial review found that approach
-// was wrong on every axis that matters here:
-//   1. It only catches SYNTAX errors, not the metacharacter class it
-//      claims to guard. `>`, `|`, `;`, `&`, backticks, `$(...)`, and a
-//      plain unquoted space are all syntactically valid shell -- sh
-//      parses and RUNS them -- so the old guard reported PASS while
-//      quietly redirecting output to a stray file, running a pipeline,
-//      or silently dropping an assignment (`a|b` never sets `BAD` at
-//      all, which is the exact "assignment silently skipped" failure
-//      this ticket exists to prevent).
-//   2. It EXECUTES a committed, world-editable file. A value like
-//      `hello-$(touch some/path)` runs on every `vitest` invocation of
-//      anyone who checks out a branch containing it.
-//   3. It can hang the whole suite: no `timeout` was passed to
-//      execFileSync, which blocks the worker synchronously, and this
-//      repo's vitest config disables file parallelism -- one value like
-//      `x$(sleep 12)` stalls every other test behind it.
-//
-// Parsing instead of executing avoids all three: it cannot run anything,
-// cannot hang, and names the exact key/line so the failure is legible
-// even when `rtk vitest` strips a raw shell error down to
-// "Command failed: sh -c ...".
-const SHELL_METACHARACTERS = /[ \t|&;()<>`$\\*?#~!'"]/;
+// Two independent checks guard against this, combined in
+// assertDotenvFileIsShellSafe below:
+//   1. findUnsafeDotenvAssignments: parses the raw lines (never executes
+//      anything) and flags a value that isn't a single, fully-quoted
+//      token and contains a shell-significant character.
+//   2. passesPosixShellSyntaxCheck: runs `sh -n` (syntax check only, never
+//      sources/executes) against the file, which catches `export`-form
+//      and unterminated-quote breakage that is syntactically invalid
+//      shell but can still look like a fine KEY=VALUE line.
+// Neither check alone is sufficient: `sh -n` is syntax-only, so it passes
+// `BAD=foo bar` (two words -- valid shell, "bar" just runs as a command
+// with BAD=foo prefixed, silently losing the assignment) and
+// `BAD="foo" >file "bar"` (valid shell, redirects to a file and drops the
+// assignment); the parser alone cannot see a broken `export`/unterminated
+// quote without executing it. Parsing never runs anything, so it cannot
+// hang and cannot have a side effect; `sh -n` never sources or runs
+// either, by construction (see passesPosixShellSyntaxCheck below).
+const SHELL_METACHARACTERS = /[ \t|&;()<>`$\\#'"]/;
+
+// Inside POSIX double quotes, `$...`/backticks still expand (command and
+// parameter substitution); only single quotes are fully literal. So
+// `MAGIC="hi $(id -u)"` is a single quoted token but is NOT safe -- sh
+// still runs `id -u`.
+const DOUBLE_QUOTE_STILL_EXPANDS = /(?<!\\)[`$]/;
+
+// Returns the quoted content if `value` is EXACTLY one token wrapped in
+// `quoteChar` -- the closing quote must be the last character of `value`,
+// not merely present somewhere in it. That's the fix for the previous
+// version's whitelist, which only checked that the first and last
+// characters matched: `"a"b"` and `"foo" >file "bar"` both start and end
+// with `"` while containing real unquoted shell syntax in between: the
+// first is an unterminated-quote syntax error, the second redirects to a
+// file and loses the assignment. Returns null for anything else, so the
+// caller falls through to the plain metacharacter scan over the whole
+// value.
+function matchFullyQuotedToken(value: string, quoteChar: '"' | "'"): string | null {
+  if (value.length < 2 || value[0] !== quoteChar) {
+    return null;
+  }
+  for (let j = 1; j < value.length; j++) {
+    // Only double quotes honour backslash-escaping in POSIX sh -- inside
+    // single quotes a backslash is a literal character, never an escape.
+    if (quoteChar === '"' && value[j] === "\\") {
+      j++;
+      continue;
+    }
+    if (value[j] === quoteChar) {
+      return j === value.length - 1 ? value.slice(1, j) : null;
+    }
+  }
+  return null; // opened but never closed
+}
 
 function isSafeDotenvValue(rawValue: string): boolean {
-  if (rawValue === "") {
+  // A trailing \r (Windows-side checkout) or trailing space/tab is
+  // insignificant to both sh and node:util's parseEnv -- verified:
+  // parseEnv("GOOD=value \n") and parseEnv("GOOD=value\r\n") both resolve
+  // to {GOOD: "value"}, and `sh -n` accepts both. Only strip it from the
+  // END: a leading/internal space is still the real "two words"
+  // metacharacter case.
+  const value = rawValue.replace(/[ \t\r]+$/, "");
+  if (value === "") {
     return true;
   }
-  const isDoubleQuoted = rawValue.length >= 2 && rawValue.startsWith('"') && rawValue.endsWith('"');
-  const isSingleQuoted = rawValue.length >= 2 && rawValue.startsWith("'") && rawValue.endsWith("'");
-  if (isDoubleQuoted || isSingleQuoted) {
-    return true;
+
+  const singleQuoted = matchFullyQuotedToken(value, "'");
+  if (singleQuoted !== null) {
+    return true; // POSIX single quotes are fully literal; nothing expands
   }
-  return !SHELL_METACHARACTERS.test(rawValue);
+
+  const doubleQuoted = matchFullyQuotedToken(value, '"');
+  if (doubleQuoted !== null) {
+    return !DOUBLE_QUOTE_STILL_EXPANDS.test(doubleQuoted);
+  }
+
+  return !SHELL_METACHARACTERS.test(value);
 }
 
 interface UnsafeDotenvAssignment {
   key: string;
   line: number;
+}
+
+function unescapedDoubleQuoteCount(text: string): number {
+  let count = 0;
+  for (let j = 0; j < text.length; j++) {
+    if (text[j] === '"' && text[j - 1] !== "\\") {
+      count++;
+    }
+  }
+  return count;
 }
 
 // Deliberately NOT node:util's parseEnv: parseEnv's job is to resolve a
@@ -205,6 +257,14 @@ interface UnsafeDotenvAssignment {
 // of its unresolved quoting, so unquoting it first would throw away the
 // one thing being verified. This scans the file's own raw lines instead,
 // which is also what lets it report a line number.
+//
+// Accepts `export KEY=value` and indented `  KEY=value` as real config
+// lines, matching node:util's parseEnv -- the previous anchored
+// `^KEY=value$` regex skipped both, which is exactly how this ticket's
+// own incident (`export MAGIC_LINK_FROM_EMAIL=Friendly Job Finder
+// <a@b.com>`) would have passed with zero findings.
+const ASSIGNMENT_LINE = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/;
+
 function findUnsafeDotenvAssignments(dotenvFileContents: string): UnsafeDotenvAssignment[] {
   const unsafe: UnsafeDotenvAssignment[] = [];
   const lines = dotenvFileContents.split("\n");
@@ -216,24 +276,74 @@ function findUnsafeDotenvAssignments(dotenvFileContents: string): UnsafeDotenvAs
       continue;
     }
 
-    const match = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line);
+    const match = ASSIGNMENT_LINE.exec(line);
     if (!match) {
-      continue; // not a KEY=VALUE line (e.g. `export FOO` with no `=`)
+      continue; // not a KEY=VALUE line (e.g. a bare `export FOO` with no `=`)
     }
 
-    const [, key, rawValue] = match;
+    const [, key, firstLineValue] = match;
+    let rawValue = firstLineValue;
+    let endLine = i;
+
+    // A value that opens a double quote without closing it on the same
+    // physical line is a multi-line double-quoted value -- a PEM key, a
+    // JSON blob -- which both sh and parseEnv read as one value spanning
+    // lines. Keep consuming lines until the quote count is even again
+    // (or the file ends), instead of judging line 1 in isolation, which
+    // used to false-positive: a lone opening `"` fails
+    // matchFullyQuotedToken on that line alone.
+    if (rawValue.startsWith('"') && unescapedDoubleQuoteCount(rawValue) % 2 !== 0) {
+      while (endLine + 1 < lines.length && unescapedDoubleQuoteCount(rawValue) % 2 !== 0) {
+        endLine++;
+        rawValue += `\n${lines[endLine]}`;
+      }
+    }
+
     if (!isSafeDotenvValue(rawValue)) {
       unsafe.push({ key, line: i + 1 });
     }
+    i = endLine;
   }
 
   return unsafe;
 }
 
-// NEVER include `rawValue`/the matched value in this message -- only the
-// key name and line number. .env can (and did) hold secrets; the whole
-// point of fix 2 below is extending this check to that file without ever
-// surfacing what it contains.
+const SH_SYNTAX_CHECK_TIMEOUT_MS = 5_000;
+
+// Second, independent check: `sh -n <file>` parses the file for syntax
+// errors WITHOUT executing it -- verified by hand, `MAGIC=hi $(touch
+// /tmp/probe)` against `sh -n` leaves no file on disk. No `set -a`, no
+// sourcing, no `.` -- just `-n`. Wrapped in a timeout so a pathological
+// input can never hang the suite (this repo's vitest config disables
+// file parallelism, so one hang would stall every test behind it); since
+// `-n` never executes, nothing it's given can actually trigger that
+// timeout, but the guard costs nothing to keep.
+//
+// The content is written to a throwaway temp file (removed in `finally`
+// either way) rather than requiring a real file on disk, so this same
+// check is unit-testable against arbitrary strings below, not just
+// against .env/.env.example's real paths.
+function passesPosixShellSyntaxCheck(dotenvFileContents: string): boolean {
+  const dir = mkdtempSync(path.join(tmpdir(), "dotenv-shell-check-"));
+  const file = path.join(dir, "check.env");
+  try {
+    writeFileSync(file, dotenvFileContents, "utf8");
+    execFileSync("sh", ["-n", file], {
+      timeout: SH_SYNTAX_CHECK_TIMEOUT_MS,
+      stdio: "ignore",
+    });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// NEVER include `rawValue`/the matched value, or `sh -n`'s stderr, in
+// this message -- only the key name and line number. .env can (and did)
+// hold secrets, and a shell syntax-error message can echo the offending
+// source line back, so this never surfaces either.
 function assertDotenvFileIsShellSafe(filePath: string, dotenvFileContents: string): void {
   const unsafe = findUnsafeDotenvAssignments(dotenvFileContents);
   if (unsafe.length > 0) {
@@ -242,10 +352,16 @@ function assertDotenvFileIsShellSafe(filePath: string, dotenvFileContents: strin
       `Unquoted value(s) containing shell-significant characters -- quote the value or remove the metacharacter(s): ${detail}`,
     );
   }
+
+  if (!passesPosixShellSyntaxCheck(dotenvFileContents)) {
+    throw new Error(
+      `${filePath} failed a POSIX shell syntax check ('sh -n') -- some line cannot be sourced without aborting the rest of the file (e.g. an 'export'-prefixed or indented assignment with a metacharacter, or an unterminated quote). Run 'sh -n' on the file locally to see exactly where; the diagnostic is not reproduced here because it can echo the offending source line.`,
+    );
+  }
 }
 
 describe("dotenv files contain no unquoted shell-metacharacter values (ticket 9627a52)", () => {
-  describe("findUnsafeDotenvAssignments", () => {
+  describe("findUnsafeDotenvAssignments (parse only, never executes)", () => {
     it("flags an unquoted value containing a redirect ('>')", () => {
       expect(findUnsafeDotenvAssignments("BAD=report>out\n")).toEqual([{ key: "BAD", line: 1 }]);
     });
@@ -284,6 +400,42 @@ describe("dotenv files contain no unquoted shell-metacharacter values (ticket 96
       ]);
     });
 
+    it("flags the original incident reproduced with an 'export' prefix (fix 1)", () => {
+      // This ticket's own incident, one word different: the anchored
+      // `^KEY=value$` regex used to skip this line entirely, reporting
+      // zero findings while sh aborts the whole source on it.
+      expect(findUnsafeDotenvAssignments("export BAD=Friendly Job Finder <a@b.com>\n")).toEqual([
+        { key: "BAD", line: 1 },
+      ]);
+    });
+
+    it("flags an indented assignment with a metacharacter (fix 1)", () => {
+      expect(findUnsafeDotenvAssignments("  BAD=a;b\n")).toEqual([{ key: "BAD", line: 1 }]);
+    });
+
+    it('flags a value that only LOOKS fully quoted at its first/last character (\'"a"b"\') (fix 2/3)', () => {
+      // The previous whitelist checked only that the first and last
+      // characters matched a quote char, so this passed: it is actually
+      // an unterminated double-quoted string followed by unquoted `b"`.
+      expect(findUnsafeDotenvAssignments('BAD="a"b"\n')).toEqual([{ key: "BAD", line: 1 }]);
+    });
+
+    it("flags the single-quote equivalent (\"'a'b'\") (fix 2/3)", () => {
+      expect(findUnsafeDotenvAssignments("BAD='a'b'\n")).toEqual([{ key: "BAD", line: 1 }]);
+    });
+
+    it('flags a double-quoted value that redirects and loses the assignment (\'"foo" >file "bar"\') (fix 3)', () => {
+      expect(findUnsafeDotenvAssignments('BAD="foo" >file "bar"\n')).toEqual([
+        { key: "BAD", line: 1 },
+      ]);
+    });
+
+    it("flags a double-quoted value containing command substitution ('\"$(...)\"') (fix 3)", () => {
+      // Double quotes do not stop `$(...)`/backtick expansion in POSIX
+      // sh -- only single quotes are fully literal.
+      expect(findUnsafeDotenvAssignments('BAD="$(id -u)"\n')).toEqual([{ key: "BAD", line: 1 }]);
+    });
+
     it("reports the correct 1-indexed line number, not just the key", () => {
       const contents = ["# comment", "GOOD=fine", "BAD=a;b", "ALSO_GOOD=ok"].join("\n");
       expect(findUnsafeDotenvAssignments(contents)).toEqual([{ key: "BAD", line: 3 }]);
@@ -311,6 +463,43 @@ describe("dotenv files contain no unquoted shell-metacharacter values (ticket 96
       expect(findUnsafeDotenvAssignments("# BAD=a;b\n\nGOOD=fine\n")).toEqual([]);
     });
 
+    it("keeps flagging '#' inside an unquoted value -- sh and parseEnv genuinely disagree here", () => {
+      expect(findUnsafeDotenvAssignments("BAD=abc#def\n")).toEqual([{ key: "BAD", line: 1 }]);
+    });
+
+    // Fix 3: false positives the previous SHELL_METACHARACTERS set
+    // flagged on values both sh and parseEnv read identically and
+    // correctly -- each verified sh-exit-0 above with the right literal
+    // value.
+    it("allows a Postgres URL with a '?' query string", () => {
+      expect(findUnsafeDotenvAssignments("GOOD=postgres://u:p@h/db?sslmode=require\n")).toEqual([]);
+    });
+
+    it("allows a value ending in '!' ('!' only expands in interactive bash, not in sh)", () => {
+      expect(findUnsafeDotenvAssignments("GOOD=hunter2!\n")).toEqual([]);
+    });
+
+    it("allows a value containing a literal '*'", () => {
+      expect(findUnsafeDotenvAssignments("GOOD=*.txt\n")).toEqual([]);
+    });
+
+    it("allows a value containing a literal '~'", () => {
+      expect(findUnsafeDotenvAssignments("GOOD=a~b\n")).toEqual([]);
+    });
+
+    it("allows a trailing space with no other metacharacter", () => {
+      expect(findUnsafeDotenvAssignments("GOOD=value \n")).toEqual([]);
+    });
+
+    it("allows a trailing \\r (Windows-side checkout) with no other metacharacter", () => {
+      expect(findUnsafeDotenvAssignments("GOOD=value\r\n")).toEqual([]);
+    });
+
+    it("allows a multi-line double-quoted value (e.g. a PEM key or JSON blob)", () => {
+      const contents = ['GOOD="-----BEGIN KEY-----', "abc123", '-----END KEY-----"', ""].join("\n");
+      expect(findUnsafeDotenvAssignments(contents)).toEqual([]);
+    });
+
     it("never includes the value itself in the failure message, only the key and line", () => {
       expect(() =>
         assertDotenvFileIsShellSafe("some/path/.env", "SECRET_ENCRYPTION_KEY=top-secret;b\n"),
@@ -321,22 +510,109 @@ describe("dotenv files contain no unquoted shell-metacharacter values (ticket 96
     });
   });
 
-  // Fix 1: the committed .env.example, asserted by parsing -- never
-  // executed, never sourced, cannot hang, names the key and line on
-  // failure.
-  it("the committed .env.example has no unquoted shell-metacharacter values", () => {
+  describe("passesPosixShellSyntaxCheck (sh -n: parses for syntax only, never executes)", () => {
+    it("does not execute a command substitution in the value", () => {
+      const sentinel = path.join(tmpdir(), `dotenv-shellcheck-probe-${process.pid}-${Date.now()}`);
+      try {
+        passesPosixShellSyntaxCheck(`MAGIC=hi $(touch ${sentinel})\n`);
+        expect(existsSync(sentinel)).toBe(false);
+      } finally {
+        rmSync(sentinel, { force: true });
+      }
+    });
+
+    it("returns false for an unterminated double-quoted value ('\"a\"b\"'), which 'sh -n' rejects with exit 2", () => {
+      expect(passesPosixShellSyntaxCheck('MAGIC="a"b"\n')).toBe(false);
+    });
+
+    it("returns false for an unterminated single-quoted value (\"'a'b'\")", () => {
+      expect(passesPosixShellSyntaxCheck("MAGIC='a'b'\n")).toBe(false);
+    });
+
+    it("returns false for an 'export'-prefixed line with a metacharacter -- this ticket's own incident", () => {
+      expect(
+        passesPosixShellSyntaxCheck("export MAGIC_LINK_FROM_EMAIL=Friendly Job Finder <a@b.com>\n"),
+      ).toBe(false);
+    });
+
+    it("does NOT catch a syntactically-valid assignment-loss value -- this is why the parser check still exists", () => {
+      // `BAD=foo bar` is valid shell: "bar" simply runs as a command with
+      // BAD=foo set for that one invocation, silently losing the
+      // assignment for the rest of the script. `sh -n` has nothing to
+      // flag here; findUnsafeDotenvAssignments does (see the "plain
+      // space" test above).
+      expect(passesPosixShellSyntaxCheck("BAD=foo bar\n")).toBe(true);
+    });
+
+    it("accepts every value the parser now allows (fix 3's false positives, re-verified against 'sh -n')", () => {
+      const inputs = [
+        "GOOD=postgres://u:p@h/db?sslmode=require\n",
+        "GOOD=hunter2!\n",
+        "GOOD=*.txt\n",
+        "GOOD=a~b\n",
+        "GOOD=value \n",
+        "GOOD=value\r\n",
+        ['GOOD="-----BEGIN KEY-----', "abc123", '-----END KEY-----"', ""].join("\n"),
+      ];
+      for (const input of inputs) {
+        expect(passesPosixShellSyntaxCheck(input)).toBe(true);
+      }
+    });
+  });
+
+  describe("assertDotenvFileIsShellSafe (combined: parser + 'sh -n')", () => {
+    it("throws on this ticket's own incident reproduced with 'export'", () => {
+      expect(() =>
+        assertDotenvFileIsShellSafe(
+          "some/path/.env",
+          "export MAGIC_LINK_FROM_EMAIL=Friendly Job Finder <a@b.com>\n",
+        ),
+      ).toThrow();
+    });
+
+    it("throws on an unterminated quote even though it starts and ends with the same quote character", () => {
+      expect(() => assertDotenvFileIsShellSafe("some/path/.env", 'BAD="a"b"\n')).toThrow();
+    });
+
+    it("passes every input fix 3 requires to be treated as safe", () => {
+      const contents = [
+        "PG_URL=postgres://u:p@h/db?sslmode=require",
+        "PASSWORD=hunter2!",
+        "GLOB=*.txt",
+        "HOME_LIKE=a~b",
+        "TRAILING_SPACE=value ",
+        "TRAILING_CR=value\r",
+        "",
+        'PEM="-----BEGIN KEY-----',
+        "abc123",
+        '-----END KEY-----"',
+        "",
+      ].join("\n");
+      expect(() => assertDotenvFileIsShellSafe("some/path/.env", contents)).not.toThrow();
+    });
+  });
+
+  // Fix 1 (still applies): the committed .env.example, asserted by the
+  // combined parser + 'sh -n' check -- never executed, never sourced,
+  // cannot hang, names the key/line on a parser failure and never
+  // surfaces file content on a syntax-check failure.
+  it("the committed .env.example has no unquoted shell-metacharacter values and sources cleanly", () => {
     const contents = readFileSync(REPO_ROOT_ENV_EXAMPLE, "utf8");
     expect(() => assertDotenvFileIsShellSafe(REPO_ROOT_ENV_EXAMPLE, contents)).not.toThrow();
   });
 
-  // Fix 2: extend the identical, parse-only check to the live .env --
-  // the file that actually broke in this ticket. Safe only because this
-  // is a parse, never an execute/source/spawn, and the assertion failure
-  // path above never includes the value. Skips cleanly when .env doesn't
-  // exist (CI, a fresh clone): absence is not a failure.
-  it("the live .env, when present, has no unquoted shell-metacharacter values", () => {
+  // Fix 4: extend the identical check to the live .env -- the file that
+  // actually broke in this ticket. Safe only because this is a parse
+  // plus a syntax-only `sh -n`, never an execute/source, and the
+  // assertion failure path above never includes the value. When .env is
+  // absent (every agent worktree, CI, a fresh clone) this SKIPS rather
+  // than returning -- a bare `return` here used to render as a green
+  // pass having asserted nothing at all, in exactly the "absence of
+  // output reads like a clean result" trap CLAUDE.md documents for `rtk
+  // git log -p`.
+  it("the live .env, when present, has no unquoted shell-metacharacter values and sources cleanly", (ctx) => {
     if (!existsSync(REPO_ROOT_DOTENV)) {
-      return;
+      ctx.skip("no .env present");
     }
     const contents = readFileSync(REPO_ROOT_DOTENV, "utf8");
     expect(() => assertDotenvFileIsShellSafe(REPO_ROOT_DOTENV, contents)).not.toThrow();
