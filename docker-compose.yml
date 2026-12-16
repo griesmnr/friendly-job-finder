@@ -17,6 +17,16 @@ services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    # Deliberately no `init: true` here (ticket 98485fe added it to `dev`
+    # below, for a real zombie-reaping problem there). The official
+    # postgres image's entrypoint ends in `exec "$@"`, so `postgres` itself
+    # is PID 1, and postmaster's SIGCHLD handler loops on
+    # `waitpid(-1, ..., WNOHANG)` as part of normal operation -- because it
+    # waits on -1, not a specific pid, that reaps ANY reparented child, not
+    # only its own backends. That's a different, long-standing mechanism
+    # from tini, but PID 1 here is already a process that calls
+    # `waitpid(-1)`, which is all an init provides, so there is nothing
+    # left for `init: true` to add.
     environment:
       # USER/PASSWORD/DB are read directly by this container (see
       # .env.example) to initialize the database on first boot. HOST/PORT
@@ -111,6 +121,9 @@ services:
   postgres-test:
     image: postgres:16-alpine
     restart: unless-stopped
+    # No `init: true` here either, same reasoning as `postgres` above:
+    # `postgres` is this container's PID 1 too, and its SIGCHLD handler's
+    # `waitpid(-1, ...)` loop already reaps anything reparented onto it.
     environment:
       POSTGRES_USER: jobsearch_test
       POSTGRES_PASSWORD: jobsearch_test
@@ -183,6 +196,48 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
+    # Ticket 98485fe: this container's PID 1 is just the Dockerfile's CMD,
+    # `sleep infinity` (see the comment there). `sleep` is not an init -- it
+    # never calls wait(), so any process reparented to PID 1 (a child whose
+    # own parent exited first) becomes a zombie and stays one forever, since
+    # nothing ever reaps it. The largest known source is ApplyBot's
+    # real-kill crash-retry tests (apps/api/test/applybot-crash-retry.test.ts,
+    # ticket c71be74), which SIGKILL detached worker children that have
+    # launched a real Chromium -- that's the point of the test, proving a
+    # hard crash mid-submit is handled correctly -- so every run reparents
+    # and orphans a handful of Chromium processes onto PID 1. But it is not
+    # the only source: ordinary vitest/tsx/Vite child processes get orphaned
+    # the same way whenever their parent exits first, with no SIGKILL
+    # involved -- measured live on 2026-12-15, of 897 total processes, 880
+    # were zombies, and breaking those down by command gave 646
+    # chrome-headless (the ApplyBot source above) plus 223 esbuild --
+    # ordinary vitest/biome/tsx children orphaned by a parent exiting
+    # first, not by any SIGKILL -- plus a handful of others (node, sh,
+    # biome, timeout). It only ever grows until the container is recreated,
+    # including from this repo's own tooling, so treat any zombie count
+    # here as a lower bound for "right now," not a fixed fact -- recount
+    # with `ps -eo stat | grep -c '^Z'` / `ps -e | wc -l` rather than
+    # trusting this comment to stay current.
+    #
+    # `init: true` tells Docker to run a real init (tini, bundled with the
+    # Docker Engine itself, not installed in the image) as the container's
+    # actual PID 1. tini reaps those orphans and execs the Dockerfile's CMD
+    # (still `sleep infinity`) as its child, so this does NOT change what
+    # command runs or how the container is entered -- just who PID 1 is.
+    # Not a fix for the orphaning itself: both the crash-retry tests' SIGKILL
+    # and the ordinary parent-exits-first case are expected to keep
+    # orphaning children, so the fix belongs here, at the reaper, not at
+    # either source.
+    #
+    # Effective only once this container is recreated (`docker compose
+    # --profile dev up -d --force-recreate dev`) -- adding this line to the
+    # compose file does not retroactively change who PID 1 is in a
+    # container that is already running. As of this commit the currently-
+    # running container still has `sleep infinity` as PID 1 (confirmed via
+    # `/proc/1/cmdline`), tini is not yet in effect, and the zombies counted
+    # above are not retroactively reaped by this change -- they clear only
+    # on the next recreate.
+    init: true
     ports:
       # Loopback only -- same reasoning as postgres/postgres-test above. Neither
       # apps/api's Fastify server nor apps/web's Vite dev server is exposed
