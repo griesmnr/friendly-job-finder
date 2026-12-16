@@ -65,13 +65,19 @@ const BAR_GRID_COLUMNS = "grid-cols-[8.6ch_1fr_3.25rem]";
  * also, as a direct consequence, GUARANTEES `winnerId` (first tied-for-
  * best entry in original order) is always `orderedScores[0]` whenever
  * there's a tie for the top score -- the gold bar and the top bar can no
- * longer disagree. This is NOT merely relying on `Array.prototype.sort`'s
- * own guaranteed stability (true since ES2019, and already relied on by
- * `compareByBestMatchScore` in DashboardPage.tsx) and returning 0 on a
- * tie: the index is captured and compared EXPLICITLY, so the ordering
- * guarantee holds regardless of whether the array this runs over was
- * already in server order to begin with (it always is today, but this
- * function's own correctness doesn't depend on that).
+ * longer disagree.
+ *
+ * The explicit index key is equivalent in BEHAVIOUR to returning 0 and
+ * leaning on `Array.prototype.sort`'s guaranteed stability (ES2019+, and
+ * already relied on by `compareByBestMatchScore` in DashboardPage.tsx):
+ * the indices are captured from the very array being sorted, so both
+ * preserve INPUT order within an equal-score group, and neither recovers
+ * server order if the input was not already in it. An earlier draft of
+ * this comment claimed the explicit key was stronger; it is not, and a
+ * reviewer disproved it by replacing the tie-break with `return 0` and
+ * watching all 152 tests still pass. It is kept because it states the
+ * intent at the call site and survives anyone swapping in a sort that is
+ * not stable -- not because it buys a guarantee stability does not.
  *
  * SORTED CLIENT-SIDE, deliberately: this runs over one application's
  * already-fetched `resumeScores` array (length = however many resumes the
