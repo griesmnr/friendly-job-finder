@@ -451,10 +451,20 @@ export default function SplashPage() {
   // Save button rather than a silent grey-out, so nameSaveButtonReason
   // below is rendered whenever this is why the button is disabled (not
   // for the separate "a save is already in flight" case, which the
-  // "Saving..." label already explains).
+  // "Saving..." label already explains -- NOR for a just-failed save:
+  // handleNameBlur's catch/else branch reverts resumeName to
+  // savedResumeName on failure, making hasUnsavedNameChange false for a
+  // reason that has nothing to do with "nothing to save". Without this
+  // exclusion (review finding, Fix A) the button would sit there
+  // claiming "No changes to save." directly beneath a status line
+  // saying the save just failed -- a contradiction, and exactly the
+  // moment the retry affordance this ticket exists to add would most
+  // be wanted. The button stays disabled either way (there genuinely
+  // is nothing different from savedResumeName to send until the user
+  // retypes), but it no longer states the WRONG reason why.
   const isNameSaveButtonDisabled = nameSaveState === "saving" || !hasUnsavedNameChange;
   const nameSaveButtonReason =
-    !hasUnsavedNameChange && nameSaveState !== "saving"
+    !hasUnsavedNameChange && nameSaveState !== "saving" && nameSaveState !== "error"
       ? trimmedResumeName === ""
         ? "Name can't be empty."
         : "No changes to save."

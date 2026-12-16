@@ -952,7 +952,7 @@ describe("SplashPage", () => {
       );
     });
 
-    it("shows 'Saving...' on the button itself while a save is in flight, matching nameSaveState, and disables it against a second click", async () => {
+    it("shows 'Saving...' on the button itself while a save is in flight, matching nameSaveState", async () => {
       let resolveFetch: (value: Response) => void = () => {};
       vi.stubGlobal(
         "fetch",
@@ -981,6 +981,15 @@ describe("SplashPage", () => {
       // track nameSaveState exactly like the status line does, not a
       // second piece of state that could drift from it.
       expect(saveButton.textContent).toMatch(/saving/i);
+      // Disabled WHILE this exact in-flight request is outstanding --
+      // not a guarantee against every overlapping click. handleNameChange
+      // resets nameSaveState to "idle" on every keystroke (so a visitor
+      // can correct a rejected name without being stuck), which means
+      // typing again during this same in-flight save re-enables the
+      // button before the request settles, same as blur already allows
+      // on main. Not a regression this ticket introduces or needs to
+      // close -- just not claiming more than the disabled attribute
+      // actually guarantees here.
       expect(saveButton).toBeDisabled();
       // Not the "nothing to save" reason -- a save already being in
       // flight explains itself via the label, so no redundant reason
@@ -1042,6 +1051,99 @@ describe("SplashPage", () => {
         );
       expect(nameCalls).toHaveLength(1);
       expect(nameInput.value).toBe("Blurred Save");
+    });
+
+    it("does not claim 'No changes to save' next to a failed-save status -- the button stays disabled but gives no reason that contradicts it (review Fix A)", async () => {
+      // Non-ok response -- handleNameBlur's `else` branch: reverts
+      // resumeName to savedResumeName and sets nameSaveState to "error".
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/onboarding/resume/name")) {
+            return Promise.resolve(jsonResponse({ error: "rejected" }, 400));
+          }
+          return Promise.resolve(new Response(null, { status: 200 }));
+        }),
+      );
+
+      await renderSplash();
+      const nameInput = await uploadAndGetNameInput();
+      const saveButton = screen.getByTestId("resume-name-save-button") as HTMLButtonElement;
+
+      fireEvent.change(nameInput, { target: { value: "Will fail" } });
+      fireEvent.blur(nameInput);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-name-save-status").textContent).toMatch(/couldn't save/i);
+      });
+
+      // The field reverted to "Resume 1" (handleNameBlur's own, unchanged
+      // behaviour), so hasUnsavedNameChange is false and the button is
+      // still disabled -- there is genuinely nothing different from
+      // savedResumeName to send until the user retypes. But it must NOT
+      // render the "nothing to save" reason underneath a status line that
+      // just said the save failed -- that pairing is the exact
+      // contradiction the review flagged (status: "Couldn't save...",
+      // reason: "No changes to save.", directly beneath it).
+      expect(nameInput.value).toBe("Resume 1");
+      expect(saveButton).toBeDisabled();
+      expect(screen.queryByTestId("resume-name-save-button-reason")).not.toBeInTheDocument();
+    });
+
+    it("a real click -- mousedown, then blur if the browser's default focus move was not prevented, then click, all in the SAME browser task -- saves exactly once, not twice", async () => {
+      // fireEvent.click alone (used by the tests above) does not model a
+      // real browser click, and neither does calling fireEvent.blur and
+      // fireEvent.click as two separate top-level statements: each
+      // individual fireEvent call is its own act(), which flushes
+      // React's pending state update (nameSaveState -> "saving", which
+      // disables the button) to the DOM before the next statement runs --
+      // so a SEPARATELY-dispatched click would hit an already-disabled
+      // button and never reach handleNameBlur at all, masking the real
+      // defect behind a different safety net (the "saving" disabled
+      // state) instead of actually exercising the mousedown guard.
+      //
+      // A real browser dispatches mousedown -> (default: move focus,
+      // firing blur) -> mouseup -> click all within ONE task, before
+      // React's own batched re-render (and the DOM's disabled attribute)
+      // ever commits -- so the click DOES still reach a conceptually
+      // "stale" (not-yet-disabled) button. Wrapping all three dispatches
+      // in a single outer `act()` reproduces exactly that: React defers
+      // its flush until this whole act() call returns, just like a real
+      // browser defers its re-render past the end of the click gesture.
+      //
+      // Proven by mutation: deleting the button's onMouseDown prop in
+      // SplashPage.tsx makes mouseDown.defaultPrevented false here, so
+      // the manual blur below fires in addition to the click -- sending
+      // the PATCH twice (length 2) where this asserts 1.
+      stubUploadAndNameSave({ name: "Click Saved" });
+      await renderSplash();
+      const nameInput = await uploadAndGetNameInput();
+      const saveButton = screen.getByTestId("resume-name-save-button") as HTMLButtonElement;
+
+      fireEvent.change(nameInput, { target: { value: "Click Saved" } });
+
+      act(() => {
+        const mouseDown = createEvent.mouseDown(saveButton, { bubbles: true, cancelable: true });
+        fireEvent(saveButton, mouseDown);
+        if (!mouseDown.defaultPrevented) {
+          fireEvent.blur(nameInput);
+        }
+        fireEvent.click(saveButton);
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-name-save-status").textContent).toMatch(/saved/i);
+      });
+
+      const nameCalls = vi
+        .mocked(fetch)
+        .mock.calls.filter(([input]) =>
+          (typeof input === "string" ? input : (input as URL).toString()).includes(
+            "/onboarding/resume/name",
+          ),
+        );
+      expect(nameCalls).toHaveLength(1);
     });
   });
 
