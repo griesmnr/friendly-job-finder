@@ -2,19 +2,30 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { clearPrefsDraft, loadPrefsDraft, savePrefsDraft } from "@/lib/prefsDraft";
 
-/** A complete, valid draft -- every test below starts from a copy of this. */
+/**
+ * A complete, valid draft -- every test below starts from a copy of this.
+ * Every field here is deliberately set to a value DIFFERENT from that
+ * field's default (see prefsDraft.ts's DRAFT_FIELD_DEFAULTS), so that the
+ * plain round-trip test below ("round-trips a valid draft exactly") is
+ * itself sufficient to catch a deleted per-field guard: if a field's guard
+ * clause is removed, that field is silently skipped and ends up back at
+ * its default, which would show up as a round-trip mismatch precisely
+ * because this fixture never uses the default value for any field.
+ */
 function makeDraft() {
   return {
     titleInclude: ["Staff Engineer"],
     nearLocations: ["Seattle, WA"],
     remoteOk: true,
-    expandNearbyCities: false,
+    expandNearbyCities: true,
     dataSources: ["greenhouse" as const],
     minAnnualSalaryUsd: 120_000,
     minAnnualSalaryDraft: "120,000",
     titlesTouched: true,
   };
 }
+
+const KEY_USER_1 = "friendly-job-finder:prefs-draft:user-1";
 
 describe("prefsDraft", () => {
   afterEach(() => {
@@ -32,78 +43,140 @@ describe("prefsDraft", () => {
   });
 
   it("treats corrupt (non-JSON) localStorage content as no draft, not a thrown error", () => {
-    window.localStorage.setItem("friendly-job-finder:prefs-draft:user-1", "{not valid json at all");
+    window.localStorage.setItem(KEY_USER_1, "{not valid json at all");
     expect(() => loadPrefsDraft("user-1")).not.toThrow();
     expect(loadPrefsDraft("user-1")).toBeNull();
   });
 
-  it("treats a non-object JSON value (a string, a number, an array, null) as no draft", () => {
+  it("treats a non-object JSON value (a string, a number, a bare array, null) as no draft", () => {
     for (const value of ['"just a string"', "42", "[]", "null", "true"]) {
-      window.localStorage.setItem("friendly-job-finder:prefs-draft:user-1", value);
+      window.localStorage.setItem(KEY_USER_1, value);
       expect(loadPrefsDraft("user-1")).toBeNull();
     }
   });
 
-  it("rejects a draft missing a required field (dataSources), rather than silently restoring a partial one", () => {
-    const { dataSources, ...withoutDataSources } = makeDraft();
-    window.localStorage.setItem(
-      "friendly-job-finder:prefs-draft:user-1",
-      JSON.stringify(withoutDataSources),
-    );
-    expect(loadPrefsDraft("user-1")).toBeNull();
+  describe("forward tolerance: a MISSING field restores with its default rather than discarding the draft (ticket db2bfa0)", () => {
+    it("restores a draft literally serialised in the pre-titlesTouched shape (ticket bcbb1ee's predecessor shape), defaulting titlesTouched to false", () => {
+      // Written as a literal JSON string of the OLD shape -- not derived
+      // from the current PreferencesDraft type/makeDraft() -- so this
+      // test actually exercises what a draft written by a previous
+      // version of this module looks like, rather than tautologically
+      // tracking whatever the type happens to be today.
+      const oldShapeDraftJson =
+        '{"titleInclude":["Staff Engineer"],"nearLocations":["Seattle, WA"],' +
+        '"remoteOk":true,"expandNearbyCities":true,"dataSources":["greenhouse"],' +
+        '"minAnnualSalaryUsd":120000,"minAnnualSalaryDraft":"120,000"}';
+      window.localStorage.setItem(KEY_USER_1, oldShapeDraftJson);
+
+      const restored = loadPrefsDraft("user-1");
+
+      expect(restored).not.toBeNull();
+      expect(restored?.titleInclude).toEqual(["Staff Engineer"]);
+      expect(restored?.nearLocations).toEqual(["Seattle, WA"]);
+      expect(restored?.remoteOk).toBe(true);
+      expect(restored?.expandNearbyCities).toBe(true);
+      expect(restored?.dataSources).toEqual(["greenhouse"]);
+      expect(restored?.minAnnualSalaryUsd).toBe(120_000);
+      expect(restored?.minAnnualSalaryDraft).toBe("120,000");
+      // The field the old shape never had: defaulted, not left undefined
+      // and not used to reject the draft.
+      expect(restored?.titlesTouched).toBe(false);
+    });
+
+    it("restores a draft missing EVERY field (an empty object) as the full set of defaults", () => {
+      window.localStorage.setItem(KEY_USER_1, "{}");
+
+      expect(loadPrefsDraft("user-1")).toEqual({
+        titleInclude: [],
+        nearLocations: [],
+        remoteOk: false,
+        expandNearbyCities: false,
+        dataSources: [],
+        minAnnualSalaryUsd: null,
+        minAnnualSalaryDraft: "",
+        titlesTouched: false,
+      });
+    });
+
+    it("restores a draft missing only dataSources, defaulting it to an empty array, rather than discarding the whole draft", () => {
+      const { dataSources: _dataSources, ...withoutDataSources } = makeDraft();
+      window.localStorage.setItem(KEY_USER_1, JSON.stringify(withoutDataSources));
+
+      const restored = loadPrefsDraft("user-1");
+
+      expect(restored).not.toBeNull();
+      expect(restored?.dataSources).toEqual([]);
+      expect(restored?.titleInclude).toEqual(["Staff Engineer"]);
+    });
   });
 
-  it("rejects a draft missing titlesTouched (bcbb1ee review fix) -- an old-shape draft from before this field existed must not be partially restored", () => {
-    const { titlesTouched, ...withoutTitlesTouched } = makeDraft();
-    window.localStorage.setItem(
-      "friendly-job-finder:prefs-draft:user-1",
-      JSON.stringify(withoutTitlesTouched),
-    );
-    expect(loadPrefsDraft("user-1")).toBeNull();
-  });
+  describe("still rejects the whole draft when a PRESENT field is the wrong type -- forward tolerance is about missing fields, not junk", () => {
+    it("titleInclude present but not an array", () => {
+      window.localStorage.setItem(
+        KEY_USER_1,
+        JSON.stringify({ ...makeDraft(), titleInclude: "Staff Engineer" }),
+      );
+      expect(loadPrefsDraft("user-1")).toBeNull();
+    });
 
-  it("rejects a draft whose titlesTouched is the wrong type", () => {
-    window.localStorage.setItem(
-      "friendly-job-finder:prefs-draft:user-1",
-      JSON.stringify({ ...makeDraft(), titlesTouched: "true" }),
-    );
-    expect(loadPrefsDraft("user-1")).toBeNull();
-  });
+    it("nearLocations present but not an array", () => {
+      window.localStorage.setItem(
+        KEY_USER_1,
+        JSON.stringify({ ...makeDraft(), nearLocations: "Seattle, WA" }),
+      );
+      expect(loadPrefsDraft("user-1")).toBeNull();
+    });
 
-  it("rejects a draft whose array fields are not arrays, and whose boolean fields are not booleans", () => {
-    expect(
-      (() => {
-        window.localStorage.setItem(
-          "friendly-job-finder:prefs-draft:user-1",
-          JSON.stringify({ ...makeDraft(), titleInclude: "Staff Engineer" }),
-        );
-        return loadPrefsDraft("user-1");
-      })(),
-    ).toBeNull();
+    it("remoteOk present but not a boolean", () => {
+      window.localStorage.setItem(KEY_USER_1, JSON.stringify({ ...makeDraft(), remoteOk: "yes" }));
+      expect(loadPrefsDraft("user-1")).toBeNull();
+    });
 
-    expect(
-      (() => {
-        window.localStorage.setItem(
-          "friendly-job-finder:prefs-draft:user-1",
-          JSON.stringify({ ...makeDraft(), remoteOk: "yes" }),
-        );
-        return loadPrefsDraft("user-1");
-      })(),
-    ).toBeNull();
-  });
+    it("expandNearbyCities present but not a boolean", () => {
+      window.localStorage.setItem(
+        KEY_USER_1,
+        JSON.stringify({ ...makeDraft(), expandNearbyCities: "yes" }),
+      );
+      expect(loadPrefsDraft("user-1")).toBeNull();
+    });
 
-  it("accepts minAnnualSalaryUsd as either null or a number, rejects anything else", () => {
-    window.localStorage.setItem(
-      "friendly-job-finder:prefs-draft:user-1",
-      JSON.stringify({ ...makeDraft(), minAnnualSalaryUsd: null }),
-    );
-    expect(loadPrefsDraft("user-1")).not.toBeNull();
+    it("dataSources present but not an array", () => {
+      window.localStorage.setItem(
+        KEY_USER_1,
+        JSON.stringify({ ...makeDraft(), dataSources: "greenhouse" }),
+      );
+      expect(loadPrefsDraft("user-1")).toBeNull();
+    });
 
-    window.localStorage.setItem(
-      "friendly-job-finder:prefs-draft:user-1",
-      JSON.stringify({ ...makeDraft(), minAnnualSalaryUsd: "120000" }),
-    );
-    expect(loadPrefsDraft("user-1")).toBeNull();
+    it("minAnnualSalaryDraft present but not a string", () => {
+      window.localStorage.setItem(
+        KEY_USER_1,
+        JSON.stringify({ ...makeDraft(), minAnnualSalaryDraft: 120_000 }),
+      );
+      expect(loadPrefsDraft("user-1")).toBeNull();
+    });
+
+    it("titlesTouched present but not a boolean", () => {
+      window.localStorage.setItem(
+        KEY_USER_1,
+        JSON.stringify({ ...makeDraft(), titlesTouched: "true" }),
+      );
+      expect(loadPrefsDraft("user-1")).toBeNull();
+    });
+
+    it("minAnnualSalaryUsd accepts either null or a number, rejects anything else", () => {
+      window.localStorage.setItem(
+        KEY_USER_1,
+        JSON.stringify({ ...makeDraft(), minAnnualSalaryUsd: null }),
+      );
+      expect(loadPrefsDraft("user-1")).not.toBeNull();
+
+      window.localStorage.setItem(
+        KEY_USER_1,
+        JSON.stringify({ ...makeDraft(), minAnnualSalaryUsd: "120000" }),
+      );
+      expect(loadPrefsDraft("user-1")).toBeNull();
+    });
   });
 
   it("never writes or reads an unscoped key for an empty-string user id -- draftKey's own guard, not just a caller's", () => {
