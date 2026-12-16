@@ -30,6 +30,66 @@ import { cn } from "@/lib/utils";
 const BAR_GRID_COLUMNS = "grid-cols-[8.6ch_1fr_3.25rem]";
 
 /**
+ * Orders `resumeScores` for DISPLAY -- the actual ask behind ticket
+ * b1c1c02 ("when a better resume comes in, we put that one on the top").
+ * Highest `matchScore` first; a resume that hasn't scored yet (`matchScore
+ * === null`) always sinks to the bottom, below every real score INCLUDING
+ * 0 -- `matchScore` is 0-100 or null (see ApplicationResumeScoreResponse's
+ * own doc comment in packages/shared), so treating null as 0 here would
+ * rank a not-yet-scored resume as the worst fit, which is exactly the
+ * false claim this ticket's acceptance criteria rule out. `ResumeScoreBarRow`
+ * already keeps "Scoring..." visually distinct from a real score; this
+ * ordering has to agree with that distinction, not undercut it.
+ *
+ * Ties (equal matchScore, including two still-pending entries, which this
+ * treats as tied at "no score") break on `resumeId` -- a plain ascending
+ * string compare. This is a real secondary key, not a reliance on
+ * `Array.prototype.sort`'s own guaranteed stability (true since ES2019,
+ * and already relied on by `compareByBestMatchScore` in DashboardPage.tsx):
+ * stability alone only promises that two elements already adjacent in the
+ * INPUT keep their relative order for one call. `resumeId` makes the
+ * output deterministic regardless of what order the caller passes in, so
+ * "equal scores produce a stable order across re-renders" holds even if a
+ * future caller's own ordering ever changes.
+ *
+ * SORTED CLIENT-SIDE, deliberately: this runs over one application's
+ * already-fetched `resumeScores` array (length = however many resumes the
+ * user has checked, at most 3 per epic decision 1), the exact same
+ * "re-sort what's already on the page, don't refetch" pattern
+ * `compareByBestMatchScore` (DashboardPage.tsx) already uses for the
+ * application-level "Best match" toggle. It does NOT touch
+ * `listApplications()`'s request at all, which is the one thing ticket
+ * b1c1c02's handover warning (from 8535a56's reviewer) says this ticket
+ * must not do -- that request's `?limit=1000`, unsorted window is load-
+ * bearing for `pollOutstandingScores`' episode bound, and asking the
+ * SERVER to order by score would reopen the exact defect three review
+ * rounds just closed. Nothing here changes what `listApplications()` asks
+ * for or how many rows it returns; it only re-orders an array already in
+ * memory.
+ *
+ * Returns a NEW array -- never mutates `resumeScores` in place -- because
+ * `ResumeScoreBars`' own `winnerId` computation below depends on finding
+ * the FIRST tied-for-best entry in the ORIGINAL, server-given (newest-
+ * upload-first) order, mirroring apps/api's own `bestScore()` tie-break.
+ * Sorting the same array this function returns would be safe on its own,
+ * but computing `winnerId` would then have to happen before this runs
+ * (order matters), so it's cleaner for this to hand back a fresh array and
+ * leave the input untouched.
+ */
+function sortResumeScoresForDisplay(
+  resumeScores: readonly ApplicationResumeScoreResponse[],
+): ApplicationResumeScoreResponse[] {
+  return [...resumeScores].sort((a, b) => {
+    if (a.matchScore !== b.matchScore) {
+      if (a.matchScore === null) return 1;
+      if (b.matchScore === null) return -1;
+      return b.matchScore - a.matchScore;
+    }
+    return a.resumeId < b.resumeId ? -1 : a.resumeId > b.resumeId ? 1 : 0;
+  });
+}
+
+/**
  * Ticket 5326e01 (epic 2876bb5, child F) -- the "Bars" dashboard card,
  * Jay's pick over the PM's own recommendation (Compact) from three mocked
  * layouts. THE LAYOUT IS NOT OPEN FOR DEBATE; see the ticket for the full
@@ -96,6 +156,15 @@ export function ResumeScoreBars({
       ? null
       : (resumeScores.find((score) => score.matchScore === bestMatchScore)?.resumeId ?? null);
 
+  // Display order only (ticket b1c1c02) -- best score first, pending
+  // resumes last, stable on ties. Computed fresh every render straight off
+  // the current `resumeScores` prop, with no memoization gate on top: that
+  // is precisely what makes a score landing through `pollOutstandingScores`'
+  // refetch (8535a56) re-sort with no reload, rather than only sorting once
+  // at first paint. `winnerId` above is untouched by this -- it was already
+  // computed against the ORIGINAL, server-given order.
+  const orderedScores = sortResumeScoresForDisplay(resumeScores);
+
   return (
     <div data-testid="resume-score-bars" className="mt-1.5 flex min-w-0 flex-col gap-1">
       {/*
@@ -140,7 +209,7 @@ export function ResumeScoreBars({
         actually comparable across resumes.
       */}
       <div className={cn("grid items-center gap-x-2 gap-y-1", BAR_GRID_COLUMNS)}>
-        {resumeScores.map((score) => (
+        {orderedScores.map((score) => (
           <ResumeScoreBarRow
             key={score.resumeId}
             score={score}
@@ -197,7 +266,14 @@ export function ResumeScoreBars({
       </button>
       {rationaleOpen ? (
         <div data-testid="resume-score-rationale" className="flex flex-col gap-1 pt-0.5">
-          {resumeScores.map((score) => (
+          {/*
+            Same display order as the bars grid above (`orderedScores`,
+            not the raw `resumeScores` prop) -- the rationale disclosure
+            is meant to read in the same best-first order a user just saw
+            in the bars, not a second, independent ordering of the same
+            resumes.
+          */}
+          {orderedScores.map((score) => (
             <p
               key={score.resumeId}
               data-testid="resume-score-rationale-row"
