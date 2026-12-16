@@ -4003,7 +4003,45 @@ describe("PreferencesPage", () => {
         }),
       );
 
-      stubApi({ sessionUserId: "user-1" });
+      // A THIRD site over this same malformed list -- re-review finding
+      // F2(b): the merge branch's own state updater
+      // (`...current.filter((entry) => !toAdd.includes(entry.title))`)
+      // reads `entry.title` just as unguarded as chipNote and the prune
+      // did, and throws the instant a later resume's titles actually
+      // land and that branch runs -- moving the crash from page-load to
+      // the-moment-titles-arrive rather than removing it. One mock
+      // tracking call count: the mount-time poll answers the baseline
+      // ["Ops Analyst"] (matching the restored draft, so the pre-fill
+      // branch stays a no-op -- titleInclude is already non-empty and
+      // titlesTouched is true), and the poll armed by the add below
+      // answers a genuinely new title, "Business Analyst", so the merge
+      // branch's `toAdd` is non-empty and that line actually runs over
+      // the junk entries.
+      let suggestionCalls = 0;
+      const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (url === SESSION_URL) {
+          return Promise.resolve(
+            jsonResponse({ user: { id: "user-1", email: "test@example.com" } }),
+          );
+        }
+        if (url === RESUMES_URL && method === "GET") {
+          return Promise.resolve(jsonResponse({ resumes: [] }));
+        }
+        if (url === RESUMES_URL && method === "POST") {
+          return Promise.resolve(jsonResponse(makeResume({ id: "added-1", name: "Resume 1" })));
+        }
+        if (url === SUGGESTIONS_URL) {
+          suggestionCalls += 1;
+          const titles =
+            suggestionCalls === 1 ? ["Ops Analyst"] : ["Ops Analyst", "Business Analyst"];
+          return Promise.resolve(jsonResponse({ suggestedTitles: titles, pending: false }));
+        }
+        return Promise.resolve(
+          jsonResponse({ ...EMPTY_PREFERENCES, titleInclude: ["Ops Analyst"] }),
+        );
+      });
+      vi.stubGlobal("fetch", fetchMock);
       render(<PreferencesPage />);
 
       // The page renders -- the crash this pins would instead leave
@@ -4019,7 +4057,26 @@ describe("PreferencesPage", () => {
         "· just added from a resume you just added",
       );
 
-      // Removing the chip exercises handleTitleChange's prune over the
+      // Add a resume and let its (genuinely new) title land -- this runs
+      // the merge branch's own setNewlyAddedTitles updater over the same
+      // malformed `current` list.
+      const file = new File(["%PDF-1.4"], "resume.pdf", { type: "application/pdf" });
+      await waitFor(() => {
+        expect(screen.getByTestId("add-resume-submit")).toBeInTheDocument();
+      });
+      fireEvent.change(screen.getByTestId("add-resume-file-input"), {
+        target: { files: [file] },
+      });
+      fireEvent.click(screen.getByTestId("add-resume-submit"));
+
+      // Still rendering, and the genuinely new title merged in -- not a
+      // blank page from an uncaught TypeError in the merge branch.
+      await waitFor(() => {
+        expect(screen.getByText("Business Analyst")).toBeInTheDocument();
+      });
+      expect(screen.getByText("Ops Analyst")).toBeInTheDocument();
+
+      // Removing a chip exercises handleTitleChange's prune over the
       // same malformed list without throwing either.
       fireEvent.click(screen.getByRole("button", { name: "Remove Ops Analyst" }));
       expect(screen.queryByText("Ops Analyst")).not.toBeInTheDocument();

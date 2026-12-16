@@ -1066,7 +1066,7 @@ export default function PreferencesPage() {
     // just loaded.
     setTitleInclude([...titleInclude, ...toAdd]);
     setNewlyAddedTitles((current) => [
-      ...current.filter((entry) => !toAdd.includes(entry.title)),
+      ...current.filter((entry) => entry?.title != null && !toAdd.includes(entry.title)),
       ...toAdd.map((title) => ({ title, fromResumeName })),
     ]);
   }, [loadState, suggestedTitles, titleInclude, resumeAnalysisNonce]);
