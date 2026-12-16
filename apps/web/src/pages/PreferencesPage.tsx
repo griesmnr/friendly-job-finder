@@ -1928,6 +1928,56 @@ export default function PreferencesPage() {
                   suggestionsLoading ? "save-preferences-pending-reason" : undefined
                 }
               >
+                {/*
+                  Spinner (ticket 1251388): Nicole liked the text-only gate
+                  from 4c74773 but asked for motion too -- her own gate held
+                  ~13s (an 11.9s analysis plus a 1.2s poll), long enough that
+                  static text alone didn't read as clearly as a wait. This
+                  is presentation only; the gate's logic, timing and
+                  backstop are untouched.
+
+                  This OUTER span is rendered unconditionally -- its h-4 w-4
+                  plus mr-2 is reserved space, present whether or not
+                  `suggestionsLoading` is true. That is what keeps the
+                  button's width constant across the gate flipping: only
+                  the INNER circle (the actual visible/animated spinner)
+                  mounts and unmounts, inside a slot that never changes
+                  size. Reserving the slot unconditionally, rather than
+                  only widening the button while gated, is what the ticket
+                  means by "must not change size when the spinner appears
+                  or disappears" -- there is no transition to get wrong
+                  because there is nothing to resize.
+
+                  The inner circle is gated on `suggestionsLoading` itself
+                  -- the SAME flag that disables the button two props up --
+                  not a separate piece of state. That flag's own comment
+                  above documents why it can never stay true once the gate
+                  has actually released (titles arriving, the analysis
+                  failing, the retry schedule exhausting, or the
+                  wall-clock backstop firing all funnel through the same
+                  `suggestedTitles !== null` exit): a spinner driven by
+                  anything else could keep turning on a re-enabled button,
+                  which is exactly the failure mode called out in the
+                  ticket.
+                */}
+                <span
+                  aria-hidden="true"
+                  className="mr-2 inline-flex h-4 w-4 shrink-0 items-center justify-center"
+                >
+                  {suggestionsLoading && (
+                    <span
+                      data-testid="save-preferences-spinner"
+                      // motion-reduce:animate-none is Tailwind's built-in
+                      // `@media (prefers-reduced-motion: reduce)` variant
+                      // (no config needed, enabled by default) -- it wins
+                      // over animate-spin for anyone who has asked their
+                      // OS/browser for less motion, while the label change
+                      // above (which already carries the meaning, per the
+                      // ticket) still applies either way.
+                      className="h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent motion-reduce:animate-none"
+                    />
+                  )}
+                </span>
                 {saveState === "saving" ? "Saving..." : "Save search preferences"}
               </Button>
               <output data-testid="save-preferences-status" aria-live="polite" className="text-sm">
