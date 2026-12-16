@@ -1,6 +1,8 @@
 import type { ResumeSummaryResponse, SearchPreferencesResponse } from "@friendly-job-finder/shared";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { loadPrefsDraft, savePrefsDraft } from "@/lib/prefsDraft";
 import PreferencesPage, {
   FIRST_SEARCH_PREFS_SAVE_FLAG,
   SUGGESTION_RETRY_DELAYS_MS,
@@ -49,19 +51,37 @@ const CLEARED_AND_SAVED_PREFERENCES: SearchPreferencesResponse = {
 };
 
 const SUGGESTIONS_URL = "/api/preferences/suggested-titles";
+const SESSION_URL = "/api/auth/session";
 
 /**
- * Stubs fetch for the page's two on-mount requests, routed by URL:
- * GET /preferences answers `preferences`, and GET
+ * Stubs fetch for the page's on-mount requests, routed by URL:
+ * GET /preferences answers `preferences`, GET
  * /preferences/suggested-titles answers `suggestions` -- a title list
  * (wrapped as the real response shape), a ready-made Response, or a
- * Promise for one (to hold the suggestion fetch open). A fresh Response
- * is built per call, since a body can only be read once.
+ * Promise for one (to hold the suggestion fetch open) -- and, when
+ * `sessionUserId` is given, GET /auth/session answers with that id
+ * (ticket bcbb1ee: PreferencesPage fetches this, in parallel with GET
+ * /preferences, purely to key its draft persistence).
+ *
+ * `sessionUserId` is deliberately OPT-IN, not defaulted to some fixed
+ * test user: the vast majority of tests in this file have nothing to do
+ * with the draft feature, and leaving it unset makes GET /auth/session
+ * fall through to the same catch-all every other unhandled URL already
+ * does (a fresh `preferences` body, which has no `user` field) --
+ * byte-for-byte the SAME request/response behaviour this helper had
+ * before the draft feature existed. That matters here specifically
+ * because jsdom's `window.localStorage` is shared across every test in
+ * this FILE, not reset per `it` (same reason the afterEach below clears
+ * it) -- a test that doesn't opt in to a real user id never writes a
+ * draft to it at all, so it can't leak one into a later test either.
+ *
+ * A fresh Response is built per call, since a body can only be read once.
  */
 function stubApi(
   options: {
     preferences?: SearchPreferencesResponse;
     suggestions?: string[] | Response | Promise<Response>;
+    sessionUserId?: string;
   } = {},
 ) {
   const preferences = options.preferences ?? EMPTY_PREFERENCES;
@@ -72,6 +92,11 @@ function stubApi(
         return Promise.resolve(jsonResponse({ suggestedTitles: suggestions }));
       }
       return Promise.resolve(suggestions);
+    }
+    if (url === SESSION_URL && options.sessionUserId !== undefined) {
+      return Promise.resolve(
+        jsonResponse({ user: { id: options.sessionUserId, email: "test@example.com" } }),
+      );
     }
     return Promise.resolve(jsonResponse(preferences));
   });
@@ -224,6 +249,16 @@ describe("PreferencesPage", () => {
     // environment resets per FILE, not per `it`) -- clear this one key so
     // a flag set by one test's save flow can't leak into the next.
     window.sessionStorage.removeItem(FIRST_SEARCH_PREFS_SAVE_FLAG);
+    // Same sharing problem for localStorage (ticket bcbb1ee's draft
+    // persistence): a draft a test wrote for some test user id must not
+    // outlive that test. stubApi's own `sessionUserId` being opt-in
+    // already keeps most tests from writing one at all (see its
+    // comment), but clearing everything here is the belt-and-suspenders
+    // half of that -- it's what the "removing the per-user key makes the
+    // privacy test fail" proof below relies on to start from a genuinely
+    // empty store each time, not whatever the previous test happened to
+    // leave behind.
+    window.localStorage.clear();
   });
 
   it("redirects to the splash page instead of rendering the form when signed out", async () => {
@@ -1628,6 +1663,18 @@ describe("PreferencesPage", () => {
             suggestionsFetched();
             return Promise.resolve(jsonResponse({ suggestedTitles: ["Backend Engineer"] }));
           }
+          // ticket bcbb1ee: PreferencesPage now also fetches GET
+          // /auth/session, in parallel with GET /preferences, to key its
+          // draft persistence. Given its own branch (a fresh Response
+          // every call) rather than falling into the `preferencesPromise`
+          // branch below -- that promise resolves to ONE Response object
+          // shared across every call that falls through to it, and a
+          // Response body can only be read once; a second, unrelated
+          // consumer of the same object would throw on its own
+          // `.json()` call.
+          if (url === "/api/auth/session") {
+            return Promise.resolve(jsonResponse({ user: { id: "user-1", email: "a@test.com" } }));
+          }
           return preferencesPromise;
         }),
       );
@@ -2867,6 +2914,503 @@ describe("PreferencesPage", () => {
       });
 
       expect(screen.getByText("Remote").tagName).toBe("DIV");
+    });
+  });
+
+  describe("unsaved draft persistence (ticket bcbb1ee)", () => {
+    /** Fills every draft-covered field with a distinct, assertable value. */
+    function fillEveryField() {
+      const cityInput = screen.getByTestId("city-chip-input");
+      fireEvent.change(cityInput, { target: { value: "Seattle, WA" } });
+      fireEvent.keyDown(cityInput, { key: "Enter" });
+
+      fireEvent.click(screen.getByTestId("expand-nearby-cities-checkbox"));
+      fireEvent.click(screen.getByTestId("remote-ok-checkbox"));
+
+      const salaryInput = screen.getByTestId("min-annual-salary-input");
+      fireEvent.change(salaryInput, { target: { value: "120000" } });
+
+      fireEvent.click(screen.getByTestId("data-source-checkbox-greenhouse"));
+
+      const titleInput = screen.getByTestId("title-chip-input");
+      fireEvent.change(titleInput, { target: { value: "Staff Engineer" } });
+      fireEvent.keyDown(titleInput, { key: "Enter" });
+    }
+
+    it("restores every field individually after a reload with nothing saved", async () => {
+      stubApi({ sessionUserId: "user-1" });
+
+      const firstMount = render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      fillEveryField();
+
+      // A draft actually exists for this user before the reload -- the
+      // premise of this whole test.
+      expect(loadPrefsDraft("user-1")).not.toBeNull();
+
+      firstMount.unmount();
+      window.history.pushState({}, "", "/preferences");
+      // Server still answers EMPTY_PREFERENCES -- nothing was ever saved.
+      stubApi({ sessionUserId: "user-1" });
+      render(<PreferencesPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("prefs-draft-restored-banner")).toBeInTheDocument();
+      });
+
+      // Each field asserted separately, per the ticket's own instruction.
+      expect(screen.getByText("Seattle, WA")).toBeInTheDocument();
+      expect(screen.getByTestId("expand-nearby-cities-checkbox")).toBeChecked();
+      expect(screen.getByTestId("remote-ok-checkbox")).toBeChecked();
+      expect((screen.getByTestId("min-annual-salary-input") as HTMLInputElement).value).toBe(
+        "120000",
+      );
+      expect(screen.getByTestId("data-source-checkbox-greenhouse")).toBeChecked();
+      expect(screen.getByText("Staff Engineer")).toBeInTheDocument();
+    });
+
+    it("a successful save clears the draft, so a stale draft never shadows freshly-saved server state", async () => {
+      stubApi({ sessionUserId: "user-1" });
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      const cityInput = screen.getByTestId("city-chip-input");
+      fireEvent.change(cityInput, { target: { value: "Austin, TX" } });
+      fireEvent.keyDown(cityInput, { key: "Enter" });
+
+      expect(loadPrefsDraft("user-1")).not.toBeNull();
+
+      const saved: SearchPreferencesResponse = {
+        ...EMPTY_PREFERENCES,
+        nearLocations: ["Austin, TX"],
+        configured: true,
+      };
+      const saveFetch = vi.fn((url: string) => {
+        if (url === SESSION_URL) {
+          return Promise.resolve(jsonResponse({ user: { id: "user-1", email: "a@test.com" } }));
+        }
+        return Promise.resolve(jsonResponse(saved));
+      });
+      vi.stubGlobal("fetch", saveFetch);
+      fireEvent.click(screen.getByTestId("save-preferences-button"));
+
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/dashboard");
+      });
+
+      // The draft is gone immediately after the save succeeds -- not just
+      // "happens to look right on the next mount" below.
+      expect(loadPrefsDraft("user-1")).toBeNull();
+
+      // And the next mount shows exactly the freshly-saved server state,
+      // with no "restored your unsaved changes" banner -- there is no
+      // draft left for it to have restored.
+      window.history.pushState({}, "", "/preferences");
+      stubApi({ preferences: saved, sessionUserId: "user-1" });
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByText("Austin, TX")).toBeInTheDocument();
+      });
+      expect(screen.queryByTestId("prefs-draft-restored-banner")).not.toBeInTheDocument();
+    });
+
+    it("keys the draft per signed-in user id -- a different user id never sees the previous user's draft", async () => {
+      stubApi({ sessionUserId: "user-a" });
+      const firstMount = render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      const cityInput = screen.getByTestId("city-chip-input");
+      fireEvent.change(cityInput, { target: { value: "Austin, TX" } });
+      fireEvent.keyDown(cityInput, { key: "Enter" });
+      expect(loadPrefsDraft("user-a")).not.toBeNull();
+
+      firstMount.unmount();
+      window.history.pushState({}, "", "/preferences");
+      // A DIFFERENT signed-in user on what is, to the browser, the exact
+      // same machine/profile -- this is the shared-browser scenario the
+      // ticket calls out as the privacy risk.
+      stubApi({ sessionUserId: "user-b" });
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      expect(screen.queryByTestId("prefs-draft-restored-banner")).not.toBeInTheDocument();
+      expect(screen.queryByText("Austin, TX")).not.toBeInTheDocument();
+      expect(screen.queryAllByTestId("city-chip")).toHaveLength(0);
+    });
+
+    it("clears the draft when a 401 mid-visit signals the session has ended (this app's only sign-out signal today)", async () => {
+      stubApi({ sessionUserId: "user-a" });
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      const cityInput = screen.getByTestId("city-chip-input");
+      fireEvent.change(cityInput, { target: { value: "Austin, TX" } });
+      fireEvent.keyDown(cityInput, { key: "Enter" });
+      expect(loadPrefsDraft("user-a")).not.toBeNull();
+
+      vi.stubGlobal(
+        "fetch",
+        vi
+          .fn()
+          .mockResolvedValue(
+            jsonResponse({ error: "unauthenticated", message: "Sign in to continue." }, 401),
+          ),
+      );
+      fireEvent.click(screen.getByTestId("save-preferences-button"));
+
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/");
+      });
+
+      expect(loadPrefsDraft("user-a")).toBeNull();
+    });
+
+    it("renders and the form still works unsaved when localStorage throws on both read and write", async () => {
+      const getItemSpy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+        throw new Error("storage blocked");
+      });
+      const setItemSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+        throw new Error("storage blocked");
+      });
+
+      stubApi({ sessionUserId: "user-1" });
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      // No banner -- a throwing read is indistinguishable from "no draft".
+      expect(screen.queryByTestId("prefs-draft-restored-banner")).not.toBeInTheDocument();
+
+      // The form still works: typing doesn't throw even though every
+      // persist attempt underneath it does.
+      const cityInput = screen.getByTestId("city-chip-input");
+      fireEvent.change(cityInput, { target: { value: "Chicago, IL" } });
+      fireEvent.keyDown(cityInput, { key: "Enter" });
+      expect(screen.getByText("Chicago, IL")).toBeInTheDocument();
+
+      fireEvent.click(screen.getByTestId("remote-ok-checkbox"));
+      expect(screen.getByTestId("remote-ok-checkbox")).toBeChecked();
+
+      getItemSpy.mockRestore();
+      setItemSpy.mockRestore();
+    });
+
+    it("behaves identically to a page with no draft feature at all when no draft is present", async () => {
+      stubApi({ sessionUserId: "user-1" });
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      expect(screen.queryByTestId("prefs-draft-restored-banner")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("prefs-draft-discard-button")).not.toBeInTheDocument();
+      expect(screen.getByTestId("expand-nearby-cities-checkbox")).not.toBeChecked();
+      expect(screen.getByTestId("remote-ok-checkbox")).not.toBeChecked();
+      expect(screen.queryAllByTestId("city-chip")).toHaveLength(0);
+    });
+
+    it("shows the restored-draft banner only when a draft was actually restored, and Discard reverts to the server snapshot", async () => {
+      // A draft written directly (simulating a previous, unsaved visit),
+      // for a DIFFERENT field than EMPTY_PREFERENCES' server values, so
+      // Discard reverting to the server snapshot is a visible change.
+      savePrefsDraft("user-1", {
+        titleInclude: [],
+        nearLocations: ["Drafted City"],
+        remoteOk: true,
+        expandNearbyCities: false,
+        dataSources: [],
+        minAnnualSalaryUsd: null,
+        minAnnualSalaryDraft: "",
+        titlesTouched: false,
+      });
+
+      stubApi({ sessionUserId: "user-1" });
+      render(<PreferencesPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("prefs-draft-restored-banner")).toBeInTheDocument();
+      });
+      expect(screen.getByText("Drafted City")).toBeInTheDocument();
+      expect(screen.getByTestId("remote-ok-checkbox")).toBeChecked();
+
+      fireEvent.click(screen.getByTestId("prefs-draft-discard-button"));
+
+      expect(screen.queryByTestId("prefs-draft-restored-banner")).not.toBeInTheDocument();
+      expect(screen.queryByText("Drafted City")).not.toBeInTheDocument();
+      expect(screen.getByTestId("remote-ok-checkbox")).not.toBeChecked();
+      // Discarding must not resurrect the just-cleared draft on the very
+      // next effect pass (see discardDraft's own comment on
+      // persistArmedRef) -- confirmed directly against storage, not just
+      // the banner, since the banner only ever reflects what the LOAD
+      // effect found, not live persistence.
+      expect(loadPrefsDraft("user-1")).toBeNull();
+    });
+
+    it("does not persist a draft, and the resume-suggestions note still renders, when a first-time user's suggestions pre-fill titles and they type nothing (required fix 1)", async () => {
+      // The exact scenario the reviewer reproduced end to end: a
+      // first-time user (EMPTY_PREFERENCES, configured: false) whose
+      // suggestions pre-fill the title chips, who never types anything
+      // at all. Before this fix, the pre-fill effect's own
+      // setTitleInclude tripped the already-armed auto-persist effect
+      // (its first run was consumed by the "ready" commit), writing a
+      // "draft" that was really just the machine pre-fill.
+      stubApi({ suggestions: ["Backend Engineer"], sessionUserId: "user-1" });
+
+      const firstMount = render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByText("Backend Engineer")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("title-suggestions-note")).toBeInTheDocument();
+
+      // The user types nothing at all. No draft should exist for them.
+      expect(loadPrefsDraft("user-1")).toBeNull();
+
+      firstMount.unmount();
+      window.history.pushState({}, "", "/preferences");
+      // Same server answer on the next visit -- still nothing saved.
+      stubApi({ suggestions: ["Backend Engineer"], sessionUserId: "user-1" });
+      render(<PreferencesPage />);
+
+      await waitFor(() => {
+        expect(screen.getByText("Backend Engineer")).toBeInTheDocument();
+      });
+      // No false "Restored your unsaved changes" banner over changes the
+      // user never made...
+      expect(screen.queryByTestId("prefs-draft-restored-banner")).not.toBeInTheDocument();
+      // ...and the chips' provenance is still correctly labelled as coming
+      // from the resume, not mislabelled as a restored draft (which would
+      // have suppressed this note, since titleInclude would be non-empty
+      // for a reason unrelated to a fresh suggestions fetch).
+      expect(screen.getByTestId("title-suggestions-note")).toBeInTheDocument();
+    });
+
+    it("treats a signed-in user with an empty-string id as having no signed-in user at all -- never writing an unscoped draft key (required fix 2)", async () => {
+      stubApi({ sessionUserId: "" });
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      const cityInput = screen.getByTestId("city-chip-input");
+      fireEvent.change(cityInput, { target: { value: "Denver, CO" } });
+      fireEvent.keyDown(cityInput, { key: "Enter" });
+
+      // No unscoped key (the bare DRAFT_KEY_PREFIX, with no user id
+      // appended) was ever written -- confirmed against the real
+      // localStorage keys, not just "no draft for user-1", since an
+      // empty-string id would produce a DIFFERENT key than that one.
+      expect(Object.keys(window.localStorage)).toHaveLength(0);
+    });
+
+    it("a restored draft with a non-empty titleInclude leaves Save enabled while suggestions are still in flight, and arriving suggestions never overwrite the restored titles (pins the bcbb1ee/4c74773 interaction)", async () => {
+      savePrefsDraft("user-1", {
+        titleInclude: ["Staff Engineer"],
+        nearLocations: [],
+        remoteOk: false,
+        expandNearbyCities: false,
+        dataSources: [],
+        minAnnualSalaryUsd: null,
+        minAnnualSalaryDraft: "",
+        titlesTouched: true,
+      });
+
+      let resolveSuggestions: (response: Response) => void = () => {};
+      const suggestionsPromise = new Promise<Response>((r) => {
+        resolveSuggestions = r;
+      });
+      stubApi({ sessionUserId: "user-1", suggestions: suggestionsPromise });
+
+      render(<PreferencesPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("prefs-draft-restored-banner")).toBeInTheDocument();
+      });
+      expect(screen.getByText("Staff Engineer")).toBeInTheDocument();
+      // The suggestions fetch is still unresolved at this point, yet Save
+      // is already enabled: a restored, non-empty titleInclude makes
+      // `suggestionsLoading` false from the very first render, exactly
+      // like a saved or freshly-typed title already does -- the pre-fill
+      // effect's own guard (titleInclude must be empty) means suggestions
+      // could never reach the chips here anyway.
+      expect(screen.getByTestId("save-preferences-button")).toBeEnabled();
+
+      await act(async () => {
+        resolveSuggestions(jsonResponse({ suggestedTitles: ["Backend Engineer"] }));
+        await suggestionsPromise;
+      });
+
+      // Arriving suggestions do not overwrite the restored titles.
+      expect(screen.getByText("Staff Engineer")).toBeInTheDocument();
+      expect(screen.queryByText("Backend Engineer")).not.toBeInTheDocument();
+      expect(screen.getByTestId("save-preferences-button")).toBeEnabled();
+    });
+
+    it("a restored draft with an EMPTY titleInclude and titlesTouched: false (never reached titles) still gates Save while suggestions are in flight, same as ticket 4c74773 requires with no draft at all", async () => {
+      savePrefsDraft("user-1", {
+        titleInclude: [],
+        nearLocations: ["Austin, TX"],
+        remoteOk: false,
+        expandNearbyCities: false,
+        dataSources: [],
+        minAnnualSalaryUsd: null,
+        minAnnualSalaryDraft: "",
+        titlesTouched: false,
+      });
+
+      // Never resolves during this test -- same technique as the
+      // ticket-4c74773 "renders the whole form immediately... gating
+      // only Save" test above.
+      stubApi({ sessionUserId: "user-1", suggestions: new Promise<Response>(() => {}) });
+
+      render(<PreferencesPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("prefs-draft-restored-banner")).toBeInTheDocument();
+      });
+      expect(screen.getByText("Austin, TX")).toBeInTheDocument();
+      expect(screen.getByTestId("save-preferences-button")).toBeDisabled();
+    });
+
+    it("preserves a DELIBERATELY emptied title list across reload, even though resume suggestions would otherwise refill it (bcbb1ee adversarial review's blocking finding)", async () => {
+      // The reviewer's exact end-to-end repro: a first-time user
+      // (EMPTY_PREFERENCES, configured: false) whose suggestions pre-fill
+      // two chips, who removes BOTH of them on purpose, then types
+      // something unrelated (arming auto-persist), then reloads.
+      stubApi({
+        suggestions: ["Backend Engineer", "Data Engineer"],
+        sessionUserId: "user-1",
+      });
+
+      const firstMount = render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByText("Backend Engineer")).toBeInTheDocument();
+      });
+      expect(screen.getByText("Data Engineer")).toBeInTheDocument();
+
+      // Removes every chip -- they don't want either suggestion.
+      fireEvent.click(screen.getByRole("button", { name: "Remove Backend Engineer" }));
+      fireEvent.click(screen.getByRole("button", { name: "Remove Data Engineer" }));
+      expect(screen.queryAllByTestId("title-chip")).toHaveLength(0);
+
+      // Types a city, which arms (and this time, fires) auto-persist.
+      const cityInput = screen.getByTestId("city-chip-input");
+      fireEvent.change(cityInput, { target: { value: "Seattle, WA" } });
+      fireEvent.keyDown(cityInput, { key: "Enter" });
+
+      const draft = loadPrefsDraft("user-1");
+      expect(draft).not.toBeNull();
+      expect(draft?.titleInclude).toEqual([]);
+      // The premise of the whole bug: the draft alone cannot tell "never
+      // reached titles" apart from "emptied them on purpose" unless this
+      // is also true.
+      expect(draft?.titlesTouched).toBe(true);
+
+      firstMount.unmount();
+      window.history.pushState({}, "", "/preferences");
+      // Reload: same never-saved server state and the SAME suggestions
+      // still on offer -- the exact scenario where the bug resurrected
+      // the deleted chips the instant suggestions re-arrived.
+      stubApi({
+        suggestions: ["Backend Engineer", "Data Engineer"],
+        sessionUserId: "user-1",
+      });
+      render(<PreferencesPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("prefs-draft-restored-banner")).toBeInTheDocument();
+      });
+      expect(screen.getByText("Seattle, WA")).toBeInTheDocument();
+
+      // Save must not be stuck gated either -- a restored, deliberately-
+      // touched draft disables the "finding title suggestions" gate from
+      // the very first render, the same way an in-session touch already
+      // does.
+      expect(screen.getByTestId("save-preferences-button")).toBeEnabled();
+      expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
+
+      // Give the suggestions fetch (which still runs -- configured is
+      // still false) every chance to resolve and reach the pre-fill
+      // effect, and keep re-checking until it settles. Before the fix,
+      // THIS is exactly where the deleted chips came back -- this assertion
+      // would fail (and, unlike a one-shot assertion made immediately
+      // after render, could not pass merely by running before the
+      // suggestions fetch resolves).
+      await waitFor(() => {
+        expect(screen.queryAllByTestId("title-chip")).toHaveLength(0);
+      });
+      expect(screen.queryByText("Backend Engineer")).not.toBeInTheDocument();
+      expect(screen.queryByText("Data Engineer")).not.toBeInTheDocument();
+      // The chips' provenance note must not appear either -- nothing was
+      // (re-)pre-filled from a resume this visit.
+      expect(screen.queryByTestId("title-suggestions-note")).not.toBeInTheDocument();
+    });
+
+    it("a restored draft that never reached titles still unsticks Save via the wall-clock backstop when the suggestions request hangs forever (the blocking fix does not reintroduce a stuck gate)", async () => {
+      // Proof, not argument, that restoring titlesTouched cannot defeat
+      // ticket 4c74773's wall-clock backstop for the case it's supposed
+      // to keep protecting: a draft that never touched titles at all
+      // (titlesTouched: false, same as having no draft), combined with a
+      // suggestions request that never settles (no AbortController, no
+      // deadline of its own -- see the suggestions effect's own
+      // gateBackstop comment). Fake timers at the same 600,000ms-plus
+      // scale as the pre-existing non-draft backstop test.
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        savePrefsDraft("user-1", {
+          titleInclude: [],
+          nearLocations: ["Austin, TX"],
+          remoteOk: false,
+          expandNearbyCities: false,
+          dataSources: [],
+          minAnnualSalaryUsd: null,
+          minAnnualSalaryDraft: "",
+          titlesTouched: false,
+        });
+
+        vi.stubGlobal(
+          "fetch",
+          vi.fn((url: string) => {
+            if (url === SUGGESTIONS_URL) return new Promise<Response>(() => {});
+            if (url === SESSION_URL) {
+              return Promise.resolve(jsonResponse({ user: { id: "user-1", email: "a@test.com" } }));
+            }
+            return Promise.resolve(jsonResponse(EMPTY_PREFERENCES));
+          }),
+        );
+
+        render(<PreferencesPage />);
+        await waitFor(() => {
+          expect(screen.getByTestId("prefs-draft-restored-banner")).toBeInTheDocument();
+        });
+        // Still gated, same as the no-draft case -- this draft's
+        // titlesTouched is false, so nothing about restoring it should
+        // have changed this.
+        expect(screen.getByTestId("save-preferences-button")).toBeDisabled();
+
+        const BOUND_MS = SUGGESTION_RETRY_DELAYS_MS.reduce((total, ms) => total + ms, 0);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(BOUND_MS * 15);
+        });
+
+        await waitFor(() => {
+          expect(screen.getByTestId("save-preferences-button")).not.toBeDisabled();
+        });
+        expect(screen.queryByTestId("save-preferences-pending-reason")).not.toBeInTheDocument();
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 });
