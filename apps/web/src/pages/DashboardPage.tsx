@@ -236,19 +236,37 @@ function hasOutstandingScores(apps: readonly ApplicationResponse[]): boolean {
 export const SCORE_REFETCH_INTERVAL_MS = 5000;
 
 /**
- * Wall-clock bound on how long `pollOutstandingScores` keeps trying
- * before giving up (ticket 8535a56) -- the same "wall-clock backstop,
- * INDEPENDENT of the retry loop's own per-tick interval" discipline
- * PreferencesPage's `gateBackstop` established (ticket 4c74773), applied
- * here. SCORE_REFETCH_INTERVAL_MS above only bounds the GAP BETWEEN
- * refetches; it says nothing about how long any ONE
- * `refetchApplications()` call (ultimately `listApplications()`, which
- * has no AbortController/timeout of its own) might take to answer, or
- * fail to. Without an independent backstop, a single hung request would
- * leave `pollOutstandingScores` suspended forever on that one `await`,
- * never reaching any attempt-count check -- this timer fires once, in
- * wall time, regardless of what that hung request is doing, and forces
- * every subsequent checkpoint in the loop to bail.
+ * Wall-clock bound on how long a single outstanding-scores EPISODE keeps
+ * `pollOutstandingScores` retrying before giving up (ticket 8535a56) --
+ * see `scorePollDeadlineRef`'s own doc comment for exactly what an
+ * "episode" is and why the bound has to be computed once per episode,
+ * not once per loop run. This replaces this ticket's FIRST version
+ * (REJECTED on adversarial review): that version armed a fresh,
+ * function-local `setTimeout` on every entry to `pollOutstandingScores`,
+ * which bounded one loop run, not the polling -- under realistic
+ * (non-zero) `/applications` latency, the loop's own final refetch could
+ * resolve and restart the whole mechanism with a brand new timer before
+ * the old one's effects were ever observed, repeating forever. The fix
+ * is `scorePollDeadlineRef`: one deadline, computed once, that outlives
+ * any number of individual loop runs within the same episode.
+ *
+ * HONESTY NOTE, since the first version's own comment here claimed more
+ * than the code did and that was a review finding in its own right: this
+ * value bounds the GAPS between refetch attempts and the episode as a
+ * whole. It does NOT bound how long any ONE `refetchApplications()` call
+ * (ultimately `listApplications()`, which has no AbortController/timeout
+ * of its own) may take to answer. A single hung request still leaves
+ * `pollOutstandingScores` suspended on that one `await` for as long as
+ * the request takes, with `scorePollActiveRef` held true -- i.e. the
+ * dashboard silently stops picking up further scores, for the rest of
+ * the mount's lifetime, not merely until this deadline. This is the SAME
+ * limitation `pollSearchStatus`'s own `getSearchStatus()` call already
+ * has on `main`, undisturbed by this ticket either way; a real fix for
+ * either would need a genuine request-level timeout (an AbortController
+ * plumbed through api.ts's `fetch` calls), which is out of this ticket's
+ * scope. Absent a hung request, every checkpoint in the loop runs at
+ * least every SCORE_REFETCH_INTERVAL_MS, so the episode ends within one
+ * such interval of this deadline.
  *
  * Ten minutes: comfortably past the 28-second, 64-pair run this ticket's
  * own dogfooding evidence measured (scores written across 00:43:09-
@@ -396,6 +414,15 @@ export default function DashboardPage() {
    * race entirely: by the time any `await` that triggered one of those
    * three setters resolves, this ref is already correct, no effect-timing
    * assumption required.
+   *
+   * "Same statement" means a plain assignment, never inside a
+   * `setApplications((previous) => {...})` updater body: an updater is
+   * not guaranteed to run exactly once per commit (React may invoke it
+   * more than once, e.g. under the `<StrictMode>` this app's own
+   * main.tsx wraps everything in), so a side effect written inside one
+   * is not actually "synchronous at this call site" -- a first-round
+   * review finding against `handleMarkedNotInterested`'s own assignment,
+   * fixed by moving it back out to a plain statement there too.
    */
   const applicationsRef = useRef<ApplicationResponse[]>([]);
   const [pagination, setPagination] = useState<ApplicationsPagination | null>(null);
@@ -583,13 +610,46 @@ export default function DashboardPage() {
   // currently waiting on, so the unmount cleanup effect below can clear
   // it -- same reason `pollTimerRef` exists for `pollSearchStatus`.
   const scorePollTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  // Holds the wall-clock backstop timer (SCORE_REFETCH_TIMEOUT_MS) started
-  // each time `pollOutstandingScores` runs, so the unmount cleanup effect
-  // can clear it too -- it is a plain `setTimeout`, independent of
-  // `scorePollTimerRef` above, and would otherwise keep ticking in the
-  // background (harmlessly, since its own callback checks nothing but
-  // still a leaked timer) past a real unmount.
-  const scorePollBackstopRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  /**
+   * The absolute `Date.now()`-scale deadline for the CURRENT outstanding-
+   * scores episode, or `null` when no episode is in progress. Ticket
+   * 8535a56, added in the fix round after this ticket's first merge
+   * attempt was REJECTED on adversarial review for exactly the bug this
+   * ref exists to prevent -- see git-bug 8535a56's review comment for the
+   * full trace; the short version:
+   *
+   * The first version armed a fresh `SCORE_REFETCH_TIMEOUT_MS` timer on
+   * every single ENTRY to `pollOutstandingScores`, as a function-local
+   * variable. That bounds one LOOP RUN, not the polling: when that run's
+   * own final `refetchApplications()` call -- the one that happens to be
+   * in flight at the exact moment the old per-loop timer fired --
+   * resolves, it calls `setApplications(...)`, the loop then sees its own
+   * `gaveUp` flag and returns, `finally` releases `scorePollActiveRef`,
+   * and only THEN does the `[applications]` watcher effect below observe
+   * the new array and start a BRAND NEW loop with a BRAND NEW, fully
+   * fresh 600,000ms timer. Under any constant non-zero `/applications`
+   * latency where the episode's own 600,000ms lands mid-request often
+   * enough, this repeats forever -- proved by the reviewer reproducing it
+   * with a 4,000ms-latency mock (and, separately, by neutering the old
+   * per-loop timer entirely: the OLD termination test with zero-latency
+   * mocks could not tell the difference, because a zero-latency mock is
+   * never mid-request when a timer fires).
+   *
+   * This ref is the fix: the deadline is computed ONCE, the first time an
+   * episode is observed (the `useEffect` below, on the `applications`
+   * change that first shows an outstanding pair, WHEN THIS REF IS STILL
+   * `null`), lives for the episode's entire span regardless of how many
+   * times `pollOutstandingScores` itself starts and stops within it, and
+   * is only ever cleared back to `null` on the transition to "nothing
+   * outstanding" (a genuine end of the episode, after which a LATER
+   * episode legitimately gets its own fresh 600,000ms). `maybeStartScorePollLoop`
+   * reads this ref -- never recomputes it -- and refuses to start a new
+   * loop run at all once `Date.now()` has passed it, even though
+   * `scorePollActiveRef` is free. That refusal is what makes the bound
+   * apply to THE EPISODE, not to whichever loop run happens to be
+   * running when time's up.
+   */
+  const scorePollDeadlineRef = useRef<number | null>(null);
 
   /**
    * Staleness guard for `refetchApplications` (ticket 0d3604f -- found by
@@ -698,15 +758,13 @@ export default function DashboardPage() {
         clearTimeout(pollTimerRef.current);
         pollTimerRef.current = undefined;
       }
-      // Ticket 8535a56: same cleanup, for pollOutstandingScores' own pair
-      // of timers (its per-tick wait, and its wall-clock backstop).
+      // Ticket 8535a56: same cleanup, for pollOutstandingScores' own
+      // per-tick wait timer. (Its wall-clock bound is `scorePollDeadlineRef`,
+      // a plain value with no timer of its own to leak -- see that ref's
+      // doc comment.)
       if (scorePollTimerRef.current !== undefined) {
         clearTimeout(scorePollTimerRef.current);
         scorePollTimerRef.current = undefined;
-      }
-      if (scorePollBackstopRef.current !== undefined) {
-        clearTimeout(scorePollBackstopRef.current);
-        scorePollBackstopRef.current = undefined;
       }
     };
   }, []);
@@ -806,7 +864,26 @@ export default function DashboardPage() {
    * `maybeStartScorePollLoop` no-ops if a loop is already active, so this
    * effect re-running on every `applications` update (including the ones
    * `pollOutstandingScores` produces via its own refetches) never spawns a
-   * second, redundant loop.
+   * second, CONCURRENT loop -- that guard was verified correct on review
+   * and is untouched. What review 1 found is that the single-flight guard
+   * alone does not bound the polling, because `scorePollActiveRef` is
+   * released between a loop run ending and this effect re-firing, leaving
+   * a window where a fresh loop run (with, in the REJECTED version, its
+   * own fresh backstop) can start. See `scorePollDeadlineRef`'s own doc
+   * comment for the full defect and the fix: this effect is where that
+   * ref's episode boundaries are actually drawn.
+   *
+   * `scorePollDeadlineRef.current === null` is read-then-maybe-written
+   * HERE, not inside `maybeStartScorePollLoop`, specifically so it is set
+   * exactly ONCE per episode -- the first `applications` update this
+   * effect sees with an outstanding pair while no episode is already in
+   * progress -- and is never pushed forward by any later `applications`
+   * update within that same episode, including the ones this ticket's
+   * own loop produces via its own refetches. Cleared back to `null` only
+   * on the OTHER branch (nothing outstanding): that is the one legitimate
+   * "episode genuinely ended" signal, after which a later episode (e.g. a
+   * future search run's own new unscored rows) deserves its own fresh
+   * 600,000ms, not whatever happened to be left over.
    *
    * maybeStartScorePollLoop/generationRef are intentionally omitted from
    * the dependency array below for the same reason startPollLoop/
@@ -815,7 +892,13 @@ export default function DashboardPage() {
    * ref -- only `applications` itself needs to be a dependency.
    */
   useEffect(() => {
-    if (!hasOutstandingScores(applications)) return;
+    if (!hasOutstandingScores(applications)) {
+      scorePollDeadlineRef.current = null;
+      return;
+    }
+    if (scorePollDeadlineRef.current === null) {
+      scorePollDeadlineRef.current = Date.now() + SCORE_REFETCH_TIMEOUT_MS;
+    }
     maybeStartScorePollLoop(generationRef.current);
   }, [applications]);
 
@@ -1181,15 +1264,29 @@ export default function DashboardPage() {
   /**
    * Starts `pollOutstandingScores` unless one is already active (ticket
    * 8535a56) -- same single-flight shape as `startPollLoop` above, so the
-   * `applications`-watching effect below never has to duplicate the guard
+   * `applications`-watching effect above never has to duplicate the guard
    * itself, and never doubles up a running loop just because
    * `applications` changed again mid-loop (e.g. from the loop's own
-   * refetch).
+   * refetch). Verified on review: this guard genuinely prevents a second
+   * CONCURRENT loop (the ref flip is synchronous, before any `await`),
+   * and is load-bearing -- do not remove it.
+   *
+   * ALSO refuses to start at all once the CURRENT episode's deadline
+   * (`scorePollDeadlineRef`, set by the watcher effect above, never by
+   * this function) has already passed, even though `scorePollActiveRef`
+   * is free to take -- this is the fix for the review-1 defect: a loop
+   * run ending and this function being called again for the SAME episode
+   * must not get a second chance just because the guard that blocks
+   * CONCURRENT loops has nothing to say about SEQUENTIAL ones. See
+   * `scorePollDeadlineRef`'s own doc comment for the full defect this
+   * closes.
    */
   function maybeStartScorePollLoop(generation: number) {
     if (scorePollActiveRef.current) return;
+    const deadline = scorePollDeadlineRef.current;
+    if (deadline === null || Date.now() >= deadline) return;
     scorePollActiveRef.current = true;
-    void pollOutstandingScores(generation);
+    void pollOutstandingScores(generation, deadline);
   }
 
   /**
@@ -1199,53 +1296,56 @@ export default function DashboardPage() {
    * comment for exactly what that means and why it has to be a condition
    * independent of `pollSearchStatus`'s "is a run in progress" one.
    *
-   * Started by the `applications`-watching effect below, which fires on
-   * EVERY `applications` update regardless of source -- the initial
-   * mount-time load, a mid-run periodic refetch, the run-completion
-   * refetch, or the "Not interested" dismiss flow's refetch/direct update
-   * -- because the one thing that actually matters here is whether the
-   * CURRENT snapshot has an unscored pair, not which code path produced
-   * it. This is what makes a score written minutes after a search run
-   * completed (this ticket's whole reason for existing) show up without a
-   * reload: `pollSearchStatus`'s own loop has already stopped by then, but
-   * this one starts fresh off the exact same `applications` update that
+   * Started by `maybeStartScorePollLoop`, called from the
+   * `applications`-watching effect above, which fires on EVERY
+   * `applications` update regardless of source -- the initial mount-time
+   * load, a mid-run periodic refetch, the run-completion refetch, or the
+   * "Not interested" dismiss flow's refetch/direct update -- because the
+   * one thing that actually matters here is whether the CURRENT snapshot
+   * has an unscored pair, not which code path produced it. This is what
+   * makes a score written minutes after a search run completed (this
+   * ticket's whole reason for existing) show up without a reload:
+   * `pollSearchStatus`'s own loop has already stopped by then, but this
+   * one starts fresh off the exact same `applications` update that
    * loop's completion-refetch just applied.
    *
-   * Bounded two ways, same "schedule-length AND an independent wall-clock
-   * backstop" discipline as PreferencesPage's `loadSuggestions`/
-   * `gateBackstop` (ticket 4c74773, "now five reviews deep" per this
-   * ticket's own writeup):
-   *  - Every checkpoint below also checks `gaveUp`, flipped true by the
-   *    `backstop` timer started here -- SCORE_REFETCH_TIMEOUT_MS wall-clock
-   *    from when THIS loop started, independent of how many ticks it's
-   *    actually completed. Guards specifically against `refetchApplications`'s
-   *    underlying `listApplications()` call hanging forever (no
-   *    AbortController/timeout of its own): without this, the loop would
-   *    sit suspended on that one `await` permanently, never reaching any
-   *    attempt-count check at all.
-   *  - Absent that pathological case, the loop still never runs past
-   *    SCORE_REFETCH_TIMEOUT_MS of ITS OWN wall-clock ticking (each
-   *    iteration waits SCORE_REFETCH_INTERVAL_MS, so the backstop firing
-   *    is also, ordinarily, the thing that ends the `for`-less loop below
-   *    -- there is no separate attempt-count cap needed on top of it, per
-   *    this ticket's choice of a flat, non-backoff cadence).
+   * `deadline` is a PARAMETER, captured once by `maybeStartScorePollLoop`
+   * from `scorePollDeadlineRef.current` at the moment THIS loop run
+   * starts -- it is not re-read from the ref during the loop, and this
+   * function never writes that ref itself. That is deliberate: the
+   * episode's deadline is fixed for the episode's whole span, and this
+   * one run only ever needs to know what it is, never to extend or
+   * re-arm it. (Contrast with the REJECTED first version, which armed a
+   * fresh, function-local `SCORE_REFETCH_TIMEOUT_MS` timer on every
+   * entry -- see `scorePollDeadlineRef`'s doc comment for why that let
+   * the bound reset itself forever under realistic /applications
+   * latency.)
+   *
+   * Every checkpoint below checks `Date.now() >= deadline` directly
+   * against that fixed value -- no separate timer object of this loop
+   * run's own to leak or to race against the episode boundary. Because
+   * the per-tick wait (SCORE_REFETCH_INTERVAL_MS, a plain `setTimeout`
+   * with no network dependency) always produces a checkpoint at least
+   * that often, the loop can never run more than one
+   * SCORE_REFETCH_INTERVAL_MS past `deadline` -- EXCEPT for the one case
+   * the comment on SCORE_REFETCH_TIMEOUT_MS is explicit about: if
+   * `refetchApplications()` itself is the thing hung (no
+   * AbortController/timeout on `listApplications()`), this loop sits
+   * suspended on that one `await` for as long as the request takes,
+   * same as `pollSearchStatus`'s own `getSearchStatus()` already can.
+   * Not raced against the deadline -- out of this ticket's scope.
    *
    * Stops (always via the `finally` below, releasing `scorePollActiveRef`
-   * so a later `applications` update can start a fresh loop) on: no
-   * outstanding pairs remaining after a refetch (the success case), an
-   * unmounted/superseded generation, or the backstop firing. All three are
-   * silent -- unlike `pollSearchStatus`, nothing on this page is gated on
-   * this loop's state (no button/spinner), so there is no "gave up"
-   * message to show; the "Not scored" badge (ticket 12f2508,
-   * ResumeScoreBars' "Scoring..." pending state) simply stays as it is.
+   * so a LATER loop run -- this same episode, if still before `deadline`,
+   * or a future one -- can start) on: no outstanding pairs remaining
+   * after a refetch (the success case), an unmounted/superseded
+   * generation, or `deadline` having passed. All three are silent --
+   * unlike `pollSearchStatus`, nothing on this page is gated on this
+   * loop's state (no button/spinner), so there is no "gave up" message
+   * to show; the "Not scored" badge (ticket 12f2508, ResumeScoreBars'
+   * "Scoring..." pending state) simply stays as it is.
    */
-  async function pollOutstandingScores(generation: number) {
-    let gaveUp = false;
-    const backstop = setTimeout(() => {
-      gaveUp = true;
-    }, SCORE_REFETCH_TIMEOUT_MS);
-    scorePollBackstopRef.current = backstop;
-
+  async function pollOutstandingScores(generation: number, deadline: number) {
     try {
       for (;;) {
         await new Promise<void>((resolve) => {
@@ -1254,16 +1354,14 @@ export default function DashboardPage() {
             resolve();
           }, SCORE_REFETCH_INTERVAL_MS);
         });
-        if (!isCurrentGeneration(generation) || gaveUp) return;
+        if (!isCurrentGeneration(generation) || Date.now() >= deadline) return;
 
         await refetchApplications();
-        if (!isCurrentGeneration(generation) || gaveUp) return;
+        if (!isCurrentGeneration(generation) || Date.now() >= deadline) return;
 
         if (!hasOutstandingScores(applicationsRef.current)) return;
       }
     } finally {
-      clearTimeout(backstop);
-      scorePollBackstopRef.current = undefined;
       scorePollActiveRef.current = false;
     }
   }
@@ -1345,22 +1443,33 @@ export default function DashboardPage() {
   function handleMarkedNotInterested(applicationId: string, event: ApplicationStatusEventResponse) {
     refetchSequenceRef.current += 1;
     lastAppliedSequenceRef.current = refetchSequenceRef.current;
-    setApplications((previous) => {
-      const next = previous.map((application) =>
-        application.id === applicationId
-          ? {
-              ...application,
-              currentStatus: event.status,
-              statusHistory: [...application.statusHistory, event],
-            }
-          : application,
-      );
-      // Keeps applicationsRef in lockstep with this direct update too
-      // (ticket 8535a56) -- see that ref's own doc comment for why every
-      // setApplications call site has to do this.
-      applicationsRef.current = next;
-      return next;
-    });
+    // Computed from the closed-over `applications` value, not via
+    // `setApplications`' functional-updater form -- this is an ordinary
+    // click handler (not a context where `applications` could be stale
+    // relative to some other pending batched update), so there is no
+    // reason to need the updater form here at all, and `applicationsRef`
+    // needs a PLAIN, single assignment outside of it. `applicationsRef`
+    // used to be written INSIDE a `setApplications((previous) => {...})`
+    // updater here (review finding, ticket 8535a56's first round): React
+    // may invoke an updater function more than once per commit (notably
+    // under the `<StrictMode>` this app's own main.tsx wraps everything
+    // in) without every one of those invocations actually being the
+    // commit that sticks, so a side effect inside one is not the
+    // "updated synchronously at this call site" guarantee `applicationsRef`
+    // needs -- it could run twice, or its result could be the one
+    // StrictMode discards. A plain statement here, outside any updater,
+    // runs exactly once, unconditionally.
+    const next = applications.map((application) =>
+      application.id === applicationId
+        ? {
+            ...application,
+            currentStatus: event.status,
+            statusHistory: [...application.statusHistory, event],
+          }
+        : application,
+    );
+    applicationsRef.current = next;
+    setApplications(next);
   }
 
   /**

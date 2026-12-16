@@ -6286,7 +6286,7 @@ describe("DashboardPage", () => {
         }
       });
 
-      it("gives up after SCORE_REFETCH_TIMEOUT_MS even if a pair never resolves, proving the loop cannot poll forever", async () => {
+      it("gives up after SCORE_REFETCH_TIMEOUT_MS with an instant-answering (zero-latency) /applications, even if a pair never resolves", async () => {
         vi.useFakeTimers({ shouldAdvanceTime: true });
         try {
           const neverScored: ListApplicationsResponse = {
@@ -6355,6 +6355,107 @@ describe("DashboardPage", () => {
           await advanceInChunks(600_000, SCORE_REFETCH_INTERVAL_MS);
 
           expect(applicationsCallCount).toBe(callsAfterBackstop);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("gives up after SCORE_REFETCH_TIMEOUT_MS with a REALISTIC, non-zero-latency /applications -- the one configuration a zero-latency mock can never exercise", async () => {
+        // Adversarial review on this ticket's first merge attempt rejected
+        // it for exactly the gap this test closes: every test above
+        // answers `/applications` via `Promise.resolve(...)`, which
+        // resolves in the SAME microtask turn it's awaited in -- the
+        // episode's deadline can only ever be checked while the loop is
+        // SLEEPING between ticks, never while a refetch is actually in
+        // flight. A real backend answers after a nonzero delay, and a
+        // deadline that expires DURING that delay is the specific
+        // sequence the first (REJECTED) implementation got wrong: its
+        // function-local backstop bounded one loop run, and the loop
+        // run's OWN completion -- which only happens once that in-flight
+        // refetch resolves -- is what let a brand new loop run (with, in
+        // that version, a brand new backstop) start right back up again.
+        //
+        // LATENCY_MS = 4000 is not an arbitrary round number: the
+        // reviewer's own derivation is that this reproduces deterministically
+        // whenever `600000 mod (SCORE_REFETCH_INTERVAL_MS + LATENCY_MS) >
+        // SCORE_REFETCH_INTERVAL_MS` -- true for 4000 (600000 mod 9000 =
+        // 6000 > 5000) -- i.e. the 600,000ms deadline lands inside a
+        // refetch's own in-flight window on a predictable cycle, not by
+        // chance.
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          const LATENCY_MS = 4000;
+          const neverScored: ListApplicationsResponse = {
+            applications: [
+              makeApplication({
+                id: "app-1",
+                company: "Acme Co",
+                role: "Engineer",
+                resumeScores: [makeResumeScore({ resumeId: "r1", matchScore: null })],
+                bestMatchScore: null,
+              }),
+            ],
+            pagination: { limit: 20, offset: 0, total: 1 },
+          };
+
+          let applicationsCallCount = 0;
+          const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+              return Promise.resolve(preferencesResponse());
+            }
+            if (url.includes("/search/status")) {
+              return Promise.resolve(
+                jsonResponse(statusResponse({ running: false, lastRun: null })),
+              );
+            }
+            if (url.includes("/applications")) {
+              applicationsCallCount += 1;
+              // The load-bearing difference from every other test in this
+              // file: a REAL (fake-timer-driven) delay before resolving,
+              // not `Promise.resolve(...)`. This is what lets the episode
+              // deadline fall while this exact request is still in flight.
+              return new Promise<Response>((resolve) => {
+                setTimeout(() => resolve(jsonResponse(neverScored)), LATENCY_MS);
+              });
+            }
+            return new Promise<Response>((resolve) => {
+              setTimeout(() => resolve(jsonResponse(neverScored)), LATENCY_MS);
+            });
+          });
+          vi.stubGlobal("fetch", fetchMock);
+
+          render(<DashboardPage />);
+
+          // Fine-grained chunks throughout -- matching the reviewer's own
+          // reproduction exactly, so this test cannot be dismissed as
+          // measuring an artefact of a coarse advance the way the first
+          // round's termination test was.
+          await advanceInChunks(LATENCY_MS + 500, 500);
+          await waitFor(() => {
+            expect(screen.getByTestId("resume-score-bar-pending")).toBeInTheDocument();
+          });
+          expect(applicationsCallCount).toBe(1);
+
+          // Advance well past the episode's own deadline plus a buffer.
+          await advanceInChunks(
+            SCORE_REFETCH_TIMEOUT_MS + 10 * (SCORE_REFETCH_INTERVAL_MS + LATENCY_MS),
+            1000,
+          );
+
+          const callsAfterDeadline = applicationsCallCount;
+          // Genuinely polled many times across that window -- not a loop
+          // that happened to never start.
+          expect(callsAfterDeadline).toBeGreaterThan(20);
+          expect(screen.getByTestId("resume-score-bar-pending")).toBeInTheDocument();
+
+          // Advance a long way further. THIS is the assertion the first
+          // (REJECTED) implementation failed under this exact latency: the
+          // call count must not move again. Any further growth here means
+          // the episode re-armed itself instead of ending.
+          await advanceInChunks(600_000, 1000);
+
+          expect(applicationsCallCount).toBe(callsAfterDeadline);
         } finally {
           vi.useRealTimers();
         }
