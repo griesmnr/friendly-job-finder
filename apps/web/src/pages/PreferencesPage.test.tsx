@@ -508,32 +508,46 @@ describe("PreferencesPage", () => {
       });
 
       expect(screen.getByTestId("min-annual-salary-input")).toBeInTheDocument();
-      // The exact string this ticket exists to fix -- the old copy
+      // The exact string this ticket exists to fix -- TWICE. The old copy
       // ("Only excludes postings that explicitly state a lower salary.
       // Postings with no stated salary are still shown.") was false for a
       // posting like $90,000-$130,000 at a $120,000 threshold: it DOES
       // explicitly state a lower salary (its $90,000 floor) and is still
-      // shown, because passesMinSalary (apps/api/src/search/filter.ts:327)
-      // compares the threshold against salaryRange.MAX, not MIN
-      // (filter.ts:321-325). This assertion is the only way this test file
-      // can "pin" that claim -- PreferencesPage never calls passesMinSalary
-      // itself, it only renders this copy, so the correctness of the three
-      // classes below is verified by reading filter.ts directly (its own
-      // doc comment at lines 303-325), not re-derived here:
-      //   - no stated salary at all -> passesMinSalary returns true early
-      //     (`if (!salaryRange) return true;`, filter.ts ~313)
-      //   - explicitly non-USD, or an unrecognized/unannualizable interval
-      //     -> also returns true early (isExplicitlyNonUsd / multiplier
-      //     === null guards, filter.ts ~318-322)
-      //   - a straddling range (max clears the threshold, min does not)
-      //     -> annualMax >= minAnnualSalaryUsd, so it returns true too
-      // In all three, the posting is shown, which is exactly what "clearly
-      // below this amount" / "everything else is still shown" claims and
-      // what the old "explicitly state a lower salary" wording denied for
-      // the third case.
+      // shown, because passesMinSalary compares the threshold against
+      // salaryRange.MAX, not MIN. A first revision of this copy ("...is
+      // clearly below this amount...") swapped one false claim for an
+      // UNFALSIFIABLE one (adversarial review round 1) and was still
+      // false for real postings: Lever/Rippling/Recruitee send interval
+      // strings ("per-year-salary", "YEAR", "month") that
+      // annualMultiplierForInterval does not recognize -- a human would
+      // call that pay "clearly below" a high-enough threshold, but this
+      // file has no way to confirm it, so it is shown, not excluded.
+      // "we can read as annual US dollars" is the clause that names that
+      // limit directly, rather than hedging around it.
+      //
+      // This assertion is the only way this test file can "pin" the
+      // claim -- PreferencesPage never calls passesMinSalary itself, it
+      // only renders this copy. The three classes it must stay true for
+      // are pinned, BY TEST NAME (not line number -- a line number rots
+      // within a single ticket; a test name does not), in
+      // apps/api/test/search-filter.test.ts:
+      //   - no stated salary: "no salary data at all is NEVER excluded,
+      //     regardless of threshold"
+      //   - non-USD, or an interval that can't be annualized: "NON-USD
+      //     currency is NEVER excluded, even when the raw max reads as
+      //     'too low' against a USD threshold..." and
+      //     "UNRECOGNIZED/ambiguous interval is NEVER excluded (safe
+      //     default)..."
+      //   - a straddling range (max clears the threshold, min does not):
+      //     "a known annual range that overlaps/exceeds the threshold is
+      //     NOT excluded (compares against max)"
+      // In all three the posting is shown: "we can read as annual US
+      // dollars" is false for the first two, "whole range... is below"
+      // is false for the third -- the copy makes no promise it doesn't
+      // keep in either direction.
       expect(
         screen.getByText(
-          "Only excludes postings whose stated USD salary is clearly below this amount; everything else is still shown.",
+          "Only hides postings we can read as annual US dollars whose whole range is below this amount.",
         ),
       ).toBeInTheDocument();
     });
@@ -3692,14 +3706,14 @@ describe("PreferencesPage", () => {
       // field must still be described.
       const input = screen.getByTestId("min-annual-salary-input");
       const description = screen.getByText(
-        "Only excludes postings whose stated USD salary is clearly below this amount; everything else is still shown.",
+        "Only hides postings we can read as annual US dollars whose whole range is below this amount.",
       );
       expect(description).toHaveAttribute("id");
       expect(input).toHaveAttribute("aria-describedby", description.id);
       // toHaveAccessibleDescription resolves aria-describedby the same way
       // a user agent does -- same pattern as the save-button pending-
       // reason assertion above, applied to this field.
-      expect(input).toHaveAccessibleDescription(/clearly below this amount/i);
+      expect(input).toHaveAccessibleDescription(/whole range is below this amount/i);
     });
 
     it("appends the minimum-salary error to aria-describedby once it appears, rather than replacing the caveat", async () => {
@@ -3711,7 +3725,7 @@ describe("PreferencesPage", () => {
 
       const input = screen.getByTestId("min-annual-salary-input");
       const description = screen.getByText(
-        "Only excludes postings whose stated USD salary is clearly below this amount; everything else is still shown.",
+        "Only hides postings we can read as annual US dollars whose whole range is below this amount.",
       );
 
       // "120.000" is review fix 1's rejected-decimal-point case (see
@@ -3729,7 +3743,7 @@ describe("PreferencesPage", () => {
       // describedby list points at, in order -- so this is the direct
       // proof that BOTH the caveat and the error are announced together,
       // not that the error replaced the caveat.
-      expect(input).toHaveAccessibleDescription(/clearly below this amount/i);
+      expect(input).toHaveAccessibleDescription(/whole range is below this amount/i);
       expect(input).toHaveAccessibleDescription(/whole dollar amount/i);
     });
 
@@ -3742,7 +3756,7 @@ describe("PreferencesPage", () => {
 
       const input = screen.getByTestId("min-annual-salary-input");
       const description = screen.getByText(
-        "Only excludes postings whose stated USD salary is clearly below this amount; everything else is still shown.",
+        "Only hides postings we can read as annual US dollars whose whole range is below this amount.",
       );
 
       // Raise the error first (same case as the test above), then correct
@@ -3811,9 +3825,12 @@ describe("PreferencesPage", () => {
       expect(input).toHaveAttribute("aria-describedby");
 
       // Same "NEVER SILENT" shape as the test above, but this time the
-      // save response resolves the warning -- same regression concern as
-      // the minimum-salary test above: aria-describedby must disappear
-      // along with the warnings element, not keep pointing at a removed id.
+      // save response resolves the warning. The regression this guards
+      // against: aria-describedby must disappear along with the warnings
+      // element, not keep pointing at a removed id. (Unlike the
+      // minimum-salary field above, this input has no caveat of its own
+      // to fall back to once the warning is gone -- aria-describedby
+      // really does go away here, rather than reverting to a base id.)
       const resolved: SearchPreferencesResponse = {
         ...saved,
         nearbyCityWarnings: [],

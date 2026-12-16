@@ -1766,8 +1766,8 @@ export default function PreferencesPage() {
                 Hide jobs paying under
               </CardTitle>
               <CardDescription id="min-annual-salary-description">
-                Only excludes postings whose stated USD salary is clearly below this amount;
-                everything else is still shown.
+                Only hides postings we can read as annual US dollars whose whole range is below this
+                amount.
               </CardDescription>
             </CardHeader>
             <CardContent>
