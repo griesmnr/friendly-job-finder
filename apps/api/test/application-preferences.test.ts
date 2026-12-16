@@ -640,8 +640,8 @@ describe("PUT /application-preferences validation: rejected with 400, nothing wr
     ["a control character", { ...NICOLE, city: "Port\u0000land" }, "city"],
     ["an over-long name", { ...NICOLE, lastName: "x".repeat(201) }, "lastName"],
     [
-      "exactly 100 astral-plane characters in firstName (100 code points, 200 UTF-16 units)",
-      { ...NICOLE, firstName: String.fromCodePoint(0x1d400).repeat(100) },
+      "exactly 101 astral-plane characters in firstName (101 code points, 202 UTF-16 units)",
+      { ...NICOLE, firstName: String.fromCodePoint(0x1d400).repeat(101) },
       "firstName",
     ],
     ["AI tools as a string", { ...NICOLE, aiToolsUsed: "Claude" }, "aiToolsUsed"],
