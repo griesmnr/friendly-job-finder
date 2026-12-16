@@ -149,13 +149,20 @@ describe("createScoringConcurrencyLimiter / createBoundedScoreJob", () => {
 
   it("isolation: a call that rejects does not block or fail any other call, and frees its slot", async () => {
     const calls: string[] = [];
-    const fake: ScoreJobFn = async (j) => {
+    // Written as a NormalizedJob-taking function cast to ScoreJobFn, the
+    // same way the two cases below already are: ScoreJobFn itself is
+    // handed only the fields the scoring prompt reads (ScorableJob, ticket
+    // 50c8135 -- which is what lets the re-score sweep score a stored
+    // posting snapshot), and this case identifies its calls by
+    // `externalId`, which is not one of them. The cast is safe here
+    // because every call below really is passed a whole NormalizedJob.
+    const fake = (async (j: NormalizedJob) => {
       calls.push(j.externalId);
       if (j.externalId === "bad") {
         throw new Error("boom");
       }
       return UNSCORED;
-    };
+    }) as ScoreJobFn;
     const bounded = createBoundedScoreJob(fake, createScoringConcurrencyLimiter(2));
 
     const jobs = [job({ externalId: "a" }), job({ externalId: "bad" }), job({ externalId: "c" })];

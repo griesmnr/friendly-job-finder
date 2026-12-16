@@ -12,10 +12,20 @@ import type { AiUsageEvent } from "./usage.js";
 //    stores token counts and no dollar column: change a price here and
 //    every historical figure scripts/ai-spend.ts prints changes with it,
 //    which is the property epic cc203ca asked for.
-//  - NO REQUEST PATH IMPORTS THIS FILE. It is read by the report script
-//    (scripts/ai-spend.ts) and by the one-off spend measurement script
-//    (scripts/measure-scoring-fanout.ts). A wrong number here can make a
-//    report wrong; it can never make the app behave differently.
+//  - NOTHING BRANCHES ON THESE NUMBERS. A wrong number here can make a
+//    reported figure wrong; it can never make the app behave differently.
+//    Read by the report script (scripts/ai-spend.ts), the one-off spend
+//    measurement script (scripts/measure-scoring-fanout.ts), and -- since
+//    ticket 50c8135 -- by src/search/missingScores.ts, which is the first
+//    caller inside the app itself. (An earlier version of this comment
+//    said "NO REQUEST PATH IMPORTS THIS FILE", which that ticket made
+//    false; the conclusion it supported is unaffected, and is the stronger
+//    claim anyway.) That caller uses the price for exactly one thing: the
+//    "this sweep will cost about $X" line it logs before it starts. Its
+//    cap, which pairs it picks, and whether it runs at all are all
+//    independent of the price -- see estimateUsdPerScoringCall's own doc
+//    comment, which states that property so the next person to touch it
+//    knows it is a property and not an accident.
 //  - A MODEL WITH NO ENTRY IS REPORTED AS UNPRICED, NOT AS $0. Silently
 //    pricing an unknown model at zero would understate spend and look like
 //    an answer. ai-spend.ts prints unpriced models' token counts in their

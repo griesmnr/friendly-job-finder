@@ -16,7 +16,12 @@ import {
   toJsonbSafeText,
   upsertSearchPreferences,
 } from "../src/db/queries.js";
-import { type ScoreJobFn, type ScoredJobFields, UNSCORED } from "../src/matching/scoring.js";
+import {
+  type ScorableJob,
+  type ScoreJobFn,
+  type ScoredJobFields,
+  UNSCORED,
+} from "../src/matching/scoring.js";
 import {
   DEFAULT_SOURCE_TIMEOUT_MS,
   SearchRunUserGoneError,
@@ -2087,7 +2092,11 @@ describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
       }),
     ]);
 
-    const scoredJobs: NormalizedJob[] = [];
+    // ScorableJob, not NormalizedJob: a ScoreJobFn is handed only the
+    // fields the scoring prompt reads (ticket 50c8135). The assertions
+    // below are about title/description/company/location, all of which
+    // are in that set.
+    const scoredJobs: ScorableJob[] = [];
     const scoreJob: ScoreJobFn = async (job) => {
       scoredJobs.push(job);
       return UNSCORED;
@@ -2106,9 +2115,13 @@ describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
       "Backend Engineer",
       "Frontend Engineer",
     ]);
-    // The exact in-memory NormalizedJob, not a re-fetched/re-derived one:
-    // description survives, which nothing re-fetched from the database
-    // could reproduce (applications has no description column at all).
+    // The posting already in memory, not a re-fetched one: the
+    // description this run scores against is the one the adapter just
+    // returned, with no second read of any kind between the two. (Since
+    // ticket 50c8135 the same text is ALSO persisted, in
+    // application_postings, so that a pair missed here can be re-scored
+    // later -- but `applications` itself still has no description column,
+    // and this path does not read the snapshot back.)
     expect(scoredJobs.map((job) => job.description).sort()).toEqual(["Build APIs.", "Build UIs."]);
   });
 
@@ -2414,7 +2427,7 @@ describe("match-scoring fan-out over the checked resumes (epic 2876bb5 child D)"
       sources: { greenhouse },
       scoring: resumeIds.map((resumeId, index) => ({
         resumeId,
-        scoreJob: async (job: NormalizedJob) => {
+        scoreJob: async (job: ScorableJob) => {
           const seen = scoredJobsByResume.get(resumeId) ?? [];
           seen.push(job.title);
           scoredJobsByResume.set(resumeId, seen);

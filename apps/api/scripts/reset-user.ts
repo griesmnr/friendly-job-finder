@@ -47,6 +47,8 @@
 //   application_resume_scores.application_id -> applications CASCADE
 //                                       (..._create-application-resume-scores.ts)
 //   application_resume_scores.resume_id      -> resumes CASCADE (same migration)
+//   application_postings.application_id      -> applications CASCADE
+//                                       (..._create-application-postings.ts)
 //
 // application_resume_scores (ticket 2b94cb8) is the one table here that
 // reaches the user through TWO parents and has no user_id of its own: a
@@ -146,6 +148,14 @@ export interface UserDataCounts {
   statusEvents: number;
   /** Per-resume match scores (ticket 2b94cb8) -- reached via applications, like statusEvents. */
   applicationResumeScores: number;
+  /**
+   * The posting text each search-found application was created from
+   * (ticket 50c8135) -- one row per application created by live search,
+   * reached via applications. Applications created any other way
+   * (the tracker import, a manual add) have none, so this count is
+   * normally at or below `applications` rather than equal to it.
+   */
+  applicationPostings: number;
   resumes: number;
   searchPreferences: number;
   /**
@@ -176,6 +186,7 @@ export interface ResetUserResult {
  */
 export const EXPECTED_CASCADE_FOREIGN_KEYS: readonly string[] = [
   "application_preferences.user_id -> users",
+  "application_postings.application_id -> applications",
   "application_resume_scores.application_id -> applications",
   "application_resume_scores.resume_id -> resumes",
   "applybot_jobs.application_id -> applications",
@@ -196,6 +207,9 @@ const USER_DATA_TABLES = [
   "applications",
   "status_events",
   "application_resume_scores",
+  // Ticket 50c8135's posting snapshots. Reaches the user through
+  // `applications` only, like status_events.
+  "application_postings",
   "resumes",
   "search_preferences",
   "seen_job_titles",
@@ -313,6 +327,22 @@ async function lockUserData(client: PoolClient, userId: string): Promise<void> {
        FOR UPDATE OF ars`,
     [userId],
   );
+
+  // application_postings (ticket 50c8135) has no user_id either and
+  // reaches the user through `applications` alone, so it is locked through
+  // that parent the same way status_events is. AFTER its only parent, same
+  // lock-ordering reasoning as application_resume_scores above: an
+  // app-side INSERT here (createApplicationFromSearch) takes FOR KEY SHARE
+  // on the referenced applications row, so with that row already locked
+  // FOR UPDATE such an insert blocks on a parent while holding nothing
+  // this transaction still needs.
+  await client.query(
+    `SELECT 1 FROM application_postings ap
+       JOIN applications a ON a.id = ap.application_id
+       WHERE a.user_id = $1
+       FOR UPDATE OF ap`,
+    [userId],
+  );
 }
 
 async function countUserData(client: PoolClient, userId: string): Promise<UserDataCounts> {
@@ -320,6 +350,7 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
     applications: number;
     status_events: number;
     application_resume_scores: number;
+    application_postings: number;
     resumes: number;
     search_preferences: number;
     seen_job_titles: number;
@@ -338,6 +369,9 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
        (SELECT count(*) FROM application_resume_scores ars
           JOIN applications a ON a.id = ars.application_id
           WHERE a.user_id = $1)::int AS application_resume_scores,
+       (SELECT count(*) FROM application_postings ap
+          JOIN applications a ON a.id = ap.application_id
+          WHERE a.user_id = $1)::int AS application_postings,
        (SELECT count(*) FROM resumes WHERE user_id = $1)::int AS resumes,
        (SELECT count(*) FROM search_preferences WHERE user_id = $1)::int AS search_preferences,
        (SELECT count(*) FROM seen_job_titles WHERE user_id = $1)::int AS seen_job_titles,
@@ -354,6 +388,7 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
     applications: row.applications,
     statusEvents: row.status_events,
     applicationResumeScores: row.application_resume_scores,
+    applicationPostings: row.application_postings,
     resumes: row.resumes,
     searchPreferences: row.search_preferences,
     seenJobTitles: row.seen_job_titles,
@@ -479,6 +514,7 @@ export function formatResult(result: ResetUserResult): string {
     ["applications", counts.applications],
     ["status_events", counts.statusEvents],
     ["application_resume_scores", counts.applicationResumeScores],
+    ["application_postings", counts.applicationPostings],
     ["resumes", counts.resumes],
     ["search_preferences", counts.searchPreferences],
     ["seen_job_titles", counts.seenJobTitles],

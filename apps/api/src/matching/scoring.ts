@@ -103,9 +103,45 @@ export const UNSCORED: ScoredJobFields = {
 };
 
 /**
- * The seam src/search/run.ts's trigger calls. Takes the NormalizedJob
- * already in memory at the moment a search creates an application --
- * never re-fetched -- and resolves with the columns to store.
+ * EVERYTHING SCORING READS OFF A POSTING, AND NOTHING ELSE (ticket
+ * 50c8135). Exactly the seven fields buildJobSuffix below interpolates
+ * into the prompt, taken structurally from NormalizedJob so every
+ * NormalizedJob already satisfies it and no adapter, test or call site
+ * changed shape to produce one.
+ *
+ * WHY THIS EXISTS AS ITS OWN TYPE, rather than ScoreJobFn simply taking a
+ * NormalizedJob the way it did before 50c8135. Two callers now produce
+ * scoring input, and only one of them has a NormalizedJob:
+ *
+ *  - src/search/run.ts scores a posting a source adapter JUST returned,
+ *    so it has the whole NormalizedJob in memory.
+ *  - src/search/missingScores.ts re-scores an (application, resume) pair
+ *    whose posting was seen on some earlier day and survives only as the
+ *    snapshot in `application_postings` -- which stores the scoring
+ *    inputs and deliberately not the rest of NormalizedJob (externalId,
+ *    dataSource, postedAt, salaryRange; see that migration's header).
+ *
+ * Widening the snapshot table to satisfy a type whose extra fields the
+ * prompt never reads would have been storage kept for the compiler's
+ * sake; FABRICATING those fields at read time (a made-up externalId, or
+ * captured_at passed off as postedAt) would have been worse, because a
+ * fabricated value cannot be told apart from a real one later. Narrowing
+ * the seam instead makes the real constraint explicit and enforced: if
+ * buildJobSuffix ever starts reading an eighth field, THIS type is what
+ * fails to compile, which is the signal that the snapshot table needs
+ * that field too.
+ */
+export type ScorableJob = Pick<
+  NormalizedJob,
+  "title" | "company" | "description" | "location" | "locationType" | "payType" | "commitment"
+>;
+
+/**
+ * The seam src/search/run.ts's trigger calls. Takes the posting's scoring
+ * fields -- for run.ts, the NormalizedJob already in memory at the moment
+ * a search creates an application, never re-fetched; for
+ * src/search/missingScores.ts, the stored snapshot of the same fields (see
+ * ScorableJob above) -- and resolves with the columns to store.
  *
  * MUST NEVER REJECT in a real implementation's intended use: run.ts's
  * caller (dispatchScoring) already treats a rejection as "leave the
@@ -116,7 +152,7 @@ export const UNSCORED: ScoredJobFields = {
  * src/resumes/analysis.ts's ResumeAnalyzer.analyze documents, rather than
  * relying on the caller's safety net.
  */
-export type ScoreJobFn = (job: NormalizedJob) => Promise<ScoredJobFields>;
+export type ScoreJobFn = (job: ScorableJob) => Promise<ScoredJobFields>;
 
 /**
  * Default for every caller that does not inject a real scorer (every test,
@@ -256,7 +292,7 @@ export const SCORING_PREAMBLE = [
  * so each falls back to "not stated" instead of interpolating `undefined`
  * into the prompt.
  */
-export function buildJobSuffix(job: NormalizedJob): string {
+export function buildJobSuffix(job: ScorableJob): string {
   return `\n\n${[
     "=== JOB POSTING ===",
     `Title: ${job.title}`,
@@ -435,7 +471,7 @@ export function createClaudeScoreJob(
     cache_control: { type: "ephemeral" },
   };
 
-  return async function scoreJob(job: NormalizedJob): Promise<ScoredJobFields> {
+  return async function scoreJob(job: ScorableJob): Promise<ScoredJobFields> {
     const response = await client.beta.messages.create({
       model: SCORING_MODEL,
       max_tokens: MAX_SCORING_OUTPUT_TOKENS,
