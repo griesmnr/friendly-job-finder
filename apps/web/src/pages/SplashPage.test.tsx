@@ -1039,13 +1039,12 @@ describe("SplashPage", () => {
       expect(nameInput.value).toBe("Frontend Resume");
 
       // Having just saved successfully, the field now matches
-      // savedResumeName again, so the button goes back to disabled with
-      // the same "nothing to save" reason -- the button and the "Saved."
-      // status line never disagree.
+      // savedResumeName again, so the button goes back to disabled. The
+      // status line says "Saved.", which is the explanation the disabled
+      // button needs, so the reason line must not render -- they would
+      // contradict if both appeared.
       expect(saveButton).toBeDisabled();
-      expect(screen.getByTestId("resume-name-save-button-reason").textContent).toMatch(
-        /no changes to save/i,
-      );
+      expect(screen.queryByTestId("resume-name-save-button-reason")).not.toBeInTheDocument();
     });
 
     it("shows 'Saving...' on the button itself while a save is in flight, matching nameSaveState", async () => {
@@ -1100,6 +1099,29 @@ describe("SplashPage", () => {
       await waitFor(() => {
         expect(screen.getByTestId("resume-name-save-status").textContent).toMatch(/saved/i);
       });
+    });
+
+    it("shows 'Saved.' alone after a successful save, with no reason line (ticket 5dad9d1)", async () => {
+      // Proves the generalised condition is load-bearing: the reason line
+      // must not render when nameSaveState !== "idle", because a status
+      // line is already on screen. This test fails if nameSaveState is not
+      // checked, or if only specific states are excluded on an enumeration
+      // list (like the old "!== 'saving' && !== 'error'" approach).
+      stubUploadAndNameSave({ name: "Saved Name" });
+      await renderSplash();
+      const nameInput = await uploadAndGetNameInput();
+
+      fireEvent.change(nameInput, { target: { value: "Saved Name" } });
+      fireEvent.click(screen.getByTestId("resume-name-save-button"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-name-save-status").textContent).toMatch(/saved/i);
+      });
+
+      // The status line is the explanation; the reason must not appear
+      // alongside it, even though hasUnsavedNameChange is false.
+      expect(screen.queryByTestId("resume-name-save-button-reason")).not.toBeInTheDocument();
+      expect(nameInput.value).toBe("Saved Name");
     });
 
     it("Enter still saves -- the existing keydown-triggered blur path is untouched by the new button", async () => {
