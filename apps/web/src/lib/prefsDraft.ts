@@ -208,10 +208,10 @@ const DRAFT_FIELD_GUARDS: {
   // Shape-only, same depth as every other array field above (titleInclude,
   // nearLocations, dataSources): this module validates "is it an array",
   // never each element's own fields. A malformed entry (missing `title` or
-  // `fromResumeName`) just renders no marker for that chip -- see the
-  // render-time `title-newly-added-note`/per-chip lookup, both of which
-  // read these fields defensively -- rather than invalidating the whole
-  // draft over a field that never reaches the server either way.
+  // `fromResumeName`, or not an object at all) just renders no marker for
+  // that chip -- see the render-time `title-chip-note` per-chip lookup,
+  // which reads these fields defensively -- rather than invalidating the
+  // whole draft over a field that never reaches the server either way.
   newlyAddedTitles: (value): value is NewlyAddedTitle[] => Array.isArray(value),
 };
 

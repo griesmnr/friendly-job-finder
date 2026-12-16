@@ -1089,7 +1089,9 @@ export default function PreferencesPage() {
     // attribution, if the exact same text were ever typed back in by
     // hand -- a small but needless resurrection this keeps from
     // happening.
-    setNewlyAddedTitles((current) => current.filter((entry) => values.includes(entry.title)));
+    setNewlyAddedTitles((current) =>
+      current.filter((entry) => entry?.title != null && values.includes(entry.title)),
+    );
   }
 
   // Only worth showing while suggestions could still land in the field --
@@ -1398,7 +1400,12 @@ export default function PreferencesPage() {
     //    diff the eventual combined answer against.
     //  - `pendingAddedResumeNameRef` (ticket b5ab1b8) records which
     //    resume's name to attribute that merge to, for the chip-level
-    //    "just added from <resume>" note.
+    //    "just added from <resume>" note. Only set when `suggestedTitles`
+    //    is non-null, for the same reason as the baseline above: a SECOND
+    //    add landing before the first one's analysis has settled nulls
+    //    this out instead of overwriting it, because the name slot is a
+    //    single value that can't correctly name two pending adds at once
+    //    -- see that branch's own comment (review F1).
     //
     // ONLY FOR A NOT-YET-`configured` USER, matching the suggestions
     // effect's own f1e686b early return exactly: a user with a saved
@@ -1410,8 +1417,17 @@ export default function PreferencesPage() {
     if (!configured) {
       if (suggestedTitles !== null) {
         previousSuggestedTitlesRef.current = suggestedTitles;
+        pendingAddedResumeNameRef.current = trimmedName;
+      } else {
+        // A second add before the first one's analysis finished -- the
+        // baseline above is deliberately left alone (see comment above),
+        // but the name slot is a single value that can only hold ONE
+        // resume's name. With two adds pending, naming either one here
+        // would misattribute the other's titles once both land. Fall back
+        // to the generic label instead (see its use below) rather than
+        // guess.
+        pendingAddedResumeNameRef.current = null;
       }
-      pendingAddedResumeNameRef.current = trimmedName;
       prefillDecidedRef.current = false;
       setSuggestedTitles(null);
       setResumeAnalysisNonce((current) => current + 1);
@@ -2050,8 +2066,13 @@ export default function PreferencesPage() {
                 // Every other ChipInput on this page (cities) omits this
                 // prop entirely, so it is completely unaffected.
                 chipNote={(value) => {
-                  const entry = newlyAddedTitles.find((candidate) => candidate.title === value);
-                  return entry ? `· just added from ${entry.fromResumeName}` : undefined;
+                  const entry = newlyAddedTitles.find((candidate) => candidate?.title === value);
+                  if (!entry) return undefined;
+                  const name =
+                    typeof entry.fromResumeName === "string"
+                      ? entry.fromResumeName
+                      : "a resume you just added";
+                  return `· just added from ${name}`;
                 }}
               />
               {suggestionsLoading && (

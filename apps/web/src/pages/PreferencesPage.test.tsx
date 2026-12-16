@@ -2935,6 +2935,66 @@ describe("PreferencesPage", () => {
       expect(api.suggestionCalls()).toBe(1);
     });
 
+    it("does not mis-attribute an earlier resume's titles when a second resume is added before the first one's analysis finishes (ticket b5ab1b8 review F1)", async () => {
+      // The exact failing timeline the reviewer proved: add Resume 1,
+      // then -- BEFORE its analysis settles -- add Resume 2. Both new
+      // titles used to read "just added from Resume 2" no matter which
+      // resume actually produced them, because pendingAddedResumeNameRef
+      // is a single slot overwritten on every add while the baseline
+      // (previousSuggestedTitlesRef) is correctly left alone across the
+      // second add. The fix: a second add that lands while the baseline
+      // is still "not yet re-snapshotted" (suggestedTitles === null)
+      // nulls the name slot too, so the generic `?? "a resume you just
+      // added"` fallback is used instead of a confidently wrong name.
+      const api = stubAnalysisApi({ suggestedTitles: ["Backend Engineer"], pending: false });
+      await renderReady();
+      await waitFor(() => {
+        expect(chipTexts()).toEqual(["Backend Engineer"]);
+      });
+
+      // Add #1 ("Resume 1", the page's own default name for the first
+      // add) -- suggestedTitles is non-null here, so the baseline is
+      // snapshotted and the name slot is set normally.
+      await addResumeOnPage(1);
+      await waitFor(() => {
+        expect(api.suggestionCalls()).toBe(2);
+      });
+      expect(saveButton()).toBeDisabled();
+
+      // Add #2 ("Resume 2") BEFORE Resume 1's analysis has settled --
+      // suggestedTitles is still null, so this is the mis-attribution
+      // window.
+      await addResumeOnPage(2);
+      await waitFor(() => {
+        expect(api.suggestionCalls()).toBe(3);
+      });
+
+      // Both resumes' analyses finish into one combined union answer --
+      // this API can't and doesn't attribute per-resume server-side,
+      // which is exactly why client-side naming was guessing in the
+      // first place.
+      api.finishAnalysis(["Backend Engineer", "Operations Analyst", "Management Analyst"]);
+      await advance(SUGGESTION_RETRY_DELAYS_MS[0]);
+
+      await waitFor(() => {
+        expect(chipTexts()).toEqual([
+          "Backend Engineer",
+          "Operations Analyst",
+          "Management Analyst",
+        ]);
+      });
+      const notes = screen.getAllByTestId("title-chip-note").map((el) => el.textContent);
+      // Never the F1 bug: both new chips confidently, and wrongly, named
+      // as having come from Resume 2.
+      expect(notes).not.toEqual(["· just added from Resume 2", "· just added from Resume 2"]);
+      // The honest fallback instead -- generic-but-true beats
+      // specific-but-wrong.
+      expect(notes).toEqual([
+        "· just added from a resume you just added",
+        "· just added from a resume you just added",
+      ]);
+    });
+
     it("does not gate Save for an already-configured user who adds a resume -- they are never offered suggestions at all", async () => {
       // Ticket f1e686b / design 56050f5: a user with a saved preferences
       // row never has suggestions fetched, so there is nothing for Save
@@ -3843,6 +3903,126 @@ describe("PreferencesPage", () => {
       // the banner, since the banner only ever reflects what the LOAD
       // effect found, not live persistence.
       expect(loadPrefsDraft("user-1")).toBeNull();
+    });
+
+    it("prunes newlyAddedTitles when its marked chip is removed, so the marker can't later reappear if the same title is typed back in by hand (ticket b5ab1b8 review F4, M3)", async () => {
+      // The commit message's claim, pinned: the reviewer's mutation M3
+      // (delete this prune) left 149/149 tests green before this test
+      // existed.
+      savePrefsDraft("user-1", {
+        titleInclude: ["Ops Analyst"],
+        nearLocations: [],
+        remoteOk: false,
+        expandNearbyCities: false,
+        dataSources: [],
+        minAnnualSalaryUsd: null,
+        minAnnualSalaryDraft: "",
+        titlesTouched: true,
+        newlyAddedTitles: [{ title: "Ops Analyst", fromResumeName: "Resume 1" }],
+      });
+
+      stubApi({ sessionUserId: "user-1" });
+      render(<PreferencesPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("prefs-draft-restored-banner")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("title-chip-note")).toHaveTextContent("· just added from Resume 1");
+
+      fireEvent.click(screen.getByRole("button", { name: "Remove Ops Analyst" }));
+
+      expect(screen.queryByTestId("title-chip-note")).not.toBeInTheDocument();
+      // Persisted too, not just this render -- the pruned entry doesn't
+      // survive into the next draft write.
+      expect(loadPrefsDraft("user-1")?.newlyAddedTitles).toEqual([]);
+    });
+
+    it("resets newlyAddedTitles on Discard even though the chip itself survives, because the server's own titleInclude already contains that title (ticket b5ab1b8 review F4, M4)", async () => {
+      // The commit message's other claim, pinned: the reviewer's mutation
+      // M4 (delete this reset) also left 149/149 green before this test
+      // existed. Server titleInclude deliberately already contains "Ops
+      // Analyst" so the chip survives Discard regardless of this reset --
+      // isolating the marker's own reset from the chip-removal path a
+      // less careful test could ride on instead.
+      savePrefsDraft("user-1", {
+        titleInclude: ["Ops Analyst"],
+        nearLocations: [],
+        remoteOk: false,
+        expandNearbyCities: false,
+        dataSources: [],
+        minAnnualSalaryUsd: null,
+        minAnnualSalaryDraft: "",
+        titlesTouched: true,
+        newlyAddedTitles: [{ title: "Ops Analyst", fromResumeName: "Resume 1" }],
+      });
+
+      stubApi({
+        preferences: { ...EMPTY_PREFERENCES, titleInclude: ["Ops Analyst"], configured: true },
+        sessionUserId: "user-1",
+      });
+      render(<PreferencesPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("prefs-draft-restored-banner")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("title-chip-note")).toHaveTextContent("· just added from Resume 1");
+
+      fireEvent.click(screen.getByTestId("prefs-draft-discard-button"));
+
+      // The chip survives -- it's also the server's own titleInclude.
+      expect(screen.getByText("Ops Analyst")).toBeInTheDocument();
+      // But its marker is gone: discardDraft resets newlyAddedTitles to
+      // the server snapshot's own `[]`, not merely titleInclude.
+      expect(screen.queryByTestId("title-chip-note")).not.toBeInTheDocument();
+    });
+
+    it("restores and renders a draft whose newlyAddedTitles entries are malformed ([null, {}, a half-shaped object]) instead of crashing the page (ticket b5ab1b8 review F2)", async () => {
+      // prefsDraft.ts validates newlyAddedTitles only at the "is it an
+      // array" depth (shape-only, same as every other array field there)
+      // -- a malformed ELEMENT is accepted by the validator. Before this
+      // fix, chipNote's `.find((candidate) => candidate.title === value)`
+      // and handleTitleChange's prune both read `entry.title` without a
+      // null check and threw during render/update -- and because
+      // PreferencesPage has no error boundary, that unmounted the whole
+      // tree to a blank page, recurring on every reload since the bad
+      // value lives in localStorage. Written directly to localStorage,
+      // not via savePrefsDraft, since savePrefsDraft's own type doesn't
+      // allow constructing this malformed a value.
+      window.localStorage.setItem(
+        "friendly-job-finder:prefs-draft:user-1",
+        JSON.stringify({
+          titleInclude: ["Ops Analyst"],
+          nearLocations: [],
+          remoteOk: false,
+          expandNearbyCities: false,
+          dataSources: [],
+          minAnnualSalaryUsd: null,
+          minAnnualSalaryDraft: "",
+          titlesTouched: true,
+          newlyAddedTitles: [null, {}, { title: "Ops Analyst", fromResumeName: {} }],
+        }),
+      );
+
+      stubApi({ sessionUserId: "user-1" });
+      render(<PreferencesPage />);
+
+      // The page renders -- the crash this pins would instead leave
+      // nothing in the DOM at all.
+      await waitFor(() => {
+        expect(screen.getByTestId("prefs-draft-restored-banner")).toBeInTheDocument();
+      });
+      expect(screen.getByText("Ops Analyst")).toBeInTheDocument();
+      // The malformed entry's non-string fromResumeName falls back to the
+      // same generic label the F1 fix uses, rather than interpolating
+      // "[object Object]" into the note.
+      expect(screen.getByTestId("title-chip-note")).toHaveTextContent(
+        "· just added from a resume you just added",
+      );
+
+      // Removing the chip exercises handleTitleChange's prune over the
+      // same malformed list without throwing either.
+      fireEvent.click(screen.getByRole("button", { name: "Remove Ops Analyst" }));
+      expect(screen.queryByText("Ops Analyst")).not.toBeInTheDocument();
     });
 
     it("does not persist a draft, and the resume-suggestions note still renders, when a first-time user's suggestions pre-fill titles and they type nothing (required fix 1)", async () => {
