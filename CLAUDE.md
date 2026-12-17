@@ -162,6 +162,14 @@ verdict, the findings that drove it, and anything left unfixed. Until that
 comment exists the reviewer's reasoning lives only in the PM's session
 context, and that context does not survive a container recreate.
 
+Ticket 16bc82a now persists the transcript across a rebuild, which weakens
+that last sentence without weakening the rule. **Do not relax it.** The
+transcript is still gone on the first recreate after 16bc82a, on any fresh
+clone, and any time the volume is removed; a transcript that was SIGKILLed
+mid-turn may not come back cleanly; and a verdict that lives only in a
+conversation is unreadable to Nicole and to every future session either way.
+git-bug is the durable record. The session is not.
+
 This is not hypothetical. On 2026-12-15 `recreate.sh` replaced the dev
 container while two reviewed branches were waiting at the gate (9627a52 and
 bcbb1ee). Both came back with their worktrees clean and their review-fix
@@ -233,6 +241,11 @@ with it. Two caveats:
 - The OAuth credential (`/root/.claude/.credentials.json`), `settings.json`,
   and `/root/.claude.json` are all outside the volume and are still lost on
   every rebuild, so re-authentication is still part of the routine.
+- A resumed transcript was killed mid-turn, possibly mid-tool-call, so
+  "resumed" is not the same as "intact". Before acting on anything a resumed
+  session appears to have been doing, re-establish where the work actually
+  got to from disk — the steps below are still the way to do that, they are
+  just no longer the only way to find out what the work was.
 
 When a session *does* land fresh, what follows is how it rebuilds its picture.
 

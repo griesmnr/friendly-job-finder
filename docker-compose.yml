@@ -302,8 +302,10 @@ services:
       # SECOND recreate onward. To confirm it took:
       #   docker volume ls | grep claude-projects-data
       #   docker compose exec dev ls -la /root/.claude/projects/-workspace/
-      # (empty on the first recreate, populated on the second), and
-      #   bash start.sh --check     # shows whether it would pass --continue
+      # (empty on the first recreate, populated on the second), and -- note
+      # this one runs INSIDE the container, unlike the two above it --
+      #   docker compose exec dev bash /workspace/start.sh --check
+      # which shows whether it would pass --continue.
       #
       # Deliberately NOT the whole /root/.claude directory. That would also
       # persist /root/.claude/.credentials.json -- today's re-auth-after-
