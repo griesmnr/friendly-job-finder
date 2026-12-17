@@ -135,6 +135,86 @@ export type ResumeUploadFormatCheck =
 export const MISSING_RESUME_FILE_MESSAGE = `No resume file was provided. Send the file as a \`${RESUME_UPLOAD_FILE_FIELD}\` part.`;
 
 /**
+ * WHAT A TRUNCATED UPLOAD IS TOLD -- and why it is NOT what an oversized
+ * or an unsupported one is told (ticket cac43a7).
+ *
+ * A truncated body is a body that ARRIVED INCOMPLETE: the request ended,
+ * or the multipart framing ran out, part-way through. Measured on `main`,
+ * both upload routes, with a body whose Content-Length was satisfied but
+ * whose closing boundary never came: HTTP 500, `{"statusCode":500,
+ * "error":"Internal Server Error","message":"Part terminated early due to
+ * unexpected end of multipart data"}` -- busboy's own phrasing, delivered
+ * through Fastify's default error handler.
+ *
+ * That is wrong in three separate ways, which is why this ticket treats
+ * it as its own answer rather than folding it into an existing one:
+ *
+ *  1. IT IS NOT A SERVER FAULT. Nothing in this app failed; a client sent
+ *     an incomplete request. A 500 tells a watcher of the logs, and the
+ *     person reading the page, that the app is broken when it is not --
+ *     and on the pre-auth door that is a brand-new visitor's first
+ *     impression.
+ *  2. IT IS RETRYABLE, AND NOTHING ELSE ON THIS DOOR IS. A refused format
+ *     will be refused again forever: the message has to redirect the user
+ *     to a different file. A truncated upload is the SAME file, cut off
+ *     by a flaky connection or a closed laptop lid, and the right advice
+ *     is the exact opposite -- send it again. A client that cannot tell
+ *     the two apart either retries something that can never work or
+ *     abandons something that would have worked second time.
+ *  3. apps/web ONLY SURFACES A SERVER MESSAGE ON A 400 (lib/api.ts's
+ *     readBadRequestMessage), so a 500 is shown as the generic "Something
+ *     went wrong. Mind trying again?" -- which is, by luck, roughly the
+ *     right advice, but says nothing about what happened and is the same
+ *     line the user would see for a genuine server fault.
+ *
+ * So: 400, with a code of its own, and copy that says "arrived
+ * incomplete" and "try again" rather than "wrong format" or "too big".
+ * Compare the two neighbours it must stay distinct from:
+ *   - OVERSIZED (a 2 GB file, or more than one part): 413, from
+ *     @fastify/multipart's own limit errors, unchanged by this ticket.
+ *     "What you sent is more than we accept" -- do not resend as-is.
+ *   - UNSUPPORTED/EMPTY/NOT-A-DOCX: 400 with its own code, from
+ *     checkResumeUploadFormat below. "What you sent is complete and we
+ *     read all of it, and it is not a resume we can use."
+ *
+ * NOT MENTIONING "multipart", "busboy", "boundary" OR ANY LIBRARY is
+ * deliberate and not merely tidiness. This is a pre-auth endpoint, so the
+ * body of a refusal is the one thing an anonymous caller can always read:
+ * it names no component, no path and no parser, and the fixed `error`
+ * code carries the detail for logs -- the same posture every other code
+ * in this module already takes.
+ */
+export const TRUNCATED_RESUME_UPLOAD_MESSAGE =
+  "That upload arrived incomplete -- it looks like the connection dropped part-way through. Please try uploading it again.";
+
+/** The fixed code for the message above. */
+export const TRUNCATED_RESUME_UPLOAD_ERROR = "truncated_upload";
+
+/**
+ * WHAT AN OVER-LONG FIELD IS TOLD (ticket cac43a7).
+ *
+ * busboy does not reject a field value over `limits.fieldSize`: it
+ * TRUNCATES it and sets `valueTruncated` on the part, and @fastify/
+ * multipart passes that through without erroring for a non-JSON field.
+ * Measured before this ticket with busboy's 1 MB default: a 1,200,000-byte
+ * `name` answered 400 only because the truncated 1 MB still failed
+ * validateResumeName's 200-character cap, and a 1,200,000-byte field under
+ * ANY OTHER NAME answered 200 with the truncation silently discarded.
+ *
+ * So the limit on its own produces no legible response at all, which is
+ * why collectResumeUploadParts turns `valueTruncated` into this refusal.
+ * It names the field rather than the byte count: the caller chose the
+ * field name, and a size in bytes is not something a person composing a
+ * form can act on.
+ */
+export function truncatedFieldRejection(fieldName: string): ResumeUploadRejection {
+  return {
+    error: "field_too_long",
+    message: `The \`${fieldName}\` field is too long. Send a shorter value and try again.`,
+  };
+}
+
+/**
  * Checks one uploaded file against the policy above, answering with the
  * content type to STORE or with the rejection to send.
  *

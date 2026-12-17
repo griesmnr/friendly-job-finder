@@ -395,7 +395,28 @@ describe("POST /resumes -- ownership (a real second user, not inspection)", () =
     expect(await allResumeRows()).toHaveLength(0);
   });
 
-  it("ignores a client-supplied userId field: the resume lands under the SESSION's user, never the named one", async () => {
+  /**
+   * A client naming the account its upload should land in gets nothing --
+   * ticket 3d76870 and 8749d39 are both shipped-and-fixed bugs in this
+   * exact area, so this is driven with a REAL second user and session.
+   *
+   * CHANGED BY TICKET cac43a7, deliberately: this used to assert 200 and
+   * then check the row landed under the attacker's own session, because
+   * every unknown field was read off the wire and IGNORED. With the
+   * multipart limits that ticket set (`fields: 1`, matching the one
+   * `name` field a real upload sends), a body carrying three spellings of
+   * `userId` alongside `name` has four fields and is refused outright at
+   * 413 before any of them is read. That is strictly stronger -- the
+   * attack is now unreachable rather than handled -- and the property this
+   * test exists for is unchanged and still asserted below: the attacker
+   * plants nothing, and the victim's own view stays empty. That a
+   * legitimate upload lands under the session's user is covered by the
+   * happy path above and by "keeps two real users' uploads separate"
+   * below; that an unknown field is still merely IGNORED where the
+   * one-field budget has room for it is covered in
+   * test/upload-limits.test.ts.
+   */
+  it("refuses a client-supplied userId field outright: nothing is planted, on either account", async () => {
     const app = buildApp({ logger: false });
     const attacker = await createUser("attacker@example.com");
     const victim = await createUser("victim@example.com");
@@ -417,12 +438,9 @@ describe("POST /resumes -- ownership (a real second user, not inspection)", () =
     ]);
 
     const response = await postResume(app, { sessionToken: attackerSession, body });
-    expect(response.statusCode).toBe(200);
+    expect(response.statusCode).toBe(413);
 
-    const rows = await allResumeRows();
-    expect(rows).toHaveLength(1);
-    expect(rows[0].user_id).toBe(attacker.id);
-    expect(rows[0].user_id).not.toBe(victim.id);
+    expect(await allResumeRows()).toHaveLength(0);
 
     // And the victim's own view of their resumes is empty -- read through
     // the real route with the victim's real session.
@@ -648,7 +666,20 @@ describe("POST /resumes -- malformed and oversize requests", () => {
     expect(await allResumeRows()).toHaveLength(0);
   });
 
-  it("413s a request carrying two file parts (app.ts's files: 1), same as the pre-auth route, and stores nothing", async () => {
+  /**
+   * CODE CHANGED BY TICKET cac43a7, status and outcome unchanged. busboy
+   * checks its `parts` counter BEFORE it classifies a part as a file or a
+   * field (lib/types/multipart.js: `if (++self._nparts > partsLimit)`
+   * precedes both the files and fields checks), so with `parts: 2` a
+   * name + two files request trips the parts limit on the same part that
+   * would have tripped the files limit, and reports FST_PARTS_LIMIT where
+   * it used to report FST_FILES_LIMIT. Still 413, still nothing stored,
+   * and no client of this app sends two files. `files: 1` is unchanged
+   * and still fires on its own for a two-file body with no `name` field
+   * -- but that shape is not what this test is about, and a request that
+   * sends two resumes is a bug on the client either way.
+   */
+  it("413s a request carrying two file parts, same as the pre-auth route, and stores nothing", async () => {
     const app = buildApp({ logger: false });
     const user = await createUser("twofiles@example.com");
     const session = await signInAs(user.id);
@@ -673,7 +704,7 @@ describe("POST /resumes -- malformed and oversize requests", () => {
     });
 
     expect(response.statusCode).toBe(413);
-    expect((response.json() as { code?: string }).code).toBe("FST_FILES_LIMIT");
+    expect((response.json() as { code?: string }).code).toBe("FST_PARTS_LIMIT");
     expect(await allResumeRows()).toHaveLength(0);
   });
 });

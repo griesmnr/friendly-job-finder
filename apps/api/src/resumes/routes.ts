@@ -34,7 +34,10 @@ import {
   MISSING_RESUME_FILE_MESSAGE,
   RESUME_UPLOAD_FILE_FIELD,
   type ResumeUploadRejection,
+  TRUNCATED_RESUME_UPLOAD_ERROR,
+  TRUNCATED_RESUME_UPLOAD_MESSAGE,
   checkResumeUploadFormat,
+  truncatedFieldRejection,
 } from "./upload-format.js";
 
 /**
@@ -180,7 +183,21 @@ interface AcceptedResumeFile {
   bytes: Buffer;
 }
 
-interface CollectedResumeUpload {
+/**
+ * What reading the body produced: either the parts, or a rejection the
+ * caller must answer with (ticket cac43a7).
+ *
+ * A discriminated result rather than a thrown error, matching
+ * gateResumeUpload and validateResumeName, for the reason that governs
+ * this whole collector: NOTHING may answer before the body has finished
+ * arriving, so the only thing it can do with a problem it notices
+ * mid-stream is remember it and hand it back once the loop is over.
+ */
+type CollectedResumeUpload =
+  | ({ ok: true } & CollectedResumeUploadParts)
+  | { ok: false; rejection: ResumeUploadRejection };
+
+interface CollectedResumeUploadParts {
   /** The `resume` file part, or null if no file arrived under that field. */
   file: UploadedResumeFile | null;
   /**
@@ -222,38 +239,140 @@ interface CollectedResumeUpload {
  * an UNAUTHENTICATED endpoint is an availability problem). That is why
  * nothing here returns early, however much more naturally it would read.
  *
- * `part.toBuffer()` can still throw @fastify/multipart's
- * RequestFileTooLargeError, which Fastify's default error handler maps to
- * 413 -- deliberately left uncaught, exactly as both routes did before.
+ * EVERY LIMIT ERROR @fastify/multipart RAISES IS LEFT TO FASTIFY, and the
+ * catch below is careful to keep it that way (ticket cac43a7).
+ * `part.toBuffer()` throws RequestFileTooLargeError (FST_REQ_FILE_TOO_LARGE)
+ * for an oversized file, and the iterator throws FST_FILES_LIMIT,
+ * FST_FIELDS_LIMIT or FST_PARTS_LIMIT when a request exceeds
+ * RESUME_UPLOAD_MULTIPART_LIMITS; Fastify's default error handler maps all
+ * four to 413, exactly as both routes did before. An over-long FIELD is the
+ * one limit with no error of its own -- busboy truncates instead of
+ * rejecting -- so it is turned into a refusal here, which is the only place
+ * that can see `valueTruncated`.
  */
 async function collectResumeUploadParts(request: FastifyRequest): Promise<CollectedResumeUpload> {
   let file: UploadedResumeFile | null = null;
   let rawName: unknown;
+  let truncatedField: string | null = null;
 
-  for await (const part of request.parts()) {
-    if (part.type === "file") {
-      if (part.fieldname !== RESUME_UPLOAD_FILE_FIELD || file !== null) {
-        // Either a file under the wrong field name (dropped, see above) or
-        // a second `resume` part -- the plugin's own `files: 1` limit
-        // (app.ts) 413s that before this runs, so the second case is
-        // defensive "keep the first" rather than silently overwriting it.
-        // Both must still consume the part's bytes so the stream drains.
-        await part.toBuffer();
-        continue;
+  try {
+    for await (const part of request.parts()) {
+      if (part.type === "file") {
+        if (part.fieldname !== RESUME_UPLOAD_FILE_FIELD || file !== null) {
+          // Either a file under the wrong field name (dropped, see above) or
+          // a second `resume` part -- the plugin's own `files: 1` limit
+          // (app.ts) 413s that before this runs, so the second case is
+          // defensive "keep the first" rather than silently overwriting it.
+          // Both must still consume the part's bytes so the stream drains.
+          await part.toBuffer();
+          continue;
+        }
+        file = {
+          fileName: part.filename,
+          contentType: part.mimetype,
+          bytes: await part.toBuffer(),
+        };
+      } else {
+        // REMEMBERED, NOT ANSWERED: an over-long field value is clipped by
+        // busboy at limits.fieldSize and flagged rather than raised (see
+        // truncatedFieldRejection's comment for the measurements), and
+        // returning here would abandon the rest of the body. The FIRST
+        // such field wins, so the message names a field the caller
+        // actually sent rather than whichever happened to come last.
+        if (part.valueTruncated && truncatedField === null) {
+          truncatedField = part.fieldname;
+        }
+        if (part.fieldname === "name") {
+          rawName = part.value;
+        }
       }
-      file = {
-        fileName: part.filename,
-        contentType: part.mimetype,
-        bytes: await part.toBuffer(),
-      };
-    } else if (part.fieldname === "name") {
-      rawName = part.value;
+      // Any other field (including a `userId` a client might try on the
+      // signed-in route) is read off the wire and ignored.
     }
-    // Any other field (including a `userId` a client might try on the
-    // signed-in route) is read off the wire and ignored.
+  } catch (err) {
+    // A BODY THAT STOPPED PART-WAY, not a limit. busboy raises a plain
+    // Error ("Part terminated early due to unexpected end of multipart
+    // data") when the framing ends early, and @fastify/multipart raises
+    // FST_MP_PREMATURE_CLOSE -- or Node an `aborted`/ECONNRESET -- when
+    // the socket goes away mid-upload, which is also what the request
+    // timeout (REQUEST_TIMEOUT_MS, src/app.ts) produces when it fires.
+    // All of those mean the same thing to a caller: what arrived was
+    // incomplete. See TRUNCATED_RESUME_UPLOAD_MESSAGE for why that gets
+    // its own 400 rather than the 500 `main` answered.
+    //
+    // ONLY THOSE. Anything carrying one of @fastify/multipart's own
+    // `FST_*` codes is RE-THROWN untouched, because those are the
+    // deliberate 413s above and swallowing one here would turn a refusal
+    // into a softer answer -- a new way past a limit, which is precisely
+    // what this ticket must not create. FST_MP_PREMATURE_CLOSE is the one
+    // FST_ code excluded from that, by name, because it IS the
+    // client-went-away case and is already a 400.
+    if (!isTruncatedUploadError(err)) throw err;
+    return {
+      ok: false,
+      rejection: {
+        error: TRUNCATED_RESUME_UPLOAD_ERROR,
+        message: TRUNCATED_RESUME_UPLOAD_MESSAGE,
+      },
+    };
   }
 
-  return { file, rawName };
+  if (truncatedField !== null) {
+    return { ok: false, rejection: truncatedFieldRejection(truncatedField) };
+  }
+
+  return { ok: true, file, rawName };
+}
+
+/**
+ * Whether a thrown value means "the body stopped arriving part-way"
+ * rather than "the request broke one of our limits" -- the discriminator
+ * collectResumeUploadParts' catch turns on (ticket cac43a7).
+ *
+ * AN ALLOWLIST OF WHAT COUNTS AS TRUNCATION, NOT A DENYLIST OF WHAT DOES
+ * NOT, and the difference matters. "Any Error without an FST_ code" would
+ * have been shorter and would also have swept up a genuine bug thrown
+ * from inside the loop -- a TypeError in this app's own code would then
+ * be reported to an anonymous caller as "your upload arrived incomplete"
+ * and would never surface as the 500 it is. That is the silent-failure
+ * shape this project keeps filing tickets about, and no test can catch
+ * it. The allowlist fails the other way: if a dependency upgrade changes
+ * one of these shapes, a truncated body reverts to the 500 `main`
+ * answered -- which test/upload-limits.test.ts asserts against directly,
+ * so the regression is a failing test rather than a silent one.
+ *
+ * THE THREE RECOGNIZED SHAPES, each verified against the running routes:
+ *  1. busboy's own end-of-data errors, raised when the multipart framing
+ *     stops before the closing boundary. Dicer constructs exactly two,
+ *     both plain Errors with no `code` and both ending in the same
+ *     phrase, and WHICH ONE ARRIVES DEPENDS ON WHERE THE BODY STOPPED:
+ *     cut in the middle of a part this app is reading gives "Part
+ *     terminated early due to unexpected end of multipart data"; cut
+ *     BETWEEN parts gives the bare "Unexpected end of multipart data",
+ *     capitalised. Both were measured against both routes -- a first
+ *     version of this check matched the phrase case-sensitively and so
+ *     caught only the first, which left a body truncated between parts
+ *     still answering 500 on POST /resumes. Hence the lowercasing, and
+ *     hence test/upload-limits.test.ts driving both cut positions rather
+ *     than one.
+ *  2. FST_MP_PREMATURE_CLOSE -- @fastify/multipart's own name for "the
+ *     request closed before the multipart data was fully parsed". The
+ *     one FST_ code excluded from the re-throw above, by name, because it
+ *     IS the client-went-away case and the plugin already scores it 400.
+ *  3. ECONNRESET -- Node's `aborted` error when the socket dies
+ *     mid-upload, which is also what REQUEST_TIMEOUT_MS firing produces
+ *     (measured: the `for await` settles with this rather than hanging).
+ *     Nothing reaches the client in that case, the socket being gone; it
+ *     is recognized so the handler finishes on the refusal path instead
+ *     of logging a server error for a client's disconnection.
+ */
+const BUSBOY_END_OF_DATA_SUFFIX = "unexpected end of multipart data";
+
+function isTruncatedUploadError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const code = (err as { code?: unknown }).code;
+  if (code === "FST_MP_PREMATURE_CLOSE" || code === "ECONNRESET") return true;
+  return code === undefined && err.message.toLowerCase().endsWith(BUSBOY_END_OF_DATA_SUFFIX);
 }
 
 /**
@@ -346,11 +465,17 @@ export function registerResumeRoutes(app: FastifyInstance, options: ResumeRouteO
    * to a 413 response on its own -- no explicit catch needed for that
    * case.
    *
-   * bodyLimit is still set per-route, same as the old stub: Fastify's own
-   * default (1MB) applies to the whole incoming request regardless of
-   * content type, independently of @fastify/multipart's own per-file
-   * limit, and would reject an ordinary resume file before multipart
-   * parsing ever got a look at it.
+   * bodyLimit is still set per-route, same as the old stub, but it does
+   * NOT bound this request -- CORRECTED, ticket cac43a7, which the
+   * 0c56e1f review explicitly left this comment to. Fastify enforces
+   * bodyLimit only in rawBody(), for string/buffer content-type parsers;
+   * @fastify/multipart's parser is a pass-through, so nothing ever
+   * compares a multipart body against it. It is kept because it is not
+   * dead for a NON-multipart POST to this URL (Fastify's JSON parser does
+   * go through rawBody). What actually bounds this request is
+   * RESUME_UPLOAD_MULTIPART_LIMITS (src/resumes/config.ts) plus
+   * REQUEST_TIMEOUT_MS (src/app.ts) -- see those for the numbers and the
+   * ~1 GB worst case they replaced.
    *
    * Reads the whole multipart body via request.parts(), not the simpler
    * request.file() (ticket 63b9edb, to support an optional `name` field
@@ -411,7 +536,19 @@ export function registerResumeRoutes(app: FastifyInstance, options: ResumeRouteO
         });
       }
 
-      const { file, rawName } = await collectResumeUploadParts(request);
+      // READING THE BODY CAN ITSELF REFUSE (ticket cac43a7), and that
+      // refusal is answered BEFORE the format gate on purpose: it means
+      // either the body stopped arriving part-way or a field was clipped
+      // at limits.fieldSize, and in the truncated case there is no
+      // trustworthy file to judge -- the gate would answer `missing_file`
+      // or `not_a_docx` about a file the client sent correctly and the
+      // network cut off. "Was the request readable at all?" precedes "is
+      // the file in it acceptable?".
+      const collected = await collectResumeUploadParts(request);
+      if (!collected.ok) {
+        return badRequest(reply, collected.rejection.error, collected.rejection.message);
+      }
+      const { file, rawName } = collected;
 
       // THE .docx GATE (ticket 87295d9). Nothing at all was checked here
       // before: a text/plain part was stored as a resume with a 200. See
@@ -609,14 +746,16 @@ export function registerResumeRoutes(app: FastifyInstance, options: ResumeRouteO
    *    the one limit that does what the ticket asked for, and the only
    *    part of the old claim that was true.
    *  - files: 1 (app.ts): a second file part answers 413 FST_FILES_LIMIT.
-   *  - parts: 1000 (@fastify/multipart's own default, not set by this app):
-   *    1,100 parts answers 413 FST_PARTS_LIMIT.
-   *  - fieldSize: busboy's 1MB default (also not set by this app) -- and it
-   *    does NOT reject. busboy TRUNCATES an over-long field value and
-   *    @fastify/multipart passes the truncation through on the part
-   *    (`valueTruncated`) without erroring for a non-JSON field, so a
-   *    1,200,000-byte field answers 200. Harmless for `name` specifically,
-   *    which validateResumeName caps at 200 characters either way.
+   *  - files: 1, fields: 1, parts: 2, fieldSize: 1 KiB -- all now SET,
+   *    with their reasoning, in RESUME_UPLOAD_MULTIPART_LIMITS
+   *    (src/resumes/config.ts), and all verified against both real routes:
+   *    a third part answers 413 FST_PARTS_LIMIT, a second field answers
+   *    413 FST_FIELDS_LIMIT, and an over-long field answers 400
+   *    field_too_long. Until ticket cac43a7 the last three were library
+   *    defaults (parts: 1000, busboy's 1 MB fieldSize) rather than
+   *    decisions, and fieldSize DOES NOT REJECT on its own -- busboy
+   *    truncates and flags `valueTruncated`, which is why
+   *    collectResumeUploadParts has to turn that flag into the refusal.
    *  - `bodyLimit` is a NO-OP on the multipart path. Fastify only enforces
    *    it in rawBody() for string/buffer content-type parsers
    *    (fastify/lib/content-type-parser.js); @fastify/multipart's parser is
@@ -627,19 +766,19 @@ export function registerResumeRoutes(app: FastifyInstance, options: ResumeRouteO
    *    non-multipart POST to this URL (Fastify's JSON parser does go
    *    through rawBody); it simply bounds nothing on the path that reaches
    *    the upload logic below.
+   *  - REQUEST_TIMEOUT_MS (src/app.ts): how long the client gets to finish
+   *    SENDING, which before ticket cac43a7 was forever.
    *
-   * So the TOTAL body size of a multipart upload is effectively unbounded
-   * here (~1000 parts x ~1MB of field value each), and no comment should
-   * claim otherwise. Deliberately NOT fixed on this ticket: the identical
-   * hole exists on POST /onboarding/resume above, where it matters more
-   * because that route is UNAUTHENTICATED, and ticket 87295d9 owns
-   * hardening it for both. That route's own doc comment, app.ts's
-   * registration comment and config.ts's MAX_RESUME_SIZE_BYTES comment all
-   * still carry the same wrong bodyLimit claim this one did -- left to
-   * 87295d9 rather than half-corrected from here. (The 10MB number itself
-   * is MAX_RESUME_SIZE_BYTES on this route rather than the sibling's
-   * inlined `10 * 1024 * 1024` literal; unifying that literal is ticket
-   * 81686fc's.)
+   * So the total body size of a multipart upload is ~10 MB + ~1 KiB +
+   * part headers. It used to be effectively unbounded (~1000 parts x ~1 MB
+   * of field value each), and the fix had to land on POST
+   * /onboarding/resume above too -- it matters more there, that route
+   * being UNAUTHENTICATED. That route's doc comment, app.ts's registration
+   * comment and config.ts's MAX_RESUME_SIZE_BYTES comment all carried the
+   * same wrong bodyLimit claim this one did and are corrected on the same
+   * ticket. (The 10MB number itself is MAX_RESUME_SIZE_BYTES on this route
+   * rather than the sibling's inlined `10 * 1024 * 1024` literal; unifying
+   * that literal is ticket 81686fc's.)
    *
    * OWNERSHIP comes from the session and ONLY from the session:
    * `request.authUser.id`, set by requireSession, is handed to
@@ -740,7 +879,16 @@ export function registerResumeRoutes(app: FastifyInstance, options: ResumeRouteO
         });
       }
 
-      const { file, rawName } = await collectResumeUploadParts(request);
+      // Same collector, and so the same truncated-body / over-long-field
+      // refusals as the pre-auth route, answered in the same place and
+      // for the same reason (see that route's comment). The limits
+      // themselves are plugin-wide, so neither surface can drift from the
+      // other.
+      const collected = await collectResumeUploadParts(request);
+      if (!collected.ok) {
+        return badRequest(reply, collected.rejection.error, collected.rejection.message);
+      }
+      const { file, rawName } = collected;
 
       // THE SAME .docx GATE as the pre-auth route, through the same
       // function (ticket 87295d9) -- Nicole's decision names BOTH upload

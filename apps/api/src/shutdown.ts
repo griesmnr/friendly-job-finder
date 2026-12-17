@@ -65,9 +65,12 @@ import type { FastifyInstance } from "fastify";
  * file or anything else:
  *   - `app.close()` itself (this is Fastify's own close, which runs
  *     BEFORE any onClose hook) waits for every in-flight HTTP request to
- *     finish, with no requestTimeout configured -- a stuck request blocks
- *     this step forever, before the 24s of drain budget above is even
- *     reached.
+ *     finish -- a stuck request blocks this step forever, before the 24s
+ *     of drain budget above is even reached. Ticket cac43a7 added a
+ *     REQUEST_TIMEOUT_MS (src/app.ts) and this comment used to say there
+ *     was none, but that bounds only how long a client may take to SEND a
+ *     request, not how long a handler may take to answer one, so it is no
+ *     bound on this step at all.
  *   - `deps.closePool()` (`pool.end()`, src/db/client.ts) waits for every
  *     checked-out connection to be released, with no statement_timeout
  *     configured -- a query that never returns blocks this step forever,
@@ -136,8 +139,9 @@ export interface ShutdownDeps {
  * `runShutdown`'s own promise, that calls `deps.forceExit` if
  * `app.close()` + every onClose drain + `deps.closePool()` haven't
  * ALL finished by `deps.hardDeadlineMs` (default SHUTDOWN_HARD_DEADLINE_MS).
- * This is what makes a stuck `app.close()` (an in-flight HTTP request with
- * no requestTimeout) or a stuck `closePool()` (a connection pool.end() is
+ * This is what makes a stuck `app.close()` (an in-flight HTTP request,
+ * which REQUEST_TIMEOUT_MS does not bound -- see this file's header) or a
+ * stuck `closePool()` (a connection pool.end() is
  * still waiting on) unable to hang the process forever, same as the three
  * onClose drains are already bounded -- those two steps otherwise have NO
  * bound of their own. Cleared the moment `runShutdown` settles, so a
