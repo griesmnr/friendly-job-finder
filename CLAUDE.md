@@ -340,6 +340,25 @@ Lint, test and build filters are unaffected; this is specifically about
 using a token-reducing filter as a search tool. A filter whose job is to
 drop output is the wrong instrument for proving an absence.
 
+### Related exception: do not diagnose a RED test run through `rtk`
+
+`rtk`'s test filter is built to show failures only, which is exactly what you
+want on a green-to-red transition and exactly wrong once something is already
+red. On 2026-12-16 a red `apps/api` gate produced **nine lines** through
+`rtk`: a duration, `ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL`, and the exit status.
+No test names, no assertion text, nothing to diagnose from — and the run had
+to be repeated from scratch (about 140 seconds, or 316 under the contention
+that caused the red in the first place) with raw `pnpm` before anything could
+be learned.
+
+So: use `rtk` to find out WHETHER the suite is green. The moment it is not,
+re-run the failing package with plain pnpm and capture it to a file:
+
+    pnpm --filter @friendly-job-finder/api test > /tmp/gate.log 2>&1
+
+Same principle as the exception above — a filter whose job is to drop output
+cannot be the instrument you reach for when you need the output.
+
 **Important**: Even in command chains with `&&`, use `rtk`:
 ```bash
 # ❌ Wrong
