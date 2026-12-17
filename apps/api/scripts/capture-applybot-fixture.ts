@@ -34,8 +34,10 @@
 //
 // WHY IT EXISTS, and why it is a script and not a one-time manual step:
 // the design doc is explicit that sanitised captures WILL drift as vendors
-// redesign (§6.7, §9), and that the only real alarm is a human looking on
-// purpose. This is that mechanism. Re-run it against the SAME posting (or
+// redesign (§3.1's "fixtures as a drift alarm"; §9.4 is the same idea
+// applied to the live adapter rather than the committed fixture), and that
+// the only real alarm is a human looking on purpose. This is that
+// mechanism. Re-run it against the SAME posting (or
 // a fresh one from the same vendor) when something looks off, then read
 // the `git diff` it prints -- that diff, not this script's exit code, is
 // the actual review step.

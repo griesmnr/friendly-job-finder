@@ -1278,7 +1278,7 @@ export function acceptAllowsResume(accept: string | null, resume: PlannedResume)
 // ---- Voluntary disclosures ----------------------------------------------
 
 /**
- * §4.1's last row and never-answer item 4. Auto ONLY on an exact option
+ * §4.1's `voluntary_disclosures` row and never-answer item 4. Auto ONLY on an exact option
  * match; blank when the stored value is NULL; blank when the form's
  * taxonomy has no matching option; Ask when such a question is required.
  *

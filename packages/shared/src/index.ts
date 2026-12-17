@@ -1047,12 +1047,14 @@ export type ApplyBotAskReason =
   | "salary_below_floor"
   /** The computed ask is outside the bound the app accepts. */
   | "salary_out_of_bounds"
-  // --- Design §6.6: the resume ---
-  /** A resume is required and resumeUploadConsent is false. */
+  // --- Design §6.6/§8: the resume ---
+  /** A resume is required and resumeUploadConsent is false (§6.6's own
+   * detection bullet). */
   | "resume_consent_withheld"
-  /** A resume is required and there is none to attach. */
+  /** A resume is required and there is none to attach -- §8's chooseResume
+   * seam having nothing to choose, not a §6.6 detection rule. */
   | "resume_missing"
-  /** The control's `accept` excludes the stored resume's type. */
+  /** The control's `accept` excludes the stored resume's type (§6.6). */
   | "resume_type_not_accepted";
 
 /**

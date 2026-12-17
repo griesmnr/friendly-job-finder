@@ -3,9 +3,11 @@
   Design §6.1: a required field with no stored answer. Requiredness is
   signalled three independent ways at once here (native `required`,
   `aria-required="true"`, and a trailing "*" in the label text), matching
-  the measured fact that real ATSes don't agree on one mechanism
-  (Greenhouse uses aria-required + trailing "*"; Ashby uses the plain
-  `required` attribute -- see docs/applybot-form-filling.md §2.1, §6.1).
+  the measured fact that real ATSes don't agree on one mechanism --
+  Greenhouse uses aria-required plus a trailing "*" (design doc
+  §2.1) -- so this fixture layers all three onto one control, per §6.1's
+  own detection rule, rather than picking the one mechanism any single
+  vendor happens to use.
   The field's label deliberately names something no reasonable preference
   model would store an answer for ahead of time, so a pause here can only
   be explained by "required, unanswered", not by #2's "absent from the
