@@ -286,13 +286,22 @@ export const SCORE_REFETCH_INTERVAL_MS = 5000;
  * as the request took, with `scorePollActiveRef` held true -- i.e. the
  * dashboard silently stopped picking up further scores for the rest of
  * the mount's lifetime, not merely until this deadline. `pollSearchStatus`'s
- * own `getSearchStatus()` call had the identical gap. Both are closed now:
- * every checkpoint in the loop runs at least every SCORE_REFETCH_INTERVAL_MS
- * REGARDLESS of how slow (or hung) any one `refetchApplications()` call
- * is, because that call itself can no longer take longer than
- * `REQUEST_TIMEOUT_MS` to settle -- so the episode still ends within one
- * such interval of this deadline, exactly as this comment always claimed,
- * and that claim is now actually true in the hung-request case too.
+ * own `getSearchStatus()` call had the identical gap. Both are closed now,
+ * but BE PRECISE ABOUT WHAT "closed" BOUGHT, because an earlier revision of
+ * this very comment overstated it and the adversarial review caught it. The
+ * loop body is sequential: sleep SCORE_REFETCH_INTERVAL_MS, checkpoint,
+ * `await refetchApplications()` (now <= REQUEST_TIMEOUT_MS), checkpoint. So
+ * checkpoints run at least every SCORE_REFETCH_INTERVAL_MS +
+ * REQUEST_TIMEOUT_MS -- 20s, not 5s -- and the worst case is a deadline
+ * falling just after the pre-refetch checkpoint, which the post-refetch
+ * checkpoint then catches, so the episode ends within REQUEST_TIMEOUT_MS
+ * (15s) of this deadline, not within one SCORE_REFETCH_INTERVAL_MS of it.
+ * The honest framing: the bound went from UNBOUNDED -- wedged for the rest
+ * of the mount -- to deadline + 15s. That is a complete fix of the defect.
+ * It is not the tighter bound the sentence here used to assert, and the
+ * difference matters, because this is the HONESTY NOTE that exists in the
+ * first place because a previous review found this comment claiming more
+ * than the code delivered.
  *
  * Ten minutes: comfortably past the 28-second, 64-pair run this ticket's
  * own dogfooding evidence measured (scores written across 00:43:09-
@@ -311,8 +320,10 @@ export const SCORE_REFETCH_TIMEOUT_MS = 600_000;
  * `pollSearchStatus`, and `listApplications()` inside `refetchApplications`
  * (shared by both `pollSearchStatus` and `pollOutstandingScores`). Before
  * this ticket, NEITHER call carried any `AbortSignal`/timeout (see
- * api.ts's module comment and `SCORE_REFETCH_TIMEOUT_MS`'s own "HONESTY
- * NOTE" above for the exact gap), so one hung response left whichever
+ * `timeoutSignal`'s doc comment in api.ts -- NOT that file's module
+ * comment, which is about CORS and API_BASE_URL and says nothing about
+ * signals -- and `SCORE_REFETCH_TIMEOUT_MS`'s own "HONESTY NOTE" above
+ * for the exact gap), so one hung response left whichever
  * loop was awaiting it suspended on that single `await` for the rest of
  * the mount's lifetime: `finally` never ran, `pollLoopActiveRef`/
  * `scorePollActiveRef` never cleared, and nothing short of a full reload
@@ -1525,9 +1536,12 @@ export default function DashboardPage() {
    * run's own to leak or to race against the episode boundary. Because
    * the per-tick wait (SCORE_REFETCH_INTERVAL_MS, a plain `setTimeout`
    * with no network dependency) always produces a checkpoint at least
-   * that often, the loop can never run more than one
-   * SCORE_REFETCH_INTERVAL_MS past `deadline` -- including the case this
-   * comment used to call out as unbounded, before ticket aea524a: if
+   * that often, the loop can never run more than
+   * SCORE_REFETCH_INTERVAL_MS + REQUEST_TIMEOUT_MS past a checkpoint, and
+   * can never run more than REQUEST_TIMEOUT_MS past `deadline` itself (the
+   * deadline falls just after one checkpoint; the next one catches it) --
+   * including the case this comment used to call out as unbounded, before
+   * ticket aea524a: if
    * `refetchApplications()` itself is slow, it can now only ever be AS
    * slow as `REQUEST_TIMEOUT_MS` (see that constant's own doc comment),
    * because `listApplications()` is called with that budget and resolves
