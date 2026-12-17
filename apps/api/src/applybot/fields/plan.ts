@@ -130,14 +130,11 @@ export interface FillPlanInput {
  * `direct` polarity; ask whenever the polarity is `negated` AND the
  * preference is in this set.
  *
- * NOTE A CONTRADICTION IN THE DESIGN DOCUMENT, resolved here in favour of
- * the decision: §4.1's `requiresSponsorship` row still says "Auto,
- * including the inverted phrasings ... because the inversion is
- * mechanical". §3.1 rule 2, Nicole's recorded decision on 70dd4a6, and
- * this ticket's own body all say ASK on a negated `requiresSponsorship`.
- * The decision is later and explicit, and it is the thing that makes
- * never-answer item 8 true as written, so it wins; §4.1's row is stale on
- * that one point.
+ * §4.1's `requiresSponsorship` row used to contradict this (it said Auto
+ * even on the inverted phrasing); that row was corrected under ticket
+ * `6cd010b` and now agrees with §3.1 rule 2 and §10.1 -- Ask on `negated`,
+ * Auto on `direct`. No implementation change was needed; this file already
+ * matched the decision.
  *
  * "Plus any clearance field if one is ever stored" -- none is. A clearance
  * question therefore has no key for either layer to name, so it is

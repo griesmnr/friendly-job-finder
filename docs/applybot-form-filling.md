@@ -700,7 +700,7 @@ design depends on it completely.
 | `city`, `currentLocation` | "Location (City)", "Where are you based" | **Auto** for a free-text input. **Ask** for a typeahead/enum that requires picking one of a fixed list that may not contain the user's answer. |
 | `linkedinUrl`, `githubUrl` | LinkedIn / GitHub / "urls[...]" | **Auto.** Blank if unset. |
 | `authorizedToWorkInUs` | "Are you authorised to work in the US?" (yes/no) | **Auto** when the control is a yes/no and the question is unambiguously about US work authorisation. **Ask** when it is an enum of authorisation *types* (measured: Vercel's "Please choose the option that describes your work authorization"), or when the country is not the US. A boolean cannot pick among four visa categories. |
-| `requiresSponsorship` | "Will you require visa sponsorship now or in the future?" | **Auto**, including the inverted phrasings ("Do you have the right to work without sponsorship?"), because the stored field is phrased positively and the inversion is mechanical. |
+| `requiresSponsorship` | "Will you require visa sponsorship now or in the future?" | **Auto** for the direct phrasing — the stored field is phrased positively, so matching it to the question is mechanical. **Ask** on the inverted phrasing ("Do you have the right to work without sponsorship?") — §3.1 rule 2, §10.1. |
 | `usCitizen` | "Are you a US citizen?" | **Auto.** |
 | `canStartImmediately` | "Can you start immediately?" / "Notice period" | **Auto** for the yes/no. **Ask** for a date or a notice period in weeks — we store a boolean, not a date. |
 | `willingToRelocate` | "Willing to relocate?" | **Auto.** |
@@ -718,6 +718,20 @@ design depends on it completely.
 | `resumeUploadConsent` | gates the file upload | **Not a form field.** If `false`, the resume is not attached, and a form that requires one **Asks**. |
 | `voluntary_disclosures.*` (race, gender, veteran, disability, pronouns) | EEO / self-identification sections | **Auto only on an exact option match**: the form must offer an option that means the same thing as the stored value. If the stored value is `NULL`, **leave blank** — never "decline to answer", which is a different answer. If the form's taxonomy has no matching option (measured: Ashby's "Hispanic or Latine", "Neurodivergent"; Vercel's sexual-orientation and transgender questions, which we do not store at all), **leave blank**. If such a question is *required*, **Ask**. |
 | — (nothing stored) | Cover letter, "why us", any essay, any attestation, any password, any payment field, any question not above | **Never auto.** Required → Ask. Optional → Blank. |
+
+**The `requiresSponsorship` row above is corrected; it used to contradict
+§3.1 and §10.1.** An earlier version of this row said "**Auto**, including
+the inverted phrasings … because the inversion is mechanical" — full stop,
+no `Ask`. That clause was superseded by Nicole's decision of 2026-12-10
+(§3.1 rule 2, recorded again in §10.1): a *negated* eligibility question —
+`requiresSponsorship` among them — is `Ask`, not `Auto`, because the
+two-layer agreement that makes other polarity inversions safe to auto-fill
+does not hold here (§3.1's third failure mode: both layers read the same
+label, so a hidden or spoofed negation flips them together while the human
+sees the direct question). Flagged by the sonnet auditor of `86b656a`,
+fixed here (`6cd010b`). Only the inverted-phrasing clause was wrong — the
+direct phrasing's `Auto` above is unchanged and the reasoning for it still
+holds.
 
 **Why the floor is Ask-only, added after review.** It is the one value in
 the table where §3's "worst case is the wrong stored value in the wrong
