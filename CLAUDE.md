@@ -162,6 +162,14 @@ verdict, the findings that drove it, and anything left unfixed. Until that
 comment exists the reviewer's reasoning lives only in the PM's session
 context, and that context does not survive a container recreate.
 
+Ticket 16bc82a now persists the transcript across a rebuild, which weakens
+that last sentence without weakening the rule. **Do not relax it.** The
+transcript is still gone on the first recreate after 16bc82a, on any fresh
+clone, and any time the volume is removed; a transcript that was SIGKILLed
+mid-turn may not come back cleanly; and a verdict that lives only in a
+conversation is unreadable to Nicole and to every future session either way.
+git-bug is the durable record. The session is not.
+
 This is not hypothetical. On 2026-12-15 `recreate.sh` replaced the dev
 container while two reviewed branches were waiting at the gate (9627a52 and
 bcbb1ee). Both came back with their worktrees clean and their review-fix
@@ -214,11 +222,32 @@ Always `--no-ff`: the merge commit is the record of the review decision. Rejecti
 
 ## Session Recovery
 
-Claude's session dies whenever the dev container is replaced — `recreate.sh`,
-a Docker Desktop restart, a crash. This has happened several times and will
-happen again, so treat it as routine, not as an incident. `/workspace` is a
-bind mount: git history, branches, worktrees, uncommitted WIP and git-bug
-tickets are all on disk and survive untouched. Only the conversation dies.
+Claude's running process dies whenever the dev container is replaced —
+`recreate.sh`, a Docker Desktop restart, a crash. This has happened several
+times and will happen again, so treat it as routine, not as an incident.
+`/workspace` is a bind mount: git history, branches, worktrees, uncommitted
+WIP and git-bug tickets are all on disk and survive untouched.
+
+Since ticket 16bc82a (2026-12-16) the **transcript** survives too, in the
+named volume `claude-projects-data` mounted at `/root/.claude/projects`, so
+`start.sh` will normally resume the conversation instead of starting a new
+one — Claude's `memory/` directory lives under that same path and comes back
+with it. Two caveats:
+
+- **The first recreate after 16bc82a landed still starts fresh.** A named
+  volume is initialized from the image, not from the writable layer of the
+  container being replaced, and the transcript from before the merge is in
+  that writable layer. Expected once; it is the fix working, not failing.
+- The OAuth credential (`/root/.claude/.credentials.json`), `settings.json`,
+  and `/root/.claude.json` are all outside the volume and are still lost on
+  every rebuild, so re-authentication is still part of the routine.
+- A resumed transcript was killed mid-turn, possibly mid-tool-call, so
+  "resumed" is not the same as "intact". Before acting on anything a resumed
+  session appears to have been doing, re-establish where the work actually
+  got to from disk — the steps below are still the way to do that, they are
+  just no longer the only way to find out what the work was.
+
+When a session *does* land fresh, what follows is how it rebuilds its picture.
 
 A new PM session rebuilds its picture of the world from disk, in this order,
 before touching anything:
@@ -310,6 +339,25 @@ the test file written to prove it had been removed.
 Lint, test and build filters are unaffected; this is specifically about
 using a token-reducing filter as a search tool. A filter whose job is to
 drop output is the wrong instrument for proving an absence.
+
+### Related exception: do not diagnose a RED test run through `rtk`
+
+`rtk`'s test filter is built to show failures only, which is exactly what you
+want on a green-to-red transition and exactly wrong once something is already
+red. On 2026-12-16 a red `apps/api` gate produced **nine lines** through
+`rtk`: a duration, `ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL`, and the exit status.
+No test names, no assertion text, nothing to diagnose from — and the run had
+to be repeated from scratch (about 140 seconds, or 316 under the contention
+that caused the red in the first place) with raw `pnpm` before anything could
+be learned.
+
+So: use `rtk` to find out WHETHER the suite is green. The moment it is not,
+re-run the failing package with plain pnpm and capture it to a file:
+
+    pnpm --filter @friendly-job-finder/api test > /tmp/gate.log 2>&1
+
+Same principle as the exception above — a filter whose job is to drop output
+cannot be the instrument you reach for when you need the output.
 
 **Important**: Even in command chains with `&&`, use `rtk`:
 ```bash

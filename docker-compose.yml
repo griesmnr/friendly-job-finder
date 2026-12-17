@@ -274,6 +274,64 @@ services:
       POSTGRES_PORT: 5432
     volumes:
       - .:/workspace
+      # Ticket 16bc82a: everything Claude Code keeps under /root/.claude is
+      # on THIS container's own filesystem, not the `.:/workspace` bind
+      # mount above, so it was dying on every rebuild -- verified 2026-12-15
+      # by checking the timestamps on a freshly-recreated container: every
+      # file in /root/.claude was newer than the container itself. That
+      # included /root/.claude/projects/-workspace/*.jsonl (the session
+      # transcripts `claude --continue` needs) and, nested under that same
+      # tree, /root/.claude/projects/-workspace/memory/ (Claude's
+      # persistent-memory directory, advertised as surviving a rebuild and
+      # in practice not).
+      #
+      # Fix: a named Docker volume (NOT a second bind mount into
+      # /workspace -- transcripts and memory are not project files, must
+      # never land in the repo or `git status`, and can get large).
+      # Mounted at /root/.claude/projects specifically, not the whole
+      # /root/.claude, so the memory directory comes along for free since
+      # it already lives underneath projects/-workspace/ -- one volume
+      # covers both things this ticket needs to survive a rebuild.
+      #
+      # EXPECT THE FIRST RECREATE AFTER THIS LANDS TO STILL LOSE THE
+      # SESSION. A named volume is initialized from the IMAGE, not from the
+      # writable layer of the container being replaced, and today's
+      # transcripts are in that writable layer. So the next recreate.sh
+      # still finds nothing, start.sh still prints "no previous session
+      # found", and that is this fix working, not failing. It pays from the
+      # SECOND recreate onward. To confirm it took:
+      #   docker volume ls | grep claude-projects-data
+      #   docker compose exec dev ls -la /root/.claude/projects/-workspace/
+      # (empty on the first recreate, populated on the second), and -- note
+      # this one runs INSIDE the container, unlike the two above it --
+      #   docker compose exec dev bash /workspace/start.sh --check
+      # which shows whether it would pass --continue.
+      #
+      # Deliberately NOT the whole /root/.claude directory. That would also
+      # persist /root/.claude/.credentials.json -- today's re-auth-after-
+      # every-rebuild annoyance is exactly this OAuth credential NOT
+      # surviving in anything durable. Putting it in a named volume removes
+      # that annoyance but creates a new fact: a live credential that
+      # outlives the container indefinitely. Be precise about what does and
+      # does not change, because the obvious framing overstates it -- a
+      # named volume lives in the same Docker Desktop VM, on the same Mac,
+      # as the container's own writable layer, so this is NOT a move across
+      # a trust boundary. What changes is DURATION: nothing this repo runs
+      # ever removes the volume (recreate.sh uses `up -d --force-recreate
+      # --build dev`, never `down -v`), so the token would sit there across
+      # every future container with no expiry anyone here enforces (see
+      # postgres's env_file comment above for the same instinct applied to
+      # Postgres).
+      # That trade-off is Nicole's to make, not this ticket's to assume, so
+      # it is deliberately NOT made here: this volume stops at `projects/`.
+      # history.jsonl, shell-snapshots/ and plugins/ are accepted losses of
+      # the same conservative call -- none of them hold a credential, but
+      # none of them were asked for either, and the subset this ticket
+      # commits to is exactly `projects/` (memory included). Revisit by
+      # widening the mount, not by swapping it for the whole directory,
+      # if Nicole decides the re-auth tax outweighs the credential-at-rest
+      # risk.
+      - claude-projects-data:/root/.claude/projects
     working_dir: /workspace
     tty: true
     stdin_open: true
@@ -281,3 +339,6 @@ services:
 volumes:
   postgres-data:
   postgres-test-data:
+  # See the comment on `dev`'s volumes above (ticket 16bc82a) for why this
+  # is scoped to /root/.claude/projects rather than all of /root/.claude.
+  claude-projects-data:
