@@ -337,8 +337,21 @@ review caught it by using raw git.
 **For any question of the form "does this value exist anywhere in history",
 use raw git, not `rtk`:**
 
-    git cat-file --batch-all-objects --batch | grep -F -f needles.txt
-    git log -p --all | grep -F -f needles.txt
+    git cat-file --batch-all-objects --batch | grep -aF -o -f needles.txt
+    git log -p --all | grep -aF -f needles.txt
+
+**The `-a` is not optional, and this file recommended the command without it
+until 2026-12-16.** GNU grep refuses to search input it considers binary and
+reports that on stderr, not stdout — so without `-a` the object-database scan
+returns exit 1 and no output *no matter what the objects contain*. Measured
+on this repo: the string `friendly-job-finder` returns **0** matches without
+`-a` and **1150** with it. A zero from the `-a`-less command is evidence of
+nothing at all.
+
+**Always run a positive control.** Search for a string you know is present and
+confirm it is found, before you trust a zero for the string you care about.
+This is cheap and it is the only thing that distinguishes "not there" from
+"the instrument is blind".
 
 The first is stronger: it walks every object in the object database whether
 reachable from a ref or not, so it also catches dangling blobs an amended
@@ -346,6 +359,15 @@ commit left behind. Pair it with `grep -rn` over the working tree, since a
 value can be absent from history and present in the current source — which
 is exactly how the same secret came back a second time, re-committed into
 the test file written to prove it had been removed.
+
+It then happened a THIRD time, on 2026-12-16, in a new shape worth naming:
+the PM removed a friend's name from a script, wrote a git-bug comment
+reporting the removal, and **quoted the name verbatim in that comment**.
+git-bug comments are git objects, so the write-up put the value back into the
+object database, reachable from the bug's own ref. The audit that was supposed
+to catch this was the `-a`-less command above, which cannot catch anything.
+So: when reporting the removal of a value, **do not quote the value.** Say
+what shape it was and where it was. The report is itself a commit.
 
 Lint, test and build filters are unaffected; this is specifically about
 using a token-reducing filter as a search tool. A filter whose job is to
