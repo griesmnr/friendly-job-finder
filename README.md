@@ -245,20 +245,9 @@ Use the dedicated test database instead:
 # port from the one `pnpm dev` uses.
 docker compose up -d postgres-test
 
-# One-time (or after adding a migration): migrate the TEST database, not
-# the real one -- note the overridden POSTGRES_* vars.
-#
-# Inside the dev container:
-POSTGRES_HOST=postgres-test POSTGRES_PORT=5432 \
-POSTGRES_USER=jobsearch_test POSTGRES_PASSWORD=jobsearch_test POSTGRES_DB=jobsearch_test \
-pnpm --filter @friendly-job-finder/api migrate:up
-
-# On the Mac host (outside Docker), use the published port instead:
-POSTGRES_HOST=localhost POSTGRES_PORT=5433 \
-POSTGRES_USER=jobsearch_test POSTGRES_PASSWORD=jobsearch_test POSTGRES_DB=jobsearch_test \
-pnpm --filter @friendly-job-finder/api migrate:up
-
-# Every test run: same override, plus ALLOW_TEST_DB_TRUNCATE=1.
+# Every test run: the POSTGRES_* override, plus ALLOW_TEST_DB_TRUNCATE=1.
+# That is the whole setup -- there is no migrate:up step to remember any
+# more (see "Each run gets its own database" below).
 #
 # Inside the dev container:
 ALLOW_TEST_DB_TRUNCATE=1 \
@@ -279,3 +268,69 @@ set, re-checked on every run -- so a plain `pnpm -r test` run against
 whatever `.env` already has configured (your real dev database) fails
 loudly instead of deleting anything. See that file and `.env.example`'s
 "Postgres (tests)" section for the full reasoning.
+
+### Each run gets its own database (ticket `fcfd39a`)
+
+The commands above are unchanged, and if you are running the suite alone
+you can stop reading here. What changed underneath is that `POSTGRES_DB` is
+no longer the database the tests run in.
+
+`apps/api`'s vitest `globalSetup` (`apps/api/test/setup/per-run-database.ts`)
+creates a brand-new database for each suite invocation, named
+`vt_<worktree>_p<pid>_t<time>_r<random>_test`, migrates it from
+`apps/api/migrations/`, runs the suite against it, and drops it at the end.
+`POSTGRES_DB` is the database it connects *through* to issue that
+`CREATE DATABASE`; it is never written to. The generated name always ends
+in `_test`, so the guard above applies to it completely unmodified.
+
+Two consequences worth knowing:
+
+- **No `migrate:up` against the test database any more.** The suite
+  migrates its own, from scratch, every run (~150ms for 31 migrations
+  in-process, versus 12.6s through a cold `pnpm migrate:up`). A migration
+  you just added is picked up with no extra step.
+- **Two agents can run suites at the same time.** Measured on this repo:
+  two full `apps/api` suites started simultaneously, both green at
+  2003 passed / 15 skipped, 156s wall clock for the pair against 124s for
+  one alone -- so pairing costs about 1.24x per suite and still finishes
+  well ahead of running them back to back.
+
+This fixes two distinct failure modes that both used to surface as a
+confusing red on somebody else's work. The *transient* one is two runs
+interleaving their `TRUNCATE`s (`deadlock detected`, duplicate keys, FK
+violations). The *persistent* one is a `migrate:up` from an unmerged
+worktree leaving a table behind in `jobsearch_test`, which
+`scripts/reset-user.ts`'s live foreign-key audit then reads as drift --
+that one survives every truncation and reds every later run until somebody
+drops the table, and serializing suite runs would not have prevented it at
+all.
+
+What it does **not** fix: CPU contention. Two suites on one machine still
+compete, and `waitFor`-based React tests in `apps/web` touch no database
+yet still fail under load. A run that takes materially longer than its
+baseline (~130s for `apps/api`) is reporting contention, and a red from
+such a run should be re-measured on a quiet machine before it is believed.
+
+Housekeeping, in the rare case you need it:
+
+```bash
+# Keep this run's database instead of dropping it, to inspect what the
+# suite left behind. The run prints the name; it is swept automatically
+# once it is two hours old, so this cannot accumulate.
+#
+# You will also see vt_*_test databases you did not ask to keep. A run
+# that is interrupted leaks one -- a plain Ctrl-C does it, and so does any
+# tool that times out and kills the run, which is routine here because the
+# suite takes ~2 minutes. That is expected, not a sign of damage; the next
+# run sweeps anything over two hours old.
+KEEP_TEST_DATABASE=1 ALLOW_TEST_DB_TRUNCATE=1 \
+POSTGRES_HOST=postgres-test POSTGRES_PORT=5432 \
+POSTGRES_USER=jobsearch_test POSTGRES_PASSWORD=jobsearch_test POSTGRES_DB=jobsearch_test \
+pnpm --filter @friendly-job-finder/api test
+
+# List what is on the test container right now. Anything named vt_*_test
+# that is more than two hours old is swept by the next run; anything else
+# was made by hand and is yours to remove.
+PGPASSWORD=jobsearch_test psql -h postgres-test -p 5432 -U jobsearch_test \
+  -d jobsearch_test -tAc "SELECT datname FROM pg_database ORDER BY 1"
+```

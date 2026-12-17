@@ -4,6 +4,15 @@ export default defineConfig({
   test: {
     environment: "node",
     include: ["test/**/*.test.ts", "src/**/*.test.ts"],
+    // Ticket fcfd39a: creates a freshly-migrated Postgres database for THIS
+    // invocation, points POSTGRES_DB at it, and drops it afterwards, so two
+    // suites running at once cannot see each other's rows OR each other's
+    // schema. See that file's header for the measurements and for why a
+    // database per run beat a schema per run, a container per run and a
+    // serializing lock. No-ops (leaving POSTGRES_DB exactly as given) when
+    // the run would not have been allowed to truncate anyway, which keeps
+    // "POSTGRES_* unset" working as the way to run the non-database files.
+    globalSetup: ["test/setup/per-run-database.ts"],
     // Makes a live Anthropic API call from any test impossible (ticket
     // c025609) -- see the file's own header.
     setupFiles: ["test/setup/no-live-anthropic.ts"],
@@ -16,12 +25,15 @@ export default defineConfig({
     // so it shows up as an occasional unexplained failure rather than a
     // reproducible one.
     //
-    // The alternatives are worse for now: a schema or database per worker
-    // means teaching the pool and the migration runner about it, and
-    // avoiding TRUNCATE in favour of per-test unique data makes every
-    // suite's setup more elaborate to buy back a few hundred milliseconds
-    // on a suite this size. Revisit when the suite is slow enough that
-    // anyone notices.
+    // fcfd39a's per-run database does NOT make this safe to turn on. It
+    // isolates one INVOCATION from another; inside a single invocation
+    // every file still shares that one database, so parallel files would
+    // still interleave their TRUNCATEs -- the same bug, just moved inside
+    // the process boundary. Fixing that means giving each worker its own
+    // database (globalSetup cannot: it runs once per invocation, not once
+    // per worker) or dropping TRUNCATE in favour of per-test unique data,
+    // which the ticket puts explicitly out of scope. Revisit when the suite
+    // is slow enough that anyone notices.
     fileParallelism: false,
   },
 });
