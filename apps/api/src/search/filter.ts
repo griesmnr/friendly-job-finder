@@ -239,11 +239,17 @@ const ASHBY_STYLE_INTERVAL = /^(?:(\d+(?:\.\d+)?)\s*)?(year|month|week|hour)s?$/
  * seen on any real board checked -- see lever.ts's mapSalaryRange and
  * mapPayType comments, and the committed Outreach/Match Group fixtures).
  * Lever's own mapPayType deliberately doesn't hardcode that one literal
- * (it substring-matches "hour"/"salary" so a hypothetical "per-hour..."
- * still classifies correctly); this mirrors that discipline rather than
- * matching only the one string observed, so a future "per-month-salary"
- * or "per-week-salary" annualizes correctly the first time it's seen
- * instead of silently falling back to "ambiguous". */
+ * either, but it does so by SUBSTRING-matching ("hour"/"salary"), so a
+ * hypothetical "per-hour..." still classifies correctly there. This
+ * function does NOT mirror that -- substring-matching here would also
+ * annualize something like "per hour" or "annual-salary" that this file
+ * has never actually seen, which is more guessing than the real evidence
+ * supports. Instead this is an EXACT match against the closed set of four
+ * periods, which is the stricter and safer choice for a function whose
+ * output changes which postings get excluded: it still generalizes one
+ * step past the single "per-year-salary" literal observed (to
+ * "per-month-salary"/"per-week-salary"/"per-hour-salary" on the chance
+ * Lever ever sends one), just without mapPayType's substring leniency. */
 const LEVER_STYLE_INTERVAL = /^per-(year|month|week|hour)-salary$/;
 
 /** How many of each unit occur in a year, for annualizing an Ashby-style
@@ -298,8 +304,10 @@ const UNITS_PER_YEAR: Record<string, number> = {
  *    lever.ts's mapSalaryRange/mapPayType): `"per-year-salary"` is the
  *    only value any real board checked has sent, but `"per-month-salary"`/
  *    `"per-week-salary"`/`"per-hour-salary"` annualize the same way on the
- *    chance Lever ever sends one, mirroring mapPayType's own
- *    not-hardcoded-to-the-one-literal discipline.
+ *    chance Lever ever sends one -- an EXACT match against that closed
+ *    set of four, not mapPayType's own looser substring match (see
+ *    LEVER_STYLE_INTERVAL's own comment for why the two deliberately
+ *    differ).
  */
 function annualMultiplierForInterval(interval: string | undefined): number | null {
   if (interval === undefined) return null;

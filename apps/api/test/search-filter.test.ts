@@ -280,6 +280,15 @@ describe("passesMinSalary: real per-adapter interval literals (ticket 1d9d78b)",
     ).toBe(false);
   });
 
+  it("Recruitee's real 'month' does NOT exclude when the range clears the threshold (ticket 1d9d78b review F4 -- monthly is where a mis-annualization is most visible, at 12x)", () => {
+    // $10,000/month == $120,000/year -- above a $100k threshold. If this
+    // were ever wrongly compared as if $10,000 were already annual, it
+    // would be wrongly excluded; annualizing correctly keeps it shown.
+    expect(
+      passesMinSalary({ salaryRange: { min: 10_000, max: 10_000, interval: "month" } }, 100_000),
+    ).toBe(true);
+  });
+
   it("Recruitee's real 'year' (recruitee.ts mapSalaryRange; real topicsoftwaredevelopment fixture) annualizes and excludes a sub-threshold range", () => {
     expect(
       passesMinSalary({ salaryRange: { min: 60_000, max: 80_000, interval: "year" } }, 100_000),
@@ -304,12 +313,30 @@ describe("passesMinSalary: real per-adapter interval literals (ticket 1d9d78b)",
     ); // $20/hour * 2,080 == $41,600/year
   });
 
-  it("Lever's 'per-<unit>-salary' family extends beyond the one real literal seen, mirroring mapPayType's own not-hardcoded-to-one-literal discipline", () => {
+  it("Ashby's real 'NONE' sentinel (ticket 1d9d78b review F3) is UNRECOGNIZED and does not exclude, even at a threshold the raw max would read as 'too low'", () => {
+    // Real literal, not synthetic: ashby-real-response-ramp.json carries
+    // "interval": "NONE" on its EquityPercentage compensation components
+    // (e.g. the fixture's feaef96f-... component) -- the one place in the
+    // whole corpus where an adapter's raw response actually contains a
+    // non-numeric sentinel for this field, rather than a plain unit name.
+    // ashby.ts's own mapSalaryRange only ever reads a "Salary"-typed
+    // component (never "EquityPercentage"), so "NONE" doesn't reach a real
+    // NormalizedJob.salaryRange.interval through that adapter today -- but
+    // annualMultiplierForInterval must not rely on that routing holding
+    // forever, any more than it relies on usajobs.ts's own "PD" filtering
+    // (see that interval's own comment above). This is exactly the real
+    // adapter sentinel ticket 1d9d78b's own complaint named: the ambiguity
+    // side was pinned only with synthetic strings ("PD", "whenever"), never
+    // a real one.
+    expect(passesMinSalary({ salaryRange: { min: 50, max: 50, interval: "NONE" } }, 100_000)).toBe(
+      true,
+    );
+  });
+
+  it("Lever's 'per-<unit>-salary' family extends beyond the one real literal seen, as an EXACT match against the closed set of four periods (not mapPayType's looser substring match -- see LEVER_STYLE_INTERVAL's own comment)", () => {
     // "per-month-salary"/"per-week-salary"/"per-hour-salary" have no real
     // fixture yet (only "per-year-salary" has been observed on any board
-    // checked), but the parser is deliberately generic across the unit,
-    // same reasoning as lever.ts's mapPayType substring-matching "hour"/
-    // "salary" instead of only the one literal string.
+    // checked), but the parser is deliberately generic across the unit.
     expect(
       passesMinSalary(
         { salaryRange: { min: 3_000, max: 3_000, interval: "per-month-salary" } },
