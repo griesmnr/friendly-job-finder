@@ -6,6 +6,7 @@ import {
   getApplicationPreferences,
   getApplicationPreferencesNudgeDismissed,
   getPreferences,
+  getSearchStatus,
   getSession,
   getSuggestedTitles,
   getVoluntaryDisclosures,
@@ -280,6 +281,145 @@ describe("listApplications", () => {
     const result = await listApplications();
 
     expect(result.ok).toBe(false);
+  });
+
+  /**
+   * Ticket aea524a: `timeoutMs` is the mechanism DashboardPage's two poll
+   * loops rely on to never hang forever on this call -- see
+   * `timeoutSignal`'s own doc comment in api.ts. These two tests pin that
+   * mechanism at this function's own boundary, independent of anything
+   * DashboardPage does with it: (1) omitting the option must not change
+   * `fetch`'s call at all (no regression for every other, unrelated
+   * caller), and (2) passing it must actually reach `fetch` as a real,
+   * abortable `AbortSignal`.
+   */
+  describe("timeoutMs (ticket aea524a)", () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it("passes no signal at all when timeoutMs is omitted -- this function's pre-aea524a behavior, byte-for-byte", async () => {
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ applications: [], pagination: {} }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+
+      await listApplications();
+
+      const [, init] = fetchMock.mock.calls[0] as [string, RequestInit | undefined];
+      expect(init?.signal).toBeUndefined();
+    });
+
+    it("aborts the request once timeoutMs elapses, surfacing the same failure result as any other network error", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const fetchMock = vi
+          .fn()
+          .mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+            // A real `fetch` never resolves a request its own signal has
+            // aborted -- it rejects. This mock mirrors that contract
+            // exactly, rather than asserting on the signal's `aborted` flag
+            // directly, so the test exercises the same catch-and-report
+            // path a real hang would.
+            return new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener("abort", () => {
+                reject(init.signal?.reason ?? new DOMException("aborted", "AbortError"));
+              });
+            });
+          });
+        vi.stubGlobal("fetch", fetchMock);
+
+        const resultPromise = listApplications({ timeoutMs: 5000 });
+        await vi.advanceTimersByTimeAsync(5500);
+        const result = await resultPromise;
+
+        expect(result).toEqual({ ok: false, status: 0 });
+        const [, init] = fetchMock.mock.calls[0] as [string, RequestInit | undefined];
+        expect(init?.signal).toBeInstanceOf(AbortSignal);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+});
+
+describe("getSearchStatus", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("returns the parsed status on a 200", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ running: true, lastRun: null }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      ),
+    );
+
+    await expect(getSearchStatus()).resolves.toEqual({
+      ok: true,
+      data: { running: true, lastRun: null },
+    });
+  });
+
+  it("returns a failure result instead of throwing when fetch itself rejects", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+
+    await expect(getSearchStatus()).resolves.toEqual({ ok: false, status: 0 });
+  });
+
+  /** Same two aea524a guarantees as listApplications' own `timeoutMs` describe above. */
+  describe("timeoutMs (ticket aea524a)", () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it("passes no signal at all when timeoutMs is omitted", async () => {
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ running: false, lastRun: null }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+
+      await getSearchStatus();
+
+      const [, init] = fetchMock.mock.calls[0] as [string, RequestInit | undefined];
+      expect(init?.signal).toBeUndefined();
+    });
+
+    it("aborts the request once timeoutMs elapses, surfacing the same failure result as any other network error", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const fetchMock = vi
+          .fn()
+          .mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+            return new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener("abort", () => {
+                reject(init.signal?.reason ?? new DOMException("aborted", "AbortError"));
+              });
+            });
+          });
+        vi.stubGlobal("fetch", fetchMock);
+
+        const resultPromise = getSearchStatus({ timeoutMs: 5000 });
+        await vi.advanceTimersByTimeAsync(5500);
+        const result = await resultPromise;
+
+        expect(result).toEqual({ ok: false, status: 0 });
+        const [, init] = fetchMock.mock.calls[0] as [string, RequestInit | undefined];
+        expect(init?.signal).toBeInstanceOf(AbortSignal);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 });
 

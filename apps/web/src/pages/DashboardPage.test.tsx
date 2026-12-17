@@ -15,6 +15,7 @@ import { STATUS_ROW_ACCENT_CLASS } from "@/components/dashboard/statusVisuals";
 import { FIRST_SEARCH_PREFS_SAVE_FLAG } from "@/pages/PreferencesPage";
 import DashboardPage, {
   ApplicationRow,
+  REQUEST_TIMEOUT_MS,
   SCORE_REFETCH_INTERVAL_MS,
   SCORE_REFETCH_TIMEOUT_MS,
   SEARCH_STATUS_POLL_DELAYS_MS,
@@ -6862,6 +6863,10 @@ describe("DashboardPage", () => {
           );
           const callsAfterDeadExpiry = applicationsCallCount;
           expect(callsAfterDeadExpiry).toBeGreaterThan(50);
+          // Ticket aea524a: the episode genuinely ending (its deadline
+          // passing with the pair still unscored) is exactly the case
+          // `scoreRefetchStalled` exists for.
+          expect(screen.getByTestId("score-refetch-stalled")).toBeInTheDocument();
 
           // PROBE2 step 2: confirmed stopped, on its own, before anything
           // else happens.
@@ -6887,6 +6892,11 @@ describe("DashboardPage", () => {
           await waitFor(() => {
             expect(screen.getAllByTestId("resume-score-bar-pending")).toHaveLength(2);
           });
+          // Ticket aea524a: a genuinely new, freshly-armed episode clears
+          // the PRIOR episode's stalled flag -- it has no bearing on
+          // whether THIS one will stall too, and this one hasn't had the
+          // chance to yet.
+          expect(screen.queryByTestId("score-refetch-stalled")).not.toBeInTheDocument();
           const callsAfterNewRun = applicationsCallCount;
 
           // PROBE2 step 4: the new pair's score lands. On the REJECTED
@@ -7128,6 +7138,292 @@ describe("DashboardPage", () => {
           // in this file, now also confirmed under StrictMode.
           await advanceInChunks(5 * SCORE_REFETCH_INTERVAL_MS, SCORE_REFETCH_INTERVAL_MS);
           expect(applicationsCallCount).toBe(3);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+    });
+
+    describe("request timeouts on the dashboard's poll loops (ticket aea524a)", () => {
+      /**
+       * Simulates a request that never answers on its own -- the exact
+       * shape a real hung backend produces against a `fetch` carrying an
+       * `AbortSignal`: the returned promise settles ONLY if/when `signal`
+       * fires its `abort` event (matching real `fetch`'s own contract,
+       * which rejects with an AbortError-shaped exception the instant its
+       * signal aborts), and otherwise never settles at all. Used for every
+       * call this suite wants to "hang" -- a call made with no signal at
+       * all (api.ts's `timeoutSignal` returns `undefined` when no
+       * `timeoutMs` is passed) hangs with no way to ever resolve, which is
+       * deliberately true to the pre-aea524a defect this whole describe
+       * exists to disprove: this file's own fetch mock has no choice but
+       * to leave such a call dangling forever, same as the request itself
+       * would.
+       */
+      function hangingResponse(signal: AbortSignal | null | undefined): Promise<Response> {
+        return new Promise<Response>((_resolve, reject) => {
+          if (!signal) return;
+          if (signal.aborted) {
+            reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+            return;
+          }
+          signal.addEventListener("abort", () => {
+            reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+          });
+        });
+      }
+
+      /** Same shape as the score-refetch-loop describe's own helper above. */
+      function preferencesResponse() {
+        return jsonResponse({
+          configured: true,
+          titleInclude: [],
+          nearLocations: [],
+          remoteOk: false,
+          dataSources: [],
+        });
+      }
+
+      /** Same chunked-advance helper as the score-refetch-loop describe above (see its own doc comment there for why a single multi-hundred-thousand-ms jump is the wrong tool). */
+      async function advanceInChunks(totalMs: number, chunkMs: number) {
+        let advanced = 0;
+        while (advanced < totalMs) {
+          const step = Math.min(chunkMs, totalMs - advanced);
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(step);
+          });
+          advanced += step;
+        }
+      }
+
+      it("a hung GET /search/status does not wedge pollSearchStatus's single-flight ref for the rest of the mount -- it times out, tells the user, and a LATER click starts a fresh loop with no remount (ticket aea524a)", async () => {
+        // Before this ticket: getSearchStatus() carried no AbortSignal at
+        // all, so a hung response left pollSearchStatus's `await` (and
+        // therefore pollLoopActiveRef) suspended for the rest of the
+        // mount's lifetime -- the button would stay disabled/spinning
+        // forever, with no way back short of a reload. This test proves
+        // that is no longer true, at the 600,000ms scale the house
+        // discipline requires: it advances a fake clock a full ten
+        // minutes PAST the point this loop should have recovered, then
+        // demonstrates the ref is genuinely free by starting a second,
+        // real search from the same mount.
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          const empty: ListApplicationsResponse = {
+            applications: [],
+            pagination: { limit: 20, offset: 0, total: 0 },
+          };
+          const completedRun = {
+            id: "run-1",
+            triggeredBy: "manual" as const,
+            startedAt: "2026-12-16T00:00:00.000Z",
+            completedAt: "2026-12-16T00:00:05.000Z",
+            newApplicationCount: 0,
+            sources: {},
+            error: null,
+          };
+
+          // Toggled from false -> true partway through the test, once the
+          // recovery click should see a WORKING /search/status.
+          let searchStatusHealthy = false;
+          let searchStatusCallCount = 0;
+          const fetchMock = vi
+            .fn()
+            .mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+              const url = typeof input === "string" ? input : input.toString();
+              if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+                return Promise.resolve(preferencesResponse());
+              }
+              if (url.includes("/search/run")) {
+                return Promise.resolve(jsonResponse({ started: true }, 202));
+              }
+              if (url.includes("/search/status")) {
+                searchStatusCallCount += 1;
+                if (searchStatusHealthy) {
+                  return Promise.resolve(
+                    jsonResponse(statusResponse({ running: false, lastRun: completedRun })),
+                  );
+                }
+                // Every unhealthy call hangs unless its own signal aborts --
+                // this covers BOTH the mount-time loadSearchStatus() call
+                // (no signal; genuinely hangs forever, which is fine, it's
+                // never awaited by this test) and pollSearchStatus's own
+                // call (carries REQUEST_TIMEOUT_MS's signal).
+                return hangingResponse(init?.signal);
+              }
+              if (url.includes("/applications")) {
+                return Promise.resolve(jsonResponse(empty));
+              }
+              return Promise.resolve(jsonResponse(empty));
+            });
+          vi.stubGlobal("fetch", fetchMock);
+
+          render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("run-search-now-button")).toBeInTheDocument();
+          });
+
+          fireEvent.click(screen.getByTestId("run-search-now-button"));
+          await waitFor(() => {
+            expect(screen.getByTestId("run-search-now-spinner")).toBeInTheDocument();
+          });
+          const callsAtClick = searchStatusCallCount;
+          // The click's own startPollLoop issues pollSearchStatus's first
+          // getSearchStatus() immediately -- it's already in flight, hung,
+          // by the time the spinner shows.
+          expect(callsAtClick).toBeGreaterThanOrEqual(1);
+
+          // Advance past REQUEST_TIMEOUT_MS -- the hung request's own
+          // AbortSignal.timeout fires, fetch rejects, getSearchStatus()
+          // resolves `{ ok: false, status: 0 }` instead of hanging
+          // forever. pollSearchStatus's existing `!result.ok` branch then
+          // stops the loop and surfaces searchStatusUncertain.
+          await advanceInChunks(REQUEST_TIMEOUT_MS + 2000, 1000);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("search-status-uncertain")).toBeInTheDocument();
+          });
+          expect(screen.getByTestId("run-search-now-button")).not.toBeDisabled();
+          // Exactly one getSearchStatus() call was made for this hang --
+          // the loop stopped on the FIRST failure rather than retrying
+          // against the same hanging mock (pollSearchStatus has no retry
+          // policy; it stops on any failed status check).
+          expect(searchStatusCallCount).toBe(callsAtClick);
+
+          // THE 600,000ms-SCALE PROOF: advance a full ten minutes further.
+          // Nothing re-wedges, nothing fires again on its own -- nothing
+          // SHOULD, the loop already stopped -- and critically the ref it
+          // released stays released; it is not merely coincidentally
+          // `false` right now.
+          await advanceInChunks(600_000, 5000);
+          expect(searchStatusCallCount).toBe(callsAtClick);
+          expect(screen.getByTestId("run-search-now-button")).not.toBeDisabled();
+
+          // RECOVERY, not just "the ref happens to read false": a second,
+          // real click -- ten minutes and one hang later, same mount, no
+          // remount -- starts a genuine new loop and runs it to a normal
+          // completion. This is the acceptance criterion itself: "release
+          // the single-flight refs on that failure path, so the loop can
+          // recover rather than needing a remount."
+          searchStatusHealthy = true;
+          fireEvent.click(screen.getByTestId("run-search-now-button"));
+          await waitFor(() => {
+            expect(screen.getByTestId("run-search-now-button")).not.toBeDisabled();
+          });
+          await waitFor(() => {
+            expect(screen.getByTestId("search-status-last-run")).toBeInTheDocument();
+          });
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("a hung GET /applications does not wedge pollOutstandingScores's single-flight ref for the rest of the mount -- every attempt times out, the loop keeps ticking, and it still gives up (visibly) on its own SCORE_REFETCH_TIMEOUT_MS schedule (ticket aea524a)", async () => {
+        // Before this ticket: listApplications() carried no AbortSignal at
+        // all, so a hung /applications response left pollOutstandingScores
+        // suspended on its VERY FIRST refetch -- scorePollActiveRef never
+        // cleared, and the loop never reached a second tick, let alone its
+        // own SCORE_REFETCH_TIMEOUT_MS checkpoint. Every /applications
+        // call this test's mock answers (after the one, unsignaled
+        // mount-time load) hangs unless its own signal aborts -- proving
+        // the loop survives not merely one hang but EVERY attempt it ever
+        // makes, for the entire 600,000ms episode, and still ends on
+        // schedule rather than being stuck forever on attempt #1.
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          const unscored: ListApplicationsResponse = {
+            applications: [
+              makeApplication({
+                id: "app-1",
+                company: "Acme Co",
+                role: "Engineer",
+                resumeScores: [makeResumeScore({ resumeId: "r1", matchScore: null })],
+                bestMatchScore: null,
+              }),
+            ],
+            pagination: { limit: 20, offset: 0, total: 1 },
+          };
+
+          let signaledApplicationsCallCount = 0;
+          const fetchMock = vi
+            .fn()
+            .mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+              const url = typeof input === "string" ? input : input.toString();
+              if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+                return Promise.resolve(preferencesResponse());
+              }
+              if (url.includes("/search/status")) {
+                return Promise.resolve(
+                  jsonResponse(statusResponse({ running: false, lastRun: null })),
+                );
+              }
+              if (url.includes("/applications")) {
+                if (!init?.signal) {
+                  // The one, unsignaled mount-time loadApplications() call:
+                  // answers normally so the page actually has the unscored
+                  // pair to poll on in the first place.
+                  return Promise.resolve(jsonResponse(unscored));
+                }
+                // Every one of pollOutstandingScores's own refetches (via
+                // refetchApplications, which DOES pass REQUEST_TIMEOUT_MS)
+                // hangs unless aborted.
+                signaledApplicationsCallCount += 1;
+                return hangingResponse(init.signal);
+              }
+              return Promise.resolve(jsonResponse(unscored));
+            });
+          vi.stubGlobal("fetch", fetchMock);
+
+          render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("resume-score-bar-pending")).toBeInTheDocument();
+          });
+          expect(signaledApplicationsCallCount).toBe(0);
+
+          // The loop's first tick (SCORE_REFETCH_INTERVAL_MS) issues its
+          // first signaled refetch, which hangs for REQUEST_TIMEOUT_MS
+          // before timing out; the loop then sleeps ANOTHER
+          // SCORE_REFETCH_INTERVAL_MS before its second attempt -- so
+          // reaching attempt #2 needs two interval-sleeps plus the first
+          // attempt's own timeout, not just one of each.
+          await advanceInChunks(
+            2 * SCORE_REFETCH_INTERVAL_MS + REQUEST_TIMEOUT_MS + 3000,
+            SCORE_REFETCH_INTERVAL_MS,
+          );
+          // Proof this did not wedge on attempt #1: a second attempt has
+          // already happened by now.
+          expect(signaledApplicationsCallCount).toBeGreaterThanOrEqual(2);
+          expect(screen.getByTestId("resume-score-bar-pending")).toBeInTheDocument();
+          expect(screen.queryByTestId("score-refetch-stalled")).not.toBeInTheDocument();
+
+          // THE 600,000ms-SCALE PROOF: advance well past the episode's own
+          // deadline. Every single attempt across this entire window hung
+          // -- if timing out one attempt only deferred the wedge instead
+          // of genuinely curing it, the call count would have frozen long
+          // before this point. It does not: dozens of attempts happen.
+          await advanceInChunks(
+            SCORE_REFETCH_TIMEOUT_MS + 5 * (SCORE_REFETCH_INTERVAL_MS + REQUEST_TIMEOUT_MS),
+            SCORE_REFETCH_INTERVAL_MS,
+          );
+          const callsAfterDeadline = signaledApplicationsCallCount;
+          expect(callsAfterDeadline).toBeGreaterThan(15);
+          // Still honestly pending -- the deadline gives up, it never
+          // fabricates a score.
+          expect(screen.getByTestId("resume-score-bar-pending")).toBeInTheDocument();
+          // THE OTHER ACCEPTANCE CRITERION: the user learns something
+          // happened, instead of this just going quiet the way it did
+          // before aea524a.
+          await waitFor(() => {
+            expect(screen.getByTestId("score-refetch-stalled")).toBeInTheDocument();
+          });
+
+          // And the bound is real, not a pause: advance a long way
+          // further and confirm the loop has genuinely stopped, not just
+          // gone quiet for a while.
+          await advanceInChunks(600_000, SCORE_REFETCH_INTERVAL_MS);
+          expect(signaledApplicationsCallCount).toBe(callsAfterDeadline);
         } finally {
           vi.useRealTimers();
         }
