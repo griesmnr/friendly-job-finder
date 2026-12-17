@@ -1162,7 +1162,7 @@ describe("never-answer items 11-13: bot checks, credentials and payment", () => 
 // Design §4.2: the scoping principle.
 // ==========================================================================
 
-describe("section 4.2 scoping: walk the inventory, never the preference model", () => {
+describe("§4.2 scoping: walk the inventory, never the preference model", () => {
   it("a user with every salary preference NULL applies cleanly to a form with no pay question", () => {
     // The named test §4.4 item 4 requires. Getting this wrong would make
     // the bot useless on most postings.
@@ -1297,7 +1297,7 @@ describe("section 4.2 scoping: walk the inventory, never the preference model", 
 // Design §3.1: the agreement rule, and the visible-text rules.
 // ==========================================================================
 
-describe("section 3.1: nothing fills on one reading", () => {
+describe("§3.1: nothing fills on one reading", () => {
   const emailControl = ctrl({
     controlId: "email",
     kind: "email",
@@ -1457,7 +1457,7 @@ describe("section 3.1: nothing fills on one reading", () => {
   });
 });
 
-describe("section 3.1 rule 1: both layers read VISIBLE text", () => {
+describe("§3.1 rule 1: both layers read VISIBLE text", () => {
   it("asks when the accessible name materially diverges from the visible label", () => {
     // The attack the agreement rule cannot see: the human reads the direct
     // question while an aria-label inserts a negation.
@@ -1828,7 +1828,7 @@ describe("no value in a plan can have come from the model", () => {
 // The resume, and the preference-key drift guard.
 // ==========================================================================
 
-describe("the resume attachment (design section 6.6)", () => {
+describe("the resume attachment (design §8/§6.6)", () => {
   const resumeControl = ctrl({
     controlId: "resume",
     kind: "file",
@@ -1839,6 +1839,7 @@ describe("the resume attachment (design section 6.6)", () => {
   const resume = { fileName: "cv.pdf", contentType: "application/pdf" };
 
   it("attaches the selected resume, naming it rather than carrying it", () => {
+    // §8's chooseResume seam: exactly one resume -> use it.
     const plan = planFor([resumeControl], { preferences: { resumeUploadConsent: true }, resume });
     expect(entry(plan, "resume")).toMatchObject({
       action: "fill",
@@ -1849,6 +1850,8 @@ describe("the resume attachment (design section 6.6)", () => {
   });
 
   it("asks when a resume is required and consent was not given", () => {
+    // §6.6's own detection bullet: "the form requires a resume and
+    // resumeUploadConsent is false".
     const plan = planFor([resumeControl], { preferences: { resumeUploadConsent: false }, resume });
     expect(entry(plan, "resume")).toMatchObject({
       action: "ask",
@@ -1857,6 +1860,8 @@ describe("the resume attachment (design section 6.6)", () => {
   });
 
   it("asks when the control's accept excludes the stored resume's type", () => {
+    // §6.6: "accept excludes the stored resume's type" -> ask rather than
+    // upload something that will be rejected.
     const pdfOnly = { ...resumeControl, accept: ".doc,.docx" };
     const plan = planFor([pdfOnly], { preferences: { resumeUploadConsent: true }, resume });
     expect(entry(plan, "resume")).toMatchObject({
@@ -1866,6 +1871,9 @@ describe("the resume attachment (design section 6.6)", () => {
   });
 
   it("asks when there is nothing to attach", () => {
+    // §8's chooseResume seam with nothing to choose -- not a §6.6
+    // detection rule, which is about the control's shape, not the
+    // resume's existence.
     const plan = planFor([resumeControl], {
       preferences: { resumeUploadConsent: true },
       resume: null,
