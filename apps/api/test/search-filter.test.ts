@@ -223,6 +223,135 @@ describe("passesMinSalary", () => {
   });
 });
 
+// Ticket 1d9d78b: annualMultiplierForInterval only recognized "pa"/"ph" and
+// Ashby's "<count> <unit>" shape, so Lever's "per-year-salary", Rippling's
+// "YEAR" and Recruitee's "month"/"year" all fell through to null -- treated
+// as ambiguous, never excluding, even though they are perfectly clear
+// annual/monthly intervals. Each case below is the REAL literal an adapter
+// emits (grepped off the adapter source and, where noted, a committed
+// real-response fixture), not a synthetic stand-in, so a future adapter
+// change that stops emitting this literal surfaces here rather than in the
+// existing synthetic "unrecognized interval" test (which pins the opposite
+// behavior and must keep passing unmodified).
+describe("passesMinSalary: real per-adapter interval literals (ticket 1d9d78b)", () => {
+  it("Lever's real 'per-year-salary' (lever.ts mapSalaryRange) annualizes and excludes a sub-threshold range", () => {
+    // The exact posting committed in
+    // __fixtures__/lever-real-response-outreach.json (cited at
+    // lever.ts:763): {min: 120000, max: 165000, currency: "USD",
+    // interval: "per-year-salary"}. At a $200,000 threshold, 165,000 is
+    // below it -- this must now be excluded.
+    expect(
+      passesMinSalary(
+        {
+          salaryRange: { min: 120_000, max: 165_000, currency: "USD", interval: "per-year-salary" },
+        },
+        200_000,
+      ),
+    ).toBe(false);
+  });
+
+  it("Lever's real 'per-year-salary' does NOT exclude when the range clears the threshold", () => {
+    expect(
+      passesMinSalary(
+        {
+          salaryRange: { min: 190_000, max: 246_000, currency: "USD", interval: "per-year-salary" },
+        },
+        200_000,
+      ),
+    ).toBe(true);
+  });
+
+  it("Rippling's real 'YEAR' (rippling.ts mapSalaryRange, every numeric payRangeDetails entry observed) annualizes and excludes a sub-threshold range", () => {
+    expect(
+      passesMinSalary({ salaryRange: { min: 60_000, max: 80_000, interval: "YEAR" } }, 100_000),
+    ).toBe(false);
+  });
+
+  it("Rippling's real 'YEAR' does NOT exclude when the range clears the threshold", () => {
+    expect(
+      passesMinSalary({ salaryRange: { min: 91_800, max: 180_000, interval: "YEAR" } }, 100_000),
+    ).toBe(true);
+  });
+
+  it("Recruitee's real 'month' (recruitee.ts mapSalaryRange; real bunq/channable/nmbrs fixtures) annualizes and excludes a sub-threshold range", () => {
+    // $3,000/month == $36,000/year -- below a $100k threshold.
+    expect(
+      passesMinSalary({ salaryRange: { min: 3_000, max: 3_000, interval: "month" } }, 100_000),
+    ).toBe(false);
+  });
+
+  it("Recruitee's real 'month' does NOT exclude when the range clears the threshold (ticket 1d9d78b review F4 -- monthly is where a mis-annualization is most visible, at 12x)", () => {
+    // $10,000/month == $120,000/year -- above a $100k threshold. If this
+    // were ever wrongly compared as if $10,000 were already annual, it
+    // would be wrongly excluded; annualizing correctly keeps it shown.
+    expect(
+      passesMinSalary({ salaryRange: { min: 10_000, max: 10_000, interval: "month" } }, 100_000),
+    ).toBe(true);
+  });
+
+  it("Recruitee's real 'year' (recruitee.ts mapSalaryRange; real topicsoftwaredevelopment fixture) annualizes and excludes a sub-threshold range", () => {
+    expect(
+      passesMinSalary({ salaryRange: { min: 60_000, max: 80_000, interval: "year" } }, 100_000),
+    ).toBe(false);
+  });
+
+  it("Recruitee's real 'year' does NOT exclude when the range clears the threshold", () => {
+    expect(
+      passesMinSalary({ salaryRange: { min: 90_000, max: 150_000, interval: "year" } }, 100_000),
+    ).toBe(true);
+  });
+
+  it("a bare unit with no count is the SAME shape for every unit, not just year/month actually seen (annualizes 'week' and 'hour' too)", () => {
+    // No real adapter has sent a bare "week"/"hour" yet, but the fix is
+    // "any bare unit name", not "year and month specifically" -- pin that
+    // the generalization actually holds for all four units.
+    expect(
+      passesMinSalary({ salaryRange: { min: 1_000, max: 1_000, interval: "week" } }, 100_000),
+    ).toBe(false); // $1,000/week * 52 == $52,000/year
+    expect(passesMinSalary({ salaryRange: { min: 20, max: 20, interval: "hour" } }, 100_000)).toBe(
+      false,
+    ); // $20/hour * 2,080 == $41,600/year
+  });
+
+  it("Ashby's real 'NONE' sentinel (ticket 1d9d78b review F3) is UNRECOGNIZED and does not exclude, even at a threshold the raw max would read as 'too low'", () => {
+    // Real literal, not synthetic: ashby-real-response-ramp.json carries
+    // "interval": "NONE" on its EquityPercentage compensation components
+    // (e.g. the fixture's feaef96f-... component) -- the one place in the
+    // whole corpus where an adapter's raw response actually contains a
+    // non-numeric sentinel for this field, rather than a plain unit name.
+    // ashby.ts's own mapSalaryRange only ever reads a "Salary"-typed
+    // component (never "EquityPercentage"), so "NONE" doesn't reach a real
+    // NormalizedJob.salaryRange.interval through that adapter today -- but
+    // annualMultiplierForInterval must not rely on that routing holding
+    // forever, any more than it relies on usajobs.ts's own "PD" filtering
+    // (see that interval's own comment above). This is exactly the real
+    // adapter sentinel ticket 1d9d78b's own complaint named: the ambiguity
+    // side was pinned only with synthetic strings ("PD", "whenever"), never
+    // a real one.
+    expect(passesMinSalary({ salaryRange: { min: 50, max: 50, interval: "NONE" } }, 100_000)).toBe(
+      true,
+    );
+  });
+
+  it("Lever's 'per-<unit>-salary' family extends beyond the one real literal seen, as an EXACT match against the closed set of four periods (not mapPayType's looser substring match -- see LEVER_STYLE_INTERVAL's own comment)", () => {
+    // "per-month-salary"/"per-week-salary"/"per-hour-salary" have no real
+    // fixture yet (only "per-year-salary" has been observed on any board
+    // checked), but the parser is deliberately generic across the unit.
+    expect(
+      passesMinSalary(
+        { salaryRange: { min: 3_000, max: 3_000, interval: "per-month-salary" } },
+        100_000,
+      ),
+    ).toBe(false); // $3,000/month == $36,000/year
+    expect(
+      passesMinSalary(
+        { salaryRange: { min: 10_000, max: 10_000, interval: "per-month-salary" } },
+        100_000,
+      ),
+    ).toBe(true); // $10,000/month == $120,000/year
+  });
+});
+
 describe("compileJobMatcher", () => {
   it("TRUE POSITIVES: a title matching any of several phrases passes", () => {
     const matches = compileJobMatcher({

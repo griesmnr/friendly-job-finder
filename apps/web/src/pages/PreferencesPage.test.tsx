@@ -517,11 +517,16 @@ describe("PreferencesPage", () => {
       // salaryRange.MAX, not MIN. A first revision of this copy ("...is
       // clearly below this amount...") swapped one false claim for an
       // UNFALSIFIABLE one (adversarial review round 1) and was still
-      // false for real postings: Lever/Rippling/Recruitee send interval
-      // strings ("per-year-salary", "YEAR", "month") that
-      // annualMultiplierForInterval does not recognize -- a human would
+      // false for real postings at the time: Lever/Rippling/Recruitee sent
+      // interval strings ("per-year-salary", "YEAR", "month") that
+      // annualMultiplierForInterval did not yet recognize -- a human would
       // call that pay "clearly below" a high-enough threshold, but this
-      // file has no way to confirm it, so it is shown, not excluded.
+      // file had no way to confirm it, so it was shown, not excluded.
+      // Ticket 1d9d78b has since taught the parser all three; the real
+      // intervals that still populate this class today are Ashby's own
+      // "NONE" sentinel, USAJOBS' "PD" (Per Day), and plain garbage text
+      // -- see the broader "non-USD, or an interval that can't be
+      // annualized" clause below, which is unaffected by that ticket.
       // "we can read as annual US dollars" is the clause that names that
       // limit directly, rather than hedging around it.
       //
