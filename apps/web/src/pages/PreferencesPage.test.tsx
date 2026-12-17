@@ -3894,6 +3894,17 @@ describe("PreferencesPage", () => {
       expect(checkbox).toHaveAccessibleDescription(/live search runs against them/i);
     });
 
+    it("states that at least one data source is required (ticket 092832e)", async () => {
+      stubApi();
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      const description = screen.getByText(/At least one source is needed for a search to run\./);
+      expect(description).toHaveAttribute("id", "data-sources-description");
+    });
+
     it("announces the resume-selection caption with each resume's checkbox (ticket 2d779f4)", async () => {
       stubResumeApi({ initialResumes: [makeResume({ id: "r1", name: "Resume One" })] });
       render(<PreferencesPage />);
