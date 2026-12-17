@@ -1845,7 +1845,8 @@ export default function PreferencesPage() {
             <CardHeader>
               <CardTitle className="text-xl">Where to look</CardTitle>
               <CardDescription id="data-sources-description">
-                Which sources to check. Live search runs against them. Selecting none is fine.
+                Which sources to check. Live search runs against them. At least one source is needed
+                for a search to run.
               </CardDescription>
             </CardHeader>
             <CardContent>
