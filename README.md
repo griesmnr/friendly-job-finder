@@ -53,6 +53,13 @@ up.
   *outside* the dev container. Inside it, both are already installed
   (`Dockerfile` installs Node 22 from NodeSource; the Ubuntu 24.04 package
   is Node 18 and too old for current pnpm).
+- A Google Cloud OAuth client (a Client ID and secret) for
+  `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` in `.env`. Sign-in is Google
+  OAuth only (one consent flow grants both identity and Gmail read access
+  -- see `CLAUDE.md`), and `apps/api` does not refuse to start without
+  these (`GOOGLE_CLIENT_ID` is read lazily, per-request); the app still
+  boots and serves the splash page, but there is no way to get past it
+  without a real client.
 
 ## Bringing the stack up
 
@@ -85,13 +92,34 @@ hand, every time.
 
 ## Starting the two dev servers
 
-From inside the container (the shell from step 3 above), in two separate
-terminals/panes:
+From inside the container (the shell from step 3 above):
 
 ```bash
-# One-time, and again after any migration is added:
-pnpm --filter @friendly-job-finder/api migrate:up
+# First time only (fresh clone or fresh container). pnpm 11+ will
+# auto-install on the next `pnpm run` anyway if node_modules is missing,
+# but that turns a multi-minute network install into something that
+# happens silently inside "starting the dev server" instead of a step you
+# took on purpose -- and on the Mac-host path below, an older pnpm does
+# NOT auto-install at all; it just fails with `tsx: not found`.
+pnpm install
+```
 
+```bash
+# One-time, and again after any migration is added -- but ONLY when the
+# repo is on `main`. This targets the real `jobsearch` database: its
+# credentials come from docker-compose.yml's `env_file: - .env`, which is
+# ambient in this container regardless of what branch the worktree is on.
+# Running this from an unmerged branch leaves `jobsearch` ahead of the
+# code and breaks the dev app -- merge first, then migrate. `up.sh`
+# enforces this with a hard refusal (see below); running the command
+# directly does not, so check `git rev-parse --abbrev-ref HEAD` yourself
+# first.
+pnpm --filter @friendly-job-finder/api migrate:up
+```
+
+In two separate terminals/panes:
+
+```bash
 # Terminal A: the API (Fastify). Listens on :3000 (overridable via PORT).
 pnpm --filter @friendly-job-finder/api dev
 
@@ -121,37 +149,61 @@ Nicole runs this as an AI-managed project (see `CLAUDE.md`): Claude runs
 and recreates that container *from* her Mac. Four scripts automate that
 loop -- `up.sh`, `start.sh`, `recreate.sh`, `add-resume.sh` -- and they are
 gitignored, so a fresh clone (this one included) does not have them. That
-is a deliberate choice for this ticket, not an oversight: auditing all four
-(`up.sh`, `start.sh`, `recreate.sh` are clean of secrets and host-specific
-values; `add-resume.sh`, however, ships with a real friend's resume
-filename -- a first and last name -- hardcoded as its default argument,
-exactly the kind of personal detail its own header comment exists to keep
-out of the paper trail) turned up a concrete reason not to commit at least
-one of them as-is, and a sanitized `.example` twin of that same script would
-just be a second copy to keep in sync by hand, forever, with no enforcement
-if it drifts. Documenting what they *do* here, instead, survives their loss
-without carrying either risk. The commands above reproduce everything they
-automate for a first-time start; what follows is the knowledge that would
-otherwise exist only in those untracked files, kept here so losing them
-(or cloning this repo somewhere else) doesn't lose it too:
+is deliberate, for two different reasons depending on the script:
+`up.sh`, `start.sh` and `recreate.sh` are single-machine operator tooling
+tied to one side of the Docker boundary each -- `up.sh` and `recreate.sh`
+explicitly refuse to run if `/.dockerenv` shows they're inside the
+container, and `start.sh` is written to run only inside it -- and their
+only generically-useful content is
+the small set of `docker compose` / `claude` invocations the sections
+above already give you directly -- committing them would add
+Nicole's-laptop-specific automation around those same commands, not new
+capability for a friends-scale reader. `add-resume.sh` is different in
+kind: auditing all four for this ticket found it ships a real friend's
+full name hardcoded as its own default argument -- exactly the
+personal-data leak its header comment exists to prevent (it renames the
+destination to `friend-N.docx` for that reason) -- so committing it as-is,
+or a sanitized `.example` twin that would need to be hand-kept in sync
+with it forever, was rejected outright for that script specifically.
+Either way, what's worth keeping is what these four *guarantee*, not
+their literal bytes, so that's captured here instead -- the commands
+above already reproduce everything they automate for a first-time start;
+what follows is the knowledge that would otherwise exist only in those
+untracked files, kept here so losing them (or cloning this repo
+somewhere else) doesn't lose it too:
 
 - **`up.sh`** (run on the Mac) runs the two `docker compose` commands above
-  (with `--build`) and then hands off to `start.sh` inside the container --
-  by default resuming Claude's last session there, or dropping to a shell
-  with `--shell`, or verifying nothing and changing nothing with `--check`.
-  Because `up -d --build` can replace the `dev` container if the build
-  produces a different image (depending on the build cache, unpredictably),
-  it detects an already-running Claude session first and asks before
-  continuing, rather than silently ending it.
+  (with `--build`), waits for both Postgres containers to report healthy,
+  **migrates the real `jobsearch` database -- but only when the repo is on
+  `main`; on any other branch it refuses outright**, for the same reason
+  given above (an unmerged branch's migration leaves `jobsearch` ahead of
+  the code), then prints `jobsearch`'s row counts (read-only) and hands
+  off to `start.sh` inside the container. Flags: `--fresh` (start.sh gets
+  told to open a new Claude session instead of resuming), `--shell` (drop
+  to a shell instead of starting Claude), `--yes` (skip the prompt below
+  without waiting), `--check` (run every verification step -- Docker,
+  `.env`, container health -- and print what migration/data state it
+  finds, but start or change nothing). Because `up -d --build` can replace
+  the `dev` container if the build produces a different image (depending
+  on the build cache, unpredictably), it detects an already-running Claude
+  session first and asks before continuing, rather than silently ending
+  it, unless `--yes` was given. What it never does, regardless of flags:
+  write or truncate a row in `jobsearch` (it only ever reads row counts
+  back to you), or touch `postgres-test`'s data at all.
 - **`start.sh`** (run inside the container) starts Claude Code with the
   flags this project needs: `IS_SANDBOX=1` (the binary refuses
   `--dangerously-skip-permissions` for root, which this container runs as,
-  unless this is set), `--dangerously-skip-permissions` (no permission
+  unless this is set -- the documented fallback if that ever stops working
+  is `claude --permission-mode acceptEdits`, which still prompts for Bash
+  but auto-approves edits), `--dangerously-skip-permissions` (no permission
   prompts, since agents run unattended), and `--remote-control` (visible
-  from the Claude mobile app / claude.ai). It auto-detects whether a
-  session exists in this project's transcript directory and resumes it
-  (`--continue`) if so, rather than hardcoding that flag, since the
-  transcript volume can legitimately be empty.
+  from the Claude mobile app / claude.ai). Plain `bash start.sh` auto-detects
+  whether a session exists in this project's transcript directory and
+  resumes it (`--continue`) if so, rather than hardcoding that flag, since
+  the transcript volume can legitimately be empty. `--fresh` always starts
+  a new session even when one could be resumed; `--continue` forces a
+  resume and fails loudly, rather than silently starting fresh, if there is
+  nothing to resume; `--check` prints what it would run and starts nothing.
 - **`recreate.sh`** (run on the Mac) force-recreates the `dev` container so
   a `docker-compose.yml` change to that service actually takes effect --
   a plain `up -d` will not pick one up on an already-existing container.
