@@ -49,6 +49,9 @@
 //   application_resume_scores.resume_id      -> resumes CASCADE (same migration)
 //   application_postings.application_id      -> applications CASCADE
 //                                       (..._create-application-postings.ts)
+//   tailored_resumes.application_id          -> applications CASCADE
+//                                       (..._create-tailored-resumes.ts)
+//   tailored_resumes.resume_id               -> resumes CASCADE (same migration)
 //
 // application_resume_scores (ticket 2b94cb8) is the one table here that
 // reaches the user through TWO parents and has no user_id of its own: a
@@ -57,6 +60,10 @@
 // each of those cascades into this table -- so a score row is removed by
 // either path, and both FKs have to be declared below or
 // assertExpectedForeignKeys refuses to run at all.
+//
+// tailored_resumes (ticket 64d0d83) is the same shape, for the same reason:
+// a tailored attempt belongs to an (application, source resume) pair, both
+// of which are the user's, and it has no user_id of its own either.
 //
 // (magic_link_tokens also cascaded but was dropped by
 // 1796316189146_drop-magic-link-tokens.ts.) Anonymous resume uploads that
@@ -156,6 +163,13 @@ export interface UserDataCounts {
    * normally at or below `applications` rather than equal to it.
    */
   applicationPostings: number;
+  /**
+   * Tailored-resume attempts (ticket 64d0d83) -- reached via applications,
+   * like applicationResumeScores above; no write path exists yet (no
+   * endpoint, no UI, no AI call -- see that ticket's scope), so this is
+   * normally 0.
+   */
+  tailoredResumes: number;
   resumes: number;
   searchPreferences: number;
   /**
@@ -199,6 +213,8 @@ export const EXPECTED_CASCADE_FOREIGN_KEYS: readonly string[] = [
   "seen_job_titles.user_id -> users",
   "sessions.user_id -> users",
   "status_events.application_id -> applications",
+  "tailored_resumes.application_id -> applications",
+  "tailored_resumes.resume_id -> resumes",
   "voluntary_disclosures.user_id -> users",
 ];
 
@@ -210,6 +226,9 @@ const USER_DATA_TABLES = [
   // Ticket 50c8135's posting snapshots. Reaches the user through
   // `applications` only, like status_events.
   "application_postings",
+  // Ticket 64d0d83's tailored-resume attempts. Reaches the user through
+  // TWO parents, like application_resume_scores above.
+  "tailored_resumes",
   "resumes",
   "search_preferences",
   "seen_job_titles",
@@ -328,6 +347,23 @@ async function lockUserData(client: PoolClient, userId: string): Promise<void> {
     [userId],
   );
 
+  // tailored_resumes (ticket 64d0d83) has no user_id of its own either,
+  // and the exact same two-parent shape as application_resume_scores
+  // above -- so it is LOCKED LAST, AFTER BOTH ITS PARENTS, for the same
+  // deadlock-avoidance reason spelled out there. No write path exists yet
+  // for this table (no endpoint, no UI -- see that ticket's scope), so
+  // there is no app-side insert today that this ordering has to protect
+  // against; it is written this way anyway so that whenever one is added,
+  // it slots into an already-correct lock order instead of requiring
+  // another look at this function.
+  await client.query(
+    `SELECT 1 FROM tailored_resumes tr
+       JOIN applications a ON a.id = tr.application_id
+       WHERE a.user_id = $1
+       FOR UPDATE OF tr`,
+    [userId],
+  );
+
   // application_postings (ticket 50c8135) has no user_id either and
   // reaches the user through `applications` alone, so it is locked through
   // that parent the same way status_events is. AFTER its only parent, same
@@ -351,6 +387,7 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
     status_events: number;
     application_resume_scores: number;
     application_postings: number;
+    tailored_resumes: number;
     resumes: number;
     search_preferences: number;
     seen_job_titles: number;
@@ -372,6 +409,9 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
        (SELECT count(*) FROM application_postings ap
           JOIN applications a ON a.id = ap.application_id
           WHERE a.user_id = $1)::int AS application_postings,
+       (SELECT count(*) FROM tailored_resumes tr
+          JOIN applications a ON a.id = tr.application_id
+          WHERE a.user_id = $1)::int AS tailored_resumes,
        (SELECT count(*) FROM resumes WHERE user_id = $1)::int AS resumes,
        (SELECT count(*) FROM search_preferences WHERE user_id = $1)::int AS search_preferences,
        (SELECT count(*) FROM seen_job_titles WHERE user_id = $1)::int AS seen_job_titles,
@@ -389,6 +429,7 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
     statusEvents: row.status_events,
     applicationResumeScores: row.application_resume_scores,
     applicationPostings: row.application_postings,
+    tailoredResumes: row.tailored_resumes,
     resumes: row.resumes,
     searchPreferences: row.search_preferences,
     seenJobTitles: row.seen_job_titles,
@@ -515,6 +556,7 @@ export function formatResult(result: ResetUserResult): string {
     ["status_events", counts.statusEvents],
     ["application_resume_scores", counts.applicationResumeScores],
     ["application_postings", counts.applicationPostings],
+    ["tailored_resumes", counts.tailoredResumes],
     ["resumes", counts.resumes],
     ["search_preferences", counts.searchPreferences],
     ["seen_job_titles", counts.seenJobTitles],
