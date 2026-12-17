@@ -724,11 +724,16 @@ design depends on it completely.
 the inverted phrasings … because the inversion is mechanical" — full stop,
 no `Ask`. That clause was superseded by Nicole's decision of 2026-12-10
 (§3.1 rule 2, recorded again in §10.1): a *negated* eligibility question —
-`requiresSponsorship` among them — is `Ask`, not `Auto`, because the
-two-layer agreement that makes other polarity inversions safe to auto-fill
-does not hold here (§3.1's third failure mode: both layers read the same
-label, so a hidden or spoofed negation flips them together while the human
-sees the direct question). Flagged by the sonnet auditor of `86b656a`,
+`requiresSponsorship` among them — is `Ask`, not `Auto`, because neither
+layer reads polarity independently: both read the same label (§3.1's third
+failure mode), so a hidden or spoofed negation flips them together while
+the human sees the direct question. Agreement bounds key *identification*,
+never polarity — it contains nothing here and contains nothing for any
+other negated boolean either, so do not read this row as implying that
+agreement makes other inversions safe. What separates the eligibility set
+from the low-stakes negated booleans is the cost of being wrong: a false
+statement to an employer about the user's legal status (never-list item 8).
+Flagged by the sonnet auditor of `86b656a`,
 fixed here (`6cd010b`). Only the inverted-phrasing clause was wrong — the
 direct phrasing's `Auto` above is unchanged and the reasoning for it still
 holds.
