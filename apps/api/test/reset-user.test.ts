@@ -299,6 +299,12 @@ async function seedUser(email: string, applicationCount: number): Promise<string
     // approved_changes NULL commits to NOTHING about the
     // substitution-vs-insertion decision still pending (epic 491aaa0) --
     // it only uses columns that migration finalised.
+    // file_size derived from the buffer, not hardcoded: the migration
+    // records that nothing enforces it against the actual byte length
+    // (same caveat as resumes.file_size), so a fixture with a wrong value
+    // would sit here inert until someone adds that CHECK and then fail for
+    // a reason that looks unrelated to this seeding.
+    const tailoredBytes = Buffer.from(`Seeded for ${email}`);
     await pool.query(
       `INSERT INTO tailored_resumes
          (application_id, resume_id, origin, approved_changes, file_name, content_type, file_size, file_bytes)
@@ -308,8 +314,8 @@ async function seedUser(email: string, applicationCount: number): Promise<string
         seededResume.id,
         "tailored.docx",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        12,
-        Buffer.from(`Seeded for ${email}`),
+        tailoredBytes.byteLength,
+        tailoredBytes,
       ],
     );
   }
