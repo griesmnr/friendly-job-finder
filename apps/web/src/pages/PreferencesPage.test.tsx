@@ -3805,10 +3805,15 @@ describe("PreferencesPage", () => {
       const input = screen.getByTestId("city-chip-input");
       const warnings = screen.getByTestId("nearby-city-warnings");
       expect(warnings).toHaveAttribute("id");
-      expect(input).toHaveAttribute("aria-describedby", warnings.id);
+      // ticket 2d779f4: the caption is always announced now too (same
+      // "appended, never swapped out" shape as the minimum-salary caveat/
+      // error pair) -- the warning is APPENDED to it, not a replacement.
+      expect(input).toHaveAttribute("aria-describedby", `city-description ${warnings.id}`);
+      expect(input).toHaveAccessibleDescription(/commuting to/i);
+      expect(input).toHaveAccessibleDescription(/Nowhereville/i);
     });
 
-    it("removes aria-describedby from the Cities input once a save resolves the warnings", async () => {
+    it("keeps announcing the caption (minus the warnings) once a save resolves the warnings", async () => {
       const saved: SearchPreferencesResponse = {
         ...EMPTY_PREFERENCES,
         nearLocations: ["Nowhereville"],
@@ -3827,10 +3832,11 @@ describe("PreferencesPage", () => {
       // Same "NEVER SILENT" shape as the test above, but this time the
       // save response resolves the warning. The regression this guards
       // against: aria-describedby must disappear along with the warnings
-      // element, not keep pointing at a removed id. (Unlike the
-      // minimum-salary field above, this input has no caveat of its own
-      // to fall back to once the warning is gone -- aria-describedby
-      // really does go away here, rather than reverting to a base id.)
+      // element, not keep pointing at a removed id. Ticket 2d779f4 gave
+      // the Cities caption its own id, so -- unlike before that ticket --
+      // aria-describedby must NOT disappear entirely here: it reverts to
+      // the caption's base id, the same "revert to base id, don't go
+      // silent" shape as the minimum-salary caveat/error pair.
       const resolved: SearchPreferencesResponse = {
         ...saved,
         nearbyCityWarnings: [],
@@ -3841,7 +3847,74 @@ describe("PreferencesPage", () => {
       await waitFor(() => {
         expect(screen.queryByTestId("nearby-city-warnings")).not.toBeInTheDocument();
       });
-      expect(input).not.toHaveAttribute("aria-describedby");
+      expect(input).toHaveAttribute("aria-describedby", "city-description");
+      expect(input).toHaveAccessibleDescription(/commuting to/i);
+    });
+
+    // Ticket 2d779f4: 919b07d fixed this same defect (a CardDescription
+    // with no id, so nothing could point aria-describedby at it) for the
+    // minimum-salary field alone and left these four. Each test below
+    // follows 919b07d's pattern exactly -- id on the CardDescription,
+    // aria-describedby on the actual focusable control(s) -- and is
+    // mutation-tested (remove the id, or the aria-describedby, and only
+    // that field's own test should go red).
+
+    it("announces the Cities caption with the field even with no warnings (ticket 2d779f4)", async () => {
+      stubApi();
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      const input = screen.getByTestId("city-chip-input");
+      const description = screen.getByText("Places you'd consider commuting to.");
+      expect(description).toHaveAttribute("id", "city-description");
+      expect(input).toHaveAttribute("aria-describedby", description.id);
+      expect(input).toHaveAccessibleDescription(/commuting to/i);
+    });
+
+    it("announces the data-sources caption with each source checkbox (ticket 2d779f4)", async () => {
+      stubApi();
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      const checkbox = screen.getByTestId("data-source-checkbox-greenhouse");
+      const description = screen.getByText(
+        /Which sources to check\. Live search runs against them\./,
+      );
+      expect(description).toHaveAttribute("id", "data-sources-description");
+      expect(checkbox).toHaveAttribute("aria-describedby", description.id);
+      expect(checkbox).toHaveAccessibleDescription(/live search runs against them/i);
+    });
+
+    it("announces the resume-selection caption with each resume's checkbox (ticket 2d779f4)", async () => {
+      stubResumeApi({ initialResumes: [makeResume({ id: "r1", name: "Resume One" })] });
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-row-r1")).toBeInTheDocument();
+      });
+
+      const checkbox = screen.getByTestId("resume-checkbox-r1");
+      const description = screen.getByText(/checked resumes are what I score job matches against/i);
+      expect(description).toHaveAttribute("id", "resume-selection-description");
+      expect(checkbox).toHaveAttribute("aria-describedby", description.id);
+      expect(checkbox).toHaveAccessibleDescription(/score job matches against/i);
+    });
+
+    it("announces the Job titles caption with the field (ticket 2d779f4)", async () => {
+      stubApi();
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      const input = screen.getByTestId("title-chip-input");
+      const description = screen.getByText(/Any match passes\./);
+      expect(description).toHaveAttribute("id", "title-description");
+      expect(input).toHaveAttribute("aria-describedby", description.id);
+      expect(input).toHaveAccessibleDescription(/any match passes/i);
     });
 
     it("the add-a-resume name and file inputs have accessible names", async () => {

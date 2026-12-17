@@ -1686,7 +1686,9 @@ export default function PreferencesPage() {
               <CardTitle htmlFor="city-chip-input" className="text-xl">
                 Cities
               </CardTitle>
-              <CardDescription>Places you'd consider commuting to.</CardDescription>
+              <CardDescription id="city-description">
+                Places you'd consider commuting to.
+              </CardDescription>
             </CardHeader>
             <CardContent>
               <ChipInput
@@ -1694,7 +1696,16 @@ export default function PreferencesPage() {
                 onChange={setNearLocations}
                 placeholder="Type a city and press Enter"
                 testIdPrefix="city"
-                ariaDescribedBy={nearbyCityWarnings.length > 0 ? "nearby-city-warnings" : undefined}
+                // ticket 2d779f4, following 919b07d's pattern: the caption
+                // above must be announced with the field even when there's
+                // no warning. A warning is APPENDED, never swaps the
+                // caption out -- same "never silent" shape as the
+                // minimum-salary caveat/error pair.
+                ariaDescribedBy={
+                  nearbyCityWarnings.length > 0
+                    ? "city-description nearby-city-warnings"
+                    : "city-description"
+                }
               />
               {/*
                 Opt-in, UNCHECKED by default (ticket eb99ac9, epic d62da24):
@@ -1833,9 +1844,8 @@ export default function PreferencesPage() {
           <Card>
             <CardHeader>
               <CardTitle className="text-xl">Where to look</CardTitle>
-              <CardDescription>
-                Which sources to check. Names only for now -- no search runs yet. Selecting none is
-                fine.
+              <CardDescription id="data-sources-description">
+                Which sources to check. Live search runs against them. Selecting none is fine.
               </CardDescription>
             </CardHeader>
             <CardContent>
@@ -1847,6 +1857,13 @@ export default function PreferencesPage() {
                       data-testid={`data-source-checkbox-${id}`}
                       checked={dataSources.includes(id)}
                       onChange={() => toggleDataSource(id)}
+                      // ticket 2d779f4: there is no single control for this
+                      // card's caption to attach to -- it's one checkbox per
+                      // source -- so, following 919b07d's pattern scaled to
+                      // N controls, every checkbox in the group is wired to
+                      // the shared caption directly rather than inventing a
+                      // group-role wrapper this ticket doesn't ask for.
+                      aria-describedby="data-sources-description"
                       className="h-4 w-4 rounded border-border"
                     />
                     {DATA_SOURCE_LABELS[id]}
@@ -1874,7 +1891,7 @@ export default function PreferencesPage() {
               <CardTitle className="text-xl" data-testid="resume-selection-heading">
                 Search with and score match against which resumes?
               </CardTitle>
-              <CardDescription>
+              <CardDescription id="resume-selection-description">
                 Up to {MAX_SELECTED_RESUMES_FOR_SCORING} at a time -- checked resumes are what I
                 score job matches against.
               </CardDescription>
@@ -1936,6 +1953,11 @@ export default function PreferencesPage() {
                               // toggle the checkbox too -- so the name is
                               // set explicitly instead (review fix F4).
                               aria-label={resume.name}
+                              // ticket 2d779f4: same "no single control"
+                              // shape as the data-source checkboxes above --
+                              // one checkbox per resume, so the shared cap
+                              // caption is wired to each directly.
+                              aria-describedby="resume-selection-description"
                               checked={resume.selectedForScoring}
                               disabled={disabledByCap || resumeSelectionSaving}
                               onChange={(event) =>
@@ -2165,7 +2187,7 @@ export default function PreferencesPage() {
               <CardTitle htmlFor="title-chip-input" className="text-xl">
                 Job titles
               </CardTitle>
-              <CardDescription>
+              <CardDescription id="title-description">
                 Phrases that qualify a role, e.g. "Staff Engineer". Any match passes.
               </CardDescription>
             </CardHeader>
@@ -2176,6 +2198,10 @@ export default function PreferencesPage() {
                 onDraftInput={markTitlesTouched}
                 placeholder="Type a title and press Enter"
                 testIdPrefix="title"
+                // ticket 2d779f4, following 919b07d's pattern: lands on the
+                // real focusable <input> inside ChipInput (see its own
+                // ariaDescribedBy prop), not on this wrapper component.
+                ariaDescribedBy="title-description"
                 // ticket b5ab1b8: names the source resume right on the
                 // chip itself for any title a later resume's analysis
                 // added to an already-curated field -- "these were just
