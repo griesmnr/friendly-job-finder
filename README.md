@@ -291,8 +291,9 @@ Two consequences worth knowing:
   you just added is picked up with no extra step.
 - **Two agents can run suites at the same time.** Measured on this repo:
   two full `apps/api` suites started simultaneously, both green at
-  1997 passed / 15 skipped, 162s wall clock for the pair against 130s for
-  one alone.
+  2003 passed / 15 skipped, 156s wall clock for the pair against 124s for
+  one alone -- so pairing costs about 1.24x per suite and still finishes
+  well ahead of running them back to back.
 
 This fixes two distinct failure modes that both used to surface as a
 confusing red on somebody else's work. The *transient* one is two runs
@@ -316,6 +317,12 @@ Housekeeping, in the rare case you need it:
 # Keep this run's database instead of dropping it, to inspect what the
 # suite left behind. The run prints the name; it is swept automatically
 # once it is two hours old, so this cannot accumulate.
+#
+# You will also see vt_*_test databases you did not ask to keep. A run
+# that is interrupted leaks one -- a plain Ctrl-C does it, and so does any
+# tool that times out and kills the run, which is routine here because the
+# suite takes ~2 minutes. That is expected, not a sign of damage; the next
+# run sweeps anything over two hours old.
 KEEP_TEST_DATABASE=1 ALLOW_TEST_DB_TRUNCATE=1 \
 POSTGRES_HOST=postgres-test POSTGRES_PORT=5432 \
 POSTGRES_USER=jobsearch_test POSTGRES_PASSWORD=jobsearch_test POSTGRES_DB=jobsearch_test \

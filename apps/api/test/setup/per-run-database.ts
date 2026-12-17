@@ -168,9 +168,22 @@ function maintenanceClient(database: string): Client {
 }
 
 /**
- * Drops per-run databases abandoned by runs that died before teardown
- * (SIGKILL, a container recreate mid-suite, an OOM). Without this they
- * accumulate without bound, which the ticket calls out explicitly.
+ * Drops per-run databases abandoned by runs that died before teardown.
+ *
+ * THIS IS THE COMMON CASE, NOT THE RARE ONE, and an earlier version of this
+ * comment got that wrong -- it listed only SIGKILL, a container recreate
+ * mid-suite, and an OOM. The fable review of fcfd39a signalled the vitest
+ * main process mid-suite and measured it: BOTH `kill -INT` (exit 130) and
+ * `kill -TERM` (exit 143) skip globalSetup teardown and leak the database.
+ * So a plain Ctrl-C leaks one, and so does an agent harness timing out a
+ * run and killing it -- which on this project happens routinely, because
+ * the suite takes about two minutes and tooling timeouts are shorter.
+ * Expect leaks as normal operation and rely on the sweep; do not read a
+ * `vt_*_test` database as evidence that something went badly wrong.
+ *
+ * Without this sweep they accumulate without bound, which the ticket calls
+ * out explicitly. Each leak is about 8.6 MB and is collected at the next
+ * run once it is STALE_DATABASE_AGE_MS old.
  *
  * Every DROP here is gated on isSweepableDatabase(), which requires the
  * name to parse as one this harness generated, to have nobody connected,
