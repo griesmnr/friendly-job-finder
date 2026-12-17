@@ -232,9 +232,11 @@ describe("never-answer item 1: writes nothing in your voice", () => {
   });
 
   it("does not treat a long label on a CHOICE control as an essay", () => {
-    // §2.1's measured Greenhouse question is 175 characters and is a
-    // combobox. Treating label length alone as "essay" would refuse every
-    // long multiple-choice question on the form.
+    // The label below is §2.1's measured Greenhouse question, verbatim
+    // (the design doc's own table truncates it with "..."), on a combobox
+    // control. It is well past §6.7's ~120-character essay threshold, so
+    // treating label length alone as "essay" would refuse every long
+    // multiple-choice question on the form.
     const control = ctrl({
       controlId: "states",
       kind: "combobox",
