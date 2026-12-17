@@ -231,6 +231,37 @@ Claude, as PM, makes the final merge decision and performs the merge. It merges 
 
 Always `--no-ff`: the merge commit is the record of the review decision. Rejections go back to open with the reviewer's findings as a git-bug comment.
 
+## Known Traps in This Stack
+
+Things that are true, were expensive to find, and look like nothing in a diff.
+
+### Under Fastify, a `requestTimeout` below 60s is silently not your timeout
+
+Found on ticket `cac43a7` and confirmed independently by its `fable` reviewer
+in raw Node 22.23.2, after the implementer's own measurement turned out to be
+confounded by the connection sweep:
+
+| config | result |
+|---|---|
+| `requestTimeout 600`, `headersTimeout 60000` (Fastify's default) | **no response in 5s** |
+| `requestTimeout 600`, `headersTimeout 600` | 408 at 603ms |
+| both 600, `connectionsCheckingInterval 30000` (the default) | no response in 3s |
+
+Node's `ConnectionsList::Expired` **swaps** the two values when
+`headersTimeout > requestTimeout`, so the effective request deadline becomes
+the larger of the two — while `server.requestTimeout` still reads back exactly
+what you set. Node's own `Server` constructor rejects that combination
+(`ERR_OUT_OF_RANGE: headersTimeout must be <= requestTimeout`), but **Fastify
+assigns `server.requestTimeout` after construction**
+(`fastify/lib/server.js:340`), so the guard never runs.
+
+So: whenever you set `requestTimeout`, lower `http.headersTimeout` with it —
+`Math.min` is the right shape — and remember the sweep interval is a second,
+independent trap that will delay any timeout by up to
+`connectionsCheckingInterval`. The failure mode is the dangerous one: a
+tightened timeout **looks** like it took effect, the property reads back
+correctly, and nothing fires.
+
 ## Session Recovery
 
 Claude's running process dies whenever the dev container is replaced —
