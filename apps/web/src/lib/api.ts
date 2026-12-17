@@ -34,6 +34,46 @@ import type {
 // servers in CI.
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "/api";
 
+/**
+ * Builds the `signal` to pass as `fetch`'s own `signal` option when a
+ * caller wants THIS request to fail after `timeoutMs` rather than hang
+ * forever, via the native `AbortSignal.timeout` (Node 18+/every evergreen
+ * browser this app already targets -- no polyfill). Returns `undefined`
+ * when `timeoutMs` is omitted, so every existing call in this module that
+ * doesn't pass one is byte-for-byte unchanged (ticket aea524a: before
+ * this, NOTHING in this module carried any signal except `uploadResume`,
+ * so a hung response anywhere left its caller's `await` suspended for as
+ * long as the request took -- for DashboardPage's two unattended poll
+ * loops, that meant the rest of the mount's lifetime; see
+ * `listApplications`'s and `getSearchStatus`'s own doc comments below).
+ *
+ * Deliberately NOT the same shape as `uploadResume`'s own `signal?:
+ * AbortSignal` parameter further down, even though both ultimately become
+ * `fetch`'s `signal`. `uploadResume`'s signal is CALLER-OWNED: SplashPage
+ * creates and holds an `AbortController` so it can cancel one SPECIFIC,
+ * previous upload the moment a newer file is picked -- the cancellation
+ * trigger is a caller event, not a duration, and the caller is the only
+ * one who knows when that event happens. Nothing calling `listApplications`
+ * or `getSearchStatus` has an equivalent event to cancel on; what those
+ * callers need is "fail this call by Nms, whatever that means for the
+ * data it returns", which is a callee-side policy, not a caller-owned
+ * cancellation handle. Routing that through a second `signal?: AbortSignal`
+ * parameter would work too, but would make every call site build its own
+ * `AbortController`/timer pair for a mechanical "fail by Nms" policy that
+ * is otherwise identical at every call site that uses it -- a plain
+ * duration is less code and harder to get wrong.
+ *
+ * Intentionally NOT applied as a default inside `listApplications`/
+ * `getSearchStatus` themselves (i.e. `timeoutMs` is optional, not required
+ * with a baked-in fallback) -- see those functions' own doc comments and
+ * DashboardPage's `REQUEST_TIMEOUT_MS` for why this is opt-in per call
+ * site rather than a blanket policy for every request either function
+ * could ever be asked to make.
+ */
+function timeoutSignal(timeoutMs?: number): AbortSignal | undefined {
+  return timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs);
+}
+
 export interface UploadResumeResult {
   ok: boolean;
   status: number;
@@ -164,11 +204,32 @@ export type ListApplicationsResult =
  * 1000 matches GET /applications' own MAX_LIMIT ceiling (see
  * apps/api/src/applications/routes.ts), which is itself sized to cover a
  * real single-person total with headroom, not just today's count.
+ *
+ * `options.timeoutMs` (ticket aea524a): optional, and OFF by default --
+ * omitting it reproduces this function's exact pre-aea524a behavior (no
+ * signal, no timeout, a hung response suspends the caller's `await`
+ * indefinitely). DashboardPage's `refetchApplications` is the one caller
+ * that passes it (`REQUEST_TIMEOUT_MS`, see that constant's own doc
+ * comment for the value and reasoning): this function backs BOTH of that
+ * page's unattended poll loops (`pollSearchStatus`'s mid-run/completion
+ * refetches and `pollOutstandingScores`'s own refetch), and a hung
+ * response used to leave whichever loop was awaiting it suspended for the
+ * rest of the mount's lifetime -- `finally` never ran, the loop's
+ * single-flight ref never cleared, nothing short of a reload started a
+ * new one. `loadApplications`'s mount-time, one-shot call below does NOT
+ * pass this: it holds no single-flight ref for a hang to wedge, so a hang
+ * there costs a stuck "Loading your dashboard..." state, a real but
+ * narrower and pre-existing problem outside this ticket's "polling
+ * requests" scope.
  */
-export async function listApplications(): Promise<ListApplicationsResult> {
+export async function listApplications(options?: {
+  timeoutMs?: number;
+}): Promise<ListApplicationsResult> {
   let response: Response;
   try {
-    response = await fetch(`${API_BASE_URL}/applications?limit=1000`);
+    response = await fetch(`${API_BASE_URL}/applications?limit=1000`, {
+      signal: timeoutSignal(options?.timeoutMs),
+    });
   } catch {
     return { ok: false, status: 0 };
   }
@@ -507,11 +568,23 @@ export type GetSearchStatusResult =
  *
  * Same never-rejects, discriminated-result contract as the other calls in
  * this module.
+ *
+ * `options.timeoutMs` (ticket aea524a): same opt-in, off-by-default
+ * mechanism as `listApplications` above -- see that function's doc
+ * comment and `timeoutSignal`'s for the full reasoning. DashboardPage's
+ * `pollSearchStatus` loop passes `REQUEST_TIMEOUT_MS`; its mount-time,
+ * one-shot `loadSearchStatus` call does not, for the same "holds no
+ * single-flight ref" reason `loadApplications` doesn't pass it to
+ * `listApplications` either.
  */
-export async function getSearchStatus(): Promise<GetSearchStatusResult> {
+export async function getSearchStatus(options?: {
+  timeoutMs?: number;
+}): Promise<GetSearchStatusResult> {
   let response: Response;
   try {
-    response = await fetch(`${API_BASE_URL}/search/status`);
+    response = await fetch(`${API_BASE_URL}/search/status`, {
+      signal: timeoutSignal(options?.timeoutMs),
+    });
   } catch {
     return { ok: false, status: 0 };
   }

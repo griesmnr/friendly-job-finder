@@ -276,20 +276,32 @@ export const SCORE_REFETCH_INTERVAL_MS = 5000;
  * HONESTY NOTE, since the first version's own comment here claimed more
  * than the code did and that was a review finding in its own right: this
  * value bounds the GAPS between refetch attempts and the episode as a
- * whole. It does NOT bound how long any ONE `refetchApplications()` call
- * (ultimately `listApplications()`, which has no AbortController/timeout
- * of its own) may take to answer. A single hung request still leaves
- * `pollOutstandingScores` suspended on that one `await` for as long as
- * the request takes, with `scorePollActiveRef` held true -- i.e. the
- * dashboard silently stops picking up further scores, for the rest of
- * the mount's lifetime, not merely until this deadline. This is the SAME
- * limitation `pollSearchStatus`'s own `getSearchStatus()` call already
- * has on `main`, undisturbed by this ticket either way; a real fix for
- * either would need a genuine request-level timeout (an AbortController
- * plumbed through api.ts's `fetch` calls), which is out of this ticket's
- * scope. Absent a hung request, every checkpoint in the loop runs at
- * least every SCORE_REFETCH_INTERVAL_MS, so the episode ends within one
- * such interval of this deadline.
+ * whole. It does NOT, by itself, bound how long any ONE
+ * `refetchApplications()` call (ultimately `listApplications()`) may take
+ * to answer -- that is now `REQUEST_TIMEOUT_MS`'s job, not this
+ * constant's (ticket aea524a; see that constant's own doc comment just
+ * below). Before aea524a, `listApplications()` carried no
+ * AbortController/timeout of its own at all, so a single hung request
+ * left `pollOutstandingScores` suspended on that one `await` for as long
+ * as the request took, with `scorePollActiveRef` held true -- i.e. the
+ * dashboard silently stopped picking up further scores for the rest of
+ * the mount's lifetime, not merely until this deadline. `pollSearchStatus`'s
+ * own `getSearchStatus()` call had the identical gap. Both are closed now,
+ * but BE PRECISE ABOUT WHAT "closed" BOUGHT, because an earlier revision of
+ * this very comment overstated it and the adversarial review caught it. The
+ * loop body is sequential: sleep SCORE_REFETCH_INTERVAL_MS, checkpoint,
+ * `await refetchApplications()` (now <= REQUEST_TIMEOUT_MS), checkpoint. So
+ * checkpoints run at least every SCORE_REFETCH_INTERVAL_MS +
+ * REQUEST_TIMEOUT_MS -- 20s, not 5s -- and the worst case is a deadline
+ * falling just after the pre-refetch checkpoint, which the post-refetch
+ * checkpoint then catches, so the episode ends within REQUEST_TIMEOUT_MS
+ * (15s) of this deadline, not within one SCORE_REFETCH_INTERVAL_MS of it.
+ * The honest framing: the bound went from UNBOUNDED -- wedged for the rest
+ * of the mount -- to deadline + 15s. That is a complete fix of the defect.
+ * It is not the tighter bound the sentence here used to assert, and the
+ * difference matters, because this is the HONESTY NOTE that exists in the
+ * first place because a previous review found this comment claiming more
+ * than the code delivered.
  *
  * Ten minutes: comfortably past the 28-second, 64-pair run this ticket's
  * own dogfooding evidence measured (scores written across 00:43:09-
@@ -300,6 +312,63 @@ export const SCORE_REFETCH_INTERVAL_MS = 5000;
  * Exported for tests.
  */
 export const SCORE_REFETCH_TIMEOUT_MS = 600_000;
+
+/**
+ * Per-request budget (ticket aea524a) for the two fetches DashboardPage's
+ * own unattended poll loops make on their own schedule, with nothing
+ * waiting on a click to notice if one hangs: `getSearchStatus()` inside
+ * `pollSearchStatus`, and `listApplications()` inside `refetchApplications`
+ * (shared by both `pollSearchStatus` and `pollOutstandingScores`). Before
+ * this ticket, NEITHER call carried any `AbortSignal`/timeout (see
+ * `timeoutSignal`'s doc comment in api.ts -- NOT that file's module
+ * comment, which is about CORS and API_BASE_URL and says nothing about
+ * signals -- and `SCORE_REFETCH_TIMEOUT_MS`'s own "HONESTY NOTE" above
+ * for the exact gap), so one hung response left whichever
+ * loop was awaiting it suspended on that single `await` for the rest of
+ * the mount's lifetime: `finally` never ran, `pollLoopActiveRef`/
+ * `scorePollActiveRef` never cleared, and nothing short of a full reload
+ * started a new loop. That is this ticket's own reason for existing --
+ * Nicole's dogfooding evidence for the ORIGINAL scoring-refresh bug
+ * (8535a56) was exactly this shape: scores silently stopped refreshing
+ * because one request never came back.
+ *
+ * ONE shared constant for both calls, not two: `getSearchStatus()` and
+ * `listApplications()` are both small, same-origin JSON GETs against the
+ * same local apps/api instance -- the latter's `?limit=1000` is a bigger
+ * payload, but still well under the point where it would need a longer
+ * budget at this app's actual scale (see `listApplications`'s own doc
+ * comment on that limit in api.ts) -- and nothing about either endpoint's
+ * expected latency profile differs enough to justify two numbers that
+ * would otherwise have to be kept in sync by hand.
+ *
+ * 15 seconds: generous against this app's real same-origin, local-
+ * Postgres-backed latency (sub-100ms in dev; a genuinely slow real-world
+ * response is expected to be low single-digit seconds, nowhere near this),
+ * so a healthy-but-slow response is never mistaken for a hang, while
+ * short enough that a genuine hang is caught and retried many times
+ * within `SCORE_REFETCH_TIMEOUT_MS`'s ten-minute episode budget (dozens
+ * of attempts, not a handful) and without eating more than one failed
+ * attempt's worth of `pollSearchStatus`'s own backoff schedule
+ * (`SEARCH_STATUS_POLL_DELAYS_MS`, ~97s end to end).
+ *
+ * Deliberately NOT a default baked into api.ts itself, and deliberately
+ * NOT applied to every fetch in that module -- see `timeoutSignal`'s own
+ * doc comment there for the mechanism, and this: the two call sites that
+ * use this constant are the only ones where an UNATTENDED loop awaits the
+ * request behind a single-flight ref with nothing else gating the page on
+ * it. Every other call in api.ts is a user-initiated action (a click, a
+ * save, an upload) that already has its own visible pending/error state,
+ * where an arbitrary timeout risks turning a legitimately slow request
+ * into a spurious failure nobody has analyzed -- precisely the risk this
+ * ticket's own scope note warns against. For the same reason,
+ * `loadApplications`'s and `loadSearchStatus`'s mount-time, ONE-SHOT calls
+ * to these same two functions deliberately do NOT pass this either:
+ * neither holds a single-flight ref for a hang to wedge, so a hang there
+ * costs a stuck "Loading your dashboard..." state or a greeting that never
+ * personalizes -- a real but narrower, pre-existing problem outside this
+ * ticket's "polling requests" scope. Exported for tests.
+ */
+export const REQUEST_TIMEOUT_MS = 15_000;
 
 // Every key here is required at the TYPE level (Record<ApplicationStatus, ...>)
 // -- adding a 9th status (ApplicationStatus) that apps/api can now return
@@ -553,6 +622,30 @@ export default function DashboardPage() {
   // finished without this tab ever hearing about it. Cleared at the start
   // of every fresh trigger/poll loop.
   const [searchStatusUncertain, setSearchStatusUncertain] = useState(false);
+
+  /**
+   * Set when `pollOutstandingScores`'s own episode (see
+   * `scorePollDeadlineRef`'s doc comment for what an "episode" is) ends
+   * via its deadline while `applications` still shows an outstanding
+   * (unscored) pair -- ticket aea524a. Before this ticket, every such stop
+   * was entirely silent (see that function's own old doc comment: "nothing
+   * on this page is gated on this loop's state... no 'gave up' message to
+   * show") -- an honest description of the code at the time, but not an
+   * acceptable thing to leave true once a single HUNG request could make
+   * that stop happen far sooner than a genuine ten-minute scoring failure,
+   * with nothing telling the user their scores might be stale. Same
+   * "small, dismissable-by-ignoring text line" posture as
+   * `searchStatusUncertain` just above, deliberately -- this is the exact
+   * same category of claim ("something didn't confirm; here's what you can
+   * do"), just about a different loop.
+   *
+   * Cleared the moment a fresh episode arms (the applications-watching
+   * effect below, `scorePollDeadlineRef`'s own re-arm policy) -- a later,
+   * genuinely new outstanding pair gets a clean slate rather than
+   * inheriting a stale warning left over from an unrelated, already-ended
+   * episode.
+   */
+  const [scoreRefetchStalled, setScoreRefetchStalled] = useState(false);
 
   /**
    * Replaces the single `unmountedRef` boolean this ticket originally
@@ -964,12 +1057,19 @@ export default function DashboardPage() {
    *     scoring only ever REMOVES keys from the outstanding set by
    *     completing a pair, it never adds one -- which is what keeps the
    *     loop unable to re-arm its own episode.
+   *
+   * Ticket aea524a: cases 1 and 2/3 (the episode genuinely ending, or a
+   * fresh/re-armed episode starting) also clear `scoreRefetchStalled` --
+   * whatever stalled a PRIOR episode has no bearing on whether this new
+   * one will, and a cleared episode by definition isn't stalled on
+   * anything anymore.
    */
   useEffect(() => {
     const keys = outstandingScoreKeys(applications);
     if (keys.size === 0) {
       scorePollDeadlineRef.current = null;
       scorePollEpisodeKeysRef.current = null;
+      setScoreRefetchStalled(false);
       return;
     }
     const baseline = scorePollEpisodeKeysRef.current;
@@ -977,6 +1077,7 @@ export default function DashboardPage() {
     if (scorePollDeadlineRef.current === null || hasNewKey) {
       scorePollDeadlineRef.current = Date.now() + SCORE_REFETCH_TIMEOUT_MS;
       scorePollEpisodeKeysRef.current = keys;
+      setScoreRefetchStalled(false);
     }
     maybeStartScorePollLoop(generationRef.current);
   }, [applications]);
@@ -1253,7 +1354,15 @@ export default function DashboardPage() {
   async function pollSearchStatus(generation: number) {
     try {
       for (let attempt = 0; ; attempt += 1) {
-        const result = await getSearchStatus();
+        // `{ timeoutMs: REQUEST_TIMEOUT_MS }` (ticket aea524a): without
+        // this, a hung GET /search/status left this `await` suspended for
+        // the rest of the mount's lifetime, holding `pollLoopActiveRef`
+        // true forever -- see REQUEST_TIMEOUT_MS's own doc comment. A
+        // timeout now simply resolves as `{ ok: false, status: 0 }`, which
+        // the branch right below already treats exactly like any other
+        // failed status check: stop polling and tell the user via
+        // `searchStatusUncertain`, rather than silently hanging.
+        const result = await getSearchStatus({ timeoutMs: REQUEST_TIMEOUT_MS });
         if (!isCurrentGeneration(generation)) return;
 
         if (!result.ok) {
@@ -1365,11 +1474,27 @@ export default function DashboardPage() {
    * this check here is purely an optimization that skips spinning up a
    * loop run (and its one wasted sleep) that would otherwise immediately
    * no-op.
+   *
+   * Ticket aea524a: that already-expired-deadline early return now also
+   * sets `scoreRefetchStalled`. Not load-bearing for the bound here either
+   * -- `pollOutstandingScores` itself sets the same flag at its own
+   * deadline checkpoints, which is the path that normally gets there
+   * first. This one exists for the same defensive-completeness reason as
+   * the check it sits in: the `applications`-watching effect can re-run
+   * (e.g. a "Not interested" dismiss) after an episode's deadline has
+   * already passed without introducing a new key, landing here with
+   * `scorePollActiveRef` free and `scoreRefetchStalled` not yet set for
+   * THIS particular re-entry -- so the UI stays accurate even along this
+   * no-op path.
    */
   function maybeStartScorePollLoop(generation: number) {
     if (scorePollActiveRef.current) return;
     const deadline = scorePollDeadlineRef.current;
-    if (deadline === null || Date.now() >= deadline) return;
+    if (deadline === null) return;
+    if (Date.now() >= deadline) {
+      setScoreRefetchStalled(true);
+      return;
+    }
     scorePollActiveRef.current = true;
     void pollOutstandingScores(generation, deadline);
   }
@@ -1411,24 +1536,35 @@ export default function DashboardPage() {
    * run's own to leak or to race against the episode boundary. Because
    * the per-tick wait (SCORE_REFETCH_INTERVAL_MS, a plain `setTimeout`
    * with no network dependency) always produces a checkpoint at least
-   * that often, the loop can never run more than one
-   * SCORE_REFETCH_INTERVAL_MS past `deadline` -- EXCEPT for the one case
-   * the comment on SCORE_REFETCH_TIMEOUT_MS is explicit about: if
-   * `refetchApplications()` itself is the thing hung (no
-   * AbortController/timeout on `listApplications()`), this loop sits
-   * suspended on that one `await` for as long as the request takes,
-   * same as `pollSearchStatus`'s own `getSearchStatus()` already can.
-   * Not raced against the deadline -- out of this ticket's scope.
+   * that often, the loop can never run more than
+   * SCORE_REFETCH_INTERVAL_MS + REQUEST_TIMEOUT_MS past a checkpoint, and
+   * can never run more than REQUEST_TIMEOUT_MS past `deadline` itself (the
+   * deadline falls just after one checkpoint; the next one catches it) --
+   * including the case this comment used to call out as unbounded, before
+   * ticket aea524a: if
+   * `refetchApplications()` itself is slow, it can now only ever be AS
+   * slow as `REQUEST_TIMEOUT_MS` (see that constant's own doc comment),
+   * because `listApplications()` is called with that budget and resolves
+   * `{ ok: false, status: 0 }` rather than hanging once it's exceeded.
+   * `refetchApplications` itself swallows that failure silently (per its
+   * own doc comment -- a failed refetch just means "try again next tick",
+   * which this loop already does), so a hung backend now costs this loop
+   * one `REQUEST_TIMEOUT_MS`-bounded wait per tick instead of the
+   * unbounded, forever-suspended `await` it used to.
    *
    * Stops (always via the `finally` below, releasing `scorePollActiveRef`
    * so a LATER loop run -- this same episode, if still before `deadline`,
    * or a future one -- can start) on: no outstanding pairs remaining
    * after a refetch (the success case), an unmounted/superseded
-   * generation, or `deadline` having passed. All three are silent --
-   * unlike `pollSearchStatus`, nothing on this page is gated on this
-   * loop's state (no button/spinner), so there is no "gave up" message
-   * to show; the "Not scored" badge (ticket 12f2508, ResumeScoreBars'
-   * "Scoring..." pending state) simply stays as it is.
+   * generation, or `deadline` having passed. The first is silent (nothing
+   * on this page is gated on this loop's state the way the search-run
+   * button is on `pollSearchStatus`'s) and needs no message -- the scores
+   * are just there. `deadline` having passed now sets `scoreRefetchStalled`
+   * (ticket aea524a) right before returning, so the small text line near
+   * the sort toggle tells the user their scores might not be current
+   * instead of just... stopping. An unmounted/superseded generation sets
+   * nothing -- the component (or this stale instance of it) isn't there
+   * to show anything to.
    */
   async function pollOutstandingScores(generation: number, deadline: number) {
     try {
@@ -1439,10 +1575,18 @@ export default function DashboardPage() {
             resolve();
           }, SCORE_REFETCH_INTERVAL_MS);
         });
-        if (!isCurrentGeneration(generation) || Date.now() >= deadline) return;
+        if (!isCurrentGeneration(generation)) return;
+        if (Date.now() >= deadline) {
+          setScoreRefetchStalled(true);
+          return;
+        }
 
         await refetchApplications();
-        if (!isCurrentGeneration(generation) || Date.now() >= deadline) return;
+        if (!isCurrentGeneration(generation)) return;
+        if (Date.now() >= deadline) {
+          setScoreRefetchStalled(true);
+          return;
+        }
 
         if (!hasOutstandingScores(applicationsRef.current)) return;
       }
@@ -1586,12 +1730,27 @@ export default function DashboardPage() {
    * discard-as-stale return just above, and never when `result.ok` is
    * false. See that ref's own doc comment above for why a response that
    * was issued but never actually applied must not count.
+   *
+   * `{ timeoutMs: REQUEST_TIMEOUT_MS }` (ticket aea524a) on every call this
+   * function makes to `listApplications()`, regardless of which of this
+   * function's three callers (the mid-run/completion branches of
+   * `pollSearchStatus`, `pollOutstandingScores`, or this dismiss-conflict
+   * path) issued it: this is the one function that actually calls
+   * `listApplications`, so bounding the request here bounds it for all
+   * three at once. Before this, a hung GET /applications left THIS
+   * `await` suspended indefinitely, which is what let it wedge whichever
+   * poll loop was waiting on it (see REQUEST_TIMEOUT_MS's own doc comment
+   * for the full mechanism). A timeout here now simply resolves as
+   * `result.ok === false`, which the existing "silent on failure" branch
+   * below already handles correctly -- this function's contract (never
+   * rejects, silent on any failure) is unchanged, only how fast a failure
+   * can now be recognized.
    */
   async function refetchApplications() {
     refetchSequenceRef.current += 1;
     const mySequence = refetchSequenceRef.current;
 
-    const result = await listApplications();
+    const result = await listApplications({ timeoutMs: REQUEST_TIMEOUT_MS });
     if (mySequence !== refetchSequenceRef.current) {
       // A newer refetchApplications() call was issued after this one --
       // this response is stale, out-of-order, and would overwrite fresher
@@ -2135,6 +2294,23 @@ export default function DashboardPage() {
                 />
                 <SortOrderToggle active={sortOrder} onChange={setSortOrder} />
               </div>
+              {/*
+                Ticket aea524a: `pollOutstandingScores`'s own episode ended
+                (its SCORE_REFETCH_TIMEOUT_MS deadline passed) with at
+                least one checked pair still unscored. Same small,
+                dismissable-by-ignoring text-line posture as
+                `search-status-uncertain` elsewhere on this page -- this is
+                the score-polling loop's equivalent of that message, placed
+                here (next to the Best match/Newest toggle) rather than
+                near "Run search now" because this is about SCORES, a
+                condition entirely independent of whether a search run is
+                or was in progress.
+              */}
+              {scoreRefetchStalled && (
+                <p data-testid="score-refetch-stalled" className="text-xs text-muted-foreground">
+                  Having trouble checking for new scores -- try refreshing in a bit.
+                </p>
+              )}
             </div>
 
             {/*
