@@ -218,8 +218,33 @@ const WEEKS_PER_YEAR = 52;
 /** Ashby's free-text interval, e.g. `"1 YEAR"`, `"1 MONTH"` (real data --
  * see ashby.ts's mapSalaryRange comment). Parsed generically as "<count>
  * <unit>" rather than hardcoding "1", in case a future posting states e.g.
- * "2 WEEK". */
-const ASHBY_STYLE_INTERVAL = /^(\d+(?:\.\d+)?)\s*(year|month|week|hour)s?$/;
+ * "2 WEEK". The count is OPTIONAL (ticket 1d9d78b): Rippling's real
+ * `frequency` is a bare unit name with no count at all (`"YEAR"`, see
+ * rippling.ts's mapSalaryRange), and so is Recruitee's real `period`
+ * (`"month"`/`"year"`, see recruitee.ts's mapSalaryRange and the
+ * `-real-response-channable`/`-topicsoftwaredevelopment` fixtures) -- a
+ * bare unit is just as unambiguous as "1 <unit>", so it annualizes the
+ * same way (count defaults to 1 below).
+ *
+ * SEEN, NOT OVERLOOKED: making the count optional also means a bare
+ * PLURAL with no number at all (`"weeks"`, `"months"`) now matches and
+ * defaults to count=1, same as the singular. No adapter sends this today
+ * (Rippling's real value is singular `"YEAR"`; Recruitee's are singular
+ * `"month"`/`"year"`) -- it's a latent assumption this regex's shape
+ * creates, not something it was asked to handle, so it's flagged here
+ * rather than silently relied on. */
+const ASHBY_STYLE_INTERVAL = /^(?:(\d+(?:\.\d+)?)\s*)?(year|month|week|hour)s?$/;
+
+/** Lever's free-text interval, e.g. `"per-year-salary"` (the only value
+ * seen on any real board checked -- see lever.ts's mapSalaryRange and
+ * mapPayType comments, and the committed Outreach/Match Group fixtures).
+ * Lever's own mapPayType deliberately doesn't hardcode that one literal
+ * (it substring-matches "hour"/"salary" so a hypothetical "per-hour..."
+ * still classifies correctly); this mirrors that discipline rather than
+ * matching only the one string observed, so a future "per-month-salary"
+ * or "per-week-salary" annualizes correctly the first time it's seen
+ * instead of silently falling back to "ambiguous". */
+const LEVER_STYLE_INTERVAL = /^per-(year|month|week|hour)-salary$/;
 
 /** How many of each unit occur in a year, for annualizing an Ashby-style
  * "<count> <unit>" interval: `UNITS_PER_YEAR[unit] / count` periods occur
@@ -262,6 +287,19 @@ const UNITS_PER_YEAR: Record<string, number> = {
  *    stipend observed) are the two values actually seen; `"<n> week"`/
  *    `"<n> hour"` are handled the same way even though no real posting
  *    has shown them yet, since the format is free text, not a closed set.
+ *  - The SAME pattern with no count at all (ticket 1d9d78b): Rippling's
+ *    real `"YEAR"` (rippling.ts's mapSalaryRange; every numeric
+ *    `payRangeDetails` entry observed uses it) and Recruitee's real
+ *    `"month"`/`"year"` (recruitee.ts's mapSalaryRange; both forms are in
+ *    the committed fixtures). A bare unit name is exactly as unambiguous
+ *    as "1 <unit>" -- it was only ever unrecognized because the old regex
+ *    required a leading count -- so it annualizes with count=1.
+ *  - Lever's free-text `"per-<unit>-salary"` (ticket 1d9d78b; see
+ *    lever.ts's mapSalaryRange/mapPayType): `"per-year-salary"` is the
+ *    only value any real board checked has sent, but `"per-month-salary"`/
+ *    `"per-week-salary"`/`"per-hour-salary"` annualize the same way on the
+ *    chance Lever ever sends one, mirroring mapPayType's own
+ *    not-hardcoded-to-the-one-literal discipline.
  */
 function annualMultiplierForInterval(interval: string | undefined): number | null {
   if (interval === undefined) return null;
@@ -271,12 +309,21 @@ function annualMultiplierForInterval(interval: string | undefined): number | nul
   if (trimmed === "pa") return 1;
   if (trimmed === "ph") return STANDARD_WORK_HOURS_PER_YEAR;
 
-  const match = ASHBY_STYLE_INTERVAL.exec(trimmed);
-  if (!match) return null;
-  const count = Number.parseFloat(match[1]);
-  if (!Number.isFinite(count) || count <= 0) return null;
-  const unitsPerYear = UNITS_PER_YEAR[match[2]];
-  return unitsPerYear === undefined ? null : unitsPerYear / count;
+  const ashbyMatch = ASHBY_STYLE_INTERVAL.exec(trimmed);
+  if (ashbyMatch) {
+    const count = ashbyMatch[1] === undefined ? 1 : Number.parseFloat(ashbyMatch[1]);
+    if (!Number.isFinite(count) || count <= 0) return null;
+    const unitsPerYear = UNITS_PER_YEAR[ashbyMatch[2]];
+    return unitsPerYear === undefined ? null : unitsPerYear / count;
+  }
+
+  const leverMatch = LEVER_STYLE_INTERVAL.exec(trimmed);
+  if (leverMatch) {
+    const unitsPerYear = UNITS_PER_YEAR[leverMatch[1]];
+    return unitsPerYear === undefined ? null : unitsPerYear;
+  }
+
+  return null;
 }
 
 /**
