@@ -1765,9 +1765,9 @@ export default function PreferencesPage() {
               <CardTitle htmlFor="min-annual-salary-input" className="text-xl">
                 Hide jobs paying under
               </CardTitle>
-              <CardDescription>
-                Only excludes postings that explicitly state a lower salary. Postings with no stated
-                salary are still shown.
+              <CardDescription id="min-annual-salary-description">
+                Only hides postings we can read as annual US dollars whose whole range is below this
+                amount.
               </CardDescription>
             </CardHeader>
             <CardContent>
@@ -1778,8 +1778,20 @@ export default function PreferencesPage() {
                 data-testid="min-annual-salary-input"
                 value={minAnnualSalaryDraft}
                 aria-invalid={minAnnualSalaryError !== null}
+                // ticket 919b07d: the caveat above must be announced with
+                // the field, not only once something goes wrong (that was
+                // the whole bug -- see the CardDescription id above and
+                // this file's other aria-describedby sites, e.g. the
+                // save-preferences-pending-reason pattern, for the same
+                // "id only rendered when the thing it points at exists"
+                // shape). An error is APPENDED, never swaps the caveat
+                // out: a screen-reader user who already heard the caveat
+                // on focus should also hear the error once it appears,
+                // not lose the caveat to replace it.
                 aria-describedby={
-                  minAnnualSalaryError !== null ? "min-annual-salary-error" : undefined
+                  minAnnualSalaryError !== null
+                    ? "min-annual-salary-description min-annual-salary-error"
+                    : "min-annual-salary-description"
                 }
                 onChange={(event) => {
                   const raw = event.target.value;
