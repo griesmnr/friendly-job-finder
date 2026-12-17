@@ -66,6 +66,7 @@ const TABLES = [
   "status_events",
   "application_resume_scores",
   "application_postings",
+  "tailored_resumes",
   "resumes",
   "search_preferences",
   "seen_job_titles",
@@ -194,6 +195,11 @@ async function snapshotUser(userId: string): Promise<Record<string, string[]>> {
     application_postings: `SELECT to_jsonb(ap)::text AS row FROM application_postings ap
                     JOIN applications a ON a.id = ap.application_id
                     WHERE a.user_id = $1 ORDER BY 1`,
+    // Also no user_id of its own, also reached through applications
+    // (ticket 64d0d83).
+    tailored_resumes: `SELECT to_jsonb(tr)::text AS row FROM tailored_resumes tr
+                    JOIN applications a ON a.id = tr.application_id
+                    WHERE a.user_id = $1 ORDER BY 1`,
     resumes: "SELECT to_jsonb(t)::text AS row FROM resumes t WHERE user_id = $1 ORDER BY 1",
     search_preferences:
       "SELECT to_jsonb(t)::text AS row FROM search_preferences t WHERE user_id = $1 ORDER BY 1",
@@ -284,6 +290,28 @@ async function seedUser(email: string, applicationCount: number): Promise<string
       strengths: ["Seeding"],
       gaps: [],
     });
+    // One tailored-resume attempt per application (ticket 64d0d83), so
+    // every table in TABLES really has rows for a seeded user -- same
+    // reason as application_postings above. Written directly rather than
+    // through a real write path: none exists yet (no endpoint, no UI, no
+    // AI call -- see that ticket's scope), and the point here is the
+    // cascade, not the write path. origin = 'uploaded' with
+    // approved_changes NULL commits to NOTHING about the
+    // substitution-vs-insertion decision still pending (epic 491aaa0) --
+    // it only uses columns that migration finalised.
+    await pool.query(
+      `INSERT INTO tailored_resumes
+         (application_id, resume_id, origin, approved_changes, file_name, content_type, file_size, file_bytes)
+       VALUES ($1, $2, 'uploaded', NULL, $3, $4, $5, $6)`,
+      [
+        application.id,
+        seededResume.id,
+        "tailored.docx",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        12,
+        Buffer.from(`Seeded for ${email}`),
+      ],
+    );
   }
   await upsertSearchPreferences({
     userId: user.id,
@@ -611,15 +639,16 @@ describe("resetUser safety checks", () => {
     expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain("seen_job_titles.user_id -> users");
     expect(result.counts.seenJobTitles).toBe(1);
     // And tailored_resumes (ticket 64d0d83), the same two-parent shape as
-    // application_resume_scores above. No write path exists yet (no
-    // endpoint, no UI -- out of that ticket's scope), so a seeded user
-    // always has 0 here; the point of this assertion is that the guard
-    // still runs with both FKs declared, not that any rows exist.
+    // application_resume_scores above. No real write path exists yet (no
+    // endpoint, no UI, no AI call -- out of that ticket's scope), so
+    // seedUser seeds one attempt per application directly, the same way it
+    // seeds application_postings; this user (seeded with 1 application)
+    // has 1.
     expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain(
       "tailored_resumes.application_id -> applications",
     );
     expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain("tailored_resumes.resume_id -> resumes");
-    expect(result.counts.tailoredResumes).toBe(0);
+    expect(result.counts.tailoredResumes).toBe(1);
   });
 
   it.each([

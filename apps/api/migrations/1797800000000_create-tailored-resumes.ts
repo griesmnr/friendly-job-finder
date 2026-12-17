@@ -158,6 +158,29 @@ export const shorthands: ColumnDefinitions | undefined = undefined;
  * sequencing itself is the write path's job -- no write path exists yet,
  * this ticket is schema only.)
  *
+ * *** THE TRAP THIS CREATES, FOR WHOEVER WRITES THAT SEQUENCING: THIS IS
+ * AN INDEX, NOT A CONSTRAINT -- `pg_constraint` holds no row for it, only
+ * this table's `t_pkey` does -- so it CANNOT be declared or made
+ * DEFERRABLE the way a UNIQUE constraint could be. Every check happens
+ * row-by-row, immediately, in whatever order Postgres happens to process
+ * rows within one statement -- which means the single most idiomatic way
+ * to express "make attempt N the current one",
+ *
+ *   UPDATE tailored_resumes SET is_current = (id = $newId)
+ *     WHERE application_id = $app;
+ *
+ * is NOT SAFE and is not merely untested -- ticket 64d0d83's adversarial
+ * review ran it directly against this exact index and it failed with a
+ * duplicate-key violation, because the row being set to true was
+ * processed before the row being set to false, so both were briefly
+ * true at once within the same statement. A single UPDATE cannot be
+ * reordered or deferred around this; the ONLY safe pattern is TWO
+ * statements in one transaction -- set every existing row for the
+ * application to is_current = false first, THEN set (or insert) the new
+ * current row -- so the index never sees two true rows at the same time,
+ * only "one true, then zero, then one true again". Whoever writes the
+ * real write path: use two statements, not a clever one-liner. ***
+ *
  * DEFAULT true, not false: unlike applybot_jobs' status (which starts
  * 'queued' and is promoted later by a worker), every known write path for
  * this table -- a freshly generated attempt, a freshly uploaded
