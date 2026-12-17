@@ -214,11 +214,27 @@ Always `--no-ff`: the merge commit is the record of the review decision. Rejecti
 
 ## Session Recovery
 
-Claude's session dies whenever the dev container is replaced — `recreate.sh`,
-a Docker Desktop restart, a crash. This has happened several times and will
-happen again, so treat it as routine, not as an incident. `/workspace` is a
-bind mount: git history, branches, worktrees, uncommitted WIP and git-bug
-tickets are all on disk and survive untouched. Only the conversation dies.
+Claude's running process dies whenever the dev container is replaced —
+`recreate.sh`, a Docker Desktop restart, a crash. This has happened several
+times and will happen again, so treat it as routine, not as an incident.
+`/workspace` is a bind mount: git history, branches, worktrees, uncommitted
+WIP and git-bug tickets are all on disk and survive untouched.
+
+Since ticket 16bc82a (2026-12-16) the **transcript** survives too, in the
+named volume `claude-projects-data` mounted at `/root/.claude/projects`, so
+`start.sh` will normally resume the conversation instead of starting a new
+one — Claude's `memory/` directory lives under that same path and comes back
+with it. Two caveats:
+
+- **The first recreate after 16bc82a landed still starts fresh.** A named
+  volume is initialized from the image, not from the writable layer of the
+  container being replaced, and the transcript from before the merge is in
+  that writable layer. Expected once; it is the fix working, not failing.
+- The OAuth credential (`/root/.claude/.credentials.json`), `settings.json`,
+  and `/root/.claude.json` are all outside the volume and are still lost on
+  every rebuild, so re-authentication is still part of the routine.
+
+When a session *does* land fresh, what follows is how it rebuilds its picture.
 
 A new PM session rebuilds its picture of the world from disk, in this order,
 before touching anything:
