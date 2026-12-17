@@ -50,10 +50,17 @@ import "@testing-library/jest-dom/vitest";
  * again. A per-file fix would be too late, and the next file would rediscover
  * the bug.
  *
- * A test that explicitly opts into faking rAF -- `vi.useFakeTimers({ toFake:
- * ["requestAnimationFrame"] })` -- puts the fake clock back in charge of
- * frames for its duration and can re-create latch (2). Don't; advance the
- * animation with real frames instead.
+ * WHAT THIS LAYER DOES NOT DO, stated because the intuitive guess is the
+ * exact opposite. A test that opts into `vi.useFakeTimers({ toFake:
+ * ["requestAnimationFrame"] })` does NOT put the fake clock back in charge of
+ * Framer's frames and CANNOT re-create latch (2). Framer bound the scheduler
+ * installed below at import and never reads the global again (same reason
+ * this has to live in the setup file), so faking the global rAF reaches every
+ * other consumer and never reaches Framer. The real footgun is the reverse
+ * one: because the fake clock cannot drive Framer's frameloop at all,
+ * `vi.advanceTimersByTime` will not move a Framer animation forward no matter
+ * how far it is advanced. Drive those with real frames -- `await waitFor(...)`
+ * -- not with the clock.
  */
 const realSetTimeout = globalThis.setTimeout.bind(globalThis);
 const realClearTimeout = globalThis.clearTimeout.bind(globalThis);
