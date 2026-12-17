@@ -28,8 +28,9 @@ and that assumption is expensive to unwind later if built single-user-first.
 
 - **Language/runtime**: TypeScript on Node 22.
 - **Monorepo**: pnpm workspaces — `apps/api` (Fastify), `apps/web` (Vite +
-  React), `packages/shared` for shared types/utilities. None of these exist
-  yet; scaffolded via ticket.
+  React), `packages/shared` for shared types/utilities. All three exist and
+  are populated; the line that stood here said they did not exist yet, which
+  was true only for the project's first few days.
 - **Data/infra**: Postgres (docker-compose, dev profile). ApplyBot's job
   queue is a Postgres table (`applybot_jobs`, `FOR UPDATE SKIP LOCKED`),
   not a message broker — decided 2026-12-09 to keep deployment simple for
@@ -45,7 +46,17 @@ and that assumption is expensive to unwind later if built single-user-first.
   anyway. Security-sensitive — `opus`-reviewed, not `sonnet`.
 - **AI**: Anthropic API for resume parsing and/or email-status
   classification.
-- **Test runner**: Vitest (`rtk vitest`).
+- **Test runner**: Vitest. **Not via `rtk vitest`** — that invokes `vitest`
+  directly and fails here; this line used to say otherwise and contradicted
+  the Session Recovery section 230 lines further down. The entry points are
+  the pnpm workspace scripts, and `apps/api` additionally needs the test-DB
+  guard's environment:
+
+      rtk pnpm --filter @friendly-job-finder/web test
+      ALLOW_TEST_DB_TRUNCATE=1 \
+      POSTGRES_HOST=postgres-test POSTGRES_PORT=5432 \
+      POSTGRES_USER=jobsearch_test POSTGRES_PASSWORD=jobsearch_test POSTGRES_DB=jobsearch_test \
+      rtk pnpm --filter @friendly-job-finder/api test
 - **Lint/format**: Biome (one tool, fast) — not ESLint+Prettier.
 - **Frontend polish**: Tailwind CSS + shadcn/ui + Framer Motion, especially
   for the logged-out splash page — this should look sharp, not placeholder.
