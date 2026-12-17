@@ -571,7 +571,7 @@ describe("resetUser safety checks", () => {
     await seedUser(TARGET, 1);
     const result = await resetUser(pool, TARGET, { confirm: false });
     expect(result.mode).toBe("dry-run");
-    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(15);
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(17);
     // search_runs (ticket 615f83c) is known, so the guard does not refuse
     // with "Unexpected: search_runs.user_id -> users", and its rows are
     // counted.
@@ -610,6 +610,16 @@ describe("resetUser safety checks", () => {
     // kept.
     expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain("seen_job_titles.user_id -> users");
     expect(result.counts.seenJobTitles).toBe(1);
+    // And tailored_resumes (ticket 64d0d83), the same two-parent shape as
+    // application_resume_scores above. No write path exists yet (no
+    // endpoint, no UI -- out of that ticket's scope), so a seeded user
+    // always has 0 here; the point of this assertion is that the guard
+    // still runs with both FKs declared, not that any rows exist.
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain(
+      "tailored_resumes.application_id -> applications",
+    );
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain("tailored_resumes.resume_id -> resumes");
+    expect(result.counts.tailoredResumes).toBe(0);
   });
 
   it.each([
