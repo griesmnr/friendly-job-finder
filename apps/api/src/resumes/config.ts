@@ -11,8 +11,114 @@ import { readWebAppBaseUrl } from "../auth/config.js";
  * back live in src/resumes/routes.ts and src/auth/routes.ts respectively.
  */
 
-/** Fastify's own default bodyLimit is 1MB; raised per-route (not globally -- see app.ts) for real resume files. */
+/**
+ * The biggest resume FILE PART this app accepts: 10 MB.
+ *
+ * Enforced by @fastify/multipart's `limits.fileSize` (see
+ * RESUME_UPLOAD_MULTIPART_LIMITS below and its registration in app.ts),
+ * which throws RequestFileTooLargeError from a part's `toBuffer()` and so
+ * answers 413.
+ *
+ * CORRECTED (ticket cac43a7): this comment used to say "Fastify's own
+ * default bodyLimit is 1MB; raised per-route (not globally -- see app.ts)
+ * for real resume files", which credited the wrong mechanism. `bodyLimit`
+ * is a NO-OP on the multipart path -- Fastify only enforces it in
+ * rawBody() for string/buffer content-type parsers, and
+ * @fastify/multipart's parser is a pass-through -- so the per-route
+ * bodyLimit on both upload routes bounds nothing that reaches the upload
+ * logic. It is kept there only because it is NOT dead for a
+ * non-multipart POST to those URLs. The fable review of 0c56e1f found
+ * this and demonstrated it with a 14.3 MB multipart body answering 200 on
+ * a route whose bodyLimit is 10 MB. `fileSize` is what actually bounds a
+ * resume file, and the other limits next to it are what bound everything
+ * else in the request.
+ */
 export const MAX_RESUME_SIZE_BYTES = 10 * 1024 * 1024;
+
+/**
+ * Upper bound on ONE non-file multipart field's value: 1 KiB.
+ *
+ * Only one non-file field is part of either upload's contract -- `name`
+ * (optional on POST /onboarding/resume, required on POST /resumes) --
+ * and validateResumeName (src/resumes/name.ts) caps an accepted name at
+ * MAX_RESUME_NAME_LENGTH = 200 Unicode CODE POINTS. A code point encodes
+ * to at most 4 UTF-8 bytes, so the largest name this app will ever store
+ * is 800 bytes; 1 KiB is that number rounded up with headroom, and still
+ * 1,024x smaller than busboy's 1 MB default.
+ *
+ * THE FLOOR IS NOT ARBITRARY and must not be lowered below 800 bytes.
+ * busboy does not reject an over-long field: it TRUNCATES the value and
+ * reports `valueTruncated` on the part (measured, see
+ * collectResumeUploadParts, which is where this app turns that flag into
+ * a refusal). A limit under 800 bytes could therefore silently clip a
+ * legitimate 200-code-point name into a shorter one that still passes
+ * validateResumeName -- storing a mangled name with a 200 response. At
+ * 1 KiB a truncated value is always longer than the name cap, so even if
+ * the explicit `valueTruncated` check were removed the request would
+ * still be refused rather than silently mangled.
+ */
+export const MAX_RESUME_UPLOAD_FIELD_SIZE_BYTES = 1024;
+
+/**
+ * THE DELIBERATE MULTIPART LIMITS (ticket cac43a7), registered once in
+ * app.ts and therefore in force on both upload routes -- the only two
+ * multipart routes this app has.
+ *
+ * WHY THIS EXISTS. Before this ticket only `fileSize` and `files` were
+ * chosen; `fields`, `parts` and `fieldSize` were whatever
+ * @fastify/multipart and busboy happen to default to, by accident rather
+ * than by decision. Those defaults are `parts: 1000` and busboy's
+ * `fieldSize: 1 MB`, and because bodyLimit bounds nothing here (see
+ * MAX_RESUME_SIZE_BYTES above), the worst case was roughly 1,000 x 1 MB
+ * -- about 1 GB that the server would read off the wire for ONE request.
+ * On POST /resumes that needs a session. On POST /onboarding/resume, the
+ * app's only unauthenticated write endpoint, it needs NOTHING: an
+ * anonymous caller could make the API drain ~1 GB per request, in a loop,
+ * with no account. Measured before this change on the pre-auth route: 15
+ * fields of 1,000,000 bytes plus a tiny file -- a 15,001,243-byte body --
+ * answered 200.
+ *
+ * THE NUMBERS, AGAINST WHAT A REAL UPLOAD NEEDS. apps/web sends exactly
+ * one file part named `resume` plus, on the signed-in route only, one
+ * `name` field (lib/api.ts's uploadResume appends only `resume`;
+ * addResume appends `resume` and `name`). So:
+ *
+ *  - files: 1 -- one resume per request. Unchanged by this ticket; a
+ *    second file part already answered 413 FST_FILES_LIMIT.
+ *  - fileSize: MAX_RESUME_SIZE_BYTES -- unchanged, and still the only
+ *    limit that bounds the file itself.
+ *  - fields: 1 -- the one `name` field, and nothing else. Both upload
+ *    routes deliberately IGNORE unknown fields (a `userId` a client might
+ *    try on the signed-in route is read off the wire and dropped); with
+ *    this limit such a request is refused outright instead, which is
+ *    stricter than before and intended. A request exceeding it answers
+ *    413 FST_FIELDS_LIMIT.
+ *  - parts: 2 -- files + fields, counted together by busboy: the one
+ *    file plus the one field, exactly. Verified against the real routes
+ *    that the two shapes apps/web actually sends (file alone, and file +
+ *    name) both still succeed at this limit, because busboy raises
+ *    `partsLimit` only on the part AFTER the limit is reached. A third
+ *    part answers 413 FST_PARTS_LIMIT.
+ *  - fieldSize: MAX_RESUME_UPLOAD_FIELD_SIZE_BYTES -- see its own comment
+ *    for why 1 KiB and why it must not go below 800 bytes.
+ *
+ * Worst case after this change is therefore ~10 MB (the file) + ~1 KiB
+ * (the field) + part headers, instead of ~1 GB.
+ *
+ * NOT ROUTE-SCOPED, AND THAT IS FINE HERE. @fastify/multipart takes its
+ * limits at registration, so these apply to every multipart request this
+ * app parses. Both of them are resume uploads with the same contract, so
+ * "plugin-wide" and "route-specific" are the same set today. A future
+ * multipart route with a different shape has to pass its own `limits` to
+ * `request.parts({ limits })` rather than widening these.
+ */
+export const RESUME_UPLOAD_MULTIPART_LIMITS = {
+  fileSize: MAX_RESUME_SIZE_BYTES,
+  files: 1,
+  fields: 1,
+  parts: 2,
+  fieldSize: MAX_RESUME_UPLOAD_FIELD_SIZE_BYTES,
+} as const;
 
 /**
  * Epic 2876bb5 decision 1: storage is unlimited, but at most this many of

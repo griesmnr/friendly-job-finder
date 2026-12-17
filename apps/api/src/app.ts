@@ -18,7 +18,7 @@ import {
   createResumeAnalysisScheduler,
   disabledResumeAnalyzer,
 } from "./resumes/analysis.js";
-import { MAX_RESUME_SIZE_BYTES } from "./resumes/config.js";
+import { RESUME_UPLOAD_MULTIPART_LIMITS } from "./resumes/config.js";
 import { registerResumeRoutes } from "./resumes/routes.js";
 import { registerSearchRoutes } from "./search/routes.js";
 import { createSearchScheduler } from "./search/scheduler.js";
@@ -85,12 +85,93 @@ export interface BuildAppOptions {
    * instance `resumeAnalyzer` above is built from, not a second one.
    */
   anthropicClient?: AnthropicMessagesClient | null;
+  /**
+   * How long a client gets to finish SENDING a request, in milliseconds.
+   * Defaults to REQUEST_TIMEOUT_MS, which is the only value production
+   * ever uses.
+   *
+   * This exists as a seam for the same reason `logDestination` above
+   * does: the property it configures is not observable from outside the
+   * process on any realistic timescale. REQUEST_TIMEOUT_MS is five
+   * minutes, so a test that waits for the real timeout to fire would take
+   * five minutes; test/upload-limits.test.ts builds an app with a short
+   * one instead and drives a real socket against it, and separately
+   * asserts that the DEFAULT is REQUEST_TIMEOUT_MS and is actually in
+   * force on the server. Nothing but a test should pass this.
+   */
+  requestTimeoutMs?: number;
 }
 
 const DEFAULT_SAMPLE_STATUS: ApplicationStatus = "applied";
 
+/**
+ * How long a client gets to finish sending a whole request: 5 minutes
+ * (ticket cac43a7).
+ *
+ * THE DEFECT THIS FIXES. Fastify's own default is `requestTimeout: 0`,
+ * i.e. no limit, and this app never set one. A client that sent headers
+ * plus a partial body therefore held the connection AND a paused busboy
+ * stream open FOREVER -- confirmed against the real route, still open
+ * with no response after 6 seconds and with nothing that would ever end
+ * it. That costs nothing to do and needs no account, because POST
+ * /onboarding/resume is unauthenticated.
+ *
+ * SERVER-WIDE, AND DELIBERATELY SO. `requestTimeout` is a Node
+ * http.Server property, not a Fastify route option, so there is no
+ * route-scoped version of it to choose instead. It is acceptable
+ * unscoped because IT BOUNDS ONLY THE RECEIVE PHASE: a request whose body
+ * has fully arrived is never cancelled by it, however long its handler
+ * then takes. Measured, not assumed -- a handler sleeping 2s under a
+ * 500ms requestTimeout still answered 200. Nothing in this app streams a
+ * response or hijacks a socket, and the one route that could run long
+ * (POST /search/run) answers 202 immediately and does its work in the
+ * background, so no handler in this app is affected at all.
+ *
+ * WHY 5 MINUTES. It is Node's own documented default for this property
+ * (Fastify overrides it to 0), so this is un-breaking a default rather
+ * than inventing a number, and MAX_RESUME_SIZE_BYTES (10 MB) over 300
+ * seconds only asks a genuine uploader for 273 kbit/s -- below any
+ * connection a friend is likely to be on, and the pre-auth upload is the
+ * largest body this app accepts. The point is to convert "held forever"
+ * into "held at most this long"; a tighter number would start refusing
+ * real slow uploads long before it meaningfully changed what an abuser
+ * can do, which is bounded by connection COUNT rather than duration, and
+ * is rate limiting's job (out of this ticket's scope, by its own
+ * statement).
+ *
+ * THE TRAP THAT MAKES THE TWO DERIVED VALUES BELOW NECESSARY, measured
+ * against Node 22.23: `requestTimeout` is silently raised to
+ * `headersTimeout` when headersTimeout is the larger of the two. With
+ * Fastify's default headersTimeout of 60s, any requestTimeout under 60s
+ * is simply NOT the timeout you set. 5 minutes is comfortably above it,
+ * so production is unaffected and both derived values below are the
+ * Node defaults they already were -- but a future attempt to tighten
+ * this would otherwise look like it worked and not have.
+ */
+export const REQUEST_TIMEOUT_MS = 5 * 60 * 1000;
+
+/** Node's own defaults for the two properties REQUEST_TIMEOUT_MS interacts with. */
+const DEFAULT_HEADERS_TIMEOUT_MS = 60 * 1000;
+const DEFAULT_CONNECTIONS_CHECKING_INTERVAL_MS = 30 * 1000;
+
 export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
+  const requestTimeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
   const app = Fastify({
+    // See REQUEST_TIMEOUT_MS above for the whole reasoning, including why
+    // the two `http` values are derived rather than chosen: both are
+    // Math.min against Node's own default, so at the production timeout
+    // they ARE Node's defaults (60s and 30s) and this changes exactly one
+    // property -- while any shorter timeout (a test's) stays truthful
+    // instead of being silently raised to headersTimeout, and is noticed
+    // within its own duration rather than on the next 30-second sweep.
+    requestTimeout: requestTimeoutMs,
+    http: {
+      headersTimeout: Math.min(DEFAULT_HEADERS_TIMEOUT_MS, requestTimeoutMs),
+      connectionsCheckingInterval: Math.min(
+        DEFAULT_CONNECTIONS_CHECKING_INTERVAL_MS,
+        requestTimeoutMs,
+      ),
+    },
     logger:
       (options.logger ?? true) === false
         ? false
@@ -220,18 +301,30 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   // value could get past. See src/auth/session.ts.
   app.register(fastifyCookie);
 
-  // Backs the pre-auth resume upload step (src/resumes/routes.ts) --
-  // without it, a multipart/form-data POST has no registered content-type
-  // parser at all and Fastify answers a plain 415 before any route code
-  // runs. `fileSize` matches MAX_RESUME_SIZE_BYTES so a too-large upload
-  // fails the same way whichever limit trips first (this plugin's own, or
-  // the route's `bodyLimit` below); see registerResumeRoutes' doc comment
-  // for why both exist. Wrapped with fastify-plugin internally (not
-  // something this app did), so -- unlike @fastify/rate-limit's onRoute
-  // hook, see the avvio-ordering note on registerAuthRoutes below -- its
-  // hooks apply regardless of where in the boot sequence this call sits
-  // relative to route registration.
-  app.register(fastifyMultipart, { limits: { fileSize: MAX_RESUME_SIZE_BYTES, files: 1 } });
+  // Backs both resume upload routes (src/resumes/routes.ts) -- without it,
+  // a multipart/form-data POST has no registered content-type parser at
+  // all and Fastify answers a plain 415 before any route code runs.
+  //
+  // EVERY LIMIT IS CHOSEN, and the reasoning for each number lives with
+  // it in src/resumes/config.ts's RESUME_UPLOAD_MULTIPART_LIMITS (ticket
+  // cac43a7). Before that, only `fileSize` and `files` were set here and
+  // `fields`/`parts`/`fieldSize` were library defaults nobody had
+  // decided on, which left an unauthenticated caller able to make this
+  // process read ~1 GB per request.
+  //
+  // CORRECTED, same ticket: this comment used to say `fileSize` matches
+  // MAX_RESUME_SIZE_BYTES "so a too-large upload fails the same way
+  // whichever limit trips first (this plugin's own, or the route's
+  // bodyLimit)". There is no "whichever trips first" -- the routes'
+  // bodyLimit never applies to a multipart body at all. See
+  // MAX_RESUME_SIZE_BYTES' own comment.
+  //
+  // Wrapped with fastify-plugin internally (not something this app did),
+  // so -- unlike @fastify/rate-limit's onRoute hook, see the
+  // avvio-ordering note on registerAuthRoutes below -- its hooks apply
+  // regardless of where in the boot sequence this call sits relative to
+  // route registration.
+  app.register(fastifyMultipart, { limits: RESUME_UPLOAD_MULTIPART_LIMITS });
 
   // @fastify/formbody and @fastify/rate-limit were both registered here for
   // magic-link sign-in and were removed with it (ticket 3036c3d):

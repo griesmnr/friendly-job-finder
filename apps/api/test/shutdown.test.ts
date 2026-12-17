@@ -333,8 +333,10 @@ describe("createShutdownHandler", () => {
   // of ff08ead, which only bounded the three onClose drains (24s worst
   // case). TWO other steps in the same sequence were, and without this,
   // still are, themselves unbounded: app.close() itself (waits on
-  // in-flight HTTP requests, no requestTimeout) and closePool() (waits on
-  // checked-out connections, no statement_timeout). These tests use a
+  // in-flight HTTP requests; ticket cac43a7's REQUEST_TIMEOUT_MS bounds
+  // only how long a client may take to SEND one, not how long a handler
+  // may take to answer it) and closePool() (waits on checked-out
+  // connections, no statement_timeout). These tests use a
   // short injected hardDeadlineMs/forceExit, same technique as the
   // drainTimeoutMs tests above, rather than waiting out the real 27s.
   // --------------------------------------------------------------------
