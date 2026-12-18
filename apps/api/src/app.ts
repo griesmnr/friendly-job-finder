@@ -116,6 +116,23 @@ export interface BuildAppOptions {
    * the call is labelled `resume_tailoring` and records its own spend.
    */
   tailoringSuggester?: TailoringSuggester;
+  /**
+   * What POST /applications/:id/tailored-resume/score-projection scores
+   * the projected (all-suggestions-applied) document through -- the
+   * existing match scorer, over an in-memory .docx (ticket 218d9d9).
+   * Defaults to `null`, which means "projection off": the route answers
+   * `scoring_disabled` with no number and no call, the same off-by-default
+   * contract as `anthropicClient` and `tailoringSuggester` above, so a
+   * test that builds an app without thinking about this can never make a
+   * live request.
+   *
+   * src/server.ts is the one place that passes a real one, built by
+   * buildTailoringAiDependencies (src/integrations/anthropic/wiring.ts) so
+   * the call is labelled `tailoring_score_projection` and its spend is
+   * told apart from `anthropicClient`'s identical-but-differently-labelled
+   * `match_scoring`.
+   */
+  tailoringScoreClient?: AnthropicMessagesClient | null;
 }
 
 const DEFAULT_SAMPLE_STATUS: ApplicationStatus = "applied";
@@ -431,6 +448,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   // why they are their own module rather than more of applications/routes.ts.
   registerTailoredResumeRoutes(app, {
     tailoringSuggester: options.tailoringSuggester ?? disabledTailoringSuggester,
+    scoreProjectionClient: options.tailoringScoreClient ?? null,
   });
 
   return app;

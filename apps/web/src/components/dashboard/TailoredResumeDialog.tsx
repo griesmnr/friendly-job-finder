@@ -1,6 +1,6 @@
 import type { ApplicationResponse, ResumeSummaryResponse } from "@friendly-job-finder/shared";
 import { motion } from "framer-motion";
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -10,6 +10,7 @@ import {
   type TailoringRefusalDto,
   type TailoringSuggestionDto,
   listResumes,
+  requestTailoredScoreProjection,
   requestTailoringSuggestions,
   submitTailoredResume,
   tailoredResumeFileUrl,
@@ -70,6 +71,35 @@ const SUGGESTIONS_TIMEOUT_MS = 90_000;
 
 /** When the loading copy flips from "Tailoring..." to "Optimizing..." (ticket context's two-phase loading state). */
 const LOADING_COPY_SWITCH_MS = 4_000;
+
+/**
+ * Bound on the SCORE PROJECTION request (ticket 218d9d9) -- a Sonnet
+ * scoring call over the whole tailored document, so much cheaper than the
+ * suggestions call above and bounded much tighter. Shorter on purpose:
+ * this number is an enhancement arriving BESIDE a suggestion list the user
+ * can already act on, so a projection still outstanding after a minute has
+ * stopped being useful, and letting it run on just leaves a "scoring"
+ * caption up next to cards she has already worked through. On timeout the
+ * request aborts, `requestTailoredScoreProjection` answers `{ ok: false }`,
+ * and the dialog says it could not work out a score -- it never blocks
+ * Approve, Reject or Generate.
+ */
+const PROJECTION_TIMEOUT_MS = 60_000;
+
+/**
+ * What the dialog knows about the projected score.
+ *
+ * "unavailable" covers EVERY way of not having a number -- a failed call,
+ * a timeout, scoring switched off server-side, or a server that produced
+ * no score -- because from here they are the same thing: suggestions with
+ * no number beside them. None of them is an error the user can act on, so
+ * none of them gets an error state or a retry button.
+ */
+type Projection =
+  | { kind: "idle" }
+  | { kind: "loading" }
+  | { kind: "ready"; currentScore: number | null; projectedScore: number }
+  | { kind: "unavailable" };
 
 function readableRefusalReason(reason: string): string {
   switch (reason) {
@@ -191,6 +221,15 @@ export function TailoredResumeDialog({
   const [phase, setPhase] = useState<Phase>({ kind: "picking_resume" });
   const [decisions, setDecisions] = useState<Record<string, Decision>>({});
   const [loadingCopyIndex, setLoadingCopyIndex] = useState(0);
+  const [projection, setProjection] = useState<Projection>({ kind: "idle" });
+  /**
+   * Which projection request is the current one. A second resume pick (or
+   * a retry) starts a new suggestions call and a new projection, and the
+   * first one may still be in flight -- without this, its slower answer
+   * would land on top of the newer set's number, which is the stale-number
+   * failure this feature's whole label exists to avoid.
+   */
+  const projectionRequest = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -221,8 +260,60 @@ export function TailoredResumeDialog({
     return () => clearTimeout(timer);
   }, [phase.kind]);
 
+  /**
+   * THE SCORE PROJECTION, fired ONCE per suggestion set (ticket 218d9d9).
+   *
+   * Called with the WHOLE set, never with the approved subset, and never
+   * again as the user toggles cards: each call is a paid scoring call, and
+   * one per checkbox click is exactly what the ticket refuses. That is
+   * also why this is called from here -- right where a suggestion set
+   * arrives -- rather than from an effect on `decisions`, which is the
+   * shape that would quietly turn into one call per click.
+   */
+  function startProjection(resumeId: string, suggestions: TailoringSuggestionDto[]) {
+    if (suggestions.length === 0) {
+      // Nothing to apply, so there is no projected document to score and
+      // nothing to spend a call on.
+      setProjection({ kind: "idle" });
+      return;
+    }
+    projectionRequest.current += 1;
+    const requestId = projectionRequest.current;
+    setProjection({ kind: "loading" });
+    void (async () => {
+      const result = await requestTailoredScoreProjection(
+        application.id,
+        resumeId,
+        // Every suggestion, regardless of the user's decisions: the number
+        // answers "what would accepting all of this get me".
+        suggestions.map((suggestion) => ({
+          suggestionId: suggestion.suggestionId,
+          requestedAnchor: suggestion.requestedAnchor,
+          actualAnchor: suggestion.actualAnchor,
+          placement: suggestion.placement,
+          replacementText: suggestion.replacementText,
+          reason: suggestion.reason,
+        })),
+        { timeoutMs: PROJECTION_TIMEOUT_MS },
+      );
+      if (projectionRequest.current !== requestId) return;
+      if (!result.ok || result.data.projectedScore === null) {
+        setProjection({ kind: "unavailable" });
+        return;
+      }
+      setProjection({
+        kind: "ready",
+        currentScore: result.data.currentScore,
+        projectedScore: result.data.projectedScore,
+      });
+    })();
+  }
+
   async function handlePickResume(resumeId: string) {
     setPhase({ kind: "loading_suggestions", resumeId });
+    // Any number on screen belongs to the set being replaced.
+    projectionRequest.current += 1;
+    setProjection({ kind: "idle" });
     const result = await requestTailoringSuggestions(application.id, resumeId, {
       timeoutMs: SUGGESTIONS_TIMEOUT_MS,
     });
@@ -252,6 +343,7 @@ export function TailoredResumeDialog({
       refusals: result.data.refusals,
       skipped: null,
     });
+    startProjection(resumeId, result.data.suggestions);
   }
 
   function decide(suggestionId: string, next: Decision) {
@@ -521,6 +613,66 @@ export function TailoredResumeDialog({
           */}
           {activeReviewPhase && phase.kind !== "done" ? (
             <div data-testid="suggestions-review">
+              {/*
+                THE PROJECTED SCORE (ticket 218d9d9): "is this worth my
+                time", answered before she works through twelve cards.
+                Both numbers are real scores of real documents -- the
+                before one is what this resume already scored against this
+                job, the after one is the server scoring the document every
+                suggestion applied actually produces.
+
+                THE LABEL IS REQUIRED, NOT DECORATION, and it is why the
+                caption is rendered in the same block as the number rather
+                than anywhere it could be dropped: the projected number
+                assumes every card is accepted, so the moment she rejects
+                one it describes a file she will not get. It is NOT
+                recomputed as she toggles -- scoring is a paid call, and
+                one per checkbox click is explicitly refused -- so the
+                label is the only thing standing between an honest number
+                and a stale one presented as current.
+              */}
+              {projection.kind === "ready" ? (
+                <div
+                  className="mb-4 rounded-md border border-emerald-600/40 bg-emerald-600/10 p-3"
+                  data-testid="score-projection"
+                >
+                  <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                    If you accept all changes
+                  </p>
+                  <p className="mt-0.5 text-sm font-medium" data-testid="score-projection-numbers">
+                    {projection.currentScore === null
+                      ? `This resume would score ${projection.projectedScore}% for this job.`
+                      : `${projection.currentScore}% to ${projection.projectedScore}% match for this job.`}
+                  </p>
+                  {projection.currentScore === null ? (
+                    <p
+                      className="mt-1 text-xs text-muted-foreground"
+                      data-testid="score-projection-no-before"
+                    >
+                      This resume hasn't been scored against this job yet, so there's no
+                      before-number to compare against.
+                    </p>
+                  ) : null}
+                </div>
+              ) : projection.kind === "loading" ? (
+                <p
+                  className="mb-4 text-xs text-muted-foreground"
+                  data-testid="score-projection-loading"
+                >
+                  Working out what these changes would score...
+                </p>
+              ) : projection.kind === "unavailable" ? (
+                /* Said plainly rather than left as a caption that silently
+                   vanished -- and said WITHOUT a retry button, because a
+                   retry is another paid call for a number she can do
+                   without; the suggestions below are unaffected. */
+                <p
+                  className="mb-4 text-xs text-muted-foreground"
+                  data-testid="score-projection-unavailable"
+                >
+                  Couldn't work out a score for these changes. The suggestions below are unaffected.
+                </p>
+              ) : null}
               {activeReviewPhase.skipped ? (
                 <p className="text-sm text-muted-foreground" data-testid="skipped-message">
                   {activeReviewPhase.skipped.reason === "empty_resume" &&

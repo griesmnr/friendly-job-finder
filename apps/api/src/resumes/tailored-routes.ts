@@ -4,9 +4,13 @@ import {
   findCurrentTailoredResumeFileForUser,
   findCurrentTailoredResumeForUser,
   findResumeFileForUser,
+  findScoreProjectionInputsForUser,
   findTailoringJobDescriptionForUser,
   insertCurrentTailoredResume,
 } from "../db/queries.js";
+import type { AnthropicMessagesClient } from "../integrations/anthropic/client.js";
+import { createClaudeScoreJob } from "../matching/scoring.js";
+import { toScorableJob } from "../search/missingScores.js";
 import {
   type ApprovedTailoringChange,
   type DocxEditRefusalReason,
@@ -33,6 +37,13 @@ import {
  *     POST /applications/:id/tailored-resume              -- approve a subset, get a file
  *     GET  /applications/:id/tailored-resume              -- what was generated
  *     GET  /applications/:id/tailored-resume/file         -- the .docx itself
+ *
+ * Plus, added by ticket 218d9d9 (see TailoredScoreProjectionResponse and
+ * the route's own comment for why it is a separate call rather than part
+ * of /suggestions):
+ *
+ *     POST /applications/:id/tailored-resume/score-projection
+ *                                 -- what these changes would score
  *
  * The pieces, none of which this module re-decides anything for:
  *  - src/resumes/docx-text.ts    reads a .docx into numbered paragraphs
@@ -212,6 +223,49 @@ export interface TailoredResumeResponse {
   approvedChanges: StoredApprovedChange[];
 }
 
+/**
+ * WHAT THE SCORE PROJECTION ANSWERS (ticket 218d9d9): "tailoring this gets
+ * you from X% to Y%", before the user works through twelve cards.
+ *
+ * BOTH NUMBERS ARE REAL SCORES OF REAL DOCUMENTS. `projectedScore` is the
+ * existing scorer's own answer for the document
+ * `applyApprovedTailoring(resume, ALL suggestions)` produces in memory --
+ * not a number the suggestions model asserted (ticket ee665fb's schema has
+ * no field for one, and that stands). `currentScore` is the row already in
+ * `application_resume_scores` for this pair, read and never recomputed, so
+ * this endpoint adds exactly ONE AI call.
+ *
+ * `projectedScore` IS NULLABLE AND ITS ABSENCE IS NOT AN ERROR. The whole
+ * endpoint is an enhancement: a client that gets no number must still
+ * render, approve and generate. See the route's own comment.
+ */
+export interface TailoredScoreProjectionResponse {
+  applicationId: string;
+  resumeId: string;
+  /**
+   * The STORED score of the original resume against this posting, or null
+   * when this pair has never been scored (no row). Never recomputed --
+   * that would be a second paid call for a number the user has usually
+   * already seen on the dashboard.
+   */
+  currentScore: number | null;
+  /**
+   * 0-100: the real score of the document with EVERY suggestion applied.
+   * Null when no projection could be produced, with `unavailableReason`
+   * saying which case it was.
+   *
+   * IT DESCRIBES A DOCUMENT THE USER MAY NEVER GET -- it assumes every
+   * suggestion is accepted. Any client showing this MUST label it as such
+   * ("if you accept all changes"); presenting it as the current number
+   * once a suggestion has been rejected is the silent-wrongness class
+   * Nicole has ruled out twice. Nothing here is stored, for the same
+   * reason: it is a hypothetical document.
+   */
+  projectedScore: number | null;
+  /** Null exactly when `projectedScore` is a number. */
+  unavailableReason: "scoring_disabled" | "scoring_failed" | null;
+}
+
 export interface TailoredResumeRouteOptions {
   /**
    * The engine (src/resumes/tailoring.ts). REQUIRED, not
@@ -221,6 +275,21 @@ export interface TailoredResumeRouteOptions {
    * "tailoring is off" with no error anywhere.
    */
   tailoringSuggester: TailoringSuggester;
+  /**
+   * The client the SCORE PROJECTION scores through, already labelled
+   * `tailoring_score_projection` by
+   * src/integrations/anthropic/wiring.ts's buildTailoringAiDependencies --
+   * a label of its own, not `match_scoring`, so one projection per
+   * tailoring never hides inside a search run's per-job scoring spend
+   * (epic cc203ca).
+   *
+   * `null` means ANTHROPIC_API_KEY is unset: the projection reports
+   * `scoring_disabled` and makes no call. REQUIRED the same way
+   * `tailoringSuggester` is, and for the same reason: a default here would
+   * let a future registration wire the absence of a money-spending
+   * dependency in silently.
+   */
+  scoreProjectionClient: AnthropicMessagesClient | null;
 }
 
 function badRequest(reply: FastifyReply, error: string, message: string): FastifyReply {
@@ -428,6 +497,173 @@ export function registerTailoredResumeRoutes(
         skippedReason: null,
         suggestions: outcome.suggestions,
         refusals: outcome.refusals,
+      };
+    },
+  );
+
+  /**
+   * THE SCORE PROJECTION (ticket 218d9d9): "if you accept all changes,
+   * this resume scores Y% instead of X%".
+   *
+   * A SEPARATE CALL FROM /suggestions, NOT FOLDED INTO IT, and that is the
+   * ticket's own design call kept rather than overturned. The suggestions
+   * call is Opus at effort "high" over a whole resume and a whole posting
+   * and routinely takes tens of seconds; the client bounds it with
+   * SUGGESTIONS_TIMEOUT_MS (90s, apps/web's TailoredResumeDialog). Adding
+   * a second model round trip -- a Sonnet scoring call over the whole
+   * tailored document -- inside that same request puts both calls under
+   * one deadline, so a slow projection would turn a perfectly good
+   * suggestion set into a timeout and leave the user with NOTHING. Split,
+   * the worst case is suggestions that render immediately and a number
+   * that never arrives, which is exactly the degradation this endpoint is
+   * designed for. No measurement overturned that: the arithmetic is
+   * one-sided (any added latency strictly raises the chance of blowing a
+   * deadline the suggestions call already owns), and the only thing the
+   * split costs is one HTTP round trip on a path that is already seconds
+   * long.
+   *
+   * SPENDS REAL MONEY (one SCORING_MODEL call), so every cheap refusal --
+   * unknown application or resume, no posting snapshot, an unreadable
+   * .docx, a stale anchor -- happens BEFORE the call, the same posture the
+   * suggestions route takes.
+   *
+   * STORES NOTHING. The document it scores exists only in memory and the
+   * number describes a hypothetical: `tailored_resumes.match_score` is for
+   * a file that actually exists, and writing this there would make a
+   * number about a document the user may never generate look like a
+   * property of one they did.
+   */
+  app.post<{ Params: { id: string }; Body: unknown }>(
+    "/applications/:id/tailored-resume/score-projection",
+    { preHandler: requireSession },
+    async (request, reply): Promise<TailoredScoreProjectionResponse | FastifyReply> => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+      if (!UUID_PATTERN.test(request.params.id)) {
+        return badRequest(reply, "invalid_id", "id must be a valid application id.");
+      }
+      const resumeId = readResumeId(request.body);
+      if (resumeId === null) {
+        return badRequest(reply, "invalid_resume_id", "resumeId must be a valid resume id.");
+      }
+      // The SAME validation the generate route runs, on the SAME payload
+      // shape -- the client sends the whole suggestion set here, and the
+      // approved subset there, so a payload that could not be generated
+      // from must not be projected from either.
+      const parsed = parseApproved(request.body);
+      if (!parsed.ok) return badRequest(reply, parsed.error, parsed.message);
+      if (parsed.approved.length === 0) {
+        return badRequest(
+          reply,
+          "no_changes_approved",
+          "There are no changes to project a score for.",
+        );
+      }
+
+      const inputs = await findScoreProjectionInputsForUser(user.id, request.params.id, resumeId);
+      if (inputs === null) return applicationNotFound(reply);
+      if (inputs.posting === null) {
+        // Same refusal as the suggestions route, for the same reason: with
+        // no stored posting there is nothing to score against -- and the
+        // stored "before" number, if any, was computed from a posting this
+        // one could not reproduce.
+        return reply.code(409).send({
+          error: "no_posting",
+          message:
+            "This application has no stored job posting, so there is nothing to score against.",
+        });
+      }
+
+      const resume = await findResumeFileForUser(user.id, resumeId);
+      if (resume === null) {
+        return reply.code(404).send({
+          error: "resume_not_found",
+          message: "No resume with that id exists for this account.",
+        });
+      }
+
+      // THE PROJECTED DOCUMENT. applyApprovedTailoring is pure and
+      // persists nothing (its own header, and this module's "the stored
+      // resume is never touched" section), which is exactly what an
+      // in-memory projection needs: these bytes are scored and dropped.
+      const changes: ApprovedTailoringChange[] = parsed.approved.map((change) => ({
+        actualAnchor: change.actualAnchor,
+        replacementText: change.replacementText,
+      }));
+      const written = applyApprovedTailoring(resume.fileBytes, changes);
+      if (written.failure !== null || written.bytes === null) {
+        return reply.code(409).send({
+          error: "resume_unreadable",
+          message: `This resume could not be read as a .docx (${written.failure}).`,
+        });
+      }
+      if (written.refused.length > 0) {
+        // Decision 2 in this module's header, applied here BEFORE spending
+        // anything: a projection of a partially-applied set would be a
+        // number for a document nobody is going to be offered. One rule
+        // for the same event, and the remedy is the same -- request
+        // suggestions again against the current resume.
+        return reply.code(409).send({
+          error: "changes_refused",
+          message:
+            "Some of these changes no longer match this resume, so no score could be projected. Request suggestions again.",
+          refused: written.refused.map((refusal) => ({
+            suggestionId: tailoringSuggestionId(refusal),
+            reason: refusal.reason satisfies DocxEditRefusalReason,
+            part: refusal.part,
+            paragraphIndex: refusal.paragraphIndex,
+          })),
+        });
+      }
+
+      if (options.scoreProjectionClient === null) {
+        return {
+          applicationId: inputs.applicationId,
+          resumeId: resume.id,
+          currentScore: inputs.currentScore,
+          projectedScore: null,
+          unavailableReason: "scoring_disabled",
+        };
+      }
+
+      // THE ONE NEW AI CALL. The real scorer, over the real tailored
+      // bytes -- createClaudeScoreJob extracts the .docx's text itself
+      // (src/matching/scoring.ts), so what reaches the model is the
+      // TAILORED wording, and nothing here re-implements any part of
+      // scoring. The posting comes from the same stored snapshot
+      // `currentScore` was computed from, narrowed by the same
+      // toScorableJob, so the two numbers are comparable.
+      let projectedScore: number | null = null;
+      try {
+        const score = await createClaudeScoreJob(
+          options.scoreProjectionClient,
+          written.bytes,
+        )(toScorableJob(inputs.posting));
+        projectedScore = score.matchScore;
+      } catch (err) {
+        // DEGRADES, NEVER GATES. A failed or refused scoring call leaves
+        // the suggestions this projection describes perfectly usable and
+        // approvable -- the client simply shows no number. Logged at warn
+        // with the error's class only (never its message, which can echo
+        // model output -- same posture as the usage recorder's errorName).
+        request.log.warn(
+          {
+            applicationId: inputs.applicationId,
+            resumeId: resume.id,
+            errorName: err instanceof Error ? err.name : "unknown",
+          },
+          "tailored-resume score projection failed; returning no projected score",
+        );
+      }
+
+      return {
+        applicationId: inputs.applicationId,
+        resumeId: resume.id,
+        currentScore: inputs.currentScore,
+        projectedScore,
+        // A scorer that resolved with UNSCORED (unreadable bytes, no API
+        // answer it could use) is reported the same way a thrown one is:
+        // from the client's side both are "no number this time".
+        unavailableReason: projectedScore === null ? "scoring_failed" : null,
       };
     },
   );

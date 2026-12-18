@@ -123,15 +123,25 @@ export function buildApplyBotAiDependencies(
  */
 export interface TailoringAiDependencies {
   tailoringSuggester: TailoringSuggester;
+  /**
+   * buildApp's `tailoringScoreClient` -- the SAME underlying SDK client as
+   * `tailoringSuggester`'s, wrapped with a DIFFERENT feature label
+   * (ticket 218d9d9), so the score projection's spend is told apart both
+   * from the suggestions call it follows and from a search run's
+   * per-(job, resume) `match_scoring` fan-out, which uses the identical
+   * scorer. The route calls the scorer; it never sees the label.
+   */
+  tailoringScoreClient: AnthropicMessagesClient | null;
 }
 
 export function buildTailoringAiDependencies(
   provider: AnthropicClientProvider | null,
 ): TailoringAiDependencies {
   if (provider === null) {
-    return { tailoringSuggester: disabledTailoringSuggester };
+    return { tailoringSuggester: disabledTailoringSuggester, tailoringScoreClient: null };
   }
   return {
     tailoringSuggester: createClaudeTailoringSuggester(provider.forFeature("resume_tailoring")),
+    tailoringScoreClient: provider.forFeature("tailoring_score_projection"),
   };
 }
