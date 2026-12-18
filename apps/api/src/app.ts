@@ -20,6 +20,8 @@ import {
 } from "./resumes/analysis.js";
 import { RESUME_UPLOAD_MULTIPART_LIMITS } from "./resumes/config.js";
 import { registerResumeRoutes } from "./resumes/routes.js";
+import { registerTailoredResumeRoutes } from "./resumes/tailored-routes.js";
+import { type TailoringSuggester, disabledTailoringSuggester } from "./resumes/tailoring.js";
 import { registerSearchRoutes } from "./search/routes.js";
 import { createSearchScheduler } from "./search/scheduler.js";
 import type { JobSource } from "./sources/types.js";
@@ -100,6 +102,20 @@ export interface BuildAppOptions {
    * force on the server. Nothing but a test should pass this.
    */
   requestTimeoutMs?: number;
+  /**
+   * What POST /applications/:id/tailored-resume/suggestions calls to turn a
+   * job posting plus a resume into approvable changes (ticket e974eb6,
+   * src/resumes/tailoring.ts). Defaults to `disabledTailoringSuggester` --
+   * so every test that builds an app without thinking about this gets
+   * "tailoring is off", never a live Anthropic request, the same "off by
+   * default, explicit opt-in" contract `resumeAnalyzer` and
+   * `anthropicClient` above already use.
+   *
+   * src/server.ts is the one place that passes the real one, built by
+   * buildTailoringAiDependencies (src/integrations/anthropic/wiring.ts) so
+   * the call is labelled `resume_tailoring` and records its own spend.
+   */
+  tailoringSuggester?: TailoringSuggester;
 }
 
 const DEFAULT_SAMPLE_STATUS: ApplicationStatus = "applied";
@@ -409,6 +425,13 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     anthropicClient: options.anthropicClient ?? null,
   });
   registerSearchRoutes(app, { searchScheduler });
+  // Tailored resumes (ticket e974eb6, epic 491aaa0). Same reasoning as
+  // every registration above about per-route plugin config; these routes
+  // live under /applications/:id/ but are the resume feature's, which is
+  // why they are their own module rather than more of applications/routes.ts.
+  registerTailoredResumeRoutes(app, {
+    tailoringSuggester: options.tailoringSuggester ?? disabledTailoringSuggester,
+  });
 
   return app;
 }

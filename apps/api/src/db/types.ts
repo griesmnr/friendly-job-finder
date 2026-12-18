@@ -300,3 +300,41 @@ export interface StoredVoluntaryDisclosures extends VoluntaryDisclosures {
   createdAt: Date;
   updatedAt: Date;
 }
+
+/** How a tailored_resumes row's file came to exist. Frozen in the
+ * create-tailored-resumes migration's ORIGIN check -- see its header. */
+export type TailoredResumeOrigin = "generated" | "uploaded";
+
+/**
+ * One tailored-resume attempt for an application (ticket 64d0d83's table,
+ * written for the first time by ticket e974eb6's endpoints).
+ *
+ * `fileBytes` IS NOT HERE, for the same reason Resume omits it: the bytes
+ * leave src/db/queries.ts only through the one function that exists to
+ * serve them (findCurrentTailoredResumeFileForUser), so no ordinary read
+ * of this record drags a whole .docx through the process.
+ *
+ * `approvedChanges` is the jsonb column, typed here as what this app
+ * actually writes into it -- the approved TailoringSuggestions, BOTH
+ * anchors and `placement` included, so a client can show that a change was
+ * relocated rather than placed where asked (Nicole, 2026-12-17). The
+ * column itself asserts no shape at all (see the migration's header), so
+ * this type is a claim about our write path, not about the database: a row
+ * written by some future path may not match it, which is why the read side
+ * returns it as `unknown`-shaped JSON rather than casting.
+ */
+export interface TailoredResume {
+  id: string;
+  applicationId: string;
+  resumeId: string;
+  origin: TailoredResumeOrigin;
+  fileName: string;
+  contentType: string;
+  fileSize: number;
+  /** 0-100, or null when the tailored file has not been re-scored yet. */
+  matchScore: number | null;
+  isCurrent: boolean;
+  createdAt: Date;
+  /** Whatever was stored. Shape-free at the database level -- see above. */
+  approvedChanges: unknown;
+}
