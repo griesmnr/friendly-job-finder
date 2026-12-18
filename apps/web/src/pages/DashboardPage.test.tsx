@@ -3325,6 +3325,155 @@ describe("DashboardPage", () => {
     });
   });
 
+  describe("'no score, no sweep' honesty message (ticket 00dbaee)", () => {
+    // Nicole, immediately after a migration cleared every stored score:
+    // "yikes the dashboard all say scoring." The dashboard LEFT JOINs
+    // scores, so a pair with no row says "Scoring...", which reads as
+    // work-in-progress -- but sweepMissingScores only ever runs from
+    // POST /search/run, so that can be a lie that sits there forever.
+    // These tests pin the NEW, additive `no-score-no-sweep` message this
+    // ticket adds -- see `noScoreAndNoSweep`'s own doc comment in
+    // DashboardPage.tsx for exactly what each of its four conditions is
+    // for.
+    function preferencesResponse(overrides: { configured?: boolean } = {}) {
+      return jsonResponse({
+        configured: overrides.configured ?? true,
+        titleInclude: [],
+        nearLocations: [],
+        remoteOk: false,
+        dataSources: [],
+      });
+    }
+
+    function statusResponse(overrides: Partial<SearchStatusResponse> = {}): SearchStatusResponse {
+      return { running: false, lastRun: null, ...overrides };
+    }
+
+    it("shows the honest message, not the generic stalled one, for a wholesale unscored dashboard with no search running -- and does not replace the per-row 'Scoring...' text", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Pending Co", role: "A", matchScore: null }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+          return Promise.resolve(preferencesResponse());
+        }
+        if (url.includes("/search/status")) {
+          return Promise.resolve(jsonResponse(statusResponse()));
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("no-score-no-sweep")).toBeInTheDocument();
+      });
+      // Additive, not a replacement: the per-row pending copy is
+      // untouched -- a genuinely in-flight sweep for THIS pair could
+      // still land a real score any moment, and the per-row wording
+      // keeps saying so.
+      expect(screen.getByTestId("resume-score-bar-pending")).toHaveTextContent("Scoring...");
+      expect(screen.queryByTestId("score-refetch-stalled")).not.toBeInTheDocument();
+    });
+
+    it("stays silent while a sweep is genuinely in flight (GET /search/status reports one running at mount)", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Pending Co", role: "A", matchScore: null }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+          return Promise.resolve(preferencesResponse());
+        }
+        if (url.includes("/search/status")) {
+          // The mount-time check itself finds one already running --
+          // same signal `searchPolling`'s own doc comment describes for
+          // a run triggered from another tab/session.
+          return Promise.resolve(jsonResponse(statusResponse({ running: true })));
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-score-bar-pending")).toBeInTheDocument();
+      });
+      expect(screen.queryByTestId("no-score-no-sweep")).not.toBeInTheDocument();
+    });
+
+    it("stays silent for a PARTIAL pending pair -- most of the dashboard already has real scores, only this one is new", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Scored Co", role: "A", matchScore: 90 }),
+          makeApplication({ id: "2", company: "New Co", role: "B", matchScore: null }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+          return Promise.resolve(preferencesResponse());
+        }
+        if (url.includes("/search/status")) {
+          return Promise.resolve(jsonResponse(statusResponse()));
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+      expect(screen.getByTestId("resume-score-bar-pending")).toBeInTheDocument();
+      // The PM's own call (see `hasAnyRealScore`'s doc comment): a
+      // handful of fresh pairs alongside a dashboard that's mostly
+      // scored is the normal "a search just found new jobs" shape, not
+      // the wholesale, nothing's-happening one -- it doesn't get this
+      // message.
+      expect(screen.queryByTestId("no-score-no-sweep")).not.toBeInTheDocument();
+    });
+
+    it("stays silent when search preferences aren't configured yet -- the 'Run search now' button this message points at isn't even on the page", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Pending Co", role: "A", matchScore: null }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+          return Promise.resolve(preferencesResponse({ configured: false }));
+        }
+        if (url.includes("/search/status")) {
+          return Promise.resolve(jsonResponse(statusResponse()));
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-score-bar-pending")).toBeInTheDocument();
+      });
+      expect(screen.queryByTestId("run-search-now-button")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("no-score-no-sweep")).not.toBeInTheDocument();
+    });
+  });
+
   describe("mobile header wrapping (tickets d2449cf, 43d44d0)", () => {
     /**
      * jsdom does not run layout, so this suite cannot assert the actual
@@ -7140,8 +7289,17 @@ describe("DashboardPage", () => {
           expect(callsAfterDeadExpiry).toBeGreaterThan(50);
           // Ticket aea524a: the episode genuinely ending (its deadline
           // passing with the pair still unscored) is exactly the case
-          // `scoreRefetchStalled` exists for.
-          expect(screen.getByTestId("score-refetch-stalled")).toBeInTheDocument();
+          // `scoreRefetchStalled` exists for. Ticket 00dbaee then narrowed
+          // what this specific fixture shows: a single dead pair with NO
+          // real score anywhere on the page, and no search ever
+          // triggered, is exactly the WHOLESALE "no score and no sweep"
+          // case that ticket's own `no-score-no-sweep` message now covers
+          // more honestly ("nothing is currently scoring them") than the
+          // generic "having trouble checking" copy did -- so THIS is the
+          // one that renders, not `score-refetch-stalled`, even though
+          // the deadline genuinely did expire underneath it.
+          expect(screen.getByTestId("no-score-no-sweep")).toBeInTheDocument();
+          expect(screen.queryByTestId("score-refetch-stalled")).not.toBeInTheDocument();
 
           // PROBE2 step 2: confirmed stopped, on its own, before anything
           // else happens.
@@ -7689,10 +7847,17 @@ describe("DashboardPage", () => {
           expect(screen.getByTestId("resume-score-bar-pending")).toBeInTheDocument();
           // THE OTHER ACCEPTANCE CRITERION: the user learns something
           // happened, instead of this just going quiet the way it did
-          // before aea524a.
+          // before aea524a. Ticket 00dbaee: this fixture is a single
+          // unscored pair with no real score anywhere on the page and no
+          // search ever triggered -- the WHOLESALE "no score and no
+          // sweep" case, so the message that actually renders is
+          // `no-score-no-sweep` (see that constant's own doc comment),
+          // not the generic `score-refetch-stalled` this test originally
+          // pinned.
           await waitFor(() => {
-            expect(screen.getByTestId("score-refetch-stalled")).toBeInTheDocument();
+            expect(screen.getByTestId("no-score-no-sweep")).toBeInTheDocument();
           });
+          expect(screen.queryByTestId("score-refetch-stalled")).not.toBeInTheDocument();
 
           // And the bound is real, not a pause: advance a long way
           // further and confirm the loop has genuinely stopped, not just

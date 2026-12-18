@@ -243,6 +243,20 @@ function hasOutstandingScores(apps: readonly ApplicationResponse[]): boolean {
 }
 
 /**
+ * Whether ANY application in `apps` has a real (non-null) `bestMatchScore`
+ * -- ticket 00dbaee's "wholesale" signal. A dashboard where EVERY
+ * application is still null (the state right after a rescore-forcing
+ * migration, or for a user who has checked resumes but never run a
+ * search) is a genuinely different situation from one where most
+ * applications are already scored and only a few new pairs are pending --
+ * see `noScoreAndNoSweep`'s own doc comment in the component below for
+ * why only the first of those gets the new, more confident copy.
+ */
+function hasAnyRealScore(apps: readonly ApplicationResponse[]): boolean {
+  return apps.some((application) => application.bestMatchScore !== null);
+}
+
+/**
  * Cadence for `pollOutstandingScores` below (ticket 8535a56) -- the
  * second, independent refetch loop this ticket adds alongside the
  * existing `pollSearchStatus` one (APPLICATIONS_REFETCH_EVERY_N_POLLS's
@@ -1963,6 +1977,50 @@ export default function DashboardPage() {
         ? "No applications match that status."
         : "No applications match your search.";
 
+  /**
+   * Ticket 00dbaee: "yikes the dashboard all say scoring" -- Nicole,
+   * immediately after a migration cleared every stored score. The
+   * dashboard LEFT JOINs scores, so a pair with no row renders
+   * "Scoring...", which reads as "work is in progress." It is not: there
+   * is no background job -- `sweepMissingScores` is dispatched only from
+   * `POST /search/run` (see that function's own doc comment) -- so a pair
+   * can sit at "Scoring..." indefinitely with nothing ever going to
+   * produce a score for it, and a user who was told exactly this in
+   * advance still read it as breakage.
+   *
+   * This can only ever be TRUE when every one of these holds:
+   *  - `searchPreferencesConfigured === true`: the "Run search now" button
+   *    this message points at is actually ON THE PAGE. Pointing at a
+   *    control that isn't rendered would just move the "infer it"
+   *    problem instead of fixing it.
+   *  - `!searchTriggering && !searchPolling`: no search run is currently
+   *    starting or in progress, by the clearest signal this tab has (its
+   *    own click, or GET /search/status finding one already running --
+   *    see `searchPolling`'s own doc comment). While either is true, a
+   *    sweep is plausibly in flight and "Scoring..." stays the honest
+   *    word for it -- unchanged, deliberately: this is a NEW, additive
+   *    message, not a replacement for the per-row copy, so the sweep-tail
+   *    window after a run completes (the server-side sweep is NOT
+   *    awaited by POST /search/run -- see scheduler.ts's own comment) is
+   *    at worst a few extra seconds of this banner next to bars that are
+   *    about to resolve on their own, not a false "Scoring..." that never
+   *    does.
+   *  - `hasOutstandingScores`: there is actually something to explain.
+   *  - `!hasAnyRealScore`: the WHOLESALE case specifically -- every
+   *    application is null, not just a few new ones mid-sweep. A handful
+   *    of fresh, genuinely-pending pairs alongside a dashboard full of
+   *    real scores is the NORMAL, good-faith "a search just found new
+   *    jobs" shape, and does not deserve this message; those stragglers
+   *    still fall back to the existing `scoreRefetchStalled` path (ticket
+   *    aea524a) if they truly never resolve.
+   */
+  const noScoreAndNoSweep =
+    searchPreferencesConfigured === true &&
+    !searchTriggering &&
+    !searchPolling &&
+    hasOutstandingScores(applications) &&
+    !hasAnyRealScore(applications);
+
   return (
     <main className="min-h-screen bg-background px-4 py-16 text-foreground">
       <div className="mx-auto max-w-4xl">
@@ -2348,11 +2406,26 @@ export default function DashboardPage() {
                 condition entirely independent of whether a search run is
                 or was in progress.
               */}
-              {scoreRefetchStalled && (
+              {/*
+                Ticket 00dbaee: shown INSTEAD OF (not alongside)
+                `score-refetch-stalled` below when it applies --
+                `noScoreAndNoSweep`'s own doc comment above covers exactly
+                what it means and why it's scoped to the wholesale case.
+                This is the immediate, honest read; `score-refetch-stalled`
+                stays as the fallback for a partial straggler that
+                genuinely never resolves within that loop's own ten-minute
+                budget.
+              */}
+              {noScoreAndNoSweep ? (
+                <p data-testid="no-score-no-sweep" className="text-xs text-muted-foreground">
+                  No scores yet, and nothing is currently scoring them -- Run search now (above)
+                  will.
+                </p>
+              ) : scoreRefetchStalled ? (
                 <p data-testid="score-refetch-stalled" className="text-xs text-muted-foreground">
                   Having trouble checking for new scores -- try refreshing in a bit.
                 </p>
-              )}
+              ) : null}
             </div>
 
             {/*
