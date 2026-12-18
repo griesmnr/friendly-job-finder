@@ -509,7 +509,17 @@ export function TailoredResumeDialog({
             </div>
           ) : null}
 
-          {activeReviewPhase ? (
+          {/*
+            Hidden once the file exists. `activeReviewPhase` falls back to
+            `lastReviewPhase`, which is deliberately never cleared so a
+            FAILED submit keeps her decisions visible underneath the error.
+            On success that same fallback was rendering the whole review
+            list ABOVE the download link -- with up to
+            MAX_TAILORING_SUGGESTIONS cards and dead Approve/Reject buttons
+            -- so inside an 85vh scroll panel the link sat below the fold
+            and pressing Generate looked like nothing had happened.
+          */}
+          {activeReviewPhase && phase.kind !== "done" ? (
             <div data-testid="suggestions-review">
               {activeReviewPhase.skipped ? (
                 <p className="text-sm text-muted-foreground" data-testid="skipped-message">

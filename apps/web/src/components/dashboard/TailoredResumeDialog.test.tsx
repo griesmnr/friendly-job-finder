@@ -117,6 +117,14 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
     fireEvent.click(screen.getByTestId("generate-tailored-resume-button"));
 
     await waitFor(() => expect(screen.getByTestId("tailoring-done")).toBeInTheDocument());
+    // The review list must be GONE, not merely followed by the download
+    // link. `activeReviewPhase` falls back to `lastReviewPhase`, which is
+    // never cleared so a failed submit keeps her decisions visible -- on
+    // success that same fallback used to render up to
+    // MAX_TAILORING_SUGGESTIONS cards, with dead Approve/Reject buttons,
+    // ABOVE the link inside an 85vh scroll panel. Pressing Generate then
+    // looked like nothing had happened. Found by da7ec2e's review.
+    expect(screen.queryByTestId("suggestions-review")).not.toBeInTheDocument();
     // `asChild` merges the Button's props onto its single <a> child, so the
     // testid lands directly on the anchor -- no wrapping element to query.
     const link = screen.getByTestId("download-tailored-resume-link");

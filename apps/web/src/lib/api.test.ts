@@ -811,6 +811,38 @@ describe("requestTailoringSuggestions", () => {
     });
   }
 
+  // Pins the 409 pass-through. The suggestions route's two most likely
+  // refusals are BOTH 409 -- no_posting and resume_unreadable -- and both
+  // carry a message that tells the user what to do about it. The 400-only
+  // helper dropped them, so the dialog showed a generic "try again?" next
+  // to a Try again button that re-POSTed and failed identically forever.
+  // Found by the adversarial review of da7ec2e as a first-run defect:
+  // "Tailor resume" renders on every row, and an application with no
+  // stored posting never gets one.
+  it.each([
+    ["no_posting", 409],
+    ["resume_unreadable", 409],
+    ["application_not_found", 404],
+  ])(
+    "carries the server's explanation for %s (%i) instead of dropping it",
+    async (error, status) => {
+      const message = `explanation for ${error}`;
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json({ error, message }, status)));
+
+      const result = await requestTailoringSuggestions("app-1", "resume-1");
+
+      expect(result).toEqual({ ok: false, status, message });
+    },
+  );
+
+  it("still returns no message for a status that carries nothing useful", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json({ message: "boom" }, 500)));
+
+    const result = await requestTailoringSuggestions("app-1", "resume-1");
+
+    expect(result).toEqual({ ok: false, status: 500, message: undefined });
+  });
+
   it("POSTs resumeId to the suggestions route and returns the parsed body on 200", async () => {
     const suggestionsBody = {
       applicationId: "app-1",

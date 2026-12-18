@@ -911,6 +911,34 @@ async function readBadRequestMessage(response: Response): Promise<string | undef
 }
 
 /**
+ * Like readBadRequestMessage, but also carries 404 and 409 explanations.
+ *
+ * Tailoring needs this and the 400-only helper is not enough for it. The
+ * suggestions route's two most likely refusals are BOTH 409 and both are
+ * precisely actionable -- `no_posting` ("this application has no stored
+ * job posting, so there is nothing to tailor towards") and
+ * `resume_unreadable`. Dropping those left the dialog showing a generic
+ * "try again?" beside a Try again button that re-POSTs and fails
+ * identically, forever: the exact dead control 4c74773 is about, in an
+ * error state rather than a disabled button.
+ *
+ * Deliberately NOT widened to every status. A 500 has no message worth
+ * showing a user, and the 400-only helper stays as it is because its
+ * callers were reviewed on that behaviour.
+ */
+async function readRefusalMessage(response: Response): Promise<string | undefined> {
+  if (response.status !== 400 && response.status !== 404 && response.status !== 409) {
+    return undefined;
+  }
+  try {
+    const body = (await response.json()) as { message?: unknown } | null;
+    return typeof body?.message === "string" ? body.message : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Renames one of the signed-in user's own resumes via PATCH /resumes/:id
  * (epic 2876bb5 decision 2's revision -- "give them the option to
  * rename"). `name` is required server-side with no omitted-falls-back-to-
@@ -1214,7 +1242,7 @@ export async function requestTailoringSuggestions(
   }
 
   if (!response.ok) {
-    return { ok: false, status: response.status, message: await readBadRequestMessage(response) };
+    return { ok: false, status: response.status, message: await readRefusalMessage(response) };
   }
 
   try {
