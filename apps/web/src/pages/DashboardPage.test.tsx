@@ -3668,6 +3668,85 @@ describe("DashboardPage", () => {
     });
   });
 
+  describe("'Tailor resume' hidden on terminal statuses (ticket 0483591)", () => {
+    // Nicole: "you dont need to offer tailor resume on things like 'not
+    // interested' status." Tailoring is preparation for applying, so
+    // offering it on an application she's already ruled out is an action
+    // with no outcome. The PM's own stated default widened this from just
+    // "not_interested" to the whole terminal class -- "rejected" and
+    // "closed" are equally pointless to tailor towards, and cost nothing
+    // to include today since neither has any real rows yet.
+    it.each(["not_interested", "rejected", "closed"] as const)(
+      "hides the button outright (not merely disabled) for status %s",
+      (status) => {
+        const application = makeApplication({
+          id: "1",
+          company: "Acme",
+          role: "Engineer",
+          currentStatus: status,
+          jobUrl: "https://example.com/job",
+        });
+        render(
+          <ApplicationRow
+            application={application}
+            applicationPreferencesConfigured={true}
+            onMarkedNotInterested={() => {}}
+            onStatusConflict={async () => {}}
+          />,
+        );
+        // Hidden, not disabled -- a disabled button with no explanation is
+        // the exact defect ticket 4c74773 is about, so this checks for
+        // absence from the DOM entirely, not a `disabled` attribute.
+        expect(screen.queryByTestId("tailor-resume-button")).not.toBeInTheDocument();
+      },
+    );
+
+    it.each([
+      "backlog",
+      "needs_action",
+      "applied",
+      "heard_back",
+      "interviewing",
+      "offer",
+    ] as const)("still offers the button for the non-terminal status %s", (status) => {
+      const application = makeApplication({
+        id: "1",
+        company: "Acme",
+        role: "Engineer",
+        currentStatus: status,
+        jobUrl: "https://example.com/job",
+      });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      expect(screen.getByTestId("tailor-resume-button")).toBeInTheDocument();
+    });
+
+    it("still offers the button when there is no status yet (null is not terminal)", () => {
+      const application = makeApplication({
+        id: "1",
+        company: "Acme",
+        role: "Engineer",
+        currentStatus: null,
+        jobUrl: "https://example.com/job",
+      });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      expect(screen.getByTestId("tailor-resume-button")).toBeInTheDocument();
+    });
+  });
+
   describe("'Not interested' button (ticket f1c6cc0)", () => {
     function makeDismissEvent(
       overrides: Partial<ApplicationStatusEventResponse> = {},

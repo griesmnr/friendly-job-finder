@@ -424,6 +424,39 @@ const APPLY_FOR_ME_STATUSES: readonly ApplicationStatus[] = DISMISSIBLE_STATUSES
 const APPLY_MANUALLY_STATUSES: readonly ApplicationStatus[] = DISMISSIBLE_STATUSES;
 
 /**
+ * Statuses "Tailor resume" is HIDDEN for (ticket 0483591) -- the terminal
+ * class, where Nicole is not going to apply: "not_interested" (she ruled
+ * it out herself), "rejected" (the employer did), "closed" (the posting
+ * did). Tailoring is preparation for applying, so offering it here is an
+ * action with no outcome -- the same shape as the first-run defect
+ * ticket da7ec2e's review found (the button rendering with no gating at
+ * all, so a row with no stored posting could only ever get a 409); that
+ * one was fixed by making the error legible, this one by not offering
+ * the control in the first place.
+ *
+ * HIDDEN, not disabled: unlike "Apply for me" (gated on application
+ * preferences, a condition expected to resolve true soon after the user
+ * configures them -- worth explaining why it's grayed out, since it
+ * still *will* work), a terminal status is permanent for this
+ * application, same shape as `showApplyManually`'s missing-jobUrl case
+ * above -- "hiding it entirely is the more honest rendering" applies
+ * here too, and a disabled button nobody can ever unstick is exactly the
+ * dead-control-with-no-explanation shape ticket 4c74773 is about, so
+ * this sidesteps it rather than writing a caption for it.
+ *
+ * NOT the full `APPLICATION_STATUSES` minus this set, named explicitly:
+ * the PM's own call (ticket 0483591) was deliberately the whole terminal
+ * class, not just "not_interested" -- "rejected" and "closed" cost
+ * nothing to include today (neither has any rows yet) and head off the
+ * same complaint recurring once they do.
+ */
+const TAILORING_INELIGIBLE_STATUSES: readonly ApplicationStatus[] = [
+  "not_interested",
+  "rejected",
+  "closed",
+];
+
+/**
  * Whether `url` is safe to render as a real, clickable `<a href>`: it must
  * parse as an absolute URL whose scheme is exactly `http:` or `https:`.
  *
@@ -2589,6 +2622,11 @@ export function ApplicationRow({
     APPLY_MANUALLY_STATUSES.includes(status) &&
     application.jobUrl != null &&
     isHttpUrl(application.jobUrl);
+  // Ticket 0483591: see TAILORING_INELIGIBLE_STATUSES's own doc comment.
+  // `status === null` ("no status events yet") is NOT terminal -- it's
+  // offered there, same as every other non-terminal status -- so this
+  // only excludes a CONFIRMED terminal status, not an unknown one.
+  const showTailorResume = status === null || !TAILORING_INELIGIBLE_STATUSES.includes(status);
 
   /**
    * Scaffolding-only click handler (ticket ae8519d): no API call, no
@@ -2866,24 +2904,31 @@ export function ApplicationRow({
           ) : null}
           {/*
             Ticket da7ec2e: the entry point into the tailored-resume review
-            flow. Shown on every row -- unlike "Apply for me"/"Apply
-            manually" this isn't gated on application status or a stored
-            jobUrl, because the one real precondition (a saved job
-            description to tailor towards) isn't a field this row has; a
-            missing one surfaces as the dialog's own 409 "no_posting"
-            error on the resume-pick step instead of a hidden/disabled
-            button here.
+            flow. Shown on every NON-TERMINAL row -- unlike "Apply for
+            me"/"Apply manually" this isn't gated on a stored jobUrl,
+            because the one real precondition (a saved job description to
+            tailor towards) isn't a field this row has; a missing one
+            surfaces as the dialog's own 409 "no_posting" error on the
+            resume-pick step instead of a hidden/disabled button here.
+
+            Ticket 0483591 added the one gate it IS subject to: hidden
+            outright (not disabled -- see TAILORING_INELIGIBLE_STATUSES's
+            doc comment for why) on an application in a terminal status,
+            where tailoring is preparation for an application that is not
+            going to happen.
           */}
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="h-11 sm:h-9"
-            data-testid="tailor-resume-button"
-            onClick={() => onTailorResume(application)}
-          >
-            Tailor resume
-          </Button>
+          {showTailorResume ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-11 sm:h-9"
+              data-testid="tailor-resume-button"
+              onClick={() => onTailorResume(application)}
+            >
+              Tailor resume
+            </Button>
+          ) : null}
           {/*
             Ticket e270207: Nicole's own priority, verbatim -- "i really
             want the buttons to be in the same place vertically with
