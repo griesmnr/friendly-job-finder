@@ -29,6 +29,8 @@ import type {
   StatusEventSource,
   StoredApplicationPreferences,
   StoredVoluntaryDisclosures,
+  TailoredResume,
+  TailoredResumeOrigin,
   User,
 } from "./types.js";
 
@@ -3328,4 +3330,252 @@ export async function findRecentFeatureUsage(
     cacheCreationInputTokens: Number(row.cache_creation_input_tokens),
     cacheReadInputTokens: Number(row.cache_read_input_tokens),
   }));
+}
+
+// --------------------------------------------------------------------------
+// Tailored resumes (ticket e974eb6, epic 491aaa0): the reads the two
+// tailoring endpoints need, and the one write that creates a row in
+// `tailored_resumes` (ticket 64d0d83's table).
+//
+// EVERY FUNCTION BELOW TAKES `userId` AND FILTERS ON IT IN THE SQL, and
+// that is this ticket's security property rather than a style choice:
+// `tailored_resumes` has no user_id column of its own -- a row belongs to a
+// user only through `applications.user_id` (and `resumes.user_id`) -- so a
+// query here that forgot the join would hand one user another user's job
+// posting, resume bytes, or tailored file. Same per-user ownership pattern
+// as markApplicationNotInterested and the resume-management section above,
+// and the same posture at the route: "belongs to someone else" and "does
+// not exist" are the same 404.
+// --------------------------------------------------------------------------
+
+/**
+ * The job description to tailor TOWARDS, for one of `userId`'s own
+ * applications.
+ *
+ * Returns null when the application does not exist for this user.
+ * `jobDescription` is null when it exists but has no `application_postings`
+ * snapshot -- a distinct outcome, and a real one: applications created
+ * before that table existed have no description and never will (see
+ * findUnscoredScorePairsForUser's own note on the same join), so the route
+ * refuses those explicitly instead of spending the most expensive call in
+ * the app on an empty posting.
+ */
+export async function findTailoringJobDescriptionForUser(
+  userId: string,
+  applicationId: string,
+): Promise<{ applicationId: string; jobDescription: string | null } | null> {
+  const result = await getPool().query<{ id: string; description: string | null }>(
+    `SELECT a.id AS id, p.description AS description
+       FROM applications a
+       LEFT JOIN application_postings p ON p.application_id = a.id
+      WHERE a.id = $1 AND a.user_id = $2`,
+    [applicationId, userId],
+  );
+  if (result.rows.length === 0) return null;
+  return {
+    applicationId: result.rows[0].id,
+    jobDescription: result.rows[0].description,
+  };
+}
+
+/**
+ * One of `userId`'s own resumes WITH ITS BYTES, for the tailoring round
+ * trip. Null when it does not exist for this user.
+ *
+ * Separate from listResumesForUser rather than a flag on it, for the
+ * reason Resume's own doc comment gives: file_bytes leaves this module
+ * only where a caller genuinely needs the file, so an ordinary list never
+ * drags N resumes through memory.
+ */
+export async function findResumeFileForUser(
+  userId: string,
+  resumeId: string,
+): Promise<{ id: string; name: string; fileName: string; fileBytes: Buffer } | null> {
+  const result = await getPool().query<{
+    id: string;
+    name: string;
+    file_name: string;
+    file_bytes: Buffer;
+  }>(
+    `SELECT id, name, file_name, file_bytes
+       FROM resumes
+      WHERE id = $1 AND user_id = $2`,
+    [resumeId, userId],
+  );
+  if (result.rows.length === 0) return null;
+  const row = result.rows[0];
+  return { id: row.id, name: row.name, fileName: row.file_name, fileBytes: row.file_bytes };
+}
+
+/** Every column of the row shape below, in order. Listed once: the insert
+ * selects them bare, the ownership-joined read prefixes each with the
+ * table alias, and neither can drift from the other. `file_bytes` is
+ * deliberately absent -- see TailoredResume's doc comment. */
+const TAILORED_RESUME_COLUMNS = [
+  "id",
+  "application_id",
+  "resume_id",
+  "origin",
+  "file_name",
+  "content_type",
+  "file_size",
+  "match_score",
+  "is_current",
+  "created_at",
+  "approved_changes",
+] as const;
+const TAILORED_RESUME_SELECT = TAILORED_RESUME_COLUMNS.join(", ");
+
+interface TailoredResumeRow {
+  id: string;
+  application_id: string;
+  resume_id: string;
+  origin: string;
+  file_name: string;
+  content_type: string;
+  file_size: number;
+  match_score: number | null;
+  is_current: boolean;
+  created_at: Date;
+  approved_changes: unknown;
+}
+
+function mapTailoredResumeRow(row: TailoredResumeRow): TailoredResume {
+  return {
+    id: row.id,
+    applicationId: row.application_id,
+    resumeId: row.resume_id,
+    origin: row.origin as TailoredResumeOrigin,
+    fileName: row.file_name,
+    contentType: row.content_type,
+    fileSize: row.file_size,
+    matchScore: row.match_score,
+    isCurrent: row.is_current,
+    createdAt: row.created_at,
+    approvedChanges: row.approved_changes,
+  };
+}
+
+export interface InsertTailoredResumeInput {
+  userId: string;
+  applicationId: string;
+  resumeId: string;
+  origin: TailoredResumeOrigin;
+  fileName: string;
+  contentType: string;
+  fileBytes: Buffer;
+  /** Written to the shape-free jsonb column. See TailoredResume.approvedChanges. */
+  approvedChanges: unknown;
+}
+
+/**
+ * Stores a tailored file as the application's CURRENT attempt, and returns
+ * the row. Null when the application is no longer one of `userId`'s own
+ * (deleted, or never theirs) -- the same not-found outcome the route maps
+ * to a 404.
+ *
+ * TWO STATEMENTS IN ONE TRANSACTION, NOT ONE CLEVER UPDATE, and this is the
+ * trap the migration's header spells out at length:
+ * `tailored_resumes_one_current_per_application` is a partial unique INDEX,
+ * not a constraint, so it cannot be deferred and is checked row by row in
+ * whatever order Postgres happens to process them. `UPDATE ... SET
+ * is_current = (id = $new)` therefore fails with a duplicate key -- ticket
+ * 64d0d83's reviewer ran exactly that against this exact index. Clearing
+ * every existing row first and inserting afterwards means the index never
+ * sees two true rows at once.
+ *
+ * The ownership check is `SELECT ... FOR UPDATE` on the APPLICATION row
+ * rather than a plain SELECT, and it does double duty: it is the
+ * authorisation check, and it serialises two concurrent generates for the
+ * same application, which would otherwise race between the clear and the
+ * insert and surface as a unique violation to whichever lost.
+ */
+export async function insertCurrentTailoredResume(
+  input: InsertTailoredResumeInput,
+): Promise<TailoredResume | null> {
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+
+    const owned = await client.query<{ id: string }>(
+      "SELECT id FROM applications WHERE id = $1 AND user_id = $2 FOR UPDATE",
+      [input.applicationId, input.userId],
+    );
+    if (owned.rows.length === 0) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+
+    await client.query(
+      "UPDATE tailored_resumes SET is_current = false WHERE application_id = $1 AND is_current",
+      [input.applicationId],
+    );
+
+    const inserted = await client.query<TailoredResumeRow>(
+      `INSERT INTO tailored_resumes
+         (application_id, resume_id, origin, approved_changes, file_name, content_type,
+          file_size, file_bytes, is_current)
+       VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, true)
+       RETURNING ${TAILORED_RESUME_SELECT}`,
+      [
+        input.applicationId,
+        input.resumeId,
+        input.origin,
+        JSON.stringify(input.approvedChanges),
+        input.fileName,
+        input.contentType,
+        input.fileBytes.length,
+        input.fileBytes,
+      ],
+    );
+    await client.query("COMMIT");
+    return mapTailoredResumeRow(inserted.rows[0]);
+  } catch (err) {
+    // A failed ROLLBACK (connection already gone) must not mask the
+    // original error, which is the one worth reporting.
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * The current tailored attempt for one of `userId`'s own applications,
+ * without its bytes. Null when there is none, or when the application is
+ * not theirs.
+ */
+export async function findCurrentTailoredResumeForUser(
+  userId: string,
+  applicationId: string,
+): Promise<TailoredResume | null> {
+  const result = await getPool().query<TailoredResumeRow>(
+    `SELECT ${TAILORED_RESUME_COLUMNS.map((column) => `t.${column}`).join(", ")}
+       FROM tailored_resumes t
+       JOIN applications a ON a.id = t.application_id
+      WHERE t.application_id = $1 AND a.user_id = $2 AND t.is_current`,
+    [applicationId, userId],
+  );
+  return result.rows.length > 0 ? mapTailoredResumeRow(result.rows[0]) : null;
+}
+
+/** The same row's FILE, for the download route. Same ownership join. */
+export async function findCurrentTailoredResumeFileForUser(
+  userId: string,
+  applicationId: string,
+): Promise<{ fileName: string; contentType: string; fileBytes: Buffer } | null> {
+  const result = await getPool().query<{
+    file_name: string;
+    content_type: string;
+    file_bytes: Buffer;
+  }>(
+    `SELECT t.file_name, t.content_type, t.file_bytes
+       FROM tailored_resumes t
+       JOIN applications a ON a.id = t.application_id
+      WHERE t.application_id = $1 AND a.user_id = $2 AND t.is_current`,
+    [applicationId, userId],
+  );
+  if (result.rows.length === 0) return null;
+  const row = result.rows[0];
+  return { fileName: row.file_name, contentType: row.content_type, fileBytes: row.file_bytes };
 }

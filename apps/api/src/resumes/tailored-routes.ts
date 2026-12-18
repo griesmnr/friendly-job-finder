@@ -1,0 +1,599 @@
+import type { FastifyInstance, FastifyReply } from "fastify";
+import { requireSession } from "../auth/session.js";
+import {
+  findCurrentTailoredResumeFileForUser,
+  findCurrentTailoredResumeForUser,
+  findResumeFileForUser,
+  findTailoringJobDescriptionForUser,
+  insertCurrentTailoredResume,
+} from "../db/queries.js";
+import {
+  type ApprovedTailoringChange,
+  type DocxEditRefusalReason,
+  applyApprovedTailoring,
+} from "./docx-edit.js";
+import { DOCX_CONTENT_TYPE, extractDocxParagraphs } from "./docx-text.js";
+import {
+  DEFAULT_TAILORING_LENGTH_PERCENT,
+  MAX_TAILORING_SUGGESTIONS,
+  type ParagraphAnchor,
+  type TailoringLengthConstraint,
+  type TailoringPlacement,
+  type TailoringRefusal,
+  type TailoringSuggester,
+  type TailoringSuggestion,
+  tailoringSuggestionId,
+} from "./tailoring.js";
+
+/**
+ * THE TAILORED-RESUME SEAM (ticket e974eb6, epic 491aaa0): the four routes
+ * that turn three already-reviewed pieces into a feature.
+ *
+ *     POST /applications/:id/tailored-resume/suggestions  -- ask for changes
+ *     POST /applications/:id/tailored-resume              -- approve a subset, get a file
+ *     GET  /applications/:id/tailored-resume              -- what was generated
+ *     GET  /applications/:id/tailored-resume/file         -- the .docx itself
+ *
+ * The pieces, none of which this module re-decides anything for:
+ *  - src/resumes/docx-text.ts    reads a .docx into numbered paragraphs
+ *  - src/resumes/tailoring.ts    turns those plus a posting into approvable changes
+ *  - src/resumes/docx-edit.ts    writes an approved subset back
+ *  - `tailored_resumes`          stores the result (migration 1797800000000)
+ *
+ * ==========================================================================
+ * NOTHING IS PERSISTED BETWEEN THE TWO POSTs, AND THAT IS A CONSTRAINT, NOT
+ * A PREFERENCE
+ * ==========================================================================
+ *
+ * The ticket's in-scope list says the suggestions endpoint "persists the
+ * returned suggestion set". It cannot, and the table's own header says so
+ * in as many words: every file column on `tailored_resumes` is NOT NULL
+ * because "a row is only ever written once an attempt actually HAS a
+ * resulting file ... That earlier, in-progress state (which suggestions
+ * are pending approval) is scoped to the review-UI ticket and is not
+ * persisted here at all." A pending suggestion set has no file, so it has
+ * nowhere to live without a new table, and this ticket adds no migration.
+ *
+ * So the review round trip is STATELESS: POST .../suggestions returns the
+ * set, the client approves a subset of it, and POST .../tailored-resume
+ * carries those suggestions back whole. What IS persisted is what the
+ * schema was built for -- the approved changes, on the generated row, with
+ * BOTH anchors and `placement`, so a client can show the user that a change
+ * was relocated rather than placed where asked (Nicole, 2026-12-17).
+ *
+ * The consequence to be honest about: because the server kept no copy, it
+ * cannot prove a `replacementText` that comes back is the one the model
+ * produced. A user editing their own resume is not a threat to themselves,
+ * so this costs nothing in v1 -- but it is a real difference from "approve
+ * a stored suggestion by id", and a persisted review session (the UI
+ * ticket's natural home) is what would close it.
+ *
+ * ==========================================================================
+ * THE TWO DESIGN CALLS THE TICKET ASKS FOR, DECIDED HERE
+ * ==========================================================================
+ *
+ * 1. APPROVING ZERO CHANGES IS A 400, not a no-op 200 and not an empty
+ *    attempt row. applyApprovedTailoring returns the ORIGINAL buffer for an
+ *    empty approval set, so storing a row would create a "tailored resume"
+ *    that is byte-identical to the source, flagged `is_current`, and shown
+ *    to the user as a tailored file -- a claim nothing supports. The user
+ *    who approved nothing wants no file, so they get none, with the reason
+ *    named.
+ *
+ * 2. A STALE ANCHOR REFUSES THE WHOLE GENERATE (409), and nothing is
+ *    stored. The resume can be replaced between the two POSTs; when it is,
+ *    the writer reports `text_mismatch` / `no_such_paragraph` rather than
+ *    editing the wrong paragraph (that check is its whole point). The
+ *    choice this module makes is what to do with a PARTIAL success, and it
+ *    refuses the set: the user approved N changes under one gate (Nicole:
+ *    one approval gate, not two), and quietly shipping N-1 of them is
+ *    exactly the "silently wrong" outcome she ruled out. Every refusal is
+ *    returned with its suggestionId, so a client can show which ones died
+ *    and re-request suggestions against the current resume.
+ *
+ *    This is deliberately STRICTER than the writer, which is built so one
+ *    refusal never blocks the rest -- that property is what makes a partial
+ *    apply SAFE, and this route still declines to make one, because safe
+ *    and expected are different things. A writer-side refusal that is not
+ *    about staleness (`crosses_layout_atom`, `twin_unsyncable`) refuses the
+ *    set the same way; splitting those out would be a second rule for the
+ *    same event, and the remedy is identical either way -- un-approve that
+ *    change and generate again.
+ *
+ * ==========================================================================
+ * THE STORED RESUME IS NEVER TOUCHED
+ * ==========================================================================
+ *
+ * Carried from ticket 97f8a46's review, where it was named as the next
+ * caller's hazard: applyApprovedTailoring is a pure function that leaves
+ * its input buffer alone and writes nothing on throw. This module reads
+ * `resumes.file_bytes`, holds the NEW bytes in hand, and only then INSERTs
+ * a `tailored_resumes` row. There is no UPDATE of `resumes` anywhere in
+ * this file -- the tailored file is a new row in a different table, and the
+ * original resume remains exactly as the user uploaded it, whatever
+ * happens here.
+ *
+ * ==========================================================================
+ * OWNERSHIP
+ * ==========================================================================
+ *
+ * `tailored_resumes` has no user_id of its own; a row belongs to a user
+ * through `applications.user_id`. Every read and the one write go through
+ * a src/db/queries.ts function that takes `userId` and filters on it in
+ * SQL (see that file's "Tailored resumes" section header). Every
+ * not-found response here is the same 404 whether the id does not exist or
+ * belongs to someone else -- the posture every other per-resource route in
+ * this app uses.
+ */
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * The length budget every suggestion request in v1 is made under.
+ *
+ * `lengthConstraint` is required by the engine with no default, on purpose
+ * -- either default would decide something invisibly -- so SOMEBODY has to
+ * choose, and the route is that somebody. Bounded, not unbounded: spike
+ * 7506927 found that nearly every layout failure it produced was a LENGTH
+ * problem (a clipped fixed-height text box, a line pushed over a column
+ * boundary), and preserving the user's layout is the whole promise of
+ * editing their .docx in place rather than regenerating it. 5% is that
+ * spike's own recommendation.
+ *
+ * Not a request parameter: "try a tighter version" is repeat tailoring,
+ * which this ticket's scope explicitly excludes. The parameter already
+ * exists in the engine for the day that ships.
+ */
+const TAILORING_LENGTH_CONSTRAINT: TailoringLengthConstraint = {
+  mode: "within_percent",
+  percent: DEFAULT_TAILORING_LENGTH_PERCENT,
+};
+
+/** What this app calls a file it generated, from the resume it tailored. */
+export function tailoredFileName(sourceFileName: string): string {
+  const dot = sourceFileName.lastIndexOf(".");
+  if (dot <= 0) return `${sourceFileName}-tailored`;
+  return `${sourceFileName.slice(0, dot)}-tailored${sourceFileName.slice(dot)}`;
+}
+
+/** The suggestion set, exactly as the review UI will need it. */
+export interface TailoringSuggestionsResponse {
+  applicationId: string;
+  resumeId: string;
+  /**
+   * "skipped" means no call was made and nothing was spent (`skippedReason`
+   * says why). "suggested" means the model answered -- possibly with
+   * nothing.
+   */
+  status: "suggested" | "skipped";
+  skippedReason: "disabled" | "empty_resume" | "empty_job_description" | null;
+  suggestions: TailoringSuggestion[];
+  /**
+   * NEVER COLLAPSED INTO THE ABSENCE OF SUGGESTIONS. "the model suggested
+   * nothing" and "the model suggested six things we could not anchor" are
+   * different events -- the second is a bug on our side -- and this array
+   * is the only signal the user has that something went wrong (ticket
+   * ee665fb's TailoringRefusal doc comment).
+   */
+  refusals: TailoringRefusal[];
+}
+
+/** One approved change, as the client hands it back. */
+export interface ApprovedSuggestionInput {
+  suggestionId: string;
+  requestedAnchor: ParagraphAnchor;
+  actualAnchor: ParagraphAnchor;
+  placement: TailoringPlacement;
+  replacementText: string;
+  reason: string;
+}
+
+/** What `approved_changes` holds for a generated row. */
+export interface StoredApprovedChange extends ApprovedSuggestionInput {
+  operation: "replace";
+}
+
+export interface TailoredResumeResponse {
+  id: string;
+  applicationId: string;
+  resumeId: string;
+  fileName: string;
+  contentType: string;
+  fileSize: number;
+  createdAt: string;
+  /** 0-100, or null -- re-scoring the tailored file is a separate ticket. */
+  matchScore: number | null;
+  /**
+   * Every change that went into the file, both anchors and `placement`
+   * included. A `relocated` entry is the "this moved" flag Nicole's
+   * 2026-12-17 decision requires on the generated file: the same approval
+   * gate with feedback, so she can go back and un-approve it.
+   */
+  approvedChanges: StoredApprovedChange[];
+}
+
+export interface TailoredResumeRouteOptions {
+  /**
+   * The engine (src/resumes/tailoring.ts). REQUIRED, not
+   * optional-with-a-disabled-default: src/app.ts already defaults it, and a
+   * second default here would let a future registration silently wire a
+   * live, money-spending dependency's absence into a route that reports
+   * "tailoring is off" with no error anywhere.
+   */
+  tailoringSuggester: TailoringSuggester;
+}
+
+function badRequest(reply: FastifyReply, error: string, message: string): FastifyReply {
+  return reply.code(400).send({ error, message });
+}
+
+function applicationNotFound(reply: FastifyReply): FastifyReply {
+  // Deliberately the same response whether the id does not exist or
+  // belongs to a different user. Same posture as every other per-user
+  // lookup in this codebase.
+  return reply.code(404).send({
+    error: "application_not_found",
+    message: "No application with that id exists for this account.",
+  });
+}
+
+/** `{ resumeId }`, from an unvalidated JSON body. */
+function readResumeId(body: unknown): string | null {
+  if (typeof body !== "object" || body === null) return null;
+  const resumeId = (body as { resumeId?: unknown }).resumeId;
+  return typeof resumeId === "string" && UUID_PATTERN.test(resumeId) ? resumeId : null;
+}
+
+function isAnchor(value: unknown): value is ParagraphAnchor {
+  if (typeof value !== "object" || value === null) return false;
+  const anchor = value as Record<string, unknown>;
+  return (
+    typeof anchor.part === "string" &&
+    typeof anchor.paragraphIndex === "number" &&
+    Number.isInteger(anchor.paragraphIndex) &&
+    anchor.paragraphIndex >= 0 &&
+    typeof anchor.expectedText === "string"
+  );
+}
+
+type ApprovedParse =
+  | { ok: true; approved: ApprovedSuggestionInput[] }
+  | { ok: false; error: string; message: string };
+
+/**
+ * Validates the approved subset.
+ *
+ * THE suggestionId CHECK IS NOT CEREMONY. The id is `part#paragraphIndex`
+ * derived from the ACTUAL anchor (ticket ee665fb), so re-deriving it and
+ * comparing is what makes "approve by suggestionId" mean something on a
+ * stateless round trip: a client that pairs the id of one change with the
+ * anchor of another is told so, rather than having its mismatch written
+ * into a resume. The duplicate check is the same invariant from the other
+ * side -- the engine refuses two suggestions on one paragraph because two
+ * edits to one paragraph cannot both be approved independently, and an
+ * approval list must not reintroduce what it refused.
+ */
+function parseApproved(body: unknown): ApprovedParse {
+  const raw = (body as { approved?: unknown } | null)?.approved;
+  if (!Array.isArray(raw)) {
+    return {
+      ok: false,
+      error: "invalid_approved",
+      message: "approved must be an array of suggestions returned by the suggestions endpoint.",
+    };
+  }
+  if (raw.length > MAX_TAILORING_SUGGESTIONS) {
+    return {
+      ok: false,
+      error: "too_many_changes",
+      message: `At most ${MAX_TAILORING_SUGGESTIONS} changes can be approved at once.`,
+    };
+  }
+
+  const approved: ApprovedSuggestionInput[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (typeof entry !== "object" || entry === null) {
+      return {
+        ok: false,
+        error: "invalid_approved",
+        message: "Each approved entry must be an object.",
+      };
+    }
+    const change = entry as Record<string, unknown>;
+    if (!isAnchor(change.requestedAnchor) || !isAnchor(change.actualAnchor)) {
+      return {
+        ok: false,
+        error: "invalid_approved",
+        message:
+          "Each approved entry needs requestedAnchor and actualAnchor as {part, paragraphIndex, expectedText}.",
+      };
+    }
+    if (change.placement !== "as_requested" && change.placement !== "relocated") {
+      return {
+        ok: false,
+        error: "invalid_approved",
+        message: "Each approved entry needs placement 'as_requested' or 'relocated'.",
+      };
+    }
+    if (typeof change.replacementText !== "string" || change.replacementText.trim() === "") {
+      // Substitution cannot delete a paragraph -- the invariant the whole
+      // no-ordering property rests on (ticket ee665fb, point 1). The writer
+      // refuses this too; refusing it here names it as a client bug instead
+      // of a mid-set failure.
+      return {
+        ok: false,
+        error: "invalid_approved",
+        message: "Each approved entry needs a non-empty replacementText.",
+      };
+    }
+    const expectedId = tailoringSuggestionId(change.actualAnchor);
+    if (change.suggestionId !== expectedId) {
+      return {
+        ok: false,
+        error: "suggestion_id_mismatch",
+        message: `suggestionId ${JSON.stringify(change.suggestionId)} does not match its actualAnchor (expected ${JSON.stringify(expectedId)}).`,
+      };
+    }
+    if (seen.has(expectedId)) {
+      return {
+        ok: false,
+        error: "duplicate_suggestion",
+        message: `More than one approved change targets ${expectedId}.`,
+      };
+    }
+    seen.add(expectedId);
+    approved.push({
+      suggestionId: expectedId,
+      requestedAnchor: change.requestedAnchor,
+      actualAnchor: change.actualAnchor,
+      placement: change.placement,
+      replacementText: change.replacementText,
+      reason: typeof change.reason === "string" ? change.reason : "",
+    });
+  }
+  return { ok: true, approved };
+}
+
+export function registerTailoredResumeRoutes(
+  app: FastifyInstance,
+  options: TailoredResumeRouteOptions,
+): void {
+  /**
+   * Ask for suggestions. Spends real money (one Opus call at effort
+   * "high"), so every cheap refusal -- unknown application, unknown resume,
+   * no posting snapshot, unreadable .docx -- happens BEFORE the call.
+   */
+  app.post<{ Params: { id: string }; Body: unknown }>(
+    "/applications/:id/tailored-resume/suggestions",
+    { preHandler: requireSession },
+    async (request, reply): Promise<TailoringSuggestionsResponse | FastifyReply> => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+      if (!UUID_PATTERN.test(request.params.id)) {
+        return badRequest(reply, "invalid_id", "id must be a valid application id.");
+      }
+      const resumeId = readResumeId(request.body);
+      if (resumeId === null) {
+        return badRequest(reply, "invalid_resume_id", "resumeId must be a valid resume id.");
+      }
+
+      const application = await findTailoringJobDescriptionForUser(user.id, request.params.id);
+      if (application === null) return applicationNotFound(reply);
+      if (application.jobDescription === null) {
+        return reply.code(409).send({
+          error: "no_posting",
+          message:
+            "This application has no stored job posting, so there is nothing to tailor towards.",
+        });
+      }
+
+      const resume = await findResumeFileForUser(user.id, resumeId);
+      if (resume === null) {
+        return reply.code(404).send({
+          error: "resume_not_found",
+          message: "No resume with that id exists for this account.",
+        });
+      }
+
+      const read = extractDocxParagraphs(resume.fileBytes);
+      if (read.paragraphs === null) {
+        return reply.code(409).send({
+          error: "resume_unreadable",
+          message: `This resume could not be read as a .docx (${read.failure}).`,
+        });
+      }
+
+      const outcome = await options.tailoringSuggester.suggest({
+        // UNTRUSTED, and passed as data: it was scraped from an employer's
+        // page. The engine's preamble is what fences it.
+        jobDescription: application.jobDescription,
+        paragraphs: read.paragraphs,
+        lengthConstraint: TAILORING_LENGTH_CONSTRAINT,
+      });
+
+      if (outcome.status === "skipped") {
+        return {
+          applicationId: application.applicationId,
+          resumeId: resume.id,
+          status: "skipped",
+          skippedReason: outcome.reason,
+          suggestions: [],
+          refusals: [],
+        };
+      }
+      return {
+        applicationId: application.applicationId,
+        resumeId: resume.id,
+        status: "suggested",
+        skippedReason: null,
+        suggestions: outcome.suggestions,
+        refusals: outcome.refusals,
+      };
+    },
+  );
+
+  /**
+   * Approve a subset and get the file. One gate: no second whole-file
+   * confirmation (Nicole, 2026-12-17).
+   */
+  app.post<{ Params: { id: string }; Body: unknown }>(
+    "/applications/:id/tailored-resume",
+    { preHandler: requireSession },
+    async (request, reply): Promise<TailoredResumeResponse | FastifyReply> => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+      if (!UUID_PATTERN.test(request.params.id)) {
+        return badRequest(reply, "invalid_id", "id must be a valid application id.");
+      }
+      const resumeId = readResumeId(request.body);
+      if (resumeId === null) {
+        return badRequest(reply, "invalid_resume_id", "resumeId must be a valid resume id.");
+      }
+      const parsed = parseApproved(request.body);
+      if (!parsed.ok) return badRequest(reply, parsed.error, parsed.message);
+      if (parsed.approved.length === 0) {
+        // Decision 1 in this module's header: no file, and the reason named.
+        return badRequest(
+          reply,
+          "no_changes_approved",
+          "Approve at least one change to generate a tailored resume.",
+        );
+      }
+
+      const application = await findTailoringJobDescriptionForUser(user.id, request.params.id);
+      if (application === null) return applicationNotFound(reply);
+
+      const resume = await findResumeFileForUser(user.id, resumeId);
+      if (resume === null) {
+        return reply.code(404).send({
+          error: "resume_not_found",
+          message: "No resume with that id exists for this account.",
+        });
+      }
+
+      // The anchors are checked against the resume AS IT IS NOW, not as it
+      // was when the suggestions were made. That is the stale-anchor
+      // defence and it is the writer's own: an anchor whose paragraph no
+      // longer says what it expects is `text_mismatch`, never a blind edit.
+      const changes: ApprovedTailoringChange[] = parsed.approved.map((change) => ({
+        actualAnchor: change.actualAnchor,
+        replacementText: change.replacementText,
+      }));
+      const written = applyApprovedTailoring(resume.fileBytes, changes);
+
+      if (written.failure !== null || written.bytes === null) {
+        return reply.code(409).send({
+          error: "resume_unreadable",
+          message: `This resume could not be read as a .docx (${written.failure}).`,
+        });
+      }
+      if (written.refused.length > 0) {
+        // Decision 2 in this module's header: nothing is stored, and every
+        // refusal comes back with the suggestionId that died.
+        return reply.code(409).send({
+          error: "changes_refused",
+          message:
+            "Some approved changes no longer match this resume, so no file was generated. Request suggestions again.",
+          refused: written.refused.map((refusal) => ({
+            suggestionId: tailoringSuggestionId(refusal),
+            reason: refusal.reason satisfies DocxEditRefusalReason,
+            part: refusal.part,
+            paragraphIndex: refusal.paragraphIndex,
+          })),
+        });
+      }
+
+      // Only now, holding the new bytes, is anything written down -- and
+      // what is written is a NEW row, never an overwrite of `resumes`.
+      const approvedChanges: StoredApprovedChange[] = parsed.approved.map((change) => ({
+        ...change,
+        operation: "replace",
+      }));
+      const stored = await insertCurrentTailoredResume({
+        userId: user.id,
+        applicationId: application.applicationId,
+        resumeId: resume.id,
+        origin: "generated",
+        fileName: tailoredFileName(resume.fileName),
+        contentType: DOCX_CONTENT_TYPE,
+        fileBytes: written.bytes,
+        approvedChanges,
+      });
+      if (stored === null) return applicationNotFound(reply);
+
+      return {
+        id: stored.id,
+        applicationId: stored.applicationId,
+        resumeId: stored.resumeId,
+        fileName: stored.fileName,
+        contentType: stored.contentType,
+        fileSize: stored.fileSize,
+        createdAt: stored.createdAt.toISOString(),
+        matchScore: stored.matchScore,
+        approvedChanges,
+      };
+    },
+  );
+
+  /** The current attempt's record, including which changes moved. */
+  app.get<{ Params: { id: string } }>(
+    "/applications/:id/tailored-resume",
+    { preHandler: requireSession },
+    async (request, reply): Promise<TailoredResumeResponse | FastifyReply> => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+      if (!UUID_PATTERN.test(request.params.id)) {
+        return badRequest(reply, "invalid_id", "id must be a valid application id.");
+      }
+      const stored = await findCurrentTailoredResumeForUser(user.id, request.params.id);
+      if (stored === null) {
+        return reply.code(404).send({
+          error: "tailored_resume_not_found",
+          message: "No tailored resume exists for that application.",
+        });
+      }
+      return {
+        id: stored.id,
+        applicationId: stored.applicationId,
+        resumeId: stored.resumeId,
+        fileName: stored.fileName,
+        contentType: stored.contentType,
+        fileSize: stored.fileSize,
+        createdAt: stored.createdAt.toISOString(),
+        matchScore: stored.matchScore,
+        // The column is shape-free jsonb by design, so this is a cast of
+        // what OUR write path put there -- see TailoredResume's comment.
+        approvedChanges: (stored.approvedChanges ?? []) as StoredApprovedChange[],
+      };
+    },
+  );
+
+  /** The file itself. */
+  app.get<{ Params: { id: string } }>(
+    "/applications/:id/tailored-resume/file",
+    { preHandler: requireSession },
+    async (request, reply): Promise<FastifyReply> => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+      if (!UUID_PATTERN.test(request.params.id)) {
+        return badRequest(reply, "invalid_id", "id must be a valid application id.");
+      }
+      const file = await findCurrentTailoredResumeFileForUser(user.id, request.params.id);
+      if (file === null) {
+        return reply.code(404).send({
+          error: "tailored_resume_not_found",
+          message: "No tailored resume exists for that application.",
+        });
+      }
+      return (
+        reply
+          .header("content-type", file.contentType)
+          // The stored name is derived from the user's own uploaded file
+          // name, so it is quoted and stripped of anything that could break
+          // out of the header value -- a filename is user-controlled data.
+          .header(
+            "content-disposition",
+            `attachment; filename="${file.fileName.replace(/[^\w.\- ]+/g, "_")}"`,
+          )
+          .send(file.fileBytes)
+      );
+    },
+  );
+}

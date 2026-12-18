@@ -4,7 +4,10 @@ import { closePool, getPool } from "./db/client.js";
 import { logMigrationDriftWarning } from "./db/migrationDrift.js";
 import { createAnthropicClientFromEnv } from "./integrations/anthropic/client.js";
 import { createDbUsageRecorder } from "./integrations/anthropic/usage.js";
-import { buildAiDependencies } from "./integrations/anthropic/wiring.js";
+import {
+  buildAiDependencies,
+  buildTailoringAiDependencies,
+} from "./integrations/anthropic/wiring.js";
 import { createConfiguredSources } from "./search/sources.js";
 import { createShutdownHandler } from "./shutdown.js";
 
@@ -29,6 +32,12 @@ const anthropicProvider = createAnthropicClientFromEnv({
 // Which feature label each dependency carries is decided in
 // ./integrations/anthropic/wiring.ts, where a test can reach it.
 const { resumeAnalyzer, anthropicClient } = buildAiDependencies(anthropicProvider);
+// Tailored resumes (ticket e974eb6): the same provider again, labelled
+// `resume_tailoring`. Its own build function rather than a field on
+// AiDependencies -- see buildTailoringAiDependencies' own comment, which
+// said this becomes a two-line change the moment a route reads one. This
+// is that moment.
+const { tailoringSuggester } = buildTailoringAiDependencies(anthropicProvider);
 // Live search (ticket 395fabc): whichever of the 8 job-source adapters
 // have their env vars set (.env.example) -- see createConfiguredSources's
 // own comment for why an unconfigured source is never a startup error.
@@ -44,6 +53,7 @@ const app = buildApp({
   // this into a real, per-user, concurrency-capped ScoreJobFn at the moment
   // each search run starts.
   anthropicClient,
+  tailoringSuggester,
 });
 const port = Number(process.env.PORT ?? 3000);
 
