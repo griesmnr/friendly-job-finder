@@ -623,10 +623,7 @@ export function TailoredResumeDialog({
                 <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
                   If you accept all changes
                 </p>
-                <p
-                  className="mt-0.5 text-xl font-semibold"
-                  data-testid="score-projection-numbers"
-                >
+                <p className="mt-0.5 text-xl font-semibold" data-testid="score-projection-numbers">
                   {projection.currentScore === null
                     ? `This resume would score ${projection.projectedScore}% for this job.`
                     : `${projection.currentScore}% to ${projection.projectedScore}% match for this job.`}
@@ -636,8 +633,8 @@ export function TailoredResumeDialog({
                     className="mt-1 text-xs text-muted-foreground"
                     data-testid="score-projection-no-before"
                   >
-                    This resume hasn't been scored against this job yet, so there's no
-                    before-number to compare against.
+                    This resume hasn't been scored against this job yet, so there's no before-number
+                    to compare against.
                   </p>
                 ) : null}
                 <MovedComponents

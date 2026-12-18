@@ -3799,31 +3799,27 @@ describe("DashboardPage", () => {
       },
     );
 
-    it.each([
-      "backlog",
-      "needs_action",
-      "applied",
-      "heard_back",
-      "interviewing",
-      "offer",
-    ] as const)("still offers the button for the non-terminal status %s", (status) => {
-      const application = makeApplication({
-        id: "1",
-        company: "Acme",
-        role: "Engineer",
-        currentStatus: status,
-        jobUrl: "https://example.com/job",
-      });
-      render(
-        <ApplicationRow
-          application={application}
-          applicationPreferencesConfigured={true}
-          onMarkedNotInterested={() => {}}
-          onStatusConflict={async () => {}}
-        />,
-      );
-      expect(screen.getByTestId("tailor-resume-button")).toBeInTheDocument();
-    });
+    it.each(["backlog", "needs_action", "applied", "heard_back", "interviewing", "offer"] as const)(
+      "still offers the button for the non-terminal status %s",
+      (status) => {
+        const application = makeApplication({
+          id: "1",
+          company: "Acme",
+          role: "Engineer",
+          currentStatus: status,
+          jobUrl: "https://example.com/job",
+        });
+        render(
+          <ApplicationRow
+            application={application}
+            applicationPreferencesConfigured={true}
+            onMarkedNotInterested={() => {}}
+            onStatusConflict={async () => {}}
+          />,
+        );
+        expect(screen.getByTestId("tailor-resume-button")).toBeInTheDocument();
+      },
+    );
 
     it("still offers the button when there is no status yet (null is not terminal)", () => {
       const application = makeApplication({
