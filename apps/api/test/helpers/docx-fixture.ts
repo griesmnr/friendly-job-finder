@@ -42,11 +42,24 @@ export function buildTestDocxWithBody(bodyXml: string): Buffer {
     'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" ' +
     'Target="word/document.xml"/></Relationships>';
 
-  const zipped = zipSync({
-    "[Content_Types].xml": strToU8(contentTypes),
-    "_rels/.rels": strToU8(rootRels),
-    "word/document.xml": strToU8(documentXml),
-  });
+  // A FIXED entry timestamp, so the same paragraphs always produce the
+  // same bytes. fflate defaults zip entry mtimes to `new Date()`, and a
+  // DOS timestamp has two-second resolution -- so without this, two
+  // buildTestDocx(SAME_PARAGRAPHS) calls a moment apart differ in a handful
+  // of header bytes whenever they straddle a two-second boundary. That made
+  // "the stored resume is untouched" (test/tailored-resumes.test.ts, which
+  // seeds with one call and compares against a second one taken after a
+  // whole HTTP round trip) fail roughly one run in ten, with a diff no
+  // human can see. Same value and same reasoning as the writer's own
+  // ZIP_ENTRY_MTIME (src/resumes/docx-edit.ts).
+  const zipped = zipSync(
+    {
+      "[Content_Types].xml": strToU8(contentTypes),
+      "_rels/.rels": strToU8(rootRels),
+      "word/document.xml": strToU8(documentXml),
+    },
+    { mtime: new Date("2026-01-01T00:00:00.000Z") },
+  );
   return Buffer.from(zipped);
 }
 

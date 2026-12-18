@@ -150,6 +150,22 @@ export const AI_FEATURES = [
    * what keeps that gap one commit wide instead of permanent.
    */
   "resume_tailoring",
+  /**
+   * The tailored-resume SCORE PROJECTION: one SCORING_MODEL call per
+   * "tailor my resume" action, scoring the in-memory document that every
+   * suggestion applied would produce (src/resumes/tailored-routes.ts's
+   * score-projection route, ticket 218d9d9, epic 491aaa0).
+   *
+   * ITS OWN LABEL RATHER THAN `match_scoring`, even though it is literally
+   * the same scorer and the same model. `match_scoring` answers "what did
+   * this search run's scoring cost", a per-(job, resume) fan-out; this one
+   * answers "what does one tailoring cost", and folding it in would make
+   * the first number drift upward for a reason no reader of the report
+   * could see. Per this file's own rule the label lands WITH its call site
+   * -- buildTailoringAiDependencies in ./wiring.ts names it, and the route
+   * that scores through it is in the same commit.
+   */
+  "tailoring_score_projection",
 ] as const;
 
 export type AiFeature = (typeof AI_FEATURES)[number];

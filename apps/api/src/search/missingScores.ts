@@ -449,8 +449,16 @@ function asEnum<T extends string>(
  * database) meets ScorableJob (the fixed set of fields
  * src/matching/scoring.ts's buildJobSuffix reads) -- so if that set ever
  * changes, this is where it fails to compile.
+ *
+ * EXPORTED (ticket 218d9d9) for the tailored-resume score projection,
+ * which scores a hypothetical document against the SAME stored snapshot
+ * the pair's existing score was computed from and so has to narrow it the
+ * same way. Exported rather than copied precisely so "the one place" above
+ * stays true: a second narrowing would be a second answer to "what does an
+ * unrecognized pay_type mean", and the two numbers the projection shows
+ * side by side must come from identically-built prompts.
  */
-function toScorableJob(posting: UnscoredScorePair["posting"]): ScorableJob {
+export function toScorableJob(posting: UnscoredScorePair["posting"]): ScorableJob {
   return {
     title: posting.title,
     company: posting.company,

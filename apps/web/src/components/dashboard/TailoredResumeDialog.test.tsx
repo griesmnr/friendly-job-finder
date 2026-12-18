@@ -8,6 +8,7 @@ import {
   type TailoringRefusalDto,
   type TailoringSuggestionDto,
   listResumes,
+  requestTailoredScoreProjection,
   requestTailoringSuggestions,
   submitTailoredResume,
 } from "@/lib/api";
@@ -21,6 +22,7 @@ vi.mock("@/lib/api", async () => {
     listResumes: vi.fn(),
     requestTailoringSuggestions: vi.fn(),
     submitTailoredResume: vi.fn(),
+    requestTailoredScoreProjection: vi.fn(),
   };
 });
 
@@ -64,6 +66,10 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
       ok: true,
       data: { resumes: [{ id: "resume-1", name: "Frontend Resume" } as never] },
     });
+    // No projected score unless a test asks for one (ticket 218d9d9): the
+    // number is an enhancement, so every test written before it existed
+    // must still describe the dialog's behaviour exactly.
+    vi.mocked(requestTailoredScoreProjection).mockResolvedValue({ ok: false });
   });
 
   afterEach(() => {
@@ -407,5 +413,164 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
 
     fireEvent.click(screen.getByTestId("tailored-resume-dialog-backdrop"));
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  // ------------------------------------------------------------------
+  // THE PROJECTED SCORE (ticket 218d9d9): "is this worth my time",
+  // answered before she works through the cards.
+  // ------------------------------------------------------------------
+
+  it("shows both numbers under the 'if you accept all changes' label, and never rescores as she toggles", async () => {
+    const suggestions = [
+      makeSuggestion(),
+      makeSuggestion({
+        suggestionId: "word/document.xml#4",
+        requestedAnchor: anchor("Led a team.", 4),
+        actualAnchor: anchor("Led a team.", 4),
+        replacementText: "Led a team of six.",
+      }),
+    ];
+    vi.mocked(requestTailoringSuggestions).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        status: "suggested",
+        skippedReason: null,
+        suggestions,
+        refusals: [],
+      },
+    });
+    vi.mocked(requestTailoredScoreProjection).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        currentScore: 61,
+        projectedScore: 78,
+        unavailableReason: null,
+      },
+    });
+    render(<TailoredResumeDialog application={makeApplication()} onClose={() => {}} />);
+
+    await waitFor(() => expect(screen.getByTestId("pick-resume-button")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("pick-resume-button"));
+
+    const banner = await screen.findByTestId("score-projection");
+    // THE LABEL IS NOT OPTIONAL. Without it the number reads as "your
+    // score", which it is not -- it is the score of a document that only
+    // exists if she accepts every card.
+    expect(banner).toHaveTextContent("If you accept all changes");
+    expect(screen.getByTestId("score-projection-numbers")).toHaveTextContent("61% to 78%");
+
+    // EVERY suggestion is sent, not the approved subset: the number
+    // answers "what would accepting all of this get me".
+    const [, , approvedArg] = vi.mocked(requestTailoredScoreProjection).mock.calls[0] as [
+      string,
+      string,
+      ApprovedChangeDto[],
+    ];
+    expect(approvedArg.map((change) => change.suggestionId)).toEqual([
+      "word/document.xml#1",
+      "word/document.xml#4",
+    ]);
+
+    // AND IT IS NOT RECOMPUTED AS SHE DECIDES. Scoring is a paid call;
+    // one per checkbox click is exactly what the ticket refuses.
+    const [approveFirst, approveSecond] = screen.getAllByTestId("approve-suggestion-button");
+    fireEvent.click(approveFirst);
+    fireEvent.click(approveSecond);
+    fireEvent.click(screen.getAllByTestId("reject-suggestion-button")[1]);
+    await waitFor(() =>
+      expect(screen.getAllByTestId("suggestion-card")[1]).toHaveAttribute(
+        "data-decision",
+        "rejected",
+      ),
+    );
+    expect(requestTailoredScoreProjection).toHaveBeenCalledTimes(1);
+    // The label is still there next to a number that is now about a
+    // document she has decided against -- which is precisely what the
+    // label says.
+    expect(screen.getByTestId("score-projection")).toHaveTextContent("If you accept all changes");
+  });
+
+  it("says plainly when there is no before-number to compare against, rather than inventing one", async () => {
+    vi.mocked(requestTailoringSuggestions).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        status: "suggested",
+        skippedReason: null,
+        suggestions: [makeSuggestion()],
+        refusals: [],
+      },
+    });
+    vi.mocked(requestTailoredScoreProjection).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        currentScore: null,
+        projectedScore: 74,
+        unavailableReason: null,
+      },
+    });
+    render(<TailoredResumeDialog application={makeApplication()} onClose={() => {}} />);
+
+    await waitFor(() => expect(screen.getByTestId("pick-resume-button")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("pick-resume-button"));
+
+    const banner = await screen.findByTestId("score-projection");
+    expect(banner).toHaveTextContent("would score 74%");
+    expect(screen.getByTestId("score-projection-no-before")).toHaveTextContent(
+      "hasn't been scored against this job yet",
+    );
+  });
+
+  it("stays fully usable when the projection fails: the suggestions are still approvable", async () => {
+    vi.mocked(requestTailoringSuggestions).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        status: "suggested",
+        skippedReason: null,
+        suggestions: [makeSuggestion()],
+        refusals: [],
+      },
+    });
+    vi.mocked(requestTailoredScoreProjection).mockResolvedValue({ ok: false });
+    vi.mocked(submitTailoredResume).mockResolvedValue({
+      ok: true,
+      data: {
+        id: "tr-1",
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        fileName: "resume-tailored.docx",
+        contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        fileSize: 1000,
+        createdAt: "2026-12-18T00:00:00.000Z",
+        matchScore: null,
+        approvedChanges: [],
+      },
+    });
+    render(<TailoredResumeDialog application={makeApplication()} onClose={() => {}} />);
+
+    await waitFor(() => expect(screen.getByTestId("pick-resume-button")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("pick-resume-button"));
+
+    // Said, not silently dropped -- and with no retry button, because a
+    // retry is another paid call for a number she can do without.
+    await waitFor(() =>
+      expect(screen.getByTestId("score-projection-unavailable")).toBeInTheDocument(),
+    );
+    expect(screen.queryByTestId("score-projection")).not.toBeInTheDocument();
+
+    // NOT A GATE: approve and generate still work with no number at all.
+    fireEvent.click(screen.getByTestId("approve-suggestion-button"));
+    expect(screen.getByTestId("generate-tailored-resume-button")).not.toBeDisabled();
+    fireEvent.click(screen.getByTestId("generate-tailored-resume-button"));
+    await waitFor(() => expect(screen.getByTestId("tailoring-done")).toBeInTheDocument());
   });
 });

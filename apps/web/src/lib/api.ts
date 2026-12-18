@@ -1349,6 +1349,81 @@ export async function submitTailoredResume(
   return { ok: false, kind: "other", status: response.status };
 }
 
+/** Mirrors apps/api's TailoredScoreProjectionResponse (ticket 218d9d9). */
+export interface TailoredScoreProjectionDto {
+  applicationId: string;
+  resumeId: string;
+  /** The stored score of the UNCHANGED resume, or null if never scored. */
+  currentScore: number | null;
+  /**
+   * The real score of the resume with EVERY suggestion applied, or null
+   * when the server could not produce one.
+   *
+   * THIS NUMBER MUST ALWAYS BE SHOWN WITH ITS "if you accept all changes"
+   * LABEL. It is a score of a document that only exists if the user
+   * accepts everything; the moment one card is rejected it describes a
+   * file they will not get, and showing it unlabelled as "your score" is
+   * the silent-wrongness class Nicole has ruled out twice.
+   */
+  projectedScore: number | null;
+  unavailableReason: "scoring_disabled" | "scoring_failed" | null;
+}
+
+export type TailoredScoreProjectionResult =
+  | { ok: true; data: TailoredScoreProjectionDto }
+  /** No number this time. Deliberately carries nothing a caller could show
+   * as an error: the projection is an enhancement, and a failed one is a
+   * number that is absent, not a failure the user has to act on. */
+  | { ok: false };
+
+/**
+ * Asks what the suggestions would score, via POST
+ * /applications/:id/tailored-resume/score-projection (ticket 218d9d9).
+ *
+ * A SEPARATE CALL FROM requestTailoringSuggestions, by the server's own
+ * design (see that route's comment): folding the scoring round trip into
+ * the suggestions request would put both model calls under
+ * SUGGESTIONS_TIMEOUT_MS and risk losing a perfectly good suggestion set
+ * to a slow score. Called ONCE per suggestion set, with the WHOLE set --
+ * never re-called as the user approves or rejects cards, because each call
+ * is a paid scoring call (one per checkbox click is exactly what the
+ * ticket refuses).
+ *
+ * `options.timeoutMs` bounds it for the same reason requestTailoringSuggestions
+ * takes one: without it a hung response would leave the caller's "scoring"
+ * state with no way out. Here the way out is simply no number -- every
+ * failure returns `{ ok: false }` and the caller renders the suggestions
+ * exactly as it would have anyway.
+ */
+export async function requestTailoredScoreProjection(
+  applicationId: string,
+  resumeId: string,
+  approved: ApprovedChangeDto[],
+  options?: { timeoutMs?: number },
+): Promise<TailoredScoreProjectionResult> {
+  let response: Response;
+  try {
+    response = await fetch(
+      `${API_BASE_URL}/applications/${encodeURIComponent(applicationId)}/tailored-resume/score-projection`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ resumeId, approved }),
+        signal: timeoutSignal(options?.timeoutMs),
+      },
+    );
+  } catch {
+    return { ok: false };
+  }
+  if (!response.ok) return { ok: false };
+  try {
+    const data = (await response.json()) as TailoredScoreProjectionDto;
+    return { ok: true, data };
+  } catch {
+    return { ok: false };
+  }
+}
+
 /**
  * The URL to download the generated .docx from GET
  * /applications/:id/tailored-resume/file. A plain href, not a fetch()

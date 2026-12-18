@@ -37,7 +37,13 @@ const { resumeAnalyzer, anthropicClient } = buildAiDependencies(anthropicProvide
 // AiDependencies -- see buildTailoringAiDependencies' own comment, which
 // said this becomes a two-line change the moment a route reads one. This
 // is that moment.
-const { tailoringSuggester } = buildTailoringAiDependencies(anthropicProvider);
+// `tailoringScoreClient` (ticket 218d9d9) is that same provider once
+// more, labelled `tailoring_score_projection`: the score projection runs
+// the ordinary match scorer over the tailored document, so without its own
+// label its spend would be indistinguishable from a search run's per-job
+// scoring.
+const { tailoringSuggester, tailoringScoreClient } =
+  buildTailoringAiDependencies(anthropicProvider);
 // Live search (ticket 395fabc): whichever of the 8 job-source adapters
 // have their env vars set (.env.example) -- see createConfiguredSources's
 // own comment for why an unconfigured source is never a startup error.
@@ -54,6 +60,7 @@ const app = buildApp({
   // each search run starts.
   anthropicClient,
   tailoringSuggester,
+  tailoringScoreClient,
 });
 const port = Number(process.env.PORT ?? 3000);
 

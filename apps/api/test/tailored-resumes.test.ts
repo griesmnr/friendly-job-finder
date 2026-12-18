@@ -1,3 +1,4 @@
+import type Anthropic from "@anthropic-ai/sdk";
 import { strFromU8, unzipSync } from "fflate";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
@@ -9,11 +10,15 @@ import {
   createResumeForUser,
   createSession,
   createUser,
+  saveJobScore,
 } from "../src/db/queries.js";
+import type { AnthropicMessagesClient } from "../src/integrations/anthropic/client.js";
+import { SCORING_MODEL } from "../src/matching/scoring.js";
 import { DOCUMENT_XML_PART, DOCX_CONTENT_TYPE } from "../src/resumes/docx-text.js";
 import type {
   ApprovedSuggestionInput,
   TailoredResumeResponse,
+  TailoredScoreProjectionResponse,
   TailoringSuggestionsResponse,
 } from "../src/resumes/tailored-routes.js";
 import type {
@@ -68,6 +73,7 @@ beforeEach(async () => {
     "resumes",
     "applications",
     "application_postings",
+    "application_resume_scores",
     "tailored_resumes",
     "sessions",
   ]);
@@ -563,6 +569,312 @@ describe("ownership", () => {
       });
       expect(response.statusCode).toBe(409);
       expect(response.json().error).toBe("no_posting");
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+// --------------------------------------------------------------------------
+// THE SCORE PROJECTION (ticket 218d9d9): "if you accept all changes, this
+// resume scores Y% instead of X%".
+//
+// NO NETWORK AND NO SPEND here either -- the scorer's SDK client is a
+// hand-written fake (same posture as test/scoring.test.ts), which is also
+// what makes the central property checkable: the fake can read the prompt
+// and assert the model was handed the TAILORED wording. A projection that
+// silently scored the unmodified resume would return a perfectly plausible
+// number and be completely worthless, and nothing but the prompt's own
+// content can tell the two apart from outside.
+// --------------------------------------------------------------------------
+
+type BetaMessage = Anthropic.Beta.Messages.BetaMessage;
+type CreateParams = Anthropic.Beta.Messages.MessageCreateParamsNonStreaming;
+
+/** A reply shaped like the real scoring API's. */
+function scoringReply(matchScore: number): BetaMessage {
+  return {
+    id: "msg_test",
+    type: "message",
+    role: "assistant",
+    model: SCORING_MODEL,
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify({
+          matchScore,
+          rationale: "Invented rationale, for the test.",
+          levelFit: "well_matched",
+          levelFitNote: "",
+          strengths: ["Payments"],
+          gaps: [],
+        }),
+        citations: null,
+      },
+    ],
+    stop_reason: "end_turn",
+    stop_sequence: null,
+    stop_details: null,
+    usage: { input_tokens: 1, output_tokens: 1 },
+  } as unknown as BetaMessage;
+}
+
+function fakeScoringClient(reply: BetaMessage | Error): {
+  client: AnthropicMessagesClient;
+  calls: CreateParams[];
+} {
+  const calls: CreateParams[] = [];
+  return {
+    calls,
+    client: {
+      beta: {
+        messages: {
+          async create(params) {
+            calls.push(params);
+            if (reply instanceof Error) throw reply;
+            return reply;
+          },
+        },
+      },
+    },
+  };
+}
+
+/** A scoring client that must never be called -- every pre-call refusal
+ * uses it, because each of those paths exists to avoid spending money. */
+const neverScored: AnthropicMessagesClient = {
+  beta: {
+    messages: {
+      async create() {
+        throw new Error("the scorer must not be called on this path");
+      },
+    },
+  },
+};
+
+/** Every `text` block of the one user message the scorer sent. */
+function promptText(params: CreateParams): string {
+  const content = params.messages[0].content;
+  if (typeof content === "string") return content;
+  return content.map((block) => (block.type === "text" ? block.text : "")).join("\n");
+}
+
+/** An app with both halves wired: the suggestions engine and the scorer. */
+function projectingApp(client: AnthropicMessagesClient | null) {
+  return buildApp({
+    logger: false,
+    tailoringSuggester: neverCalled,
+    tailoringScoreClient: client,
+  });
+}
+
+async function storeScore(applicationId: string, resumeId: string, matchScore: number) {
+  await saveJobScore(applicationId, resumeId, {
+    matchScore,
+    rationale: "Invented stored rationale.",
+    levelFit: "well_matched",
+    levelFitNote: "",
+    strengths: ["Payments"],
+    gaps: [],
+  });
+}
+
+/** Every suggestion the engine offered, as the client sends them back. */
+const PROJECTED_SET = [
+  suggestion(1, APPROVED_TEXT.get(1) as string),
+  suggestion(3, APPROVED_TEXT.get(3) as string),
+];
+
+describe("the score projection", () => {
+  it("scores the REAL tailored document, and pairs it with the stored before number", async () => {
+    const fixture = await seedUser("projection@example.test");
+    await storeScore(fixture.applicationId, fixture.resumeId, 61);
+    const { client, calls } = fakeScoringClient(scoringReply(78));
+    const app = projectingApp(client);
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: `/applications/${fixture.applicationId}/tailored-resume/score-projection`,
+        headers: { cookie: fixture.cookie },
+        payload: { resumeId: fixture.resumeId, approved: PROJECTED_SET },
+      });
+      expect(response.statusCode).toBe(200);
+      const projection = response.json<TailoredScoreProjectionResponse>();
+      // The before number is the STORED one, read not recomputed -- which
+      // is what keeps this endpoint to exactly one AI call.
+      expect(projection.currentScore).toBe(61);
+      expect(projection.projectedScore).toBe(78);
+      expect(projection.unavailableReason).toBeNull();
+      expect(calls).toHaveLength(1);
+
+      // THE PROPERTY THIS WHOLE TICKET RESTS ON: the model was handed the
+      // TAILORED wording of every applied paragraph, and none of the
+      // original wording it replaced. Scoring the unmodified resume would
+      // produce a plausible number that means nothing.
+      const prompt = promptText(calls[0]);
+      for (const index of [1, 3]) {
+        expect(prompt).toContain(APPROVED_TEXT.get(index) as string);
+        expect(prompt).not.toContain(RESUME_PARAGRAPHS[index]);
+      }
+      // Paragraphs nobody changed are still there -- it is the user's own
+      // resume that was scored, not a fragment of one.
+      expect(prompt).toContain(RESUME_PARAGRAPHS[0]);
+      expect(prompt).toContain(RESUME_PARAGRAPHS[2]);
+      // ...against the same stored posting the before number came from.
+      expect(prompt).toContain(JOB_DESCRIPTION);
+      expect(prompt).toContain("Senior Platform Engineer");
+
+      // NOTHING IS STORED: the document scored here only ever existed in
+      // memory, and the stored score still describes the original resume.
+      const tailored = await pool.query("SELECT 1 FROM tailored_resumes");
+      expect(tailored.rows).toHaveLength(0);
+      const stored = await pool.query<{ match_score: number }>(
+        "SELECT match_score FROM application_resume_scores",
+      );
+      expect(stored.rows.map((row) => row.match_score)).toEqual([61]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("reports a missing before number as absent, rather than paying to recompute it", async () => {
+    const fixture = await seedUser("noscore@example.test");
+    const { client, calls } = fakeScoringClient(scoringReply(74));
+    const app = projectingApp(client);
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: `/applications/${fixture.applicationId}/tailored-resume/score-projection`,
+        headers: { cookie: fixture.cookie },
+        payload: { resumeId: fixture.resumeId, approved: PROJECTED_SET },
+      });
+      expect(response.statusCode).toBe(200);
+      const projection = response.json<TailoredScoreProjectionResponse>();
+      expect(projection.currentScore).toBeNull();
+      expect(projection.projectedScore).toBe(74);
+      // ONE call, not two: the absent before number is reported as absent,
+      // never scored on the fly.
+      expect(calls).toHaveLength(1);
+      // And it is still absent afterwards -- the projection writes nothing.
+      const stored = await pool.query("SELECT 1 FROM application_resume_scores");
+      expect(stored.rows).toHaveLength(0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("degrades to no number when the scoring call fails, leaving the suggestions approvable", async () => {
+    const fixture = await seedUser("degrade@example.test");
+    await storeScore(fixture.applicationId, fixture.resumeId, 55);
+    const { client, calls } = fakeScoringClient(new Error("scoring API is down"));
+    const app = projectingApp(client);
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: `/applications/${fixture.applicationId}/tailored-resume/score-projection`,
+        headers: { cookie: fixture.cookie },
+        payload: { resumeId: fixture.resumeId, approved: PROJECTED_SET },
+      });
+      // NOT an error status: a missing projection is an absent number, not
+      // a failed request the user has to act on.
+      expect(response.statusCode).toBe(200);
+      const projection = response.json<TailoredScoreProjectionResponse>();
+      expect(projection.projectedScore).toBeNull();
+      expect(projection.unavailableReason).toBe("scoring_failed");
+      // The before number still comes back, so a failed projection does
+      // not even cost the number we already had.
+      expect(projection.currentScore).toBe(55);
+      expect(calls).toHaveLength(1);
+
+      // THE POINT: the suggestions this projection described are still
+      // fully approvable. Not a gate.
+      const generated = await app.inject({
+        method: "POST",
+        url: `/applications/${fixture.applicationId}/tailored-resume`,
+        headers: { cookie: fixture.cookie },
+        payload: { resumeId: fixture.resumeId, approved: PROJECTED_SET },
+      });
+      expect(generated.statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("reports scoring as disabled, with no call, when there is no API key", async () => {
+    const fixture = await seedUser("disabled@example.test");
+    await storeScore(fixture.applicationId, fixture.resumeId, 48);
+    const app = projectingApp(null);
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: `/applications/${fixture.applicationId}/tailored-resume/score-projection`,
+        headers: { cookie: fixture.cookie },
+        payload: { resumeId: fixture.resumeId, approved: PROJECTED_SET },
+      });
+      expect(response.statusCode).toBe(200);
+      const projection = response.json<TailoredScoreProjectionResponse>();
+      expect(projection.projectedScore).toBeNull();
+      expect(projection.unavailableReason).toBe("scoring_disabled");
+      expect(projection.currentScore).toBe(48);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("refuses a stale set before spending anything, rather than scoring a document nobody can be given", async () => {
+    const fixture = await seedUser("stale@example.test");
+    const app = projectingApp(neverScored);
+    try {
+      const stale = {
+        ...suggestion(1, "Rewritten for billing systems."),
+        actualAnchor: {
+          part: DOCUMENT_XML_PART,
+          paragraphIndex: 1,
+          expectedText: "Text this resume has never contained.",
+        },
+      };
+      const response = await app.inject({
+        method: "POST",
+        url: `/applications/${fixture.applicationId}/tailored-resume/score-projection`,
+        headers: { cookie: fixture.cookie },
+        payload: { resumeId: fixture.resumeId, approved: [stale] },
+      });
+      expect(response.statusCode).toBe(409);
+      expect(response.json().error).toBe("changes_refused");
+      expect(response.json().refused[0].reason).toBe("text_mismatch");
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("never lets one user project against another user's application or resume", async () => {
+    const owner = await seedUser("owner-projection@example.test");
+    const intruder = await seedUser("intruder-projection@example.test");
+    await storeScore(owner.applicationId, owner.resumeId, 91);
+    const app = projectingApp(neverScored);
+    try {
+      // Someone else's APPLICATION: the same 404 as every other route
+      // here, and no scoring call -- not even one that would have leaked
+      // the owner's score back.
+      const otherApplication = await app.inject({
+        method: "POST",
+        url: `/applications/${owner.applicationId}/tailored-resume/score-projection`,
+        headers: { cookie: intruder.cookie },
+        payload: { resumeId: intruder.resumeId, approved: PROJECTED_SET },
+      });
+      expect(otherApplication.statusCode).toBe(404);
+      expect(otherApplication.json().error).toBe("application_not_found");
+
+      // Someone else's RESUME, against an application the caller does own:
+      // 404, and no number built from bytes that are not theirs.
+      const otherResume = await app.inject({
+        method: "POST",
+        url: `/applications/${intruder.applicationId}/tailored-resume/score-projection`,
+        headers: { cookie: intruder.cookie },
+        payload: { resumeId: owner.resumeId, approved: PROJECTED_SET },
+      });
+      expect(otherResume.statusCode).toBe(404);
+      expect(otherResume.json().error).toBe("resume_not_found");
     } finally {
       await app.close();
     }

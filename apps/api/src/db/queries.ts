@@ -3407,6 +3407,101 @@ export async function findResumeFileForUser(
   return { id: row.id, name: row.name, fileName: row.file_name, fileBytes: row.file_bytes };
 }
 
+/**
+ * Everything the SCORE PROJECTION needs for one (application, resume)
+ * pair of `userId`'s (ticket 218d9d9): the posting snapshot to score the
+ * tailored document against, and the "before" number.
+ *
+ * THE BEFORE NUMBER IS READ, NEVER RECOMPUTED. That is the ticket's own
+ * requirement and it is what keeps the projection to ONE new AI call
+ * rather than two -- `application_resume_scores` already holds the score
+ * of the ORIGINAL resume against this posting (saveJobScore above), so
+ * there is nothing to ask a model for. `currentScore` is null when that
+ * pair has no row: this app's "not scored" state is the ABSENCE of a row
+ * (see that table's migration header), and the projection reports the
+ * absence rather than paying to fill it.
+ *
+ * THE SAME POSTING FIELDS THE STORED SCORE WAS COMPUTED FROM, which is
+ * what makes the two numbers comparable at all: `a.role`/`a.company` plus
+ * the `application_postings` snapshot, assembled exactly as
+ * findUnscoredScorePairsForUser above assembles them, and returned in that
+ * function's own loosely-typed `posting` shape so the one narrowing
+ * function (src/search/missingScores.ts's toScorableJob) serves both. A
+ * LEFT JOIN, not an inner one: an application with no snapshot must be
+ * distinguishable from an application that is not this user's, because the
+ * route answers the first with 409 and the second with 404.
+ *
+ * OWNERSHIP IS IN THE SQL TWICE, once per table that can be addressed by
+ * id: `a.user_id = $1` for the application, and `r.user_id = $1` on the
+ * resume the score row is looked up through -- so another user's resumeId
+ * yields `currentScore` null rather than that user's score. The route also
+ * fetches the resume bytes through findResumeFileForUser (which filters
+ * the same way) and 404s on a resume that is not theirs, so this is belt
+ * and braces; it is written this way because every function in this
+ * section promises it.
+ */
+export async function findScoreProjectionInputsForUser(
+  userId: string,
+  applicationId: string,
+  resumeId: string,
+): Promise<{
+  applicationId: string;
+  /** Null when the application has no `application_postings` snapshot. */
+  posting: UnscoredScorePair["posting"] | null;
+  /** The STORED score of the original resume, or null when never scored. */
+  currentScore: number | null;
+} | null> {
+  const result = await getPool().query<{
+    application_id: string;
+    title: string;
+    company: string;
+    description: string | null;
+    location: string | null;
+    location_type: string | null;
+    pay_type: string | null;
+    commitment: string | null;
+    match_score: number | null;
+  }>(
+    `SELECT a.id AS application_id,
+            a.role AS title,
+            a.company AS company,
+            p.description AS description,
+            p.location AS location,
+            p.location_type AS location_type,
+            p.pay_type AS pay_type,
+            p.commitment AS commitment,
+            s.match_score AS match_score
+       FROM applications a
+       LEFT JOIN application_postings p ON p.application_id = a.id
+       LEFT JOIN resumes r ON r.id = $3 AND r.user_id = $1
+       LEFT JOIN application_resume_scores s
+         ON s.application_id = a.id AND s.resume_id = r.id
+      WHERE a.id = $2 AND a.user_id = $1`,
+    [userId, applicationId, resumeId],
+  );
+  if (result.rows.length === 0) return null;
+  const row = result.rows[0];
+  return {
+    applicationId: row.application_id,
+    posting:
+      row.description === null
+        ? null
+        : {
+            title: row.title,
+            company: row.company,
+            description: row.description,
+            // NULL means "the source stated nothing" -- mapped to absent,
+            // not to "", for the reason findUnscoredScorePairsForUser's
+            // own comment gives (the prompt prints "not stated").
+            ...(row.location === null ? {} : { location: row.location }),
+            ...(row.location_type === null ? {} : { locationType: row.location_type }),
+            ...(row.pay_type === null ? {} : { payType: row.pay_type }),
+            ...(row.commitment === null ? {} : { commitment: row.commitment }),
+          },
+    currentScore: row.match_score,
+  };
+}
+
 /** Every column of the row shape below, in order. Listed once: the insert
  * selects them bare, the ownership-joined read prefixes each with the
  * table alias, and neither can drift from the other. `file_bytes` is
