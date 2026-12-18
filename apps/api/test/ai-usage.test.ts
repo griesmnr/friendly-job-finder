@@ -56,7 +56,12 @@ const ANALYSIS_REPLY = {
 };
 
 const SCORING_REPLY = {
-  matchScore: 82,
+  components: {
+    skillsMatch: 82,
+    experienceDepth: 82,
+    domainFit: 82,
+    keywordCoverage: 82,
+  },
   rationale: "Strong backend overlap; leveling is a stretch.",
   levelFit: "underqualified",
   levelFitNote: "This posting is written for more years of experience than the resume shows.",

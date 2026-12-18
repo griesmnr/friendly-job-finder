@@ -49,6 +49,7 @@ function makeResumeScore(
     resumeId: "resume-1",
     resumeName: "Resume",
     matchScore: null,
+    components: null,
     rationale: null,
     levelFit: null,
     levelFitNote: null,
@@ -2762,6 +2763,126 @@ describe("DashboardPage", () => {
       await waitFor(() => {
         expect(screen.queryByTestId("resume-score-rationale")).not.toBeInTheDocument();
       });
+    });
+
+    /**
+     * TICKET 5d0c45f, AND THE CONSTRAINT THAT CAME WITH IT.
+     *
+     * Nicole set the rule directly when she raised clutter: the dashboard
+     * CARD keeps the total as its only number. The four sub-scores and
+     * the "what is missing" list are allowed to exist only inside the
+     * already-collapsed "Why these scores" disclosure.
+     *
+     * Both halves of that are asserted here, and the FIRST half is the
+     * one that fails if someone later "improves" this by surfacing a
+     * breakdown on the card: with the disclosure shut, not one component
+     * row and not one gaps line is in the DOM. The second half proves
+     * they are reachable at all, which is the other way this could be
+     * wrong.
+     */
+    it("keeps the sub-scores and the missing-text out of the card entirely, surfacing both only inside the collapsed 'Why these scores' disclosure (ticket 5d0c45f)", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Diagnostic Co",
+            role: "A",
+            resumeScores: [
+              makeResumeScore({
+                resumeId: "r1",
+                resumeName: "Senior Frontend",
+                matchScore: 81,
+                components: {
+                  skillsMatch: 90,
+                  experienceDepth: 75,
+                  domainFit: 70,
+                  keywordCoverage: 55,
+                },
+                rationale: "Strong backend overlap; missing recent Kubernetes experience.",
+                gaps: ["No Kubernetes in production", "No payments domain"],
+              }),
+            ],
+            bestMatchScore: 81,
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+
+      // THE CARD AT REST. The total is on it (as the bar's own number) and
+      // nothing else is -- no component rows, no missing-text, and none of
+      // the component VALUES anywhere in the rendered card, which is the
+      // check that catches a breakdown rendered under some other testid.
+      expect(screen.queryByTestId("resume-score-components")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("resume-score-gaps")).not.toBeInTheDocument();
+      const card = screen.getAllByTestId("application-row")[0];
+      expect(card.textContent).toContain("81%");
+      expect(card.textContent).not.toContain("Keyword coverage");
+      expect(card.textContent).not.toContain("No Kubernetes in production");
+
+      fireEvent.click(screen.getByTestId("resume-score-rationale-toggle"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-score-components")).toBeInTheDocument();
+      });
+      // All four dimensions, in MATCH_SCORE_COMPONENT_KEYS order, each
+      // with its own number -- not a sum, not a re-derivation.
+      const componentRows = screen.getAllByTestId("resume-score-component");
+      expect(componentRows.map((row) => row.textContent)).toEqual([
+        "Skills 90",
+        "Experience depth 75",
+        "Domain fit 70",
+        "Keyword coverage 55",
+      ]);
+      // The "what is missing" half, which nothing surfaced before this
+      // ticket (the rationale sentence beside it always did).
+      expect(screen.getByTestId("resume-score-gaps").textContent).toBe(
+        "Missing: No Kubernetes in production; No payments domain",
+      );
+
+      fireEvent.click(screen.getByTestId("resume-score-rationale-toggle"));
+
+      await waitFor(() => {
+        expect(screen.queryByTestId("resume-score-components")).not.toBeInTheDocument();
+      });
+    });
+
+    it("shows no component rows and no missing-text for a resume that has not scored yet -- not four zeroes (ticket 5d0c45f)", async () => {
+      // The null-vs-zero rule the bars themselves follow, applied to the
+      // breakdown: four zeroes would be a claim about a measurement that
+      // has not happened.
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Pending Co",
+            role: "A",
+            resumeScores: [makeResumeScore({ resumeId: "r1", resumeName: "Pending" })],
+            bestMatchScore: null,
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+      fireEvent.click(screen.getByTestId("resume-score-rationale-toggle"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-score-rationale")).toBeInTheDocument();
+      });
+      expect(screen.queryByTestId("resume-score-components")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("resume-score-gaps")).not.toBeInTheDocument();
     });
 
     it("centres the score-bar label and the rationale toggle, reserves the toggle's longer string's width so it holds its horizontal position across both button states, and leaves the rationale prose and bar-grid cells left/right-aligned as before -- ticket 845838f", async () => {

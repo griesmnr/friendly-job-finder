@@ -1,4 +1,8 @@
-import type { ApplicationResumeScoreResponse } from "@friendly-job-finder/shared";
+import {
+  type ApplicationResumeScoreResponse,
+  MATCH_SCORE_COMPONENT_KEYS,
+  MATCH_SCORE_COMPONENT_LABELS,
+} from "@friendly-job-finder/shared";
 import { useState } from "react";
 
 import { cn } from "@/lib/utils";
@@ -310,31 +314,30 @@ export function ResumeScoreBars({
             resumes.
           */}
           {orderedScores.map((score) => (
-            <p
-              key={score.resumeId}
-              data-testid="resume-score-rationale-row"
-              className="text-xs text-muted-foreground"
-            >
-              <span
-                className={cn(
-                  "font-medium",
-                  score.resumeId === winnerId ? "text-foreground" : undefined,
-                )}
-              >
-                {score.resumeName}
-              </span>
-              {": "}
-              {/*
-                Same pending wording as the rest of the dashboard
-                ("Scoring...", not "Not scored" -- ticket 12f2508/e740af9):
-                a resume that's checked but not yet scored reads as
-                pending here too, never as "no rationale" (which would
-                imply a scoring call ran and found nothing to say).
-              */}
-              {score.matchScore === null
-                ? "Scoring..."
-                : (score.rationale ?? "No rationale available for this score.")}
-            </p>
+            <div key={score.resumeId} className="flex flex-col gap-0.5">
+              <p data-testid="resume-score-rationale-row" className="text-xs text-muted-foreground">
+                <span
+                  className={cn(
+                    "font-medium",
+                    score.resumeId === winnerId ? "text-foreground" : undefined,
+                  )}
+                >
+                  {score.resumeName}
+                </span>
+                {": "}
+                {/*
+                  Same pending wording as the rest of the dashboard
+                  ("Scoring...", not "Not scored" -- ticket 12f2508/e740af9):
+                  a resume that's checked but not yet scored reads as
+                  pending here too, never as "no rationale" (which would
+                  imply a scoring call ran and found nothing to say).
+                */}
+                {score.matchScore === null
+                  ? "Scoring..."
+                  : (score.rationale ?? "No rationale available for this score.")}
+              </p>
+              <ScoreDiagnostics score={score} />
+            </div>
           ))}
         </div>
       ) : null}
@@ -532,5 +535,88 @@ function ResumeNameLabel({
         {name}
       </span>
     </span>
+  );
+}
+
+/**
+ * THE DIAGNOSTIC HALF OF ONE RESUME'S ENTRY IN THE "WHY THESE SCORES"
+ * EXPANDER (ticket 5d0c45f): the four sub-scores the total was derived
+ * from, and what the scorer said is MISSING.
+ *
+ * -----------------------------------------------------------------------
+ * WHERE THIS IS AND ISN'T ALLOWED TO APPEAR -- A HARD CONSTRAINT
+ * -----------------------------------------------------------------------
+ *
+ * Nicole raised clutter directly and set the rule: the dashboard CARD
+ * keeps the total as the only number on it. Everything here renders ONLY
+ * inside the already-existing, collapsed-by-default "Why these scores"
+ * disclosure -- it is a child of that `rationaleOpen` branch and of
+ * nothing else, so a card at rest looks byte-identical to how it looked
+ * before this ticket. Do not lift any of this out to the card itself, or
+ * to a summary line above the disclosure, on the grounds that it is "only
+ * four small numbers": that is exactly the change the ticket forbids.
+ *
+ * -----------------------------------------------------------------------
+ * WHY THE GAPS LIST IS HERE AT ALL
+ * -----------------------------------------------------------------------
+ *
+ * `rationale` ("what lines up, and what is missing") was already surfaced
+ * in this disclosure before this ticket -- the ticket's claim that nothing
+ * surfaces it is true of `strengths` and `gaps`, not of `rationale`. So
+ * the half that was genuinely bought and discarded is `gaps`: the
+ * screener-visible objections, in a list, which is the part that says
+ * whether the shortfall is wording-shaped (tailoring can close it) or
+ * credentials-shaped (it cannot). `strengths` is deliberately NOT shown --
+ * it is the half the headline number and the bar already communicate, and
+ * four numbers plus a rationale plus two lists per resume is the clutter
+ * the constraint above exists to prevent.
+ *
+ * Renders nothing at all for a pair with no components (an unscored pair,
+ * whose row says "Scoring..." above) -- not a row of dashes, and not four
+ * zeroes, which would be a false claim of a measurement that has not
+ * happened, the same null-vs-zero rule the bars themselves follow.
+ */
+function ScoreDiagnostics({ score }: { score: ApplicationResumeScoreResponse }) {
+  const gaps = score.gaps ?? [];
+  if (score.components === null && gaps.length === 0) return null;
+  return (
+    <>
+      {score.components === null ? null : (
+        <ul
+          data-testid="resume-score-components"
+          /*
+            A plain wrapped row of "Label 72" pairs, not a table or a second
+            set of bars. Bars here would compete with the real bars three
+            lines above -- the ones whose whole premise (epic decision 1) is
+            that bar length is the comparison -- and a four-row table inside
+            a disclosure inside a card is more structure than four integers
+            justify. `tabular-nums` so the numbers line up down a column of
+            several resumes.
+          */
+          className="flex flex-wrap gap-x-3 gap-y-0.5 pl-2 text-[11px] text-muted-foreground"
+        >
+          {MATCH_SCORE_COMPONENT_KEYS.map((key) => (
+            <li key={key} data-testid="resume-score-component">
+              {MATCH_SCORE_COMPONENT_LABELS[key]}{" "}
+              <span className="tabular-nums text-foreground">{score.components?.[key]}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {gaps.length === 0 ? null : (
+        /*
+          Joined into one sentence rather than rendered as a nested <ul>:
+          these are short noun phrases ("no Kubernetes experience"), there
+          are typically two or three, and a bulleted list inside a
+          disclosure inside a card reads as more structure than the content
+          has. The leading "Missing:" is what names them -- without it a
+          bare list of phrases under a rationale reads as a continuation of
+          the rationale.
+        */
+        <p data-testid="resume-score-gaps" className="pl-2 text-[11px] text-muted-foreground">
+          <span className="font-medium">Missing:</span> {gaps.join("; ")}
+        </p>
+      )}
+    </>
   );
 }

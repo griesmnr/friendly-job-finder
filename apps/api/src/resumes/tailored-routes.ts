@@ -1,3 +1,4 @@
+import type { MatchScoreComponents } from "@friendly-job-finder/shared";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { requireSession } from "../auth/session.js";
 import {
@@ -250,6 +251,19 @@ export interface TailoredScoreProjectionResponse {
    */
   currentScore: number | null;
   /**
+   * The four sub-scores `currentScore` was derived from, or null when this
+   * pair has never been scored (ticket 5d0c45f). Read from the stored row
+   * beside `currentScore`, never recomputed.
+   *
+   * THE PAIR OF COMPONENT OBJECTS IS THE WHOLE POINT OF 5d0c45f. Nicole
+   * got 80% -> 80% and 72% -> 72% out of tailoring on 2026-12-18, and a
+   * flat total alone cannot say whether tailoring did nothing or whether
+   * the headline is too blunt to show what it did. keywordCoverage
+   * 55 -> 80 under a total that stayed 80 is the second case, and it is
+   * only visible with both of these.
+   */
+  currentComponents: MatchScoreComponents | null;
+  /**
    * 0-100: the real score of the document with EVERY suggestion applied.
    * Null when no projection could be produced, with `unavailableReason`
    * saying which case it was.
@@ -262,6 +276,16 @@ export interface TailoredScoreProjectionResponse {
    * reason: it is a hypothetical document.
    */
   projectedScore: number | null;
+  /**
+   * The four sub-scores `projectedScore` was derived from. Null exactly
+   * when `projectedScore` is null -- they come from the same one scoring
+   * call, which either produced a usable reply or did not.
+   *
+   * IT DESCRIBES THE SAME HYPOTHETICAL DOCUMENT `projectedScore` does, and
+   * carries the same labelling obligation: these are the components of a
+   * file the user only gets if they accept every suggestion.
+   */
+  projectedComponents: MatchScoreComponents | null;
   /** Null exactly when `projectedScore` is a number. */
   unavailableReason: "scoring_disabled" | "scoring_failed" | null;
 }
@@ -620,7 +644,9 @@ export function registerTailoredResumeRoutes(
           applicationId: inputs.applicationId,
           resumeId: resume.id,
           currentScore: inputs.currentScore,
+          currentComponents: inputs.currentComponents,
           projectedScore: null,
+          projectedComponents: null,
           unavailableReason: "scoring_disabled",
         };
       }
@@ -633,12 +659,20 @@ export function registerTailoredResumeRoutes(
       // `currentScore` was computed from, narrowed by the same
       // toScorableJob, so the two numbers are comparable.
       let projectedScore: number | null = null;
+      let projectedComponents: MatchScoreComponents | null = null;
       try {
         const score = await createClaudeScoreJob(
           options.scoreProjectionClient,
           written.bytes,
         )(toScorableJob(inputs.posting));
+        // THE PROJECTION INHERITS THE NEW SHAPE FOR FREE, which is exactly
+        // what ticket 5d0c45f needed from it: this route never had its own
+        // schema, prompt or parser -- it calls the one real scorer, so the
+        // components arrive here the moment the scorer returns them, with
+        // nothing here to keep in sync. Taken as a PAIR with matchScore,
+        // never separately: ScoredJobFields is all-null or all-populated.
         projectedScore = score.matchScore;
+        projectedComponents = score.components;
       } catch (err) {
         // DEGRADES, NEVER GATES. A failed or refused scoring call leaves
         // the suggestions this projection describes perfectly usable and
@@ -659,7 +693,9 @@ export function registerTailoredResumeRoutes(
         applicationId: inputs.applicationId,
         resumeId: resume.id,
         currentScore: inputs.currentScore,
+        currentComponents: inputs.currentComponents,
         projectedScore,
+        projectedComponents,
         // A scorer that resolved with UNSCORED (unreadable bytes, no API
         // answer it could use) is reported the same way a thrown one is:
         // from the client's side both are "no number this time".

@@ -531,7 +531,12 @@ describe("createSearchScheduler", () => {
 type BetaMessage = Anthropic.Beta.Messages.BetaMessage;
 
 const GOOD_SCORE_REPLY = {
-  matchScore: 70,
+  components: {
+    skillsMatch: 70,
+    experienceDepth: 70,
+    domainFit: 70,
+    keywordCoverage: 70,
+  },
   rationale: "Solid overlap.",
   levelFit: "well_matched",
   levelFitNote: "",

@@ -170,6 +170,11 @@ function toResumeScoreResponse(score: ApplicationResumeScore): ApplicationResume
     resumeId: score.resumeId,
     resumeName: score.resumeName,
     matchScore: score.matchScore,
+    // Ticket 5d0c45f. Carried on the SAME payload the dashboard already
+    // fetches, not a second endpoint: the "Why these scores" expander has
+    // to open without a round trip, and these are four integers next to a
+    // rationale sentence that is already here.
+    components: score.components,
     rationale: score.rationale,
     levelFit: score.levelFit,
     levelFitNote: score.levelFitNote,

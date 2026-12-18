@@ -66,6 +66,17 @@ async function linkedResume(userId: string, name: string): Promise<Resume> {
 
 const FULL_SCORE = {
   matchScore: 76,
+  // Four DIFFERENT values, deliberately: the drift guard below asserts
+  // this object comes back whole, and four identical numbers would still
+  // pass if the read mapped (say) skillsMatch into all four slots. They
+  // weight out to exactly 76 ((40*80 + 25*75 + 15*70 + 20*75) / 100 =
+  // 76.25), so this fixture's breakdown agrees with its own total.
+  components: {
+    skillsMatch: 80,
+    experienceDepth: 75,
+    domainFit: 70,
+    keywordCoverage: 75,
+  },
   rationale: "Strong overlap on the core stack.",
   levelFit: "overqualified" as const,
   levelFitNote: "Above the posting's stated level.",
@@ -113,6 +124,7 @@ describe("schema drift guards (ticket 9758507's pattern, extended to application
         "application_id",
         "resume_id",
         "match_score",
+        "component_scores",
         "rationale",
         "level_fit",
         "level_fit_note",
@@ -145,6 +157,12 @@ describe("schema drift guards (ticket 9758507's pattern, extended to application
       resumeId: resume.id,
       resumeName: "Drift Guard Resume",
       matchScore: 76,
+      components: {
+        skillsMatch: 80,
+        experienceDepth: 75,
+        domainFit: 70,
+        keywordCoverage: 75,
+      },
       rationale: "Strong overlap on the core stack.",
       levelFit: "overqualified",
       levelFitNote: "Above the posting's stated level.",

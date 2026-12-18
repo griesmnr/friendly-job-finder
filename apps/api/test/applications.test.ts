@@ -275,6 +275,12 @@ describe("GET /applications", () => {
     });
     await saveJobScore(scored.id, resumeId, {
       matchScore: 87,
+      components: {
+        skillsMatch: 87,
+        experienceDepth: 87,
+        domainFit: 87,
+        keywordCoverage: 87,
+      },
       rationale: "Strong backend overlap; missing recent Kubernetes experience.",
       levelFit: "well_matched",
       levelFitNote: "Posting's level matches this candidate's experience.",
@@ -351,6 +357,12 @@ describe("GET /applications", () => {
     });
     await saveJobScore(application.id, resumeId, {
       matchScore: 87,
+      components: {
+        skillsMatch: 87,
+        experienceDepth: 87,
+        domainFit: 87,
+        keywordCoverage: 87,
+      },
       rationale: "r",
       levelFit: "well_matched",
       levelFitNote: "",
@@ -404,6 +416,12 @@ describe("GET /applications", () => {
     // Only the SECOND resume is scored; the first stays checked-but-pending.
     await saveJobScore(application.id, second.id, {
       matchScore: 0,
+      components: {
+        skillsMatch: 0,
+        experienceDepth: 0,
+        domainFit: 0,
+        keywordCoverage: 0,
+      },
       rationale: "Nothing in common.",
       levelFit: "underqualified",
       levelFitNote: "Well below the posting's stated level.",
@@ -482,6 +500,12 @@ describe("GET /applications", () => {
     });
     await saveJobScore(application.id, resumeId, {
       matchScore: 71,
+      components: {
+        skillsMatch: 71,
+        experienceDepth: 71,
+        domainFit: 71,
+        keywordCoverage: 71,
+      },
       rationale: "Decent overlap.",
       levelFit: "well_matched",
       levelFitNote: "",
@@ -537,6 +561,12 @@ describe("GET /applications", () => {
     const score = (applicationId: string, matchScore: number): Promise<void> =>
       saveJobScore(applicationId, resumeId, {
         matchScore,
+        components: {
+          skillsMatch: matchScore,
+          experienceDepth: matchScore,
+          domainFit: matchScore,
+          keywordCoverage: matchScore,
+        },
         rationale: "r",
         levelFit: "well_matched",
         levelFitNote: "",
@@ -617,6 +647,11 @@ describe("GET /applications", () => {
       role: "Eng",
     });
     const fields = {
+      // The breakdown is not what these sort tests are about -- a flat 50
+      // across all four keeps every row's components valid without
+      // pretending to agree with the per-row matchScore spread below (the
+      // store does not re-derive: deriveMatchScore runs once, at parse time).
+      components: { skillsMatch: 50, experienceDepth: 50, domainFit: 50, keywordCoverage: 50 },
       rationale: "r",
       levelFit: "well_matched" as const,
       levelFitNote: "",
@@ -679,6 +714,11 @@ describe("GET /applications", () => {
       role: "Eng",
     });
     const fields = {
+      // The breakdown is not what these sort tests are about -- a flat 50
+      // across all four keeps every row's components valid without
+      // pretending to agree with the per-row matchScore spread below (the
+      // store does not re-derive: deriveMatchScore runs once, at parse time).
+      components: { skillsMatch: 50, experienceDepth: 50, domainFit: 50, keywordCoverage: 50 },
       rationale: "r",
       levelFit: "well_matched" as const,
       levelFitNote: "",
@@ -734,6 +774,11 @@ describe("GET /applications", () => {
       role: "Eng",
     });
     const fields = {
+      // The breakdown is not what these sort tests are about -- a flat 50
+      // across all four keeps every row's components valid without
+      // pretending to agree with the per-row matchScore spread below (the
+      // store does not re-derive: deriveMatchScore runs once, at parse time).
+      components: { skillsMatch: 50, experienceDepth: 50, domainFit: 50, keywordCoverage: 50 },
       rationale: "r",
       levelFit: "well_matched" as const,
       levelFitNote: "",

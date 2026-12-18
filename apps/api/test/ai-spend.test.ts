@@ -88,8 +88,8 @@ async function seedScoredApplication(
   );
   await pool.query(
     `INSERT INTO application_resume_scores
-       (application_id, resume_id, match_score, rationale, level_fit, level_fit_note, strengths, gaps, scored_at)
-     VALUES ($1, $2, 80, 'fine', 'well_matched', 'fine', '[]'::jsonb, '[]'::jsonb, $3)`,
+       (application_id, resume_id, match_score, component_scores, rationale, level_fit, level_fit_note, strengths, gaps, scored_at)
+     VALUES ($1, $2, 80, '{"skillsMatch":80,"experienceDepth":80,"domainFit":80,"keywordCoverage":80}'::jsonb, 'fine', 'well_matched', 'fine', '[]'::jsonb, '[]'::jsonb, $3)`,
     [application.rows[0].id, resume.rows[0].id, scoredAt],
   );
 }
@@ -268,8 +268,8 @@ describe("the question this ticket exists to answer", () => {
     const lastScoreAt = new Date("2026-12-10T17:01:06Z");
     await pool.query(
       `INSERT INTO application_resume_scores
-         (application_id, resume_id, match_score, rationale, level_fit, level_fit_note, strengths, gaps, scored_at)
-       VALUES ($1, $2, 80, 'fine', 'well_matched', 'fine', '[]'::jsonb, '[]'::jsonb, $3)`,
+         (application_id, resume_id, match_score, component_scores, rationale, level_fit, level_fit_note, strengths, gaps, scored_at)
+       VALUES ($1, $2, 80, '{"skillsMatch":80,"experienceDepth":80,"domainFit":80,"keywordCoverage":80}'::jsonb, 'fine', 'well_matched', 'fine', '[]'::jsonb, '[]'::jsonb, $3)`,
       [application.rows[0].id, resume.rows[0].id, lastScoreAt],
     );
 
@@ -567,8 +567,8 @@ describe("the question this ticket exists to answer", () => {
     );
     await pool.query(
       `INSERT INTO application_resume_scores
-         (application_id, resume_id, match_score, rationale, level_fit, level_fit_note, strengths, gaps, scored_at)
-       VALUES ($1, $2, 80, 'fine', 'well_matched', 'fine', '[]'::jsonb, '[]'::jsonb, $3)`,
+         (application_id, resume_id, match_score, component_scores, rationale, level_fit, level_fit_note, strengths, gaps, scored_at)
+       VALUES ($1, $2, 80, '{"skillsMatch":80,"experienceDepth":80,"domainFit":80,"keywordCoverage":80}'::jsonb, 'fine', 'well_matched', 'fine', '[]'::jsonb, '[]'::jsonb, $3)`,
       [application.rows[0].id, resume.rows[0].id, new Date("2026-12-10T17:02:00Z")],
     );
 

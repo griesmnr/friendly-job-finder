@@ -97,6 +97,12 @@ afterAll(async () => {
 
 const FULL_SCORE: ScoredJobFields = {
   matchScore: 71,
+  components: {
+    skillsMatch: 71,
+    experienceDepth: 71,
+    domainFit: 71,
+    keywordCoverage: 71,
+  },
   rationale: "Covers the core of the posting.",
   levelFit: "well_matched",
   levelFitNote: "",
@@ -106,6 +112,7 @@ const FULL_SCORE: ScoredJobFields = {
 
 const UNSCORED_RESULT: ScoredJobFields = {
   matchScore: null,
+  components: null,
   rationale: null,
   levelFit: null,
   levelFitNote: null,
@@ -217,7 +224,12 @@ function freshPosting(): NormalizedJob {
 /** The JSON body the fake Anthropic client replies with -- the six fields
  * parseScoringResponse validates. */
 const SCORING_REPLY = {
-  matchScore: 64,
+  components: {
+    skillsMatch: 64,
+    experienceDepth: 64,
+    domainFit: 64,
+    keywordCoverage: 64,
+  },
   rationale: "Reasonable overlap.",
   levelFit: "well_matched",
   levelFitNote: "",
@@ -446,6 +458,56 @@ describe("findUnscoredScorePairsForUser", () => {
     expect(found.pairs.map((p) => `${p.applicationId}:${p.resumeId}`).sort()).toEqual(
       [`${appA}:${resumeB}`, `${appB}:${resumeA}`, `${appB}:${resumeB}`].sort(),
     );
+  });
+
+  /**
+   * THE RESCORE ROUTE, VERIFIED RATHER THAN ASSUMED (ticket 5d0c45f).
+   *
+   * That ticket changes the stored shape of every score, so every existing
+   * row has to be re-measured, and its stated mechanism is "clear
+   * application_resume_scores and let the sweep refill it" -- with an
+   * explicit instruction to verify that before relying on it. Its
+   * migration does exactly that DELETE (see
+   * 1797900000000_add-score-components-to-application-resume-scores.ts),
+   * so what has to be true is that an emptied table puts the pair back
+   * into this query's result.
+   *
+   * It does, because this query selects on `NOT EXISTS (SELECT 1 FROM
+   * application_resume_scores ...)` -- it asks about the ABSENCE of a row,
+   * which is the same question whether the row never existed or was
+   * deleted. This test is what keeps that true: a future rewrite of the
+   * query that tracked "has been scored" on the application instead (a
+   * boolean, a scored_at on `applications`) would still pass every other
+   * test in this describe and would silently make a clear-and-resweep
+   * impossible.
+   */
+  it("puts a pair back in the sweep's set once its score row is deleted -- the clear-and-rescore route 5d0c45f's migration takes", async () => {
+    const user = await createUser("rescore-route@example.com");
+    const [resume] = await checkedResumes(user.id, 1);
+    const applicationId = await searchApplication(user.id);
+    await saveJobScore(applicationId, resume, FULL_SCORE);
+
+    const whileScored = await findUnscoredScorePairsForUser(user.id, {
+      createdBefore: AFTER_EVERYTHING,
+      limit: 100,
+    });
+    expect(whileScored.totalPairs).toBe(0);
+
+    // Exactly what the migration does -- every row, no WHERE clause.
+    await pool.query("DELETE FROM application_resume_scores");
+
+    const afterClearing = await findUnscoredScorePairsForUser(user.id, {
+      createdBefore: AFTER_EVERYTHING,
+      limit: 100,
+    });
+    expect(afterClearing.totalPairs).toBe(1);
+    expect(afterClearing.pairs.map((pair) => `${pair.applicationId}:${pair.resumeId}`)).toEqual([
+      `${applicationId}:${resume}`,
+    ]);
+    // And the posting snapshot the re-score needs is still there -- the
+    // DELETE touches scores only, so the sweep has something to score
+    // against rather than finding the pair and skipping it.
+    expect(afterClearing.pairs[0].posting.description).not.toBe("");
   });
 
   it("carries the posting's own scoring fields, assembled from the application row and its snapshot", async () => {

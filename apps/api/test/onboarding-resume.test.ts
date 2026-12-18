@@ -2041,7 +2041,12 @@ describe("an accepted .docx still gets suggested titles and a match score (ticke
   };
 
   const SCORING_REPLY = {
-    matchScore: 82,
+    components: {
+      skillsMatch: 82,
+      experienceDepth: 82,
+      domainFit: 82,
+      keywordCoverage: 82,
+    },
     rationale: "Strong backend overlap.",
     levelFit: "well_matched",
     levelFitNote: "The posting's leveling matches the resume.",
@@ -2182,6 +2187,9 @@ describe("an accepted .docx still gets suggested titles and a match score (ticke
       jobUrl: "https://acme.example/jobs/1",
       postedAt: new Date("2026-12-01T00:00:00Z"),
     });
-    expect(scored.matchScore).toBe(SCORING_REPLY.matchScore);
+    // Four equal components derive to that component (deriveMatchScore's
+    // weights sum to 100), so the total this fixture produces is 82.
+    expect(scored.matchScore).toBe(SCORING_REPLY.components.skillsMatch);
+    expect(scored.components).toEqual(SCORING_REPLY.components);
   });
 });

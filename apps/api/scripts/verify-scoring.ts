@@ -209,7 +209,12 @@ async function main(): Promise<void> {
   for (const posting of JOBS) {
     console.log(`\n=== ${posting.title} @ ${posting.company} ===`);
     const scored = await scoreJob(posting);
-    console.log(`  matchScore:   ${scored.matchScore}`);
+    console.log(`  matchScore:   ${scored.matchScore} (derived from the components below)`);
+    // Ticket 5d0c45f: the breakdown is the point of a live verification
+    // now -- a run where every component comes back equal is the model
+    // reconciling them against a total it had in mind, which is exactly
+    // what SCORING_PREAMBLE tells it not to do.
+    console.log(`  components:   ${JSON.stringify(scored.components)}`);
     console.log(`  levelFit:     ${scored.levelFit}`);
     console.log(`  levelFitNote: ${scored.levelFitNote}`);
     console.log(`  rationale:    ${scored.rationale}`);
