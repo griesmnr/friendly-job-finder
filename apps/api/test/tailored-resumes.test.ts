@@ -602,7 +602,16 @@ function scoringReply(matchScore: number): BetaMessage {
       {
         type: "text",
         text: JSON.stringify({
-          matchScore,
+          // The reply carries components, not a total (ticket 5d0c45f).
+          // Four equal ones derive to exactly that value, so every
+          // assertion in this file on the projected NUMBER still reads the
+          // number the caller asked for.
+          components: {
+            skillsMatch: matchScore,
+            experienceDepth: matchScore,
+            domainFit: matchScore,
+            keywordCoverage: matchScore,
+          },
           rationale: "Invented rationale, for the test.",
           levelFit: "well_matched",
           levelFitNote: "",
@@ -671,6 +680,12 @@ function projectingApp(client: AnthropicMessagesClient | null) {
 async function storeScore(applicationId: string, resumeId: string, matchScore: number) {
   await saveJobScore(applicationId, resumeId, {
     matchScore,
+    components: {
+      skillsMatch: matchScore,
+      experienceDepth: matchScore,
+      domainFit: matchScore,
+      keywordCoverage: matchScore,
+    },
     rationale: "Invented stored rationale.",
     levelFit: "well_matched",
     levelFitNote: "",
@@ -706,6 +721,26 @@ describe("the score projection", () => {
       expect(projection.projectedScore).toBe(78);
       expect(projection.unavailableReason).toBeNull();
       expect(calls).toHaveLength(1);
+
+      // TICKET 5d0c45f: the projection INHERITS the component breakdown
+      // from the one real scorer, on both sides. The "before" components
+      // are read off the stored row (never recomputed, same as
+      // currentScore) and the "after" ones come out of this call's reply.
+      // Both halves are needed for the dialog's per-dimension before/after
+      // -- the thing a flat 80% -> 80% headline cannot say -- so this
+      // asserts the pair, not just that the field exists.
+      expect(projection.currentComponents).toEqual({
+        skillsMatch: 61,
+        experienceDepth: 61,
+        domainFit: 61,
+        keywordCoverage: 61,
+      });
+      expect(projection.projectedComponents).toEqual({
+        skillsMatch: 78,
+        experienceDepth: 78,
+        domainFit: 78,
+        keywordCoverage: 78,
+      });
 
       // THE PROPERTY THIS WHOLE TICKET RESTS ON: the model was handed the
       // TAILORED wording of every applied paragraph, and none of the
@@ -752,6 +787,15 @@ describe("the score projection", () => {
       const projection = response.json<TailoredScoreProjectionResponse>();
       expect(projection.currentScore).toBeNull();
       expect(projection.projectedScore).toBe(74);
+      // No stored row means no "before" breakdown either -- null together,
+      // which is what the dialog reads as "no before/after to draw".
+      expect(projection.currentComponents).toBeNull();
+      expect(projection.projectedComponents).toEqual({
+        skillsMatch: 74,
+        experienceDepth: 74,
+        domainFit: 74,
+        keywordCoverage: 74,
+      });
       // ONE call, not two: the absent before number is reported as absent,
       // never scored on the fly.
       expect(calls).toHaveLength(1);
@@ -780,6 +824,10 @@ describe("the score projection", () => {
       expect(response.statusCode).toBe(200);
       const projection = response.json<TailoredScoreProjectionResponse>();
       expect(projection.projectedScore).toBeNull();
+      // Null together with the number -- a "ready" client state that
+      // promised components it did not have would be a crash in the
+      // before/after block, not a missing caption.
+      expect(projection.projectedComponents).toBeNull();
       expect(projection.unavailableReason).toBe("scoring_failed");
       // The before number still comes back, so a failed projection does
       // not even cost the number we already had.
@@ -814,6 +862,7 @@ describe("the score projection", () => {
       expect(response.statusCode).toBe(200);
       const projection = response.json<TailoredScoreProjectionResponse>();
       expect(projection.projectedScore).toBeNull();
+      expect(projection.projectedComponents).toBeNull();
       expect(projection.unavailableReason).toBe("scoring_disabled");
       expect(projection.currentScore).toBe(48);
     } finally {

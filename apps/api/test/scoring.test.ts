@@ -1,4 +1,5 @@
 import Anthropic from "@anthropic-ai/sdk";
+import { MATCH_SCORE_COMPONENT_KEYS } from "@friendly-job-finder/shared";
 import { describe, expect, it } from "vitest";
 import type { AnthropicMessagesClient } from "../src/integrations/anthropic/client.js";
 import {
@@ -90,14 +91,33 @@ function fakeClient(reply: BetaMessage | Error) {
   return { client, calls };
 }
 
+/**
+ * The reply shape as of ticket 5d0c45f: FOUR COMPONENTS AND NO
+ * matchScore. The model is not asked for a total at all any more --
+ * parseScoringResponse derives it (deriveMatchScore, packages/shared).
+ *
+ * These four weight out to 81 (see GOOD_REPLY_TOTAL), which is
+ * deliberately NOT a multiple of five: that is the entire point of the
+ * change. A model asked for one bare 0-100 integer answers 80 or 85, and
+ * the 3-point gain Nicole could not see in 80% -> 80% had nowhere to
+ * land.
+ */
 const GOOD_REPLY = {
-  matchScore: 82,
+  components: { skillsMatch: 90, experienceDepth: 75, domainFit: 70, keywordCoverage: 80 },
   rationale: "Strong backend overlap; leveling is a stretch.",
   levelFit: "underqualified",
   levelFitNote: "This posting is written for more years of experience than the resume shows.",
   strengths: ["Node.js", "Postgres"],
   gaps: ["Kubernetes"],
 };
+
+/**
+ * What GOOD_REPLY's components derive to: (40*90 + 25*75 + 15*70 + 20*80)
+ * / 100 = 81.25, rounded to 81. Written out as a literal, not computed by
+ * calling deriveMatchScore here -- a test that derives its own expectation
+ * with the function under test passes no matter what that function does.
+ */
+const GOOD_REPLY_TOTAL = 81;
 
 describe("createClaudeScoreJob", () => {
   it("sends the preamble and the cached resume document ahead of the job suffix, in one user message", async () => {
@@ -145,7 +165,8 @@ describe("createClaudeScoreJob", () => {
     expect(content[2]).toEqual({ type: "text", text: buildJobSuffix(job()) });
 
     expect(scored).toEqual({
-      matchScore: 82,
+      matchScore: GOOD_REPLY_TOTAL,
+      components: GOOD_REPLY.components,
       rationale: GOOD_REPLY.rationale,
       levelFit: "underqualified",
       levelFitNote: GOOD_REPLY.levelFitNote,
@@ -247,7 +268,7 @@ describe("createClaudeScoreJob", () => {
     expect((content[1] as { cache_control?: unknown }).cache_control).toEqual({
       type: "ephemeral",
     });
-    expect(scored.matchScore).toBe(82);
+    expect(scored.matchScore).toBe(GOOD_REPLY_TOTAL);
   });
 
   it("resolves with UNSCORED, making no API call, when the resume bytes are not actually a PDF", async () => {
@@ -319,7 +340,7 @@ describe("createClaudeScoreJob (.docx)", () => {
     });
     expect(content[2]).toEqual({ type: "text", text: buildJobSuffix(job()) });
 
-    expect(scored.matchScore).toBe(GOOD_REPLY.matchScore);
+    expect(scored.matchScore).toBe(GOOD_REPLY_TOTAL);
   });
 
   it("sends the SAME extracted text on every call for one scorer, so the prefix stays byte-identical (cacheable)", async () => {
@@ -369,7 +390,9 @@ describe("parseScoringResponse", () => {
   });
 
   it("throws on a reply truncated by max_tokens rather than parsing half a JSON object", () => {
-    const reply = textReply('{"matchScore": 80, "rationale": "Str', { stop_reason: "max_tokens" });
+    const reply = textReply('{"components": {"skillsMatch": 80}, "rationale": "Str', {
+      stop_reason: "max_tokens",
+    });
     expect(() => parseScoringResponse(reply)).toThrowError(/max_tokens/);
   });
 
@@ -386,13 +409,13 @@ describe("parseScoringResponse", () => {
   it.each([
     ["an array", []],
     [
-      "missing matchScore",
+      "missing components",
       { rationale: "x", levelFit: "well_matched", levelFitNote: "", strengths: [], gaps: [] },
     ],
     [
-      "matchScore not an integer",
+      "components missing a dimension",
       {
-        matchScore: 50.5,
+        components: { skillsMatch: 50, experienceDepth: 50, domainFit: 50 },
         rationale: "x",
         levelFit: "well_matched",
         levelFitNote: "",
@@ -401,9 +424,14 @@ describe("parseScoringResponse", () => {
       },
     ],
     [
-      "matchScore out of range",
+      "a component that is not an integer",
       {
-        matchScore: 142,
+        components: {
+          skillsMatch: 50.5,
+          experienceDepth: 50,
+          domainFit: 50,
+          keywordCoverage: 50,
+        },
         rationale: "x",
         levelFit: "well_matched",
         levelFitNote: "",
@@ -412,9 +440,41 @@ describe("parseScoringResponse", () => {
       },
     ],
     [
-      "matchScore negative",
+      "a component out of range",
       {
-        matchScore: -1,
+        components: {
+          skillsMatch: 142,
+          experienceDepth: 50,
+          domainFit: 50,
+          keywordCoverage: 50,
+        },
+        rationale: "x",
+        levelFit: "well_matched",
+        levelFitNote: "",
+        strengths: [],
+        gaps: [],
+      },
+    ],
+    [
+      "a negative component",
+      {
+        components: {
+          skillsMatch: 50,
+          experienceDepth: 50,
+          domainFit: 50,
+          keywordCoverage: -1,
+        },
+        rationale: "x",
+        levelFit: "well_matched",
+        levelFitNote: "",
+        strengths: [],
+        gaps: [],
+      },
+    ],
+    [
+      "components sent as a flat number (the pre-5d0c45f holistic shape)",
+      {
+        components: 50,
         rationale: "x",
         levelFit: "well_matched",
         levelFitNote: "",
@@ -425,7 +485,7 @@ describe("parseScoringResponse", () => {
     [
       "rationale not a string",
       {
-        matchScore: 50,
+        components: { skillsMatch: 50, experienceDepth: 50, domainFit: 50, keywordCoverage: 50 },
         rationale: 9,
         levelFit: "well_matched",
         levelFitNote: "",
@@ -436,7 +496,7 @@ describe("parseScoringResponse", () => {
     [
       "levelFit not a recognized value",
       {
-        matchScore: 50,
+        components: { skillsMatch: 50, experienceDepth: 50, domainFit: 50, keywordCoverage: 50 },
         rationale: "x",
         levelFit: "perfectly_matched",
         levelFitNote: "",
@@ -447,7 +507,7 @@ describe("parseScoringResponse", () => {
     [
       "levelFitNote not a string",
       {
-        matchScore: 50,
+        components: { skillsMatch: 50, experienceDepth: 50, domainFit: 50, keywordCoverage: 50 },
         rationale: "x",
         levelFit: "well_matched",
         levelFitNote: null,
@@ -458,7 +518,7 @@ describe("parseScoringResponse", () => {
     [
       "strengths not an array",
       {
-        matchScore: 50,
+        components: { skillsMatch: 50, experienceDepth: 50, domainFit: 50, keywordCoverage: 50 },
         rationale: "x",
         levelFit: "well_matched",
         levelFitNote: "",
@@ -469,7 +529,7 @@ describe("parseScoringResponse", () => {
     [
       "strengths contains a non-string",
       {
-        matchScore: 50,
+        components: { skillsMatch: 50, experienceDepth: 50, domainFit: 50, keywordCoverage: 50 },
         rationale: "x",
         levelFit: "well_matched",
         levelFitNote: "",
@@ -480,7 +540,7 @@ describe("parseScoringResponse", () => {
     [
       "gaps not an array",
       {
-        matchScore: 50,
+        components: { skillsMatch: 50, experienceDepth: 50, domainFit: 50, keywordCoverage: 50 },
         rationale: "x",
         levelFit: "well_matched",
         levelFitNote: "",
@@ -492,11 +552,97 @@ describe("parseScoringResponse", () => {
     expect(() => parseScoringResponse(textReply(payload))).toThrowError(/invalid_shape/);
   });
 
-  it("accepts matchScore at the boundary values 0 and 100", () => {
-    const low = parseScoringResponse(textReply({ ...GOOD_REPLY, matchScore: 0 }));
-    const high = parseScoringResponse(textReply({ ...GOOD_REPLY, matchScore: 100 }));
+  it("accepts components at the boundary values 0 and 100, deriving 0 and 100", () => {
+    const low = parseScoringResponse(
+      textReply({
+        ...GOOD_REPLY,
+        components: { skillsMatch: 0, experienceDepth: 0, domainFit: 0, keywordCoverage: 0 },
+      }),
+    );
+    const high = parseScoringResponse(
+      textReply({
+        ...GOOD_REPLY,
+        components: {
+          skillsMatch: 100,
+          experienceDepth: 100,
+          domainFit: 100,
+          keywordCoverage: 100,
+        },
+      }),
+    );
     expect(low.matchScore).toBe(0);
     expect(high.matchScore).toBe(100);
+  });
+
+  /**
+   * THE ACCEPTANCE CRITERION OF TICKET 5d0c45f, PINNED: "a test pins that
+   * the total follows the components rather than being independently
+   * asserted."
+   *
+   * The first case is the derivation itself on a breakdown whose weighted
+   * total is NOT a multiple of five -- the defect Nicole hit (80% -> 80%
+   * twice) was that a holistic integer cannot express a small real gain.
+   *
+   * The second is the one that actually proves the total is not asserted:
+   * a reply that ALSO carries a `matchScore` of its own gets that number
+   * ignored. Without this, an implementation that preferred a volunteered
+   * `matchScore` and only fell back to the components would pass every
+   * other test in this file.
+   */
+  it("derives the total from the components", () => {
+    const parsed = parseScoringResponse(
+      textReply({
+        ...GOOD_REPLY,
+        components: {
+          skillsMatch: 90,
+          experienceDepth: 75,
+          domainFit: 70,
+          keywordCoverage: 80,
+        },
+      }),
+    );
+    expect(parsed.components).toEqual({
+      skillsMatch: 90,
+      experienceDepth: 75,
+      domainFit: 70,
+      keywordCoverage: 80,
+    });
+    expect(parsed.matchScore).toBe(81);
+  });
+
+  it("ignores a matchScore the model volunteered, deriving the total from the components instead", () => {
+    const parsed = parseScoringResponse(
+      textReply({
+        ...GOOD_REPLY,
+        matchScore: 12,
+        components: {
+          skillsMatch: 90,
+          experienceDepth: 75,
+          domainFit: 70,
+          keywordCoverage: 80,
+        },
+      }),
+    );
+    expect(parsed.matchScore).toBe(81);
+  });
+
+  it("moves the total when ONE component moves -- the sensitivity the instrument exists for", () => {
+    // keywordCoverage 55 -> 80 is the wording-shaped gain tailoring is
+    // supposed to produce. Under the old holistic integer this was
+    // invisible; here it is worth five points of total.
+    const before = parseScoringResponse(
+      textReply({
+        ...GOOD_REPLY,
+        components: { ...GOOD_REPLY.components, keywordCoverage: 55 },
+      }),
+    );
+    const after = parseScoringResponse(
+      textReply({
+        ...GOOD_REPLY,
+        components: { ...GOOD_REPLY.components, keywordCoverage: 80 },
+      }),
+    );
+    expect(after.matchScore - before.matchScore).toBe(5);
   });
 
   it("trims rationale and levelFitNote", () => {
@@ -509,13 +655,14 @@ describe("parseScoringResponse", () => {
 
   it("uses only the text after a fallback block when a fallback model answered", () => {
     const reply = message([
-      { type: "text", text: '{"matchScore": 1', citations: null },
+      { type: "text", text: '{"components": {"skillsMa', citations: null },
       { type: "fallback", from: { model: "a" }, to: { model: "b" } },
       { type: "text", text: JSON.stringify(GOOD_REPLY), citations: null },
     ] as unknown as BetaMessage["content"]);
 
     expect(parseScoringResponse(reply)).toEqual({
-      matchScore: GOOD_REPLY.matchScore,
+      matchScore: GOOD_REPLY_TOTAL,
+      components: GOOD_REPLY.components,
       rationale: GOOD_REPLY.rationale,
       levelFit: GOOD_REPLY.levelFit,
       levelFitNote: GOOD_REPLY.levelFitNote,
@@ -529,14 +676,14 @@ describe("parseScoringResponse", () => {
       { type: "thinking", thinking: "", signature: "sig" },
       { type: "text", text: JSON.stringify(GOOD_REPLY), citations: null },
     ] as unknown as BetaMessage["content"]);
-    expect(parseScoringResponse(reply).matchScore).toBe(GOOD_REPLY.matchScore);
+    expect(parseScoringResponse(reply).matchScore).toBe(GOOD_REPLY_TOTAL);
   });
 });
 
 describe("SCORING_SCHEMA", () => {
   it("requires every ScoredJobFields field and forbids extra properties", () => {
     expect(SCORING_SCHEMA.required).toEqual([
-      "matchScore",
+      "components",
       "rationale",
       "levelFit",
       "levelFitNote",
@@ -544,6 +691,12 @@ describe("SCORING_SCHEMA", () => {
       "gaps",
     ]);
     expect(SCORING_SCHEMA.additionalProperties).toBe(false);
+    // NO holistic matchScore is asked for at all (ticket 5d0c45f) -- the
+    // total is derived. A schema that asked for both would let the model's
+    // own number and its own breakdown disagree.
+    expect(SCORING_SCHEMA.properties).not.toHaveProperty("matchScore");
+    expect(SCORING_SCHEMA.properties.components.required).toEqual([...MATCH_SCORE_COMPONENT_KEYS]);
+    expect(SCORING_SCHEMA.properties.components.additionalProperties).toBe(false);
     expect(SCORING_SCHEMA.properties.levelFit.enum).toEqual([
       "underqualified",
       "well_matched",
@@ -574,6 +727,6 @@ describe("createScoreJob", () => {
     const scored = await scoreJob(job());
 
     expect(calls).toHaveLength(1);
-    expect(scored.matchScore).toBe(GOOD_REPLY.matchScore);
+    expect(scored.matchScore).toBe(GOOD_REPLY_TOTAL);
   });
 });

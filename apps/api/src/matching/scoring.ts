@@ -1,5 +1,11 @@
 import type Anthropic from "@anthropic-ai/sdk";
-import { type LevelFit, isLevelFit } from "@friendly-job-finder/shared";
+import {
+  type LevelFit,
+  type MatchScoreComponents,
+  deriveMatchScore,
+  isLevelFit,
+  isMatchScoreComponents,
+} from "@friendly-job-finder/shared";
 import type { AnthropicMessagesClient } from "../integrations/anthropic/client.js";
 import { buildPdfDocumentBlock, looksLikePdf } from "../resumes/analysis.js";
 import { extractDocxText, looksLikeDocxZip } from "../resumes/docx-text.js";
@@ -76,8 +82,28 @@ import type { NormalizedJob } from "../sources/types.js";
  * set but levelFit is null.
  */
 export interface ScoredJobFields {
-  /** 0-100. How well the candidate's skills/experience cover the posting. */
+  /**
+   * 0-100. How well the candidate's skills/experience cover the posting.
+   *
+   * DERIVED FROM `components`, NEVER ASKED FOR (ticket 5d0c45f). The model
+   * is not given a `matchScore` field to fill in at all -- SCORING_SCHEMA
+   * below asks for the four components and parseScoringResponse runs
+   * deriveMatchScore over them. Asking for both would let the holistic
+   * number and its own breakdown disagree, leaving two scores and no rule
+   * for which is the score.
+   */
   matchScore: number | null;
+  /**
+   * The four sub-scores `matchScore` was derived from -- see
+   * MatchScoreComponents in packages/shared for why these four and not
+   * some other decomposition.
+   *
+   * Null exactly when `matchScore` is null: this joins the all-null-or-
+   * all-populated contract the rest of this interface already has (see
+   * isCompleteScore/isEmptyScore in src/db/queries.ts, and the NOT NULL
+   * column this is stored in).
+   */
+  components: MatchScoreComponents | null;
   /** One or two sentences: what lines up, what is missing. */
   rationale: string | null;
   /** Judged separately from matchScore -- see LevelFit's own doc comment. */
@@ -93,9 +119,10 @@ export interface ScoredJobFields {
 /** Every ScoredJobFields field null -- the "not yet scored" state, and
  * exactly what disabledScoreJob resolves with. Exported so callers (and
  * their tests) have one shared value to assert against instead of each
- * writing out the same six-null object literal. */
+ * writing out the same all-null object literal. */
 export const UNSCORED: ScoredJobFields = {
   matchScore: null,
+  components: null,
   rationale: null,
   levelFit: null,
   levelFitNote: null,
@@ -196,10 +223,25 @@ export const disabledScoreJob: ScoreJobFn = async () => UNSCORED;
 export const SCORING_MODEL = "claude-sonnet-5-5";
 
 /**
- * Hard cap on the scorer's own response size. The schema below is small (an
- * integer score, two short strings, two short string arrays), so this is
+ * Hard cap on the scorer's own response size. The schema below is small
+ * (four integers, two short strings, two short string arrays), so this is
  * rarely actually reached; it exists as the real, code-enforced ceiling on
  * output tokens per call. Matches the reference's MAX_OUTPUT_TOKENS.
+ *
+ * CHECKED, NOT ASSUMED, FOR THE RICHER SCHEMA (ticket 5d0c45f asked for
+ * exactly this). The schema change is a net SHRINK of the reply, not a
+ * growth: the holistic `matchScore` integer is GONE (it is derived now, so
+ * the model never emits it) and four integers take its place, for a net
+ * +3 numbers -- call it 40 output tokens including their keys, against a
+ * 2000-token ceiling whose previous occupant was an integer, two
+ * sentences, two short lists and this model's own medium-effort thinking.
+ * Nothing about the ratio of thinking to ceiling changed, and the one
+ * failure mode a too-small cap has (stop_reason "max_tokens", which
+ * parseScoringResponse turns into a named ScoringError and the caller
+ * turns into an unscored pair the sweep retries) is unchanged in
+ * likelihood. Left at 2000 deliberately rather than raised "to be safe":
+ * raising it would change what this call can cost with no measurement
+ * saying it needs to.
  */
 export const MAX_SCORING_OUTPUT_TOKENS = 2000;
 
@@ -210,8 +252,20 @@ export const MAX_SCORING_OUTPUT_TOKENS = 2000;
 const MAX_JOB_DESCRIPTION_CHARS = 6000;
 
 /**
- * The structured-output schema the reply is constrained to -- same six
- * fields, same field descriptions, as the reference app's SCHEMA (that
+ * The structured-output schema the reply is constrained to.
+ *
+ * TICKET 5d0c45f REPLACED `matchScore` WITH `components`. The reply no
+ * longer carries a holistic 0-100 integer at all: it carries four
+ * independently-scored dimensions and parseScoringResponse derives the
+ * headline from them (deriveMatchScore, packages/shared). Nicole got
+ * 80% -> 80% and 72% -> 72% from tailoring on 2026-12-18, and a model
+ * asked for one bare 0-100 integer answers on multiples of five, so a real
+ * 3-point gain had nowhere to land -- see MatchScoreComponents' own doc
+ * comment for the full argument and for why these four dimensions rather
+ * than some other decomposition.
+ *
+ * Otherwise still the reference app's SCHEMA -- same remaining five
+ * fields, same field descriptions (that
  * file's own comment: levelFit/levelFitNote added by ticket b182bde, after
  * real evidence that matchScore alone conflated capability fit with
  * leveling fit -- "matchScore values of 42-78 for the SAME leveling
@@ -224,9 +278,43 @@ const MAX_JOB_DESCRIPTION_CHARS = 6000;
 export const SCORING_SCHEMA = {
   type: "object",
   properties: {
-    matchScore: {
-      type: "integer",
-      description: "0-100. How well this candidate matches this posting.",
+    components: {
+      type: "object",
+      description:
+        "The four dimensions the match score is made of. Score each 0-100 INDEPENDENTLY -- " +
+        "do not make them agree with each other, and do not aim at any particular total.",
+      properties: {
+        skillsMatch: {
+          type: "integer",
+          description:
+            "0-100. How much of what this posting asks the candidate to DO they can actually do, " +
+            "judged on evidence in the resume. The dimension a screener rejects on.",
+        },
+        experienceDepth: {
+          type: "integer",
+          description:
+            "0-100. Whether the candidate's relevant experience is DEEP ENOUGH for this work. " +
+            "One-directional: never lower this because they have MORE experience than the posting " +
+            "asks for -- that is levelFit's job, not this one.",
+        },
+        domainFit: {
+          type: "integer",
+          description:
+            "0-100. Familiarity with the industry, product area or problem space this posting " +
+            "sits in. 50 when the work is domain-neutral and no particular background helps.",
+        },
+        keywordCoverage: {
+          type: "integer",
+          description:
+            "0-100. How much of the POSTING'S OWN LANGUAGE the resume actually uses -- the " +
+            "specific tools, technologies, methods and phrases it names, present in the resume's " +
+            "own words. Judge the WORDING, not the underlying capability: a candidate who plainly " +
+            "has a skill but never names it the way this posting does scores LOW here and HIGH on " +
+            "skillsMatch, and that difference is the point of asking for both.",
+        },
+      },
+      required: ["skillsMatch", "experienceDepth", "domainFit", "keywordCoverage"],
+      additionalProperties: false,
     },
     rationale: {
       type: "string",
@@ -252,7 +340,7 @@ export const SCORING_SCHEMA = {
     strengths: { type: "array", items: { type: "string" } },
     gaps: { type: "array", items: { type: "string" } },
   },
-  required: ["matchScore", "rationale", "levelFit", "levelFitNote", "strengths", "gaps"],
+  required: ["components", "rationale", "levelFit", "levelFitNote", "strengths", "gaps"],
   additionalProperties: false,
 } as const;
 
@@ -273,9 +361,22 @@ export const SCORING_PREAMBLE = [
   "",
   "Judge two separate things and report both.",
   "",
-  "matchScore is CAPABILITY fit: how well this candidate's skills and experience cover what",
-  "the posting asks for. Do not lower it because the candidate has MORE experience than the",
-  "posting asks for.",
+  "CAPABILITY fit is reported as four separate component scores, each 0-100. Score each one on",
+  "its own evidence. Do NOT reconcile them with each other, and do NOT have an overall score in",
+  "mind and work backwards to components that average to it -- the overall score is computed",
+  "from your components afterwards, so the components ARE the answer, not a justification of one.",
+  "",
+  "  skillsMatch      -- can they do what the posting asks?",
+  "  experienceDepth  -- is their relevant experience deep enough? Never lower this because the",
+  "                      candidate has MORE experience than the posting asks for.",
+  "  domainFit        -- do they know this industry or problem space?",
+  "  keywordCoverage  -- does the resume use the POSTING'S OWN words for the things it names?",
+  "",
+  "keywordCoverage is about WORDING ALONE and is expected to disagree with skillsMatch. A",
+  "candidate who clearly has a skill but never writes it the way this posting writes it is HIGH",
+  "on skillsMatch and LOW on keywordCoverage. Report that gap rather than smoothing it over:",
+  "it is the difference between a resume that needs rewording and one that needs different",
+  "experience, and nothing downstream can tell those apart if you make the four numbers agree.",
   "",
   "levelFit is LEVELING fit: whether the candidate sits below, at, or above the level this",
   "posting is written for. levelFitNote is one plain sentence to the candidate about how that",
@@ -331,7 +432,8 @@ export class ScoringError extends Error {
  * the same kind of reply; see that function for why each step exists.
  *
  * The one validation this file adds that parseAnalysisResponse has no
- * analogue for: matchScore must be an in-range integer and levelFit must be
+ * analogue for: every component must be an in-range integer (so the
+ * derived matchScore is one too) and levelFit must be
  * a real LevelFit, because unlike resume analysis's free-form title
  * strings, these two feed a database CHECK constraint (match_score,
  * level_fit on application_resume_scores -- see migrations/1797200000000_
@@ -374,18 +476,21 @@ export function parseScoringResponse(
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     throw new ScoringError("invalid_shape", "reply is not an object");
   }
-  const { matchScore, rationale, levelFit, levelFitNote, strengths, gaps } = parsed as Record<
+  const { components, rationale, levelFit, levelFitNote, strengths, gaps } = parsed as Record<
     string,
     unknown
   >;
 
-  if (
-    typeof matchScore !== "number" ||
-    !Number.isInteger(matchScore) ||
-    matchScore < 0 ||
-    matchScore > 100
-  ) {
-    throw new ScoringError("invalid_shape", "matchScore is not an integer 0-100");
+  // The components are validated; the TOTAL is computed (ticket 5d0c45f).
+  // There is deliberately no `matchScore` in the reply to validate -- if a
+  // future schema change reintroduces one, this destructure will simply
+  // ignore it, which is the right failure: the derived total stays the
+  // only total.
+  if (!isMatchScoreComponents(components)) {
+    throw new ScoringError(
+      "invalid_shape",
+      "components is not four integers 0-100 (skillsMatch, experienceDepth, domainFit, keywordCoverage)",
+    );
   }
   if (typeof rationale !== "string") {
     throw new ScoringError("invalid_shape", "rationale is not a string");
@@ -405,7 +510,13 @@ export function parseScoringResponse(
 
   const fit: LevelFit = levelFit;
   return {
-    matchScore,
+    // Derived here, once, at the boundary -- so every path that produces a
+    // score (a search's per-job scoring, the re-score sweep, and the
+    // tailoring dialog's projection, which all go through this same
+    // function via createClaudeScoreJob) gets the same arithmetic with no
+    // chance of a second implementation.
+    matchScore: deriveMatchScore(components),
+    components,
     rationale: rationale.trim(),
     levelFit: fit,
     levelFitNote: levelFitNote.trim(),

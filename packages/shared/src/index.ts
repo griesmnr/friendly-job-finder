@@ -113,6 +113,206 @@ export interface ApplicationStatusEventResponse {
 }
 
 /**
+ * THE FOUR DIMENSIONS A MATCH SCORE IS MADE OF (ticket 5d0c45f).
+ *
+ * -----------------------------------------------------------------------
+ * WHY THIS EXISTS AT ALL
+ * -----------------------------------------------------------------------
+ *
+ * Nicole ran the tailoring feature twice on 2026-12-18 and got 80% -> 80%
+ * and 72% -> 72%. Two flat results across an 8-point spread is evidence
+ * about the INSTRUMENT, not about the suggestions: the scorer was built to
+ * RANK JOBS (ticket dc340aa), which needs years, titles and stack, and a
+ * model asked for one bare 0-100 integer answers on multiples of five, so
+ * a real 3-point gain has nowhere to land.
+ *
+ * Asking for four components and DERIVING the total fixes both halves of
+ * that. The total gets finer than multiples of five (see
+ * deriveMatchScore's arithmetic), and -- the actual point -- a flat total
+ * can now be told apart from a flat scorer: keywordCoverage 55 -> 80 under
+ * a total that stayed 80 is tailoring working and the headline being too
+ * blunt to show it, whereas four flat components under a flat total is the
+ * scorer not responding to wording at all. Nothing downstream of this
+ * ticket (the length cap, story-level prompting, the truthfulness
+ * question) can be decided without that distinction.
+ *
+ * -----------------------------------------------------------------------
+ * WHY THESE FOUR, AND NOT SOME OTHER DECOMPOSITION
+ * -----------------------------------------------------------------------
+ *
+ * The constraint that rules most candidate decompositions out is that
+ * `levelFit` ALREADY judges seniority separately, and SCORING_PREAMBLE
+ * (apps/api/src/matching/scoring.ts) explicitly forbids lowering the match
+ * score for having MORE experience than a posting asks for. So "seniority"
+ * cannot be a component here without contradicting a field that already
+ * exists -- `experienceDepth` is deliberately about whether the relevant
+ * experience is DEEP ENOUGH, one-directional, never a penalty for being
+ * above the line.
+ *
+ * The other three split the question a screener actually asks into the
+ * parts that respond to DIFFERENT remedies:
+ *
+ *  - `skillsMatch` responds to having the skill, or not. Tailoring cannot
+ *    move it honestly.
+ *  - `domainFit` responds to having worked in the space. Tailoring cannot
+ *    move it honestly either.
+ *  - `keywordCoverage` responds to WORDING -- the posting's own
+ *    terminology appearing in the resume -- and is the ONLY one of the
+ *    four that tailoring is supposed to move. That is why it is here: it
+ *    is the dimension the tailoring measurement is actually about.
+ *
+ * So a flat total with a moved keywordCoverage says "wording-shaped gap,
+ * closed", and a flat total with a flat keywordCoverage and low
+ * skillsMatch says "credentials-shaped gap, tailoring is the wrong tool" --
+ * which is the diagnosis this whole ticket exists to produce.
+ */
+export interface MatchScoreComponents {
+  /** 0-100. How much of what the posting asks for the candidate can actually do. */
+  skillsMatch: number;
+  /** 0-100. Whether the relevant experience is deep enough. Never a penalty for exceeding. */
+  experienceDepth: number;
+  /** 0-100. Familiarity with the industry/problem space the posting sits in. */
+  domainFit: number;
+  /** 0-100. How much of the posting's OWN language the resume uses. The wording-shaped one. */
+  keywordCoverage: number;
+}
+
+/**
+ * The components in display order -- skills first, wording last, which is
+ * both the weight order and the "how hard is this to change" order. Every
+ * UI that lists components iterates THIS, so adding a fifth dimension
+ * reaches every reader at once instead of needing each one found by hand.
+ */
+export const MATCH_SCORE_COMPONENT_KEYS: readonly (keyof MatchScoreComponents)[] = [
+  "skillsMatch",
+  "experienceDepth",
+  "domainFit",
+  "keywordCoverage",
+];
+
+/**
+ * WEIGHTS OUT OF 100, NOT FRACTIONS OF 1, and they must sum to exactly
+ * 100 -- see deriveMatchScore for why integers matter here.
+ *
+ * skillsMatch dominates because it is what a screener rejects on. The
+ * other three are real but secondary, and keywordCoverage in particular is
+ * weighted to MATTER (20) without being able to carry a resume on its own:
+ * a resume that merely parrots the posting's vocabulary can reach 20 of
+ * 100 from this dimension and no more, which is the honest ceiling for
+ * what wording alone is worth. Setting it much higher would let tailoring
+ * manufacture a score it has not earned -- exactly the "the number moved
+ * but nothing is true" failure Nicole has ruled out twice elsewhere.
+ */
+export const MATCH_SCORE_COMPONENT_WEIGHTS: Readonly<Record<keyof MatchScoreComponents, number>> = {
+  skillsMatch: 40,
+  experienceDepth: 25,
+  domainFit: 15,
+  keywordCoverage: 20,
+};
+
+/** Short, plain-language names for the four. Used by apps/web wherever a
+ * component is shown to a person -- the field names themselves are not
+ * copy. */
+export const MATCH_SCORE_COMPONENT_LABELS: Readonly<Record<keyof MatchScoreComponents, string>> = {
+  skillsMatch: "Skills",
+  experienceDepth: "Experience depth",
+  domainFit: "Domain fit",
+  keywordCoverage: "Keyword coverage",
+};
+
+/**
+ * THE TOTAL IS DERIVED, NEVER ASSERTED. The scoring call does not return a
+ * `matchScore` at all any more (see SCORING_SCHEMA in
+ * apps/api/src/matching/scoring.ts): it returns the four components and
+ * this computes the headline from them. Asking a model for both would let
+ * them disagree, and then there are two numbers and no way to tell which
+ * one is the score.
+ *
+ * INTEGER ARITHMETIC BEFORE THE DIVIDE, deliberately: the weights are
+ * whole numbers summing to 100, so the numerator is an exact integer and
+ * the only rounding is the single Math.round at the end. Summing 0.4 +
+ * 0.25 + 0.15 + 0.2 in floating point does not give exactly 1, and a total
+ * that is 79.99999999999999 before rounding is a bug waiting for the one
+ * input where it crosses a .5 boundary the wrong way.
+ *
+ * WHY THIS IS FINER THAN A BARE INTEGER WAS. A model asked for one 0-100
+ * number answers on multiples of five. Asked for four, it still answers
+ * each on multiples of five -- but 5 points of domainFit is 0.75 of a
+ * total point and 5 points of keywordCoverage is 1, so the total lands
+ * anywhere, and the 3-point gain Nicole could not see before now has
+ * somewhere to be. The granularity comes from the WEIGHTS, not from
+ * hoping the model gets more precise.
+ *
+ * Math.round, not floor or ceil: the stored column is an integer with a
+ * 0-100 CHECK (see the create-application-resume-scores migration), and
+ * each component is itself 0-100, so a weighted mean of them cannot leave
+ * that range -- there is no clamp here because there is nothing to clamp.
+ */
+export function deriveMatchScore(components: MatchScoreComponents): number {
+  const weighted = MATCH_SCORE_COMPONENT_KEYS.reduce(
+    (total, key) => total + components[key] * MATCH_SCORE_COMPONENT_WEIGHTS[key],
+    0,
+  );
+  return Math.round(weighted / 100);
+}
+
+/**
+ * Runtime shape check for a value that claims to be MatchScoreComponents --
+ * used on BOTH untrusted boundaries this type crosses: the model's reply
+ * (parseScoringResponse) and a jsonb column read back out of Postgres
+ * (mapJoinedScoreRow). The column is jsonb, so unlike the integer
+ * `match_score` beside it there is no CHECK constraint standing behind it;
+ * this function is the whole of the enforcement.
+ *
+ * Every component must be an integer 0-100. A non-integer would make the
+ * derived total depend on precision nothing else in the pipeline carries,
+ * and an out-of-range one would be a total outside 0-100, which the
+ * match_score CHECK would then reject as a raw Postgres error instead of a
+ * named one.
+ */
+export function isMatchScoreComponents(value: unknown): value is MatchScoreComponents {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return MATCH_SCORE_COMPONENT_KEYS.every((key) => {
+    const component = record[key];
+    return (
+      typeof component === "number" &&
+      Number.isInteger(component) &&
+      component >= 0 &&
+      component <= 100
+    );
+  });
+}
+
+/**
+ * The components that actually MOVED between two scorings of the same
+ * (job, resume) pair, each with its before and after -- the tailoring
+ * dialog's before/after table, and nothing else.
+ *
+ * ONLY THE ONES THAT MOVED, and that is a hard UI constraint Nicole set
+ * directly when she raised clutter: "a table of eight rows where six read
+ * 'no change'" is the clutter she is objecting to. So this returns an
+ * array that is EMPTY when nothing changed, and a caller that gets an
+ * empty array renders no table at all rather than four rows of zeroes.
+ *
+ * Returns entries in MATCH_SCORE_COMPONENT_KEYS order, not in order of how
+ * much each moved: the dialog shows this directly under a before/after
+ * total, and a stable row order is easier to read across two runs than one
+ * that reshuffles.
+ */
+export function changedMatchScoreComponents(
+  before: MatchScoreComponents,
+  after: MatchScoreComponents,
+): { key: keyof MatchScoreComponents; label: string; before: number; after: number }[] {
+  return MATCH_SCORE_COMPONENT_KEYS.filter((key) => before[key] !== after[key]).map((key) => ({
+    key,
+    label: MATCH_SCORE_COMPONENT_LABELS[key],
+    before: before[key],
+    after: after[key],
+  }));
+}
+
+/**
  * One checked resume's score for one application, on the wire (epic
  * 2876bb5). Moved here from apps/api/src/applications/routes.ts by ticket
  * 5326e01 (child F, the Bars dashboard card) -- see that ticket's comment
@@ -129,8 +329,27 @@ export interface ApplicationResumeScoreResponse {
   resumeId: string;
   /** The user's own label for the resume (resumes.name). May need truncating to fit a bar -- epic decision 11. */
   resumeName: string;
-  /** 0-100, or null when this resume has not scored this job yet. NEVER read as falsy: 0 is a real score. */
+  /**
+   * 0-100, or null when this resume has not scored this job yet. NEVER read as falsy: 0 is a real score.
+   *
+   * DERIVED FROM `components` (ticket 5d0c45f) -- deriveMatchScore above is
+   * the one definition, applied once when the score is parsed and stored,
+   * never recomputed on the wire. A client that wants to know WHY this
+   * number is what it is reads `components`; a client that just wants the
+   * headline reads this and ignores the rest.
+   */
   matchScore: number | null;
+  /**
+   * The four sub-scores this total was derived from, or null when this pair
+   * is not scored yet (null together with every other score field here).
+   *
+   * WHERE THIS IS ALLOWED TO SHOW, and it is a hard constraint Nicole set:
+   * the dashboard card's total stays the ONLY number on the card. These go
+   * behind the existing "Why these scores" expander (collapsed by default)
+   * and into the tailoring dialog's before/after. Adding a visible element
+   * to the card itself fails ticket 5d0c45f.
+   */
+  components: MatchScoreComponents | null;
   rationale: string | null;
   levelFit: LevelFit | null;
   levelFitNote: string | null;

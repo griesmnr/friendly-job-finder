@@ -6,6 +6,7 @@ import type {
   DataSourceId,
   ListApplicationsResponse,
   ListResumesResponse,
+  MatchScoreComponents,
   OnboardingResumeNameResponse,
   ResumeSummaryResponse,
   SearchPreferencesResponse,
@@ -1355,6 +1356,8 @@ export interface TailoredScoreProjectionDto {
   resumeId: string;
   /** The stored score of the UNCHANGED resume, or null if never scored. */
   currentScore: number | null;
+  /** That stored score's four sub-scores, or null if never scored (ticket 5d0c45f). */
+  currentComponents: MatchScoreComponents | null;
   /**
    * The real score of the resume with EVERY suggestion applied, or null
    * when the server could not produce one.
@@ -1366,6 +1369,16 @@ export interface TailoredScoreProjectionDto {
    * the silent-wrongness class Nicole has ruled out twice.
    */
   projectedScore: number | null;
+  /**
+   * That projected score's four sub-scores, null exactly when
+   * `projectedScore` is (ticket 5d0c45f). Compared against
+   * `currentComponents` to show WHICH dimensions tailoring moved -- the
+   * thing a flat 80% -> 80% headline cannot say.
+   *
+   * Carries the same "if you accept all changes" labelling obligation the
+   * number above does: these describe the same hypothetical document.
+   */
+  projectedComponents: MatchScoreComponents | null;
   unavailableReason: "scoring_disabled" | "scoring_failed" | null;
 }
 

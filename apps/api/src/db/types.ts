@@ -2,6 +2,7 @@ import type {
   ApplicationPreferences,
   ApplicationStatus,
   LevelFit,
+  MatchScoreComponents,
   StatusEventSource,
   VoluntaryDisclosures,
 } from "@friendly-job-finder/shared";
@@ -57,7 +58,7 @@ export interface Application {
  *    dashboard render one bar per checked resume (epic decision 8: Bars)
  *    including the not-yet-scored ones, without a second round trip to
  *    find out what the checked set even is.
- *  - All six score fields (and scoredAt) are null TOGETHER when this pair
+ *  - Every score field (and scoredAt) is null TOGETHER when this pair
  *    has no row in application_resume_scores yet: scoring has not run, or
  *    it ran and gave up. That is "pending", and it is the ONLY null state
  *    -- the table's own columns are all NOT NULL, so a stored score is
@@ -71,8 +72,19 @@ export interface ApplicationResumeScore {
   resumeId: string;
   /** The user's own label for this resume (resumes.name, ticket 63b9edb). */
   resumeName: string;
-  /** 0-100, or null when this pair is not scored yet. */
+  /** 0-100, or null when this pair is not scored yet. Derived from `components`. */
   matchScore: number | null;
+  /**
+   * The four sub-scores `matchScore` was derived from (ticket 5d0c45f),
+   * or null when this pair is not scored yet.
+   *
+   * Null for one further reason the other fields here cannot be: this is
+   * read out of a jsonb column with no CHECK behind it, so
+   * mapJoinedScoreRow shape-checks it and maps a malformed value to null
+   * rather than passing it on. "Null" therefore means "nothing to show
+   * here", which is how every reader already treats it.
+   */
+  components: MatchScoreComponents | null;
   rationale: string | null;
   levelFit: LevelFit | null;
   levelFitNote: string | null;

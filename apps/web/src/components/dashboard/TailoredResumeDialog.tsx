@@ -1,4 +1,9 @@
-import type { ApplicationResponse, ResumeSummaryResponse } from "@friendly-job-finder/shared";
+import {
+  type ApplicationResponse,
+  type MatchScoreComponents,
+  type ResumeSummaryResponse,
+  changedMatchScoreComponents,
+} from "@friendly-job-finder/shared";
 import { motion } from "framer-motion";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 
@@ -98,7 +103,24 @@ const PROJECTION_TIMEOUT_MS = 60_000;
 type Projection =
   | { kind: "idle" }
   | { kind: "loading" }
-  | { kind: "ready"; currentScore: number | null; projectedScore: number }
+  | {
+      kind: "ready";
+      currentScore: number | null;
+      projectedScore: number;
+      /**
+       * The two component breakdowns behind the two numbers (ticket
+       * 5d0c45f). `currentComponents` is null when this pair was never
+       * scored (there is no "before" at all, same case as a null
+       * `currentScore`); `projectedComponents` is non-null whenever
+       * `projectedScore` is, because they come from the same reply.
+       *
+       * Both are needed to say ANYTHING: a before/after is only
+       * meaningful as a pair, so the per-dimension view renders only when
+       * both are present.
+       */
+      currentComponents: MatchScoreComponents | null;
+      projectedComponents: MatchScoreComponents;
+    }
   | { kind: "unavailable" };
 
 function readableRefusalReason(reason: string): string {
@@ -297,7 +319,16 @@ export function TailoredResumeDialog({
         { timeoutMs: PROJECTION_TIMEOUT_MS },
       );
       if (projectionRequest.current !== requestId) return;
-      if (!result.ok || result.data.projectedScore === null) {
+      if (
+        !result.ok ||
+        result.data.projectedScore === null ||
+        result.data.projectedComponents === null
+      ) {
+        // projectedComponents is checked alongside projectedScore, not
+        // trusted to follow it: the server sends them as a pair, but this
+        // is a parsed network response, and a `kind: "ready"` state that
+        // promises components it does not have would be a crash in the
+        // before/after block below rather than a missing caption.
         setProjection({ kind: "unavailable" });
         return;
       }
@@ -305,6 +336,8 @@ export function TailoredResumeDialog({
         kind: "ready",
         currentScore: result.data.currentScore,
         projectedScore: result.data.projectedScore,
+        currentComponents: result.data.currentComponents,
+        projectedComponents: result.data.projectedComponents,
       });
     })();
   }
@@ -653,6 +686,10 @@ export function TailoredResumeDialog({
                       before-number to compare against.
                     </p>
                   ) : null}
+                  <MovedComponents
+                    before={projection.currentComponents}
+                    after={projection.projectedComponents}
+                  />
                 </div>
               ) : projection.kind === "loading" ? (
                 <p
@@ -844,5 +881,84 @@ export function TailoredResumeDialog({
         ) : null}
       </motion.div>
     </div>
+  );
+}
+
+/**
+ * WHICH DIMENSIONS TAILORING ACTUALLY MOVED (ticket 5d0c45f) -- the row
+ * or two underneath the before/after total, and the reason this ticket
+ * exists.
+ *
+ * -----------------------------------------------------------------------
+ * THE CASE THIS IS BUILT FOR
+ * -----------------------------------------------------------------------
+ *
+ * Nicole ran tailoring twice on 2026-12-18 and got 80% -> 80% and 72% ->
+ * 72%. A flat headline is ambiguous between two completely different
+ * findings -- "the suggestions changed nothing worth scoring" and "the
+ * suggestions worked and the headline is too blunt to show it" -- and
+ * every downstream product decision (the length cap, story-level
+ * prompting, the truthfulness question) depends on which one it is. A
+ * total that stayed 80 with "Keyword coverage 55 -> 80" under it is the
+ * second. A total that stayed 80 with nothing under it is the first.
+ *
+ * -----------------------------------------------------------------------
+ * ONLY THE ONES THAT MOVED. THIS IS A HARD CONSTRAINT, NOT A PREFERENCE.
+ * -----------------------------------------------------------------------
+ *
+ * Nicole raised clutter directly: "a table of eight rows where six read
+ * 'no change'" is exactly what she objected to. So
+ * changedMatchScoreComponents (packages/shared) filters to the dimensions
+ * whose before and after actually differ, and a run where one dimension
+ * moved renders ONE row. Do not add the unchanged ones back for
+ * "completeness" -- the unchanged ones are the thing being deliberately
+ * left out, and their absence is itself readable (anything not listed did
+ * not move).
+ *
+ * WHEN NOTHING MOVED, ONE SENTENCE SAYS SO. That is not a row of "no
+ * change" rows by another name: it is a single line, and it is the most
+ * diagnostically valuable output this component has -- "the suggestions
+ * did not move any dimension of the score" is the finding that says
+ * tailoring, as currently prompted, does nothing the scorer can see.
+ * Silence here would be indistinguishable from a rendering bug.
+ *
+ * RENDERS NOTHING AT ALL WITH NO "BEFORE". A pair that has never been
+ * scored has no component breakdown to compare against, and the block
+ * above already says so in words ("no before-number to compare against").
+ * Showing the projected components alone would invite reading them as a
+ * change from zero.
+ */
+function MovedComponents({
+  before,
+  after,
+}: {
+  before: MatchScoreComponents | null;
+  after: MatchScoreComponents;
+}) {
+  if (before === null) return null;
+  const moved = changedMatchScoreComponents(before, after);
+  if (moved.length === 0) {
+    return (
+      <p className="mt-1 text-xs text-muted-foreground" data-testid="score-projection-no-movement">
+        None of the four things this score is made of changed -- these edits are rewording the same
+        claims.
+      </p>
+    );
+  }
+  return (
+    <ul className="mt-1 flex flex-col gap-0.5" data-testid="score-projection-components">
+      {moved.map((component) => (
+        <li
+          key={component.key}
+          data-testid="score-projection-component"
+          className="text-xs text-muted-foreground"
+        >
+          {component.label}{" "}
+          <span className="tabular-nums">
+            {component.before} to {component.after}
+          </span>
+        </li>
+      ))}
+    </ul>
   );
 }

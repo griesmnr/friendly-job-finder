@@ -447,7 +447,19 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
         applicationId: "app-1",
         resumeId: "resume-1",
         currentScore: 61,
+        currentComponents: {
+          skillsMatch: 60,
+          experienceDepth: 60,
+          domainFit: 60,
+          keywordCoverage: 65,
+        },
         projectedScore: 78,
+        projectedComponents: {
+          skillsMatch: 60,
+          experienceDepth: 60,
+          domainFit: 60,
+          keywordCoverage: 85,
+        },
         unavailableReason: null,
       },
     });
@@ -462,6 +474,15 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
     // exists if she accepts every card.
     expect(banner).toHaveTextContent("If you accept all changes");
     expect(screen.getByTestId("score-projection-numbers")).toHaveTextContent("61% to 78%");
+
+    // TICKET 5d0c45f, AND NICOLE'S HARD CONSTRAINT ON IT: only the
+    // dimensions that MOVED. The fixture moves keywordCoverage 65 -> 85
+    // and leaves the other three alone, so exactly ONE row renders -- "a
+    // table of eight rows where six read 'no change'" is the clutter she
+    // objected to, so three "no change" rows here would be the defect.
+    const movedRows = screen.getAllByTestId("score-projection-component");
+    expect(movedRows.map((row) => row.textContent)).toEqual(["Keyword coverage 65 to 85"]);
+    expect(screen.queryByTestId("score-projection-no-movement")).not.toBeInTheDocument();
 
     // EVERY suggestion is sent, not the approved subset: the number
     // answers "what would accepting all of this get me".
@@ -512,7 +533,14 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
         applicationId: "app-1",
         resumeId: "resume-1",
         currentScore: null,
+        currentComponents: null,
         projectedScore: 74,
+        projectedComponents: {
+          skillsMatch: 70,
+          experienceDepth: 75,
+          domainFit: 75,
+          keywordCoverage: 80,
+        },
         unavailableReason: null,
       },
     });
@@ -526,6 +554,108 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
     expect(screen.getByTestId("score-projection-no-before")).toHaveTextContent(
       "hasn't been scored against this job yet",
     );
+    // No "before" breakdown means no before/after to draw (ticket
+    // 5d0c45f). Showing the projected components alone would invite
+    // reading them as a change from zero, which is the fabricated-before
+    // this endpoint refuses to produce on the number as well.
+    expect(screen.queryByTestId("score-projection-components")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("score-projection-no-movement")).not.toBeInTheDocument();
+  });
+
+  /**
+   * THE MEASUREMENT THIS WHOLE TICKET IS AN INSTRUMENT FOR.
+   *
+   * Nicole got 80% -> 80% and 72% -> 72% out of tailoring on 2026-12-18.
+   * A flat total is ambiguous between "the suggestions changed nothing
+   * worth scoring" and "they worked and the headline is too blunt to
+   * show it", and every downstream decision depends on which. When no
+   * dimension moved, the dialog has to SAY so in a line -- silence there
+   * is indistinguishable from a rendering bug, and would leave the exact
+   * ambiguity the ticket exists to remove.
+   */
+  it("says plainly that nothing moved when the components are identical, rather than rendering an empty breakdown (ticket 5d0c45f)", async () => {
+    const flat = { skillsMatch: 72, experienceDepth: 72, domainFit: 72, keywordCoverage: 72 };
+    vi.mocked(requestTailoringSuggestions).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        status: "suggested",
+        skippedReason: null,
+        suggestions: [makeSuggestion()],
+        refusals: [],
+      },
+    });
+    vi.mocked(requestTailoredScoreProjection).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        currentScore: 72,
+        currentComponents: flat,
+        projectedScore: 72,
+        projectedComponents: flat,
+        unavailableReason: null,
+      },
+    });
+    render(<TailoredResumeDialog application={makeApplication()} onClose={() => {}} />);
+
+    await waitFor(() => expect(screen.getByTestId("pick-resume-button")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("pick-resume-button"));
+
+    const banner = await screen.findByTestId("score-projection");
+    expect(banner).toHaveTextContent("72% to 72%");
+    expect(screen.getByTestId("score-projection-no-movement")).toHaveTextContent(
+      "None of the four things this score is made of changed",
+    );
+    expect(screen.queryByTestId("score-projection-component")).not.toBeInTheDocument();
+  });
+
+  it("treats a projection with no component breakdown as no projection at all, rather than a ready state missing its components (ticket 5d0c45f)", async () => {
+    // The server sends the number and the breakdown as a pair, but this is
+    // a parsed network response: a "ready" state that promised components
+    // it did not have would be a crash in the before/after block instead of
+    // a missing caption.
+    vi.mocked(requestTailoringSuggestions).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        status: "suggested",
+        skippedReason: null,
+        suggestions: [makeSuggestion()],
+        refusals: [],
+      },
+    });
+    vi.mocked(requestTailoredScoreProjection).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        currentScore: 72,
+        currentComponents: {
+          skillsMatch: 72,
+          experienceDepth: 72,
+          domainFit: 72,
+          keywordCoverage: 72,
+        },
+        projectedScore: 80,
+        projectedComponents: null,
+        unavailableReason: null,
+      },
+    });
+    render(<TailoredResumeDialog application={makeApplication()} onClose={() => {}} />);
+
+    await waitFor(() => expect(screen.getByTestId("pick-resume-button")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("pick-resume-button"));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("score-projection-unavailable")).toBeInTheDocument(),
+    );
+    expect(screen.queryByTestId("score-projection")).not.toBeInTheDocument();
+    // The suggestions below are unaffected -- the whole point of the
+    // projection degrading rather than gating.
+    expect(screen.getAllByTestId("suggestion-card")).toHaveLength(1);
   });
 
   it("stays fully usable when the projection fails: the suggestions are still approvable", async () => {

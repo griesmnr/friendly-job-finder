@@ -2061,8 +2061,8 @@ describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
 
     await pool.query(
       `INSERT INTO application_resume_scores
-         (application_id, resume_id, match_score, rationale, level_fit, level_fit_note, strengths, gaps)
-       VALUES ($1, $2, 7, 'sentinel', 'well_matched', '', '["sentinel"]'::jsonb, '[]'::jsonb)`,
+         (application_id, resume_id, match_score, component_scores, rationale, level_fit, level_fit_note, strengths, gaps)
+       VALUES ($1, $2, 7, '{"skillsMatch":7,"experienceDepth":7,"domainFit":7,"keywordCoverage":7}'::jsonb, 'sentinel', 'well_matched', '', '["sentinel"]'::jsonb, '[]'::jsonb)`,
       [applicationId, resumeId],
     );
 
@@ -2137,6 +2137,12 @@ describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
 
     const scored: ScoredJobFields = {
       matchScore: 82,
+      components: {
+        skillsMatch: 82,
+        experienceDepth: 82,
+        domainFit: 82,
+        keywordCoverage: 82,
+      },
       rationale: "Strong backend overlap; leveling is a stretch.",
       levelFit: "underqualified",
       levelFitNote: "This posting is written for more years than the resume shows.",
@@ -2208,6 +2214,12 @@ describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
 
     const succeeded: ScoredJobFields = {
       matchScore: 91,
+      components: {
+        skillsMatch: 91,
+        experienceDepth: 91,
+        domainFit: 91,
+        keywordCoverage: 91,
+      },
       rationale: "Great overlap.",
       levelFit: "well_matched",
       levelFitNote: "",
@@ -2307,6 +2319,12 @@ describe("match-scoring trigger (ticket bde55f3, epic 9e55f38)", () => {
     let releaseScore: (() => void) | undefined;
     const scored: ScoredJobFields = {
       matchScore: 61,
+      components: {
+        skillsMatch: 61,
+        experienceDepth: 61,
+        domainFit: 61,
+        keywordCoverage: 61,
+      },
       rationale: "Reasonable overlap.",
       levelFit: "well_matched",
       levelFitNote: "",
@@ -2387,6 +2405,15 @@ async function scoreRowsByResumeFor(applicationId: string): Promise<Map<string, 
 function scoreWith(matchScore: number, rationale: string): ScoredJobFields {
   return {
     matchScore,
+    // Four equal components derive to exactly that component (the weights
+    // sum to 100), so a fixture built this way has a breakdown that agrees
+    // with the total it asserts -- see deriveMatchScore in packages/shared.
+    components: {
+      skillsMatch: matchScore,
+      experienceDepth: matchScore,
+      domainFit: matchScore,
+      keywordCoverage: matchScore,
+    },
     rationale,
     levelFit: "well_matched",
     levelFitNote: "",

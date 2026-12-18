@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
-import type {
-  ApplicationPreferences,
-  ApplicationStatus,
-  LevelFit,
-  VoluntaryDisclosures,
+import {
+  type ApplicationPreferences,
+  type ApplicationStatus,
+  type LevelFit,
+  type MatchScoreComponents,
+  type VoluntaryDisclosures,
+  isMatchScoreComponents,
 } from "@friendly-job-finder/shared";
 import { openSecret, sealSecret } from "../crypto/secrets.js";
 // Type-only, so this does NOT create a runtime import cycle with
@@ -115,6 +117,8 @@ interface ApplicationResumeScoreRow {
   application_id: string;
   resume_id: string;
   match_score: number;
+  /** The four sub-scores match_score was derived from (ticket 5d0c45f). */
+  component_scores: MatchScoreComponents;
   rationale: string;
   level_fit: string;
   level_fit_note: string;
@@ -146,6 +150,7 @@ const APPLICATION_RESUME_SCORE_COLUMNS = {
   application_id: "application_id",
   resume_id: "resume_id",
   match_score: "match_score",
+  component_scores: "component_scores",
   rationale: "rationale",
   level_fit: "level_fit",
   level_fit_note: "level_fit_note",
@@ -305,6 +310,16 @@ function mapJoinedScoreRow(row: JoinedScoreRow): ApplicationResumeScore {
     resumeId: row.resume_id,
     resumeName: row.resume_name,
     matchScore: row.match_score,
+    // component_scores is jsonb with NO CHECK constraint behind it (the
+    // integer match_score beside it has one; a jsonb column cannot
+    // practically have the equivalent) -- so unlike every other field
+    // here, this one is SHAPE-CHECKED ON READ rather than trusted. A row
+    // whose jsonb somehow is not four integers 0-100 reads as null, which
+    // every reader already handles as "no components to show", instead of
+    // reaching the UI as NaN or undefined inside a rendered number.
+    // `row.component_scores` is null (not merely malformed) for the
+    // ordinary unscored case -- the LEFT JOIN found no score row.
+    components: isMatchScoreComponents(row.component_scores) ? row.component_scores : null,
     rationale: row.rationale,
     // level_fit is a plain `text` CHECK-constrained to the frozen
     // LEVEL_FITS list (see the create-application-resume-scores
@@ -900,6 +915,7 @@ export async function createApplicationFromSearch(
 function isCompleteScore(score: ScoredJobFields): boolean {
   return (
     score.matchScore !== null &&
+    score.components !== null &&
     score.rationale !== null &&
     score.levelFit !== null &&
     score.levelFitNote !== null &&
@@ -911,6 +927,7 @@ function isCompleteScore(score: ScoredJobFields): boolean {
 function isEmptyScore(score: ScoredJobFields): boolean {
   return (
     score.matchScore === null &&
+    score.components === null &&
     score.rationale === null &&
     score.levelFit === null &&
     score.levelFitNote === null &&
@@ -987,10 +1004,11 @@ export async function saveJobScore(
   }
   await getPool().query(
     `INSERT INTO application_resume_scores
-       (application_id, resume_id, match_score, rationale, level_fit, level_fit_note, strengths, gaps)
-     VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb)
+       (application_id, resume_id, match_score, component_scores, rationale, level_fit, level_fit_note, strengths, gaps)
+     VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8::jsonb, $9::jsonb)
      ON CONFLICT (application_id, resume_id) DO UPDATE
        SET match_score = EXCLUDED.match_score,
+           component_scores = EXCLUDED.component_scores,
            rationale = EXCLUDED.rationale,
            level_fit = EXCLUDED.level_fit,
            level_fit_note = EXCLUDED.level_fit_note,
@@ -1001,6 +1019,10 @@ export async function saveJobScore(
       applicationId,
       resumeId,
       score.matchScore,
+      // Same JSON.stringify-and-cast treatment as strengths/gaps below,
+      // for the same reason: pg would send a plain JS object as a record
+      // literal, not as jsonb.
+      JSON.stringify(score.components),
       score.rationale,
       score.levelFit,
       score.levelFitNote,
@@ -3450,6 +3472,19 @@ export async function findScoreProjectionInputsForUser(
   posting: UnscoredScorePair["posting"] | null;
   /** The STORED score of the original resume, or null when never scored. */
   currentScore: number | null;
+  /**
+   * The STORED score's four components, or null when never scored (ticket
+   * 5d0c45f) -- the "before" half of the tailoring dialog's before/after.
+   * Read, never recomputed, for exactly the reason `currentScore` is: the
+   * app already paid for these numbers once.
+   *
+   * Null is also what a pre-5d0c45f row would read as, and such rows do
+   * not exist (that ticket's migration deleted every row rather than
+   * backfill a component breakdown that was never measured) -- but the
+   * shape check stands anyway, because a jsonb column has no CHECK behind
+   * it and this value is rendered as numbers.
+   */
+  currentComponents: MatchScoreComponents | null;
 } | null> {
   const result = await getPool().query<{
     application_id: string;
@@ -3461,6 +3496,7 @@ export async function findScoreProjectionInputsForUser(
     pay_type: string | null;
     commitment: string | null;
     match_score: number | null;
+    component_scores: MatchScoreComponents | null;
   }>(
     `SELECT a.id AS application_id,
             a.role AS title,
@@ -3470,7 +3506,8 @@ export async function findScoreProjectionInputsForUser(
             p.location_type AS location_type,
             p.pay_type AS pay_type,
             p.commitment AS commitment,
-            s.match_score AS match_score
+            s.match_score AS match_score,
+            s.component_scores AS component_scores
        FROM applications a
        LEFT JOIN application_postings p ON p.application_id = a.id
        LEFT JOIN resumes r ON r.id = $3 AND r.user_id = $1
@@ -3499,6 +3536,7 @@ export async function findScoreProjectionInputsForUser(
             ...(row.commitment === null ? {} : { commitment: row.commitment }),
           },
     currentScore: row.match_score,
+    currentComponents: isMatchScoreComponents(row.component_scores) ? row.component_scores : null,
   };
 }
 

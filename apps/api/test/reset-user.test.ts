@@ -284,6 +284,12 @@ async function seedUser(email: string, applicationCount: number): Promise<string
   ).rows) {
     await saveJobScore(application.id, seededResume.id, {
       matchScore: 55,
+      components: {
+        skillsMatch: 55,
+        experienceDepth: 55,
+        domainFit: 55,
+        keywordCoverage: 55,
+      },
       rationale: "Seeded score.",
       levelFit: "well_matched",
       levelFitNote: "",
