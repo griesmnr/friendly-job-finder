@@ -539,12 +539,12 @@ describe("a feature label that cannot be forgotten", () => {
     ).toEqual([]);
   });
 
-  it("only the three one-off spend scripts may record NOWHERE (noopUsageRecorder)", () => {
+  it("only the hand-run one-off spend scripts may record NOWHERE (noopUsageRecorder)", () => {
     // `recorder` being required forces a new call site to NAME a sink, but
     // `createAnthropicClientFromEnv({ recorder: noopUsageRecorder })`
-    // compiles -- and three shipped scripts model exactly that line, so an
+    // compiles -- and several shipped scripts model exactly that line, so an
     // ApplyBot worker copying verify-scoring.ts would spend real money and
-    // record nothing. This guard allowlists that NAME to the three scripts
+    // record nothing. This guard allowlists that NAME to the scripts
     // a human runs by hand (they print their own per-call numbers and must
     // not require a database).
     //
@@ -556,6 +556,10 @@ describe("a feature label that cannot be forgotten", () => {
       join("scripts", "verify-scoring.ts"),
       join("scripts", "measure-scoring-fanout.ts"),
       join("scripts", "eval-resume-titles.ts"),
+      // Same reason as the three above, added by ticket ee665fb: a
+      // hand-run live eval that prints its own per-call numbers and must
+      // not need a database. It is not a code path any request reaches.
+      join("scripts", "eval-tailoring-suggestions.ts"),
       // Defines it.
       join("src", "integrations", "anthropic", "usage.ts"),
     ];
@@ -568,7 +572,7 @@ describe("a feature label that cannot be forgotten", () => {
 
     expect(
       offenders,
-      "These files use noopUsageRecorder, which records NOTHING -- they would spend real money invisibly (ticket 838fca8). That sink is only for the three hand-run spend scripts. Pass createDbUsageRecorder({ log: ... }) instead, or add this file to the allowlist in this test with a reason.",
+      "These files use noopUsageRecorder, which records NOTHING -- they would spend real money invisibly (ticket 838fca8). That sink is only for the hand-run spend scripts listed above. Pass createDbUsageRecorder({ log: ... }) instead, or add this file to the allowlist in this test with a reason.",
     ).toEqual([]);
   });
 

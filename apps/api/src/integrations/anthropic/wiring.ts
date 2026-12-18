@@ -8,6 +8,11 @@ import {
   createClaudeResumeAnalyzer,
   disabledResumeAnalyzer,
 } from "../../resumes/analysis.js";
+import {
+  type TailoringSuggester,
+  createClaudeTailoringSuggester,
+  disabledTailoringSuggester,
+} from "../../resumes/tailoring.js";
 import type { AnthropicClientProvider, AnthropicMessagesClient } from "./client.js";
 
 /**
@@ -91,5 +96,42 @@ export function buildApplyBotAiDependencies(
   }
   return {
     fieldMapper: createClaudeFieldMapper(provider.forFeature("applybot_field_mapping")),
+  };
+}
+
+/**
+ * The same decision again, for the TAILORED-RESUME flow (ticket ee665fb,
+ * epic 491aaa0).
+ *
+ * Its own function rather than a field on AiDependencies above, and the
+ * reason is the same one that separates buildApplyBotAiDependencies:
+ * AiDependencies is exactly what src/server.ts hands to buildApp(), and
+ * buildApp has nothing to do with a tailoring suggester yet -- no route
+ * reads one (the endpoint and the review UI are sibling tickets). Adding
+ * a buildApp option nobody passes to a route would put a live, labelled,
+ * money-spending dependency into the API process's wiring with no caller,
+ * which is a larger claim than this ticket gets to make. The moment that
+ * route exists, moving this into AiDependencies is a two-line change.
+ *
+ * It lives here, now, because the label and its forFeature() call have to
+ * land in the same change -- see ./usage.ts's AI_FEATURES entry for
+ * `resume_tailoring`, and test/ai-usage.test.ts's "every label is actually
+ * wired to a call site" check, which fails on a label with no forFeature.
+ *
+ * `null` in means ANTHROPIC_API_KEY is unset: tailoring is off and
+ * suggest() reports `skipped: "disabled"` without a call.
+ */
+export interface TailoringAiDependencies {
+  tailoringSuggester: TailoringSuggester;
+}
+
+export function buildTailoringAiDependencies(
+  provider: AnthropicClientProvider | null,
+): TailoringAiDependencies {
+  if (provider === null) {
+    return { tailoringSuggester: disabledTailoringSuggester };
+  }
+  return {
+    tailoringSuggester: createClaudeTailoringSuggester(provider.forFeature("resume_tailoring")),
   };
 }

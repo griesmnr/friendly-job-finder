@@ -133,6 +133,23 @@ export const AI_FEATURES = [
    * together is what makes the gap one commit wide instead of permanent.
    */
   "applybot_field_mapping",
+  /**
+   * Tailored resumes: one call per "tailor my resume for this job"
+   * action, over the job description plus the user's resume paragraphs
+   * (src/resumes/tailoring.ts, ticket ee665fb, epic 491aaa0). The most
+   * expensive per-action call in the app -- Opus, effort "high", a whole
+   * resume and a whole posting in, which is why ticket ee665fb's scope
+   * names this label explicitly.
+   *
+   * Added WITH its call site, per this file's own rule:
+   * buildTailoringAiDependencies in ./wiring.ts names the label and builds
+   * the suggester. Same honest limit as `applybot_field_mapping` above:
+   * no ROUTE calls that function yet (the review UI and the endpoint are
+   * sibling tickets), so until one does, this label's rows are absent
+   * rather than zero -- the factory and the label landing together is
+   * what keeps that gap one commit wide instead of permanent.
+   */
+  "resume_tailoring",
 ] as const;
 
 export type AiFeature = (typeof AI_FEATURES)[number];
