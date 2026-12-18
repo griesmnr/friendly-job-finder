@@ -59,10 +59,13 @@ export const STATUS_COLOR_HEX: Record<ApplicationStatus, string> = {
 
 /**
  * Tailwind arbitrary-value class per status -- used for Badge's leading
- * dot (badge.tsx) and the dashboard's "funnel" square grid
- * (StatusSummary.tsx), both small solid-color decorative fills with no
- * text on top of them, so they can use STATUS_COLOR_HEX directly with no
- * contrast adjustment needed.
+ * dot (badge.tsx) and StatusFunnel's proportional bars, both small
+ * solid-color decorative fills with no text on top of them, so they can
+ * use STATUS_COLOR_HEX directly with no contrast adjustment needed.
+ *
+ * Also used by the now-deleted StatusSummary square grid (ticket a005e8a)
+ * until that component was removed -- this stayed, unlike that component,
+ * because it's still shared by the two consumers above.
  *
  * Written out as literal `bg-[#rrggbb]` strings, not derived from
  * STATUS_COLOR_HEX via template-string interpolation: Tailwind's JIT

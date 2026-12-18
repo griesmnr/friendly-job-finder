@@ -989,41 +989,6 @@ describe("DashboardPage", () => {
     });
   });
 
-  describe("status summary", () => {
-    it("reflects the real per-status counts of the loaded applications, not a static mock", async () => {
-      const body: ListApplicationsResponse = {
-        applications: [
-          makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "backlog" }),
-          makeApplication({ id: "2", company: "Globex", role: "PM", currentStatus: "backlog" }),
-          makeApplication({
-            id: "3",
-            company: "Initech",
-            role: "Designer",
-            currentStatus: "applied",
-          }),
-        ],
-        pagination: { limit: 20, offset: 0, total: 3 },
-      };
-      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
-
-      render(<DashboardPage />);
-
-      await waitFor(() => {
-        expect(screen.getByTestId("status-summary")).toBeInTheDocument();
-      });
-
-      expect(screen.getByTestId("status-summary-segment-backlog")).toHaveAttribute(
-        "data-count",
-        "2",
-      );
-      expect(screen.getByTestId("status-summary-segment-applied")).toHaveAttribute(
-        "data-count",
-        "1",
-      );
-      expect(screen.getByTestId("status-summary-segment-offer")).toHaveAttribute("data-count", "0");
-    });
-  });
-
   describe("status filter pills", () => {
     it("filters the visible list to one status when its pill is clicked, and the 'All' pill returns to the unfiltered list", async () => {
       const body: ListApplicationsResponse = {
@@ -1111,7 +1076,6 @@ describe("DashboardPage", () => {
         expect(screen.getByTestId("application-row")).toBeInTheDocument();
       });
       expect(screen.queryByTestId("status-funnel")).not.toBeInTheDocument();
-      expect(screen.getByTestId("status-summary-segment-backlog")).toBeInTheDocument();
       expect(screen.getByTestId("status-filter-backlog")).toBeInTheDocument();
     });
 
@@ -1294,8 +1258,8 @@ describe("DashboardPage", () => {
     });
   });
 
-  describe("summary and pill counts reflect the full dataset, not the current filter/search", () => {
-    it("keeps the summary bar's data-count and pill counts unchanged while a status filter and a search are both active", async () => {
+  describe("pill counts reflect the full dataset, not the current filter/search", () => {
+    it("keeps the pill counts unchanged while a status filter and a search are both active", async () => {
       const body: ListApplicationsResponse = {
         applications: [
           makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "backlog" }),
@@ -1324,15 +1288,9 @@ describe("DashboardPage", () => {
       });
 
       // Baseline counts before touching the filter/search.
-      expect(screen.getByTestId("status-summary-segment-backlog")).toHaveAttribute(
-        "data-count",
-        "2",
-      );
-      expect(screen.getByTestId("status-summary-segment-applied")).toHaveAttribute(
-        "data-count",
-        "1",
-      );
-      expect(screen.getByTestId("status-summary-segment-offer")).toHaveAttribute("data-count", "1");
+      expect(screen.getByTestId("status-filter-backlog").textContent).toMatch(/\(2\)/);
+      expect(screen.getByTestId("status-filter-applied").textContent).toMatch(/\(1\)/);
+      expect(screen.getByTestId("status-filter-offer").textContent).toMatch(/\(1\)/);
 
       // Narrow the visible list down to a single row via both a status
       // filter and a search term.
@@ -1343,17 +1301,8 @@ describe("DashboardPage", () => {
         expect(screen.getAllByTestId("application-row")).toHaveLength(1);
       });
 
-      // The summary bar and pill labels must still report the FULL
-      // dataset's counts -- unaffected by the now-narrowed visible list.
-      expect(screen.getByTestId("status-summary-segment-backlog")).toHaveAttribute(
-        "data-count",
-        "2",
-      );
-      expect(screen.getByTestId("status-summary-segment-applied")).toHaveAttribute(
-        "data-count",
-        "1",
-      );
-      expect(screen.getByTestId("status-summary-segment-offer")).toHaveAttribute("data-count", "1");
+      // The pill labels must still report the FULL dataset's counts --
+      // unaffected by the now-narrowed visible list.
       expect(screen.getByTestId("status-filter-backlog").textContent).toMatch(/\(2\)/);
       expect(screen.getByTestId("status-filter-applied").textContent).toMatch(/\(1\)/);
       expect(screen.getByTestId("status-filter-offer").textContent).toMatch(/\(1\)/);
@@ -3992,13 +3941,9 @@ describe("DashboardPage", () => {
       });
       expect(screen.getByText("Backlog")).toBeInTheDocument();
 
-      // Before the dismiss: summary/pills reflect one backlog application
-      // The funnel does not render with 1 visible status (ticket 20ba4c5).
+      // Before the dismiss: pills reflect one backlog application. The
+      // funnel does not render with 1 visible status (ticket 20ba4c5).
       expect(screen.queryByTestId("status-funnel")).not.toBeInTheDocument();
-      expect(screen.getByTestId("status-summary-segment-backlog")).toHaveAttribute(
-        "data-count",
-        "1",
-      );
       expect(screen.getByTestId("status-filter-backlog")).toHaveTextContent("Backlog (1)");
       expect(screen.getByTestId("status-filter-not_interested")).toHaveTextContent(
         "Not interested (0)",
@@ -4014,17 +3959,13 @@ describe("DashboardPage", () => {
       expect(screen.queryByText("Backlog")).not.toBeInTheDocument();
       expect(screen.queryByTestId("not-interested-button")).not.toBeInTheDocument();
 
-      // After the dismiss: the funnel/summary/pill counts actually moved,
-      // not just the row's own badge. StatusFunnel excludes not_interested
+      // After the dismiss: the funnel/pill counts actually moved, not
+      // just the row's own badge. StatusFunnel excludes not_interested
       // entirely (same as "closed"), and with the one application now
       // not_interested every funnel-eligible status is back to 0, so the
       // whole funnel renders nothing (it returns null once every status it
       // covers is at 0) -- not merely an empty backlog bar.
       expect(screen.queryByTestId("status-funnel")).not.toBeInTheDocument();
-      expect(screen.getByTestId("status-summary-segment-backlog")).toHaveAttribute(
-        "data-count",
-        "0",
-      );
       expect(screen.getByTestId("status-filter-backlog")).toHaveTextContent("Backlog (0)");
       expect(screen.getByTestId("status-filter-not_interested")).toHaveTextContent(
         "Not interested (1)",
@@ -5279,7 +5220,7 @@ describe("DashboardPage", () => {
     });
   });
 
-  describe("not_interested exclusion from the funnel and summary grid (ticket f1c6cc0)", () => {
+  describe("not_interested exclusion from the funnel (ticket f1c6cc0)", () => {
     it("excludes not_interested from StatusFunnel even with a nonzero count", async () => {
       const body: ListApplicationsResponse = {
         applications: [
@@ -5302,34 +5243,6 @@ describe("DashboardPage", () => {
       expect(screen.getByTestId("status-funnel-bar-applied")).toBeInTheDocument();
       expect(screen.getByTestId("status-funnel-bar-interviewing")).toBeInTheDocument();
       expect(screen.queryByTestId("status-funnel-bar-not_interested")).not.toBeInTheDocument();
-    });
-
-    it("excludes not_interested from StatusSummary's grid even with a nonzero count, same as 'closed'", async () => {
-      const body: ListApplicationsResponse = {
-        applications: [
-          makeApplication({ id: "1", company: "A", role: "x", currentStatus: "not_interested" }),
-          makeApplication({ id: "2", company: "B", role: "y", currentStatus: "closed" }),
-          makeApplication({ id: "3", company: "C", role: "z", currentStatus: "applied" }),
-        ],
-        pagination: { limit: 20, offset: 0, total: 3 },
-      };
-      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
-
-      render(<DashboardPage />);
-
-      await waitFor(() => {
-        expect(screen.getByTestId("status-summary")).toBeInTheDocument();
-      });
-      expect(screen.queryByTestId("status-summary-segment-not_interested")).not.toBeInTheDocument();
-      expect(screen.queryByTestId("status-summary-segment-closed")).not.toBeInTheDocument();
-      expect(screen.getByTestId("status-summary-segment-applied")).toHaveAttribute(
-        "data-count",
-        "1",
-      );
-
-      // Its real count isn't hidden everywhere -- same posture as "closed"
-      // -- the per-status filter pill still reports it.
-      expect(screen.getByTestId("status-filter-not_interested").textContent).toMatch(/\(1\)/);
     });
   });
 

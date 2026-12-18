@@ -17,7 +17,6 @@ import {
   type StatusFilterValue,
 } from "@/components/dashboard/StatusFilterPills";
 import { StatusFunnel } from "@/components/dashboard/StatusFunnel";
-import { StatusSummary } from "@/components/dashboard/StatusSummary";
 import { TailoredResumeDialog } from "@/components/dashboard/TailoredResumeDialog";
 import { STATUS_ROW_ACCENT_CLASS } from "@/components/dashboard/statusVisuals";
 import { Badge, type BadgeProps } from "@/components/ui/badge";
@@ -2362,8 +2361,6 @@ export default function DashboardPage() {
           <EmptyState searchPreferencesConfigured={searchPreferencesConfigured} />
         ) : (
           <>
-            <StatusSummary counts={counts} meta={STATUS_META} />
-
             {/*
               No Card wrapper here (there briefly was one, to fix the
               pastel-badge-on-wrong-background bug -- see git history on
