@@ -3421,6 +3421,91 @@ describe("DashboardPage", () => {
       expect(screen.queryByTestId("run-search-now-button")).not.toBeInTheDocument();
       expect(screen.queryByTestId("no-score-no-sweep")).not.toBeInTheDocument();
     });
+
+    /**
+     * Advances fake timers in chunks, each flushed through its own
+     * `act()` -- same reason the 8535a56/aea524a describe blocks each
+     * define their own copy of this (see either one's own comment): a
+     * single multi-hundred-thousand-ms jump lets React's own
+     * effect-flush scheduling fall arbitrarily far behind the fake
+     * clock. This test crosses SCORE_REFETCH_TIMEOUT_MS (600,000ms), so
+     * it needs the same precaution.
+     */
+    async function advanceInChunks(totalMs: number, chunkMs: number) {
+      let advanced = 0;
+      while (advanced < totalMs) {
+        const step = Math.min(chunkMs, totalMs - advanced);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(step);
+        });
+        advanced += step;
+      }
+    }
+
+    it("still shows the generic scoreRefetchStalled message for a PARTIAL dashboard whose straggler never resolves -- this ticket's wholesale-only gate must not swallow that existing guard (review finding, ticket aea524a)", async () => {
+      // This is the one case `noScoreAndNoSweep` is deliberately gated
+      // OUT of (hasAnyRealScore is true here), so the pre-existing
+      // aea524a message -- the one that exists so a genuinely wedged
+      // score refetch doesn't go silent -- has to be the thing that
+      // still renders once this straggler's own episode gives up.
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const scored = makeApplication({
+          id: "1",
+          company: "Scored Co",
+          role: "A",
+          matchScore: 90,
+        });
+        const stragglerDead = makeApplication({
+          id: "2",
+          company: "Straggler Co",
+          role: "B",
+          matchScore: null,
+        });
+        const body: ListApplicationsResponse = {
+          applications: [scored, stragglerDead],
+          pagination: { limit: 20, offset: 0, total: 2 },
+        };
+        const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+            return Promise.resolve(preferencesResponse());
+          }
+          if (url.includes("/search/status")) {
+            return Promise.resolve(jsonResponse(statusResponse()));
+          }
+          return Promise.resolve(jsonResponse(body));
+        });
+        vi.stubGlobal("fetch", fetchMock);
+
+        render(<DashboardPage />);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("resume-score-bar-pending")).toBeInTheDocument();
+        });
+        // Confirmed NOT the wholesale case from the very start, same as
+        // the "stays silent for a PARTIAL pending pair" test above.
+        expect(screen.queryByTestId("no-score-no-sweep")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("score-refetch-stalled")).not.toBeInTheDocument();
+
+        // Let the straggler's episode run its full ten-minute course and
+        // expire -- same proof shape as the 8535a56/aea524a describe
+        // blocks' own "dead pair" tests.
+        await advanceInChunks(
+          SCORE_REFETCH_TIMEOUT_MS + 5 * SCORE_REFETCH_INTERVAL_MS,
+          SCORE_REFETCH_INTERVAL_MS,
+        );
+
+        // THE GUARD THIS TEST EXISTS TO PROTECT: with a real score
+        // already on the page, `hasAnyRealScore` is true, so
+        // `no-score-no-sweep` correctly stays silent -- and the generic
+        // message takes over, exactly as it did before this ticket.
+        expect(screen.getByTestId("score-refetch-stalled")).toBeInTheDocument();
+        expect(screen.queryByTestId("no-score-no-sweep")).not.toBeInTheDocument();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   describe("mobile header wrapping (tickets d2449cf, 43d44d0)", () => {

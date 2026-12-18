@@ -8,9 +8,10 @@ interface StatusFunnelProps {
 }
 
 /**
- * The actual "funnel" Nicole meant (distinct from StatusSummary's square
- * grid, which she also asked for separately and liked, but which isn't
- * this): one horizontal bar per in-progress status, stacked vertically,
+ * The actual "funnel" Nicole meant (distinct from the StatusSummary
+ * square grid she also asked for separately and liked -- deleted, ticket
+ * a005e8a -- which wasn't this): one horizontal bar per in-progress
+ * status, stacked vertically,
  * each bar's width proportional to its count relative to the LARGEST
  * count among them -- not to the total -- so the biggest bar always
  * fills the full available width and every other bar's size directly
@@ -31,19 +32,31 @@ interface StatusFunnelProps {
  * With exactly one visible status, that status IS the largest, so its bar
  * always fills the entire width regardless of the number behind it. One
  * application or forty, the graphic is identical and carries zero
- * information -- it also isn't a funnel, just a filled rectangle. The
- * sibling StatusSummary square grid still renders at one status because it
- * shows the actual number rather than a proportion, which is useful for a
- * new user.
+ * information -- it also isn't a funnel, just a filled rectangle.
+ *
+ * THE JUSTIFICATION FOR THAT GAP IS NOW GONE, FLAGGED HERE RATHER THAN
+ * SILENTLY FIXED (ticket a005e8a's own review, 2026-12-18): this used to
+ * read "the sibling StatusSummary square grid still renders at one
+ * status, which is useful for a new user" -- i.e. the one-status case
+ * was covered elsewhere, so returning null here cost nothing. That
+ * sibling is deleted. A user with exactly one funnel-eligible status
+ * (the common case for a brand-new account: one backlog application)
+ * now sees NO status graphic anywhere on the dashboard -- StatusFunnel
+ * null, nothing filling the gap. Whether that's still the right call is
+ * Nicole's, not this diff's: left as-is, not changed, because this
+ * ticket's instruction was explicitly "StatusFunnel STAYS... ask before
+ * touching it" for behavior, which a one-status threshold change would
+ * be. This comment is the asking.
  *
  * FUNNEL_STATUSES excludes rejected/closed on purpose: per Nicole, "the
  * funnel is meant to show activity", and those two are dead ends, not
  * activity. offer stays in, even though Claude Duet's own funnel has no
  * equivalent category for it -- an offer in hand is very much still
  * activity, arguably the funnel's own end goal, so it's included rather
- * than following Claude Duet's exact category list. StatusFilterPills and
- * the funnel's sibling square grid already show every status's real
- * count elsewhere on this page, rejected/closed included.
+ * than following Claude Duet's exact category list. StatusFilterPills
+ * already shows every status's real count elsewhere on this page,
+ * rejected/closed included (the StatusSummary square grid used to as
+ * well, until it was deleted -- ticket a005e8a).
  *
  * "not_interested" (ticket f1c6cc0) is excluded the same way, for the same
  * reason -- it's deliberately NOT added to this list below. Since this is
