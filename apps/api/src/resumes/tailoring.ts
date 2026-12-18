@@ -62,6 +62,40 @@ import type { AnthropicMessagesClient } from "../integrations/anthropic/client.j
  *    of the two the user is looking at, so a later ticket can render the
  *    difference without re-deriving it by comparing objects.
  *
+ * 4b. THE SET CARRIES ONE POSITIONING, AND IT IS A LABEL, NOT A PLAN
+ *    (Nicole's decisions 8 and 9 on ticket ccec216, ticket 7bc03a9). The
+ *    same true facts can brand someone several ways -- "backend
+ *    specialist" and "full-stack generalist" are both honest readings of
+ *    one resume -- and effective tailoring picks one and makes the
+ *    document tell it. Optimising each paragraph independently against the
+ *    posting is the mediocre default, which is what the prompt did before.
+ *
+ *    `positioning` is returned so the UI can show the STRATEGY above the
+ *    cards: if the model reads a posting as backend and the user knows it
+ *    is full-stack, she learns that in one second instead of twelve cards
+ *    later. It is reviewable, like every individual change is.
+ *
+ *    WHAT IT IS NOT, and this distinction is the whole design: it is NOT a
+ *    bundle, a plan, or a reason several changes belong together. Point 2
+ *    above still holds exactly as written -- every suggestion stands
+ *    alone, the user approves any subset, and nothing may depend on
+ *    anything else being approved. Changes that merely POINT THE SAME WAY
+ *    are a different thing from changes that only work together: approving
+ *    a subset of the first kind yields a resume that leans that way LESS,
+ *    which is weaker, not incoherent. The preamble says both halves of
+ *    that in as many words, and the second half is not negotiable.
+ *
+ *    KNOWN AND NOT SOLVED HERE: the paragraph a positioning decision most
+ *    wants to rewrite is the summary line at the top, and that is also the
+ *    most heavily formatted one. Ticket 97f8a46 measured that a whole-
+ *    paragraph rewrite loses intra-span formatting far more often than a
+ *    narrow edit, and that the replacement inherits the FIRST run's
+ *    formatting -- so rewriting a line that begins bold makes the whole
+ *    line bold. Repositioning will hit that case hardest, on the single
+ *    most valuable paragraph. `DocxEditApplication.formattingLostInsideSpan`
+ *    already reports it per change; narrowing the edit is a separate
+ *    ticket, deliberately not attempted here.
+ *
  * 5. CHARACTER OFFSETS AND LINE NUMBERS ARE ABSENT ON PURPOSE (spike 1).
  *    Word splits one visible sentence across arbitrary runs -- 32% of
  *    genuine-Word paragraphs in the spike's census, 14% across runs with
@@ -249,6 +283,23 @@ export interface TailoringSuggestionSet {
 export type TailoringOutcome =
   | (TailoringSuggestionSet & {
       status: "suggested";
+      /**
+       * The story the model chose to tell with this set, as a label for the
+       * user to read above the cards (header point 4b). NOT a plan, and not
+       * a reason any two suggestions belong together.
+       *
+       * NULL IS NOT AN ERROR. The schema requires the field, but a reply
+       * that omits it still carries a perfectly good, individually
+       * approvable suggestion set, and throwing that away -- after the most
+       * expensive call in the app -- to protect a caption would be the wrong
+       * trade. Same posture as `reason` falling back to "". A client shows
+       * nothing when it is null.
+       *
+       * NOT LENGTH-CAPPED in code, deliberately: a silently truncated label
+       * is worse than a long one (it would read as the model's own words),
+       * and the schema asks for one line.
+       */
+      positioning: string | null;
       /** The reply's own usage, for callers that want to log it too. */
       usage?: Anthropic.Beta.Messages.BetaUsage;
     })
@@ -315,6 +366,18 @@ export const MAX_JOB_DESCRIPTION_CHARS = 20_000;
 export const TAILORING_SCHEMA = {
   type: "object",
   properties: {
+    // DELIBERATELY THE FIRST PROPERTY. A JSON reply is written in the
+    // schema's property order, so the model commits to the positioning
+    // before it writes a single change -- which is the instruction's whole
+    // mechanism (header point 4b). Moving it below `changes` would leave it
+    // a summary written to fit twelve independent decisions already made.
+    positioning: {
+      type: "string",
+      description:
+        "The one story these changes tell, as a short label the user will read -- " +
+        'e.g. "Backend specialist with deep payments ownership". Decided BEFORE any ' +
+        "change is written, and every change written to serve it. One line.",
+    },
     changes: {
       type: "array",
       description:
@@ -356,7 +419,7 @@ export const TAILORING_SCHEMA = {
       },
     },
   },
-  required: ["changes"],
+  required: ["positioning", "changes"],
   additionalProperties: false,
 } as const;
 
@@ -402,6 +465,29 @@ export const TAILORING_PREAMBLE = [
   "WHAT NOT TO TOUCH",
   "Never rewrite a paragraph that is a section heading, a job title, an employer name, a",
   "date or date range, or contact details. Change prose and bullet text only.",
+  "",
+  "DECIDE THE POSITIONING FIRST, THEN WRITE EVERY CHANGE TO SERVE IT",
+  "Before you write a single change, decide what this posting wants this person to be: a",
+  "backend specialist rather than a full-stack generalist, a hands-on operator rather than a",
+  "people manager, a payments domain expert rather than a general platform engineer. The same",
+  "true facts support several of these readings, and choosing one is the most consequential",
+  "decision you make here. Read the posting's title, the responsibilities it lists first and",
+  "the vocabulary it repeats; what the resume actually evidences decides which readings are",
+  "available at all. Write that choice into `positioning` as a short label the user will read.",
+  "Then write each change as the version of its paragraph that this position would want: lead",
+  "with the facts this position makes relevant, name the same work in this position's",
+  "vocabulary, and let what it makes secondary recede. Do not pick a different emphasis for",
+  "each paragraph -- that is the mediocre default, and it is what this instruction replaces.",
+  "",
+  "AND EVERY CHANGE STILL STANDS COMPLETELY ALONE",
+  "The positioning is a DIRECTION each change points in, never a plan the changes carry out",
+  "between them. Re-read the rule above: the user approves each change on its own and may",
+  "approve any subset, including exactly one. Each change must therefore read correctly in the",
+  "resume exactly as it is today, with none of the others applied -- so it may not refer to",
+  "another change, set one up, depend on one, or repeat a word only because another paragraph",
+  "will stop using it. If a change only reads well once another is approved, it is the wrong",
+  "change: rewrite it to stand by itself or leave that paragraph alone. Approving half of them",
+  "must give a resume that leans this way less, never one that contradicts itself.",
   "",
   "CHOOSING CHANGES",
   "Prefer a few high-impact changes to many cosmetic ones. A paragraph that is already a",
@@ -551,7 +637,23 @@ export interface RawTailoringChange {
 }
 
 /**
- * Turns the API reply into raw changes, or throws. Mirrors
+ * One reply exactly as the model stated it: the positioning it chose and
+ * the changes it wrote to serve it, before any anchoring.
+ *
+ * The two travel together rather than being parsed twice because they come
+ * out of ONE reply body -- a second pass would have to repeat the refusal /
+ * max_tokens / fallback-block / JSON.parse steps below, and a divergence
+ * between the two passes would be invisible.
+ */
+export interface RawTailoringReply {
+  /** Null when the reply omitted it or sent something unusable -- see TailoringOutcome. */
+  positioning: string | null;
+  changes: RawTailoringChange[];
+}
+
+/**
+ * Turns the API reply into its positioning and its raw changes, or throws.
+ * Mirrors
  * parseFieldMappingResponse step for step (refusal / max_tokens, skip past
  * any `fallback` block, JSON.parse, shape validation); see that function
  * for why each step exists.
@@ -562,7 +664,7 @@ export interface RawTailoringChange {
  */
 export function parseTailoringResponse(
   response: Anthropic.Beta.Messages.BetaMessage,
-): RawTailoringChange[] {
+): RawTailoringReply {
   if (response.stop_reason === "refusal") {
     throw new TailoringError("refusal", response.stop_details?.category ?? undefined);
   }
@@ -589,12 +691,17 @@ export function parseTailoringResponse(
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     throw new TailoringError("invalid_shape", "reply is not an object");
   }
-  const { changes } = parsed as Record<string, unknown>;
+  const { positioning, changes } = parsed as Record<string, unknown>;
   if (!Array.isArray(changes)) {
     throw new TailoringError("invalid_shape", "changes is not an array");
   }
+  // NOT a shape error. The schema requires it, but see TailoringOutcome:
+  // losing a paid, usable suggestion set over a missing caption is a worse
+  // outcome than rendering no caption.
+  const story =
+    typeof positioning === "string" && positioning.trim() !== "" ? positioning.trim() : null;
 
-  return changes.map((entry) => {
+  const rawChanges = changes.map((entry) => {
     if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
       throw new TailoringError("invalid_shape", "change is not an object");
     }
@@ -622,6 +729,8 @@ export function parseTailoringResponse(
       reason: typeof reason === "string" ? reason : "",
     };
   });
+
+  return { positioning: story, changes: rawChanges };
 }
 
 /** `part#paragraphIndex`. See TailoringSuggestion.suggestionId. */
@@ -815,9 +924,14 @@ export function createClaudeTailoringSuggester(
         ],
       });
 
+      const reply = parseTailoringResponse(response);
       return {
         status: "suggested",
-        ...resolveTailoringSuggestions(parseTailoringResponse(response), input),
+        // Anchoring is unchanged by the positioning: it resolves each
+        // change against the paragraphs we sent, one at a time, exactly as
+        // before. The label rides alongside and influences nothing here.
+        ...resolveTailoringSuggestions(reply.changes, input),
+        positioning: reply.positioning,
         usage: response.usage,
       };
     },

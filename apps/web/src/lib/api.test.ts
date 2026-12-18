@@ -849,6 +849,9 @@ describe("requestTailoringSuggestions", () => {
       resumeId: "resume-1",
       status: "suggested",
       skippedReason: null,
+      // The story the set tells (ticket 7bc03a9) survives the parse like
+      // every other field -- this client reshapes nothing.
+      positioning: "Backend specialist with payments ownership",
       suggestions: [],
       refusals: [],
     };

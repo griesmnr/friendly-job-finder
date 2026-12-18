@@ -45,6 +45,13 @@ type Phase =
   | {
       kind: "reviewing";
       resumeId: string;
+      /**
+       * The story this set tells (ticket 7bc03a9), shown above the cards so
+       * the STRATEGY is reviewable in one second rather than inferred from
+       * twelve suggestions. Null means show nothing: it is a caption, never
+       * a gate, and it changes nothing about approving or generating.
+       */
+      positioning: string | null;
       suggestions: TailoringSuggestionDto[];
       refusals: TailoringRefusalDto[];
       skipped: { reason: "disabled" | "empty_resume" | "empty_job_description" } | null;
@@ -362,6 +369,7 @@ export function TailoredResumeDialog({
       setPhase({
         kind: "reviewing",
         resumeId,
+        positioning: null,
         suggestions: [],
         refusals: [],
         skipped: { reason: result.data.skippedReason ?? "disabled" },
@@ -372,6 +380,14 @@ export function TailoredResumeDialog({
     setPhase({
       kind: "reviewing",
       resumeId,
+      // Type-checked rather than trusted, same posture as
+      // `projectedComponents` below: this is a parsed network response, and
+      // a non-string here would throw inside the render rather than show a
+      // missing caption.
+      positioning:
+        typeof result.data.positioning === "string" && result.data.positioning.trim() !== ""
+          ? result.data.positioning.trim()
+          : null,
       suggestions: result.data.suggestions,
       refusals: result.data.refusals,
       skipped: null,
@@ -646,6 +662,48 @@ export function TailoredResumeDialog({
           */}
           {activeReviewPhase && phase.kind !== "done" ? (
             <div data-testid="suggestions-review">
+              {/*
+                THE POSITIONING (ticket 7bc03a9, Nicole's decision 9): the
+                story this set is telling, ABOVE everything else in the
+                review, because that is the point of showing it -- if the
+                model read this posting as backend and she knows it is
+                full-stack, she learns that here in one second instead of
+                on card nine.
+
+                THE COPY IS A LABEL, NOT A PROMISE. Nicole's own draft was
+                "brand you as the perfect backend developer"; "perfect"
+                promises an outcome this feature cannot guarantee, and it
+                grates hardest on the run where the suggestions are modest.
+                So the enthusiasm is aimed at the STRATEGY ("the angle") and
+                the sentence underneath says what is actually true: these
+                changes lean one way, and each one is still hers to take or
+                leave individually.
+
+                IT GATES NOTHING. No positioning means no block -- Approve,
+                Reject and Generate are untouched either way.
+              */}
+              {activeReviewPhase.positioning !== null ? (
+                <div
+                  className="mb-4 rounded-md border bg-muted/40 p-3"
+                  data-testid="positioning-summary"
+                >
+                  <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                    The angle for this job
+                  </p>
+                  <p className="mt-0.5 text-sm font-medium" data-testid="positioning-label">
+                    {activeReviewPhase.positioning}
+                  </p>
+                  {activeReviewPhase.suggestions.length > 0 ? (
+                    <p
+                      className="mt-1 text-xs text-muted-foreground"
+                      data-testid="positioning-caption"
+                    >
+                      Every change below leans this way. Each one still stands on its own, so
+                      approve whichever mix you want.
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
               {/*
                 THE PROJECTED SCORE (ticket 218d9d9): "is this worth my
                 time", answered before she works through twelve cards.
