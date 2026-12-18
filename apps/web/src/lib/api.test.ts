@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  type ApprovedChangeDto,
   deleteVoluntaryDisclosures,
   disconnectGmail,
   dismissApplicationPreferencesNudge,
@@ -12,8 +13,11 @@ import {
   getVoluntaryDisclosures,
   googleSignInUrl,
   listApplications,
+  requestTailoringSuggestions,
   savePreferences,
   saveVoluntaryDisclosures,
+  submitTailoredResume,
+  tailoredResumeFileUrl,
   updateOnboardingResumeName,
   uploadResume,
 } from "./api.ts";
@@ -785,5 +789,339 @@ describe("application preferences nudge dismissal calls (ticket df4a5db)", () =>
 
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
     expect(await getApplicationPreferencesNudgeDismissed()).toEqual({ ok: false, status: 0 });
+  });
+});
+
+/**
+ * requestTailoringSuggestions / submitTailoredResume / tailoredResumeFileUrl
+ * (ticket da7ec2e) -- the client for apps/api/src/resumes/tailored-routes.ts.
+ * The route itself is already reviewed and merged; these pin only this
+ * module's own boundary (request shape, and each discriminated result the
+ * dialog branches on), same posture as every other fetch wrapper above.
+ */
+describe("requestTailoringSuggestions", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function json(body: unknown, status = 200): Response {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  }
+
+  // Pins the 409 pass-through. The suggestions route's two most likely
+  // refusals are BOTH 409 -- no_posting and resume_unreadable -- and both
+  // carry a message that tells the user what to do about it. The 400-only
+  // helper dropped them, so the dialog showed a generic "try again?" next
+  // to a Try again button that re-POSTed and failed identically forever.
+  // Found by the adversarial review of da7ec2e as a first-run defect:
+  // "Tailor resume" renders on every row, and an application with no
+  // stored posting never gets one.
+  it.each([
+    ["no_posting", 409],
+    ["resume_unreadable", 409],
+    ["application_not_found", 404],
+  ])(
+    "carries the server's explanation for %s (%i) instead of dropping it",
+    async (error, status) => {
+      const message = `explanation for ${error}`;
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json({ error, message }, status)));
+
+      const result = await requestTailoringSuggestions("app-1", "resume-1");
+
+      expect(result).toEqual({ ok: false, status, message });
+    },
+  );
+
+  it("still returns no message for a status that carries nothing useful", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json({ message: "boom" }, 500)));
+
+    const result = await requestTailoringSuggestions("app-1", "resume-1");
+
+    expect(result).toEqual({ ok: false, status: 500, message: undefined });
+  });
+
+  it("POSTs resumeId to the suggestions route and returns the parsed body on 200", async () => {
+    const suggestionsBody = {
+      applicationId: "app-1",
+      resumeId: "resume-1",
+      status: "suggested",
+      skippedReason: null,
+      suggestions: [],
+      refusals: [],
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json(suggestionsBody)));
+
+    const result = await requestTailoringSuggestions("app-1", "resume-1");
+
+    expect(result).toEqual({ ok: true, data: suggestionsBody });
+    const [url, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/applications/app-1/tailored-resume/suggestions");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body as string)).toEqual({ resumeId: "resume-1" });
+  });
+
+  it("URL-encodes the application id in the path", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        json({
+          applicationId: "a/b",
+          resumeId: "r1",
+          status: "skipped",
+          skippedReason: "disabled",
+          suggestions: [],
+          refusals: [],
+        }),
+      ),
+    );
+
+    await requestTailoringSuggestions("a/b", "r1");
+
+    const [url] = vi.mocked(fetch).mock.calls[0] as [string];
+    expect(url).toBe("/api/applications/a%2Fb/tailored-resume/suggestions");
+  });
+
+  it("surfaces a 400's message rather than discarding it", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(json({ error: "invalid_resume_id", message: "nope" }, 400)),
+    );
+
+    await expect(requestTailoringSuggestions("app-1", "bad-id")).resolves.toEqual({
+      ok: false,
+      status: 400,
+      message: "nope",
+    });
+  });
+
+  it("returns a failure result instead of throwing when fetch itself rejects", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+
+    await expect(requestTailoringSuggestions("app-1", "resume-1")).resolves.toEqual({
+      ok: false,
+      status: 0,
+    });
+  });
+
+  /**
+   * Without a timeout, this call has NO bound at all -- a hung response
+   * would leave the dialog's "Tailoring..." state with no way out, the
+   * exact frozen-gate failure ticket 4c74773 named as the house rule. Same
+   * two-test pattern as listApplications's own `timeoutMs` describe above:
+   * omitting it changes nothing; passing it reaches `fetch` as a real,
+   * abortable signal that actually fires.
+   */
+  describe("timeoutMs", () => {
+    it("passes no signal at all when timeoutMs is omitted", async () => {
+      const fetchMock = vi.fn().mockResolvedValue(
+        json({
+          applicationId: "app-1",
+          resumeId: "resume-1",
+          status: "skipped",
+          skippedReason: "disabled",
+          suggestions: [],
+          refusals: [],
+        }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+
+      await requestTailoringSuggestions("app-1", "resume-1");
+
+      const [, init] = fetchMock.mock.calls[0] as [string, RequestInit | undefined];
+      expect(init?.signal).toBeUndefined();
+    });
+
+    it("aborts once timeoutMs elapses, surfacing the same failure result as any other network error", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const fetchMock = vi
+          .fn()
+          .mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+            return new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener("abort", () => {
+                reject(init.signal?.reason ?? new DOMException("aborted", "AbortError"));
+              });
+            });
+          });
+        vi.stubGlobal("fetch", fetchMock);
+
+        const resultPromise = requestTailoringSuggestions("app-1", "resume-1", {
+          timeoutMs: 90_000,
+        });
+        await vi.advanceTimersByTimeAsync(90_500);
+        const result = await resultPromise;
+
+        expect(result).toEqual({ ok: false, status: 0 });
+        const [, init] = fetchMock.mock.calls[0] as [string, RequestInit | undefined];
+        expect(init?.signal).toBeInstanceOf(AbortSignal);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+});
+
+describe("submitTailoredResume", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function json(body: unknown, status = 200): Response {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  }
+
+  const anchor = { part: "word/document.xml", paragraphIndex: 3, expectedText: "Built things." };
+  const approved: ApprovedChangeDto[] = [
+    {
+      suggestionId: "word/document.xml#3",
+      requestedAnchor: anchor,
+      actualAnchor: anchor,
+      placement: "as_requested",
+      replacementText: "Built things, measurably.",
+      reason: "Quantifies impact.",
+    },
+  ];
+
+  it("POSTs resumeId and approved together, and returns the stored record on 200", async () => {
+    const stored = {
+      id: "tr-1",
+      applicationId: "app-1",
+      resumeId: "resume-1",
+      fileName: "resume-tailored.docx",
+      contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      fileSize: 1234,
+      createdAt: "2026-12-17T00:00:00.000Z",
+      matchScore: null,
+      approvedChanges: approved,
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json(stored)));
+
+    const result = await submitTailoredResume("app-1", "resume-1", approved);
+
+    expect(result).toEqual({ ok: true, data: stored });
+    const [url, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/applications/app-1/tailored-resume");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body as string)).toEqual({ resumeId: "resume-1", approved });
+  });
+
+  it("reports a 400 no_changes_approved with its own kind and message, rather than a generic failure", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        json(
+          {
+            error: "no_changes_approved",
+            message: "Approve at least one change to generate a tailored resume.",
+          },
+          400,
+        ),
+      ),
+    );
+
+    await expect(submitTailoredResume("app-1", "resume-1", [])).resolves.toEqual({
+      ok: false,
+      kind: "no_changes_approved",
+      message: "Approve at least one change to generate a tailored resume.",
+    });
+  });
+
+  it("falls back to 'other' for a 400 that isn't no_changes_approved", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(json({ error: "invalid_approved", message: "bad shape" }, 400)),
+    );
+
+    await expect(submitTailoredResume("app-1", "resume-1", approved)).resolves.toEqual({
+      ok: false,
+      kind: "other",
+      status: 400,
+      message: "bad shape",
+    });
+  });
+
+  /**
+   * The recovery-path behaviour this ticket exists to build: a 409 names
+   * every refused suggestionId, and this function must hand that list back
+   * verbatim (as `refused`, under its own `kind`) rather than collapsing it
+   * into a generic failure -- the caller cannot build the "drop these and
+   * resubmit" retry without exactly this list.
+   */
+  it("reports a 409 changes_refused with the full refused list under its own kind", async () => {
+    const refused = [
+      {
+        suggestionId: "word/document.xml#3",
+        reason: "text_mismatch",
+        part: "word/document.xml",
+        paragraphIndex: 3,
+      },
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        json(
+          {
+            error: "changes_refused",
+            message: "Some approved changes no longer match this resume.",
+            refused,
+          },
+          409,
+        ),
+      ),
+    );
+
+    await expect(submitTailoredResume("app-1", "resume-1", approved)).resolves.toEqual({
+      ok: false,
+      kind: "changes_refused",
+      refused,
+      message: "Some approved changes no longer match this resume.",
+    });
+  });
+
+  it("falls back to 'other' for a 409 that isn't changes_refused (e.g. resume_unreadable)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(json({ error: "resume_unreadable", message: "not a .docx" }, 409)),
+    );
+
+    await expect(submitTailoredResume("app-1", "resume-1", approved)).resolves.toEqual({
+      ok: false,
+      kind: "other",
+      status: 409,
+      message: "not a .docx",
+    });
+  });
+
+  it("returns a failure result instead of throwing when fetch itself rejects", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+
+    await expect(submitTailoredResume("app-1", "resume-1", approved)).resolves.toEqual({
+      ok: false,
+      kind: "other",
+      status: 0,
+    });
+  });
+
+  it("reports a 404/500/etc as 'other' with the real status", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 500 })));
+
+    await expect(submitTailoredResume("app-1", "resume-1", approved)).resolves.toEqual({
+      ok: false,
+      kind: "other",
+      status: 500,
+    });
+  });
+});
+
+describe("tailoredResumeFileUrl", () => {
+  it("builds the same-origin /api download URL, with the application id encoded", () => {
+    expect(tailoredResumeFileUrl("app-1")).toBe("/api/applications/app-1/tailored-resume/file");
+    expect(tailoredResumeFileUrl("a/b")).toBe("/api/applications/a%2Fb/tailored-resume/file");
   });
 });

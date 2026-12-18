@@ -3413,6 +3413,10 @@ describe("DashboardPage", () => {
         "apply-manually-button",
         "apply-for-me-button",
         "not-interested-button",
+        // Ticket da7ec2e added a fourth button (tailor-resume-button) to
+        // this same cluster -- included here so this guard covers it too,
+        // not just the three buttons that predate it.
+        "tailor-resume-button",
         "status-badge",
       ]) {
         expect(screen.getByTestId(testId).parentElement).toBe(actionsDiv);
@@ -3420,7 +3424,9 @@ describe("DashboardPage", () => {
       // Belt-and-suspenders against a variant that nests through MULTIPLE
       // nested wrapper divs rather than just one: no element strictly
       // between an action element and the actions cluster div.
-      expect(actionsDiv.children.length).toBe(4);
+      // 5, not 4: ticket da7ec2e's tailor-resume-button joined the three
+      // original buttons and the badge in this same cluster.
+      expect(actionsDiv.children.length).toBe(5);
     });
 
     it("gives every action button a 44px-tall touch target below the `sm` breakpoint, reverting to the original 36px (`h-9`) height at `sm` and up -- 1280px must render exactly as it did before this ticket", () => {
@@ -7669,6 +7675,56 @@ describe("DashboardPage", () => {
       rerender(<ApplicationRow {...props} />);
       expect(screen.queryByTestId("apply-for-me-toast")).not.toBeInTheDocument();
       expect(screen.queryByTestId("apply-for-me-button")).not.toBeInTheDocument();
+    });
+  });
+
+  /**
+   * Ticket da7ec2e: only the WIRING between a row's button and the dialog
+   * (one dialog instance, owned by DashboardPage, opened/closed by state) --
+   * the dialog's own behaviour (resume pick, suggestions, approve/reject,
+   * the 409 recovery path) is covered directly in
+   * TailoredResumeDialog.test.tsx, not duplicated here.
+   */
+  describe("tailored-resume entry point (ticket da7ec2e)", () => {
+    function mockFetchWithOneApplicationAndNoResumes() {
+      const body = {
+        applications: [makeApplication({ id: "1", company: "Acme Co", currentStatus: "backlog" })],
+        pagination: { total: 1, limit: 1000, offset: 0 },
+      };
+      return vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/resumes") && !url.includes("selected-for-scoring")) {
+          return Promise.resolve(jsonResponse({ resumes: [] }));
+        }
+        if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+          return Promise.resolve(
+            jsonResponse({
+              configured: true,
+              titleInclude: [],
+              nearLocations: [],
+              remoteOk: false,
+              dataSources: [],
+            }),
+          );
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+    }
+
+    it("opens the dialog for the clicked row's own application, and closes it", async () => {
+      vi.stubGlobal("fetch", mockFetchWithOneApplicationAndNoResumes());
+
+      render(<DashboardPage />);
+      await waitFor(() => expect(screen.getByTestId("tailor-resume-button")).toBeInTheDocument());
+
+      expect(screen.queryByTestId("tailored-resume-dialog")).not.toBeInTheDocument();
+      fireEvent.click(screen.getByTestId("tailor-resume-button"));
+
+      expect(screen.getByTestId("tailored-resume-dialog")).toBeInTheDocument();
+      expect(screen.getByText("Tailor resume for Acme Co")).toBeInTheDocument();
+
+      fireEvent.click(screen.getByTestId("close-tailored-resume-dialog"));
+      expect(screen.queryByTestId("tailored-resume-dialog")).not.toBeInTheDocument();
     });
   });
 });
