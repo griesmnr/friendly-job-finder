@@ -18,6 +18,7 @@ import {
 } from "@/components/dashboard/StatusFilterPills";
 import { StatusFunnel } from "@/components/dashboard/StatusFunnel";
 import { StatusSummary } from "@/components/dashboard/StatusSummary";
+import { TailoredResumeDialog } from "@/components/dashboard/TailoredResumeDialog";
 import { STATUS_ROW_ACCENT_CLASS } from "@/components/dashboard/statusVisuals";
 import { Badge, type BadgeProps } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -530,6 +531,14 @@ export default function DashboardPage() {
   // status pill is active, this sort order applies to whatever rows pass
   // the filter, same as it would with no filter active at all.
   const [sortOrder, setSortOrder] = useState<SortOrder>("score");
+
+  // Ticket da7ec2e: which application (if any) the tailored-resume review
+  // dialog is open for. One dialog for the whole page, not one per row --
+  // null means closed. Holding the application object (not just its id)
+  // means the dialog never needs this page to look the row back up.
+  const [tailoringApplication, setTailoringApplication] = useState<ApplicationResponse | null>(
+    null,
+  );
 
   // Dashboard nudge signal (ticket 476f4a3, epic c02e645's fourth child):
   // whether the signed-in user has EVER saved application preferences, per
@@ -2400,6 +2409,7 @@ export default function DashboardPage() {
                       applicationPreferencesConfigured={applicationPreferencesConfigured === true}
                       onMarkedNotInterested={handleMarkedNotInterested}
                       onStatusConflict={refetchApplications}
+                      onTailorResume={setTailoringApplication}
                     />
                   </ErrorBoundary>
                 ))}
@@ -2408,6 +2418,22 @@ export default function DashboardPage() {
           </>
         )}
       </div>
+      {/*
+        Ticket da7ec2e: rendered as a sibling of the page's own content div,
+        not nested inside either `motion.div` above -- both of those animate
+        `transform` (the header's `y`, the list's stagger), and a `fixed`
+        descendant of a transformed ancestor is positioned relative to THAT
+        ancestor instead of the viewport. Sitting here means the dialog's
+        own `fixed inset-0` always covers the real viewport, regardless of
+        where either animation is mid-flight.
+      */}
+      {tailoringApplication ? (
+        <TailoredResumeDialog
+          key={tailoringApplication.id}
+          application={tailoringApplication}
+          onClose={() => setTailoringApplication(null)}
+        />
+      ) : null}
     </main>
   );
 }
@@ -2444,6 +2470,7 @@ export function ApplicationRow({
   isApplyBotBusy = false,
   onMarkedNotInterested,
   onStatusConflict,
+  onTailorResume = () => {},
 }: {
   application: ApplicationResponse;
   /**
@@ -2467,6 +2494,18 @@ export function ApplicationRow({
   onMarkedNotInterested: (applicationId: string, event: ApplicationStatusEventResponse) => void;
   /** Called on a 409 (ineligible_status) response -- see its definition in DashboardPage for why. */
   onStatusConflict: () => Promise<void>;
+  /**
+   * Ticket da7ec2e: opens TailoredResumeDialog for THIS application. Owned
+   * by DashboardPage (one dialog instance for the whole page, not one per
+   * row) so only one can ever be open at a time -- see that component's own
+   * doc comment for why the suggestion round trip has to live for the
+   * dialog's lifetime rather than this row's. Defaults to a no-op, same
+   * "optional, with a harmless default" pattern as `isApplyBotBusy` above,
+   * so the many existing tests that mount this row directly (rather than
+   * through DashboardPage, which always passes a real handler) don't all
+   * need updating for a button they aren't exercising.
+   */
+  onTailorResume?: (application: ApplicationResponse) => void;
 }) {
   const [isSubmitting, setIsSubmitting] = useState(false);
   // Shown inline rather than silently retried or swallowed -- a failed
@@ -2825,6 +2864,26 @@ export function ApplicationRow({
               {isSubmitting ? "Updating..." : "Not interested"}
             </Button>
           ) : null}
+          {/*
+            Ticket da7ec2e: the entry point into the tailored-resume review
+            flow. Shown on every row -- unlike "Apply for me"/"Apply
+            manually" this isn't gated on application status or a stored
+            jobUrl, because the one real precondition (a saved job
+            description to tailor towards) isn't a field this row has; a
+            missing one surfaces as the dialog's own 409 "no_posting"
+            error on the resume-pick step instead of a hidden/disabled
+            button here.
+          */}
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-11 sm:h-9"
+            data-testid="tailor-resume-button"
+            onClick={() => onTailorResume(application)}
+          >
+            Tailor resume
+          </Button>
           <Badge
             variant={meta?.variant ?? "default"}
             data-testid="status-badge"

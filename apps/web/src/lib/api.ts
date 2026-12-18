@@ -1069,3 +1069,265 @@ export async function addResume(file: File, name: string): Promise<AddResumeResu
     return { ok: false, status: 0 };
   }
 }
+
+// --------------------------------------------------------------------------
+// Tailored resumes (ticket da7ec2e, epic 491aaa0) -- the client for the
+// four routes in apps/api/src/resumes/tailored-routes.ts. That module is
+// the source of truth for these shapes; the types below are a deliberate
+// DUPLICATE of its exported interfaces rather than an import, because
+// apps/web cannot depend on apps/api's package. Field names and literal
+// unions are kept byte-for-byte identical on purpose so a value read from
+// one of these calls can be sent straight back into submitTailoredResume
+// without any reshaping.
+//
+// The round trip is STATELESS (see that file's module comment): nothing
+// persists the suggestion set between the two POSTs, so this module's
+// callers (TailoredResumeDialog) must hold the full suggestion list
+// themselves for the life of the dialog -- that is what makes the 409
+// recovery path (submitTailoredResume's `changes_refused` branch) buildable
+// with no second paid model call.
+// --------------------------------------------------------------------------
+
+/** Mirrors apps/api's ParagraphAnchor. */
+export interface ParagraphAnchorDto {
+  part: string;
+  paragraphIndex: number;
+  expectedText: string;
+}
+
+/** Mirrors apps/api's TailoringPlacement. `relocated` must be shown, never silently dropped (Nicole, 2026-12-17). */
+export type TailoringPlacementDto = "as_requested" | "relocated";
+
+/** Mirrors apps/api's TailoringSuggestion -- one approvable change. */
+export interface TailoringSuggestionDto {
+  suggestionId: string;
+  operation: "replace";
+  requestedAnchor: ParagraphAnchorDto;
+  actualAnchor: ParagraphAnchorDto;
+  placement: TailoringPlacementDto;
+  replacementText: string;
+  reason: string;
+}
+
+/** Mirrors apps/api's TailoringRefusalReason. */
+export type TailoringRefusalReasonDto =
+  | "unknown_part"
+  | "unresolvable_anchor"
+  | "ambiguous_anchor"
+  | "duplicate_anchor"
+  | "empty_replacement"
+  | "no_change"
+  | "too_long"
+  | "over_limit";
+
+/**
+ * Mirrors apps/api's TailoringRefusal -- a change the model proposed that
+ * could not be offered for approval at all. NEVER the same thing as a
+ * `relocated` suggestion (which IS offered, just flagged): this array is
+ * what tells a caller "the model suggested six things we couldn't anchor"
+ * apart from "the model suggested nothing" -- see
+ * TailoringSuggestionsResponseDto.refusals below.
+ */
+export interface TailoringRefusalDto {
+  reason: TailoringRefusalReasonDto;
+  requestedAnchor: ParagraphAnchorDto;
+}
+
+/** Mirrors apps/api's TailoringSuggestionsResponse. */
+export interface TailoringSuggestionsResponseDto {
+  applicationId: string;
+  resumeId: string;
+  status: "suggested" | "skipped";
+  skippedReason: "disabled" | "empty_resume" | "empty_job_description" | null;
+  suggestions: TailoringSuggestionDto[];
+  refusals: TailoringRefusalDto[];
+}
+
+/** One change as the client sends it back for approval -- mirrors apps/api's ApprovedSuggestionInput. */
+export interface ApprovedChangeDto {
+  suggestionId: string;
+  requestedAnchor: ParagraphAnchorDto;
+  actualAnchor: ParagraphAnchorDto;
+  placement: TailoringPlacementDto;
+  replacementText: string;
+  reason: string;
+}
+
+/** Mirrors apps/api's TailoredResumeResponse. */
+export interface TailoredResumeResponseDto {
+  id: string;
+  applicationId: string;
+  resumeId: string;
+  fileName: string;
+  contentType: string;
+  fileSize: number;
+  createdAt: string;
+  matchScore: number | null;
+  approvedChanges: ApprovedChangeDto[];
+}
+
+/** One refused change from a 409 `changes_refused` response. */
+export interface RefusedChangeDto {
+  suggestionId: string;
+  reason: string;
+  part: string;
+  paragraphIndex: number;
+}
+
+export type RequestTailoringSuggestionsResult =
+  | { ok: true; data: TailoringSuggestionsResponseDto }
+  | { ok: false; status: number; message?: string };
+
+/**
+ * Asks for suggestions via POST /applications/:id/tailored-resume/suggestions.
+ * Spends real money server-side (one Opus call), so this is only ever called
+ * once per dialog open, on the user's explicit "Tailor this resume" click --
+ * never polled, never retried automatically.
+ *
+ * `options.timeoutMs` is passed through to `fetch`'s own AbortSignal
+ * (ticket aea524a's `timeoutSignal`, same mechanism as listApplications):
+ * without it this call has NO timeout at all, and a hung response would
+ * leave the dialog's "Tailoring..." loading state with no way out -- exactly
+ * the frozen-gate failure mode ticket 4c74773 named as the house rule. The
+ * caller passes a generous bound (the dialog uses 90s, matched to the
+ * engine's own "effort high" Opus call) so a real failure surfaces as an
+ * error state with a retry, not an infinite spinner.
+ */
+export async function requestTailoringSuggestions(
+  applicationId: string,
+  resumeId: string,
+  options?: { timeoutMs?: number },
+): Promise<RequestTailoringSuggestionsResult> {
+  let response: Response;
+  try {
+    response = await fetch(
+      `${API_BASE_URL}/applications/${encodeURIComponent(applicationId)}/tailored-resume/suggestions`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ resumeId }),
+        signal: timeoutSignal(options?.timeoutMs),
+      },
+    );
+  } catch {
+    return { ok: false, status: 0 };
+  }
+
+  if (!response.ok) {
+    return { ok: false, status: response.status, message: await readBadRequestMessage(response) };
+  }
+
+  try {
+    const data = (await response.json()) as TailoringSuggestionsResponseDto;
+    return { ok: true, data };
+  } catch {
+    return { ok: false, status: 0 };
+  }
+}
+
+export type SubmitTailoredResumeResult =
+  | { ok: true; data: TailoredResumeResponseDto }
+  /**
+   * The 409 `changes_refused` case (decision 2 in tailored-routes.ts's
+   * header): nothing was stored, and every refused suggestionId comes back
+   * so the caller can drop exactly those and resubmit the rest -- the
+   * recovery path this ticket exists to build, with no second paid call.
+   */
+  | { ok: false; kind: "changes_refused"; refused: RefusedChangeDto[]; message: string }
+  /**
+   * The 400 `no_changes_approved` case. TailoredResumeDialog is expected to
+   * never actually trigger this -- it disables Generate at zero approvals
+   * client-side -- so this branch is defense-in-depth, not the expected
+   * path. Still typed explicitly so a caller can show the server's own
+   * reason rather than a generic failure if it's ever reached anyway.
+   */
+  | { ok: false; kind: "no_changes_approved"; message: string }
+  | { ok: false; kind: "other"; status: number; message?: string };
+
+/**
+ * Approves a subset and generates the file via POST
+ * /applications/:id/tailored-resume. One gate, no second whole-file
+ * confirmation (Nicole, 2026-12-17) -- this is also the call
+ * TailoredResumeDialog re-sends, with `approved` narrowed, when a prior
+ * attempt came back `changes_refused`.
+ */
+export async function submitTailoredResume(
+  applicationId: string,
+  resumeId: string,
+  approved: ApprovedChangeDto[],
+): Promise<SubmitTailoredResumeResult> {
+  let response: Response;
+  try {
+    response = await fetch(
+      `${API_BASE_URL}/applications/${encodeURIComponent(applicationId)}/tailored-resume`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ resumeId, approved }),
+      },
+    );
+  } catch {
+    return { ok: false, kind: "other", status: 0 };
+  }
+
+  if (response.ok) {
+    try {
+      const data = (await response.json()) as TailoredResumeResponseDto;
+      return { ok: true, data };
+    } catch {
+      return { ok: false, kind: "other", status: 0 };
+    }
+  }
+
+  if (response.status === 400) {
+    try {
+      const body = (await response.json()) as { error?: string; message?: string } | null;
+      if (body?.error === "no_changes_approved") {
+        return {
+          ok: false,
+          kind: "no_changes_approved",
+          message: body?.message ?? "Approve at least one change to generate a tailored resume.",
+        };
+      }
+      return { ok: false, kind: "other", status: 400, message: body?.message };
+    } catch {
+      return { ok: false, kind: "other", status: 400 };
+    }
+  }
+
+  if (response.status === 409) {
+    try {
+      const body = (await response.json()) as {
+        error?: string;
+        message?: string;
+        refused?: RefusedChangeDto[];
+      } | null;
+      if (body?.error === "changes_refused" && Array.isArray(body.refused)) {
+        return {
+          ok: false,
+          kind: "changes_refused",
+          refused: body.refused,
+          message:
+            body?.message ??
+            "Some approved changes no longer match this resume, so no file was generated.",
+        };
+      }
+      return { ok: false, kind: "other", status: 409, message: body?.message };
+    } catch {
+      return { ok: false, kind: "other", status: 409 };
+    }
+  }
+
+  return { ok: false, kind: "other", status: response.status };
+}
+
+/**
+ * The URL to download the generated .docx from GET
+ * /applications/:id/tailored-resume/file. A plain href, not a fetch()
+ * helper -- same reasoning as googleSignInUrl above: this is a same-origin
+ * GET that the browser should handle as a normal download (cookies ride
+ * along for free), not a response this module needs to parse as JSON.
+ */
+export function tailoredResumeFileUrl(applicationId: string): string {
+  return `${API_BASE_URL}/applications/${encodeURIComponent(applicationId)}/tailored-resume/file`;
+}
