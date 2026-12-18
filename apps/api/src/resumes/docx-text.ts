@@ -1,4 +1,5 @@
 import { strFromU8, unzipSync } from "fflate";
+import type { ResumeParagraph } from "./tailoring.js";
 
 /**
  * Read-only .docx -> plain text extraction (ticket b16765a).
@@ -97,7 +98,13 @@ import { strFromU8, unzipSync } from "fflate";
 export const DOCX_CONTENT_TYPE =
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 
-const DOCUMENT_XML_PART = "word/document.xml";
+/**
+ * The one part this module reads and the one part src/resumes/docx-edit.ts
+ * writes. Exported for the writer, which must cover exactly the same ground
+ * the reader numbers -- see the paragraph-counting convention below,
+ * point (e).
+ */
+export const DOCUMENT_XML_PART = "word/document.xml";
 
 /**
  * Upper bound on word/document.xml's INFLATED (uncompressed) size, checked
@@ -237,7 +244,27 @@ export interface DocxExtractionResult {
  * below rather than trusted to naturally throw.
  */
 export function extractDocxTextWithReason(bytes: Buffer): DocxExtractionResult {
-  if (!looksLikeDocxZip(bytes)) return { text: null, failure: "not_a_docx" };
+  const part = readDocumentXml(bytes);
+  if (part.xml === null) return { text: null, failure: part.failure };
+
+  const text = extractBodyText(part.xml).trim();
+  if (text === "") return { text: null, failure: "not_a_docx" };
+  if (text.length > MAX_EXTRACTED_TEXT_CHARS) return { text: null, failure: "docx_too_large" };
+  return { text, failure: null };
+}
+
+/**
+ * Pulls `word/document.xml` out of a .docx as a string, or reports why it
+ * could not -- the unzip-and-decode half of extraction, factored out
+ * (ticket 97f8a46) so the paragraph-handle reader below applies EXACTLY the
+ * same size caps, the same missing-part guard and the same failure codes.
+ * A second copy of this would be a second place for those caps to drift.
+ */
+function readDocumentXml(bytes: Buffer): {
+  xml: string | null;
+  failure: DocxExtractionFailure | null;
+} {
+  if (!looksLikeDocxZip(bytes)) return { xml: null, failure: "not_a_docx" };
 
   // Set by the filter callback below when word/document.xml exists but
   // its DECLARED (pre-inflation) size already exceeds the cap -- the
@@ -248,7 +275,7 @@ export function extractDocxTextWithReason(bytes: Buffer): DocxExtractionResult {
 
   let files: Record<string, Uint8Array>;
   try {
-    // Review fix 1: filter BEFORE inflating, not after. Only
+    // Review fix 1 (b16765a): filter BEFORE inflating, not after. Only
     // word/document.xml is ever decompressed -- every other entry (media,
     // fonts, embedded objects, the ~99% of a real .docx this module never
     // reads) is skipped by fflate without being touched, and even
@@ -267,25 +294,19 @@ export function extractDocxTextWithReason(bytes: Buffer): DocxExtractionResult {
       },
     });
   } catch {
-    return { text: null, failure: "not_a_docx" };
+    return { xml: null, failure: "not_a_docx" };
   }
 
   const documentXmlBytes = files[DOCUMENT_XML_PART];
   if (documentXmlBytes === undefined) {
-    return { text: null, failure: oversizedDocumentXml ? "docx_too_large" : "not_a_docx" };
+    return { xml: null, failure: oversizedDocumentXml ? "docx_too_large" : "not_a_docx" };
   }
 
-  let xml: string;
   try {
-    xml = strFromU8(documentXmlBytes);
+    return { xml: strFromU8(documentXmlBytes), failure: null };
   } catch {
-    return { text: null, failure: "not_a_docx" };
+    return { xml: null, failure: "not_a_docx" };
   }
-
-  const text = extractBodyText(xml).trim();
-  if (text === "") return { text: null, failure: "not_a_docx" };
-  if (text.length > MAX_EXTRACTED_TEXT_CHARS) return { text: null, failure: "docx_too_large" };
-  return { text, failure: null };
 }
 
 /**
@@ -300,271 +321,370 @@ export function extractDocxText(bytes: Buffer): string | null {
 }
 
 /**
- * Walks word/document.xml's paragraphs in document order and concatenates
- * each one's visible text. Deliberately NOT an XML parser (same reasoning
- * as the sibling edit-engine spike's docx-io.mjs: reserializing OOXML is
- * itself a formatting risk) -- here that reasoning degrades to "unnecessary
- * complexity", since nothing is written back, but the pattern-matching
- * approach is kept for consistency and because it is genuinely simpler
- * than standing up a DOM for a read-only walk of one part.
+ * ==========================================================================
+ * THE SHARED PARAGRAPH-COUNTING CONVENTION (ticket 97f8a46)
+ * ==========================================================================
  *
- * DEPTH-AWARE, not a flat split (review fix 3, 2026-12-15 -- blocking).
- * The previous implementation split the whole XML on every `<w:p...>` it
- * saw and truncated each resulting chunk at its FIRST `</w:p>`. That's
- * wrong whenever a `<w:p>` is NESTED inside another one -- which happens
- * for every inline text box: its content lives in its own paragraph(s)
- * inside a `<w:txbxContent>` that sits INSIDE the enclosing paragraph's
- * own `<w:p>...</w:p>` span. A flat split can't tell the inner
- * paragraph's close tag from the outer one's, so it truncates the OUTER
- * paragraph's raw XML at the inner paragraph's close -- silently
- * dropping any outer text that came after the text box in the same
- * paragraph (e.g. "BEFORE <text box> AFTER" loses " AFTER" entirely).
+ * Everything below this point is ONE walk of one OOXML part, and it is the
+ * only place in the app that decides what counts as a paragraph or what
+ * number it gets. Three things read it:
  *
- * The walk below tracks paragraph nesting with an explicit stack: each
- * `<w:p>` is pushed into the output as soon as it's SEEN OPENING (so
- * output order follows where each paragraph starts, not which one
- * happens to close first), and its raw XML is accumulated from
- * possibly-discontiguous slices as the walk passes over it -- the
- * enclosing paragraph's capture simply PAUSES while a nested one is open
- * and RESUMES right after it closes, which is exactly the text the old
- * code lost.
+ *   1. extractBodyText (this file) -- the joined text analysis and scoring
+ *      have always used.
+ *   2. extractDocxParagraphs (this file) -- the `{part, paragraphIndex,
+ *      text}` handles src/resumes/tailoring.ts consumes.
+ *   3. src/resumes/docx-edit.ts -- the writer that splices an approved
+ *      replacement back into the user's own file.
+ *
+ * THEY SHARE IT ON PURPOSE, and the purpose is the whole point of this
+ * ticket. The tailoring engine anchors every change to
+ * `{part, paragraphIndex, expectedText}` and REFUSES when the index and the
+ * text disagree. If the producer of a handle counted paragraphs even
+ * slightly differently from the consumer -- a text-box paragraph included
+ * or skipped, an mc:Fallback duplicate counted once or twice, an empty
+ * paragraph numbered or not -- then every anchor refuses, the feature
+ * produces nothing, and NO ERROR POINTS AT THE CAUSE. Two walks that agree
+ * by convention are two walks that can drift; one walk cannot.
+ *
+ * THE CONVENTION, stated so a test can pin it (test/docx-round-trip.test.ts
+ * does, and fails if either side's counting changes):
+ *
+ *   a. A paragraph is a `<w:p>` element, counted WHERE IT OPENS. Nesting is
+ *      real -- a text box's paragraphs live inside the enclosing
+ *      paragraph's own `<w:p>...</w:p>` span -- so "where it opens" and
+ *      "where it closes" give different orders, and this is the opening
+ *      one (the spike's "ordered by start position").
+ *   b. Indices are 0-based and CONSECUTIVE over every counted paragraph in
+ *      the part, blank ones included. A blank paragraph is a real `<w:p>`
+ *      in the file and occupies its number; tailoring.ts's
+ *      selectTailoringParagraphs drops blanks from what the model SEES
+ *      while keeping every surviving paragraph's own index, which only
+ *      works if the numbering here is absolute rather than
+ *      blank-compacted.
+ *   c. `<w:p/>` -- the self-closing empty paragraph Word really writes,
+ *      attributes and all -- is counted, and does NOT become the enclosing
+ *      paragraph for anything that follows it.
+ *   d. mc:Fallback paragraphs are NOT counted and NOT numbered. Word writes
+ *      a text box twice, verbatim: once under mc:Choice (DrawingML, what
+ *      modern Word renders) and once under mc:Fallback (VML, for older
+ *      readers). Counting both would show the model every text box twice
+ *      and let a reviewer approve the same sentence twice (spike 7506927
+ *      finding 4(a): a naive walk saw 18 paragraphs where the document has
+ *      12). They are still COLLECTED, in `fallbackParagraphs`, because the
+ *      writer has to update the twin of any paragraph it edits or the
+ *      document ends up disagreeing with itself.
+ *   e. Only `word/document.xml` is walked. Headers, footers and footnotes
+ *      are out of scope for the reader (see this module's header comment),
+ *      so they are out of scope for the writer too -- a handle for any
+ *      other part is refused rather than edited, which keeps the two halves
+ *      covering exactly the same ground.
+ *
+ * WHY A TAG SCANNER AND NOT AN XML LIBRARY. Unchanged from spike 7506927:
+ * parsing document.xml into a DOM and reserializing it is itself a
+ * formatting risk, because namespace prefixes, attribute order,
+ * self-closing style and whitespace are all things Word wrote on purpose.
+ * The writer splices bytes into the original string, which is why only one
+ * part of the package changes. The reader needs no such precision, but it
+ * must agree with the writer about what a paragraph is, so it uses the
+ * same walk rather than a simpler one of its own.
  */
-function extractBodyText(xml: string): string {
-  const withoutFallback = stripMcFallback(xml);
 
-  // Matches `<w:p>`, `<w:p w:rsidR="...">`, `</w:p>` and the self-closing
-  // `<w:p/>`/`<w:p w:rsidR="..."/>`, but never `<w:pPr>` (paragraph
-  // PROPERTIES) or similar: after the literal "w:p", the next character
-  // must be whitespace, "/" or ">" for any of these alternatives to
-  // match, and "P" (as in "pPr") is none of those, so the attempt fails
-  // at that position and the regex simply doesn't match there.
-  //
-  // The attribute group is NON-GREEDY -- `(?:\s[^>]*?)?`, not
-  // `(?:\s[^>]*)?` (review fix N1, 2026-12-15 -- required, not
-  // deferrable). A GREEDY attribute group swallows the tag's own trailing
-  // "/" into the attributes, leaving group 2 (the void marker) unmatched
-  // -- so `<w:p w:rsidR="1"/>`, which is exactly the form real Word
-  // writes for an empty paragraph (`<w:p w14:paraId="..."
-  // w:rsidR="..."/>`), was misclassified as an OPEN tag instead of void.
-  // That pushed a stack frame that was never popped by its own tag (there
-  // is no separate close for a self-closing element), leaving it to be
-  // popped by the NEXT enclosing `</w:p>` instead -- desynchronising the
-  // stack without losing any text (the previous comment here claimed
-  // this form already matched as void; it did not). Non-greedy stops at
-  // the FIRST position where `(\/)?>` can match, which -- since a
-  // well-formed attribute value never contains a literal unescaped ">" --
-  // is always the tag's true end, so the void slash right before it is
-  // found correctly regardless of what the attributes contain.
-  const tagPattern = /<(\/)?w:p(?:\s[^>]*?)?(\/)?>/g;
-
-  interface ParagraphFrame {
-    raw: string[];
-  }
-  const paragraphs: ParagraphFrame[] = [];
-  const stack: ParagraphFrame[] = [];
-  let cursor = 0;
-  let match: RegExpExecArray | null;
-
-  // biome-ignore lint/suspicious/noAssignInExpressions: standard matchAll-free regex walk, needed to track open/close pairs with a stack (matchAll can't express that).
-  while ((match = tagPattern.exec(withoutFallback)) !== null) {
-    const isClose = match[1] === "/";
-    const isVoid = match[2] === "/";
-    const tagStart = match.index;
-    const tagEnd = tagPattern.lastIndex;
-
-    if (isVoid) {
-      // `<w:p/>` -- an empty paragraph with no body of its own. Whatever
-      // came since the last tag belongs to the innermost paragraph still
-      // open, if any (same as for a real open/close pair below); if none
-      // is open, that text is outside any paragraph (e.g. between
-      // `<w:body>` and the first `<w:p>`) and has never been kept.
-      if (stack.length > 0) {
-        stack[stack.length - 1].raw.push(withoutFallback.slice(cursor, tagStart));
-      }
-      paragraphs.push({ raw: [] });
-      cursor = tagEnd;
-      continue;
-    }
-
-    if (!isClose) {
-      // Opening a paragraph. Flush the text since the last tag into
-      // whichever paragraph is currently innermost (the one THIS new
-      // paragraph is nested inside), then start a new frame for it.
-      if (stack.length > 0) {
-        stack[stack.length - 1].raw.push(withoutFallback.slice(cursor, tagStart));
-      }
-      const frame: ParagraphFrame = { raw: [] };
-      paragraphs.push(frame);
-      stack.push(frame);
-      cursor = tagEnd;
-    } else {
-      // Closing a paragraph. Flush the text since the last tag into the
-      // paragraph that's closing (always the innermost one open), then
-      // pop it so the ENCLOSING paragraph, if any, resumes capturing
-      // right after this close tag -- that resumed capture is exactly
-      // what fix 3 restores.
-      const closing = stack.pop();
-      closing?.raw.push(withoutFallback.slice(cursor, tagStart));
-      cursor = tagEnd;
-    }
-  }
-
-  return paragraphs.map((p) => extractParagraphText(p.raw.join(""))).join("\n");
+/** A `<w:r>` run, for the writer: the formatting the splice inherits. */
+export interface DocxRun {
+  /** The run's `<w:rPr>...</w:rPr>` verbatim, or null if it has none. */
+  rPr: string | null;
+  /** Inside a `<w:hyperlink>`: text written here inherits the link. */
+  inHyperlink: boolean;
 }
 
 /**
- * Removes every `<mc:Fallback>...</mc:Fallback>` span from `xml` --
- * mc:AlternateContent wraps a text box (or any feature with an
- * older-reader fallback: grouped shapes, charts) as TWO copies of the
- * same visible text: mc:Choice (DrawingML, what modern Word renders) and
- * mc:Fallback (VML, for older readers). Dropping the fallback copy avoids
- * reading every such element's content TWICE and duplicating it in the
- * prompt (spike finding 4(a): a naive read saw text-box content twice, 18
- * paragraphs where the document has 12).
+ * One contribution to a paragraph's visible text, with the byte offsets it
+ * came from so an edit can be a splice rather than a reserialization.
  *
- * DEPTH-AWARE, not a non-greedy regex (review fix 4, 2026-12-15 --
- * blocking). The previous implementation was
- * `xml.replace(/<mc:Fallback\b[^>]*>[\s\S]*?<\/mc:Fallback>/g, "")` --
- * non-greedy, so for a Fallback that itself contains a NESTED
- * mc:AlternateContent/mc:Choice/mc:Fallback (a grouped shape, or a chart
- * inside a text box), the match stops at the INNER `</mc:Fallback>`
- * instead of the outer one, leaving everything the outer fallback had
- * AFTER that point -- the rest of the VML duplicate this function exists
- * to remove -- sitting in the text untouched. That is the exact
- * duplication this function exists to prevent, reappearing one level
- * deeper.
- *
- * Fixed by counting depth on `<mc:Fallback>`/`</mc:Fallback>` tags alone
- * (ignoring mc:Choice/mc:AlternateContent, which don't need tracking for
- * this): a removal span starts at the first open tag seen at depth 0 and
- * ends at the close tag that brings the count back to 0, i.e. the TRUE
- * matching close, however many Fallback-within-Fallback levels sit
- * between them -- so everything nested inside an outer Fallback is
- * removed along with it regardless of its own internal structure.
- *
- * TWO MORE BOOKKEEPING BUGS FOUND IN THAT REWRITE (review findings N2/N3,
- * 2026-12-15 -- required; both need malformed XML a user can craft but
- * Word never emits, so neither is reachable from genuine Word output):
- *
- *  - N2, an UNMATCHED open duplicated the document prefix. The previous
- *    version appended `xml.slice(cursor, match.index)` to `result` on
- *    every depth 0->1 transition but never moved `cursor` to match it --
- *    so if that Fallback's matching close was never found (an
- *    unterminated `<mc:Fallback>` running to end of string), the final
- *    `result += xml.slice(cursor)` re-appended that SAME already-flushed
- *    prefix a second time. Strictly worse than the regex this function
- *    replaced, which would simply fail to match an unterminated span and
- *    leave the text undoubled -- and it reintroduced exactly the
- *    doubled-prompt-content failure this function exists to prevent.
- *  - N3, a STRAY close (`</mc:Fallback>` with nothing open) dropped
- *    everything before it. `Math.max(0, depth - 1)` left `depth` at 0
- *    whether it had genuinely just closed something or was already 0, and
- *    the `cursor = match.index + tag.length` line ran on EITHER case --
- *    so a stray close jumped `cursor` past itself and silently discarded
- *    every character before it that had never been flushed into `result`.
- *
- * Both are the same root cause: `cursor` must only move past text that
- * has genuinely been accounted for (either kept, by being appended to
- * `result`, or deliberately dropped as part of a REAL, balanced removal
- * span) -- never past text whose fate hasn't been decided yet, and never
- * past text already flushed once. Fixed by (a) committing `cursor` to the
- * removal span's start THE MOMENT depth goes 0->1, not just appending to
- * `result` and leaving `cursor` stale, and (b) ignoring a close outright
- * (no cursor move, no append) when `depth` is already 0 -- it cannot be
- * closing anything this walk opened.
- *
- * WHAT AN UNTERMINATED OPEN MEANS, DECIDED DELIBERATELY (the review asked
- * for this explicitly): chosen is NO-OP, not strip-to-EOF. Per (a) above,
- * `cursor` is committed to the span's start as soon as it opens but is
- * only ADVANCED past it once a real matching close is found; if end of
- * string is reached first, `cursor` never moved, so the final
- * `result += xml.slice(cursor)` emits that entire unterminated span
- * untouched -- i.e. it is left in place, same as this function's
- * predecessor regex would (silently) do for the same input. Chosen over
- * strip-to-EOF because an unterminated tag is a signal the XML is
- * malformed, not a signal about what the author actually wanted removed;
- * guessing "they meant to close it eventually" and discarding everything
- * after risks losing real resume content that happens to follow a typo'd
- * tag, where leaving it in place risks, at worst, a little stray VML-ish
- * markup text surviving in the output -- the safer failure direction for
- * a function whose job is extracting a resume's content, not validating
- * its XML.
+ *  - `kind: "text"` is a `<w:t>` element. [`elementStart`, `elementEnd`)
+ *    brackets the whole element, which is what the writer replaces.
+ *  - `kind: "atom"` is a `<w:tab/>`, `<w:br/>` or `<w:cr/>`: one visible
+ *    character of layout that is NOT text content. The writer refuses a
+ *    span that crosses one, because splicing over it would destroy the tab
+ *    or line break.
  */
-function stripMcFallback(xml: string): string {
-  const tagPattern = /<\/?mc:Fallback\b[^>]*>/g;
-  let result = "";
-  let cursor = 0;
-  let depth = 0;
+export interface DocxTextPiece {
+  kind: "text" | "atom";
+  /** Offset of the piece's first visible character within the paragraph. */
+  textStart: number;
+  /** Offset just past its last visible character. */
+  textEnd: number;
+  /** Offset of the element's `<`. */
+  elementStart: number;
+  /** Offset just past the element's final `>`. */
+  elementEnd: number;
+  /** The run this piece sits in, when it sits in one. */
+  run: DocxRun | null;
+}
+
+/** One paragraph, as both halves of the round trip count them. */
+export interface DocxWalkParagraph {
+  /** Per convention (b). -1 for an mc:Fallback paragraph, which has none. */
+  paragraphIndex: number;
+  /** The visible text, exactly as extractBodyText reads it. */
+  text: string;
+  pieces: DocxTextPiece[];
+  /** Inside a `<w:txbxContent>` -- i.e. a text box, which has a twin. */
+  inTextBox: boolean;
+}
+
+/** The result of walking one part. Only `paragraphs` is numbered. */
+export interface DocxWalk {
+  paragraphs: DocxWalkParagraph[];
+  /** mc:Fallback duplicates, unnumbered. See convention (d). */
+  fallbackParagraphs: DocxWalkParagraph[];
+}
+
+interface ScannedTag {
+  name: string;
+  kind: "open" | "close" | "void";
+  /** Offset of `<`. */
+  start: number;
+  /** Offset just past `>`. */
+  end: number;
+  attrs: string;
+}
+
+/**
+ * Yields every element tag in `xml`, in order. Attribute values are allowed
+ * to contain `>` (the quoted-string alternatives in the pattern consume
+ * them), which is the one thing a naive `/<[^>]*>/` gets wrong on real Word
+ * output. Text CONTENT can never contain a bare `<`, so nothing inside a
+ * `<w:t>` can be mistaken for a tag.
+ */
+function* scanTags(xml: string): Generator<ScannedTag> {
+  const pattern = /<(\/?)([A-Za-z_][\w.:-]*)((?:"[^"]*"|'[^']*'|[^>"'])*)>/g;
   let match: RegExpExecArray | null;
+  // biome-ignore lint/suspicious/noAssignInExpressions: a stateful regex walk that has to branch on open/close/void per match; matchAll cannot express it.
+  while ((match = pattern.exec(xml)) !== null) {
+    const [raw, closing, name, attrs] = match;
+    yield {
+      name,
+      kind: closing === "/" ? "close" : /\/\s*$/.test(attrs) ? "void" : "open",
+      start: match.index,
+      end: match.index + raw.length,
+      attrs,
+    };
+  }
+}
 
-  // biome-ignore lint/suspicious/noAssignInExpressions: regex walk needs the match object to decide open/close/self-closing, matchAll can't branch mid-iteration this way.
-  while ((match = tagPattern.exec(xml)) !== null) {
-    const tag = match[0];
-    const isClose = tag.startsWith("</");
-    const isSelfClosing = !isClose && tag.endsWith("/>");
+/** Visible characters contributed by an element that is not `<w:t>`. */
+const ATOM_CHARACTERS = new Map<string, string>([
+  ["w:tab", "\t"],
+  ["w:br", "\n"],
+  ["w:cr", "\n"],
+]);
 
-    if (isSelfClosing) {
-      // `<mc:Fallback/>` -- an empty fallback with no body. Nothing to
-      // strip inside it and it carries no visible text itself, so it's
-      // left exactly where it is; depth is unaffected.
-      continue;
-    }
+/**
+ * THE walk. See the convention block above for what it counts and why.
+ *
+ * MALFORMED-XML BEHAVIOUR, inherited from the depth-aware mc:Fallback
+ * stripper this replaced (b16765a review fixes N2/N3, both of which need
+ * markup a user can craft and Word never emits):
+ *  - An UNTERMINATED `<mc:Fallback>` suppresses the paragraphs inside it to
+ *    end of part, rather than doubling anything. The predecessor left the
+ *    span's raw XML in place and then found no `<w:t>` inside it, reaching
+ *    the same visible text by a different route; what must not happen --
+ *    and does not -- is the document prefix being emitted twice.
+ *  - A STRAY `</mc:Fallback>` with nothing open is ignored outright: depth
+ *    never goes negative, so it cannot cancel a later real open or hide the
+ *    text around it.
+ */
+export function walkDocxParagraphs(xml: string): DocxWalk {
+  const paragraphs: DocxWalkParagraph[] = [];
+  const fallbackParagraphs: DocxWalkParagraph[] = [];
+  /** Open `<w:p>` elements, innermost last (an mc:Fallback one included). */
+  const openParagraphs: DocxWalkParagraph[] = [];
+  /** Open `<w:r>` runs, innermost last -- runs nest inside mc:Choice. */
+  const openRuns: DocxRun[] = [];
+  let fallbackDepth = 0;
+  let hyperlinkDepth = 0;
+  let textBoxDepth = 0;
 
-    if (!isClose) {
-      if (depth === 0) {
-        // Entering a removal span: flush everything BEFORE it, then
-        // commit `cursor` to the span's own start (fix N2) -- NOT past
-        // the open tag itself, since whether the text inside this span
-        // gets dropped depends on finding a real matching close below.
-        result += xml.slice(cursor, match.index);
-        cursor = match.index;
-      }
-      depth++;
-    } else {
-      if (depth === 0) {
-        // Fix N3: a stray close with nothing open. It cannot be closing
-        // anything this walk has opened, so it is ignored outright --
-        // no cursor movement, no append -- leaving whatever text
-        // surrounds it exactly where it already is.
+  const makeParagraph = (counted: boolean): DocxWalkParagraph => {
+    const paragraph: DocxWalkParagraph = {
+      paragraphIndex: counted ? paragraphs.length : -1,
+      text: "",
+      pieces: [],
+      inTextBox: textBoxDepth > 0,
+    };
+    (counted ? paragraphs : fallbackParagraphs).push(paragraph);
+    return paragraph;
+  };
+
+  for (const tag of scanTags(xml)) {
+    switch (tag.name) {
+      case "mc:Fallback":
+        if (tag.kind === "open") fallbackDepth++;
+        // Never below zero: a stray close cannot cancel a later real open.
+        else if (tag.kind === "close" && fallbackDepth > 0) fallbackDepth--;
+        continue;
+      case "w:hyperlink":
+        if (tag.kind === "open") hyperlinkDepth++;
+        else if (tag.kind === "close" && hyperlinkDepth > 0) hyperlinkDepth--;
+        continue;
+      case "w:txbxContent":
+        if (tag.kind === "open") textBoxDepth++;
+        else if (tag.kind === "close" && textBoxDepth > 0) textBoxDepth--;
+        continue;
+      case "w:p":
+        if (tag.kind === "void") {
+          // Convention (c): counted, but never becomes the enclosing
+          // paragraph -- it has no body for anything to be inside of.
+          makeParagraph(fallbackDepth === 0);
+        } else if (tag.kind === "open") {
+          // An mc:Fallback paragraph is still OPENED and still accumulates
+          // its own text -- it just goes to the unnumbered list, where the
+          // writer can find it to keep the twin in step.
+          openParagraphs.push(makeParagraph(fallbackDepth === 0));
+        } else {
+          openParagraphs.pop();
+        }
+        continue;
+      case "w:r":
+        if (tag.kind === "open") {
+          openRuns.push({ rPr: null, inHyperlink: hyperlinkDepth > 0 });
+        } else if (tag.kind === "close") {
+          openRuns.pop();
+        }
+        continue;
+      case "w:rPr": {
+        // Belongs to the innermost open run. A `<w:pPr><w:rPr>` has no run
+        // open yet, so it is ignored, which is correct: it is the
+        // paragraph mark's formatting, not any run's.
+        const run = openRuns.at(-1);
+        if (run !== undefined && tag.kind === "open") {
+          const close = xml.indexOf("</w:rPr>", tag.end);
+          if (close !== -1) run.rPr = xml.slice(tag.start, close + "</w:rPr>".length);
+        }
         continue;
       }
-      depth--;
-      if (depth === 0) {
-        cursor = match.index + tag.length;
+      default:
+        break;
+    }
+
+    // Everything past here contributes visible text, so it needs a counted
+    // paragraph to contribute to. Inside an mc:Fallback it goes to that
+    // paragraph's unnumbered copy instead -- and if no `<w:p>` is open at
+    // all (fallback VML written directly inside the enclosing paragraph's
+    // run, as the b16765a review's fix-4 probe does), it is dropped, which
+    // is exactly what stripping the fallback span used to achieve.
+    const paragraph = openParagraphs.at(-1) ?? null;
+    if (paragraph === null) continue;
+    if (fallbackDepth > 0 && paragraph.paragraphIndex !== -1) continue;
+
+    const run = openRuns.at(-1) ?? null;
+
+    if (tag.name === "w:t") {
+      if (tag.kind === "void") {
+        // `<w:t/>`: no characters, but a real element the writer can write
+        // a replacement into, so it is kept as a zero-width piece.
+        paragraph.pieces.push({
+          kind: "text",
+          textStart: paragraph.text.length,
+          textEnd: paragraph.text.length,
+          elementStart: tag.start,
+          elementEnd: tag.end,
+          run,
+        });
+      } else if (tag.kind === "open") {
+        const close = xml.indexOf("</w:t>", tag.end);
+        if (close === -1) continue;
+        const decoded = decodeXmlEntities(xml.slice(tag.end, close));
+        paragraph.pieces.push({
+          kind: "text",
+          textStart: paragraph.text.length,
+          textEnd: paragraph.text.length + decoded.length,
+          elementStart: tag.start,
+          elementEnd: close + "</w:t>".length,
+          run,
+        });
+        paragraph.text += decoded;
       }
+      continue;
+    }
+
+    const atom = ATOM_CHARACTERS.get(tag.name);
+    if (atom !== undefined && tag.kind !== "close") {
+      paragraph.pieces.push({
+        kind: "atom",
+        textStart: paragraph.text.length,
+        textEnd: paragraph.text.length + atom.length,
+        elementStart: tag.start,
+        elementEnd: tag.end,
+        run,
+      });
+      paragraph.text += atom;
     }
   }
 
-  result += xml.slice(cursor);
-  return result;
+  return { paragraphs, fallbackParagraphs };
 }
 
 /**
- * Pulls visible text out of one paragraph's inner XML: every `<w:t>` run's
- * text content, in order, plus a tab for `<w:tab/>` and a newline for
- * `<w:br/>`/`<w:cr/>` (soft line breaks inside one paragraph). No special
- * handling of run BOUNDARIES or formatting (`<w:rPr>`) -- extraction only
- * needs the words, and Word already writes the right spacing inside each
- * run's own text (`xml:space="preserve"`), so runs can simply be
- * concatenated. See this module's header comment for why that is NOT true
- * for the sibling edit engine, which has to know exactly where one run
- * ends and the next begins.
+ * The joined text analysis and scoring have always used: every paragraph's
+ * visible text, one per line, in the convention's order.
  */
-function extractParagraphText(paragraphXml: string): string {
-  const tagPattern = /<w:(t|tab|br|cr)\b([^>]*?)(\/>|>([\s\S]*?)<\/w:\1>)/g;
-  let out = "";
-  for (const match of paragraphXml.matchAll(tagPattern)) {
-    const tag = match[1];
-    const inner = match[4];
-    if (tag === "t") {
-      out += decodeXmlEntities(inner ?? "");
-    } else if (tag === "tab") {
-      out += "\t";
-    } else {
-      out += "\n";
-    }
+function extractBodyText(xml: string): string {
+  return walkDocxParagraphs(xml)
+    .paragraphs.map((paragraph) => paragraph.text)
+    .join("\n");
+}
+
+/**
+ * `extractDocxParagraphs`'s result: the paragraph handles, or `null` plus
+ * the same DocxExtractionFailure code extraction reports. The two functions
+ * fail on exactly the same inputs for exactly the same reasons -- a caller
+ * that got text can get handles, and a caller that got `not_a_docx` gets it
+ * from both.
+ */
+export interface DocxParagraphsResult {
+  paragraphs: ResumeParagraph[] | null;
+  failure: DocxExtractionFailure | null;
+}
+
+/**
+ * The producer half of the tailoring round trip: `word/document.xml`'s
+ * paragraphs as `{part, paragraphIndex, text}`, the exact shape
+ * src/resumes/tailoring.ts's ResumeParagraph declares (imported as a type
+ * above, so a change to that shape is a compile error here rather than a
+ * silent mismatch at run time).
+ *
+ * BLANK PARAGRAPHS ARE RETURNED, with their own indices. Dropping them is
+ * the ENGINE's job (selectTailoringParagraphs), and it drops them from what
+ * the model sees while keeping every other paragraph's number -- so the
+ * numbering handed to it has to be absolute. Compacting it here would
+ * renumber every paragraph after the first blank one and refuse every
+ * anchor past it.
+ */
+export function extractDocxParagraphs(bytes: Buffer): DocxParagraphsResult {
+  const part = readDocumentXml(bytes);
+  if (part.xml === null) return { paragraphs: null, failure: part.failure };
+
+  const walked = walkDocxParagraphs(part.xml).paragraphs;
+  const totalChars = walked.reduce((sum, paragraph) => sum + paragraph.text.length, 0);
+  // The same two outcomes extraction reports, in the same order, so the
+  // two readers cannot disagree about whether a file is usable.
+  if (walked.every((paragraph) => paragraph.text.trim() === "")) {
+    return { paragraphs: null, failure: "not_a_docx" };
   }
-  return out;
+  if (totalChars > MAX_EXTRACTED_TEXT_CHARS) {
+    return { paragraphs: null, failure: "docx_too_large" };
+  }
+
+  return {
+    paragraphs: walked.map((paragraph) => ({
+      part: DOCUMENT_XML_PART,
+      paragraphIndex: paragraph.paragraphIndex,
+      text: paragraph.text,
+    })),
+    failure: null,
+  };
 }
 
 /** The handful of entities OOXML text content can contain. Order matters:
