@@ -3545,9 +3545,78 @@ describe("DashboardPage", () => {
       // Belt-and-suspenders against a variant that nests through MULTIPLE
       // nested wrapper divs rather than just one: no element strictly
       // between an action element and the actions cluster div.
-      // 5, not 4: ticket da7ec2e's tailor-resume-button joined the three
-      // original buttons and the badge in this same cluster.
-      expect(actionsDiv.children.length).toBe(5);
+      // 6, not 5: ticket e270207 added one more direct child -- the
+      // forced-line-break span right before the badge (see the next
+      // test). It is not an action element itself, which is why it isn't
+      // in the testId list looped above, but it IS a sibling of
+      // everything else in this cluster, not a wrapper around any of it.
+      expect(actionsDiv.children.length).toBe(6);
+    });
+
+    it("forces the status badge onto its own trailing line with a flex-basis:100% break, so the badge can never share the buttons' first line and therefore can never push a BUTTON onto a second line either (ticket e270207)", () => {
+      // Nicole's own priority, verbatim: "i really want the buttons to be
+      // in the same place vertically with other cards, but other
+      // decisions can be flexible." Before this ticket, the badge was
+      // just the last flex-wrap item alongside the buttons, so whether it
+      // shared their line depended on available width -- which varies by
+      // title length and by how many buttons a given status renders nothing
+      // guaranteed the badge (or, in a narrower case than she
+      // screenshotted, a button itself) wouldn't be the one that moved.
+      //
+      // jsdom runs no real layout, so this cannot assert the actual pixel
+      // claim (that measurement needs a real browser, same limitation
+      // noted in the describe block's own comment above). What it CAN
+      // prove is the mechanism that claim depends on: there is a direct
+      // sibling of the buttons and the badge, inside the SAME flex-wrap
+      // actions div (not a nested wrapper -- see the previous test for
+      // why that distinction matters), carrying `basis-full` -- the
+      // standard CSS technique for forcing a flex-wrap line break
+      // unconditionally, regardless of how much room was left. Nothing
+      // can share a line with a 100%-wide item, so whatever comes right
+      // after it (the badge) is guaranteed its own line every time, and
+      // the buttons -- which all come BEFORE this break -- are never in
+      // contention with the badge for the first line's width.
+      const application = makeApplication({
+        id: "1",
+        company: "Acme",
+        role: "Engineer",
+        currentStatus: "backlog",
+        jobUrl: "https://example.com/job",
+      });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      const { actionsDiv } = headerDivs(screen.getByTestId("application-row"));
+      const lineBreak = screen.getByTestId("actions-badge-break");
+      // Direct child of the SAME actions div as everything else -- not a
+      // wrapper around the buttons, not nested inside the badge.
+      expect(lineBreak.parentElement).toBe(actionsDiv);
+      expect(lineBreak.className.split(/\s+/)).toContain("basis-full");
+      // Every button comes BEFORE the break in DOM order; the badge comes
+      // AFTER it. compareDocumentPosition's PRECEDING bit on the result
+      // of (a).compareDocumentPosition(b) means "a precedes b" -- i.e.
+      // "a comes before b in the document" is read off the FOLLOWING bit
+      // being set on b relative to a.
+      for (const testId of [
+        "apply-manually-button",
+        "apply-for-me-button",
+        "not-interested-button",
+        "tailor-resume-button",
+      ]) {
+        const button = screen.getByTestId(testId);
+        expect(
+          button.compareDocumentPosition(lineBreak) & Node.DOCUMENT_POSITION_FOLLOWING,
+        ).toBeTruthy();
+      }
+      const badge = screen.getByTestId("status-badge");
+      expect(
+        lineBreak.compareDocumentPosition(badge) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
     });
 
     it("gives every action button a 44px-tall touch target below the `sm` breakpoint, reverting to the original 36px (`h-9`) height at `sm` and up -- 1280px must render exactly as it did before this ticket", () => {

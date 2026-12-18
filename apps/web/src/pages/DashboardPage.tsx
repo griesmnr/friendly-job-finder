@@ -2884,6 +2884,39 @@ export function ApplicationRow({
           >
             Tailor resume
           </Button>
+          {/*
+            Ticket e270207: Nicole's own priority, verbatim -- "i really
+            want the buttons to be in the same place vertically with
+            other cards, but other decisions can be flexible." Before
+            this, the badge was just the LAST flex-wrap item in this same
+            row, so whether it shared the buttons' first line or spilled
+            to a second one depended on how much width was left after the
+            title column took its share -- which varies by title length
+            AND by which/how many buttons this particular status renders.
+            In the cases she screenshotted only the badge moved, but nothing
+            structural stopped a narrower case from wrapping a BUTTON
+            itself onto a second line the same way.
+
+            THE FIX IS A FORCED LINE BREAK, not a nested wrapper div. A
+            nested `<div>` around the buttons (no `flex-wrap`/`min-w-0` of
+            its own) is the EXACT "ordinary tidying refactor" ticket
+            43d44d0's own test below guards against -- it pins an
+            unwrapped width floor and reintroduces the 320px/375px
+            overflow that ticket (and d2449cf before it) spent real
+            Chromium measurement fixing. So the buttons and the badge
+            stay flat, direct children of this same flex-wrap div (that
+            invariant is untouched) -- this invisible, zero-size span
+            just forces whatever comes after it onto a brand-new line by
+            claiming `flex-basis: 100%` (a standard CSS flex-wrap trick,
+            not a layout guess): nothing can share a line with a 100%-wide
+            item, so the badge is ALWAYS pushed onto its own trailing
+            line, never competing with the buttons for the first line's
+            width regardless of title length or button count. The buttons
+            therefore always start the cluster's first line, pinned to
+            the row's top by `items-start` on the header row above --
+            unaffected by the badge's width or whether it wraps.
+          */}
+          <span aria-hidden="true" className="h-0 basis-full" data-testid="actions-badge-break" />
           <Badge
             variant={meta?.variant ?? "default"}
             data-testid="status-badge"
