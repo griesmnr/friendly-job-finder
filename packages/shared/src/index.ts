@@ -21,8 +21,11 @@
  *   "rejected" (employer-initiated, post-application) and "closed"
  *   (posting-initiated); this one is user-initiated and pre-application.
  *   Like "rejected"/"closed", a dead end, not activity -- excluded from
- *   StatusFunnel's FUNNEL_STATUSES and StatusSummary's grid for the same
- *   reason those two are (see those components' own doc comments).
+ *   StatusFunnel's FUNNEL_STATUSES for the same reason (see that
+ *   component's own doc comment). It was also excluded from
+ *   StatusSummary's grid for the same reason, until ticket a005e8a
+ *   deleted that component (Nicole: "i dont like it at all. lets axe
+ *   it").
  *   Withdrawing an application you've ALREADY applied to is a distinct,
  *   harder question this status does not cover -- deferred, not solved
  *   here.

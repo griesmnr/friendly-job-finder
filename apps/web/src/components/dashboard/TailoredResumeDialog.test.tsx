@@ -521,6 +521,23 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
     // document she has decided against -- which is precisely what the
     // label says.
     expect(screen.getByTestId("score-projection")).toHaveTextContent("If you accept all changes");
+
+    // TICKET 35b4c56: pinned above the scroll panel, not inside it. jsdom
+    // has no real layout, so this cannot assert the projection stays on
+    // screen while scrolled -- what it CAN prove is the structural property
+    // that guarantees that: the pinned wrapper is a sibling of the scroll
+    // panel (not a descendant), so clipping/scrolling the panel can never
+    // carry the projection out of view with it. If a future change moved
+    // the projection back inside the scroll panel, this assertion fails.
+    const scrollPanel = screen.getByTestId("tailored-resume-scroll-panel");
+    const pinned = screen.getByTestId("score-projection-pinned");
+    expect(scrollPanel.contains(pinned)).toBe(false);
+    expect(pinned.contains(screen.getByTestId("score-projection"))).toBe(true);
+    // And it comes before the scroll panel in DOM order, i.e. above it,
+    // not appended after.
+    expect(
+      pinned.compareDocumentPosition(scrollPanel) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
   });
 
   it("says plainly when there is no before-number to compare against, rather than inventing one", async () => {

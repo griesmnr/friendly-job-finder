@@ -989,41 +989,6 @@ describe("DashboardPage", () => {
     });
   });
 
-  describe("status summary", () => {
-    it("reflects the real per-status counts of the loaded applications, not a static mock", async () => {
-      const body: ListApplicationsResponse = {
-        applications: [
-          makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "backlog" }),
-          makeApplication({ id: "2", company: "Globex", role: "PM", currentStatus: "backlog" }),
-          makeApplication({
-            id: "3",
-            company: "Initech",
-            role: "Designer",
-            currentStatus: "applied",
-          }),
-        ],
-        pagination: { limit: 20, offset: 0, total: 3 },
-      };
-      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
-
-      render(<DashboardPage />);
-
-      await waitFor(() => {
-        expect(screen.getByTestId("status-summary")).toBeInTheDocument();
-      });
-
-      expect(screen.getByTestId("status-summary-segment-backlog")).toHaveAttribute(
-        "data-count",
-        "2",
-      );
-      expect(screen.getByTestId("status-summary-segment-applied")).toHaveAttribute(
-        "data-count",
-        "1",
-      );
-      expect(screen.getByTestId("status-summary-segment-offer")).toHaveAttribute("data-count", "0");
-    });
-  });
-
   describe("status filter pills", () => {
     it("filters the visible list to one status when its pill is clicked, and the 'All' pill returns to the unfiltered list", async () => {
       const body: ListApplicationsResponse = {
@@ -1111,7 +1076,6 @@ describe("DashboardPage", () => {
         expect(screen.getByTestId("application-row")).toBeInTheDocument();
       });
       expect(screen.queryByTestId("status-funnel")).not.toBeInTheDocument();
-      expect(screen.getByTestId("status-summary-segment-backlog")).toBeInTheDocument();
       expect(screen.getByTestId("status-filter-backlog")).toBeInTheDocument();
     });
 
@@ -1294,8 +1258,8 @@ describe("DashboardPage", () => {
     });
   });
 
-  describe("summary and pill counts reflect the full dataset, not the current filter/search", () => {
-    it("keeps the summary bar's data-count and pill counts unchanged while a status filter and a search are both active", async () => {
+  describe("pill counts reflect the full dataset, not the current filter/search", () => {
+    it("keeps the pill counts unchanged while a status filter and a search are both active", async () => {
       const body: ListApplicationsResponse = {
         applications: [
           makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "backlog" }),
@@ -1324,15 +1288,9 @@ describe("DashboardPage", () => {
       });
 
       // Baseline counts before touching the filter/search.
-      expect(screen.getByTestId("status-summary-segment-backlog")).toHaveAttribute(
-        "data-count",
-        "2",
-      );
-      expect(screen.getByTestId("status-summary-segment-applied")).toHaveAttribute(
-        "data-count",
-        "1",
-      );
-      expect(screen.getByTestId("status-summary-segment-offer")).toHaveAttribute("data-count", "1");
+      expect(screen.getByTestId("status-filter-backlog").textContent).toMatch(/\(2\)/);
+      expect(screen.getByTestId("status-filter-applied").textContent).toMatch(/\(1\)/);
+      expect(screen.getByTestId("status-filter-offer").textContent).toMatch(/\(1\)/);
 
       // Narrow the visible list down to a single row via both a status
       // filter and a search term.
@@ -1343,17 +1301,8 @@ describe("DashboardPage", () => {
         expect(screen.getAllByTestId("application-row")).toHaveLength(1);
       });
 
-      // The summary bar and pill labels must still report the FULL
-      // dataset's counts -- unaffected by the now-narrowed visible list.
-      expect(screen.getByTestId("status-summary-segment-backlog")).toHaveAttribute(
-        "data-count",
-        "2",
-      );
-      expect(screen.getByTestId("status-summary-segment-applied")).toHaveAttribute(
-        "data-count",
-        "1",
-      );
-      expect(screen.getByTestId("status-summary-segment-offer")).toHaveAttribute("data-count", "1");
+      // The pill labels must still report the FULL dataset's counts --
+      // unaffected by the now-narrowed visible list.
       expect(screen.getByTestId("status-filter-backlog").textContent).toMatch(/\(2\)/);
       expect(screen.getByTestId("status-filter-applied").textContent).toMatch(/\(1\)/);
       expect(screen.getByTestId("status-filter-offer").textContent).toMatch(/\(1\)/);
@@ -3325,6 +3274,240 @@ describe("DashboardPage", () => {
     });
   });
 
+  describe("'no score, no sweep' honesty message (ticket 00dbaee)", () => {
+    // Nicole, immediately after a migration cleared every stored score:
+    // "yikes the dashboard all say scoring." The dashboard LEFT JOINs
+    // scores, so a pair with no row says "Scoring...", which reads as
+    // work-in-progress -- but sweepMissingScores only ever runs from
+    // POST /search/run, so that can be a lie that sits there forever.
+    // These tests pin the NEW, additive `no-score-no-sweep` message this
+    // ticket adds -- see `noScoreAndNoSweep`'s own doc comment in
+    // DashboardPage.tsx for exactly what each of its four conditions is
+    // for.
+    function preferencesResponse(overrides: { configured?: boolean } = {}) {
+      return jsonResponse({
+        configured: overrides.configured ?? true,
+        titleInclude: [],
+        nearLocations: [],
+        remoteOk: false,
+        dataSources: [],
+      });
+    }
+
+    function statusResponse(overrides: Partial<SearchStatusResponse> = {}): SearchStatusResponse {
+      return { running: false, lastRun: null, ...overrides };
+    }
+
+    it("shows the honest message, not the generic stalled one, for a wholesale unscored dashboard with no search running -- and does not replace the per-row 'Scoring...' text", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Pending Co", role: "A", matchScore: null }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+          return Promise.resolve(preferencesResponse());
+        }
+        if (url.includes("/search/status")) {
+          return Promise.resolve(jsonResponse(statusResponse()));
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("no-score-no-sweep")).toBeInTheDocument();
+      });
+      // Additive, not a replacement: the per-row pending copy is
+      // untouched -- a genuinely in-flight sweep for THIS pair could
+      // still land a real score any moment, and the per-row wording
+      // keeps saying so.
+      expect(screen.getByTestId("resume-score-bar-pending")).toHaveTextContent("Scoring...");
+      expect(screen.queryByTestId("score-refetch-stalled")).not.toBeInTheDocument();
+    });
+
+    it("stays silent while a sweep is genuinely in flight (GET /search/status reports one running at mount)", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Pending Co", role: "A", matchScore: null }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+          return Promise.resolve(preferencesResponse());
+        }
+        if (url.includes("/search/status")) {
+          // The mount-time check itself finds one already running --
+          // same signal `searchPolling`'s own doc comment describes for
+          // a run triggered from another tab/session.
+          return Promise.resolve(jsonResponse(statusResponse({ running: true })));
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-score-bar-pending")).toBeInTheDocument();
+      });
+      expect(screen.queryByTestId("no-score-no-sweep")).not.toBeInTheDocument();
+    });
+
+    it("stays silent for a PARTIAL pending pair -- most of the dashboard already has real scores, only this one is new", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Scored Co", role: "A", matchScore: 90 }),
+          makeApplication({ id: "2", company: "New Co", role: "B", matchScore: null }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+          return Promise.resolve(preferencesResponse());
+        }
+        if (url.includes("/search/status")) {
+          return Promise.resolve(jsonResponse(statusResponse()));
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+      expect(screen.getByTestId("resume-score-bar-pending")).toBeInTheDocument();
+      // The PM's own call (see `hasAnyRealScore`'s doc comment): a
+      // handful of fresh pairs alongside a dashboard that's mostly
+      // scored is the normal "a search just found new jobs" shape, not
+      // the wholesale, nothing's-happening one -- it doesn't get this
+      // message.
+      expect(screen.queryByTestId("no-score-no-sweep")).not.toBeInTheDocument();
+    });
+
+    it("stays silent when search preferences aren't configured yet -- the 'Run search now' button this message points at isn't even on the page", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Pending Co", role: "A", matchScore: null }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+          return Promise.resolve(preferencesResponse({ configured: false }));
+        }
+        if (url.includes("/search/status")) {
+          return Promise.resolve(jsonResponse(statusResponse()));
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("resume-score-bar-pending")).toBeInTheDocument();
+      });
+      expect(screen.queryByTestId("run-search-now-button")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("no-score-no-sweep")).not.toBeInTheDocument();
+    });
+
+    /**
+     * Advances fake timers in chunks, each flushed through its own
+     * `act()` -- same reason the 8535a56/aea524a describe blocks each
+     * define their own copy of this (see either one's own comment): a
+     * single multi-hundred-thousand-ms jump lets React's own
+     * effect-flush scheduling fall arbitrarily far behind the fake
+     * clock. This test crosses SCORE_REFETCH_TIMEOUT_MS (600,000ms), so
+     * it needs the same precaution.
+     */
+    async function advanceInChunks(totalMs: number, chunkMs: number) {
+      let advanced = 0;
+      while (advanced < totalMs) {
+        const step = Math.min(chunkMs, totalMs - advanced);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(step);
+        });
+        advanced += step;
+      }
+    }
+
+    it("still shows the generic scoreRefetchStalled message for a PARTIAL dashboard whose straggler never resolves -- this ticket's wholesale-only gate must not swallow that existing guard (review finding, ticket aea524a)", async () => {
+      // This is the one case `noScoreAndNoSweep` is deliberately gated
+      // OUT of (hasAnyRealScore is true here), so the pre-existing
+      // aea524a message -- the one that exists so a genuinely wedged
+      // score refetch doesn't go silent -- has to be the thing that
+      // still renders once this straggler's own episode gives up.
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const scored = makeApplication({
+          id: "1",
+          company: "Scored Co",
+          role: "A",
+          matchScore: 90,
+        });
+        const stragglerDead = makeApplication({
+          id: "2",
+          company: "Straggler Co",
+          role: "B",
+          matchScore: null,
+        });
+        const body: ListApplicationsResponse = {
+          applications: [scored, stragglerDead],
+          pagination: { limit: 20, offset: 0, total: 2 },
+        };
+        const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+            return Promise.resolve(preferencesResponse());
+          }
+          if (url.includes("/search/status")) {
+            return Promise.resolve(jsonResponse(statusResponse()));
+          }
+          return Promise.resolve(jsonResponse(body));
+        });
+        vi.stubGlobal("fetch", fetchMock);
+
+        render(<DashboardPage />);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("resume-score-bar-pending")).toBeInTheDocument();
+        });
+        // Confirmed NOT the wholesale case from the very start, same as
+        // the "stays silent for a PARTIAL pending pair" test above.
+        expect(screen.queryByTestId("no-score-no-sweep")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("score-refetch-stalled")).not.toBeInTheDocument();
+
+        // Let the straggler's episode run its full ten-minute course and
+        // expire -- same proof shape as the 8535a56/aea524a describe
+        // blocks' own "dead pair" tests.
+        await advanceInChunks(
+          SCORE_REFETCH_TIMEOUT_MS + 5 * SCORE_REFETCH_INTERVAL_MS,
+          SCORE_REFETCH_INTERVAL_MS,
+        );
+
+        // THE GUARD THIS TEST EXISTS TO PROTECT: with a real score
+        // already on the page, `hasAnyRealScore` is true, so
+        // `no-score-no-sweep` correctly stays silent -- and the generic
+        // message takes over, exactly as it did before this ticket.
+        expect(screen.getByTestId("score-refetch-stalled")).toBeInTheDocument();
+        expect(screen.queryByTestId("no-score-no-sweep")).not.toBeInTheDocument();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   describe("mobile header wrapping (tickets d2449cf, 43d44d0)", () => {
     /**
      * jsdom does not run layout, so this suite cannot assert the actual
@@ -3545,9 +3728,78 @@ describe("DashboardPage", () => {
       // Belt-and-suspenders against a variant that nests through MULTIPLE
       // nested wrapper divs rather than just one: no element strictly
       // between an action element and the actions cluster div.
-      // 5, not 4: ticket da7ec2e's tailor-resume-button joined the three
-      // original buttons and the badge in this same cluster.
-      expect(actionsDiv.children.length).toBe(5);
+      // 6, not 5: ticket e270207 added one more direct child -- the
+      // forced-line-break span right before the badge (see the next
+      // test). It is not an action element itself, which is why it isn't
+      // in the testId list looped above, but it IS a sibling of
+      // everything else in this cluster, not a wrapper around any of it.
+      expect(actionsDiv.children.length).toBe(6);
+    });
+
+    it("forces the status badge onto its own trailing line with a flex-basis:100% break, so the badge can never share the buttons' first line and therefore can never push a BUTTON onto a second line either (ticket e270207)", () => {
+      // Nicole's own priority, verbatim: "i really want the buttons to be
+      // in the same place vertically with other cards, but other
+      // decisions can be flexible." Before this ticket, the badge was
+      // just the last flex-wrap item alongside the buttons, so whether it
+      // shared their line depended on available width -- which varies by
+      // title length and by how many buttons a given status renders nothing
+      // guaranteed the badge (or, in a narrower case than she
+      // screenshotted, a button itself) wouldn't be the one that moved.
+      //
+      // jsdom runs no real layout, so this cannot assert the actual pixel
+      // claim (that measurement needs a real browser, same limitation
+      // noted in the describe block's own comment above). What it CAN
+      // prove is the mechanism that claim depends on: there is a direct
+      // sibling of the buttons and the badge, inside the SAME flex-wrap
+      // actions div (not a nested wrapper -- see the previous test for
+      // why that distinction matters), carrying `basis-full` -- the
+      // standard CSS technique for forcing a flex-wrap line break
+      // unconditionally, regardless of how much room was left. Nothing
+      // can share a line with a 100%-wide item, so whatever comes right
+      // after it (the badge) is guaranteed its own line every time, and
+      // the buttons -- which all come BEFORE this break -- are never in
+      // contention with the badge for the first line's width.
+      const application = makeApplication({
+        id: "1",
+        company: "Acme",
+        role: "Engineer",
+        currentStatus: "backlog",
+        jobUrl: "https://example.com/job",
+      });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      const { actionsDiv } = headerDivs(screen.getByTestId("application-row"));
+      const lineBreak = screen.getByTestId("actions-badge-break");
+      // Direct child of the SAME actions div as everything else -- not a
+      // wrapper around the buttons, not nested inside the badge.
+      expect(lineBreak.parentElement).toBe(actionsDiv);
+      expect(lineBreak.className.split(/\s+/)).toContain("basis-full");
+      // Every button comes BEFORE the break in DOM order; the badge comes
+      // AFTER it. compareDocumentPosition's PRECEDING bit on the result
+      // of (a).compareDocumentPosition(b) means "a precedes b" -- i.e.
+      // "a comes before b in the document" is read off the FOLLOWING bit
+      // being set on b relative to a.
+      for (const testId of [
+        "apply-manually-button",
+        "apply-for-me-button",
+        "not-interested-button",
+        "tailor-resume-button",
+      ]) {
+        const button = screen.getByTestId(testId);
+        expect(
+          button.compareDocumentPosition(lineBreak) & Node.DOCUMENT_POSITION_FOLLOWING,
+        ).toBeTruthy();
+      }
+      const badge = screen.getByTestId("status-badge");
+      expect(
+        lineBreak.compareDocumentPosition(badge) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
     });
 
     it("gives every action button a 44px-tall touch target below the `sm` breakpoint, reverting to the original 36px (`h-9`) height at `sm` and up -- 1280px must render exactly as it did before this ticket", () => {
@@ -3596,6 +3848,81 @@ describe("DashboardPage", () => {
       expect(screen.getByTestId("apply-manually-button")).toHaveAccessibleName("Open job page");
       expect(screen.getByTestId("apply-for-me-button")).toHaveAccessibleName("Apply with ApplyBot");
       expect(screen.getByTestId("not-interested-button")).toHaveAccessibleName("Not interested");
+    });
+  });
+
+  describe("'Tailor resume' hidden on terminal statuses (ticket 0483591)", () => {
+    // Nicole: "you dont need to offer tailor resume on things like 'not
+    // interested' status." Tailoring is preparation for applying, so
+    // offering it on an application she's already ruled out is an action
+    // with no outcome. The PM's own stated default widened this from just
+    // "not_interested" to the whole terminal class -- "rejected" and
+    // "closed" are equally pointless to tailor towards, and cost nothing
+    // to include today since neither has any real rows yet.
+    it.each(["not_interested", "rejected", "closed"] as const)(
+      "hides the button outright (not merely disabled) for status %s",
+      (status) => {
+        const application = makeApplication({
+          id: "1",
+          company: "Acme",
+          role: "Engineer",
+          currentStatus: status,
+          jobUrl: "https://example.com/job",
+        });
+        render(
+          <ApplicationRow
+            application={application}
+            applicationPreferencesConfigured={true}
+            onMarkedNotInterested={() => {}}
+            onStatusConflict={async () => {}}
+          />,
+        );
+        // Hidden, not disabled -- a disabled button with no explanation is
+        // the exact defect ticket 4c74773 is about, so this checks for
+        // absence from the DOM entirely, not a `disabled` attribute.
+        expect(screen.queryByTestId("tailor-resume-button")).not.toBeInTheDocument();
+      },
+    );
+
+    it.each(["backlog", "needs_action", "applied", "heard_back", "interviewing", "offer"] as const)(
+      "still offers the button for the non-terminal status %s",
+      (status) => {
+        const application = makeApplication({
+          id: "1",
+          company: "Acme",
+          role: "Engineer",
+          currentStatus: status,
+          jobUrl: "https://example.com/job",
+        });
+        render(
+          <ApplicationRow
+            application={application}
+            applicationPreferencesConfigured={true}
+            onMarkedNotInterested={() => {}}
+            onStatusConflict={async () => {}}
+          />,
+        );
+        expect(screen.getByTestId("tailor-resume-button")).toBeInTheDocument();
+      },
+    );
+
+    it("still offers the button when there is no status yet (null is not terminal)", () => {
+      const application = makeApplication({
+        id: "1",
+        company: "Acme",
+        role: "Engineer",
+        currentStatus: null,
+        jobUrl: "https://example.com/job",
+      });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      expect(screen.getByTestId("tailor-resume-button")).toBeInTheDocument();
     });
   });
 
@@ -3695,13 +4022,9 @@ describe("DashboardPage", () => {
       });
       expect(screen.getByText("Backlog")).toBeInTheDocument();
 
-      // Before the dismiss: summary/pills reflect one backlog application
-      // The funnel does not render with 1 visible status (ticket 20ba4c5).
+      // Before the dismiss: pills reflect one backlog application. The
+      // funnel does not render with 1 visible status (ticket 20ba4c5).
       expect(screen.queryByTestId("status-funnel")).not.toBeInTheDocument();
-      expect(screen.getByTestId("status-summary-segment-backlog")).toHaveAttribute(
-        "data-count",
-        "1",
-      );
       expect(screen.getByTestId("status-filter-backlog")).toHaveTextContent("Backlog (1)");
       expect(screen.getByTestId("status-filter-not_interested")).toHaveTextContent(
         "Not interested (0)",
@@ -3717,17 +4040,13 @@ describe("DashboardPage", () => {
       expect(screen.queryByText("Backlog")).not.toBeInTheDocument();
       expect(screen.queryByTestId("not-interested-button")).not.toBeInTheDocument();
 
-      // After the dismiss: the funnel/summary/pill counts actually moved,
-      // not just the row's own badge. StatusFunnel excludes not_interested
+      // After the dismiss: the funnel/pill counts actually moved, not
+      // just the row's own badge. StatusFunnel excludes not_interested
       // entirely (same as "closed"), and with the one application now
       // not_interested every funnel-eligible status is back to 0, so the
       // whole funnel renders nothing (it returns null once every status it
       // covers is at 0) -- not merely an empty backlog bar.
       expect(screen.queryByTestId("status-funnel")).not.toBeInTheDocument();
-      expect(screen.getByTestId("status-summary-segment-backlog")).toHaveAttribute(
-        "data-count",
-        "0",
-      );
       expect(screen.getByTestId("status-filter-backlog")).toHaveTextContent("Backlog (0)");
       expect(screen.getByTestId("status-filter-not_interested")).toHaveTextContent(
         "Not interested (1)",
@@ -4982,7 +5301,7 @@ describe("DashboardPage", () => {
     });
   });
 
-  describe("not_interested exclusion from the funnel and summary grid (ticket f1c6cc0)", () => {
+  describe("not_interested exclusion from the funnel (ticket f1c6cc0)", () => {
     it("excludes not_interested from StatusFunnel even with a nonzero count", async () => {
       const body: ListApplicationsResponse = {
         applications: [
@@ -5005,34 +5324,6 @@ describe("DashboardPage", () => {
       expect(screen.getByTestId("status-funnel-bar-applied")).toBeInTheDocument();
       expect(screen.getByTestId("status-funnel-bar-interviewing")).toBeInTheDocument();
       expect(screen.queryByTestId("status-funnel-bar-not_interested")).not.toBeInTheDocument();
-    });
-
-    it("excludes not_interested from StatusSummary's grid even with a nonzero count, same as 'closed'", async () => {
-      const body: ListApplicationsResponse = {
-        applications: [
-          makeApplication({ id: "1", company: "A", role: "x", currentStatus: "not_interested" }),
-          makeApplication({ id: "2", company: "B", role: "y", currentStatus: "closed" }),
-          makeApplication({ id: "3", company: "C", role: "z", currentStatus: "applied" }),
-        ],
-        pagination: { limit: 20, offset: 0, total: 3 },
-      };
-      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
-
-      render(<DashboardPage />);
-
-      await waitFor(() => {
-        expect(screen.getByTestId("status-summary")).toBeInTheDocument();
-      });
-      expect(screen.queryByTestId("status-summary-segment-not_interested")).not.toBeInTheDocument();
-      expect(screen.queryByTestId("status-summary-segment-closed")).not.toBeInTheDocument();
-      expect(screen.getByTestId("status-summary-segment-applied")).toHaveAttribute(
-        "data-count",
-        "1",
-      );
-
-      // Its real count isn't hidden everywhere -- same posture as "closed"
-      // -- the per-status filter pill still reports it.
-      expect(screen.getByTestId("status-filter-not_interested").textContent).toMatch(/\(1\)/);
     });
   });
 
@@ -6992,8 +7283,17 @@ describe("DashboardPage", () => {
           expect(callsAfterDeadExpiry).toBeGreaterThan(50);
           // Ticket aea524a: the episode genuinely ending (its deadline
           // passing with the pair still unscored) is exactly the case
-          // `scoreRefetchStalled` exists for.
-          expect(screen.getByTestId("score-refetch-stalled")).toBeInTheDocument();
+          // `scoreRefetchStalled` exists for. Ticket 00dbaee then narrowed
+          // what this specific fixture shows: a single dead pair with NO
+          // real score anywhere on the page, and no search ever
+          // triggered, is exactly the WHOLESALE "no score and no sweep"
+          // case that ticket's own `no-score-no-sweep` message now covers
+          // more honestly ("nothing is currently scoring them") than the
+          // generic "having trouble checking" copy did -- so THIS is the
+          // one that renders, not `score-refetch-stalled`, even though
+          // the deadline genuinely did expire underneath it.
+          expect(screen.getByTestId("no-score-no-sweep")).toBeInTheDocument();
+          expect(screen.queryByTestId("score-refetch-stalled")).not.toBeInTheDocument();
 
           // PROBE2 step 2: confirmed stopped, on its own, before anything
           // else happens.
@@ -7541,10 +7841,17 @@ describe("DashboardPage", () => {
           expect(screen.getByTestId("resume-score-bar-pending")).toBeInTheDocument();
           // THE OTHER ACCEPTANCE CRITERION: the user learns something
           // happened, instead of this just going quiet the way it did
-          // before aea524a.
+          // before aea524a. Ticket 00dbaee: this fixture is a single
+          // unscored pair with no real score anywhere on the page and no
+          // search ever triggered -- the WHOLESALE "no score and no
+          // sweep" case, so the message that actually renders is
+          // `no-score-no-sweep` (see that constant's own doc comment),
+          // not the generic `score-refetch-stalled` this test originally
+          // pinned.
           await waitFor(() => {
-            expect(screen.getByTestId("score-refetch-stalled")).toBeInTheDocument();
+            expect(screen.getByTestId("no-score-no-sweep")).toBeInTheDocument();
           });
+          expect(screen.queryByTestId("score-refetch-stalled")).not.toBeInTheDocument();
 
           // And the bound is real, not a pause: advance a long way
           // further and confirm the loop has genuinely stopped, not just

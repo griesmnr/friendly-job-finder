@@ -17,7 +17,6 @@ import {
   type StatusFilterValue,
 } from "@/components/dashboard/StatusFilterPills";
 import { StatusFunnel } from "@/components/dashboard/StatusFunnel";
-import { StatusSummary } from "@/components/dashboard/StatusSummary";
 import { TailoredResumeDialog } from "@/components/dashboard/TailoredResumeDialog";
 import { STATUS_ROW_ACCENT_CLASS } from "@/components/dashboard/statusVisuals";
 import { Badge, type BadgeProps } from "@/components/ui/badge";
@@ -243,6 +242,20 @@ function hasOutstandingScores(apps: readonly ApplicationResponse[]): boolean {
 }
 
 /**
+ * Whether ANY application in `apps` has a real (non-null) `bestMatchScore`
+ * -- ticket 00dbaee's "wholesale" signal. A dashboard where EVERY
+ * application is still null (the state right after a rescore-forcing
+ * migration, or for a user who has checked resumes but never run a
+ * search) is a genuinely different situation from one where most
+ * applications are already scored and only a few new pairs are pending --
+ * see `noScoreAndNoSweep`'s own doc comment in the component below for
+ * why only the first of those gets the new, more confident copy.
+ */
+function hasAnyRealScore(apps: readonly ApplicationResponse[]): boolean {
+  return apps.some((application) => application.bestMatchScore !== null);
+}
+
+/**
  * Cadence for `pollOutstandingScores` below (ticket 8535a56) -- the
  * second, independent refetch loop this ticket adds alongside the
  * existing `pollSearchStatus` one (APPLICATIONS_REFETCH_EVERY_N_POLLS's
@@ -422,6 +435,39 @@ const APPLY_FOR_ME_STATUSES: readonly ApplicationStatus[] = DISMISSIBLE_STATUSES
  * APPLY_FOR_ME_STATUSES's own doc comment gives.
  */
 const APPLY_MANUALLY_STATUSES: readonly ApplicationStatus[] = DISMISSIBLE_STATUSES;
+
+/**
+ * Statuses "Tailor resume" is HIDDEN for (ticket 0483591) -- the terminal
+ * class, where Nicole is not going to apply: "not_interested" (she ruled
+ * it out herself), "rejected" (the employer did), "closed" (the posting
+ * did). Tailoring is preparation for applying, so offering it here is an
+ * action with no outcome -- the same shape as the first-run defect
+ * ticket da7ec2e's review found (the button rendering with no gating at
+ * all, so a row with no stored posting could only ever get a 409); that
+ * one was fixed by making the error legible, this one by not offering
+ * the control in the first place.
+ *
+ * HIDDEN, not disabled: unlike "Apply for me" (gated on application
+ * preferences, a condition expected to resolve true soon after the user
+ * configures them -- worth explaining why it's grayed out, since it
+ * still *will* work), a terminal status is permanent for this
+ * application, same shape as `showApplyManually`'s missing-jobUrl case
+ * above -- "hiding it entirely is the more honest rendering" applies
+ * here too, and a disabled button nobody can ever unstick is exactly the
+ * dead-control-with-no-explanation shape ticket 4c74773 is about, so
+ * this sidesteps it rather than writing a caption for it.
+ *
+ * NOT the full `APPLICATION_STATUSES` minus this set, named explicitly:
+ * the PM's own call (ticket 0483591) was deliberately the whole terminal
+ * class, not just "not_interested" -- "rejected" and "closed" cost
+ * nothing to include today (neither has any rows yet) and head off the
+ * same complaint recurring once they do.
+ */
+const TAILORING_INELIGIBLE_STATUSES: readonly ApplicationStatus[] = [
+  "not_interested",
+  "rejected",
+  "closed",
+];
 
 /**
  * Whether `url` is safe to render as a real, clickable `<a href>`: it must
@@ -1930,6 +1976,50 @@ export default function DashboardPage() {
         ? "No applications match that status."
         : "No applications match your search.";
 
+  /**
+   * Ticket 00dbaee: "yikes the dashboard all say scoring" -- Nicole,
+   * immediately after a migration cleared every stored score. The
+   * dashboard LEFT JOINs scores, so a pair with no row renders
+   * "Scoring...", which reads as "work is in progress." It is not: there
+   * is no background job -- `sweepMissingScores` is dispatched only from
+   * `POST /search/run` (see that function's own doc comment) -- so a pair
+   * can sit at "Scoring..." indefinitely with nothing ever going to
+   * produce a score for it, and a user who was told exactly this in
+   * advance still read it as breakage.
+   *
+   * This can only ever be TRUE when every one of these holds:
+   *  - `searchPreferencesConfigured === true`: the "Run search now" button
+   *    this message points at is actually ON THE PAGE. Pointing at a
+   *    control that isn't rendered would just move the "infer it"
+   *    problem instead of fixing it.
+   *  - `!searchTriggering && !searchPolling`: no search run is currently
+   *    starting or in progress, by the clearest signal this tab has (its
+   *    own click, or GET /search/status finding one already running --
+   *    see `searchPolling`'s own doc comment). While either is true, a
+   *    sweep is plausibly in flight and "Scoring..." stays the honest
+   *    word for it -- unchanged, deliberately: this is a NEW, additive
+   *    message, not a replacement for the per-row copy, so the sweep-tail
+   *    window after a run completes (the server-side sweep is NOT
+   *    awaited by POST /search/run -- see scheduler.ts's own comment) is
+   *    at worst a few extra seconds of this banner next to bars that are
+   *    about to resolve on their own, not a false "Scoring..." that never
+   *    does.
+   *  - `hasOutstandingScores`: there is actually something to explain.
+   *  - `!hasAnyRealScore`: the WHOLESALE case specifically -- every
+   *    application is null, not just a few new ones mid-sweep. A handful
+   *    of fresh, genuinely-pending pairs alongside a dashboard full of
+   *    real scores is the NORMAL, good-faith "a search just found new
+   *    jobs" shape, and does not deserve this message; those stragglers
+   *    still fall back to the existing `scoreRefetchStalled` path (ticket
+   *    aea524a) if they truly never resolve.
+   */
+  const noScoreAndNoSweep =
+    searchPreferencesConfigured === true &&
+    !searchTriggering &&
+    !searchPolling &&
+    hasOutstandingScores(applications) &&
+    !hasAnyRealScore(applications);
+
   return (
     <main className="min-h-screen bg-background px-4 py-16 text-foreground">
       <div className="mx-auto max-w-4xl">
@@ -2271,8 +2361,6 @@ export default function DashboardPage() {
           <EmptyState searchPreferencesConfigured={searchPreferencesConfigured} />
         ) : (
           <>
-            <StatusSummary counts={counts} meta={STATUS_META} />
-
             {/*
               No Card wrapper here (there briefly was one, to fix the
               pastel-badge-on-wrong-background bug -- see git history on
@@ -2315,11 +2403,26 @@ export default function DashboardPage() {
                 condition entirely independent of whether a search run is
                 or was in progress.
               */}
-              {scoreRefetchStalled && (
+              {/*
+                Ticket 00dbaee: shown INSTEAD OF (not alongside)
+                `score-refetch-stalled` below when it applies --
+                `noScoreAndNoSweep`'s own doc comment above covers exactly
+                what it means and why it's scoped to the wholesale case.
+                This is the immediate, honest read; `score-refetch-stalled`
+                stays as the fallback for a partial straggler that
+                genuinely never resolves within that loop's own ten-minute
+                budget.
+              */}
+              {noScoreAndNoSweep ? (
+                <p data-testid="no-score-no-sweep" className="text-xs text-muted-foreground">
+                  No scores yet, and nothing is currently scoring them -- Run search now (above)
+                  will.
+                </p>
+              ) : scoreRefetchStalled ? (
                 <p data-testid="score-refetch-stalled" className="text-xs text-muted-foreground">
                   Having trouble checking for new scores -- try refreshing in a bit.
                 </p>
-              )}
+              ) : null}
             </div>
 
             {/*
@@ -2589,6 +2692,34 @@ export function ApplicationRow({
     APPLY_MANUALLY_STATUSES.includes(status) &&
     application.jobUrl != null &&
     isHttpUrl(application.jobUrl);
+  // Ticket 0483591: see TAILORING_INELIGIBLE_STATUSES's own doc comment.
+  // `status === null` ("no status events yet") is NOT terminal -- it's
+  // offered there, same as every other non-terminal status -- so this
+  // only excludes a CONFIRMED terminal status, not an unknown one.
+  const showTailorResume = status === null || !TAILORING_INELIGIBLE_STATUSES.includes(status);
+
+  /**
+   * Whether the forced line break below should exist at all (ticket
+   * e270207, corrected after its own batch's review found the two
+   * tickets interacting).
+   *
+   * The break's whole job is to stop the badge competing with the
+   * BUTTONS for the first line. With no buttons there is nothing to be
+   * pushed clear of -- and the span is not free: it takes line 1 at zero
+   * height, so `gap-2`'s 8px row-gap then drops the badge onto line 2
+   * with empty space above it, sitting ~8px lower than every other row
+   * and out of line with the company and role text.
+   *
+   * That case is reachable and Nicole creates it herself: on a
+   * `not_interested` row, Apply-manually, Apply-for-me and Not-interested
+   * are all off (DISMISSIBLE_STATUSES is backlog/needs_action only), and
+   * ticket 0483591 in this same batch removed the last one, Tailor
+   * resume. So the cluster becomes break-plus-badge and the badge drops.
+   * A batch about things NOT moving would have shipped a new thing
+   * moving, on every job she has ever dismissed.
+   */
+  const showActionsBadgeBreak =
+    isDismissible || showApplyForMe || showApplyManually || showTailorResume;
 
   /**
    * Scaffolding-only click handler (ticket ae8519d): no API call, no
@@ -2866,24 +2997,66 @@ export function ApplicationRow({
           ) : null}
           {/*
             Ticket da7ec2e: the entry point into the tailored-resume review
-            flow. Shown on every row -- unlike "Apply for me"/"Apply
-            manually" this isn't gated on application status or a stored
-            jobUrl, because the one real precondition (a saved job
-            description to tailor towards) isn't a field this row has; a
-            missing one surfaces as the dialog's own 409 "no_posting"
-            error on the resume-pick step instead of a hidden/disabled
-            button here.
+            flow. Shown on every NON-TERMINAL row -- unlike "Apply for
+            me"/"Apply manually" this isn't gated on a stored jobUrl,
+            because the one real precondition (a saved job description to
+            tailor towards) isn't a field this row has; a missing one
+            surfaces as the dialog's own 409 "no_posting" error on the
+            resume-pick step instead of a hidden/disabled button here.
+
+            Ticket 0483591 added the one gate it IS subject to: hidden
+            outright (not disabled -- see TAILORING_INELIGIBLE_STATUSES's
+            doc comment for why) on an application in a terminal status,
+            where tailoring is preparation for an application that is not
+            going to happen.
           */}
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="h-11 sm:h-9"
-            data-testid="tailor-resume-button"
-            onClick={() => onTailorResume(application)}
-          >
-            Tailor resume
-          </Button>
+          {showTailorResume ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-11 sm:h-9"
+              data-testid="tailor-resume-button"
+              onClick={() => onTailorResume(application)}
+            >
+              Tailor resume
+            </Button>
+          ) : null}
+          {/*
+            Ticket e270207: Nicole's own priority, verbatim -- "i really
+            want the buttons to be in the same place vertically with
+            other cards, but other decisions can be flexible." Before
+            this, the badge was just the LAST flex-wrap item in this same
+            row, so whether it shared the buttons' first line or spilled
+            to a second one depended on how much width was left after the
+            title column took its share -- which varies by title length
+            AND by which/how many buttons this particular status renders.
+            In the cases she screenshotted only the badge moved, but nothing
+            structural stopped a narrower case from wrapping a BUTTON
+            itself onto a second line the same way.
+
+            THE FIX IS A FORCED LINE BREAK, not a nested wrapper div. A
+            nested `<div>` around the buttons (no `flex-wrap`/`min-w-0` of
+            its own) is the EXACT "ordinary tidying refactor" ticket
+            43d44d0's own test below guards against -- it pins an
+            unwrapped width floor and reintroduces the 320px/375px
+            overflow that ticket (and d2449cf before it) spent real
+            Chromium measurement fixing. So the buttons and the badge
+            stay flat, direct children of this same flex-wrap div (that
+            invariant is untouched) -- this invisible, zero-size span
+            just forces whatever comes after it onto a brand-new line by
+            claiming `flex-basis: 100%` (a standard CSS flex-wrap trick,
+            not a layout guess): nothing can share a line with a 100%-wide
+            item, so the badge is ALWAYS pushed onto its own trailing
+            line, never competing with the buttons for the first line's
+            width regardless of title length or button count. The buttons
+            therefore always start the cluster's first line, pinned to
+            the row's top by `items-start` on the header row above --
+            unaffected by the badge's width or whether it wraps.
+          */}
+          {showActionsBadgeBreak ? (
+            <span aria-hidden="true" className="h-0 basis-full" data-testid="actions-badge-break" />
+          ) : null}
           <Badge
             variant={meta?.variant ?? "default"}
             data-testid="status-badge"

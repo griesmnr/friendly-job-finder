@@ -576,7 +576,92 @@ export function TailoredResumeDialog({
           </Button>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-4">
+        {/*
+          PINNED, NOT INLINE (ticket 35b4c56). Nicole's own words: the note
+          that says it's working out what the changes would score "is
+          really small and I just wanted to scroll past it." It used to
+          render inside the `overflow-y-auto` panel below, which is exactly
+          why it scrolled away under the suggestion list. This is the
+          single most decision-relevant thing on the screen ("is this worth
+          my time"), so it sits between the dialog header and the scroll
+          panel, visible the whole time the review is open.
+
+          SAME GATE AS BEFORE (`activeReviewPhase && phase.kind !== "done"`)
+          -- only the location and the size changed, not when it shows or
+          what it says. All three projection states (ready / loading /
+          unavailable) render here now; `idle` (no suggestions to project,
+          or not asked yet) still renders nothing.
+        */}
+        {activeReviewPhase && phase.kind !== "done" ? (
+          <div className="border-b p-4" data-testid="score-projection-pinned">
+            {/*
+              THE PROJECTED SCORE (ticket 218d9d9): "is this worth my
+              time", answered before she works through twelve cards. Both
+              numbers are real scores of real documents -- the before one
+              is what this resume already scored against this job, the
+              after one is the server scoring the document every
+              suggestion applied actually produces.
+
+              THE LABEL IS REQUIRED, NOT DECORATION, and it is why the
+              caption is rendered in the same block as the number rather
+              than anywhere it could be dropped: the projected number
+              assumes every card is accepted, so the moment she rejects
+              one it describes a file she will not get. It is NOT
+              recomputed as she toggles -- scoring is a paid call, and one
+              per checkbox click is explicitly refused -- so the label is
+              the only thing standing between an honest number and a
+              stale one presented as current. Pinning this to the top
+              (ticket 35b4c56) must not separate the label from the
+              number it qualifies, so they stay in the same block here
+              exactly as before.
+            */}
+            {projection.kind === "ready" ? (
+              <div
+                className="rounded-md border border-emerald-600/40 bg-emerald-600/10 p-3"
+                data-testid="score-projection"
+              >
+                <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                  If you accept all changes
+                </p>
+                <p className="mt-0.5 text-xl font-semibold" data-testid="score-projection-numbers">
+                  {projection.currentScore === null
+                    ? `This resume would score ${projection.projectedScore}% for this job.`
+                    : `${projection.currentScore}% to ${projection.projectedScore}% match for this job.`}
+                </p>
+                {projection.currentScore === null ? (
+                  <p
+                    className="mt-1 text-xs text-muted-foreground"
+                    data-testid="score-projection-no-before"
+                  >
+                    This resume hasn't been scored against this job yet, so there's no before-number
+                    to compare against.
+                  </p>
+                ) : null}
+                <MovedComponents
+                  before={projection.currentComponents}
+                  after={projection.projectedComponents}
+                />
+              </div>
+            ) : projection.kind === "loading" ? (
+              <p className="text-xs text-muted-foreground" data-testid="score-projection-loading">
+                Working out what these changes would score...
+              </p>
+            ) : projection.kind === "unavailable" ? (
+              /* Said plainly rather than left as a caption that silently
+                 vanished -- and said WITHOUT a retry button, because a
+                 retry is another paid call for a number she can do
+                 without; the suggestions below are unaffected. */
+              <p
+                className="text-xs text-muted-foreground"
+                data-testid="score-projection-unavailable"
+              >
+                Couldn't work out a score for these changes. The suggestions below are unaffected.
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+
+        <div className="flex-1 overflow-y-auto p-4" data-testid="tailored-resume-scroll-panel">
           {phase.kind === "picking_resume" ? (
             <div data-testid="resume-picker">
               <p className="mb-3 text-sm text-muted-foreground">
@@ -705,69 +790,10 @@ export function TailoredResumeDialog({
                 </div>
               ) : null}
               {/*
-                THE PROJECTED SCORE (ticket 218d9d9): "is this worth my
-                time", answered before she works through twelve cards.
-                Both numbers are real scores of real documents -- the
-                before one is what this resume already scored against this
-                job, the after one is the server scoring the document every
-                suggestion applied actually produces.
-
-                THE LABEL IS REQUIRED, NOT DECORATION, and it is why the
-                caption is rendered in the same block as the number rather
-                than anywhere it could be dropped: the projected number
-                assumes every card is accepted, so the moment she rejects
-                one it describes a file she will not get. It is NOT
-                recomputed as she toggles -- scoring is a paid call, and
-                one per checkbox click is explicitly refused -- so the
-                label is the only thing standing between an honest number
-                and a stale one presented as current.
+                The projection block that used to render here is now pinned
+                above the scroll panel (ticket 35b4c56) -- see the block
+                right after the dialog header.
               */}
-              {projection.kind === "ready" ? (
-                <div
-                  className="mb-4 rounded-md border border-emerald-600/40 bg-emerald-600/10 p-3"
-                  data-testid="score-projection"
-                >
-                  <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                    If you accept all changes
-                  </p>
-                  <p className="mt-0.5 text-sm font-medium" data-testid="score-projection-numbers">
-                    {projection.currentScore === null
-                      ? `This resume would score ${projection.projectedScore}% for this job.`
-                      : `${projection.currentScore}% to ${projection.projectedScore}% match for this job.`}
-                  </p>
-                  {projection.currentScore === null ? (
-                    <p
-                      className="mt-1 text-xs text-muted-foreground"
-                      data-testid="score-projection-no-before"
-                    >
-                      This resume hasn't been scored against this job yet, so there's no
-                      before-number to compare against.
-                    </p>
-                  ) : null}
-                  <MovedComponents
-                    before={projection.currentComponents}
-                    after={projection.projectedComponents}
-                  />
-                </div>
-              ) : projection.kind === "loading" ? (
-                <p
-                  className="mb-4 text-xs text-muted-foreground"
-                  data-testid="score-projection-loading"
-                >
-                  Working out what these changes would score...
-                </p>
-              ) : projection.kind === "unavailable" ? (
-                /* Said plainly rather than left as a caption that silently
-                   vanished -- and said WITHOUT a retry button, because a
-                   retry is another paid call for a number she can do
-                   without; the suggestions below are unaffected. */
-                <p
-                  className="mb-4 text-xs text-muted-foreground"
-                  data-testid="score-projection-unavailable"
-                >
-                  Couldn't work out a score for these changes. The suggestions below are unaffected.
-                </p>
-              ) : null}
               {activeReviewPhase.skipped ? (
                 <p className="text-sm text-muted-foreground" data-testid="skipped-message">
                   {activeReviewPhase.skipped.reason === "empty_resume" &&
