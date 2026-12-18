@@ -533,10 +533,17 @@ describe("a reply that cannot be used", () => {
 // --------------------------------------------------------------------------
 describe("the positioning", () => {
   it("asks for the position BEFORE any change, and requires it", () => {
-    // Property ORDER is the mechanism, not cosmetics: a JSON reply is
-    // written in schema order, so this is what makes "decide first" mean
-    // anything at all. A positioning emitted after twelve changes would be
-    // a summary of decisions already made.
+    // Property ORDER is the only ordering lever we have -- but do NOT
+    // overstate it, as an earlier version of this comment did. The
+    // structured-output docs say nothing about key emission order and JSON
+    // objects are unordered, so schema-order emission is a strong tendency,
+    // not a contract (fable review of 7bc03a9 checked the live docs).
+    // Separately, this model runs adaptive thinking at effort "high", so
+    // the positioning is decided before any output token regardless of
+    // where the key sits. What ordering buys is that the LABEL CONDITIONS
+    // THE CHANGE TEXT THAT FOLLOWS, rather than being a summary written
+    // after twelve decisions were already made. That is real and modest.
+    // Worth keeping and worth pinning; not worth calling the mechanism.
     expect(Object.keys(TAILORING_SCHEMA.properties)).toEqual(["positioning", "changes"]);
     expect(TAILORING_SCHEMA.required).toEqual(["positioning", "changes"]);
     // Still no score and still no insertion, with a second top-level field
