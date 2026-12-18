@@ -2699,6 +2699,29 @@ export function ApplicationRow({
   const showTailorResume = status === null || !TAILORING_INELIGIBLE_STATUSES.includes(status);
 
   /**
+   * Whether the forced line break below should exist at all (ticket
+   * e270207, corrected after its own batch's review found the two
+   * tickets interacting).
+   *
+   * The break's whole job is to stop the badge competing with the
+   * BUTTONS for the first line. With no buttons there is nothing to be
+   * pushed clear of -- and the span is not free: it takes line 1 at zero
+   * height, so `gap-2`'s 8px row-gap then drops the badge onto line 2
+   * with empty space above it, sitting ~8px lower than every other row
+   * and out of line with the company and role text.
+   *
+   * That case is reachable and Nicole creates it herself: on a
+   * `not_interested` row, Apply-manually, Apply-for-me and Not-interested
+   * are all off (DISMISSIBLE_STATUSES is backlog/needs_action only), and
+   * ticket 0483591 in this same batch removed the last one, Tailor
+   * resume. So the cluster becomes break-plus-badge and the badge drops.
+   * A batch about things NOT moving would have shipped a new thing
+   * moving, on every job she has ever dismissed.
+   */
+  const showActionsBadgeBreak =
+    isDismissible || showApplyForMe || showApplyManually || showTailorResume;
+
+  /**
    * Scaffolding-only click handler (ticket ae8519d): no API call, no
    * navigation, no status change -- just a brief "coming soon" message,
    * confirmed with Nicole as this ticket's resolved open question (see the
@@ -3031,7 +3054,9 @@ export function ApplicationRow({
             the row's top by `items-start` on the header row above --
             unaffected by the badge's width or whether it wraps.
           */}
-          <span aria-hidden="true" className="h-0 basis-full" data-testid="actions-badge-break" />
+          {showActionsBadgeBreak ? (
+            <span aria-hidden="true" className="h-0 basis-full" data-testid="actions-badge-break" />
+          ) : null}
           <Badge
             variant={meta?.variant ?? "default"}
             data-testid="status-badge"
