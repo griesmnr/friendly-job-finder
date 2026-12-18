@@ -500,7 +500,7 @@ describe("a reply that cannot be used", () => {
       { type: "fallback" },
       { type: "text", text: JSON.stringify({ changes: [billingChange()] }), citations: null },
     ] as unknown as BetaMessage["content"]);
-    expect(parseTailoringResponse(reply)).toHaveLength(1);
+    expect(parseTailoringResponse(reply).changes).toHaveLength(1);
   });
 
   it("ignores any extra field a reply carries, including a score it was told not to send", () => {
@@ -508,7 +508,7 @@ describe("a reply that cannot be used", () => {
       textReply({
         changes: [{ ...billingChange(), projectedScore: 91, operation: "insert_after" }],
       }),
-    );
+    ).changes;
     expect(Object.keys(change).sort()).toEqual([
       "originalText",
       "paragraphIndex",
@@ -516,6 +516,88 @@ describe("a reply that cannot be used", () => {
       "reason",
       "replacementText",
     ]);
+  });
+});
+
+// --------------------------------------------------------------------------
+// THE POSITIONING (ticket 7bc03a9).
+//
+// WHAT THESE TESTS PROVE AND WHAT THEY DO NOT. They prove the SHAPE: that
+// the schema asks for a positioning before it asks for any change, that the
+// preamble contains the instruction and still contains the independence
+// rule, and that the parser and the outcome carry the field through without
+// ever discarding a usable suggestion set over it. They prove NOTHING about
+// whether the live model actually picks one position and holds it, or
+// whether domain fit moves -- a prompt is not testable by assertion. That
+// measurement is scripts/eval-tailoring-suggestions.ts, run --live.
+// --------------------------------------------------------------------------
+describe("the positioning", () => {
+  it("asks for the position BEFORE any change, and requires it", () => {
+    // Property ORDER is the mechanism, not cosmetics: a JSON reply is
+    // written in schema order, so this is what makes "decide first" mean
+    // anything at all. A positioning emitted after twelve changes would be
+    // a summary of decisions already made.
+    expect(Object.keys(TAILORING_SCHEMA.properties)).toEqual(["positioning", "changes"]);
+    expect(TAILORING_SCHEMA.required).toEqual(["positioning", "changes"]);
+    // Still no score and still no insertion, with a second top-level field
+    // in the schema (the guards above re-run against the new shape).
+    const schema = JSON.stringify(TAILORING_SCHEMA);
+    expect(schema).not.toMatch(/score|percent|improve[md]/i);
+    expect(schema).not.toMatch(/insert|operation|after/i);
+  });
+
+  it("tells the model to choose one position and write every change to serve it", () => {
+    expect(TAILORING_PREAMBLE).toContain("DECIDE THE POSITIONING FIRST");
+    expect(TAILORING_PREAMBLE).toContain("decide what this posting wants this person to be");
+    // The named failure mode this instruction exists to replace.
+    expect(TAILORING_PREAMBLE).toContain("Do not pick a different emphasis for");
+  });
+
+  it("does NOT relax the independence rule in order to add a shared direction", () => {
+    // THE CONSTRAINT THAT MUST NOT MOVE. "Serve one story" must never
+    // become "these changes only make sense together": the user approves
+    // each change individually and may approve any subset, so a change that
+    // needs another one is unapprovable. The original rule, verbatim:
+    expect(TAILORING_PREAMBLE).toContain("Never write two changes that only");
+    expect(TAILORING_PREAMBLE).toContain(
+      "never refer to another change, and never rely on a change being approved.",
+    );
+    // And the new section restates it in its own terms rather than leaving
+    // the reader to reconcile two sections, naming the exact distinction:
+    // a direction every change points in, not a plan they carry out.
+    expect(TAILORING_PREAMBLE).toContain("EVERY CHANGE STILL STANDS COMPLETELY ALONE");
+    expect(TAILORING_PREAMBLE).toContain("never a plan the changes carry out");
+    expect(TAILORING_PREAMBLE).toContain("may not refer to");
+    // Approving a subset must weaken the lean, never break the document.
+    expect(TAILORING_PREAMBLE).toContain("Approving half of them");
+  });
+
+  it("carries the chosen position through the parser and into the outcome", async () => {
+    const { client } = fakeClient(
+      textReply({
+        positioning: "  Backend specialist with payments ownership  ",
+        changes: [billingChange()],
+      }),
+    );
+    const outcome = await createClaudeTailoringSuggester(client).suggest(input());
+    expect(outcome.status).toBe("suggested");
+    if (outcome.status !== "suggested") return;
+    expect(outcome.positioning).toBe("Backend specialist with payments ownership");
+    // It changed nothing about anchoring: the suggestion is resolved
+    // exactly as it is without a positioning.
+    expect(outcome.suggestions).toHaveLength(1);
+    expect(outcome.suggestions[0].suggestionId).toBe("word/document.xml#4");
+  });
+
+  it("never throws away a usable suggestion set over a missing or unusable label", () => {
+    // A caption is worth less than the most expensive call in the app.
+    // Missing, blank and wrong-typed all degrade to null -- not to
+    // invalid_shape, which would discard twelve approvable changes.
+    for (const positioning of [undefined, "", "   ", 7, { label: "backend" }, null]) {
+      const reply = parseTailoringResponse(textReply({ positioning, changes: [billingChange()] }));
+      expect(reply.positioning).toBeNull();
+      expect(reply.changes).toHaveLength(1);
+    }
   });
 });
 

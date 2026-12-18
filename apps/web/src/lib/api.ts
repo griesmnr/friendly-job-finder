@@ -1168,6 +1168,14 @@ export interface TailoringSuggestionsResponseDto {
   resumeId: string;
   status: "suggested" | "skipped";
   skippedReason: "disabled" | "empty_resume" | "empty_job_description" | null;
+  /**
+   * The story this set tells, as a short label to show ABOVE the cards
+   * (ticket 7bc03a9). A label and nothing more: every suggestion below it
+   * still stands on its own and any subset may be approved. Null when the
+   * server sent none (a skipped call always sends none) -- then nothing is
+   * shown, because it is a caption, not a gate.
+   */
+  positioning: string | null;
   suggestions: TailoringSuggestionDto[];
   refusals: TailoringRefusalDto[];
 }

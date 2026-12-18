@@ -179,6 +179,23 @@ export interface TailoringSuggestionsResponse {
    */
   status: "suggested" | "skipped";
   skippedReason: "disabled" | "empty_resume" | "empty_job_description" | null;
+  /**
+   * THE STORY THIS SET TELLS (ticket 7bc03a9, Nicole's decision 9): a short
+   * label, returned so the review UI can show the STRATEGY above the cards
+   * rather than leaving the user to infer it from twelve of them. A posting
+   * read as backend when she knows it is full-stack is then one second's
+   * reading, not a discovery made on card nine.
+   *
+   * A LABEL, NOT A BUNDLE. Every suggestion in `suggestions` still stands
+   * entirely on its own and any subset may be approved -- see
+   * src/resumes/tailoring.ts's header point 4b. Nothing downstream reads
+   * this field; it is not an input to generating, scoring or applying
+   * anything.
+   *
+   * Null when the model sent none, and always null for a skipped call --
+   * there was no call, so there is no story. A client shows nothing.
+   */
+  positioning: string | null;
   suggestions: TailoringSuggestion[];
   /**
    * NEVER COLLAPSED INTO THE ABSENCE OF SUGGESTIONS. "the model suggested
@@ -510,6 +527,8 @@ export function registerTailoredResumeRoutes(
           resumeId: resume.id,
           status: "skipped",
           skippedReason: outcome.reason,
+          // No call was made, so there is no story to show.
+          positioning: null,
           suggestions: [],
           refusals: [],
         };
@@ -519,6 +538,7 @@ export function registerTailoredResumeRoutes(
         resumeId: resume.id,
         status: "suggested",
         skippedReason: null,
+        positioning: outcome.positioning,
         suggestions: outcome.suggestions,
         refusals: outcome.refusals,
       };

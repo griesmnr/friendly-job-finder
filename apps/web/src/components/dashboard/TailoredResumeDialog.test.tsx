@@ -84,6 +84,7 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
         resumeId: "resume-1",
         status: "suggested",
         skippedReason: null,
+        positioning: null,
         suggestions: [makeSuggestion()],
         refusals: [],
       },
@@ -163,6 +164,7 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
         resumeId: "resume-1",
         status: "suggested",
         skippedReason: null,
+        positioning: null,
         suggestions: [
           makeSuggestion({
             placement: "relocated",
@@ -189,6 +191,7 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
         resumeId: "resume-1",
         status: "suggested",
         skippedReason: null,
+        positioning: null,
         suggestions: [],
         refusals: [
           { reason: "ambiguous_anchor", requestedAnchor: anchor("Worked on stuff.") },
@@ -215,6 +218,7 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
         resumeId: "resume-1",
         status: "suggested",
         skippedReason: null,
+        positioning: null,
         suggestions: [],
         refusals: [],
       },
@@ -235,6 +239,7 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
         resumeId: "resume-1",
         status: "suggested",
         skippedReason: null,
+        positioning: null,
         suggestions: [],
         refusals: [],
       },
@@ -274,6 +279,7 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
         resumeId: "resume-1",
         status: "suggested",
         skippedReason: null,
+        positioning: null,
         suggestions: [keep, stale],
         refusals: [],
       },
@@ -349,6 +355,7 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
         resumeId: "resume-1",
         status: "suggested",
         skippedReason: null,
+        positioning: null,
         suggestions: [stale],
         refusals: [],
       },
@@ -437,6 +444,7 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
         resumeId: "resume-1",
         status: "suggested",
         skippedReason: null,
+        positioning: null,
         suggestions,
         refusals: [],
       },
@@ -523,6 +531,7 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
         resumeId: "resume-1",
         status: "suggested",
         skippedReason: null,
+        positioning: null,
         suggestions: [makeSuggestion()],
         refusals: [],
       },
@@ -582,6 +591,7 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
         resumeId: "resume-1",
         status: "suggested",
         skippedReason: null,
+        positioning: null,
         suggestions: [makeSuggestion()],
         refusals: [],
       },
@@ -623,6 +633,7 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
         resumeId: "resume-1",
         status: "suggested",
         skippedReason: null,
+        positioning: null,
         suggestions: [makeSuggestion()],
         refusals: [],
       },
@@ -666,6 +677,7 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
         resumeId: "resume-1",
         status: "suggested",
         skippedReason: null,
+        positioning: null,
         suggestions: [makeSuggestion()],
         refusals: [],
       },
@@ -702,5 +714,81 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
     expect(screen.getByTestId("generate-tailored-resume-button")).not.toBeDisabled();
     fireEvent.click(screen.getByTestId("generate-tailored-resume-button"));
     await waitFor(() => expect(screen.getByTestId("tailoring-done")).toBeInTheDocument());
+  });
+  /**
+   * THE POSITIONING (ticket 7bc03a9, Nicole's decision 9): the strategy is
+   * reviewable, the same human-in-the-loop principle already applied to
+   * every individual change. If the model reads a posting as backend when
+   * she knows it is full-stack, she learns that in one second instead of
+   * twelve cards later -- which only works if it is ABOVE the cards.
+   */
+  it("shows the chosen positioning above the suggestions, as a label rather than a promise", async () => {
+    vi.mocked(requestTailoringSuggestions).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        status: "suggested",
+        skippedReason: null,
+        positioning: "Backend specialist with deep payments ownership",
+        suggestions: [makeSuggestion()],
+        refusals: [],
+      },
+    });
+    render(<TailoredResumeDialog application={makeApplication()} onClose={() => {}} />);
+
+    await waitFor(() => expect(screen.getByTestId("pick-resume-button")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("pick-resume-button"));
+
+    const summary = await screen.findByTestId("positioning-summary");
+    expect(screen.getByTestId("positioning-label")).toHaveTextContent(
+      "Backend specialist with deep payments ownership",
+    );
+    // ABOVE the cards, which is the entire reason it is shown at all.
+    const review = screen.getByTestId("suggestions-review");
+    expect(
+      summary.compareDocumentPosition(screen.getByTestId("suggestions-list")) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(review).toContainElement(summary);
+    // A LABEL, NOT A PROMISE. Nicole's own draft was "brand you as the
+    // perfect backend developer"; "perfect" promises an outcome this
+    // feature cannot guarantee. The copy must not claim one.
+    expect(summary.textContent ?? "").not.toMatch(/perfect|guarantee|will get you/i);
+    // And it says the thing that keeps the independence rule visible to
+    // the user: the changes lean one way, each is still hers alone.
+    expect(screen.getByTestId("positioning-caption")).toHaveTextContent(
+      "Each one still stands on its own",
+    );
+
+    // IT GATES NOTHING: approving a single change still works exactly as
+    // it does without a positioning.
+    fireEvent.click(screen.getByTestId("approve-suggestion-button"));
+    expect(screen.getByTestId("generate-tailored-resume-button")).not.toBeDisabled();
+  });
+
+  it("shows nothing at all when the server sent no positioning, rather than an empty heading", async () => {
+    // Null is not an error state (the server degrades to it rather than
+    // throwing a usable suggestion set away), so it gets no error copy and
+    // no placeholder.
+    vi.mocked(requestTailoringSuggestions).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        status: "suggested",
+        skippedReason: null,
+        positioning: null,
+        suggestions: [makeSuggestion()],
+        refusals: [],
+      },
+    });
+    render(<TailoredResumeDialog application={makeApplication()} onClose={() => {}} />);
+
+    await waitFor(() => expect(screen.getByTestId("pick-resume-button")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("pick-resume-button"));
+
+    await waitFor(() => expect(screen.getByTestId("suggestions-list")).toBeInTheDocument());
+    expect(screen.queryByTestId("positioning-summary")).not.toBeInTheDocument();
   });
 });

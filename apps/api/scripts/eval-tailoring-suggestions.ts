@@ -114,6 +114,16 @@ async function run(constraint: TailoringLengthConstraint, label: string): Promis
   console.log(
     `\n[${label}] ${outcome.suggestions.length} suggestion(s), ${outcome.refusals.length} refusal(s)`,
   );
+  // THE POSITIONING (ticket 7bc03a9), printed first because it is what the
+  // rest of the run is supposed to serve: reading the changes below against
+  // the story they claim to tell is the only way to see whether the
+  // instruction actually took. A missing one is a prompt bug -- the schema
+  // requires the field.
+  console.log(`  positioning: ${outcome.positioning ?? "(none returned)"}`);
+  if (outcome.positioning === null) {
+    failures++;
+    console.log("  - NO POSITIONING RETURNED, though the schema requires it");
+  }
   for (const suggestion of outcome.suggestions) {
     const originalLength = suggestion.actualAnchor.expectedText.length;
     const ratio = suggestion.replacementText.length / originalLength;

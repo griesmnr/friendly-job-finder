@@ -14,6 +14,8 @@ import {
 } from "../src/db/queries.js";
 import type { AnthropicMessagesClient } from "../src/integrations/anthropic/client.js";
 import { SCORING_MODEL } from "../src/matching/scoring.js";
+import type { ApprovedTailoringChange } from "../src/resumes/docx-edit.js";
+import { applyApprovedTailoring } from "../src/resumes/docx-edit.js";
 import { DOCUMENT_XML_PART, DOCX_CONTENT_TYPE } from "../src/resumes/docx-text.js";
 import type {
   ApprovedSuggestionInput,
@@ -214,6 +216,7 @@ describe("the round trip, end to end", () => {
     ];
     const { suggester, inputs } = fakeSuggester({
       status: "suggested",
+      positioning: "Payments-platform specialist, not a generalist",
       suggestions: offered,
       refusals: [],
     });
@@ -229,6 +232,12 @@ describe("the round trip, end to end", () => {
       const set = suggested.json<TailoringSuggestionsResponse>();
       expect(set.status).toBe("suggested");
       expect(set.suggestions).toHaveLength(3);
+      // THE STORY THE SET TELLS comes back with it (ticket 7bc03a9), so the
+      // review UI can show the strategy above the cards. Everything below
+      // this line is the proof that it is only a LABEL: a strict subset of
+      // the same set still applies, on its own, with every other paragraph
+      // byte-identical.
+      expect(set.positioning).toBe("Payments-platform specialist, not a generalist");
       // The engine saw the stored resume's own handles and the stored
       // posting, which is the whole point of the extract step.
       expect(inputs[0].jobDescription).toBe(JOB_DESCRIPTION);
@@ -309,6 +318,70 @@ describe("the round trip, end to end", () => {
       expect(record2.json<TailoredResumeResponse>().id).toBe(record.id);
     } finally {
       await app.close();
+    }
+  });
+});
+
+// --------------------------------------------------------------------------
+// ONE STORY, STILL INDEPENDENTLY APPROVABLE (ticket 7bc03a9).
+//
+// The prompt now asks the model to pick a position and write every change
+// to serve it. The constraint that must not move is that each change still
+// stands alone: the user approves them one at a time and may approve ANY
+// subset, so "serve one story" must never become "these changes only make
+// sense together". The structural half of that is checkable here, without
+// a model: a set of same-direction changes is applied in EVERY subset, and
+// each one has to land cleanly, touch only its own paragraph and leave the
+// rest of the document byte-identical.
+//
+// WHAT THIS DOES NOT PROVE: that the model's prose is coherent in a subset.
+// It cannot -- the suggestions here are fixtures. What it does prove is
+// that nothing in the machinery makes a subset invalid, which is why
+// approving half of a leaning set yields a resume that leans less rather
+// than one that is broken.
+// --------------------------------------------------------------------------
+describe("one story, any subset", () => {
+  it("applies every subset of a same-direction set cleanly, touching only the approved paragraphs", () => {
+    // All three lean the same way (payments/backend ownership) and not one
+    // of them mentions, needs or sets up another.
+    const story = new Map<number, string>([
+      [1, "Staff Engineer with eight years owning payment and billing systems."],
+      [2, "Owned the payment reconciliation service handling 40k transactions a day."],
+      [3, "Mentored four engineers on the payments platform through promotion."],
+    ]);
+    const indices = [...story.keys()];
+    const original = buildTestDocx(RESUME_PARAGRAPHS);
+    const before = rawParagraphs(original);
+
+    // Every subset, the empty one and the full one included: 2^3 = 8.
+    for (let mask = 0; mask < 1 << indices.length; mask += 1) {
+      const subset = indices.filter((_, bit) => (mask & (1 << bit)) !== 0);
+      const changes: ApprovedTailoringChange[] = subset.map((index) => ({
+        actualAnchor: {
+          part: DOCUMENT_XML_PART,
+          paragraphIndex: index,
+          expectedText: RESUME_PARAGRAPHS[index],
+        },
+        replacementText: story.get(index) as string,
+      }));
+      const written = applyApprovedTailoring(original, changes);
+
+      expect(written.failure).toBeNull();
+      // Not one change in the set needed any other change to be approved.
+      expect(written.refused).toEqual([]);
+      expect(written.applied.map((entry) => entry.paragraphIndex)).toEqual(subset);
+
+      const after = rawParagraphs(written.bytes as Buffer);
+      expect(after).toHaveLength(before.length);
+      for (let index = 0; index < before.length; index += 1) {
+        if (subset.includes(index)) {
+          expect(after[index]).toContain(story.get(index) as string);
+        } else {
+          // Including the paragraphs of the changes NOT in this subset:
+          // rejecting one leaves its paragraph exactly as the user wrote it.
+          expect(after[index]).toBe(before[index]);
+        }
+      }
     }
   });
 });
@@ -423,11 +496,13 @@ describe("refusals are not silence", () => {
       expectedText: "A paragraph this resume does not have.",
     };
     const nothing = signedInApp(
-      fakeSuggester({ status: "suggested", suggestions: [], refusals: [] }).suggester,
+      fakeSuggester({ status: "suggested", positioning: null, suggestions: [], refusals: [] })
+        .suggester,
     );
     const unanchorable = signedInApp(
       fakeSuggester({
         status: "suggested",
+        positioning: null,
         suggestions: [],
         refusals: [
           { reason: "unresolvable_anchor", requestedAnchor: anchor },
@@ -474,6 +549,8 @@ describe("refusals are not silence", () => {
       const body = response.json<TailoringSuggestionsResponse>();
       expect(body.status).toBe("skipped");
       expect(body.skippedReason).toBe("disabled");
+      // No call was made, so there is no story to show either.
+      expect(body.positioning).toBeNull();
     } finally {
       await app.close();
     }
@@ -486,7 +563,8 @@ describe("ownership", () => {
     const intruder = await seedUser("intruder@example.test");
     const offered = [suggestion(1, APPROVED_TEXT.get(1) as string)];
     const app = signedInApp(
-      fakeSuggester({ status: "suggested", suggestions: offered, refusals: [] }).suggester,
+      fakeSuggester({ status: "suggested", positioning: null, suggestions: offered, refusals: [] })
+        .suggester,
     );
     try {
       // The owner generates a real tailored resume first, so the GET
