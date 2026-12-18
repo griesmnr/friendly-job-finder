@@ -71,9 +71,22 @@ const COLUMN = "component_scores";
  * drives its per-resume bars from the user's CHECKED RESUMES via a LEFT
  * JOIN (listResumeScoresForApplications), so a pair with no row renders as
  * "Scoring..." -- the same thing it rendered the day the re-score pass was
- * built for. A user looking at the dashboard between this migration and
- * the sweep catching up sees some real bars and some pending ones, which
- * is a state that has always been reachable.
+ * built for.
+ *
+ * BUT THE REFILL IS NOT AUTOMATIC, AND AN EARLIER VERSION OF THIS COMMENT
+ * IMPLIED IT WAS. Corrected after the fable review of 5d0c45f. There is no
+ * timer and no background job: sweepMissingScores is dispatched only from
+ * the scheduler's post-run hook, and the only caller of trigger() is
+ * POST /search/run (apps/api/src/search/routes.ts:52). So after this
+ * migration EVERY bar on EVERY user's dashboard reads "Scoring..." until
+ * that user runs a search themselves -- not "some real bars and some
+ * pending ones", all of them. And the sweep takes at most
+ * MISSING_SCORE_SWEEP_CAP = 60 pairs per run, so a user with more pairs
+ * than that needs more than one search.
+ *
+ * THE OPERATIONAL STEP, stated because it is a step and not a consequence:
+ * after deploying this, each user must run a search to get their scores
+ * back. Nobody can do it on their behalf.
  *
  * THE DOWN MIGRATION CANNOT RESTORE THEM. It drops the column; the deleted
  * rows are gone either way, and after a down the sweep refills them with
