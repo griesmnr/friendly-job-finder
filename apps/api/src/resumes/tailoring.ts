@@ -475,8 +475,13 @@ export const TAILORING_PREAMBLE = [
   "the vocabulary it repeats; what the resume actually evidences decides which readings are",
   "available at all. Write that choice into `positioning` as a short label the user will read.",
   "Then write each change as the version of its paragraph that this position would want: lead",
-  "with the facts this position makes relevant, name the same work in this position's",
-  "vocabulary, and let what it makes secondary recede. Do not pick a different emphasis for",
+  "with the facts this position makes relevant, and name the same work in this position's",
+  "vocabulary. REORDER AND RENAME, NEVER DROP: the position decides what comes FIRST in a",
+  "sentence, never what survives it. Every fact, number, tool and duration in the original",
+  "paragraph must still be present in your replacement, however far down it ends up. A",
+  "sentence that is sharper because it says LESS is not a tailored sentence, it is a shorter",
+  "one, and the evidence it threw away is exactly what a reader uses to judge how deep this",
+  "person's experience runs. Do not pick a different emphasis for",
   "each paragraph -- that is the mediocre default, and it is what this instruction replaces.",
   "",
   "AND EVERY CHANGE STILL STANDS COMPLETELY ALONE",
@@ -588,7 +593,10 @@ export function buildTailoringSuffix(paragraphs: ResumeParagraph[], input: Tailo
           "`maxReplacementChars`. Your replacement for that paragraph must be AT MOST that many",
           "characters; aim at or below the original length rather than at the ceiling. A longer",
           "replacement is discarded outright, so a tighter rewrite that survives is worth more",
-          "than a better one that does not. Say less rather than running over.",
+          "than a better one that does not. If you cannot keep every fact in the original",
+          "within that ceiling, LEAVE THAT PARAGRAPH ALONE rather than dropping one -- a",
+          "paragraph that is already a good match is a legitimate outcome, and a replacement",
+          "that fits by deleting a number, a tool or a duration costs more than it buys.",
         ];
 
   const jobDescription =
