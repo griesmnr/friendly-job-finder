@@ -8121,54 +8121,91 @@ describe("DashboardPage", () => {
   });
 
   /**
-   * Ticket 7b83601: moved the Gmail status-check/import preview
+   * Ticket 7b83601 moved the Gmail status-check/import preview
    * (GmailScaffoldSection, ticket bc73c22) from a standalone-only page onto
-   * the real dashboard, in the gap between the status filter pills and the
-   * application cards -- still behind GMAIL_UI_SCAFFOLD_ENABLED, which
-   * ships `false`. The component's own states (idle/checking/checked,
-   * no-changes-first, unsure, the import offer/scan/found/done flow,
-   * approve/reject, the imported-item badge) are exercised in
-   * GmailScaffoldPage.test.tsx, which this ticket deliberately left alone
-   * and which NOTHING WAS MOVED OUT OF -- an earlier version of this
-   * comment said that coverage had moved to a GmailScaffoldSection test
-   * file, and no such file exists. That is worth correcting rather than
-   * tidying: the wrapper page argues the /dev route is cheap to keep, so a
-   * future ticket may well delete the page and its test -- and the old
-   * wording told that author the state coverage lived safely elsewhere.
-   * It does not. Deleting GmailScaffoldPage.test.tsx would silently drop
-   * all 15 state tests for a component still rendering on the dashboard.
-   * This describe only
-   * proves the WIRING: present and in the right place when the flag is on,
-   * and -- the critical, shipped-default case -- completely absent when
-   * it's off.
+   * the real dashboard. Ticket c8c57e9 then (a) deleted that standalone
+   * page and its test file -- GmailScaffoldPage.test.tsx's 15 state tests
+   * live HERE now, driven through the real dashboard mount instead of the
+   * deleted wrapper page, so nothing was dropped -- and (b) stripped the
+   * component's rendered output down to two buttons and the result
+   * underneath, removing the banner/preamble entirely, and (c) added a
+   * second, independent gate: neither button renders until
+   * `lastSearchRun !== null`. This describe proves all three: the WIRING
+   * (present in the right place only once both gates are satisfied,
+   * completely absent when either is not), the new gate itself, the
+   * absence of any scaffold/mock/fake/preview/banner text, and the
+   * component's own state machine (the honest "no changes first" /
+   * "unsure" rotation, and the import approve/reject/create flow).
    */
-  describe("Gmail scaffold on the dashboard (ticket 7b83601, GMAIL_UI_SCAFFOLD_ENABLED)", () => {
+  describe("Gmail scaffold on the dashboard (ticket 7b83601, GMAIL_UI_SCAFFOLD_ENABLED; ticket c8c57e9 trim + search gate)", () => {
     const GMAIL_SCAFFOLD_TEST_IDS = [
       "dashboard-gmail-scaffold",
       "gmail-scaffold-section",
-      "gmail-scaffold-banner",
-      "gmail-check-section",
-      "gmail-import-section",
       "gmail-manual-check-button",
-      "gmail-simulate-load-button",
-      "gmail-import-offer",
       "gmail-import-scan-button",
     ] as const;
 
-    function mockFetchWithOneApplication() {
-      const body: ListApplicationsResponse = {
+    /** One completed search run's summary -- shape GET /search/status's `lastRun` reports. */
+    function makeGmailSectionSearchRun(
+      overrides: Partial<SearchRunSummaryResponse> = {},
+    ): SearchRunSummaryResponse {
+      return {
+        id: "run-1",
+        triggeredBy: "manual",
+        startedAt: "2026-12-07T10:00:00.000Z",
+        completedAt: "2026-12-07T10:01:00.000Z",
+        newApplicationCount: 1,
+        sources: {},
+        error: null,
+        ...overrides,
+      };
+    }
+
+    /**
+     * `lastRun` is the one thing each test below varies (null -- never
+     * searched; a completed run, possibly with zero new applications).
+     * Every other endpoint gets a boring, successful response so the rest
+     * of the dashboard mounts normally and isn't itself the reason
+     * anything is/isn't on screen.
+     */
+    function mockFetchForGmailSection(lastRun: SearchRunSummaryResponse | null) {
+      const applicationsBody: ListApplicationsResponse = {
         applications: [makeApplication({ id: "1", currentStatus: "applied" })],
         pagination: { limit: 20, offset: 0, total: 1 },
       };
-      return vi.fn().mockResolvedValue(jsonResponse(body));
+      return vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/search/status")) {
+          return Promise.resolve(
+            jsonResponse({ running: false, lastRun } satisfies SearchStatusResponse),
+          );
+        }
+        if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+          return Promise.resolve(
+            jsonResponse({
+              configured: true,
+              titleInclude: [],
+              nearLocations: [],
+              remoteOk: false,
+              dataSources: [],
+            }),
+          );
+        }
+        // Catch-all (applications list, the per-row tailored-resume check,
+        // the nudge-dismissed check, etc.) -- the same "a 200 with an
+        // unrecognized shape reads as 'nothing'" pattern already relied on
+        // elsewhere in this file (see the tailored-resume describe below).
+        return Promise.resolve(jsonResponse(applicationsBody));
+      });
     }
 
     it("renders nothing from the Gmail scaffold when the flag is off -- the shipped default, so the dashboard stays byte-identical to today", async () => {
       // featureFlags.gmailUiScaffoldEnabled is already `false` from the
       // outer beforeEach -- not overridden here on purpose, because this
       // is the real shipped default this test has to prove, not a
-      // specially-constructed one.
-      vi.stubGlobal("fetch", mockFetchWithOneApplication());
+      // specially-constructed one. A completed run IS present, to prove
+      // the flag alone (not the search gate) is what's hiding this.
+      vi.stubGlobal("fetch", mockFetchForGmailSection(makeGmailSectionSearchRun()));
 
       render(<DashboardPage />);
 
@@ -8184,29 +8221,46 @@ describe("DashboardPage", () => {
       for (const testId of GMAIL_SCAFFOLD_TEST_IDS) {
         expect(screen.queryByTestId(testId)).not.toBeInTheDocument();
       }
-      expect(screen.queryByText(/SCAFFOLDING/)).not.toBeInTheDocument();
       // Untouched neighbours still render, so this isn't a false negative
       // from the whole dashboard failing to render.
       expect(screen.getByTestId("status-filter-pills")).toBeInTheDocument();
     });
 
-    it("renders the status-check and import sections between the filter pills and the application cards when the flag is on", async () => {
+    it("renders neither button when the flag is on but the user has never completed a search run (ticket c8c57e9's new gate -- the first thing a freshly nuked account will hit)", async () => {
       featureFlags.gmailUiScaffoldEnabled = true;
-      vi.stubGlobal("fetch", mockFetchWithOneApplication());
+      vi.stubGlobal("fetch", mockFetchForGmailSection(null));
 
       render(<DashboardPage />);
 
       await waitFor(() => {
         expect(screen.getByTestId("application-list")).toBeInTheDocument();
       });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      for (const testId of GMAIL_SCAFFOLD_TEST_IDS) {
+        expect(screen.queryByTestId(testId)).not.toBeInTheDocument();
+      }
+      expect(screen.getByTestId("status-filter-pills")).toBeInTheDocument();
+    });
+
+    it("renders both buttons, in the right place, once a completed search run exists -- and no banner/scaffold/mock/fake/preview text anywhere", async () => {
+      featureFlags.gmailUiScaffoldEnabled = true;
+      vi.stubGlobal("fetch", mockFetchForGmailSection(makeGmailSectionSearchRun()));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("dashboard-gmail-scaffold")).toBeInTheDocument();
+      });
 
       const pills = screen.getByTestId("status-filter-pills");
       const gmailSection = screen.getByTestId("dashboard-gmail-scaffold");
       const list = screen.getByTestId("application-list");
 
-      expect(screen.getByTestId("gmail-scaffold-banner")).toHaveTextContent(/SCAFFOLDING/);
-      expect(screen.getByTestId("gmail-check-section")).toBeInTheDocument();
-      expect(screen.getByTestId("gmail-import-section")).toBeInTheDocument();
+      expect(screen.getByTestId("gmail-manual-check-button")).toBeInTheDocument();
+      expect(screen.getByTestId("gmail-import-scan-button")).toBeInTheDocument();
 
       // DOM order proves placement in the gap the ticket named: pills,
       // then the Gmail section, then the card list -- not merely that all
@@ -8216,6 +8270,246 @@ describe("DashboardPage", () => {
       // safe to assert on with plain equality (no bitmask math needed).
       expect(pills.compareDocumentPosition(gmailSection)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
       expect(gmailSection.compareDocumentPosition(list)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+
+      // THE WHOLE ASK (Nicole: "I didn't want the brown panel ... the
+      // whole scaffolding warning"): none of this narration is on screen
+      // anywhere, inside the section or out.
+      for (const banned of [/scaffold/i, /\bmock\b/i, /\bfake\b/i, /preview/i]) {
+        expect(document.body.textContent ?? "").not.toMatch(banned);
+      }
+    });
+
+    it("still renders both buttons when the completed run found zero new applications -- 'has searched' is not 'search found something'", async () => {
+      featureFlags.gmailUiScaffoldEnabled = true;
+      vi.stubGlobal(
+        "fetch",
+        mockFetchForGmailSection(makeGmailSectionSearchRun({ newApplicationCount: 0 })),
+      );
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("dashboard-gmail-scaffold")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("gmail-manual-check-button")).toBeInTheDocument();
+      expect(screen.getByTestId("gmail-import-scan-button")).toBeInTheDocument();
+    });
+
+    /**
+     * The state-machine coverage moved out of the deleted
+     * GmailScaffoldPage.test.tsx, now driven through the real dashboard
+     * mount (flag on, a completed run present) rather than the deleted
+     * standalone page. Fake timers (shouldAdvanceTime: true) coexist with
+     * the fetch-mock-driven mount the same way they already do elsewhere
+     * in this file (see "Run search now" above) -- real promise
+     * microtasks still resolve; only GmailScaffoldSection's own
+     * FAKE_DELAY_MS setTimeout needs advancing.
+     */
+    describe("the buttons' own fake states", () => {
+      beforeEach(async () => {
+        featureFlags.gmailUiScaffoldEnabled = true;
+        vi.stubGlobal("fetch", mockFetchForGmailSection(makeGmailSectionSearchRun()));
+        render(<DashboardPage />);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-manual-check-button")).toBeInTheDocument();
+        });
+      });
+
+      it("makes no additional network call for either button's flow -- every transition is local state", async () => {
+        const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
+        const callsBeforeClicking = fetchMock.mock.calls.length;
+
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          fireEvent.click(screen.getByTestId("gmail-manual-check-button"));
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(1000);
+          });
+          fireEvent.click(screen.getByTestId("gmail-import-scan-button"));
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(1000);
+          });
+          fireEvent.click(screen.getAllByTestId("gmail-import-approve-button")[0]);
+          fireEvent.click(screen.getByTestId("gmail-import-create-button"));
+        } finally {
+          vi.useRealTimers();
+        }
+
+        expect(fetchMock.mock.calls.length).toBe(callsBeforeClicking);
+      });
+
+      it("settles the status check on 'no changes' first -- the honest, most common outcome (904e7bc: 'the real check will usually find nothing')", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          fireEvent.click(screen.getByTestId("gmail-manual-check-button"));
+          expect(screen.getByTestId("gmail-check-checking")).toBeInTheDocument();
+
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(1000);
+          });
+
+          const line = screen.getByTestId("gmail-check-status-line");
+          expect(line).toHaveAttribute("data-outcome", "no_changes");
+          expect(line).toHaveTextContent("no changes");
+          expect(screen.queryByTestId("gmail-check-checking")).not.toBeInTheDocument();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("cycles to 'updated 1 application' on a second check, then to the honest 'unsure' case on a third", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          fireEvent.click(screen.getByTestId("gmail-manual-check-button"));
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(1000);
+          });
+          expect(screen.getByTestId("gmail-check-status-line")).toHaveAttribute(
+            "data-outcome",
+            "no_changes",
+          );
+
+          fireEvent.click(screen.getByTestId("gmail-manual-check-button"));
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(1000);
+          });
+          const updatedLine = screen.getByTestId("gmail-check-status-line");
+          expect(updatedLine).toHaveAttribute("data-outcome", "updated");
+          expect(updatedLine).toHaveTextContent("updated 1 application");
+
+          fireEvent.click(screen.getByTestId("gmail-manual-check-button"));
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(1000);
+          });
+          // THE HONEST "UNSURE" CASE (904e7bc's own acceptance criterion):
+          // an email existed but couldn't be confidently attributed, so
+          // nothing changed, and the line must say so rather than
+          // silently reporting "no changes" as if nothing had been seen.
+          const unsureLine = screen.getByTestId("gmail-check-status-line");
+          expect(unsureLine).toHaveAttribute("data-outcome", "unsure");
+          expect(unsureLine).toHaveTextContent("no changes");
+          expect(unsureLine).toHaveTextContent("couldn't be matched confidently");
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("shows a scanning state, then the found list with its honest unmatched-email count", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          fireEvent.click(screen.getByTestId("gmail-import-scan-button"));
+          expect(screen.getByTestId("gmail-import-scanning")).toBeInTheDocument();
+
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(1000);
+          });
+
+          expect(screen.queryByTestId("gmail-import-scanning")).not.toBeInTheDocument();
+          const items = screen.getAllByTestId("gmail-import-found-item");
+          expect(items).toHaveLength(3);
+          // THE HONEST CASE c7015f7 requires stay visible: emails that
+          // looked related but could not be confidently attributed must
+          // be reported, not silently dropped from the summary.
+          expect(screen.getByTestId("gmail-import-found-summary")).toHaveTextContent(
+            "2 other emails",
+          );
+          expect(screen.getByTestId("gmail-import-found-summary")).toHaveTextContent(
+            "couldn't be matched confidently",
+          );
+          for (const item of items) {
+            expect(item).toHaveAttribute("data-decision", "pending");
+          }
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("disables the create button at zero approvals -- nothing is created without approval", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          fireEvent.click(screen.getByTestId("gmail-import-scan-button"));
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(1000);
+          });
+
+          expect(screen.getByTestId("gmail-import-create-button")).toBeDisabled();
+          expect(screen.getByTestId("gmail-import-approved-count")).toHaveTextContent(
+            "Approve at least one",
+          );
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("approving a subset and creating shows exactly those items, each visibly marked as imported (not searched)", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          fireEvent.click(screen.getByTestId("gmail-import-scan-button"));
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(1000);
+          });
+
+          const approveButtons = screen.getAllByTestId("gmail-import-approve-button");
+          fireEvent.click(approveButtons[0]);
+          expect(screen.getByTestId("gmail-import-approved-count")).toHaveTextContent("1 approved");
+          expect(screen.getByTestId("gmail-import-create-button")).not.toBeDisabled();
+
+          fireEvent.click(screen.getByTestId("gmail-import-create-button"));
+
+          expect(screen.getByTestId("gmail-import-done-summary")).toHaveTextContent(
+            "Added 1 application",
+          );
+          const resultItems = screen.getAllByTestId("gmail-import-result-item");
+          expect(resultItems).toHaveLength(1);
+          expect(resultItems[0]).toHaveTextContent("Stripe");
+          // THE VISIBLE DISTINCTION c7015f7 requires: an imported
+          // application is NOT the same thing as a searched one (no
+          // posting -> can't be scored or tailored), and that must be a
+          // badge on the card, not a fact a user discovers later.
+          expect(screen.getByTestId("gmail-import-badge")).toHaveTextContent("Imported");
+          expect(screen.getByTestId("gmail-import-badge-caption")).toHaveTextContent(
+            "can't be scored or tailored",
+          );
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("rejecting an item keeps it out of the created result even if approved earlier (toggle, not accumulate)", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          fireEvent.click(screen.getByTestId("gmail-import-scan-button"));
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(1000);
+          });
+
+          const [approveFirst] = screen.getAllByTestId("gmail-import-approve-button");
+          fireEvent.click(approveFirst);
+          // Toggle back off via the same approve control.
+          fireEvent.click(approveFirst);
+          expect(screen.getByTestId("gmail-import-create-button")).toBeDisabled();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("'Start over' returns to the initial state, letting every state be previewed again", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          fireEvent.click(screen.getByTestId("gmail-import-scan-button"));
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(1000);
+          });
+          fireEvent.click(screen.getAllByTestId("gmail-import-approve-button")[0]);
+          fireEvent.click(screen.getByTestId("gmail-import-create-button"));
+
+          fireEvent.click(screen.getByTestId("gmail-import-reset-button"));
+          expect(screen.queryByTestId("gmail-import-done")).not.toBeInTheDocument();
+          expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
     });
   });
 

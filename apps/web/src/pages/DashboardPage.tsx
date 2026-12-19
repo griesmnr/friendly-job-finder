@@ -2447,20 +2447,28 @@ export default function DashboardPage() {
               Ticket 7b83601: Nicole asked to judge the Gmail status-check
               and email-import preview (GmailScaffoldSection, ticket
               bc73c22) IN SITU on the real dashboard, with her real
-              applications around it, rather than on the standalone
-              /dev/gmail-scaffold page alone -- she named exactly this gap,
-              between the status filter pills above and the application
-              cards below, as the spot. Still gated by
-              GMAIL_UI_SCAFFOLD_ENABLED (ships `false`), so a real user's
-              dashboard renders nothing extra here -- see that flag's own
-              comment in lib/features.ts and GmailScaffoldSection.tsx's
-              module comment for the full unreachability argument and what
-              every state previews. Placement relative to "Run search now"
-              above is explicitly not settled by this ticket -- here is
-              "somewhere sensible" for an experiment Nicole is still
-              judging, not a final layout call.
+              applications around it -- she named exactly this gap, between
+              the status filter pills above and the application cards
+              below, as the spot. Still gated by GMAIL_UI_SCAFFOLD_ENABLED
+              (ships `false`), so a real user's dashboard renders nothing
+              extra here -- see that flag's own comment in lib/features.ts
+              and GmailScaffoldSection.tsx's module comment for the full
+              unreachability argument and what every state previews.
+              Placement relative to "Run search now" above is explicitly
+              not settled by this ticket -- here is "somewhere sensible"
+              for an experiment Nicole is still judging, not a final layout
+              call.
+
+              Ticket c8c57e9 added the second half of this condition:
+              `lastSearchRun !== null`. Neither button renders until the
+              user has a completed search run on record, even with the
+              flag on -- a brand-new account must reach "Run search now"
+              before it reaches anything Gmail-related. A run that
+              completed with `newApplicationCount: 0` still counts; this is
+              deliberately not a result-count check, only a "has searched
+              at all" one.
             */}
-            {GMAIL_UI_SCAFFOLD_ENABLED && (
+            {GMAIL_UI_SCAFFOLD_ENABLED && lastSearchRun !== null && (
               <div className="mb-4" data-testid="dashboard-gmail-scaffold">
                 <GmailScaffoldSection />
               </div>
