@@ -89,10 +89,22 @@ import { cn } from "@/lib/utils";
  *   just true of the eventual backend.
  *
  * c7015f7 also records an OPEN, unanswered design question -- what happens
- * when a real import finds 200 emails, not 3, and a single approve-at-the-
- * bottom button stops being usable -- which this mock deliberately does not
- * resolve. Keep this section's shape (one small found-list, one button) as
- * it is; do not implement an answer to that question here.
+ * when a real import finds 200 emails, not 3, and a per-row approve/reject
+ * list stops being scannable at a glance -- which this mock deliberately
+ * does not resolve. Keep this section's found-list modest (3 items); do not
+ * implement an answer to that question here.
+ *
+ * TICKET e0eaaf8 (round 2, Nicole's reaction to the dashboard as shipped by
+ * c8c57e9): no more batch "add approved" button at the bottom of the found
+ * list. Approving a row commits it on the spot -- the row immediately shows
+ * an "Added" state (and, since an imported application has no job posting,
+ * the same "Imported" badge/caption that used to live in a separate
+ * done-phase summary). Rejecting a row shows "Skipped" on the spot. The
+ * list stays on screen either way so Nicole can see what she just did; one
+ * "Done" control clears back to the two top-level buttons. This is still
+ * per-item approval, not weakened -- she decides each row individually,
+ * same as before. The only thing that changed is WHEN the decision takes
+ * effect (immediately) rather than WHETHER it's per-item (it still is).
  */
 
 type CheckOutcome =
@@ -153,7 +165,12 @@ const FOUND_IMPORT_ITEMS: readonly FoundImportItem[] = [
 const UNMATCHED_EMAIL_COUNT: number = 2;
 
 type ImportDecision = "pending" | "approved" | "rejected";
-type ImportPhase = "idle" | "scanning" | "found" | "done";
+/**
+ * TICKET e0eaaf8 removed the separate "done" phase (the batch-create summary
+ * screen) along with the batch button -- a decided row now shows its result
+ * in place, inside "found", instead of jumping to a different screen.
+ */
+type ImportPhase = "idle" | "scanning" | "found";
 
 function readableCheckOutcome(outcome: CheckOutcome): string {
   switch (outcome.kind) {
@@ -217,7 +234,6 @@ export function GmailScaffoldSection() {
   // ---- Email-import sub-section (previews ticket c7015f7) ----
   const [importPhase, setImportPhase] = useState<ImportPhase>("idle");
   const [importDecisions, setImportDecisions] = useState<Record<string, ImportDecision>>({});
-  const [createdItemIds, setCreatedItemIds] = useState<string[]>([]);
   const importTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   useEffect(() => {
@@ -234,20 +250,23 @@ export function GmailScaffoldSection() {
     }, FAKE_DELAY_MS);
   }
 
+  /**
+   * TICKET e0eaaf8: approving/rejecting a row commits that decision on the
+   * spot -- no separate batch step. `importDecisions` IS the source of
+   * truth for what's "added"; there is no snapshot step that copies
+   * approved ids elsewhere, so toggling a row back to pending (clicking its
+   * already-selected button again) un-does it, same GitHub-style
+   * reviewable-decision posture as before, just effective immediately
+   * instead of queued.
+   */
   function decideImportItem(id: string, next: ImportDecision) {
     setImportDecisions((previous) => ({ ...previous, [id]: next }));
   }
 
-  const approvedCount = FOUND_IMPORT_ITEMS.filter(
-    (item) => importDecisions[item.id] === "approved",
-  ).length;
-
-  function handleCreateApproved() {
-    const approvedIds = FOUND_IMPORT_ITEMS.filter(
-      (item) => importDecisions[item.id] === "approved",
-    ).map((item) => item.id);
-    setCreatedItemIds(approvedIds);
-    setImportPhase("done");
+  /** Clears the found list and returns to the two top-level buttons (ticket e0eaaf8's "Done" control; also resolves f47220c). */
+  function handleDoneWithImport() {
+    setImportDecisions({});
+    setImportPhase("idle");
   }
 
   return (
@@ -273,7 +292,6 @@ export function GmailScaffoldSection() {
         <Button
           type="button"
           size="sm"
-          variant="outline"
           data-testid="gmail-import-scan-button"
           disabled={importPhase === "scanning"}
           onClick={handleScanEmail}
@@ -348,13 +366,59 @@ export function GmailScaffoldSection() {
                     decision === "rejected" && "border-border/50 bg-muted/40 opacity-60",
                   )}
                 >
-                  <p className="font-medium">
-                    {item.company} -- {item.role}
-                  </p>
+                  <div className="flex items-center gap-2">
+                    <p className="font-medium">
+                      {item.company} -- {item.role}
+                    </p>
+                    {decision === "approved" ? (
+                      // THE VISIBLE DISTINCTION c7015f7 asks for: an
+                      // imported application is NOT the same thing as one
+                      // a search found, because it has no job posting --
+                      // which means it can't be scored or tailored until
+                      // one is found for it. This badge is what makes that
+                      // two-tier model visible on the card, not something
+                      // a user discovers when "Tailor resume" silently
+                      // does nothing. TICKET e0eaaf8 moved this from a
+                      // separate done-phase summary onto the row itself,
+                      // since the row now shows its own result in place.
+                      <span
+                        data-testid="gmail-import-badge"
+                        className="inline-flex items-center rounded-full bg-secondary px-2 py-0.5 text-xs font-semibold text-secondary-foreground"
+                      >
+                        Imported
+                      </span>
+                    ) : null}
+                  </div>
                   <p className="text-xs text-muted-foreground">{item.source}</p>
-                  <p className="text-xs text-muted-foreground">
-                    Would be added as: {item.suggestedStatusLabel}
-                  </p>
+                  {decision === "pending" ? (
+                    <p className="text-xs text-muted-foreground">
+                      Would be added as: {item.suggestedStatusLabel}
+                    </p>
+                  ) : decision === "approved" ? (
+                    <>
+                      <p
+                        className="text-xs font-medium text-emerald-700 dark:text-emerald-400"
+                        data-testid="gmail-import-item-status"
+                        data-status="added"
+                      >
+                        Added as {item.suggestedStatusLabel}.
+                      </p>
+                      <p
+                        className="text-xs text-muted-foreground"
+                        data-testid="gmail-import-badge-caption"
+                      >
+                        No job posting found -- can't be scored or tailored yet.
+                      </p>
+                    </>
+                  ) : (
+                    <p
+                      className="text-xs font-medium text-muted-foreground"
+                      data-testid="gmail-import-item-status"
+                      data-status="skipped"
+                    >
+                      Skipped.
+                    </p>
+                  )}
                   <div className="mt-2 flex gap-2">
                     <Button
                       type="button"
@@ -385,76 +449,24 @@ export function GmailScaffoldSection() {
               );
             })}
           </ul>
-          <div className="flex items-center justify-between gap-3">
-            <p className="text-xs text-muted-foreground" data-testid="gmail-import-approved-count">
-              {approvedCount === 0
-                ? "Approve at least one to add it to your tracker."
-                : `${approvedCount} approved.`}
-            </p>
-            <Button
-              type="button"
-              size="sm"
-              disabled={approvedCount === 0}
-              data-testid="gmail-import-create-button"
-              onClick={handleCreateApproved}
-            >
-              Add approved to your tracker
-            </Button>
-          </div>
-        </div>
-      ) : null}
-
-      {importPhase === "done" ? (
-        <div data-testid="gmail-import-done" className="flex flex-col gap-3">
-          <p className="text-sm font-medium" data-testid="gmail-import-done-summary">
-            Added {createdItemIds.length} application{createdItemIds.length === 1 ? "" : "s"} to
-            your tracker.
-          </p>
-          <ul className="flex flex-col gap-2">
-            {FOUND_IMPORT_ITEMS.filter((item) => createdItemIds.includes(item.id)).map((item) => (
-              <li
-                key={item.id}
-                data-testid="gmail-import-result-item"
-                className="rounded-md border p-3 text-sm"
-              >
-                <div className="flex items-center gap-2">
-                  <p className="font-medium">
-                    {item.company} -- {item.role}
-                  </p>
-                  {/*
-                    THE VISIBLE DISTINCTION c7015f7 asks for: an imported
-                    application is NOT the same thing as one a search
-                    found, because it has no job posting -- which means it
-                    can't be scored or tailored until one is found for it.
-                    This badge is what makes that two-tier model visible on
-                    the card, not something a user discovers when "Tailor
-                    resume" silently does nothing.
-                  */}
-                  <span
-                    data-testid="gmail-import-badge"
-                    className="inline-flex items-center rounded-full bg-secondary px-2 py-0.5 text-xs font-semibold text-secondary-foreground"
-                  >
-                    Imported
-                  </span>
-                </div>
-                <p
-                  className="text-xs text-muted-foreground"
-                  data-testid="gmail-import-badge-caption"
-                >
-                  No job posting found -- can't be scored or tailored yet.
-                </p>
-              </li>
-            ))}
-          </ul>
+          {/*
+            TICKET e0eaaf8: no batch "create" button here anymore --
+            approving/rejecting a row above already took effect. "Done" is
+            never disabled (unlike the deleted create button, which was
+            disabled at zero approvals): this control's only job is to
+            clear the list once Nicole is finished looking at what she just
+            did, which costs nothing even with rows still pending. This is
+            also what resolves ticket f47220c (no back-out from `found`).
+          */}
           <Button
             type="button"
             size="sm"
             variant="outline"
             className="self-start"
-            data-testid="gmail-import-reset-button"
-            onClick={() => setImportPhase("idle")}
+            data-testid="gmail-import-done-button"
+            onClick={handleDoneWithImport}
           >
-            Start over
+            Done
           </Button>
         </div>
       ) : null}

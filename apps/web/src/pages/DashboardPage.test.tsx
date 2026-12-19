@@ -8288,29 +8288,42 @@ describe("DashboardPage", () => {
       // by test id -- the approved copy IS the deliverable here, and a test
       // that only looks up data-testid would not notice it changing
       // (review fix, c8c57e9).
-      expect(screen.getByTestId("gmail-manual-check-button")).toHaveTextContent(
-        "Update job statuses from email",
-      );
-      expect(screen.getByTestId("gmail-import-scan-button")).toHaveTextContent(
-        "Scan email for applications",
-      );
+      const checkButton = screen.getByTestId("gmail-manual-check-button");
+      const scanButton = screen.getByTestId("gmail-import-scan-button");
+      expect(checkButton).toHaveTextContent("Update job statuses from email");
+      expect(scanButton).toHaveTextContent("Scan email for applications");
+
+      // TICKET e0eaaf8 ("one is white and one is black... they should both
+      // be black"): shadcn's Button only puts `bg-primary` on the `default`
+      // variant (button.tsx's `buttonVariants` -- `outline` has no
+      // `bg-primary` anywhere in its class list), so this fails exactly the
+      // way the ticket's own "the review of c8c57e9 found a revert that
+      // passed 667/667" warning describes if either button goes back to
+      // `variant="outline"`.
+      expect(checkButton).toHaveClass("bg-primary");
+      expect(scanButton).toHaveClass("bg-primary");
 
       // Nothing but the two buttons until one is clicked: no result line,
-      // no found list, no import result (review fix -- the deleted
-      // GmailScaffoldPage.test.tsx asserted this via its now-removed
-      // idle-copy elements and nothing here replaced it).
+      // no found list (review fix -- the deleted GmailScaffoldPage.test.tsx
+      // asserted this via its now-removed idle-copy elements and nothing
+      // here replaced it).
       expect(screen.queryByTestId("gmail-check-status-line")).not.toBeInTheDocument();
       expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
-      expect(screen.queryByTestId("gmail-import-done")).not.toBeInTheDocument();
 
-      // DOM order proves placement in the gap the ticket named: pills,
-      // then the Gmail section, then the card list -- not merely that all
-      // three exist somewhere on the page. None of the three contains any
-      // of the others, so compareDocumentPosition returns the single
+      // TICKET e0eaaf8 acceptance criterion: no batch/create button
+      // anywhere in the import flow, in any state -- checked here in the
+      // state where it would previously have been disabled-but-present.
+      expect(screen.queryByTestId("gmail-import-create-button")).not.toBeInTheDocument();
+
+      // DOM order proves placement in the spot the ticket named: the Gmail
+      // section now renders BEFORE the status filter pills, which render
+      // before the card list -- not merely that all three exist somewhere
+      // on the page. None of the three contains any of the others, so
+      // compareDocumentPosition returns the single
       // DOCUMENT_POSITION_FOLLOWING bit with nothing else set, which is
       // safe to assert on with plain equality (no bitmask math needed).
-      expect(pills.compareDocumentPosition(gmailSection)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-      expect(gmailSection.compareDocumentPosition(list)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+      expect(gmailSection.compareDocumentPosition(pills)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+      expect(pills.compareDocumentPosition(list)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
 
       // THE WHOLE ASK (Nicole: "I didn't want the brown panel ... the
       // whole scaffolding warning"): none of this narration is on screen
@@ -8368,8 +8381,11 @@ describe("DashboardPage", () => {
           await act(async () => {
             await vi.advanceTimersByTimeAsync(1000);
           });
+          // TICKET e0eaaf8: approving now commits immediately -- there is
+          // no further "create" click in this flow any more, just the
+          // approve itself and then Done.
           fireEvent.click(screen.getAllByTestId("gmail-import-approve-button")[0]);
-          fireEvent.click(screen.getByTestId("gmail-import-create-button"));
+          fireEvent.click(screen.getByTestId("gmail-import-done-button"));
         } finally {
           vi.useRealTimers();
         }
@@ -8463,7 +8479,7 @@ describe("DashboardPage", () => {
         }
       });
 
-      it("disables the create button at zero approvals -- nothing is created without approval", async () => {
+      it("has no batch/create button anywhere in the import flow -- approving commits a row on the spot instead", async () => {
         vi.useFakeTimers({ shouldAdvanceTime: true });
         try {
           fireEvent.click(screen.getByTestId("gmail-import-scan-button"));
@@ -8471,16 +8487,19 @@ describe("DashboardPage", () => {
             await vi.advanceTimersByTimeAsync(1000);
           });
 
-          expect(screen.getByTestId("gmail-import-create-button")).toBeDisabled();
-          expect(screen.getByTestId("gmail-import-approved-count")).toHaveTextContent(
-            "Approve at least one",
-          );
+          // TICKET e0eaaf8 acceptance criterion: this test id must not
+          // exist anywhere in the found state, disabled or not.
+          expect(screen.queryByTestId("gmail-import-create-button")).not.toBeInTheDocument();
+          // "Done" replaces it, and -- unlike the deleted create button --
+          // is never disabled: leaving the list with nothing decided costs
+          // nothing (this is also what resolves ticket f47220c).
+          expect(screen.getByTestId("gmail-import-done-button")).toBeEnabled();
         } finally {
           vi.useRealTimers();
         }
       });
 
-      it("approving a subset and creating shows exactly those items, each visibly marked as imported (not searched)", async () => {
+      it("approving a row adds it immediately, with no further click, and visibly marks it imported (not searched)", async () => {
         vi.useFakeTimers({ shouldAdvanceTime: true });
         try {
           fireEvent.click(screen.getByTestId("gmail-import-scan-button"));
@@ -8489,32 +8508,37 @@ describe("DashboardPage", () => {
           });
 
           const approveButtons = screen.getAllByTestId("gmail-import-approve-button");
+          const items = screen.getAllByTestId("gmail-import-found-item");
+
           fireEvent.click(approveButtons[0]);
-          expect(screen.getByTestId("gmail-import-approved-count")).toHaveTextContent("1 approved");
-          expect(screen.getByTestId("gmail-import-create-button")).not.toBeDisabled();
 
-          fireEvent.click(screen.getByTestId("gmail-import-create-button"));
+          // THE HEADLINE CHANGE (ticket e0eaaf8): approving IS adding --
+          // no second "create"/"add approved" click exists or is needed.
+          expect(items[0]).toHaveAttribute("data-decision", "approved");
+          expect(items[0]).toHaveTextContent("Added");
+          // The fixture count of "added" items reflects only approved
+          // rows: the other two are still pending, not added.
+          expect(items[1]).toHaveAttribute("data-decision", "pending");
+          expect(items[2]).toHaveAttribute("data-decision", "pending");
 
-          expect(screen.getByTestId("gmail-import-done-summary")).toHaveTextContent(
-            "Added 1 application",
-          );
-          const resultItems = screen.getAllByTestId("gmail-import-result-item");
-          expect(resultItems).toHaveLength(1);
-          expect(resultItems[0]).toHaveTextContent("Stripe");
           // THE VISIBLE DISTINCTION c7015f7 requires: an imported
           // application is NOT the same thing as a searched one (no
           // posting -> can't be scored or tailored), and that must be a
-          // badge on the card, not a fact a user discovers later.
+          // badge on the row, not a fact a user discovers later. TICKET
+          // e0eaaf8 moved this from a separate done-phase summary onto the
+          // row itself, in place.
           expect(screen.getByTestId("gmail-import-badge")).toHaveTextContent("Imported");
           expect(screen.getByTestId("gmail-import-badge-caption")).toHaveTextContent(
             "can't be scored or tailored",
           );
+          // Stripe is item 0 in FOUND_IMPORT_ITEMS.
+          expect(items[0]).toHaveTextContent("Stripe");
         } finally {
           vi.useRealTimers();
         }
       });
 
-      it("rejecting an item keeps it out of the created result even if approved earlier (toggle, not accumulate)", async () => {
+      it("rejecting a row shows it as skipped immediately, and toggling approve back off un-adds it (not an accumulating batch)", async () => {
         vi.useFakeTimers({ shouldAdvanceTime: true });
         try {
           fireEvent.click(screen.getByTestId("gmail-import-scan-button"));
@@ -8523,16 +8547,30 @@ describe("DashboardPage", () => {
           });
 
           const [approveFirst] = screen.getAllByTestId("gmail-import-approve-button");
+          const [, rejectSecond] = screen.getAllByTestId("gmail-import-reject-button");
+          const items = screen.getAllByTestId("gmail-import-found-item");
+
+          fireEvent.click(rejectSecond);
+          expect(items[1]).toHaveAttribute("data-decision", "rejected");
+          expect(items[1]).toHaveTextContent("Skipped");
+          // A skipped row never gets the "Imported" badge -- it was never
+          // added.
+          expect(items[1]).not.toHaveTextContent("Imported");
+
+          // Approve then un-approve the same row via its own control --
+          // same GitHub-style "change your mind" posture as before, just
+          // effective immediately.
           fireEvent.click(approveFirst);
-          // Toggle back off via the same approve control.
+          expect(items[0]).toHaveAttribute("data-decision", "approved");
           fireEvent.click(approveFirst);
-          expect(screen.getByTestId("gmail-import-create-button")).toBeDisabled();
+          expect(items[0]).toHaveAttribute("data-decision", "pending");
+          expect(items[0]).not.toHaveTextContent("Added");
         } finally {
           vi.useRealTimers();
         }
       });
 
-      it("'Start over' returns to the initial state, letting every state be previewed again", async () => {
+      it("'Done' clears the list back to the two top-level buttons, letting every state be previewed again (also resolves ticket f47220c)", async () => {
         vi.useFakeTimers({ shouldAdvanceTime: true });
         try {
           fireEvent.click(screen.getByTestId("gmail-import-scan-button"));
@@ -8540,16 +8578,14 @@ describe("DashboardPage", () => {
             await vi.advanceTimersByTimeAsync(1000);
           });
           fireEvent.click(screen.getAllByTestId("gmail-import-approve-button")[0]);
-          fireEvent.click(screen.getByTestId("gmail-import-create-button"));
 
-          fireEvent.click(screen.getByTestId("gmail-import-reset-button"));
-          expect(screen.queryByTestId("gmail-import-done")).not.toBeInTheDocument();
+          fireEvent.click(screen.getByTestId("gmail-import-done-button"));
           expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
 
-          // Positive half of the assertion (review fix): "back to the
-          // initial state" has to mean the flow is runnable again, not just
-          // that two elements vanished -- a reset into a dead state would
-          // satisfy the absence checks above on their own.
+          // Positive half of the assertion (same review-fix posture c8c57e9
+          // already established for this spot): "back to the initial
+          // state" has to mean the flow is runnable again, not just that
+          // the found list vanished.
           const scanButton = screen.getByTestId("gmail-import-scan-button");
           expect(scanButton).toBeEnabled();
           expect(scanButton).toHaveTextContent("Scan email for applications");
@@ -8558,7 +8594,13 @@ describe("DashboardPage", () => {
           await act(async () => {
             await vi.advanceTimersByTimeAsync(1000);
           });
-          expect(screen.getAllByTestId("gmail-import-found-item")).toHaveLength(3);
+          const items = screen.getAllByTestId("gmail-import-found-item");
+          expect(items).toHaveLength(3);
+          // A fresh scan starts every row pending again -- "Done" clearing
+          // state, not just hiding it.
+          for (const item of items) {
+            expect(item).toHaveAttribute("data-decision", "pending");
+          }
         } finally {
           vi.useRealTimers();
         }
@@ -8605,7 +8647,10 @@ describe("DashboardPage", () => {
        * reach -- not only the state the section opens in. Review fix
        * (c8c57e9): with the check confined to the initial state, restoring
        * the pre-ticket "Preview: start over" label on the done-state button
-       * passed all 667 tests.
+       * passed all 667 tests. TICKET e0eaaf8 added the "approved"/
+       * "rejected" per-row states (Added/Skipped) and the post-"Done"
+       * idle state to this same rotation, since a restructure is exactly
+       * where a coverage hole like that reopens.
        */
       it("keeps every clickable state free of scaffold/mock/fake/preview narration, not just the initial one", async () => {
         vi.useFakeTimers({ shouldAdvanceTime: true });
@@ -8632,12 +8677,20 @@ describe("DashboardPage", () => {
           expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
           expectNoBannedNarration("found");
 
-          fireEvent.click(screen.getAllByTestId("gmail-import-approve-button")[0]);
-          fireEvent.click(screen.getByTestId("gmail-import-create-button"));
-          expect(screen.getByTestId("gmail-import-done")).toBeInTheDocument();
-          // This is the state the inline check could not see: the
-          // "Start over" button lives here.
-          expectNoBannedNarration("done");
+          const [approveFirst] = screen.getAllByTestId("gmail-import-approve-button");
+          fireEvent.click(approveFirst);
+          expectNoBannedNarration("found/row-approved");
+
+          const [, rejectSecond] = screen.getAllByTestId("gmail-import-reject-button");
+          fireEvent.click(rejectSecond);
+          expectNoBannedNarration("found/row-rejected");
+
+          fireEvent.click(screen.getByTestId("gmail-import-done-button"));
+          // This is the state the inline check could not see before this
+          // ticket: back to idle, with neither the found list nor the old
+          // separate done-summary screen (now removed) present.
+          expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
+          expectNoBannedNarration("post-done/idle");
         } finally {
           vi.useRealTimers();
         }
