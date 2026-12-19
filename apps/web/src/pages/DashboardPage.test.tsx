@@ -8145,6 +8145,31 @@ describe("DashboardPage", () => {
       "gmail-import-scan-button",
     ] as const;
 
+    /**
+     * c8c57e9's headline acceptance criterion ("no banner text, no
+     * 'scaffold'/'mock'/'fake'/'preview' string in the rendered DOM").
+     * Checked against `document.body.textContent`, i.e. what is actually on
+     * screen -- not against the source, and not against attributes (the
+     * `gmail-scaffold-*` test ids are deliberately NOT in scope; they are
+     * invisible to a user).
+     *
+     * Review fix (c8c57e9 adversarial review): this lived inline in the
+     * initial-state test only, which meant every state reachable by
+     * CLICKING a button was unchecked -- putting "Preview:" back on the
+     * done-state "Start over" button passed the entire suite. Hoisted here
+     * so every state can assert it, and asserted in all of them below.
+     */
+    const BANNED_NARRATION = [/scaffold/i, /\bmock\b/i, /\bfake\b/i, /preview/i] as const;
+
+    function expectNoBannedNarration(whichState: string) {
+      const onScreen = document.body.textContent ?? "";
+      for (const banned of BANNED_NARRATION) {
+        expect(onScreen, `banned narration on screen in the ${whichState} state`).not.toMatch(
+          banned,
+        );
+      }
+    }
+
     /** One completed search run's summary -- shape GET /search/status's `lastRun` reports. */
     function makeGmailSectionSearchRun(
       overrides: Partial<SearchRunSummaryResponse> = {},
@@ -8259,8 +8284,24 @@ describe("DashboardPage", () => {
       const gmailSection = screen.getByTestId("dashboard-gmail-scaffold");
       const list = screen.getByTestId("application-list");
 
-      expect(screen.getByTestId("gmail-manual-check-button")).toBeInTheDocument();
-      expect(screen.getByTestId("gmail-import-scan-button")).toBeInTheDocument();
+      // The exact wording Nicole approved, asserted as text and not only
+      // by test id -- the approved copy IS the deliverable here, and a test
+      // that only looks up data-testid would not notice it changing
+      // (review fix, c8c57e9).
+      expect(screen.getByTestId("gmail-manual-check-button")).toHaveTextContent(
+        "Update job statuses from email",
+      );
+      expect(screen.getByTestId("gmail-import-scan-button")).toHaveTextContent(
+        "Scan email for applications",
+      );
+
+      // Nothing but the two buttons until one is clicked: no result line,
+      // no found list, no import result (review fix -- the deleted
+      // GmailScaffoldPage.test.tsx asserted this via its now-removed
+      // idle-copy elements and nothing here replaced it).
+      expect(screen.queryByTestId("gmail-check-status-line")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("gmail-import-done")).not.toBeInTheDocument();
 
       // DOM order proves placement in the gap the ticket named: pills,
       // then the Gmail section, then the card list -- not merely that all
@@ -8274,9 +8315,7 @@ describe("DashboardPage", () => {
       // THE WHOLE ASK (Nicole: "I didn't want the brown panel ... the
       // whole scaffolding warning"): none of this narration is on screen
       // anywhere, inside the section or out.
-      for (const banned of [/scaffold/i, /\bmock\b/i, /\bfake\b/i, /preview/i]) {
-        expect(document.body.textContent ?? "").not.toMatch(banned);
-      }
+      expectNoBannedNarration("initial");
     });
 
     it("still renders both buttons when the completed run found zero new applications -- 'has searched' is not 'search found something'", async () => {
@@ -8506,6 +8545,99 @@ describe("DashboardPage", () => {
           fireEvent.click(screen.getByTestId("gmail-import-reset-button"));
           expect(screen.queryByTestId("gmail-import-done")).not.toBeInTheDocument();
           expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
+
+          // Positive half of the assertion (review fix): "back to the
+          // initial state" has to mean the flow is runnable again, not just
+          // that two elements vanished -- a reset into a dead state would
+          // satisfy the absence checks above on their own.
+          const scanButton = screen.getByTestId("gmail-import-scan-button");
+          expect(scanButton).toBeEnabled();
+          expect(scanButton).toHaveTextContent("Scan email for applications");
+          fireEvent.click(scanButton);
+          expect(screen.getByTestId("gmail-import-scanning")).toBeInTheDocument();
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(1000);
+          });
+          expect(screen.getAllByTestId("gmail-import-found-item")).toHaveLength(3);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      /**
+       * Both buttons go disabled and grow a spinner while their own fake
+       * work is in flight. Review fix (c8c57e9): the deleted page test
+       * asserted this for the check button and nothing here replaced it,
+       * and the scan button's disabled/spinner pair is NEW in this ticket
+       * (the old offer-state scan button had neither) and arrived with no
+       * coverage at all.
+       */
+      it("disables each button and shows its spinner while that button's own fake work is in flight", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          fireEvent.click(screen.getByTestId("gmail-manual-check-button"));
+          expect(screen.getByTestId("gmail-manual-check-button")).toBeDisabled();
+          expect(screen.getByTestId("gmail-check-spinner")).toBeInTheDocument();
+          // The other button is unaffected -- one button's in-flight state
+          // does not lock the whole section.
+          expect(screen.getByTestId("gmail-import-scan-button")).toBeEnabled();
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(1000);
+          });
+          expect(screen.getByTestId("gmail-manual-check-button")).toBeEnabled();
+          expect(screen.queryByTestId("gmail-check-spinner")).not.toBeInTheDocument();
+
+          fireEvent.click(screen.getByTestId("gmail-import-scan-button"));
+          expect(screen.getByTestId("gmail-import-scan-button")).toBeDisabled();
+          expect(screen.getByTestId("gmail-import-spinner")).toBeInTheDocument();
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(1000);
+          });
+          expect(screen.getByTestId("gmail-import-scan-button")).toBeEnabled();
+          expect(screen.queryByTestId("gmail-import-spinner")).not.toBeInTheDocument();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      /**
+       * The banned-narration criterion, asserted in every state a click can
+       * reach -- not only the state the section opens in. Review fix
+       * (c8c57e9): with the check confined to the initial state, restoring
+       * the pre-ticket "Preview: start over" label on the done-state button
+       * passed all 667 tests.
+       */
+      it("keeps every clickable state free of scaffold/mock/fake/preview narration, not just the initial one", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          // All three check outcomes, including the honest "unsure" one.
+          for (const state of ["no_changes", "updated", "unsure"]) {
+            fireEvent.click(screen.getByTestId("gmail-manual-check-button"));
+            expectNoBannedNarration("checking");
+            await act(async () => {
+              await vi.advanceTimersByTimeAsync(1000);
+            });
+            expect(screen.getByTestId("gmail-check-status-line")).toHaveAttribute(
+              "data-outcome",
+              state,
+            );
+            expectNoBannedNarration(`checked/${state}`);
+          }
+
+          fireEvent.click(screen.getByTestId("gmail-import-scan-button"));
+          expectNoBannedNarration("scanning");
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(1000);
+          });
+          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
+          expectNoBannedNarration("found");
+
+          fireEvent.click(screen.getAllByTestId("gmail-import-approve-button")[0]);
+          fireEvent.click(screen.getByTestId("gmail-import-create-button"));
+          expect(screen.getByTestId("gmail-import-done")).toBeInTheDocument();
+          // This is the state the inline check could not see: the
+          // "Start over" button lives here.
+          expectNoBannedNarration("done");
         } finally {
           vi.useRealTimers();
         }
