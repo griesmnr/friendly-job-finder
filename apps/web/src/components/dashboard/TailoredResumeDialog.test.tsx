@@ -739,7 +739,7 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
    * she knows it is full-stack, she learns that in one second instead of
    * twelve cards later -- which only works if it is ABOVE the cards.
    */
-  it("shows the chosen positioning above the suggestions, as a label rather than a promise", async () => {
+  it("shows the chosen positioning pinned above the scroll panel, as a label rather than a promise", async () => {
     vi.mocked(requestTailoringSuggestions).mockResolvedValue({
       ok: true,
       data: {
@@ -761,13 +761,23 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
     expect(screen.getByTestId("positioning-label")).toHaveTextContent(
       "Backend specialist with deep payments ownership",
     );
-    // ABOVE the cards, which is the entire reason it is shown at all.
-    const review = screen.getByTestId("suggestions-review");
+    // TICKET 2fbc628: the angle moved from inside the scroll panel into
+    // the PINNED region alongside the score, so it's visible without
+    // scrolling at all, not merely "above the cards" within a panel that
+    // itself scrolls out of view. jsdom has no layout, so this cannot
+    // assert anything is actually visible on screen -- what it CAN prove
+    // is the structural property that guarantees it: the pinned wrapper
+    // (which contains this summary) is a sibling of the scroll panel, not
+    // a descendant of it, and comes before it in DOM order. If a future
+    // change moved the positioning block back inside the scroll panel,
+    // this assertion fails.
+    const pinned = screen.getByTestId("score-projection-pinned");
+    const scrollPanel = screen.getByTestId("tailored-resume-scroll-panel");
+    expect(pinned.contains(summary)).toBe(true);
+    expect(scrollPanel.contains(summary)).toBe(false);
     expect(
-      summary.compareDocumentPosition(screen.getByTestId("suggestions-list")) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
+      pinned.compareDocumentPosition(scrollPanel) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
-    expect(review).toContainElement(summary);
     // A LABEL, NOT A PROMISE. Nicole's own draft was "brand you as the
     // perfect backend developer"; "perfect" promises an outcome this
     // feature cannot guarantee. The copy must not claim one.
@@ -782,6 +792,101 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
     // it does without a positioning.
     fireEvent.click(screen.getByTestId("approve-suggestion-button"));
     expect(screen.getByTestId("generate-tailored-resume-button")).not.toBeDisabled();
+  });
+
+  /**
+   * TICKET 2fbc628: Nicole's own words -- "I think that we should make the
+   * window wider no matter what. And if you want to put them side by side,
+   * great. If you want to put one on top of the other if they're thin
+   * enough, that's also fine."
+   *
+   * STRUCTURAL ONLY, STATED PLAINLY: jsdom has no layout engine, so nothing
+   * here can prove the dialog actually RENDERS wider on screen, or that the
+   * angle and score actually appear side by side (or stacked) at any real
+   * viewport width -- see ticket 611091f, which exists because this whole
+   * class of bug is invisible to jsdom. What this test CAN and does prove:
+   *  - the dialog panel's class list carries the widened `max-w-2xl` and no
+   *    longer carries the old `max-w-lg` (a class-string check, not a
+   *    measured pixel width);
+   *  - the angle and the score live in the SAME pinned DOM sibling of the
+   *    scroll panel, not inside it -- so both are structurally outside the
+   *    region that scrolls, regardless of which way they're arranged;
+   *  - the "if you accept all changes" label never leaves the element that
+   *    holds the numbers it qualifies (the ticket's one non-negotiable);
+   *  - the responsive row/stack utility classes (`flex-col`, `sm:flex-row`)
+   *    are present on the pinned region's own layout wrapper -- jsdom does
+   *    not evaluate CSS breakpoints, so this proves the classes are
+   *    WRITTEN, not that they take visual effect at any width.
+   */
+  it("widens the dialog panel and keeps the angle and score in one pinned, responsive region (structural only -- see comment)", async () => {
+    vi.mocked(requestTailoringSuggestions).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        status: "suggested",
+        skippedReason: null,
+        positioning: "Backend specialist with deep payments ownership",
+        suggestions: [makeSuggestion()],
+        refusals: [],
+      },
+    });
+    vi.mocked(requestTailoredScoreProjection).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        currentScore: 60,
+        currentComponents: {
+          skillsMatch: 60,
+          experienceDepth: 60,
+          domainFit: 60,
+          keywordCoverage: 60,
+        },
+        projectedScore: 75,
+        projectedComponents: {
+          skillsMatch: 75,
+          experienceDepth: 60,
+          domainFit: 60,
+          keywordCoverage: 60,
+        },
+        unavailableReason: null,
+      },
+    });
+    render(<TailoredResumeDialog application={makeApplication()} onClose={() => {}} />);
+
+    await waitFor(() => expect(screen.getByTestId("pick-resume-button")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("pick-resume-button"));
+
+    // The dialog is wider "no matter what" -- the class that drives it is
+    // present, and the old, narrower class is gone.
+    const dialogClassName = screen.getByTestId("tailored-resume-dialog").className;
+    expect(dialogClassName).toContain("max-w-2xl");
+    expect(dialogClassName).not.toMatch(/\bmax-w-lg\b/);
+
+    const pinned = await screen.findByTestId("score-projection-pinned");
+    const summary = screen.getByTestId("positioning-summary");
+    const scoreColumn = screen.getByTestId("score-projection-column");
+    const scrollPanel = screen.getByTestId("tailored-resume-scroll-panel");
+
+    // Both blocks share the ONE pinned sibling of the scroll panel --
+    // neither can end up back inside the scrolling region.
+    expect(pinned.contains(summary)).toBe(true);
+    expect(pinned.contains(scoreColumn)).toBe(true);
+    expect(scrollPanel.contains(summary)).toBe(false);
+    expect(scrollPanel.contains(scoreColumn)).toBe(false);
+
+    // THE NON-NEGOTIABLE: the label stays in the same element as the
+    // numbers it qualifies, regardless of arrangement.
+    const scoreBlock = screen.getByTestId("score-projection");
+    expect(scoreBlock).toHaveTextContent("If you accept all changes");
+    expect(scoreBlock).toHaveTextContent("60% to 75%");
+
+    // The responsive layout classes exist on the pinned region's own row
+    // wrapper -- present in markup, not evaluated as real CSS here.
+    const row = pinned.firstElementChild;
+    expect(row?.className).toMatch(/\bflex-col\b/);
+    expect(row?.className).toMatch(/\bsm:flex-row\b/);
   });
 
   it("shows nothing at all when the server sent no positioning, rather than an empty heading", async () => {

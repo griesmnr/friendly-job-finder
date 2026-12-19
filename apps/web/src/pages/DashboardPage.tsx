@@ -23,15 +23,18 @@ import { Badge, type BadgeProps } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardTitle } from "@/components/ui/card";
 import {
+  type TailoredResumeResponseDto,
   dismissApplicationPreferencesNudge,
   getApplicationPreferences,
   getApplicationPreferencesNudgeDismissed,
   getPreferences,
   getSearchStatus,
   getSession,
+  getTailoredResume,
   listApplications,
   markNotInterested,
   runSearchNow,
+  tailoredResumeFileUrl,
 } from "@/lib/api";
 import { deriveDisplayName } from "@/lib/displayName";
 import { APPLYBOT_UI_ENABLED } from "@/lib/features";
@@ -585,6 +588,20 @@ export default function DashboardPage() {
   const [tailoringApplication, setTailoringApplication] = useState<ApplicationResponse | null>(
     null,
   );
+
+  // Ticket 900a49f: bumped every time the tailoring dialog closes, and
+  // handed to every ApplicationRow as a dependency of its own
+  // GET-tailored-resume effect. A row has no other signal that a NEW
+  // tailored resume may now exist for it -- the dialog that generated one
+  // closes into this page, not into that row directly, and the row's own
+  // mount-time fetch already ran and resolved before the dialog was ever
+  // opened. Bumping on EVERY close (not just a successful generate) is
+  // deliberately the simpler, slightly-too-eager choice: an extra refetch
+  // after a cancelled/errored dialog costs one more cheap GET, while
+  // narrowing this to "only after a real `done` phase" would need the
+  // dialog to report its own outcome back up, for a case (closing without
+  // generating) that is not the common path this ticket is built for.
+  const [tailoredResumeRefreshSignal, setTailoredResumeRefreshSignal] = useState(0);
 
   // Dashboard nudge signal (ticket 476f4a3, epic c02e645's fourth child):
   // whether the signed-in user has EVER saved application preferences, per
@@ -2513,6 +2530,7 @@ export default function DashboardPage() {
                       onMarkedNotInterested={handleMarkedNotInterested}
                       onStatusConflict={refetchApplications}
                       onTailorResume={setTailoringApplication}
+                      tailoredResumeRefreshSignal={tailoredResumeRefreshSignal}
                     />
                   </ErrorBoundary>
                 ))}
@@ -2534,7 +2552,13 @@ export default function DashboardPage() {
         <TailoredResumeDialog
           key={tailoringApplication.id}
           application={tailoringApplication}
-          onClose={() => setTailoringApplication(null)}
+          onClose={() => {
+            setTailoringApplication(null);
+            // Ticket 900a49f: a close (whether or not it generated a file)
+            // is the only moment this page knows to re-check -- see
+            // `tailoredResumeRefreshSignal`'s own doc comment above.
+            setTailoredResumeRefreshSignal((signal) => signal + 1);
+          }}
         />
       ) : null}
     </main>
@@ -2574,6 +2598,7 @@ export function ApplicationRow({
   onMarkedNotInterested,
   onStatusConflict,
   onTailorResume = () => {},
+  tailoredResumeRefreshSignal = 0,
 }: {
   application: ApplicationResponse;
   /**
@@ -2609,8 +2634,44 @@ export function ApplicationRow({
    * need updating for a button they aren't exercising.
    */
   onTailorResume?: (application: ApplicationResponse) => void;
+  /**
+   * Ticket 900a49f: bumped by DashboardPage every time the tailoring
+   * dialog closes, so this row knows to re-check GET
+   * /applications/:id/tailored-resume for a file that may not have
+   * existed the last time this effect ran. Defaults to 0 (never changes)
+   * for the many existing tests that mount this row directly rather than
+   * through DashboardPage -- same "optional, harmless default" posture as
+   * `onTailorResume` above.
+   */
+  tailoredResumeRefreshSignal?: number;
 }) {
   const [isSubmitting, setIsSubmitting] = useState(false);
+  // Ticket 900a49f: whether a tailored resume already exists for THIS
+  // application, read from the reviewed GET /applications/:id/tailored-
+  // resume endpoint. `null` covers both "hasn't answered yet" and "none
+  // exists" -- this row renders nothing extra in either case, so there is
+  // no need for a third state to distinguish them (contrast
+  // `applicationPreferencesConfigured` on DashboardPage, which DOES need
+  // that distinction because it gates a visible nudge).
+  const [tailoredResume, setTailoredResume] = useState<TailoredResumeResponseDto | null>(null);
+
+  // `tailoredResumeRefreshSignal` is read only to re-run this effect on
+  // every dialog close (see its own doc comment on DashboardPage) -- its
+  // VALUE is never otherwise used here, which is exactly why biome flags
+  // it as unnecessary below; it is necessary as a re-run trigger, not as a
+  // value this effect reads.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: tailoredResumeRefreshSignal is a deliberate re-run trigger (see comment above), not a value read by this effect.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const result = await getTailoredResume(application.id);
+      if (cancelled) return;
+      setTailoredResume(result.ok ? result.data : null);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [application.id, tailoredResumeRefreshSignal]);
   // Shown inline rather than silently retried or swallowed -- a failed
   // dismiss (network blip, the application having moved to an ineligible
   // status in another tab since this page loaded, etc.) must not look like
@@ -3077,6 +3138,42 @@ export function ApplicationRow({
         resumeScores={application.resumeScores}
         bestMatchScore={application.bestMatchScore}
       />
+      {/*
+        Ticket 900a49f: the only piece of this ticket still unbuilt. Today
+        a tailored resume is a thing Nicole catches at the moment
+        TailoredResumeDialog generates it -- close that dialog and it's
+        unreachable, even though it's stored. This makes it a thing she
+        owns: visible on the card, with a download that works after a
+        reload or in a later session, because it's a plain `<a href>` at
+        tailoredResumeFileUrl, not state held by the dialog that made it.
+
+        Renders nothing while `tailoredResume` is null, which covers BOTH
+        "hasn't answered yet" and "genuinely none exists" -- there is
+        nothing more honest to show for either one.
+
+        matchScore is rendered exactly as the server sends it, NULL
+        INCLUDED -- `tailored_resumes.match_score` is never written today
+        (known gap, e974eb6's review), and showing a 0 here would invent a
+        number the server never produced. "Tailored" alone, with no
+        number, is the honest rendering of that gap.
+      */}
+      {tailoredResume ? (
+        <div className="mt-1 flex items-center gap-2" data-testid="tailored-resume-indicator">
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-secondary px-2.5 py-0.5 text-xs font-semibold text-secondary-foreground">
+            {tailoredResume.matchScore === null
+              ? "Tailored"
+              : `Tailored, ${tailoredResume.matchScore}%`}
+          </span>
+          <a
+            href={tailoredResumeFileUrl(application.id)}
+            download={tailoredResume.fileName}
+            className="text-xs font-medium text-primary hover:underline"
+            data-testid="tailored-resume-download-link"
+          >
+            Download
+          </a>
+        </div>
+      ) : null}
     </motion.div>
   );
 }

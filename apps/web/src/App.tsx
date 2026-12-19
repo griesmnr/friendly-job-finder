@@ -1,10 +1,11 @@
 import { useEffect } from "react";
 
-import { APPLYBOT_UI_ENABLED } from "@/lib/features";
+import { APPLYBOT_UI_ENABLED, GMAIL_UI_SCAFFOLD_ENABLED } from "@/lib/features";
 import { usePathname } from "@/lib/router";
 import { applyDarkTheme } from "@/lib/theme";
 import ApplicationPreferencesPage from "@/pages/ApplicationPreferencesPage";
 import DashboardPage from "@/pages/DashboardPage";
+import GmailScaffoldPage from "@/pages/GmailScaffoldPage";
 import PreferencesPage from "@/pages/PreferencesPage";
 import SettingsPage from "@/pages/SettingsPage";
 import SplashPage from "@/pages/SplashPage";
@@ -106,6 +107,15 @@ export default function App() {
   // default page below, like any unknown path.
   if (APPLYBOT_UI_ENABLED && pathname === "/application-preferences") {
     return <ApplicationPreferencesPage />;
+  }
+
+  // Ticket bc73c22: same hidden-route mechanism as ApplyBot's routes just
+  // above. GMAIL_UI_SCAFFOLD_ENABLED ships `false`, so this never matches
+  // in a real build and a real user falls through to SplashPage below --
+  // see GmailScaffoldPage.tsx's own module comment for the full
+  // unreachability argument.
+  if (GMAIL_UI_SCAFFOLD_ENABLED && pathname === "/dev/gmail-scaffold") {
+    return <GmailScaffoldPage />;
   }
 
   if (pathname === "/settings") {
