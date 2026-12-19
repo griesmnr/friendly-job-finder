@@ -29,22 +29,24 @@ export const APPLYBOT_UI_ENABLED = false;
  * Gmail status-check and email-import UX -- built to let Nicole judge the
  * shape before paying for the real backend (904e7bc, c7015f7).
  *
- * As of ticket 7b83601, this gates a SECTION rather than only a route --
- * DashboardPage.tsx renders GmailScaffoldSection directly on the real
- * dashboard (between the status filter pills and the application cards)
- * when this is true, in addition to the standalone /dev/gmail-scaffold
- * route (GmailScaffoldPage.tsx) that still exists. Same mechanism, same
- * posture, as APPLYBOT_UI_ENABLED above, just checked in two places now
- * instead of one: with the flag false (the shipped default), a real user
- * visiting this app -- in dev or in production -- sees nothing from this
- * section on their dashboard, and cannot reach a screen that claims to have
- * checked email or found applications when nothing real is wired up behind
- * it. Nothing anywhere in the app links to the standalone route either, so
- * there is no click path to it even for a signed-in user, flag aside.
+ * As of ticket 7b83601, this gates a SECTION rather than a standalone
+ * route -- DashboardPage.tsx renders GmailScaffoldSection directly on the
+ * real dashboard (between the status filter pills and the application
+ * cards) when this is true. Same mechanism, same posture, as
+ * APPLYBOT_UI_ENABLED above: with the flag false (the shipped default), a
+ * real user's dashboard -- in dev or in production -- shows nothing from
+ * this section.
  *
- * Flip to `true` locally to view it on /dashboard (or at
- * /dev/gmail-scaffold) -- Vite's dev server picks up the edit via HMR, no
- * restart needed. See GmailScaffoldSection.tsx's own module comment for
- * exactly what is faked and why.
+ * Ticket c8c57e9 removed the standalone /dev/gmail-scaffold route
+ * (GmailScaffoldPage.tsx) entirely and added a SECOND, independent gate on
+ * the dashboard mount: `lastSearchRun !== null`. That second gate is not
+ * about hiding scaffolding -- it is the real, permanent product rule that
+ * a user who has never run a search sees neither button, flag aside. See
+ * GmailScaffoldSection.tsx's own module comment for the full detail.
+ *
+ * Flip this to `true` locally to view it on /dashboard (on an account that
+ * has run at least one search) -- Vite's dev server picks up the edit via
+ * HMR, no restart needed. See GmailScaffoldSection.tsx's own module
+ * comment for exactly what is faked and why.
  */
 export const GMAIL_UI_SCAFFOLD_ENABLED = false;

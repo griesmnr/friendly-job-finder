@@ -3,26 +3,25 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App.tsx";
 
 // Ticket 028607b: forced per test; the real constant ships `false`
-// (lib/features.ts). Ticket bc73c22 adds the same mechanism for
-// GmailScaffoldPage's route -- `gmailUiScaffoldEnabled` defaults to the
-// real constant's own shipped value (`false`) for the same reason.
+// (lib/features.ts). GMAIL_UI_SCAFFOLD_ENABLED is mocked too, fixed at the
+// real shipped `false` -- not toggled by any test in this file (App.tsx
+// itself no longer reads it, as of ticket c8c57e9 removing its
+// /dev/gmail-scaffold route, but DashboardPage.tsx still does when a test
+// here routes to /dashboard, and that import needs a real value from this
+// mocked module rather than `undefined`).
 const featureFlags = vi.hoisted(() => ({
   applybotUiEnabled: false,
-  gmailUiScaffoldEnabled: false,
 }));
 vi.mock("@/lib/features", () => ({
   get APPLYBOT_UI_ENABLED() {
     return featureFlags.applybotUiEnabled;
   },
-  get GMAIL_UI_SCAFFOLD_ENABLED() {
-    return featureFlags.gmailUiScaffoldEnabled;
-  },
+  GMAIL_UI_SCAFFOLD_ENABLED: false,
 }));
 
 describe("App", () => {
   beforeEach(() => {
     featureFlags.applybotUiEnabled = false;
-    featureFlags.gmailUiScaffoldEnabled = false;
     window.history.pushState({}, "", "/");
   });
 
@@ -70,25 +69,14 @@ describe("App", () => {
     expect(screen.queryByTestId("google-sign-in-cta")).toBeNull();
   });
 
-  it("does not render the Gmail scaffold at /dev/gmail-scaffold while its flag is false, the shipped default (ticket bc73c22)", async () => {
+  it("falls back to the splash page on the now-nonexistent /dev/gmail-scaffold route (ticket c8c57e9 deleted the standalone page; the dashboard embedding is the only mount point left)", async () => {
     window.history.pushState({}, "", "/dev/gmail-scaffold");
     render(<App />);
 
     await waitFor(() => {
-      expect(screen.getByTestId("google-sign-in-cta")).toBeInTheDocument();
+      expect(screen.getByText(/here to help you find a job/i)).toBeInTheDocument();
     });
-    expect(screen.queryByTestId("gmail-scaffold-banner")).not.toBeInTheDocument();
-  });
-
-  it("renders the Gmail scaffold at /dev/gmail-scaffold only when its flag is explicitly flipped on (ticket bc73c22)", async () => {
-    featureFlags.gmailUiScaffoldEnabled = true;
-    window.history.pushState({}, "", "/dev/gmail-scaffold");
-    render(<App />);
-
-    await waitFor(() => {
-      expect(screen.getByTestId("gmail-scaffold-banner")).toBeInTheDocument();
-    });
-    expect(screen.queryByTestId("google-sign-in-cta")).toBeNull();
+    expect(screen.getByTestId("google-sign-in-cta")).toBeInTheDocument();
   });
 
   it("falls back to the splash page on the route that used to hold the connect-email placeholder", async () => {
