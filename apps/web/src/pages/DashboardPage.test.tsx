@@ -8127,9 +8127,17 @@ describe("DashboardPage", () => {
    * application cards -- still behind GMAIL_UI_SCAFFOLD_ENABLED, which
    * ships `false`. The component's own states (idle/checking/checked,
    * no-changes-first, unsure, the import offer/scan/found/done flow,
-   * approve/reject, the imported-item badge) are exercised directly in
-   * GmailScaffoldSection's own coverage (moved there from
-   * GmailScaffoldPage.test.tsx's prior coverage) -- this describe only
+   * approve/reject, the imported-item badge) are exercised in
+   * GmailScaffoldPage.test.tsx, which this ticket deliberately left alone
+   * and which NOTHING WAS MOVED OUT OF -- an earlier version of this
+   * comment said that coverage had moved to a GmailScaffoldSection test
+   * file, and no such file exists. That is worth correcting rather than
+   * tidying: the wrapper page argues the /dev route is cheap to keep, so a
+   * future ticket may well delete the page and its test -- and the old
+   * wording told that author the state coverage lived safely elsewhere.
+   * It does not. Deleting GmailScaffoldPage.test.tsx would silently drop
+   * all 15 state tests for a component still rendering on the dashboard.
+   * This describe only
    * proves the WIRING: present and in the right place when the flag is on,
    * and -- the critical, shipped-default case -- completely absent when
    * it's off.
