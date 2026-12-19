@@ -593,7 +593,10 @@ export function buildTailoringSuffix(paragraphs: ResumeParagraph[], input: Tailo
           "`maxReplacementChars`. Your replacement for that paragraph must be AT MOST that many",
           "characters; aim at or below the original length rather than at the ceiling. A longer",
           "replacement is discarded outright, so a tighter rewrite that survives is worth more",
-          "than a better one that does not. Say less rather than running over.",
+          "than a better one that does not. If you cannot keep every fact in the original",
+          "within that ceiling, LEAVE THAT PARAGRAPH ALONE rather than dropping one -- a",
+          "paragraph that is already a good match is a legitimate outcome, and a replacement",
+          "that fits by deleting a number, a tool or a duration costs more than it buys.",
         ];
 
   const jobDescription =
