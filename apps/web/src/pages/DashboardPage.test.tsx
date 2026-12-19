@@ -27,10 +27,23 @@ import DashboardPage, {
 // default -- that is what keeps the hidden feature covered (and therefore
 // not silently rotting) until it is switched back on. The "ApplyBot hidden"
 // describe at the bottom flips it off.
-const featureFlags = vi.hoisted(() => ({ applybotUiEnabled: true }));
+//
+// Ticket 7b83601: GMAIL_UI_SCAFFOLD_ENABLED gets the OPPOSITE default --
+// `false`, matching the real shipped constant -- because the critical case
+// for that flag is that every pre-existing test in this file (which knows
+// nothing about Gmail scaffolding) keeps proving the dashboard renders none
+// of it. The "Gmail scaffold on the dashboard" describe below is the only
+// place that flips it on.
+const featureFlags = vi.hoisted(() => ({
+  applybotUiEnabled: true,
+  gmailUiScaffoldEnabled: false,
+}));
 vi.mock("@/lib/features", () => ({
   get APPLYBOT_UI_ENABLED() {
     return featureFlags.applybotUiEnabled;
+  },
+  get GMAIL_UI_SCAFFOLD_ENABLED() {
+    return featureFlags.gmailUiScaffoldEnabled;
   },
 }));
 
@@ -112,6 +125,7 @@ function makeApplication(
 describe("DashboardPage", () => {
   beforeEach(() => {
     featureFlags.applybotUiEnabled = true;
+    featureFlags.gmailUiScaffoldEnabled = false;
     window.history.pushState({}, "", "/dashboard");
   });
 
@@ -8103,6 +8117,105 @@ describe("DashboardPage", () => {
       rerender(<ApplicationRow {...props} />);
       expect(screen.queryByTestId("apply-for-me-toast")).not.toBeInTheDocument();
       expect(screen.queryByTestId("apply-for-me-button")).not.toBeInTheDocument();
+    });
+  });
+
+  /**
+   * Ticket 7b83601: moved the Gmail status-check/import preview
+   * (GmailScaffoldSection, ticket bc73c22) from a standalone-only page onto
+   * the real dashboard, in the gap between the status filter pills and the
+   * application cards -- still behind GMAIL_UI_SCAFFOLD_ENABLED, which
+   * ships `false`. The component's own states (idle/checking/checked,
+   * no-changes-first, unsure, the import offer/scan/found/done flow,
+   * approve/reject, the imported-item badge) are exercised in
+   * GmailScaffoldPage.test.tsx, which this ticket deliberately left alone
+   * and which NOTHING WAS MOVED OUT OF -- an earlier version of this
+   * comment said that coverage had moved to a GmailScaffoldSection test
+   * file, and no such file exists. That is worth correcting rather than
+   * tidying: the wrapper page argues the /dev route is cheap to keep, so a
+   * future ticket may well delete the page and its test -- and the old
+   * wording told that author the state coverage lived safely elsewhere.
+   * It does not. Deleting GmailScaffoldPage.test.tsx would silently drop
+   * all 15 state tests for a component still rendering on the dashboard.
+   * This describe only
+   * proves the WIRING: present and in the right place when the flag is on,
+   * and -- the critical, shipped-default case -- completely absent when
+   * it's off.
+   */
+  describe("Gmail scaffold on the dashboard (ticket 7b83601, GMAIL_UI_SCAFFOLD_ENABLED)", () => {
+    const GMAIL_SCAFFOLD_TEST_IDS = [
+      "dashboard-gmail-scaffold",
+      "gmail-scaffold-section",
+      "gmail-scaffold-banner",
+      "gmail-check-section",
+      "gmail-import-section",
+      "gmail-manual-check-button",
+      "gmail-simulate-load-button",
+      "gmail-import-offer",
+      "gmail-import-scan-button",
+    ] as const;
+
+    function mockFetchWithOneApplication() {
+      const body: ListApplicationsResponse = {
+        applications: [makeApplication({ id: "1", currentStatus: "applied" })],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      return vi.fn().mockResolvedValue(jsonResponse(body));
+    }
+
+    it("renders nothing from the Gmail scaffold when the flag is off -- the shipped default, so the dashboard stays byte-identical to today", async () => {
+      // featureFlags.gmailUiScaffoldEnabled is already `false` from the
+      // outer beforeEach -- not overridden here on purpose, because this
+      // is the real shipped default this test has to prove, not a
+      // specially-constructed one.
+      vi.stubGlobal("fetch", mockFetchWithOneApplication());
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-list")).toBeInTheDocument();
+      });
+      // Let anything else in flight (preferences GETs, score polling) settle
+      // so absence is not just "not rendered yet".
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      for (const testId of GMAIL_SCAFFOLD_TEST_IDS) {
+        expect(screen.queryByTestId(testId)).not.toBeInTheDocument();
+      }
+      expect(screen.queryByText(/SCAFFOLDING/)).not.toBeInTheDocument();
+      // Untouched neighbours still render, so this isn't a false negative
+      // from the whole dashboard failing to render.
+      expect(screen.getByTestId("status-filter-pills")).toBeInTheDocument();
+    });
+
+    it("renders the status-check and import sections between the filter pills and the application cards when the flag is on", async () => {
+      featureFlags.gmailUiScaffoldEnabled = true;
+      vi.stubGlobal("fetch", mockFetchWithOneApplication());
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-list")).toBeInTheDocument();
+      });
+
+      const pills = screen.getByTestId("status-filter-pills");
+      const gmailSection = screen.getByTestId("dashboard-gmail-scaffold");
+      const list = screen.getByTestId("application-list");
+
+      expect(screen.getByTestId("gmail-scaffold-banner")).toHaveTextContent(/SCAFFOLDING/);
+      expect(screen.getByTestId("gmail-check-section")).toBeInTheDocument();
+      expect(screen.getByTestId("gmail-import-section")).toBeInTheDocument();
+
+      // DOM order proves placement in the gap the ticket named: pills,
+      // then the Gmail section, then the card list -- not merely that all
+      // three exist somewhere on the page. None of the three contains any
+      // of the others, so compareDocumentPosition returns the single
+      // DOCUMENT_POSITION_FOLLOWING bit with nothing else set, which is
+      // safe to assert on with plain equality (no bitmask math needed).
+      expect(pills.compareDocumentPosition(gmailSection)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+      expect(gmailSection.compareDocumentPosition(list)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     });
   });
 
