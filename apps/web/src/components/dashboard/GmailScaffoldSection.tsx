@@ -255,9 +255,20 @@ export function GmailScaffoldSection() {
    * spot -- no separate batch step. `importDecisions` IS the source of
    * truth for what's "added"; there is no snapshot step that copies
    * approved ids elsewhere, so toggling a row back to pending (clicking its
-   * already-selected button again) un-does it, same GitHub-style
-   * reviewable-decision posture as before, just effective immediately
-   * instead of queued.
+   * already-selected button again) un-does it.
+   *
+   * OPEN QUESTION, raised by this ticket's adversarial review and NOT
+   * settled here: in the mock, un-approving is free, because "added" is
+   * one key in this object. In the real feature (c7015f7) approving
+   * CREATES an application, so the same click would have to DELETE a row
+   * that now exists -- and by then it may have picked up a status from
+   * 904e7bc, a posting from dedup, or the user's own edits. Approve is
+   * additive; un-approve is destructive; this mock renders them as the
+   * same unconfirmed toggle on the same button, and it also has no notion
+   * of the window closing (navigate away and the found list is gone while
+   * the created application persists). Do not read this toggle as a
+   * settled claim that the real feature can un-add. It is exactly the sort
+   * of thing the mock exists to surface, and it is Nicole's call.
    */
   function decideImportItem(id: string, next: ImportDecision) {
     setImportDecisions((previous) => ({ ...previous, [id]: next }));

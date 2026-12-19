@@ -8516,6 +8516,15 @@ describe("DashboardPage", () => {
           // no second "create"/"add approved" click exists or is needed.
           expect(items[0]).toHaveAttribute("data-decision", "approved");
           expect(items[0]).toHaveTextContent("Added");
+          // Review fix: the row's own status element carries
+          // data-status="added". The element and the attribute were
+          // introduced by this ticket and asserted nowhere, leaving the
+          // committed-state check resting entirely on a case-sensitive
+          // substring match against "Added".
+          expect(within(items[0]).getByTestId("gmail-import-item-status")).toHaveAttribute(
+            "data-status",
+            "added",
+          );
           // The fixture count of "added" items reflects only approved
           // rows: the other two are still pending, not added.
           expect(items[1]).toHaveAttribute("data-decision", "pending");
@@ -8553,6 +8562,11 @@ describe("DashboardPage", () => {
           fireEvent.click(rejectSecond);
           expect(items[1]).toHaveAttribute("data-decision", "rejected");
           expect(items[1]).toHaveTextContent("Skipped");
+          // Review fix, same reason as the "added" row above.
+          expect(within(items[1]).getByTestId("gmail-import-item-status")).toHaveAttribute(
+            "data-status",
+            "skipped",
+          );
           // A skipped row never gets the "Imported" badge -- it was never
           // added.
           expect(items[1]).not.toHaveTextContent("Imported");
@@ -8565,6 +8579,12 @@ describe("DashboardPage", () => {
           fireEvent.click(approveFirst);
           expect(items[0]).toHaveAttribute("data-decision", "pending");
           expect(items[0]).not.toHaveTextContent("Added");
+          // Review fix: un-approving removes the committed-state element
+          // outright, not merely its text -- a pending row is back to
+          // "Would be added as", with no status element at all.
+          expect(
+            within(items[0]).queryByTestId("gmail-import-item-status"),
+          ).not.toBeInTheDocument();
         } finally {
           vi.useRealTimers();
         }
