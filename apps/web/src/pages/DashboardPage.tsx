@@ -11,6 +11,7 @@ import { motion } from "framer-motion";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { ErrorBoundary } from "@/components/ErrorBoundary";
+import { GmailScaffoldSection } from "@/components/dashboard/GmailScaffoldSection";
 import { ResumeScoreBars } from "@/components/dashboard/ResumeScoreBars";
 import {
   StatusFilterPills,
@@ -37,7 +38,7 @@ import {
   tailoredResumeFileUrl,
 } from "@/lib/api";
 import { deriveDisplayName } from "@/lib/displayName";
-import { APPLYBOT_UI_ENABLED } from "@/lib/features";
+import { APPLYBOT_UI_ENABLED, GMAIL_UI_SCAFFOLD_ENABLED } from "@/lib/features";
 import { getTimeOfDayGreeting } from "@/lib/greeting";
 import { Link, navigate } from "@/lib/router";
 import { cn } from "@/lib/utils";
@@ -2441,6 +2442,29 @@ export default function DashboardPage() {
                 </p>
               ) : null}
             </div>
+
+            {/*
+              Ticket 7b83601: Nicole asked to judge the Gmail status-check
+              and email-import preview (GmailScaffoldSection, ticket
+              bc73c22) IN SITU on the real dashboard, with her real
+              applications around it, rather than on the standalone
+              /dev/gmail-scaffold page alone -- she named exactly this gap,
+              between the status filter pills above and the application
+              cards below, as the spot. Still gated by
+              GMAIL_UI_SCAFFOLD_ENABLED (ships `false`), so a real user's
+              dashboard renders nothing extra here -- see that flag's own
+              comment in lib/features.ts and GmailScaffoldSection.tsx's
+              module comment for the full unreachability argument and what
+              every state previews. Placement relative to "Run search now"
+              above is explicitly not settled by this ticket -- here is
+              "somewhere sensible" for an experiment Nicole is still
+              judging, not a final layout call.
+            */}
+            {GMAIL_UI_SCAFFOLD_ENABLED && (
+              <div className="mb-4" data-testid="dashboard-gmail-scaffold">
+                <GmailScaffoldSection />
+              </div>
+            )}
 
             {/*
               Ticket 01c4324 pulled the "How well did your resume(s)
