@@ -3,17 +3,26 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App.tsx";
 
 // Ticket 028607b: forced per test; the real constant ships `false`
-// (lib/features.ts).
-const featureFlags = vi.hoisted(() => ({ applybotUiEnabled: false }));
+// (lib/features.ts). Ticket bc73c22 adds the same mechanism for
+// GmailScaffoldPage's route -- `gmailUiScaffoldEnabled` defaults to the
+// real constant's own shipped value (`false`) for the same reason.
+const featureFlags = vi.hoisted(() => ({
+  applybotUiEnabled: false,
+  gmailUiScaffoldEnabled: false,
+}));
 vi.mock("@/lib/features", () => ({
   get APPLYBOT_UI_ENABLED() {
     return featureFlags.applybotUiEnabled;
+  },
+  get GMAIL_UI_SCAFFOLD_ENABLED() {
+    return featureFlags.gmailUiScaffoldEnabled;
   },
 }));
 
 describe("App", () => {
   beforeEach(() => {
     featureFlags.applybotUiEnabled = false;
+    featureFlags.gmailUiScaffoldEnabled = false;
     window.history.pushState({}, "", "/");
   });
 
@@ -57,6 +66,27 @@ describe("App", () => {
 
     await waitFor(() => {
       expect(screen.getByTestId("application-preferences-error")).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId("google-sign-in-cta")).toBeNull();
+  });
+
+  it("does not render the Gmail scaffold at /dev/gmail-scaffold while its flag is false, the shipped default (ticket bc73c22)", async () => {
+    window.history.pushState({}, "", "/dev/gmail-scaffold");
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("google-sign-in-cta")).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId("gmail-scaffold-banner")).not.toBeInTheDocument();
+  });
+
+  it("renders the Gmail scaffold at /dev/gmail-scaffold only when its flag is explicitly flipped on (ticket bc73c22)", async () => {
+    featureFlags.gmailUiScaffoldEnabled = true;
+    window.history.pushState({}, "", "/dev/gmail-scaffold");
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("gmail-scaffold-banner")).toBeInTheDocument();
     });
     expect(screen.queryByTestId("google-sign-in-cta")).toBeNull();
   });

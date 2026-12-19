@@ -1455,3 +1455,53 @@ export async function requestTailoredScoreProjection(
 export function tailoredResumeFileUrl(applicationId: string): string {
   return `${API_BASE_URL}/applications/${encodeURIComponent(applicationId)}/tailored-resume/file`;
 }
+
+export type GetTailoredResumeResult =
+  | { ok: true; data: TailoredResumeResponseDto }
+  /**
+   * Covers both "no tailored resume exists for this application" (a 404,
+   * the ordinary/expected case for most rows -- nothing is broken) and
+   * every other failure (network, malformed body, a non-404 error
+   * status). Callers must not distinguish them: ticket 900a49f's job-card
+   * surface treats "don't know" and "genuinely none" the same way --
+   * show nothing -- so there is nothing for a caller to gain from a
+   * finer-grained status here, and collapsing them keeps this from
+   * growing an error state nobody renders.
+   */
+  | { ok: false };
+
+/**
+ * Ticket 900a49f: does THIS application have a tailored resume on file,
+ * via GET /applications/:id/tailored-resume -- the record endpoint
+ * (reviewed, e974eb6), not the /file one. Called once per application row
+ * so the dashboard can surface "Tailored" + a working download WITHOUT the
+ * user having to catch it at generation time, which is the whole point of
+ * this ticket: today the only way to reach this data is the dialog that
+ * just created it, and closing that dialog makes it unreachable despite
+ * being stored.
+ *
+ * Deliberately does NOT invent a score: `data.matchScore` is passed through
+ * exactly as the server sends it, including `null` -- `tailored_resumes
+ * .match_score` is never written today (known gap, e974eb6's review), and a
+ * caller must render that as "no score", never as 0.
+ */
+export async function getTailoredResume(applicationId: string): Promise<GetTailoredResumeResult> {
+  try {
+    const response = await fetch(
+      `${API_BASE_URL}/applications/${encodeURIComponent(applicationId)}/tailored-resume`,
+    );
+    if (!response.ok) return { ok: false };
+    const data = (await response.json()) as TailoredResumeResponseDto;
+    // A minimal shape check, same posture as every other parsed-network-
+    // response guard in this file (see requestTailoredScoreProjection's own
+    // comment): a row from a mock, a future server, or a malformed response
+    // must not be rendered as "a real tailored resume exists" just because
+    // the status code was 200.
+    if (typeof data.id !== "string" || typeof data.fileName !== "string") {
+      return { ok: false };
+    }
+    return { ok: true, data };
+  } catch {
+    return { ok: false };
+  }
+}

@@ -2610,7 +2610,7 @@ describe("DashboardPage", () => {
                 jsonResponse({ running: false, lastRun: null } satisfies SearchStatusResponse),
               );
             }
-            if (url.includes("/applications")) {
+            if (url.includes("/applications") && !url.includes("/tailored-resume")) {
               applicationsCallCount += 1;
               // Call 1: mount, Resume A leads and Resume B is still
               // pending. Call 2: this loop's own first tick -- Resume B's
@@ -4105,7 +4105,7 @@ describe("DashboardPage", () => {
               jsonResponse({ error: "ineligible_status", message: "nope" }, 409),
             );
           }
-          if (url.includes("/applications")) {
+          if (url.includes("/applications") && !url.includes("/tailored-resume")) {
             applicationsCallCount += 1;
             // Call 1: the page's initial load. Call 2: the dismiss-conflict
             // refetch triggered by the click below -- held open.
@@ -4254,7 +4254,7 @@ describe("DashboardPage", () => {
             jsonResponse({ error: "ineligible_status", message: "nope" }, 409),
           );
         }
-        if (url.includes("/applications")) {
+        if (url.includes("/applications") && !url.includes("/tailored-resume")) {
           applicationsCallCount += 1;
           // Call 1: the page's initial load.
           if (applicationsCallCount === 1) {
@@ -4400,7 +4400,7 @@ describe("DashboardPage", () => {
             } satisfies ApplicationStatusEventResponse),
           );
         }
-        if (url.includes("/applications")) {
+        if (url.includes("/applications") && !url.includes("/tailored-resume")) {
           applicationsCallCount += 1;
           // Call 1: the page's initial load.
           if (applicationsCallCount === 1) {
@@ -4534,7 +4534,7 @@ describe("DashboardPage", () => {
           statusCallIndex += 1;
           return Promise.resolve(jsonResponse(next));
         }
-        if (url.includes("/applications")) {
+        if (url.includes("/applications") && !url.includes("/tailored-resume")) {
           applicationsCallCount += 1;
           // Call 1: the component's very first load (loadApplications) --
           // held open so it resolves LAST, after the completion refetch
@@ -4594,7 +4594,7 @@ describe("DashboardPage", () => {
           if (url.includes("/search/status")) {
             return Promise.resolve(jsonResponse(statusResponse()));
           }
-          if (url.includes("/applications")) {
+          if (url.includes("/applications") && !url.includes("/tailored-resume")) {
             return Promise.resolve(jsonResponse(applicationsResponse));
           }
           return Promise.resolve(new Response(null, { status: 401 }));
@@ -4663,7 +4663,7 @@ describe("DashboardPage", () => {
           statusCallIndex += 1;
           return Promise.resolve(jsonResponse(next));
         }
-        if (url.includes("/applications")) {
+        if (url.includes("/applications") && !url.includes("/tailored-resume")) {
           applicationsCallCount += 1;
           // Call 1: the component's very first load (loadApplications) --
           // held open so it resolves LAST, after the completion refetch
@@ -5611,7 +5611,7 @@ describe("DashboardPage", () => {
           statusCallIndex += 1;
           return Promise.resolve(jsonResponse(next));
         }
-        if (url.includes("/applications")) {
+        if (url.includes("/applications") && !url.includes("/tailored-resume")) {
           applicationsCallCount += 1;
           return Promise.resolve(
             jsonResponse(applicationsCallCount === 1 ? initialApplications : refreshedApplications),
@@ -6051,7 +6051,7 @@ describe("DashboardPage", () => {
               const next = pollSequence[Math.min(statusCallCount - 2, pollSequence.length - 1)];
               return Promise.resolve(jsonResponse(next));
             }
-            if (url.includes("/applications")) {
+            if (url.includes("/applications") && !url.includes("/tailored-resume")) {
               applicationsCallCount += 1;
             }
             return Promise.resolve(jsonResponse(EMPTY_APPLICATIONS));
@@ -6185,7 +6185,7 @@ describe("DashboardPage", () => {
               jsonResponse(statusResponse({ running: false, lastRun: completedRun })),
             );
           }
-          if (url.includes("/applications")) {
+          if (url.includes("/applications") && !url.includes("/tailored-resume")) {
             applicationsCallCount += 1;
             // Call 1 is the page's initial load, which resolves right
             // away. Call 2 (and any later call) is the post-completion
@@ -6282,7 +6282,7 @@ describe("DashboardPage", () => {
                 jsonResponse(statusResponse({ running: true, lastRun: null })),
               );
             }
-            if (url.includes("/applications")) {
+            if (url.includes("/applications") && !url.includes("/tailored-resume")) {
               applicationsCallCount += 1;
             }
             return Promise.resolve(jsonResponse(EMPTY_APPLICATIONS));
@@ -6370,7 +6370,7 @@ describe("DashboardPage", () => {
               statusCallIndex += 1;
               return Promise.resolve(jsonResponse(next));
             }
-            if (url.includes("/applications")) {
+            if (url.includes("/applications") && !url.includes("/tailored-resume")) {
               applicationsCallCount += 1;
             }
             return Promise.resolve(jsonResponse(EMPTY_APPLICATIONS));
@@ -6439,7 +6439,7 @@ describe("DashboardPage", () => {
                 jsonResponse(statusResponse({ running: true, lastRun: null })),
               );
             }
-            if (url.includes("/applications")) {
+            if (url.includes("/applications") && !url.includes("/tailored-resume")) {
               applicationsCallCount += 1;
             }
             return Promise.resolve(jsonResponse(EMPTY_APPLICATIONS));
@@ -6511,7 +6511,7 @@ describe("DashboardPage", () => {
                 jsonResponse(statusResponse({ running: true, lastRun: null })),
               );
             }
-            if (url.includes("/applications")) {
+            if (url.includes("/applications") && !url.includes("/tailored-resume")) {
               applicationsCallCount += 1;
               // Call 1 is the page's own mount-time load and resolves
               // normally. Call 2 is the first periodic in-progress refetch
@@ -6596,7 +6596,7 @@ describe("DashboardPage", () => {
                 jsonResponse(statusResponse({ running: true, lastRun: null })),
               );
             }
-            if (url.includes("/applications")) {
+            if (url.includes("/applications") && !url.includes("/tailored-resume")) {
               applicationsCallCount += 1;
               // Call 1 (mount) is empty. The periodic refetch (call 2+)
               // returns the new row.
@@ -6737,7 +6737,7 @@ describe("DashboardPage", () => {
               statusCallIndex += 1;
               return Promise.resolve(jsonResponse(next));
             }
-            if (url.includes("/applications")) {
+            if (url.includes("/applications") && !url.includes("/tailored-resume")) {
               applicationsCallCount += 1;
               // Call 1: the page's own mount-time load. Call 2:
               // pollSearchStatus's completion refetch, issued the instant
@@ -6853,7 +6853,7 @@ describe("DashboardPage", () => {
                 jsonResponse(statusResponse({ running: false, lastRun: null })),
               );
             }
-            if (url.includes("/applications")) {
+            if (url.includes("/applications") && !url.includes("/tailored-resume")) {
               applicationsCallCount += 1;
               // Call 1 (mount) and call 2 (this loop's first tick) still
               // show app-b unscored. Call 3 (second tick) is fully scored.
@@ -6925,7 +6925,7 @@ describe("DashboardPage", () => {
                 jsonResponse(statusResponse({ running: false, lastRun: null })),
               );
             }
-            if (url.includes("/applications")) {
+            if (url.includes("/applications") && !url.includes("/tailored-resume")) {
               applicationsCallCount += 1;
             }
             return Promise.resolve(jsonResponse(fullyScored));
@@ -6978,7 +6978,7 @@ describe("DashboardPage", () => {
                 jsonResponse(statusResponse({ running: false, lastRun: null })),
               );
             }
-            if (url.includes("/applications")) {
+            if (url.includes("/applications") && !url.includes("/tailored-resume")) {
               applicationsCallCount += 1;
             }
             return Promise.resolve(jsonResponse(stillUnscored));
@@ -7037,7 +7037,7 @@ describe("DashboardPage", () => {
                 jsonResponse(statusResponse({ running: false, lastRun: null })),
               );
             }
-            if (url.includes("/applications")) {
+            if (url.includes("/applications") && !url.includes("/tailored-resume")) {
               applicationsCallCount += 1;
             }
             // Every single response, forever, still shows the pair
@@ -7133,7 +7133,7 @@ describe("DashboardPage", () => {
                 jsonResponse(statusResponse({ running: false, lastRun: null })),
               );
             }
-            if (url.includes("/applications")) {
+            if (url.includes("/applications") && !url.includes("/tailored-resume")) {
               applicationsCallCount += 1;
               // The load-bearing difference from every other test in this
               // file: a REAL (fake-timer-driven) delay before resolving,
@@ -7258,7 +7258,7 @@ describe("DashboardPage", () => {
               statusCallIndex += 1;
               return Promise.resolve(jsonResponse(next));
             }
-            if (url.includes("/applications")) {
+            if (url.includes("/applications") && !url.includes("/tailored-resume")) {
               applicationsCallCount += 1;
             }
             return Promise.resolve(jsonResponse(currentApplications));
@@ -7399,7 +7399,7 @@ describe("DashboardPage", () => {
               statusCallIndex += 1;
               return Promise.resolve(jsonResponse(next));
             }
-            if (url.includes("/applications")) {
+            if (url.includes("/applications") && !url.includes("/tailored-resume")) {
               applicationsCallCount += 1;
             }
             return Promise.resolve(jsonResponse(currentApplications));
@@ -7526,7 +7526,7 @@ describe("DashboardPage", () => {
                 jsonResponse(statusResponse({ running: false, lastRun: null })),
               );
             }
-            if (url.includes("/applications")) {
+            if (url.includes("/applications") && !url.includes("/tailored-resume")) {
               applicationsCallCount += 1;
               // StrictMode mounts this component's effects twice in dev
               // (phantom mount, cleanup, real remount) -- calls 1 and 2
@@ -7678,7 +7678,7 @@ describe("DashboardPage", () => {
                 // call (carries REQUEST_TIMEOUT_MS's signal).
                 return hangingResponse(init?.signal);
               }
-              if (url.includes("/applications")) {
+              if (url.includes("/applications") && !url.includes("/tailored-resume")) {
                 return Promise.resolve(jsonResponse(empty));
               }
               return Promise.resolve(jsonResponse(empty));
@@ -7785,7 +7785,7 @@ describe("DashboardPage", () => {
                   jsonResponse(statusResponse({ running: false, lastRun: null })),
                 );
               }
-              if (url.includes("/applications")) {
+              if (url.includes("/applications") && !url.includes("/tailored-resume")) {
                 if (!init?.signal) {
                   // The one, unsignaled mount-time loadApplications() call:
                   // answers normally so the page actually has the unscored
@@ -8153,6 +8153,169 @@ describe("DashboardPage", () => {
 
       fireEvent.click(screen.getByTestId("close-tailored-resume-dialog"));
       expect(screen.queryByTestId("tailored-resume-dialog")).not.toBeInTheDocument();
+    });
+  });
+
+  /**
+   * TICKET 900a49f -- the only thing left of that ticket's whole scope
+   * (nearly all of it was already built/merged, per that ticket's own
+   * scope-down comment #5). Today a tailored resume is a thing Nicole
+   * catches at the moment TailoredResumeDialog generates it -- close that
+   * dialog and it's unreachable even though it's stored. These tests cover
+   * ApplicationRow's own GET /applications/:id/tailored-resume check, which
+   * is what makes it reachable afterward: on the card, with a download that
+   * works after a reload (a plain `<a href>`, not dialog state).
+   */
+  describe("tailored resume indicator on the job card (ticket 900a49f)", () => {
+    function tailoredResumeRecord(
+      overrides: Partial<{
+        id: string;
+        fileName: string;
+        matchScore: number | null;
+      }> = {},
+    ) {
+      return {
+        id: "tr-1",
+        applicationId: "1",
+        resumeId: "resume-1",
+        fileName: "acme-tailored.docx",
+        contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        fileSize: 1234,
+        createdAt: "2026-12-18T00:00:00.000Z",
+        matchScore: null,
+        approvedChanges: [],
+        ...overrides,
+      };
+    }
+
+    it("shows nothing when no tailored resume exists for this application -- the ordinary case for most rows", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi
+          .fn()
+          .mockResolvedValue(
+            jsonResponse({ error: "tailored_resume_not_found", message: "none" }, 404),
+          ),
+      );
+      render(
+        <ApplicationRow
+          application={makeApplication({ id: "1" })}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+
+      // Let the mount-time GET resolve before asserting its absence.
+      await act(async () => {});
+      expect(screen.queryByTestId("tailored-resume-indicator")).not.toBeInTheDocument();
+    });
+
+    it("shows 'Tailored' with a working download link, and NO invented score, when the stored record's matchScore is null (the known gap from e974eb6's review)", async () => {
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(tailoredResumeRecord())));
+      render(
+        <ApplicationRow
+          application={makeApplication({ id: "1" })}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+
+      const indicator = await screen.findByTestId("tailored-resume-indicator");
+      expect(indicator).toHaveTextContent("Tailored");
+      // Show nothing rather than a zero: no "%" anywhere in this indicator
+      // when the server never scored this file.
+      expect(indicator.textContent ?? "").not.toMatch(/%/);
+      const link = screen.getByTestId("tailored-resume-download-link");
+      expect(link).toHaveAttribute(
+        "href",
+        expect.stringContaining("/applications/1/tailored-resume/file"),
+      );
+      // A plain anchor with `download` -- works after a reload or in a
+      // later session, unlike dialog state, because it isn't any.
+      expect(link.tagName).toBe("A");
+      expect(link).toHaveAttribute("download", "acme-tailored.docx");
+    });
+
+    it("shows the real stored score when the server has one, never a zero it didn't earn", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(jsonResponse(tailoredResumeRecord({ matchScore: 88 }))),
+      );
+      render(
+        <ApplicationRow
+          application={makeApplication({ id: "1" })}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+
+      const indicator = await screen.findByTestId("tailored-resume-indicator");
+      expect(indicator).toHaveTextContent("Tailored, 88%");
+    });
+
+    it("treats a 200 response with no recognizable tailored-resume shape the same as 'none exists', rather than rendering a broken indicator", async () => {
+      // Exactly the shape several existing tests' fetch mocks fall back to
+      // for any unmatched URL in this file (the applications-list body) --
+      // this is the defence against that catch-all being mistaken for a
+      // real tailored-resume record just because the status was 200.
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(jsonResponse({ applications: [], pagination: { total: 0 } })),
+      );
+      render(
+        <ApplicationRow
+          application={makeApplication({ id: "1" })}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+
+      await act(async () => {});
+      expect(screen.queryByTestId("tailored-resume-indicator")).not.toBeInTheDocument();
+    });
+
+    it("re-checks when tailoredResumeRefreshSignal changes, picking up a resume generated after this row first mounted", async () => {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          jsonResponse({ error: "tailored_resume_not_found", message: "none" }, 404),
+        )
+        .mockResolvedValueOnce(jsonResponse(tailoredResumeRecord({ matchScore: 70 })));
+      vi.stubGlobal("fetch", fetchMock);
+
+      const { rerender } = render(
+        <ApplicationRow
+          application={makeApplication({ id: "1" })}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+          tailoredResumeRefreshSignal={0}
+        />,
+      );
+
+      await act(async () => {});
+      expect(screen.queryByTestId("tailored-resume-indicator")).not.toBeInTheDocument();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // DashboardPage bumps this signal on every tailoring-dialog close --
+      // this simulates that without mounting the whole page.
+      rerender(
+        <ApplicationRow
+          application={makeApplication({ id: "1" })}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+          tailoredResumeRefreshSignal={1}
+        />,
+      );
+
+      const indicator = await screen.findByTestId("tailored-resume-indicator");
+      expect(indicator).toHaveTextContent("Tailored, 70%");
+      expect(fetchMock).toHaveBeenCalledTimes(2);
     });
   });
 });

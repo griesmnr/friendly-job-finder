@@ -558,7 +558,18 @@ export function TailoredResumeDialog({
         aria-modal="true"
         aria-labelledby={titleId}
         data-testid="tailored-resume-dialog"
-        className="flex max-h-[85vh] w-full max-w-lg flex-col overflow-hidden rounded-lg border bg-card text-card-foreground shadow-lg"
+        // Ticket 2fbc628: widened from max-w-lg (32rem/512px) to max-w-2xl
+        // (42rem/672px) -- Nicole's own words, "we should make the window
+        // wider no matter what." `w-full` still wins below that at narrow
+        // viewports (the backdrop's own `p-4` plus this value never lets
+        // the dialog exceed `100vw - 2rem`), so this is a desktop-only
+        // widening in practice: a phone/laptop viewport narrower than
+        // 672px + 2rem was already being clamped by `w-full`, and still is
+        // -- widening `max-w-lg` could never have been what broke a narrow
+        // viewport, and isn't what the responsive pinned-region layout
+        // below is guarding against either (that's about the TWO PINNED
+        // BLOCKS fitting side by side, which needs its own breakpoint).
+        className="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border bg-card text-card-foreground shadow-lg"
         onClick={(event) => event.stopPropagation()}
       >
         <div className="flex items-center justify-between border-b p-4">
@@ -577,87 +588,164 @@ export function TailoredResumeDialog({
         </div>
 
         {/*
-          PINNED, NOT INLINE (ticket 35b4c56). Nicole's own words: the note
-          that says it's working out what the changes would score "is
-          really small and I just wanted to scroll past it." It used to
-          render inside the `overflow-y-auto` panel below, which is exactly
-          why it scrolled away under the suggestion list. This is the
-          single most decision-relevant thing on the screen ("is this worth
-          my time"), so it sits between the dialog header and the scroll
-          panel, visible the whole time the review is open.
+          PINNED, NOT INLINE (ticket 35b4c56, widened by ticket 2fbc628).
+          Nicole's own words on the score alone: the note that says it's
+          working out what the changes would score "is really small and I
+          just wanted to scroll past it." It used to render inside the
+          `overflow-y-auto` panel below, which is exactly why it scrolled
+          away under the suggestion list. This is the single most
+          decision-relevant thing on the screen ("is this worth my time"),
+          so it sits between the dialog header and the scroll panel,
+          visible the whole time the review is open.
+
+          TICKET 2fbc628 ADDS THE ANGLE (positioning) TO THIS SAME PINNED
+          REGION, alongside the score -- it used to live inside the scroll
+          panel (see `suggestions-review` below), which is exactly the
+          "not visible without scrolling" complaint this ticket exists to
+          fix: "if the model read a posting as backend and she knows it is
+          full-stack, she should learn that before reading twelve cards."
+          Nicole's own words: "I think that we should make the window
+          wider no matter what. And if you want to put them side by side,
+          great. If you want to put one on top of the other if they're
+          thin enough, that's also fine." The two columns below are
+          `sm:flex-row` (side by side) at >=640px -- comfortably wide
+          enough, now that the dialog itself is wider (see
+          `tailored-resume-dialog`'s own `max-w-2xl`, up from `max-w-lg`),
+          for both to read without crowding each other or the suggestion
+          list underneath -- and `flex-col` (stacked) below that, which is
+          the "thin enough" case she explicitly allowed. Either way both
+          blocks render inside this ONE pinned div, so both are always
+          visible without scrolling, and neither can end up back inside
+          the scroll panel by accident.
 
           SAME GATE AS BEFORE (`activeReviewPhase && phase.kind !== "done"`)
-          -- only the location and the size changed, not when it shows or
-          what it says. All three projection states (ready / loading /
-          unavailable) render here now; `idle` (no suggestions to project,
-          or not asked yet) still renders nothing.
+          for the whole pinned region, and for the score sub-block
+          specifically -- only the location and the size changed, not when
+          it shows or what it says. All three projection states (ready /
+          loading / unavailable) render here now; `idle` (no suggestions to
+          project, or not asked yet) still renders nothing, which is also
+          why the score column can be visually empty (no number) while the
+          angle column still has content -- that asymmetry is intentional,
+          not a bug.
         */}
         {activeReviewPhase && phase.kind !== "done" ? (
           <div className="border-b p-4" data-testid="score-projection-pinned">
-            {/*
-              THE PROJECTED SCORE (ticket 218d9d9): "is this worth my
-              time", answered before she works through twelve cards. Both
-              numbers are real scores of real documents -- the before one
-              is what this resume already scored against this job, the
-              after one is the server scoring the document every
-              suggestion applied actually produces.
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-start">
+              {/*
+                THE ANGLE (ticket 7bc03a9, moved into the pinned region by
+                ticket 2fbc628): the STRATEGY this suggestion set is
+                telling, reviewable in one second rather than inferred
+                from twelve cards -- see this block's own copy-level
+                comment further down (duplicated from the pre-move version
+                deliberately unchanged, per 2fbc628's own "out of scope:
+                changing what either block says") for why the copy reads
+                the way it does.
 
-              THE LABEL IS REQUIRED, NOT DECORATION, and it is why the
-              caption is rendered in the same block as the number rather
-              than anywhere it could be dropped: the projected number
-              assumes every card is accepted, so the moment she rejects
-              one it describes a file she will not get. It is NOT
-              recomputed as she toggles -- scoring is a paid call, and one
-              per checkbox click is explicitly refused -- so the label is
-              the only thing standing between an honest number and a
-              stale one presented as current. Pinning this to the top
-              (ticket 35b4c56) must not separate the label from the
-              number it qualifies, so they stay in the same block here
-              exactly as before.
-            */}
-            {projection.kind === "ready" ? (
-              <div
-                className="rounded-md border border-emerald-600/40 bg-emerald-600/10 p-3"
-                data-testid="score-projection"
-              >
-                <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                  If you accept all changes
-                </p>
-                <p className="mt-0.5 text-xl font-semibold" data-testid="score-projection-numbers">
-                  {projection.currentScore === null
-                    ? `This resume would score ${projection.projectedScore}% for this job.`
-                    : `${projection.currentScore}% to ${projection.projectedScore}% match for this job.`}
-                </p>
-                {projection.currentScore === null ? (
-                  <p
-                    className="mt-1 text-xs text-muted-foreground"
-                    data-testid="score-projection-no-before"
+                NOT rendered at all when there's no positioning (null) --
+                same "no block means no gap" posture every other
+                conditional block in this dialog already has; an empty
+                bordered box with nothing in it would be worse than
+                nothing.
+              */}
+              {activeReviewPhase.positioning !== null ? (
+                <div
+                  className="min-w-0 rounded-md border bg-muted/40 p-3 sm:flex-1"
+                  data-testid="positioning-summary"
+                >
+                  <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                    The angle for this job
+                  </p>
+                  <p className="mt-0.5 text-sm font-medium" data-testid="positioning-label">
+                    {activeReviewPhase.positioning}
+                  </p>
+                  {activeReviewPhase.suggestions.length > 0 ? (
+                    <p
+                      className="mt-1 text-xs text-muted-foreground"
+                      data-testid="positioning-caption"
+                    >
+                      Every change below leans this way. Each one still stands on its own, so
+                      approve whichever mix you want.
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {/*
+                THE PROJECTED SCORE (ticket 218d9d9): "is this worth my
+                time", answered before she works through twelve cards. Both
+                numbers are real scores of real documents -- the before one
+                is what this resume already scored against this job, the
+                after one is the server scoring the document every
+                suggestion applied actually produces.
+
+                THE LABEL IS REQUIRED, NOT DECORATION, and it is why the
+                caption is rendered in the same block as the number rather
+                than anywhere it could be dropped: the projected number
+                assumes every card is accepted, so the moment she rejects
+                one it describes a file she will not get. It is NOT
+                recomputed as she toggles -- scoring is a paid call, and one
+                per checkbox click is explicitly refused -- so the label is
+                the only thing standing between an honest number and a
+                stale one presented as current. Pinning this to the top
+                (ticket 35b4c56), and now sharing the pinned region with
+                the angle (ticket 2fbc628), must not separate the label
+                from the number it qualifies, so they stay in the same
+                block here exactly as before -- 2fbc628's own explicit
+                non-negotiable.
+              */}
+              <div className="min-w-0 sm:flex-1" data-testid="score-projection-column">
+                {projection.kind === "ready" ? (
+                  <div
+                    className="rounded-md border border-emerald-600/40 bg-emerald-600/10 p-3"
+                    data-testid="score-projection"
                   >
-                    This resume hasn't been scored against this job yet, so there's no before-number
-                    to compare against.
+                    <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                      If you accept all changes
+                    </p>
+                    <p
+                      className="mt-0.5 text-xl font-semibold"
+                      data-testid="score-projection-numbers"
+                    >
+                      {projection.currentScore === null
+                        ? `This resume would score ${projection.projectedScore}% for this job.`
+                        : `${projection.currentScore}% to ${projection.projectedScore}% match for this job.`}
+                    </p>
+                    {projection.currentScore === null ? (
+                      <p
+                        className="mt-1 text-xs text-muted-foreground"
+                        data-testid="score-projection-no-before"
+                      >
+                        This resume hasn't been scored against this job yet, so there's no
+                        before-number to compare against.
+                      </p>
+                    ) : null}
+                    <MovedComponents
+                      before={projection.currentComponents}
+                      after={projection.projectedComponents}
+                    />
+                  </div>
+                ) : projection.kind === "loading" ? (
+                  <p
+                    className="text-xs text-muted-foreground"
+                    data-testid="score-projection-loading"
+                  >
+                    Working out what these changes would score...
+                  </p>
+                ) : projection.kind === "unavailable" ? (
+                  /* Said plainly rather than left as a caption that silently
+                     vanished -- and said WITHOUT a retry button, because a
+                     retry is another paid call for a number she can do
+                     without; the suggestions below are unaffected. */
+                  <p
+                    className="text-xs text-muted-foreground"
+                    data-testid="score-projection-unavailable"
+                  >
+                    Couldn't work out a score for these changes. The suggestions below are
+                    unaffected.
                   </p>
                 ) : null}
-                <MovedComponents
-                  before={projection.currentComponents}
-                  after={projection.projectedComponents}
-                />
               </div>
-            ) : projection.kind === "loading" ? (
-              <p className="text-xs text-muted-foreground" data-testid="score-projection-loading">
-                Working out what these changes would score...
-              </p>
-            ) : projection.kind === "unavailable" ? (
-              /* Said plainly rather than left as a caption that silently
-                 vanished -- and said WITHOUT a retry button, because a
-                 retry is another paid call for a number she can do
-                 without; the suggestions below are unaffected. */
-              <p
-                className="text-xs text-muted-foreground"
-                data-testid="score-projection-unavailable"
-              >
-                Couldn't work out a score for these changes. The suggestions below are unaffected.
-              </p>
-            ) : null}
+            </div>
           </div>
         ) : null}
 
@@ -748,51 +836,10 @@ export function TailoredResumeDialog({
           {activeReviewPhase && phase.kind !== "done" ? (
             <div data-testid="suggestions-review">
               {/*
-                THE POSITIONING (ticket 7bc03a9, Nicole's decision 9): the
-                story this set is telling, ABOVE everything else in the
-                review, because that is the point of showing it -- if the
-                model read this posting as backend and she knows it is
-                full-stack, she learns that here in one second instead of
-                on card nine.
-
-                THE COPY IS A LABEL, NOT A PROMISE. Nicole's own draft was
-                "brand you as the perfect backend developer"; "perfect"
-                promises an outcome this feature cannot guarantee, and it
-                grates hardest on the run where the suggestions are modest.
-                So the enthusiasm is aimed at the STRATEGY ("the angle") and
-                the sentence underneath says what is actually true: these
-                changes lean one way, and each one is still hers to take or
-                leave individually.
-
-                IT GATES NOTHING. No positioning means no block -- Approve,
-                Reject and Generate are untouched either way.
-              */}
-              {activeReviewPhase.positioning !== null ? (
-                <div
-                  className="mb-4 rounded-md border bg-muted/40 p-3"
-                  data-testid="positioning-summary"
-                >
-                  <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                    The angle for this job
-                  </p>
-                  <p className="mt-0.5 text-sm font-medium" data-testid="positioning-label">
-                    {activeReviewPhase.positioning}
-                  </p>
-                  {activeReviewPhase.suggestions.length > 0 ? (
-                    <p
-                      className="mt-1 text-xs text-muted-foreground"
-                      data-testid="positioning-caption"
-                    >
-                      Every change below leans this way. Each one still stands on its own, so
-                      approve whichever mix you want.
-                    </p>
-                  ) : null}
-                </div>
-              ) : null}
-              {/*
-                The projection block that used to render here is now pinned
-                above the scroll panel (ticket 35b4c56) -- see the block
-                right after the dialog header.
+                The projection block (ticket 35b4c56) and the positioning
+                block (ticket 7bc03a9, relocated by 2fbc628) that used to
+                render here are now both pinned above the scroll panel --
+                see the block right after the dialog header.
               */}
               {activeReviewPhase.skipped ? (
                 <p className="text-sm text-muted-foreground" data-testid="skipped-message">
