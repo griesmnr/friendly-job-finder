@@ -2212,6 +2212,129 @@ describe("logging", () => {
     expect(logOutput).not.toContain(TEST_ENCRYPTION_KEY);
   });
 
+  // ------------------------------------------------------------------
+  // Ticket f044794. The unit tests in test/google-oauth.test.ts prove
+  // describeOAuthError scrubs; these prove it at the three places the
+  // scrubbed message is actually LOGGED (src/auth/routes.ts:486-490,
+  // :510-515 and :843-848), through the real pino instance, because an
+  // error message that is clean in a unit test and dirty in a log line is
+  // the failure anyone would actually suffer.
+  //
+  // Every credential below is synthetic and shaped like the real thing; a
+  // live value has reached this repository's object database four times
+  // (see CLAUDE.md), so none is quoted from anywhere.
+  // ------------------------------------------------------------------
+
+  const LEAK_BAIT = {
+    clientSecret: `GOCSPX-${"S".repeat(28)}`,
+    authorizationCode: `4/0A${"C".repeat(70)}`,
+    refreshToken: `1//0g${"R".repeat(100)}`,
+  } as const;
+
+  /** A credential has leaked if even 12 characters of it reach a log. */
+  function expectAbsent(logOutput: string, needles: readonly string[]): void {
+    for (const needle of needles) {
+      expect(logOutput).not.toContain(needle);
+      expect(logOutput).not.toContain(needle.slice(0, 12));
+    }
+  }
+
+  it("keeps the client secret and the authorization code out of the log when the code exchange is refused", async () => {
+    configureGoogle();
+    process.env.GOOGLE_CLIENT_SECRET = LEAK_BAIT.clientSecret;
+    // Google's error_description is free text chosen by the server. This is
+    // the hostile version of it: our own credentials, handed straight back.
+    stubGoogle({
+      token: oauthErrorResponse(
+        401,
+        "invalid_client",
+        `client_secret=${LEAK_BAIT.clientSecret} presented with code=${LEAK_BAIT.authorizationCode} is not valid`,
+      ),
+    });
+    const lines: string[] = [];
+    const app = buildApp({ logDestination: { write: (line) => lines.push(line) } });
+
+    const attempt = await startSignIn(app);
+    const response = await completeCallback(app, attempt, {
+      code: LEAK_BAIT.authorizationCode,
+    });
+    expect(response.headers.location).toBe("http://localhost:5173/?error=sign_in_failed");
+
+    const logOutput = lines.join("\n");
+    // Sanity: the handler really did log, so the assertions below are not
+    // passing against an empty string.
+    expect(logOutput).toContain("could not exchange the Google authorization code for tokens");
+    expect(logOutput).toContain("invalid_client");
+    expectAbsent(logOutput, [
+      LEAK_BAIT.clientSecret,
+      LEAK_BAIT.authorizationCode,
+      attempt.verifier,
+    ]);
+  });
+
+  it("keeps the refresh token out of the log when abandoning a grant cannot be revoked", async () => {
+    // The sign-in gets as far as holding real tokens and then fails the
+    // identity check, so routes.ts hands the grant back -- and that revoke
+    // is refused, with the refresh token echoed in the refusal.
+    configureGoogle();
+    stubGoogle({
+      token: () =>
+        new Response(
+          tokenResponseBody({
+            refresh_token: LEAK_BAIT.refreshToken,
+            id_token: makeIdToken({ email_verified: false }),
+          }),
+          { status: 200 },
+        ),
+      revoke: oauthErrorResponse(
+        403,
+        "forbidden",
+        `token=${LEAK_BAIT.refreshToken} cannot be revoked by this client`,
+      ),
+    });
+    const lines: string[] = [];
+    const app = buildApp({ logDestination: { write: (line) => lines.push(line) } });
+
+    const attempt = await startSignIn(app);
+    const response = await completeCallback(app, attempt);
+    expect(response.statusCode).toBe(302);
+
+    const logOutput = lines.join("\n");
+    expect(logOutput).toContain("could not revoke the Google grant for an abandoned sign-in");
+    expectAbsent(logOutput, [LEAK_BAIT.refreshToken]);
+  });
+
+  it("keeps the refresh token out of the log when the disconnect revoke is refused", async () => {
+    configureGoogle();
+    stubGoogle({
+      token: () =>
+        new Response(tokenResponseBody({ refresh_token: LEAK_BAIT.refreshToken }), { status: 200 }),
+    });
+    const lines: string[] = [];
+    const app = buildApp({ logDestination: { write: (line) => lines.push(line) } });
+    const sessionToken = await signInWithGoogle(app);
+
+    // Now make the revoke fail, echoing the token it was asked to revoke.
+    stubGoogle({
+      revoke: oauthErrorResponse(
+        403,
+        "forbidden",
+        `token=${LEAK_BAIT.refreshToken} cannot be revoked by this client`,
+      ),
+    });
+    const response = await app.inject({
+      method: "POST",
+      url: "/auth/google/disconnect",
+      cookies: { [SESSION_COOKIE_NAME]: sessionToken },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ revokedAtGoogle: false });
+
+    const logOutput = lines.join("\n");
+    expect(logOutput).toContain("Google refused or could not be reached for a token revocation");
+    expectAbsent(logOutput, [LEAK_BAIT.refreshToken]);
+  });
+
   it("does not leak Google's rejection detail into the redirect it sends the browser", async () => {
     configureGoogle();
     stubGoogle({

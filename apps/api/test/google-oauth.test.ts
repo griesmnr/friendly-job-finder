@@ -52,6 +52,144 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+// --------------------------------------------------------------------------
+// Credential-leak harness (ticket f044794)
+//
+// Every describeOAuthError call site gets the same two tests: a hostile
+// `error_description` that echoes the credentials the request carried back at
+// us, and the same thing positioned across describeOAuthError's 300-character
+// cut. The cut is the interesting one -- fe288d1's leak was not missing code
+// but the wrong ORDER (scrub after truncate), and a needle sliced in half no
+// longer matches itself, so a credential prefix came through while every
+// "does it scrub" test stayed green.
+//
+// A leak is only a leak once it is observable, so these assert all four
+// surfaces the ticket names -- message, stack, String(err) and anything that
+// reached the console -- rather than `message` alone, which is the gap in
+// fe288d1's own straddle test.
+// --------------------------------------------------------------------------
+
+/** Every console method, including `trace`, which the earlier version missed. */
+const CONSOLE_METHODS = ["log", "info", "warn", "error", "debug", "trace"] as const;
+
+interface ConsoleCapture {
+  /** Raw argument lists, in call order. Empty means nothing printed at all. */
+  readonly calls: unknown[][];
+  /** Everything printed, flattened to one searchable string. */
+  text(): string;
+}
+
+/**
+ * Silences and records console.{log,info,warn,error,debug,trace}.
+ *
+ * Errors are rendered with their message AND stack even when nested inside a
+ * logged object (`console.error({ err })` is the shape auth/routes.ts uses),
+ * because a plain JSON.stringify turns an Error into `{}` and would make this
+ * harness blind to exactly the value it exists to catch.
+ */
+function captureConsole(): ConsoleCapture {
+  const calls: unknown[][] = [];
+  for (const method of CONSOLE_METHODS) {
+    vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
+      calls.push(args);
+    });
+  }
+  return {
+    calls,
+    text: () => calls.map((args) => args.map(renderLoggedValue).join(" ")).join("\n"),
+  };
+}
+
+function renderLoggedValue(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (value instanceof Error) return `${value.name}: ${value.message}\n${value.stack ?? ""}`;
+  try {
+    return (
+      JSON.stringify(value, (_key, nested: unknown) =>
+        nested instanceof Error
+          ? { name: nested.name, message: nested.message, stack: nested.stack }
+          : nested,
+      ) ?? String(value)
+    );
+  } catch {
+    return String(value);
+  }
+}
+
+/**
+ * Asserts that none of `needles` -- nor any 12-character prefix of one, which
+ * is how a truncation-straddle leak shows up -- appears in the thrown error's
+ * message, stack or string form, or in anything printed to the console.
+ *
+ * 12 is not arbitrary: it is withoutSecretValues' minimum needle length, so a
+ * prefix at least that long is both something the scrubber was supposed to
+ * catch and more of a credential than a log should ever hold.
+ */
+function expectNoCredentialAnywhere(
+  err: unknown,
+  captured: ConsoleCapture,
+  needles: readonly string[],
+): void {
+  const error = err as Error;
+  const surfaces: Record<string, string> = {
+    message: error.message,
+    stack: error.stack ?? "",
+    "String(err)": String(error),
+    console: captured.text(),
+  };
+  for (const needle of needles) {
+    expect(needle.length).toBeGreaterThanOrEqual(12);
+    for (const [name, surface] of Object.entries(surfaces)) {
+      expect(surface, `credential reached err.${name}`).not.toContain(needle);
+      expect(surface, `credential PREFIX reached err.${name}`).not.toContain(needle.slice(0, 12));
+    }
+  }
+}
+
+/**
+ * describeOAuthError caps the detail at 300 characters. This builds an
+ * `error_description` that puts `credential` across that cut: long enough
+ * before it that the credential starts inside the cap and ends outside it.
+ *
+ * `errorCode` accounts for the `"<error>: "` prefix describeOAuthError puts
+ * in front of the description, since the cap applies to the joined detail.
+ */
+const DETAIL_CAP = 300;
+function straddlingDescription(credential: string, errorCode: string): string {
+  const prefixLength = `${errorCode}: `.length;
+  // Put half the credential each side of the cut, whatever its length. Half
+  // is the hostile choice: a scrub-after-cap implementation then leaves the
+  // longest prefix it can, and for every credential shape used here that half
+  // is already longer than withoutSecretValues' 12-character floor.
+  const beforeCut = Math.ceil(credential.length / 2);
+  const proseLength = Math.max(0, DETAIL_CAP - beforeCut - prefixLength);
+  const prose = "Token has been expired or revoked. ".repeat(20).slice(0, proseLength);
+  const description = `${prose}${credential} -- see the OAuth 2.0 specification.`;
+  // Guard the fixture itself: if this stops straddling, the test stops
+  // testing what it claims to.
+  const start = prefixLength + prose.length;
+  expect(start).toBeLessThan(DETAIL_CAP);
+  expect(start + credential.length).toBeGreaterThan(DETAIL_CAP);
+  // The prefix a scrub-after-cap implementation would leak must itself be
+  // long enough for expectNoCredentialAnywhere's 12-character check to be a
+  // real assertion rather than a vacuous one.
+  expect(DETAIL_CAP - start).toBeGreaterThanOrEqual(12);
+  return description;
+}
+
+/**
+ * Synthetic credentials, shaped like the real ones (Google client secrets are
+ * `GOCSPX-` + 28 characters; refresh tokens start `1//` and run ~100). Nothing
+ * here is or ever was a live value -- see CLAUDE.md on what this repository
+ * has previously committed.
+ */
+const SYNTHETIC = {
+  clientSecret: `GOCSPX-${"S".repeat(28)}`,
+  authorizationCode: `4/0A${"C".repeat(70)}`,
+  codeVerifier: `V${"v".repeat(63)}`,
+  refreshToken: `1//0g${"R".repeat(100)}`,
+} as const;
+
 describe("readGoogleOAuthConfig", () => {
   it("throws lazily, naming each missing variable, when the client is not configured", () => {
     expect(() => readGoogleOAuthConfig({})).toThrow(GoogleOAuthNotConfiguredError);
@@ -306,6 +444,92 @@ describe("GoogleTokenResponse.exchangeAuthorizationCode", () => {
       expect(message).not.toContain("SECRET-VERIFIER");
       expect(message).not.toContain(TEST_CLIENT_SECRET);
     }
+  });
+
+  // ---- describeOAuthError call site 1 of 3 (oauth.ts, the !response.ok
+  // branch of exchangeAuthorizationCode). Until ticket f044794 this site
+  // passed no `secrets` at all, so a whole client secret could come home in
+  // error_description and be logged by auth/routes.ts:486-490.
+
+  const HOSTILE_CONFIG = {
+    clientId: TEST_CLIENT_ID,
+    clientSecret: SYNTHETIC.clientSecret,
+    redirectUri: CONFIG.redirectUri,
+  };
+
+  it("scrubs every credential the request carried when error_description echoes them back", async () => {
+    const captured = captureConsole();
+    stubGoogle({
+      token: oauthErrorResponse(
+        400,
+        "invalid_client",
+        `client_secret=${SYNTHETIC.clientSecret} for code=${SYNTHETIC.authorizationCode} with code_verifier=${SYNTHETIC.codeVerifier} was rejected`,
+      ),
+    });
+
+    const thrown = await GoogleTokenResponse.exchangeAuthorizationCode({
+      config: HOSTILE_CONFIG,
+      code: SYNTHETIC.authorizationCode,
+      codeVerifier: SYNTHETIC.codeVerifier,
+    }).catch((err: unknown) => err);
+
+    expect(thrown).toBeInstanceOf(GoogleOAuthError);
+    expectNoCredentialAnywhere(thrown, captured, [
+      SYNTHETIC.clientSecret,
+      SYNTHETIC.authorizationCode,
+      SYNTHETIC.codeVerifier,
+    ]);
+    // The diagnostic value survives the scrubbing -- a message that said
+    // nothing would also pass the assertions above.
+    expect((thrown as Error).message).toContain("invalid_client");
+    expect((thrown as Error).message).toContain("[redacted]");
+    expect(captured.calls).toEqual([]);
+  });
+
+  it("scrubs a credential that straddles the 300-character cut, for each credential the body carries", async () => {
+    for (const [name, credential] of [
+      ["client secret", SYNTHETIC.clientSecret],
+      ["authorization code", SYNTHETIC.authorizationCode],
+      ["PKCE verifier", SYNTHETIC.codeVerifier],
+    ] as const) {
+      const captured = captureConsole();
+      stubGoogle({
+        token: oauthErrorResponse(
+          400,
+          "invalid_request",
+          straddlingDescription(credential, "invalid_request"),
+        ),
+      });
+
+      const thrown = await GoogleTokenResponse.exchangeAuthorizationCode({
+        config: HOSTILE_CONFIG,
+        code: SYNTHETIC.authorizationCode,
+        codeVerifier: SYNTHETIC.codeVerifier,
+      }).catch((err: unknown) => err);
+
+      expect(thrown, name).toBeInstanceOf(GoogleOAuthError);
+      expectNoCredentialAnywhere(thrown, captured, [credential]);
+      expect((thrown as Error).message, name).toContain("[redacted]");
+      // Scrubbing is not "replace the message with nothing": the cap is still
+      // applied, to the scrubbed text.
+      expect((thrown as Error).message.length, name).toBeLessThan(400);
+
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("prints nothing at all on the happy path", async () => {
+    const captured = captureConsole();
+    stubGoogle();
+
+    await GoogleTokenResponse.exchangeAuthorizationCode({
+      config: CONFIG,
+      code: "4/success",
+      codeVerifier: "verifier",
+    });
+
+    expect(captured.calls).toEqual([]);
   });
 
   it("fails clearly when Google cannot be reached at all", async () => {
@@ -750,66 +974,80 @@ describe("exchangeRefreshToken", () => {
     }
   });
 
+  // ---- describeOAuthError call site 2 of 3 (the !response.ok branch of
+  // exchangeRefreshToken). This one has passed its secrets since fe288d1;
+  // the assertions below are widened to all four surfaces per f044794.
+
   it("never puts a token value in the error, however hard the response tries", async () => {
     // The hostile case: an error_description -- free text chosen by the
     // server, and the one field describeOAuthError deliberately DOES
     // surface -- echoing the credentials straight back at us.
-    const logged: unknown[][] = [];
-    for (const method of ["log", "info", "warn", "error", "debug"] as const) {
-      vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
-        logged.push(args);
-      });
-    }
+    const captured = captureConsole();
+    const hostileConfig = { ...CONFIG, clientSecret: SYNTHETIC.clientSecret };
 
     stubGoogle({
       token: oauthErrorResponse(
         400,
         "invalid_grant",
-        `refresh_token=${STORED_REFRESH_TOKEN} with client_secret=${TEST_CLIENT_SECRET} was rejected`,
+        `refresh_token=${SYNTHETIC.refreshToken} with client_secret=${SYNTHETIC.clientSecret} was rejected`,
       ),
     });
 
-    try {
-      await exchangeRefreshToken({ config: CONFIG, refreshToken: STORED_REFRESH_TOKEN });
-      expect.unreachable("should have thrown");
-    } catch (err) {
-      const error = err as Error;
-      expect(error).toBeInstanceOf(GoogleReauthRequiredError);
-      for (const text of [error.message, error.stack ?? "", String(error)]) {
-        expect(text).not.toContain(STORED_REFRESH_TOKEN);
-        expect(text).not.toContain(TEST_CLIENT_SECRET);
-      }
-      // The useful part still survives the scrubbing.
-      expect(error.message).toContain("invalid_grant");
-    }
-
-    expect(logged).toEqual([]);
-    vi.restoreAllMocks();
-  });
-
-  it("scrubs a token that straddles the message's length cap, not just one that fits inside it", async () => {
-    // Review finding on fe288d1: describeOAuthError capped the detail at 300
-    // characters and the scrub ran AFTERWARDS, so a token cut in half by the
-    // cap no longer matched the needle and its first half came through. A
-    // realistic refresh token is ~105 characters; this puts one across the
-    // cut, after enough prose to reach it.
-    const longToken = `1//0g${"A".repeat(50)}${"B".repeat(50)}`;
-    const prose = "Token has been expired or revoked. ".repeat(7); // ~245 chars
-    stubGoogle({
-      token: oauthErrorResponse(400, "invalid_grant", `${prose}${longToken}`),
-    });
-
-    const thrown = (await exchangeRefreshToken({ config: CONFIG, refreshToken: longToken }).catch(
-      (err: unknown) => err,
-    )) as Error;
+    const thrown = await exchangeRefreshToken({
+      config: hostileConfig,
+      refreshToken: SYNTHETIC.refreshToken,
+    }).catch((err: unknown) => err);
 
     expect(thrown).toBeInstanceOf(GoogleReauthRequiredError);
-    // Not even a prefix: 12 characters of a token is already more than a log
-    // should ever hold.
-    expect(thrown.message).not.toContain(longToken.slice(0, 12));
-    expect(thrown.message).toContain("[redacted]");
-    // The cap still applies to what is left.
-    expect(thrown.message.length).toBeLessThan(600);
+    expectNoCredentialAnywhere(thrown, captured, [SYNTHETIC.refreshToken, SYNTHETIC.clientSecret]);
+    // The useful part still survives the scrubbing.
+    expect((thrown as Error).message).toContain("invalid_grant");
+    expect(captured.calls).toEqual([]);
+  });
+
+  it("scrubs a credential that straddles the message's length cap, not just one that fits inside it", async () => {
+    // Review finding on fe288d1: describeOAuthError capped the detail at 300
+    // characters and the scrub ran AFTERWARDS, so a token cut in half by the
+    // cap no longer matched the needle and its first half came through. Its
+    // own test asserted `message` only, which is the gap f044794 closes.
+    for (const [name, credential] of [
+      ["refresh token", SYNTHETIC.refreshToken],
+      ["client secret", SYNTHETIC.clientSecret],
+    ] as const) {
+      const captured = captureConsole();
+      const hostileConfig = { ...CONFIG, clientSecret: SYNTHETIC.clientSecret };
+      stubGoogle({
+        token: oauthErrorResponse(
+          400,
+          "invalid_grant",
+          straddlingDescription(credential, "invalid_grant"),
+        ),
+      });
+
+      const thrown = await exchangeRefreshToken({
+        config: hostileConfig,
+        refreshToken: SYNTHETIC.refreshToken,
+      }).catch((err: unknown) => err);
+
+      expect(thrown, name).toBeInstanceOf(GoogleReauthRequiredError);
+      expectNoCredentialAnywhere(thrown, captured, [credential]);
+      expect((thrown as Error).message, name).toContain("[redacted]");
+      // The cap still applies to what is left. GoogleReauthRequiredError
+      // prefixes its own ~200-character explanation, hence the looser bound.
+      expect((thrown as Error).message.length, name).toBeLessThan(700);
+
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("prints nothing at all on the happy path", async () => {
+    const captured = captureConsole();
+    stubGoogle({ token: () => new Response(refreshResponseBody(), { status: 200 }) });
+
+    await exchangeRefreshToken({ config: CONFIG, refreshToken: STORED_REFRESH_TOKEN });
+
+    expect(captured.calls).toEqual([]);
   });
 });
 
@@ -846,5 +1084,57 @@ describe("revokeGoogleToken", () => {
     stubGoogle({ revoke: oauthErrorResponse(500, "backend_error") });
 
     await expect(revokeGoogleToken("1//refresh")).rejects.toThrow(GoogleOAuthError);
+  });
+
+  // ---- describeOAuthError call site 3 of 3. The worst of the three before
+  // ticket f044794: the token this hands Google is the REFRESH token (see
+  // auth/routes.ts, which passes `tokens.refreshToken ?? tokens.accessToken`),
+  // the site passed no `secrets`, and routes.ts:510-515 and :843-848 log the
+  // thrown message.
+
+  it("scrubs the revoked token when error_description echoes it back", async () => {
+    const captured = captureConsole();
+    stubGoogle({
+      revoke: oauthErrorResponse(
+        403,
+        "forbidden",
+        `token=${SYNTHETIC.refreshToken} does not belong to this client`,
+      ),
+    });
+
+    const thrown = await revokeGoogleToken(SYNTHETIC.refreshToken).catch((err: unknown) => err);
+
+    expect(thrown).toBeInstanceOf(GoogleOAuthError);
+    expectNoCredentialAnywhere(thrown, captured, [SYNTHETIC.refreshToken]);
+    expect((thrown as Error).message).toContain("forbidden");
+    expect((thrown as Error).message).toContain("[redacted]");
+    expect(captured.calls).toEqual([]);
+  });
+
+  it("scrubs a revoked token that straddles the 300-character cut", async () => {
+    const captured = captureConsole();
+    stubGoogle({
+      revoke: oauthErrorResponse(
+        403,
+        "forbidden",
+        straddlingDescription(SYNTHETIC.refreshToken, "forbidden"),
+      ),
+    });
+
+    const thrown = await revokeGoogleToken(SYNTHETIC.refreshToken).catch((err: unknown) => err);
+
+    expect(thrown).toBeInstanceOf(GoogleOAuthError);
+    expectNoCredentialAnywhere(thrown, captured, [SYNTHETIC.refreshToken]);
+    expect((thrown as Error).message).toContain("[redacted]");
+    expect((thrown as Error).message.length).toBeLessThan(400);
+  });
+
+  it("prints nothing at all on the happy path", async () => {
+    const captured = captureConsole();
+    stubGoogle();
+
+    await expect(revokeGoogleToken(SYNTHETIC.refreshToken)).resolves.toBe(true);
+
+    expect(captured.calls).toEqual([]);
   });
 });
