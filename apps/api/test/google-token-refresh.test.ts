@@ -340,6 +340,20 @@ describe("getGoogleAccessToken: the cache and the skew window", () => {
     expect(stored?.refreshToken).toBe("1//ROTATED-REFRESH");
   });
 
+  it("does not believe an expires_in longer than an hour (a dead token would otherwise be cached until the next sign-in)", async () => {
+    // Review finding on fe288d1. Google never issues more than 3599s; a
+    // malformed value taken at face value would leave this row "valid" and
+    // every Gmail call failing, with no code path that ever re-examines it.
+    const userId = await seedGrant({ expiresAt: null });
+    stubTokenEndpoint(() => refreshResponse("ya29.LONG-LIVED", { expires_in: 10_000_000 }));
+
+    await getGoogleAccessToken({ userId, config: CONFIG });
+
+    expect((await readGoogleTokens(userId))?.accessTokenExpiresAt).toEqual(
+      new Date(T0.getTime() + 3600 * 1000),
+    );
+  });
+
   it("stores a null expiry when Google omits expires_in", async () => {
     const userId = await seedGrant({ expiresAt: null });
     stubTokenEndpoint(() => refreshResponse("ya29.NO-EXPIRY", { expires_in: undefined }));

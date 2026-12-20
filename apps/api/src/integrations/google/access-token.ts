@@ -37,6 +37,21 @@ import { GoogleReauthRequiredError, exchangeRefreshToken } from "./oauth.js";
 const EXPIRY_SKEW_MS = 60_000;
 
 /**
+ * The longest lifetime this module will BELIEVE for an access token,
+ * whatever `expires_in` says.
+ *
+ * Google issues one-hour tokens (3599s) and nothing longer, so a value above
+ * this is not a longer-lived token: it is a malformed response. Taken at
+ * face value it would be the worst kind of failure -- the dead token stays
+ * "valid" in the row until the user signs in again, every Gmail call 401s
+ * for that whole time, and there is no code path that re-examines it.
+ * Clamping costs nothing when Google is behaving (3599 < 3600) and turns
+ * that permanent outage into at most one wasted hour. Found in review of
+ * ticket fe288d1.
+ */
+const MAX_TOKEN_LIFETIME_SECONDS = 3600;
+
+/**
  * Refreshes in flight, keyed by user id.
  *
  * THE CONCURRENCY GUARD. Two Gmail calls for the same user arriving at the
@@ -165,11 +180,13 @@ async function resolveAccessToken(input: GoogleAccessTokenInput): Promise<string
 
   // Computed from OUR clock at the moment the response arrived, not from any
   // absolute time in it: expires_in is a duration, and the only correct
-  // reading of it is "from now".
+  // reading of it is "from now". Clamped -- see MAX_TOKEN_LIFETIME_SECONDS.
   const expiresAt =
     refreshed.expiresInSeconds === null
       ? null
-      : new Date(Date.now() + refreshed.expiresInSeconds * 1000);
+      : new Date(
+          Date.now() + Math.min(refreshed.expiresInSeconds, MAX_TOKEN_LIFETIME_SECONDS) * 1000,
+        );
 
   const updated = await updateGoogleAccessToken({
     userId: input.userId,

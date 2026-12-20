@@ -232,8 +232,19 @@ export function buildAuthorizationUrl(input: AuthorizationUrlInput): string {
  * exception message -- which is then logged -- is precisely how a
  * credential ends up in a log file. This takes only the two standard error
  * fields and caps the length.
+ *
+ * `secrets` are scrubbed from the detail BEFORE it is capped. The order is
+ * load-bearing: a token that straddles the 300-character cut would survive a
+ * scrub run afterwards, because the full-length needle no longer matches the
+ * truncated text -- leaving a token prefix in the message. Found in review of
+ * ticket fe288d1 with a 105-character refresh token after ~245 characters of
+ * description: 40 characters of it came through.
  */
-function describeOAuthError(status: number, body: string): string {
+function describeOAuthError(
+  status: number,
+  body: string,
+  secrets: readonly (string | null)[] = [],
+): string {
   let detail = "";
   try {
     const parsed: unknown = JSON.parse(body);
@@ -247,7 +258,8 @@ function describeOAuthError(status: number, body: string): string {
   } catch {
     // Non-JSON error body (a proxy's HTML page, say) -- status alone it is.
   }
-  const suffix = detail === "" ? "" : ` -- ${detail.slice(0, 300)}`;
+  const scrubbed = withoutSecretValues(detail, secrets);
+  const suffix = scrubbed === "" ? "" : ` -- ${scrubbed.slice(0, 300)}`;
   return `Google answered HTTP ${status}${suffix}`;
 }
 
@@ -709,8 +721,9 @@ export async function exchangeRefreshToken(
 
   if (!response.ok) {
     // Both values this request CARRIED, scrubbed from the one field of
-    // Google's error body that describeOAuthError passes through.
-    const described = withoutSecretValues(describeOAuthError(response.status, body), [
+    // Google's error body that describeOAuthError passes through -- inside
+    // describeOAuthError, so the scrub runs before its length cap.
+    const described = describeOAuthError(response.status, body, [
       input.refreshToken,
       input.config.clientSecret,
     ]);

@@ -786,6 +786,31 @@ describe("exchangeRefreshToken", () => {
     expect(logged).toEqual([]);
     vi.restoreAllMocks();
   });
+
+  it("scrubs a token that straddles the message's length cap, not just one that fits inside it", async () => {
+    // Review finding on fe288d1: describeOAuthError capped the detail at 300
+    // characters and the scrub ran AFTERWARDS, so a token cut in half by the
+    // cap no longer matched the needle and its first half came through. A
+    // realistic refresh token is ~105 characters; this puts one across the
+    // cut, after enough prose to reach it.
+    const longToken = `1//0g${"A".repeat(50)}${"B".repeat(50)}`;
+    const prose = "Token has been expired or revoked. ".repeat(7); // ~245 chars
+    stubGoogle({
+      token: oauthErrorResponse(400, "invalid_grant", `${prose}${longToken}`),
+    });
+
+    const thrown = (await exchangeRefreshToken({ config: CONFIG, refreshToken: longToken }).catch(
+      (err: unknown) => err,
+    )) as Error;
+
+    expect(thrown).toBeInstanceOf(GoogleReauthRequiredError);
+    // Not even a prefix: 12 characters of a token is already more than a log
+    // should ever hold.
+    expect(thrown.message).not.toContain(longToken.slice(0, 12));
+    expect(thrown.message).toContain("[redacted]");
+    // The cap still applies to what is left.
+    expect(thrown.message.length).toBeLessThan(600);
+  });
 });
 
 describe("grantedScopes", () => {
