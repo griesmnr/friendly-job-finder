@@ -47,9 +47,61 @@ const REQUEST_TIMEOUT_MS = 10_000;
 
 /** Thrown when Google rejected a request, or could not be reached. */
 export class GoogleOAuthError extends Error {
+  /**
+   * Whether this failure means the USER has to grant access again, as
+   * opposed to something that may well work on the next attempt.
+   *
+   * False here; overridden to true by GoogleReauthRequiredError below. It is
+   * a FIELD rather than only a subclass so that "retry or re-consent" is a
+   * single boolean test instead of an `instanceof` ordering puzzle:
+   * GoogleReauthRequiredError IS-A GoogleOAuthError, so a caller that tests
+   * the base class first and retries on it would retry a permanently revoked
+   * grant forever, which is precisely the loop ticket fe288d1 exists to
+   * prevent.
+   */
+  readonly requiresReauth: boolean = false;
+
   constructor(message: string) {
     super(message);
     this.name = "GoogleOAuthError";
+  }
+}
+
+/** Why a grant can no longer produce an access token. */
+export type GoogleReauthReason =
+  /** Google rejected the stored refresh token: revoked, expired, or for another client. */
+  | "invalid_grant"
+  /** There is no stored Google grant for this user at all. */
+  | "no_grant"
+  /** There is a grant, but Google never issued (or we never stored) a refresh token. */
+  | "no_refresh_token";
+
+/**
+ * Thrown when this user's Google grant cannot produce an access token and
+ * retrying will never change that -- they have to go through consent again.
+ *
+ * This is the distinction callers actually need, and the reason it is a
+ * separate class rather than one more GoogleOAuthError message: a network
+ * blip or a Google 5xx is a "try again in a minute" with NO user-visible
+ * consequence, while a revoked refresh token is a dead end until the user
+ * re-grants, which does have one (a "reconnect Gmail" prompt). Conflating
+ * them produces either a retry loop against an error that cannot clear, or a
+ * spurious "reconnect your account" shown for a transient outage.
+ *
+ * A subclass of GoogleOAuthError rather than a sibling, following
+ * GoogleEmailUnverifiedError above, so that existing `catch (err) { if (err
+ * instanceof GoogleOAuthError) }` sites keep classifying it as "a Google
+ * problem" -- but see `requiresReauth` for why they must consult the field
+ * before deciding to retry.
+ */
+export class GoogleReauthRequiredError extends GoogleOAuthError {
+  override readonly requiresReauth = true;
+  readonly reason: GoogleReauthReason;
+
+  constructor(reason: GoogleReauthReason, message: string) {
+    super(message);
+    this.name = "GoogleReauthRequiredError";
+    this.reason = reason;
   }
 }
 
@@ -180,8 +232,19 @@ export function buildAuthorizationUrl(input: AuthorizationUrlInput): string {
  * exception message -- which is then logged -- is precisely how a
  * credential ends up in a log file. This takes only the two standard error
  * fields and caps the length.
+ *
+ * `secrets` are scrubbed from the detail BEFORE it is capped. The order is
+ * load-bearing: a token that straddles the 300-character cut would survive a
+ * scrub run afterwards, because the full-length needle no longer matches the
+ * truncated text -- leaving a token prefix in the message. Found in review of
+ * ticket fe288d1 with a 105-character refresh token after ~245 characters of
+ * description: 40 characters of it came through.
  */
-function describeOAuthError(status: number, body: string): string {
+function describeOAuthError(
+  status: number,
+  body: string,
+  secrets: readonly (string | null)[] = [],
+): string {
   let detail = "";
   try {
     const parsed: unknown = JSON.parse(body);
@@ -195,8 +258,35 @@ function describeOAuthError(status: number, body: string): string {
   } catch {
     // Non-JSON error body (a proxy's HTML page, say) -- status alone it is.
   }
-  const suffix = detail === "" ? "" : ` -- ${detail.slice(0, 300)}`;
+  const scrubbed = withoutSecretValues(detail, secrets);
+  const suffix = scrubbed === "" ? "" : ` -- ${scrubbed.slice(0, 300)}`;
   return `Google answered HTTP ${status}${suffix}`;
+}
+
+/**
+ * Last line of defence against a token reaching a log: removes the literal
+ * token values from a message before it becomes an exception.
+ *
+ * describeOAuthError above already refuses to echo request or response
+ * bodies, which is the structural fix. This is the belt to that pair of
+ * braces, and it is not hypothetical paranoia: `error_description` is free
+ * text chosen by the SERVER, so the one field a credential could ride home
+ * in is the one field we deliberately do surface. Scrubbing the values we
+ * sent costs a string compare on a path that only runs when something has
+ * already failed.
+ *
+ * Values shorter than 12 characters are ignored, so a short or empty secret
+ * in a misconfigured test environment cannot turn this into a search-and-
+ * replace that mangles unrelated text (and `split("")` on an empty needle
+ * would shred the message entirely).
+ */
+function withoutSecretValues(message: string, secrets: readonly (string | null)[]): string {
+  let scrubbed = message;
+  for (const secret of secrets) {
+    if (secret === null || secret.length < 12) continue;
+    scrubbed = scrubbed.split(secret).join("[redacted]");
+  }
+  return scrubbed;
 }
 
 async function postForm(url: string, form: URLSearchParams): Promise<Response> {
@@ -534,6 +624,143 @@ export class GoogleTokenResponse {
         typeof claims.name === "string" && claims.name.trim() !== "" ? claims.name.trim() : null,
     };
   }
+}
+
+export interface RefreshAccessTokenInput {
+  config: GoogleOAuthConfig;
+  /** The PLAINTEXT refresh token, straight from readGoogleTokens(). */
+  refreshToken: string;
+}
+
+/**
+ * What Google sends back for a refresh (RFC 6749 §5.1 minus the bits a
+ * refresh never carries).
+ *
+ * Deliberately NOT a GoogleTokenResponse. A refresh response has no
+ * `id_token` -- Google does not re-assert identity on a refresh -- and
+ * GoogleTokenResponse's entire reason for existing is to be the provenance
+ * proof for an ID token it is allowed to trust unverified. Minting one here
+ * with an empty or synthesised id_token would weaken exactly the invariant
+ * that class enforces, for the sake of reusing four fields.
+ */
+export interface RefreshedGoogleAccessToken {
+  accessToken: string;
+  /** Seconds until the new access token expires, as Google reported it. */
+  expiresInSeconds: number | null;
+  /**
+   * A REPLACEMENT refresh token, when Google chose to rotate ours.
+   *
+   * Normally absent: Google's refresh tokens are long-lived and reusable, so
+   * a refresh response usually omits this and the stored token stays good.
+   * It is handled anyway because the one time it is present is the one time
+   * ignoring it would break the grant permanently.
+   */
+  refreshToken: string | null;
+  /** The scopes this access token actually carries. May be narrower than the grant. */
+  scope: string;
+}
+
+/**
+ * Was this an `invalid_grant`, i.e. a refresh token Google will never accept
+ * again?
+ *
+ * Two conditions, both required:
+ *
+ *  * The parsed `error` field equals "invalid_grant" EXACTLY. Not
+ *    `body.includes("invalid_grant")`: a proxy's error page, or an
+ *    `error_description` mentioning the string, would otherwise be read as a
+ *    permanent revocation and send the user to a re-consent screen they did
+ *    not need.
+ *  * The status is in the 4xx range. RFC 6749 §5.2 puts invalid_grant at
+ *    400, and the whole point of this function is telling "this user must
+ *    re-consent" apart from "Google is having a bad minute" -- so a 5xx is
+ *    treated as transient no matter what its body says.
+ */
+function isInvalidGrant(status: number, body: string): boolean {
+  if (status < 400 || status >= 500) return false;
+  try {
+    const parsed: unknown = JSON.parse(body);
+    if (parsed === null || typeof parsed !== "object") return false;
+    return (parsed as Record<string, unknown>).error === "invalid_grant";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Trades a stored refresh token for a fresh access token (RFC 6749 §6).
+ *
+ * The protocol half of the access-token story; the caching, persistence and
+ * single-flight half lives in ./access-token.ts, which is what application
+ * code should call. This function is deliberately stateless: it reads no
+ * database and writes none, so it can be reasoned about (and tested) as
+ * "what does Google say to this one request".
+ *
+ * Note what is NOT sent: no `redirect_uri` (§6 does not take one) and no
+ * `scope` (omitting it asks for the same scopes as the original grant, which
+ * is what we want -- naming a narrower set here would silently downgrade the
+ * token, and a wider one is rejected).
+ *
+ * Throws GoogleReauthRequiredError for an invalid_grant, GoogleOAuthError
+ * for everything else -- a network failure, a timeout, a 5xx, or a response
+ * that does not parse. Neither message ever contains a token value; see
+ * describeOAuthError and withoutSecretValues above.
+ */
+export async function exchangeRefreshToken(
+  input: RefreshAccessTokenInput,
+): Promise<RefreshedGoogleAccessToken> {
+  const form = new URLSearchParams({
+    client_id: input.config.clientId,
+    client_secret: input.config.clientSecret,
+    refresh_token: input.refreshToken,
+    grant_type: "refresh_token",
+  });
+
+  const response = await postForm(GOOGLE_TOKEN_ENDPOINT, form);
+  const body = await response.text();
+
+  if (!response.ok) {
+    // Both values this request CARRIED, scrubbed from the one field of
+    // Google's error body that describeOAuthError passes through -- inside
+    // describeOAuthError, so the scrub runs before its length cap.
+    const described = describeOAuthError(response.status, body, [
+      input.refreshToken,
+      input.config.clientSecret,
+    ]);
+    if (isInvalidGrant(response.status, body)) {
+      throw new GoogleReauthRequiredError(
+        "invalid_grant",
+        `Google will not accept this user's stored Google refresh token any more, so they have to grant access again -- it was revoked, expired, or issued to a different OAuth client. ${described}`,
+      );
+    }
+    throw new GoogleOAuthError(described);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    throw new GoogleOAuthError("Google's refresh response was not valid JSON");
+  }
+  if (parsed === null || typeof parsed !== "object") {
+    throw new GoogleOAuthError("Google's refresh response was not a JSON object");
+  }
+  const record = parsed as Record<string, unknown>;
+
+  const accessToken = typeof record.access_token === "string" ? record.access_token : "";
+  if (accessToken === "") {
+    throw new GoogleOAuthError("Google's refresh response contained no access_token");
+  }
+
+  return {
+    accessToken,
+    expiresInSeconds:
+      typeof record.expires_in === "number" && Number.isFinite(record.expires_in)
+        ? record.expires_in
+        : null,
+    refreshToken: typeof record.refresh_token === "string" ? record.refresh_token : null,
+    scope: typeof record.scope === "string" ? record.scope : "",
+  };
 }
 
 /** Did the user actually grant Gmail read access, or did they untick it? */

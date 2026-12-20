@@ -625,9 +625,12 @@ export async function findGoogleConnection(userId: string): Promise<GoogleConnec
  */
 export async function readGoogleTokens(userId: string): Promise<GoogleTokens | null> {
   const result = await getPool().query<
-    Pick<GoogleOAuthTokenRow, "access_token_encrypted" | "refresh_token_encrypted">
+    Pick<
+      GoogleOAuthTokenRow,
+      "access_token_encrypted" | "refresh_token_encrypted" | "access_token_expires_at"
+    >
   >(
-    `SELECT access_token_encrypted, refresh_token_encrypted
+    `SELECT access_token_encrypted, refresh_token_encrypted, access_token_expires_at
      FROM google_oauth_tokens
      WHERE user_id = $1`,
     [userId],
@@ -642,7 +645,72 @@ export async function readGoogleTokens(userId: string): Promise<GoogleTokens | n
       row.refresh_token_encrypted === null
         ? null
         : openSecret(row.refresh_token_encrypted, googleTokenContext(userId, "refresh_token")),
+    // Read in the SAME statement as the tokens on purpose -- see the field's
+    // comment in src/db/types.ts.
+    accessTokenExpiresAt: row.access_token_expires_at,
   };
+}
+
+export interface UpdateGoogleAccessTokenInput {
+  userId: string;
+  /** PLAINTEXT access token, freshly minted by Google. Sealed here. */
+  accessToken: string;
+  accessTokenExpiresAt: Date | null;
+  /**
+   * PLAINTEXT replacement refresh token, when Google rotated it, else null.
+   * Null LEAVES THE STORED ONE ALONE rather than clearing it -- see below.
+   */
+  refreshToken: string | null;
+}
+
+/**
+ * Writes back a refreshed access token, leaving the rest of the grant alone.
+ *
+ * Returns the updated connection, or null when there is no longer a row for
+ * this user -- which is a real, reachable state: the user can disconnect
+ * Gmail (DELETE) in the window between a refresh reading their tokens and
+ * writing the new one back. The caller treats that null as "the grant is
+ * gone", and NOT as something to retry.
+ *
+ * An UPDATE, deliberately, where upsertGoogleOAuthToken is an INSERT ... ON
+ * CONFLICT. An upsert here would RESURRECT the row of a user who had just
+ * disconnected -- re-creating a Gmail grant they explicitly revoked, from a
+ * token exchange that was already in flight. The `WHERE user_id = $1` that
+ * matches nothing is the whole protection, so this must never be "simplified"
+ * into the upsert next door. google_subject and scope are not touched for the
+ * same reason: a refresh is not a new grant and has nothing new to say about
+ * either.
+ *
+ * `refresh_token_encrypted` is COALESCEd exactly as the upsert COALESCEs it,
+ * for exactly the same reason: Google normally omits a refresh token from a
+ * refresh response, and writing that absence over the stored credential would
+ * destroy the only thing keeping this grant alive -- visibly an hour later,
+ * nowhere near the cause.
+ */
+export async function updateGoogleAccessToken(
+  input: UpdateGoogleAccessTokenInput,
+): Promise<GoogleConnection | null> {
+  const accessTokenEncrypted = sealSecret(
+    input.accessToken,
+    googleTokenContext(input.userId, "access_token"),
+  );
+  const refreshTokenEncrypted =
+    input.refreshToken === null
+      ? null
+      : sealSecret(input.refreshToken, googleTokenContext(input.userId, "refresh_token"));
+
+  const result = await getPool().query<GoogleOAuthTokenRow>(
+    `UPDATE google_oauth_tokens
+        SET access_token_encrypted = $2,
+            refresh_token_encrypted = COALESCE($3, refresh_token_encrypted),
+            access_token_expires_at = $4,
+            updated_at = now()
+      WHERE user_id = $1
+     RETURNING user_id, google_subject, access_token_encrypted, refresh_token_encrypted,
+               access_token_expires_at, scope, created_at, updated_at`,
+    [input.userId, accessTokenEncrypted, refreshTokenEncrypted, input.accessTokenExpiresAt],
+  );
+  return result.rows.length > 0 ? mapGoogleConnectionRow(result.rows[0]) : null;
 }
 
 /**
