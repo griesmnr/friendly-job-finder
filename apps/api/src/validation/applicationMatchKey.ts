@@ -217,7 +217,10 @@ const COMPANY_FORM_SUFFIXES: ReadonlySet<string> = new Set([
  *     "c developer" -- a silent merge, the direction this rule must never
  *     err in. Kept, "c++ developer" / "c# developer" / "c developer" are
  *     three keys. The cost is the usual one: "Engineer III+" and "Engineer
- *     III" become two applications, which is a visible duplicate.
+ *     III" become two applications; "+"-suffixed brand names also become
+ *     duplicates; and requisition-style numbering like "Senior Engineer #2"
+ *     versus "Senior Engineer 2" become two rows. All err toward visible
+ *     duplicates, which this ticket explicitly permits.
  *
  * Letters in every script survive, because the strip is a punctuation
  * DENYLIST (\p{P}, \p{S}) rather than an [a-z0-9] allowlist -- an allowlist

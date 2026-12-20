@@ -563,10 +563,10 @@ describe("Nicole's measured shapes, synthetic (ticket ed55128 comment #1)", () =
     });
   }
 
-  it("importing the same URL-less application twice creates nothing the second time (epic c7015f7: importing twice does not create duplicates)", async () => {
+  it("the import-side lookup finds an existing URL-less application by its match key (epic c7015f7: importing twice does not create duplicates)", async () => {
     // 21% of Nicole's rows have no URL, so the import side can never lean
-    // on one. The second scan asks the same question the first did and
-    // gets the row the first created -- the key, not the URL, carries it.
+    // on one. The second-import path cannot be exercised until the importer
+    // exists; this test verifies the lookup finds the row the key would match.
     const userId = await newUser();
     const imported = await importedApplication(userId, "Stripe", "Backend Engineer");
     expect(imported.jobUrl).toBeNull();

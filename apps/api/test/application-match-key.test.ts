@@ -186,10 +186,10 @@ describe("roleKey (ticket ed55128)", () => {
   }
 
   it("the prefix hazard is real at the key level: each long key STARTS WITH its short key, and only exact equality keeps them apart", () => {
-    // This is the test that fails under a startsWith/includes mutation of
-    // either call site's comparison. If a future fold ever stops the long
-    // key from starting with the short one, the first assertion fails and
-    // the pair below should be re-examined, not deleted.
+    // This test pins the structural premise: the longer normalised key does
+    // start with the shorter one, so only exact equality separates them.
+    // Regression coverage for a startsWith/includes mutation at the call
+    // sites lives in application-dedup.test.ts, not here.
     for (const [short, long] of PREFIX_PAIRS) {
       expect(roleKey(long).startsWith(roleKey(short))).toBe(true);
       expect(roleKey(long)).not.toBe(roleKey(short));
