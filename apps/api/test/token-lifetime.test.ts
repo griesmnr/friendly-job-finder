@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { MAX_TOKEN_LIFETIME_SECONDS, clampExpiresInSeconds } from "../src/integrations/google/token-lifetime.js";
+import {
+  MAX_TOKEN_LIFETIME_SECONDS,
+  clampExpiresInSeconds,
+} from "../src/integrations/google/token-lifetime.js";
 
 describe("clampExpiresInSeconds", () => {
   it("clamps a large expires_in to MAX_TOKEN_LIFETIME_SECONDS", () => {
@@ -22,9 +25,9 @@ describe("clampExpiresInSeconds", () => {
   });
 
   it("preserves non-finite values so callers can handle them", () => {
-    expect(clampExpiresInSeconds(Infinity)).toBe(Infinity);
-    expect(clampExpiresInSeconds(-Infinity)).toBe(-Infinity);
-    expect(Number.isNaN(clampExpiresInSeconds(NaN))).toBe(true);
+    expect(clampExpiresInSeconds(Number.POSITIVE_INFINITY)).toBe(Number.POSITIVE_INFINITY);
+    expect(clampExpiresInSeconds(Number.NEGATIVE_INFINITY)).toBe(Number.NEGATIVE_INFINITY);
+    expect(Number.isNaN(clampExpiresInSeconds(Number.NaN))).toBe(true);
   });
 
   it("produces valid timestamps when used with Date constructor", () => {

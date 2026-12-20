@@ -171,9 +171,7 @@ async function resolveAccessToken(input: GoogleAccessTokenInput): Promise<string
   const expiresAt =
     refreshed.expiresInSeconds === null
       ? null
-      : new Date(
-          Date.now() + clampExpiresInSeconds(refreshed.expiresInSeconds) * 1000,
-        );
+      : new Date(Date.now() + clampExpiresInSeconds(refreshed.expiresInSeconds) * 1000);
 
   const updated = await updateGoogleAccessToken({
     userId: input.userId,

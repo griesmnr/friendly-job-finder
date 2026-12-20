@@ -26,7 +26,6 @@ import {
   GoogleOAuthNotConfiguredError,
   readGoogleOAuthConfig,
 } from "../integrations/google/config.js";
-import { clampExpiresInSeconds } from "../integrations/google/token-lifetime.js";
 import {
   GoogleEmailUnverifiedError,
   type GoogleIdentity,
@@ -39,6 +38,7 @@ import {
   grantedScopes,
   revokeGoogleToken,
 } from "../integrations/google/oauth.js";
+import { clampExpiresInSeconds } from "../integrations/google/token-lifetime.js";
 import type { ResumeAnalysisScheduler } from "../resumes/analysis.js";
 import { RESUME_TOKEN_COOKIE_NAME } from "../resumes/config.js";
 import {
