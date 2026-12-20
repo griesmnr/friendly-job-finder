@@ -26,6 +26,7 @@ import {
   GoogleOAuthNotConfiguredError,
   readGoogleOAuthConfig,
 } from "../integrations/google/config.js";
+import { clampExpiresInSeconds } from "../integrations/google/token-lifetime.js";
 import {
   GoogleEmailUnverifiedError,
   type GoogleIdentity,
@@ -602,7 +603,7 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
         accessTokenExpiresAt:
           tokens.expiresInSeconds === null
             ? null
-            : new Date(Date.now() + tokens.expiresInSeconds * 1000),
+            : new Date(Date.now() + clampExpiresInSeconds(tokens.expiresInSeconds) * 1000),
         scope: tokens.scope,
       });
 
