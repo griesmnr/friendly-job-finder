@@ -162,6 +162,77 @@ export const EMAIL_CLASSIFIER_CASES: readonly EmailClassifierCase[] = [
       "is the client, not the agency whose address sent the mail.",
   },
 
+  // ---- the two the review found: certainly applied, torn about WHICH ----
+  //
+  // Both of these were classified correctly and still came back as
+  // `uncertain` under the shipped-to-review schema, because it asked the
+  // model how sure it was of the CATEGORY and each of these genuinely sits
+  // between two categories -- both of which mean an application was made.
+  // 62 and 66 respectively. They are fixtures now so that the axis cannot
+  // quietly revert: the distribution must put its points on two
+  // application categories and the sum must clear the threshold.
+  {
+    name: "agency_relayed_rejection",
+    email: {
+      sender: "Priya Raman <p.raman@meridianstaffing.example.com>",
+      subject: "Re: Harbor Point Health",
+      receivedAt: at("15"),
+      bodyText: [
+        "Hi,",
+        "",
+        "I heard back on this one. I submitted you to Harbor Point Health for the Platform",
+        "Reliability Engineer role last week, and they have come back to say they are not moving",
+        "forward -- they went with someone who had more hands-on Kubernetes time.",
+        "",
+        "Disappointing, but I have two more I want to talk to you about. Free Thursday?",
+        "",
+        "Priya",
+        "Meridian Staffing Group",
+      ].join("\n"),
+    },
+    expectCategory: ["agency_submission", "application_rejection"],
+    expectVerdict: "application",
+    expectCompany: "Harbor Point Health",
+    expectRole: "Platform Reliability Engineer",
+    why:
+      "THE AXIS CASE. The email describes a submission AND the decision on it, so the honest " +
+      "reading is split between two categories -- and under the old single-confidence schema " +
+      "that split was reported as low confidence (62) and the application was lost to the " +
+      "count. It is a recruiter-placed row, which is exactly the shape Nicole flagged in " +
+      "advance as one that 'may only show up as recruiter emails'. Nothing about the email is " +
+      "ambiguous as to whether she applied.",
+  },
+  {
+    name: "talent_pool_closure",
+    email: {
+      sender: "Tollgate Systems Recruiting <careers@tollgatesystems.example.com>",
+      subject: "An update on the Backend Engineer II role",
+      receivedAt: at("16"),
+      bodyText: [
+        "Hello,",
+        "",
+        "Thank you again for your interest in the Backend Engineer II position at Tollgate",
+        "Systems. We wanted to let you know that we have closed this requisition for now while",
+        "we reassess headcount for the coming year.",
+        "",
+        "We were glad to have your application and have moved your profile into our talent",
+        "community, so the team will see it first when a similar role opens up.",
+        "",
+        "Warm regards,",
+        "Recruiting, Tollgate Systems",
+      ].join("\n"),
+    },
+    expectCategory: ["application_confirmation", "application_rejection"],
+    expectVerdict: "application",
+    expectCompany: "Tollgate Systems",
+    expectRole: "Backend Engineer II",
+    why:
+      "THE SECOND AXIS CASE, and the subtler one: a status update on an application that is " +
+      "also, read plainly, a soft decline. Either category is defensible and both mean she " +
+      "applied, so the only wrong answer is to hedge across the applied/not-applied line. Came " +
+      "back at 66 under the old schema and fell into the count.",
+  },
+
   // ---- the four confusables that are NOT an application -----------------
   {
     name: "recruiter_outreach",

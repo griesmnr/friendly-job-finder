@@ -86,8 +86,12 @@ function parseArgs(argv: readonly string[]): Args {
     if (flag === "--live") args.live = true;
     else if (flag === "--threshold") {
       const value = Number(argv[++i]);
-      if (!Number.isInteger(value) || value < 0 || value > 100) {
-        throw new Error("--threshold takes an integer 0-100");
+      // Above 50, not merely within 0-100: the application band is
+      // `>= threshold` and the drop band is `<= 100 - threshold`, which only
+      // partition the range when the threshold clears the midpoint. See
+      // APPLICATION_CONFIDENCE_THRESHOLD's own comment.
+      if (!Number.isInteger(value) || value <= 50 || value > 100) {
+        throw new Error("--threshold takes an integer 51-100 (at or below 50 the bands overlap)");
       }
       args.threshold = value;
     } else if (flag === "--case") {
@@ -216,7 +220,19 @@ async function main(): Promise<void> {
     console.log(
       `  category:   ${verdict.category} ${okCategory ? "OK" : `WRONG (wanted one of ${entry.expectCategory.join(" | ")})`}`,
     );
-    console.log(`  confidence: ${verdict.confidence}`);
+    console.log(
+      `  applied:    ${verdict.applicationConfidence}% of belief on the applied side ` +
+        `(threshold ${args.threshold}, drop at or below ${100 - args.threshold})`,
+    );
+    // The raw distribution, non-zero entries only -- the whole point of the
+    // review fix is that WHERE the points fell is the answer, so an eval
+    // that printed only the collapsed number could not show the fix working.
+    const spread = Object.entries(verdict.categoryConfidence)
+      .filter(([, weight]) => weight > 0)
+      .sort(([, a], [, b]) => b - a)
+      .map(([name, weight]) => `${name}=${weight}`)
+      .join(" ");
+    console.log(`  spread:     ${spread}`);
     if (verdict.verdict !== "not_application") {
       console.log(`  company:    ${verdict.company ?? "(none)"}`);
       console.log(`  role:       ${verdict.role ?? "(none)"}`);

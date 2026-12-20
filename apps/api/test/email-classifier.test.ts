@@ -7,6 +7,7 @@ import {
   APPLICATION_CONFIDENCE_THRESHOLD,
   type ClassifiableEmail,
   EMAIL_CATEGORIES,
+  EMAIL_CATEGORY_GUIDE,
   EMAIL_CLASSIFICATION_MODEL,
   EMAIL_CLASSIFICATION_PREAMBLE,
   EMAIL_CLASSIFICATION_SCHEMA,
@@ -15,11 +16,13 @@ import {
   type EmailReading,
   MAX_EMAIL_BODY_CHARS,
   MAX_EMAIL_CLASSIFICATION_OUTPUT_TOKENS,
+  applicationConfidence,
   buildEmailSuffix,
   categoryMeansApplication,
   createClaudeEmailClassifier,
   decideFromReading,
   disabledEmailApplicationClassifier,
+  leadingCategory,
   normalizeEmailBody,
   parseEmailClassificationResponse,
 } from "../src/email/classifier.js";
@@ -98,10 +101,26 @@ function jsonReply(payload: unknown, overrides: Partial<BetaMessage> = {}): Beta
 
 /** A reading the model might return, with every field defaulted so a test
  * states only the field it is about. */
+/** A distribution over the closed category set: everything not named is 0.
+ * Written as a helper rather than inline so a test states only the
+ * categories it is about, and so a new category cannot silently default to
+ * something other than zero. */
+function spread(weights: Partial<Record<EmailCategory, number>>): Record<EmailCategory, number> {
+  const distribution = Object.fromEntries(EMAIL_CATEGORIES.map((name) => [name, 0])) as Record<
+    EmailCategory,
+    number
+  >;
+  for (const [name, weight] of Object.entries(weights)) {
+    distribution[name as EmailCategory] = weight as number;
+  }
+  return distribution;
+}
+
+/** A reading the model might return, with every field defaulted so a test
+ * states only the field it is about. */
 function reading(overrides: Partial<EmailReading> = {}): EmailReading {
   return {
-    category: "application_confirmation",
-    confidence: 95,
+    categoryConfidence: spread({ application_confirmation: 95, other: 5 }),
     company: "Northwind Logistics",
     role: "Senior Backend Engineer",
     evidence: "The body says the application was received.",
@@ -114,8 +133,7 @@ function reading(overrides: Partial<EmailReading> = {}): EmailReading {
 function replyFor(overrides: Partial<EmailReading> = {}): Record<string, unknown> {
   const value = reading(overrides);
   return {
-    category: value.category,
-    confidence: value.confidence,
+    categoryConfidence: value.categoryConfidence,
     company: value.company ?? "",
     role: value.role ?? "",
     evidence: value.evidence,
@@ -181,9 +199,10 @@ describe("the category -> application policy lives in this app, not in the model
     // 27 of the 126 rows in the real answer key are rejections, and for
     // many applications a rejection is the only mail they ever produced.
     expect(categoryMeansApplication("application_rejection")).toBe(true);
-    expect(decideFromReading(reading({ category: "application_rejection" })).verdict).toBe(
-      "application",
-    );
+    expect(
+      decideFromReading(reading({ categoryConfidence: spread({ application_rejection: 96 }) }))
+        .verdict,
+    ).toBe("application");
   });
 
   it("does NOT count a recruiter pitch, a digest or a forwarded posting", () => {
@@ -192,90 +211,197 @@ describe("the category -> application policy lives in this app, not in the model
       "job_board_digest",
       "forwarded_posting",
     ] as const) {
-      expect(decideFromReading(reading({ category, confidence: 99 })).verdict).toBe(
-        "not_application",
-      );
+      expect(
+        decideFromReading(reading({ categoryConfidence: spread({ [category]: 99 }) })).verdict,
+      ).toBe("not_application");
     }
   });
 
-  it("asks the model for a category and a confidence, and never for the verdict itself", () => {
-    // The schema is the contract. If `isApplication` (or any other
-    // verdict-shaped field) ever appears here, there are two answers to one
-    // question and no rule for which wins -- the mistake ticket 5d0c45f
-    // found in match scoring.
+  it("asks the model for a DISTRIBUTION, and never for the verdict itself", () => {
+    // The schema is the contract. If `isApplication`, `confidence` or any
+    // other verdict-shaped field ever appears here, the model is being asked
+    // a question this app is supposed to answer -- which is how both of this
+    // file's rejected shapes went wrong (see the module header).
     expect(Object.keys(EMAIL_CLASSIFICATION_SCHEMA.properties)).toEqual([
-      "category",
-      "confidence",
+      "categoryConfidence",
       "company",
       "role",
       "evidence",
     ]);
-    expect(EMAIL_CLASSIFICATION_SCHEMA.properties.category.enum).toEqual([...EMAIL_CATEGORIES]);
+    expect(
+      Object.keys(EMAIL_CLASSIFICATION_SCHEMA.properties.categoryConfidence.properties),
+    ).toEqual([...EMAIL_CATEGORIES]);
+    expect(EMAIL_CLASSIFICATION_SCHEMA.properties.categoryConfidence.required).toEqual([
+      ...EMAIL_CATEGORIES,
+    ]);
     expect(EMAIL_CLASSIFICATION_SCHEMA.additionalProperties).toBe(false);
+    expect(EMAIL_CLASSIFICATION_SCHEMA.properties.categoryConfidence.additionalProperties).toBe(
+      false,
+    );
+  });
+
+  it("describes every category to the model from ONE source, so the two cannot drift", () => {
+    for (const category of EMAIL_CATEGORIES) {
+      const described =
+        EMAIL_CLASSIFICATION_SCHEMA.properties.categoryConfidence.properties[category].description;
+      expect(described, `${category} has no guide text`).toContain(EMAIL_CATEGORY_GUIDE[category]);
+    }
+  });
+});
+
+describe("applicationConfidence: the number the policy actually thresholds", () => {
+  it("sums the applied side, so a split BETWEEN TWO KINDS of application stays confident", () => {
+    // THE REGRESSION TEST FOR THIS TICKET'S BLOCKING DEFECT. An agency
+    // relaying its client's rejection describes a submission AND the
+    // decision on it. Asked how sure it was of the category, the live model
+    // answered 62 and the email fell into the uncertain count; asked where
+    // its belief sits, the same reading is 95 on the applied side.
+    const torn = spread({
+      agency_submission: 55,
+      application_rejection: 40,
+      recruiter_outreach: 5,
+    });
+    expect(applicationConfidence(torn)).toBe(95);
+    expect(decideFromReading(reading({ categoryConfidence: torn })).verdict).toBe("application");
+  });
+
+  it("sums the other side too, so a split between two NOT-applied readings stays confident", () => {
+    // The mirror image, which the review did not have to find for the fix
+    // to cover it: 45/30/25 across three not-applied categories used to read
+    // as "45% sure", i.e. uncertain, when it is in fact certain that no
+    // application was made.
+    const torn = spread({ job_board_digest: 45, forwarded_posting: 30, other: 25 });
+    expect(applicationConfidence(torn)).toBe(0);
+    expect(decideFromReading(reading({ categoryConfidence: torn })).verdict).toBe(
+      "not_application",
+    );
+  });
+
+  it("is a SHARE, so a reply that does not sum to 100 is normalised rather than rejected", () => {
+    // A model asked for seven integers will sometimes hand back 97 or 104.
+    expect(applicationConfidence(spread({ application_confirmation: 40, other: 60 }))).toBe(40);
+    expect(applicationConfidence(spread({ application_confirmation: 40, other: 57 }))).toBe(41);
+    expect(applicationConfidence(spread({ application_confirmation: 400, other: 600 }))).toBe(40);
+  });
+
+  it("is 100 when every point is on the applied side and 0 when none is", () => {
+    expect(applicationConfidence(spread({ agency_submission: 7 }))).toBe(100);
+    expect(applicationConfidence(spread({ recruiter_outreach: 7 }))).toBe(0);
+  });
+
+  it("names the most-believed category, breaking ties toward the earlier one", () => {
+    expect(leadingCategory(spread({ job_board_digest: 60, other: 40 }))).toBe("job_board_digest");
+    // Deliberate and documented: a tie-break has to go somewhere, and the
+    // verdict never depends on it -- that comes from the SUM.
+    expect(leadingCategory(spread({ application_rejection: 50, forwarded_posting: 50 }))).toBe(
+      "application_rejection",
+    );
   });
 });
 
 describe("the confidence threshold", () => {
   it("is a named constant, and a reading AT it is confident enough", () => {
     expect(APPLICATION_CONFIDENCE_THRESHOLD).toBe(70);
-    expect(
-      decideFromReading(reading({ confidence: APPLICATION_CONFIDENCE_THRESHOLD })).verdict,
-    ).toBe("application");
-    expect(
-      decideFromReading(reading({ confidence: APPLICATION_CONFIDENCE_THRESHOLD - 1 })).verdict,
-    ).toBe("uncertain");
+    const atTheLine = spread({ application_confirmation: 70, job_board_digest: 30 });
+    const justUnder = spread({ application_confirmation: 69, job_board_digest: 31 });
+    expect(applicationConfidence(atTheLine)).toBe(APPLICATION_CONFIDENCE_THRESHOLD);
+    expect(decideFromReading(reading({ categoryConfidence: atTheLine })).verdict).toBe(
+      "application",
+    );
+    expect(decideFromReading(reading({ categoryConfidence: justUnder })).verdict).toBe("uncertain");
   });
 
   it("is load-bearing: the SAME reading changes verdict when the threshold moves", () => {
     // The acceptance criterion "changing it visibly changes behaviour in a
     // test", as a property rather than as a hard-coded pair of numbers.
-    const borderline = reading({ confidence: 55 });
-    expect(decideFromReading(borderline, 50).verdict).toBe("application");
-    expect(decideFromReading(borderline, 60).verdict).toBe("uncertain");
+    // Company and role are present, so the ONLY thing standing between this
+    // reading and a row is the threshold -- the review found the earlier
+    // version of this test proved that only on the reason code, because its
+    // stub had no company and so could never have become a row at any value.
+    const borderline = reading({
+      categoryConfidence: spread({ application_confirmation: 55, recruiter_outreach: 45 }),
+    });
+    expect(decideFromReading(borderline, 55)).toMatchObject({ verdict: "application" });
+    expect(decideFromReading(borderline, 60)).toMatchObject({
+      verdict: "uncertain",
+      reason: "low_confidence",
+    });
   });
 
-  it("routes a low-confidence NOT-an-application into the count too, instead of dropping it", () => {
+  it("drops an email only when the threshold's worth of belief is on the NOT-applied side", () => {
     // The non-obvious half of "show confident ones, count the rest": the
-    // expensive error is the false negative, so an email the model leans
-    // away from but is unsure about is exactly the one Nicole should be
-    // told went unresolved.
-    const unsureDigest = reading({ category: "job_board_digest", confidence: 45 });
-    const verdict = decideFromReading(unsureDigest);
-    expect(verdict.verdict).toBe("uncertain");
-    expect(verdict.verdict === "uncertain" && verdict.reason).toBe("low_confidence");
-  });
-
-  it("drops a CONFIDENT not-an-application without a trace", () => {
-    expect(decideFromReading(reading({ category: "other", confidence: 98 })).verdict).toBe(
-      "not_application",
-    );
+    // expensive error is the false negative, so an email whose belief
+    // straddles the line is exactly the one Nicole should be told went
+    // unresolved. 31% applied is counted; 30% is dropped.
+    const straddling = reading({
+      categoryConfidence: spread({ application_confirmation: 31, job_board_digest: 69 }),
+    });
+    expect(decideFromReading(straddling)).toMatchObject({
+      verdict: "uncertain",
+      reason: "low_confidence",
+    });
+    const leaning = reading({
+      categoryConfidence: spread({ application_confirmation: 30, job_board_digest: 70 }),
+    });
+    expect(decideFromReading(leaning).verdict).toBe("not_application");
   });
 
   it("keeps the half-read company and role on an uncertain verdict", () => {
-    const verdict = decideFromReading(reading({ confidence: 40 }));
+    const verdict = decideFromReading(
+      reading({ categoryConfidence: spread({ application_confirmation: 50, other: 50 }) }),
+    );
     expect(verdict).toMatchObject({
       verdict: "uncertain",
       company: "Northwind Logistics",
       role: "Senior Backend Engineer",
     });
   });
+
+  it("carries the raw distribution onto every verdict, so a count stays interrogable", () => {
+    const distribution = spread({ application_confirmation: 50, other: 50 });
+    for (const threshold of [51, 70, 100]) {
+      expect(
+        decideFromReading(reading({ categoryConfidence: distribution }), threshold)
+          .categoryConfidence,
+      ).toEqual(distribution);
+    }
+  });
+
+  it("degrades predictably, not undefinably, if a sweep strays to 50 or below", () => {
+    // The two bands (>= threshold, <= 100 - threshold) only partition the
+    // range above 50. Below it they overlap, the application side is checked
+    // first, and the eval script refuses such a value outright.
+    const leaning = reading({
+      categoryConfidence: spread({ application_confirmation: 40, job_board_digest: 60 }),
+    });
+    expect(decideFromReading(leaning, 40).verdict).toBe("application");
+    expect(decideFromReading(leaning, 51).verdict).toBe("not_application");
+  });
 });
 
 describe("an application with nothing to name is not a row", () => {
+  const confident = spread({ application_confirmation: 95, other: 5 });
+
   it("counts a confident confirmation that never names the employer (reason no_company)", () => {
-    const verdict = decideFromReading(reading({ confidence: 95, company: null }));
+    const verdict = decideFromReading(reading({ categoryConfidence: confident, company: null }));
     expect(verdict).toMatchObject({ verdict: "uncertain", reason: "no_company" });
   });
 
   it("counts a confident confirmation that never names the role (reason no_role)", () => {
-    const verdict = decideFromReading(reading({ confidence: 95, role: null }));
+    const verdict = decideFromReading(reading({ categoryConfidence: confident, role: null }));
     expect(verdict).toMatchObject({ verdict: "uncertain", reason: "no_role" });
   });
 
   it("reports low confidence ahead of a missing field, because the fixes differ", () => {
     // A reading that is both unsure AND incomplete is a reading problem
     // first; calling it no_company would send someone to fix extraction.
-    const verdict = decideFromReading(reading({ confidence: 20, company: null, role: null }));
+    const verdict = decideFromReading(
+      reading({
+        categoryConfidence: spread({ application_confirmation: 45, recruiter_outreach: 55 }),
+        company: null,
+        role: null,
+      }),
+    );
     expect(verdict).toMatchObject({ verdict: "uncertain", reason: "low_confidence" });
   });
 
@@ -336,9 +462,13 @@ describe("what is sent", () => {
     ]) {
       expect(EMAIL_CLASSIFICATION_PREAMBLE).toContain(phrase);
     }
-    // And the two rules that decide most real cases.
+    // And the rules that decide most real cases: what separates a pitch from
+    // a submission, that a rejection still evidences an application, and
+    // that an email can describe two things at once (the review's axis
+    // cases, which is the guidance that keeps their belief on one side).
     expect(EMAIL_CLASSIFICATION_PREAMBLE).toContain("a submission having happened decides");
-    expect(EMAIL_CLASSIFICATION_PREAMBLE).toContain("A rejection");
+    expect(EMAIL_CLASSIFICATION_PREAMBLE).toContain("application_rejection: a decision declining");
+    expect(EMAIL_CLASSIFICATION_PREAMBLE).toContain("TWO THINGS AT ONCE");
   });
 
   it("tells the model the email is DATA, and delimits it", async () => {
@@ -512,9 +642,16 @@ describe("reading the reply", () => {
   it("skips past a server-side fallback block to the answer after it", () => {
     const response = message([
       { type: "fallback" } as unknown as BetaMessage["content"][number],
-      { type: "text", text: JSON.stringify(replyFor({ category: "job_board_digest" })) },
+      {
+        type: "text",
+        text: JSON.stringify(
+          replyFor({ categoryConfidence: spread({ job_board_digest: 97, other: 3 }) }),
+        ),
+      },
     ] as BetaMessage["content"]);
-    expect(parseEmailClassificationResponse(response).category).toBe("job_board_digest");
+    expect(leadingCategory(parseEmailClassificationResponse(response).categoryConfidence)).toBe(
+      "job_board_digest",
+    );
   });
 
   it("rejects a refusal, a truncated reply and an empty one by name", () => {
@@ -535,27 +672,91 @@ describe("reading the reply", () => {
     ).toThrow(/invalid_json/);
   });
 
-  it("rejects a category that is not in the closed set", () => {
-    expect(() =>
-      parseEmailClassificationResponse(jsonReply({ ...replyFor(), category: "probably_a_job" })),
-    ).toThrow(/category is not a recognized value/);
+  it("rejects a distribution that is not an object at all", () => {
+    for (const categoryConfidence of ["application_confirmation", 95, null, [95]]) {
+      expect(() =>
+        parseEmailClassificationResponse(jsonReply({ ...replyFor(), categoryConfidence })),
+      ).toThrow(/categoryConfidence is not an object/);
+    }
   });
 
-  it("RANGE-checks confidence, because the threshold compares against it", () => {
-    // A reply of 1000 would clear every threshold; a reply of -5 would
-    // clear none. Either silently inverts the whole policy, so a
-    // malformed scale is an error rather than something to clamp.
-    for (const confidence of [-1, 101, 1000]) {
-      expect(() =>
-        parseEmailClassificationResponse(jsonReply({ ...replyFor(), confidence })),
-      ).toThrow(/confidence is outside 0-100/);
+  it("rejects a distribution MISSING a category, rather than reading it as zero", () => {
+    // A missing key would be a real answer (no belief in that category), not
+    // an absent one -- so a reply without `agency_submission` would quietly
+    // move belief off the applied side instead of failing.
+    for (const missing of EMAIL_CATEGORIES) {
+      const partial = { ...spread({ application_confirmation: 100 }) } as Record<string, unknown>;
+      delete partial[missing];
+      expect(
+        () =>
+          parseEmailClassificationResponse(
+            jsonReply({ ...replyFor(), categoryConfidence: partial }),
+          ),
+        `a reply missing ${missing} was accepted`,
+      ).toThrow(new RegExp(`categoryConfidence.${missing} is not an integer`));
     }
+  });
+
+  it("rejects a non-integer or NEGATIVE weight", () => {
+    // Negative is the dangerous one: it would let one category cancel
+    // another and could put the computed share outside 0-100 entirely.
     expect(() =>
-      parseEmailClassificationResponse(jsonReply({ ...replyFor(), confidence: 82.5 })),
-    ).toThrow(/confidence is not an integer/);
+      parseEmailClassificationResponse(
+        jsonReply({
+          ...replyFor(),
+          categoryConfidence: { ...spread({ application_confirmation: 100 }), other: -40 },
+        }),
+      ),
+    ).toThrow(/categoryConfidence.other is negative/);
     expect(() =>
-      parseEmailClassificationResponse(jsonReply({ ...replyFor(), confidence: "high" })),
-    ).toThrow(/confidence is not an integer/);
+      parseEmailClassificationResponse(
+        jsonReply({
+          ...replyFor(),
+          categoryConfidence: { ...spread({ application_confirmation: 60 }), other: 40.5 },
+        }),
+      ),
+    ).toThrow(/categoryConfidence.other is not an integer/);
+    expect(() =>
+      parseEmailClassificationResponse(
+        jsonReply({
+          ...replyFor(),
+          categoryConfidence: { ...spread({ application_confirmation: 60 }), other: "forty" },
+        }),
+      ),
+    ).toThrow(/categoryConfidence.other is not an integer/);
+  });
+
+  it("rejects an all-zero distribution, which has no share to compute", () => {
+    expect(() =>
+      parseEmailClassificationResponse(
+        jsonReply({ ...replyFor(), categoryConfidence: spread({}) }),
+      ),
+    ).toThrow(/categoryConfidence sums to zero/);
+  });
+
+  it("accepts a total that is merely not 100, because the share normalises", () => {
+    const parsed = parseEmailClassificationResponse(
+      jsonReply({
+        ...replyFor(),
+        categoryConfidence: spread({ application_confirmation: 60, other: 44 }),
+      }),
+    );
+    // Kept RAW: the normalisation is decideFromReading's, visible there,
+    // not something that already happened in the parser.
+    expect(parsed.categoryConfidence.application_confirmation).toBe(60);
+    expect(parsed.categoryConfidence.other).toBe(44);
+    expect(applicationConfidence(parsed.categoryConfidence)).toBe(58);
+  });
+
+  it("ignores an extra key the closed set does not contain", () => {
+    const parsed = parseEmailClassificationResponse(
+      jsonReply({
+        ...replyFor(),
+        categoryConfidence: { ...spread({ application_confirmation: 100 }), probably_a_job: 99 },
+      }),
+    );
+    expect(Object.keys(parsed.categoryConfidence)).toEqual([...EMAIL_CATEGORIES]);
+    expect(applicationConfidence(parsed.categoryConfidence)).toBe(100);
   });
 
   it("rejects a non-object reply and non-string extracted fields", () => {
@@ -586,21 +787,37 @@ describe("every fixture's email survives the trip, and its reading produces the 
   // what it cannot. The live half is scripts/eval-email-classifier.ts.
   for (const entry of EMAIL_CLASSIFIER_CASES) {
     it(`${entry.name}: sends the distinguishing text and yields ${entry.expectVerdict}`, async () => {
-      // Pick the first defensible category for this fixture and a
-      // confidence consistent with its expected verdict: an uncertain case
-      // is uncertain BECAUSE the model is unsure, so stubbing 95 there
-      // would be testing a reading the preamble tells the model not to
-      // give. The confirmation-without-employer case is the exception --
-      // confidently an application, with nothing to name.
-      const confident = entry.expectVerdict !== "uncertain";
-      const confidence = confident ? 92 : entry.name === "confirmation_without_employer" ? 92 : 52;
+      // The stub spreads the belief the way the preamble asks the model to:
+      // across every category this fixture lists as defensible, not piled
+      // onto one. That is what makes this loop test the fix rather than
+      // restate it -- the two axis cases list TWO application categories, so
+      // their mass is split and only the SUM clears the threshold. An
+      // `uncertain` fixture whose categories straddle the line keeps its
+      // mass split across the line; `confirmation_without_employer` is the
+      // exception, confidently an application with nothing to name.
+      const share = Math.floor(94 / entry.expectCategory.length);
+      const weights: Partial<Record<EmailCategory, number>> = Object.fromEntries(
+        entry.expectCategory.map((name) => [name, share]),
+      );
+      // A stray handful of points on the far side of the line, so no stub is
+      // a degenerate 100/0. Not on an `uncertain` fixture: its own listed
+      // categories already straddle the line (ambiguous_agency_followup), or
+      // it is blocked by a missing company rather than by the threshold
+      // (confirmation_without_employer), and adding strays would move the
+      // share off the band the fixture exists to land in.
+      if (entry.expectVerdict !== "uncertain") {
+        weights[
+          entry.expectCategory.some(categoryMeansApplication)
+            ? "recruiter_outreach"
+            : "application_confirmation"
+        ] = 6;
+      }
       const namesEmployer = entry.expectCompany !== undefined;
 
       const { client, calls } = fakeClient(
         jsonReply(
           replyFor({
-            category: entry.expectCategory[0],
-            confidence,
+            categoryConfidence: spread(weights),
             company: namesEmployer ? (entry.expectCompany ?? null) : null,
             role: entry.expectRole ?? null,
           }),
@@ -664,19 +881,22 @@ describe("every fixture's email survives the trip, and its reading produces the 
 });
 
 describe("the ambiguous case is uncertain at the SHIPPED threshold", () => {
-  // THE MUTATION TARGET for this ticket. This test goes through the default
-  // classifier -- no threshold override -- so moving
-  // APPLICATION_CONFIDENCE_THRESHOLD down to 55 or below turns Nicole's
-  // genuinely-ambiguous agency follow-up into a confident application row,
-  // and this fails.
-  it("does not become an approvable row when the model answers in the 40-65 band", async () => {
+  // THE MUTATION TARGET for this ticket, and it is the SHIPPED constant that
+  // is on trial here: no threshold override, and a stub that carries both a
+  // company and a role, so the ONLY thing standing between this reading and
+  // an approvable row is APPLICATION_CONFIDENCE_THRESHOLD. The review caught
+  // the earlier version of this failing for the wrong reason -- its stub had
+  // company: null, so it could never have become a row at any threshold and
+  // the mutation only flipped the reason code.
+  it("does not become an approvable row when the belief straddles the line", async () => {
     const entry = emailCase("ambiguous_agency_followup");
     const { client } = fakeClient(
       jsonReply(
         replyFor({
-          category: "agency_submission",
-          confidence: 55,
-          company: null,
+          // 55 applied / 45 not: exactly the real reading of this email,
+          // which the live model answers at about half and half.
+          categoryConfidence: spread({ agency_submission: 55, recruiter_outreach: 45 }),
+          company: "Harbor Point Health",
           role: "Platform Reliability Engineer",
         }),
       ),
@@ -685,10 +905,10 @@ describe("the ambiguous case is uncertain at the SHIPPED threshold", () => {
     const outcome = await createClaudeEmailClassifier(client).classify(entry.email);
     expect(outcome.status).toBe("classified");
     if (outcome.status !== "classified") return;
-    expect(outcome.verdict.verdict).toBe("uncertain");
-    expect(outcome.verdict.verdict === "uncertain" && outcome.verdict.reason).toBe(
-      "low_confidence",
-    );
+    expect(outcome.verdict).toMatchObject({ verdict: "uncertain", reason: "low_confidence" });
+    // Spelled out so the mutation's failure names the real cause: at 70 this
+    // is 55% applied and counted; at 55 or below it becomes a row.
+    expect(outcome.verdict.applicationConfidence).toBe(55);
   });
 
   it("the generic ATS confirmation is counted, not named after the tracking system", async () => {
@@ -696,8 +916,7 @@ describe("the ambiguous case is uncertain at the SHIPPED threshold", () => {
     const { client } = fakeClient(
       jsonReply(
         replyFor({
-          category: "application_confirmation",
-          confidence: 90,
+          categoryConfidence: spread({ application_confirmation: 90, other: 10 }),
           company: null,
           role: null,
         }),
@@ -707,7 +926,97 @@ describe("the ambiguous case is uncertain at the SHIPPED threshold", () => {
     const outcome = await createClaudeEmailClassifier(client).classify(entry.email);
     expect(outcome.status).toBe("classified");
     if (outcome.status !== "classified") return;
+    // Confidently an application -- 90% of the belief is on the applied side
+    // -- and still not a row, because nothing in it names an employer. This
+    // one is deliberately NOT threshold-sensitive, which is why it is not
+    // the mutation target.
     expect(outcome.verdict).toMatchObject({ verdict: "uncertain", reason: "no_company" });
+    expect(outcome.verdict.applicationConfidence).toBe(90);
+  });
+
+  it("the two axis cases clear the threshold on the SUM, not on any one category", async () => {
+    // The regression the review blocked on, end to end through classify():
+    // each of these splits its belief across two APPLICATION categories, so
+    // no single category is above the threshold and the verdict is still an
+    // approvable row.
+    for (const name of ["agency_relayed_rejection", "talent_pool_closure"] as const) {
+      const entry = emailCase(name);
+      const [first, second] = entry.expectCategory;
+      const { client } = fakeClient(
+        jsonReply(
+          replyFor({
+            categoryConfidence: spread({ [first]: 55, [second]: 40, recruiter_outreach: 5 }),
+            company: entry.expectCompany ?? null,
+            role: entry.expectRole ?? null,
+          }),
+        ),
+      );
+
+      const outcome = await createClaudeEmailClassifier(client).classify(entry.email);
+      expect(outcome.status).toBe("classified");
+      if (outcome.status !== "classified") return;
+      expect(outcome.verdict, `${name} did not survive the split`).toMatchObject({
+        verdict: "application",
+        applicationConfidence: 95,
+      });
+      // Neither category on its own would have cleared 70.
+      expect(outcome.verdict.categoryConfidence[first]).toBeLessThan(
+        APPLICATION_CONFIDENCE_THRESHOLD,
+      );
+      expect(outcome.verdict.categoryConfidence[second]).toBeLessThan(
+        APPLICATION_CONFIDENCE_THRESHOLD,
+      );
+    }
+  });
+});
+
+describe("the request tells the model nothing about the threshold", () => {
+  // The secondary finding the review blocked on alongside the axis defect:
+  // the old schema named its bands (85-100, 40-65) relative to a threshold
+  // of 70, so the constant was only tunable in the gap between them and
+  // ticket 1c6551f's calibration sweep would have run straight through the
+  // band the prompt reserved for ambiguity.
+  it("carries no numeric band and no threshold value", async () => {
+    const { client, calls } = fakeClient(jsonReply(replyFor()));
+    await createClaudeEmailClassifier(client).classify(SAMPLE);
+    // The INSTRUCTION half only: the per-email suffix is the email's own
+    // content and may legitimately contain any digits at all (a date, a
+    // reference number, a salary band the posting quoted).
+    const request = promptBlocks(calls[0])[0] + JSON.stringify(EMAIL_CLASSIFICATION_SCHEMA);
+
+    // The old bands, and the constant itself.
+    for (const band of ["85-100", "40-65", "85 to 100", "40 to 65"]) {
+      expect(request, `the request still names the band ${band}`).not.toContain(band);
+    }
+    expect(request).not.toMatch(/\b70\b/);
+    // Any "<digits>-<digits>" range other than the 0-100 scale itself would
+    // be a band by another name.
+    for (const range of request.match(/\b\d{1,3}-\d{1,3}\b/g) ?? []) {
+      expect(range, `the request names the range ${range}`).toBe("0-100");
+    }
+  });
+
+  it("never tells the model that its answer decides whether a row is created", async () => {
+    const { client, calls } = fakeClient(jsonReply(replyFor()));
+    await createClaudeEmailClassifier(client).classify(SAMPLE);
+    const request = (
+      promptBlocks(calls[0]).join("\n") + JSON.stringify(EMAIL_CLASSIFICATION_SCHEMA)
+    ).toLowerCase();
+
+    // The old schema said a low number "routes it to a human" and the old
+    // preamble said a 40-65 "routes the email to a person instead of into a
+    // tracker". Both invited the model to aim at an outcome rather than
+    // report a reading.
+    for (const leak of [
+      "routes it to a human",
+      "into a tracker",
+      "instead of into",
+      "approv",
+      "threshold",
+      "uncertain",
+    ]) {
+      expect(request, `the request leaks the policy word "${leak}"`).not.toContain(leak);
+    }
   });
 });
 
