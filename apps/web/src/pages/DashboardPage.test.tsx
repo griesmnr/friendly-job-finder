@@ -8291,17 +8291,35 @@ describe("DashboardPage", () => {
       const checkButton = screen.getByTestId("gmail-manual-check-button");
       const scanButton = screen.getByTestId("gmail-import-scan-button");
       expect(checkButton).toHaveTextContent("Update job statuses from email");
-      expect(scanButton).toHaveTextContent("Scan email for applications");
+      expect(scanButton).toHaveTextContent("Import applications from email");
 
-      // TICKET e0eaaf8 ("one is white and one is black... they should both
-      // be black"): shadcn's Button only puts `bg-primary` on the `default`
-      // variant (button.tsx's `buttonVariants` -- `outline` has no
-      // `bg-primary` anywhere in its class list), so this fails exactly the
-      // way the ticket's own "the review of c8c57e9 found a revert that
-      // passed 667/667" warning describes if either button goes back to
-      // `variant="outline"`.
-      expect(checkButton).toHaveClass("bg-primary");
-      expect(scanButton).toHaveClass("bg-primary");
+      // TICKET 8ccf4ac ("the buttons are still too bright... black with
+      // white text"): round 2 (e0eaaf8) put both buttons on `default`,
+      // which in THIS app's dark theme renders near-white (`--primary` is
+      // `210 40% 98%` there) -- the opposite of de-emphasised. `secondary`
+      // is the dark-surface/light-text token pair Nicole is actually
+      // describing, and button.tsx's `buttonVariants` only puts
+      // `bg-secondary` on the `secondary` variant -- `default` is
+      // `bg-primary ...`, `outline` is `border border-border bg-background
+      // ...`, neither mentions `bg-secondary` anywhere in their class
+      // lists. So this fails exactly the way a silent revert to `default`
+      // or `outline` should: a bare `toHaveClass("bg-secondary")` would
+      // also pass for a hand-rolled `className="bg-secondary ..."` with no
+      // `variant` prop at all, but the ticket explicitly requires the
+      // token go through the variant, not a hand-rolled class -- that part
+      // is enforced by reading the diff/source, not by this assertion
+      // alone.
+      expect(checkButton).toHaveClass("bg-secondary");
+      expect(scanButton).toHaveClass("bg-secondary");
+
+      // TICKET 8ccf4ac: the import button goes FIRST now, before the
+      // status-check button -- not merely that both exist. Same
+      // compareDocumentPosition technique as the section/pills/list
+      // ordering below: neither button contains the other, so a plain
+      // DOCUMENT_POSITION_FOLLOWING equality check is enough.
+      expect(scanButton.compareDocumentPosition(checkButton)).toBe(
+        Node.DOCUMENT_POSITION_FOLLOWING,
+      );
 
       // Nothing but the two buttons until one is clicked: no result line,
       // no found list (review fix -- the deleted GmailScaffoldPage.test.tsx
@@ -8608,7 +8626,7 @@ describe("DashboardPage", () => {
           // the found list vanished.
           const scanButton = screen.getByTestId("gmail-import-scan-button");
           expect(scanButton).toBeEnabled();
-          expect(scanButton).toHaveTextContent("Scan email for applications");
+          expect(scanButton).toHaveTextContent("Import applications from email");
           fireEvent.click(scanButton);
           expect(screen.getByTestId("gmail-import-scanning")).toBeInTheDocument();
           await act(async () => {
