@@ -14,9 +14,11 @@ import { MAX_TOKEN_LIFETIME_SECONDS, clampExpiresInSeconds } from "./token-lifet
  * then stops") would have looked like a Gmail bug rather than a missing
  * function. Ticket fe288d1.
  *
- * Three things here are load-bearing and easy to get subtly wrong, so each
+ * Four things here are load-bearing and easy to get subtly wrong, so each
  * is spelled out at its implementation below: the expiry skew, the
- * single-flight guard, and the transient/permanent split on failures.
+ * single-flight guard, the transient/permanent split on failures, and the
+ * forced refresh a rejected token asks for (`rejectedAccessToken`, ticket
+ * 881ceef).
  */
 
 /**
@@ -59,6 +61,14 @@ const EXPIRY_SKEW_MS = 60_000;
  * is a multi-user app, and a global lock here would serialise every Gmail
  * caller in the process behind one slow refresh.
  *
+ * Forced refreshes (`rejectedAccessToken`) go through this SAME map rather
+ * than around it. That is the whole of ticket 881ceef's first hard part: the
+ * obvious implementation of "ignore the cache and exchange" also ignores the
+ * dedup, so a 401 arriving while a scheduled refresh is parked at Google
+ * would start a second exchange and overwrite its result. A forced caller
+ * joins like any other and, in the common case, the refresh it joined is
+ * exactly the one it wanted.
+ *
  * SCOPE OF THIS GUARD, stated honestly: it is per PROCESS. Two API instances,
  * or the API and a separate worker, can still refresh the same user
  * concurrently, and no in-memory map can fix that. That residue is benign,
@@ -83,6 +93,41 @@ export interface GoogleAccessTokenInput {
    * server with no Google credentials still boots. See ./config.ts.
    */
   config: GoogleOAuthConfig;
+  /**
+   * THE FORCED-REFRESH SIGNAL: the exact access-token value a Google API
+   * has just rejected.
+   *
+   * Set it when a Gmail (or any other Google) call answered 401 using a
+   * token this function handed out. It means "the token I used is dead,
+   * whatever its stored expiry claims", and it makes this function exchange
+   * instead of handing the same dead token back for the rest of its nominal
+   * hour. Without it, a user who revokes access in their Google account
+   * mid-lifetime gets up to an hour of 401s that no code path re-examines,
+   * and `GoogleReauthRequiredError` -- the one signal that means "show this
+   * user a re-consent path" -- does not appear until the next scheduled
+   * refresh. Ticket 881ceef.
+   *
+   * WHY THE TOKEN VALUE AND NOT A BOOLEAN `force: true`. The value says
+   * WHICH token was rejected, and that is the only thing that separates
+   * "nothing has changed since, so exchange" from "someone already
+   * exchanged while my request was failing, so take what is stored now".
+   * One revocation 401s every Gmail call in flight at once, so the forced
+   * calls arrive in a burst; with a boolean, every one of them that arrived
+   * after the first refresh landed would start another exchange against a
+   * rate-limited endpoint, and a 401 storm would become a refresh storm.
+   * Comparing the rejected value with the stored one answers "has a refresh
+   * happened since the token I used was issued?" with no flag to reset, no
+   * clock, and no extra state -- the stored value IS the generation marker,
+   * and the caller already holds its own copy because it just used it.
+   *
+   * It is compared and nothing else: never logged, never put in a message,
+   * never sent anywhere. Asserted in test/google-token-refresh.test.ts.
+   *
+   * A caller should retry a 401 at most ONCE with this set. If the freshly
+   * exchanged token is rejected too, the cause is not token age (a missing
+   * scope, say), and retrying further would exchange on every attempt.
+   */
+  rejectedAccessToken?: string;
 }
 
 /**
@@ -93,6 +138,11 @@ export interface GoogleAccessTokenInput {
  * it. Exchanges the stored refresh token when it does not, persists the
  * result, and returns it. Concurrent calls for one user share a single
  * exchange.
+ *
+ * Pass `rejectedAccessToken` to say "the token I just used was rejected,
+ * get me a new one" -- see that field. It skips the cache for the token it
+ * names, and only for that one: a forced call naming a token that has
+ * already been superseded gets the stored replacement with no exchange.
  *
  * THROWS, and the difference matters to every caller:
  *
@@ -112,22 +162,54 @@ export interface GoogleAccessTokenInput {
  * No token value appears in any of those messages; see oauth.ts.
  */
 export async function getGoogleAccessToken(input: GoogleAccessTokenInput): Promise<string> {
-  const joined = refreshesInFlight.get(input.userId);
-  if (joined !== undefined) {
-    return await joined;
+  const token = await joinOrStartResolution(input);
+  if (input.rejectedAccessToken === undefined || token !== input.rejectedAccessToken) {
+    return token;
   }
 
-  // The entry has to be registered SYNCHRONOUSLY with starting the work:
-  // resolveAccessToken() runs up to its first await and returns a pending
-  // promise, and nothing else can interleave before the set() below, so a
-  // second caller in the same tick cannot miss it. Cleanup hangs off the
-  // promise rather than off this caller's finally, so the entry is removed
-  // exactly once no matter who awaits it or how it settles.
+  // A FORCED caller got its own dead token back, which means the resolution
+  // it joined was not a refresh at all: a plain caller was already in flight
+  // on a token that still looked fresh, so its resolution was a cache read,
+  // and it handed back the very value Gmail has just rejected. Joining was
+  // still right -- the alternative is racing it -- but it did not help, so
+  // this pass forces the exchange.
+  //
+  // Exactly one more pass, and it cannot loop: by now there is no entry left
+  // for the resolution just awaited (its cleanup runs before it settles), so
+  // this call starts its own, which carries `rejectedAccessToken` and must
+  // therefore exchange. In the only other case -- something else registered
+  // an entry in between -- that entry is newer than the 401 and is joined on
+  // its merits, and whatever it returns is returned.
+  return await joinOrStartResolution(input);
+}
+
+/**
+ * Awaits the refresh already running for this user, or starts one.
+ *
+ * NOT async, and that is the single-flight guard rather than an accident of
+ * style: the get() and the set() below have to happen in one synchronous
+ * run, because resolveAccessToken() returns a pending promise at its first
+ * await and nothing else can interleave before the set(), so a second caller
+ * in the same tick cannot miss the entry. An `await` anywhere between them
+ * would reopen exactly the window the map exists to close.
+ *
+ * Cleanup hangs off the promise rather than off any caller's finally, so the
+ * entry is removed exactly once no matter who awaits it or how it settles --
+ * and always before the promise the callers are awaiting settles, which is
+ * what lets getGoogleAccessToken's second pass start a fresh resolution
+ * instead of rejoining the one it has just seen through.
+ */
+function joinOrStartResolution(input: GoogleAccessTokenInput): Promise<string> {
+  const joined = refreshesInFlight.get(input.userId);
+  if (joined !== undefined) {
+    return joined;
+  }
+
   const pending = resolveAccessToken(input).finally(() => {
     refreshesInFlight.delete(input.userId);
   });
   refreshesInFlight.set(input.userId, pending);
-  return await pending;
+  return pending;
 }
 
 async function resolveAccessToken(input: GoogleAccessTokenInput): Promise<string> {
@@ -139,6 +221,24 @@ async function resolveAccessToken(input: GoogleAccessTokenInput): Promise<string
     );
   }
 
+  // THE 401 GUARD, and the reason a 401 storm cannot become a refresh storm
+  // (ticket 881ceef's second hard part).
+  //
+  // A rejected token suppresses the cache only while the row still holds
+  // that same token. If it holds a different one, a refresh has already
+  // happened SINCE the rejected token was issued -- by the scheduled path or
+  // by whichever 401 got here first -- and the correct answer is that newer
+  // token, with no second exchange. One revocation rejects every Gmail call
+  // in flight, so this branch is what the rest of that burst lands on.
+  //
+  // Stated as a comparison rather than a "refresh happened" flag because a
+  // flag cannot order the refresh against the token the caller actually
+  // used: a refresh that finished BEFORE this caller's token was issued must
+  // not satisfy it, and one that finished after must. The stored value
+  // answers both at once, needs no reset, and stays correct across restarts.
+  const storedTokenWasRejected =
+    input.rejectedAccessToken !== undefined && stored.accessToken === input.rejectedAccessToken;
+
   // A null expiry means Google never told us when the token dies (expires_in
   // is optional in RFC 6749 §5.1), so it is treated as already expired: a
   // wasted refresh is cheap, a 401 in the middle of a sync is not. In
@@ -146,12 +246,18 @@ async function resolveAccessToken(input: GoogleAccessTokenInput): Promise<string
   // real; if it ever started firing, the symptom would be one exchange per
   // call rather than a broken feature.
   if (
+    !storedTokenWasRejected &&
     stored.accessTokenExpiresAt !== null &&
     stored.accessTokenExpiresAt.getTime() - Date.now() > EXPIRY_SKEW_MS
   ) {
     return stored.accessToken;
   }
 
+  // Reached by a forced caller too, and deliberately: a grant with no
+  // refresh token can serve its cached token until it dies (see the test
+  // that insists on that), but once Google has rejected that token there is
+  // nothing left to renew it with, and re-consent is the only way out. The
+  // answer is the typed error, not the dead token.
   if (stored.refreshToken === null) {
     throw new GoogleReauthRequiredError(
       "no_refresh_token",
