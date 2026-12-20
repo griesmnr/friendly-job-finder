@@ -1,0 +1,688 @@
+import { randomBytes } from "node:crypto";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { SECRET_ENCRYPTION_KEY_ENV } from "../src/crypto/secrets.js";
+import { closePool, getPool } from "../src/db/client.js";
+import {
+  createUser,
+  deleteGoogleOAuthToken,
+  findGoogleConnection,
+  readGoogleTokens,
+  updateGoogleAccessToken,
+  upsertGoogleOAuthToken,
+} from "../src/db/queries.js";
+import { getGoogleAccessToken } from "../src/integrations/google/access-token.js";
+import { GOOGLE_TOKEN_ENDPOINT } from "../src/integrations/google/config.js";
+import { GoogleOAuthError, GoogleReauthRequiredError } from "../src/integrations/google/oauth.js";
+import { ALL_SCOPES_GRANTED, TEST_CLIENT_ID, TEST_CLIENT_SECRET } from "./helpers/google.js";
+import { truncateTestTables } from "./helpers/test-db-guard.js";
+
+// --------------------------------------------------------------------------
+// Ticket fe288d1: the CACHING, PERSISTENCE and CONCURRENCY half of Google
+// access-token refresh. The protocol half (what gets POSTed, and which
+// failures mean what) is in test/google-oauth.test.ts and needs no database.
+//
+// Against a REAL Postgres, like test/db.test.ts and test/auth.test.ts (see
+// db.test.ts's header for the setup this needs), because the things worth
+// proving here are all about the stored row: that an unexpired token is
+// reused without a write, that a refreshed one is persisted with its new
+// expiry, that two concurrent callers do not both write, and that a failed
+// refresh leaves the stored grant exactly as it found it. A fake repository
+// would prove none of that, including that the encrypted round trip works.
+//
+// NO NETWORK: global fetch is stubbed in every test here. An unexpected
+// outbound URL is recorded and answered 500 so it fails visibly.
+// --------------------------------------------------------------------------
+
+const pool = getPool();
+
+const CONFIG = {
+  clientId: TEST_CLIENT_ID,
+  clientSecret: TEST_CLIENT_SECRET,
+  redirectUri: "http://localhost:5173/api/auth/google/callback",
+};
+
+/** Distinctive and >= 12 chars, so any leak into a message is unmistakable. */
+const SEEDED_ACCESS_TOKEN = "ya29.SEEDED-ACCESS-TOKEN-VALUE";
+const SEEDED_REFRESH_TOKEN = "1//SEEDED-REFRESH-TOKEN-VALUE";
+
+const TEST_ENCRYPTION_KEY = randomBytes(32).toString("base64");
+let savedEncryptionKey: string | undefined;
+
+/** An hour, which is what Google actually issues. */
+const TOKEN_LIFETIME_SECONDS = 3599;
+
+/** A fixed, arbitrary "now" for the fake clock. */
+const T0 = new Date("2026-12-20T12:00:00.000Z");
+
+interface SeedOptions {
+  /** Where the seeded access token's expiry sits relative to the fake clock. */
+  expiresAt?: Date | null;
+  refreshToken?: string | null;
+  accessToken?: string;
+}
+
+let seedCounter = 0;
+
+/** Creates a user with a Google grant and returns the user id. */
+async function seedGrant(options: SeedOptions = {}): Promise<string> {
+  seedCounter += 1;
+  const user = await createUser(`refresh-${seedCounter}@example.com`);
+  await upsertGoogleOAuthToken({
+    userId: user.id,
+    googleSubject: `1000000000000000000${seedCounter}`,
+    accessToken: options.accessToken ?? SEEDED_ACCESS_TOKEN,
+    refreshToken: options.refreshToken === undefined ? SEEDED_REFRESH_TOKEN : options.refreshToken,
+    accessTokenExpiresAt:
+      options.expiresAt === undefined
+        ? new Date(T0.getTime() + TOKEN_LIFETIME_SECONDS * 1000)
+        : options.expiresAt,
+    scope: ALL_SCOPES_GRANTED,
+  });
+  return user.id;
+}
+
+interface TokenEndpointStub {
+  /** One entry per POST to Google's token endpoint. */
+  calls: URLSearchParams[];
+  /** Any other URL the code tried to reach. Must stay empty. */
+  otherCalls: string[];
+}
+
+/**
+ * Stubs the token endpoint with a handler that may be async -- which the
+ * shared helper's `() => Response` cannot be, and which the
+ * "disconnected mid-refresh" test needs in order to run a DELETE while the
+ * exchange is in flight.
+ */
+function stubTokenEndpoint(
+  handler: (form: URLSearchParams, callIndex: number) => Promise<Response> | Response,
+): TokenEndpointStub {
+  const stub: TokenEndpointStub = { calls: [], otherCalls: [] };
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit): Promise<Response> => {
+    if (url !== GOOGLE_TOKEN_ENDPOINT) {
+      stub.otherCalls.push(url);
+      return new Response("unexpected outbound request in a test", { status: 500 });
+    }
+    const form = new URLSearchParams(String(init?.body ?? ""));
+    stub.calls.push(form);
+    return await handler(form, stub.calls.length - 1);
+  });
+  return stub;
+}
+
+/** A 200 refresh response (RFC 6749 §6 -- no id_token). */
+function refreshResponse(accessToken: string, overrides: Record<string, unknown> = {}): Response {
+  return new Response(
+    JSON.stringify({
+      access_token: accessToken,
+      expires_in: TOKEN_LIFETIME_SECONDS,
+      scope: ALL_SCOPES_GRANTED,
+      token_type: "Bearer",
+      ...overrides,
+    }),
+    { status: 200, headers: { "content-type": "application/json" } },
+  );
+}
+
+/** Google's documented revoked/expired-refresh-token answer. */
+function invalidGrantResponse(): Response {
+  return new Response(
+    JSON.stringify({
+      error: "invalid_grant",
+      error_description: "Token has been expired or revoked.",
+    }),
+    { status: 400, headers: { "content-type": "application/json" } },
+  );
+}
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+/**
+ * Parks the token endpoint so a refresh can be held mid-flight.
+ *
+ * THIS IS WHY THE CONCURRENCY TESTS BELOW ARE TRUSTWORTHY, and it was not
+ * optional: the obvious version of those tests -- fire two calls with
+ * Promise.all and count the exchanges -- PASSES WITH THE GUARD REMOVED,
+ * because the second caller's database read often needs a new pool
+ * connection and the handshake takes longer than the first caller's whole
+ * read-exchange-write cycle on an already-warm one. It then reads the
+ * already-refreshed row and never exchanges. A race test that depends on
+ * connection warm-up to fail is a race test that proves nothing, and this
+ * one was measured doing exactly that (one exchange, test green, guard
+ * gone).
+ *
+ * Holding the first exchange at the network step removes the timing
+ * entirely: the stored row is still stale, by construction, at the moment
+ * every later caller reads it. With the guard they join the in-flight
+ * refresh and exactly one exchange happens; without it they each start their
+ * own, which the count catches every time.
+ */
+function parkedTokenEndpoint(response: (callIndex: number) => Response): {
+  stub: TokenEndpointStub;
+  /** Resolves once the first exchange has reached Google. */
+  firstCallArrived: Promise<void>;
+  /** Lets every parked exchange return. */
+  release: () => void;
+} {
+  const arrived = deferred<void>();
+  const gate = deferred<void>();
+  const stub = stubTokenEndpoint(async (_form, index) => {
+    if (index === 0) arrived.resolve();
+    await gate.promise;
+    return response(index);
+  });
+  return {
+    stub,
+    firstCallArrived: arrived.promise,
+    release: () => {
+      gate.resolve();
+    },
+  };
+}
+
+beforeAll(async () => {
+  try {
+    await pool.query("SELECT 1 FROM google_oauth_tokens LIMIT 0");
+  } catch (err) {
+    const host = process.env.POSTGRES_HOST ?? "localhost";
+    const port = process.env.POSTGRES_PORT ?? "5432";
+    const db = process.env.POSTGRES_DB ?? "(POSTGRES_DB unset)";
+    throw new Error(
+      `google-token-refresh.test.ts needs a real, migrated Postgres (users and google_oauth_tokens). Checked ${host}:${port}/${db} and got: ${(err as Error).message}. Fix: run "pnpm --filter @friendly-job-finder/api migrate:up" against it -- see test/db.test.ts's header.`,
+    );
+  }
+});
+
+beforeEach(async () => {
+  savedEncryptionKey = process.env[SECRET_ENCRYPTION_KEY_ENV];
+  process.env[SECRET_ENCRYPTION_KEY_ENV] = TEST_ENCRYPTION_KEY;
+  await truncateTestTables(pool, ["users", "google_oauth_tokens"]);
+
+  // ONLY Date is faked, deliberately. Every expiry assertion here is about
+  // what time it is, never about a pending timer, and these tests talk to a
+  // real Postgres over a real socket -- faking setTimeout/setImmediate as
+  // well would mean pg's own connection timers never fire and vitest's test
+  // timeout stops being a safety net, for no benefit. "Fake timers, not
+  // waiting" is the point (ticket fe288d1): no test here sleeps.
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(T0);
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  if (savedEncryptionKey === undefined) {
+    delete process.env[SECRET_ENCRYPTION_KEY_ENV];
+  } else {
+    process.env[SECRET_ENCRYPTION_KEY_ENV] = savedEncryptionKey;
+  }
+});
+
+afterAll(async () => {
+  await closePool();
+});
+
+describe("getGoogleAccessToken: the cache and the skew window", () => {
+  it("reuses a stored token that is not near expiry, with no network call and no write", async () => {
+    const userId = await seedGrant();
+    const before = await findGoogleConnection(userId);
+    const stub = stubTokenEndpoint(() => refreshResponse("ya29.SHOULD-NOT-BE-REACHED"));
+
+    await expect(getGoogleAccessToken({ userId, config: CONFIG })).resolves.toBe(
+      SEEDED_ACCESS_TOKEN,
+    );
+
+    expect(stub.calls).toEqual([]);
+    expect(stub.otherCalls).toEqual([]);
+    // Not merely "the same token came back": nothing was written either. A
+    // refresh that happened and stored an identical value would pass the
+    // assertion above and fail this one.
+    const after = await findGoogleConnection(userId);
+    expect(after?.updatedAt).toEqual(before?.updatedAt);
+  });
+
+  it("reuses, then refreshes, the SAME row as the clock crosses into the skew window", async () => {
+    // One seeded token, one moving clock: this is the whole caching contract
+    // in a single test, and neither branch can pass by accident because both
+    // run against identical stored state.
+    const userId = await seedGrant();
+    const stub = stubTokenEndpoint(() => refreshResponse("ya29.REFRESHED-ACCESS-TOKEN"));
+
+    // Expiry is T0 + 3599s. 61s before that, there is still (just) more than
+    // the 60s skew left, so the stored token stands.
+    vi.setSystemTime(new Date(T0.getTime() + (TOKEN_LIFETIME_SECONDS - 61) * 1000));
+    await expect(getGoogleAccessToken({ userId, config: CONFIG })).resolves.toBe(
+      SEEDED_ACCESS_TOKEN,
+    );
+    expect(stub.calls).toHaveLength(0);
+
+    // Two seconds later it is inside the window: still valid by Google's
+    // clock, but not for long enough to hand to a caller.
+    vi.setSystemTime(new Date(T0.getTime() + (TOKEN_LIFETIME_SECONDS - 59) * 1000));
+    await expect(getGoogleAccessToken({ userId, config: CONFIG })).resolves.toBe(
+      "ya29.REFRESHED-ACCESS-TOKEN",
+    );
+    expect(stub.calls).toHaveLength(1);
+  });
+
+  it("refreshes a token that has already expired", async () => {
+    const userId = await seedGrant({ expiresAt: new Date(T0.getTime() - 60_000) });
+    const stub = stubTokenEndpoint(() => refreshResponse("ya29.REFRESHED-ACCESS-TOKEN"));
+
+    await expect(getGoogleAccessToken({ userId, config: CONFIG })).resolves.toBe(
+      "ya29.REFRESHED-ACCESS-TOKEN",
+    );
+    expect(stub.calls).toHaveLength(1);
+    expect(stub.calls[0].get("grant_type")).toBe("refresh_token");
+    expect(stub.calls[0].get("refresh_token")).toBe(SEEDED_REFRESH_TOKEN);
+  });
+
+  it("treats a null expiry as 'may already be dead' and refreshes", async () => {
+    const userId = await seedGrant({ expiresAt: null });
+    const stub = stubTokenEndpoint(() => refreshResponse("ya29.REFRESHED-ACCESS-TOKEN"));
+
+    await expect(getGoogleAccessToken({ userId, config: CONFIG })).resolves.toBe(
+      "ya29.REFRESHED-ACCESS-TOKEN",
+    );
+    expect(stub.calls).toHaveLength(1);
+  });
+
+  it("persists the refreshed token and its expiry, computed from now", async () => {
+    const userId = await seedGrant({ expiresAt: new Date(T0.getTime() - 1) });
+    stubTokenEndpoint(() => refreshResponse("ya29.REFRESHED-ACCESS-TOKEN"));
+
+    await getGoogleAccessToken({ userId, config: CONFIG });
+
+    const stored = await readGoogleTokens(userId);
+    expect(stored?.accessToken).toBe("ya29.REFRESHED-ACCESS-TOKEN");
+    expect(stored?.accessTokenExpiresAt).toEqual(
+      new Date(T0.getTime() + TOKEN_LIFETIME_SECONDS * 1000),
+    );
+    // The grant itself is untouched: a refresh is not a new grant.
+    const connection = await findGoogleConnection(userId);
+    expect(connection?.scope).toBe(ALL_SCOPES_GRANTED);
+    expect(connection?.hasRefreshToken).toBe(true);
+    // And the stored token survives a round trip through the cache: the next
+    // call reuses it without going near Google.
+    const stub2 = stubTokenEndpoint(() => refreshResponse("ya29.SHOULD-NOT-BE-REACHED"));
+    await expect(getGoogleAccessToken({ userId, config: CONFIG })).resolves.toBe(
+      "ya29.REFRESHED-ACCESS-TOKEN",
+    );
+    expect(stub2.calls).toEqual([]);
+  });
+
+  it("stores a rotated refresh token, and keeps the old one when Google sends none", async () => {
+    const userId = await seedGrant({ expiresAt: null });
+
+    stubTokenEndpoint(() => refreshResponse("ya29.FIRST", { refresh_token: "1//ROTATED-REFRESH" }));
+    await getGoogleAccessToken({ userId, config: CONFIG });
+    expect((await readGoogleTokens(userId))?.refreshToken).toBe("1//ROTATED-REFRESH");
+
+    // No refresh_token in the response must NOT clear the stored one -- that
+    // would destroy the grant, visibly only an hour later.
+    vi.setSystemTime(new Date(T0.getTime() + TOKEN_LIFETIME_SECONDS * 1000));
+    stubTokenEndpoint(() => refreshResponse("ya29.SECOND"));
+    await getGoogleAccessToken({ userId, config: CONFIG });
+    const stored = await readGoogleTokens(userId);
+    expect(stored?.accessToken).toBe("ya29.SECOND");
+    expect(stored?.refreshToken).toBe("1//ROTATED-REFRESH");
+  });
+
+  it("stores a null expiry when Google omits expires_in", async () => {
+    const userId = await seedGrant({ expiresAt: null });
+    stubTokenEndpoint(() => refreshResponse("ya29.NO-EXPIRY", { expires_in: undefined }));
+
+    await getGoogleAccessToken({ userId, config: CONFIG });
+
+    expect((await readGoogleTokens(userId))?.accessTokenExpiresAt).toBeNull();
+  });
+});
+
+describe("getGoogleAccessToken: concurrency", () => {
+  it("fires exactly ONE exchange for a second caller arriving mid-refresh, and gives both the same token", async () => {
+    const userId = await seedGrant({ expiresAt: null });
+    // A different token per exchange, so a second one cannot hide behind an
+    // identical value: if two happened, the two callers disagree AND the
+    // stored row holds whichever lost the race.
+    const parked = parkedTokenEndpoint((index) => refreshResponse(`ya29.EXCHANGE-${index}`));
+
+    const first = getGoogleAccessToken({ userId, config: CONFIG });
+    await parked.firstCallArrived;
+    // The stored row is now provably still stale: the refresh that will
+    // replace it is parked at Google.
+    const second = getGoogleAccessToken({ userId, config: CONFIG });
+    parked.release();
+
+    expect(await first).toBe("ya29.EXCHANGE-0");
+    expect(await second).toBe("ya29.EXCHANGE-0");
+    expect(parked.stub.calls).toHaveLength(1);
+    expect((await readGoogleTokens(userId))?.accessToken).toBe("ya29.EXCHANGE-0");
+  });
+
+  it("collapses a burst of callers arriving mid-refresh into that one exchange", async () => {
+    const userId = await seedGrant({ expiresAt: null });
+    const parked = parkedTokenEndpoint((index) => refreshResponse(`ya29.EXCHANGE-${index}`));
+
+    const first = getGoogleAccessToken({ userId, config: CONFIG });
+    await parked.firstCallArrived;
+    const rest = Array.from({ length: 7 }, () => getGoogleAccessToken({ userId, config: CONFIG }));
+    parked.release();
+
+    const tokens = await Promise.all([first, ...rest]);
+
+    expect(parked.stub.calls).toHaveLength(1);
+    expect(new Set(tokens)).toEqual(new Set(["ya29.EXCHANGE-0"]));
+  });
+
+  it("also collapses callers that all arrive in the same tick", async () => {
+    // The unparked version of the test above. On its own this one is NOT a
+    // reliable guard detector (see parkedTokenEndpoint), but it is the shape
+    // real callers actually have, and it costs nothing to keep.
+    const userId = await seedGrant({ expiresAt: null });
+    const stub = stubTokenEndpoint((_form, index) => refreshResponse(`ya29.EXCHANGE-${index}`));
+
+    const tokens = await Promise.all(
+      Array.from({ length: 8 }, () => getGoogleAccessToken({ userId, config: CONFIG })),
+    );
+
+    expect(stub.calls).toHaveLength(1);
+    expect(new Set(tokens)).toEqual(new Set(["ya29.EXCHANGE-0"]));
+  });
+
+  it("does not make one user's refresh wait behind another's", async () => {
+    // The guard is per user, not global: this is a multi-user app, and a
+    // single shared lock would serialise everyone behind one slow refresh.
+    const userA = await seedGrant({ expiresAt: null, refreshToken: "1//USER-A-REFRESH-TOKEN" });
+    const userB = await seedGrant({ expiresAt: null, refreshToken: "1//USER-B-REFRESH-TOKEN" });
+    const stub = stubTokenEndpoint((form) =>
+      refreshResponse(`ya29.FOR-${form.get("refresh_token")}`),
+    );
+
+    const [a, b] = await Promise.all([
+      getGoogleAccessToken({ userId: userA, config: CONFIG }),
+      getGoogleAccessToken({ userId: userB, config: CONFIG }),
+    ]);
+
+    expect(stub.calls).toHaveLength(2);
+    expect(a).toBe("ya29.FOR-1//USER-A-REFRESH-TOKEN");
+    expect(b).toBe("ya29.FOR-1//USER-B-REFRESH-TOKEN");
+    expect((await readGoogleTokens(userA))?.accessToken).toBe(a);
+    expect((await readGoogleTokens(userB))?.accessToken).toBe(b);
+  });
+
+  it("releases the in-flight slot once a refresh settles, so a later one still happens", async () => {
+    const userId = await seedGrant({ expiresAt: null });
+    const stub = stubTokenEndpoint((_form, index) => refreshResponse(`ya29.EXCHANGE-${index}`));
+
+    await getGoogleAccessToken({ userId, config: CONFIG });
+    // Past the new token's expiry, so this genuinely needs a second exchange.
+    vi.setSystemTime(new Date(T0.getTime() + (TOKEN_LIFETIME_SECONDS + 1) * 1000));
+    await expect(getGoogleAccessToken({ userId, config: CONFIG })).resolves.toBe("ya29.EXCHANGE-1");
+
+    expect(stub.calls).toHaveLength(2);
+  });
+
+  it("releases the slot after a FAILED refresh, rather than caching the rejection forever", async () => {
+    const userId = await seedGrant({ expiresAt: null });
+    const stub = stubTokenEndpoint((_form, index) =>
+      index === 0 ? new Response("{}", { status: 503 }) : refreshResponse("ya29.SECOND-TRY"),
+    );
+
+    await expect(getGoogleAccessToken({ userId, config: CONFIG })).rejects.toThrow(
+      GoogleOAuthError,
+    );
+    // Same instant on the fake clock: if the rejected promise were still in
+    // the map, this would return the same failure instead of retrying.
+    await expect(getGoogleAccessToken({ userId, config: CONFIG })).resolves.toBe("ya29.SECOND-TRY");
+    expect(stub.calls).toHaveLength(2);
+  });
+
+  it("gives every concurrent caller the same failure, from one exchange", async () => {
+    const userId = await seedGrant({ expiresAt: null });
+    const parked = parkedTokenEndpoint(() => invalidGrantResponse());
+
+    // .catch collects the error AND keeps the rejection handled while the
+    // test waits for the exchange to arrive at Google.
+    const first = getGoogleAccessToken({ userId, config: CONFIG }).catch((err: unknown) => err);
+    await parked.firstCallArrived;
+    const joiners = Array.from({ length: 2 }, () =>
+      getGoogleAccessToken({ userId, config: CONFIG }).catch((err: unknown) => err),
+    );
+    parked.release();
+
+    const reasons = await Promise.all([first, ...joiners]);
+
+    // A failed refresh writes nothing, so without the guard the joiners would
+    // each find the same stale row and start their own doomed exchange.
+    expect(parked.stub.calls).toHaveLength(1);
+    for (const reason of reasons) {
+      expect(reason).toBeInstanceOf(GoogleReauthRequiredError);
+    }
+  });
+});
+
+describe("getGoogleAccessToken: what the caller must be able to tell apart", () => {
+  it("reports a revoked grant as re-consent-required and leaves the stored row alone", async () => {
+    const userId = await seedGrant({ expiresAt: null });
+    stubTokenEndpoint(() => invalidGrantResponse());
+
+    const thrown = await getGoogleAccessToken({ userId, config: CONFIG }).catch(
+      (err: unknown) => err,
+    );
+
+    expect(thrown).toBeInstanceOf(GoogleReauthRequiredError);
+    expect((thrown as GoogleReauthRequiredError).reason).toBe("invalid_grant");
+    expect((thrown as GoogleReauthRequiredError).requiresReauth).toBe(true);
+
+    // Nothing was written: not the tokens, and not a deletion either. Clearing
+    // the grant here would be this function quietly deciding to disconnect
+    // someone's account, which belongs to the (future) re-consent flow, not to
+    // a token refresh.
+    const stored = await readGoogleTokens(userId);
+    expect(stored?.accessToken).toBe(SEEDED_ACCESS_TOKEN);
+    expect(stored?.refreshToken).toBe(SEEDED_REFRESH_TOKEN);
+  });
+
+  it("reports a Google outage as retryable, NOT as re-consent-required", async () => {
+    const userId = await seedGrant({ expiresAt: null });
+    stubTokenEndpoint(() => new Response("{}", { status: 500 }));
+
+    const thrown = await getGoogleAccessToken({ userId, config: CONFIG }).catch(
+      (err: unknown) => err,
+    );
+
+    expect(thrown).toBeInstanceOf(GoogleOAuthError);
+    expect(thrown).not.toBeInstanceOf(GoogleReauthRequiredError);
+    expect((thrown as GoogleOAuthError).requiresReauth).toBe(false);
+  });
+
+  it("reports an unreachable Google as retryable, NOT as re-consent-required", async () => {
+    const userId = await seedGrant({ expiresAt: null });
+    vi.stubGlobal("fetch", async () => {
+      throw new Error("getaddrinfo ENOTFOUND oauth2.googleapis.com");
+    });
+
+    const thrown = await getGoogleAccessToken({ userId, config: CONFIG }).catch(
+      (err: unknown) => err,
+    );
+
+    expect(thrown).toBeInstanceOf(GoogleOAuthError);
+    expect(thrown).not.toBeInstanceOf(GoogleReauthRequiredError);
+    expect((thrown as GoogleOAuthError).requiresReauth).toBe(false);
+  });
+
+  it("reports a user with no Google grant at all", async () => {
+    const user = await createUser("no-grant@example.com");
+    const stub = stubTokenEndpoint(() => refreshResponse("ya29.SHOULD-NOT-BE-REACHED"));
+
+    const thrown = await getGoogleAccessToken({ userId: user.id, config: CONFIG }).catch(
+      (err: unknown) => err,
+    );
+
+    expect(thrown).toBeInstanceOf(GoogleReauthRequiredError);
+    expect((thrown as GoogleReauthRequiredError).reason).toBe("no_grant");
+    expect(stub.calls).toEqual([]);
+  });
+
+  it("reports a grant with no refresh token, without calling Google", async () => {
+    const userId = await seedGrant({ refreshToken: null, expiresAt: null });
+    const stub = stubTokenEndpoint(() => refreshResponse("ya29.SHOULD-NOT-BE-REACHED"));
+
+    const thrown = await getGoogleAccessToken({ userId, config: CONFIG }).catch(
+      (err: unknown) => err,
+    );
+
+    expect(thrown).toBeInstanceOf(GoogleReauthRequiredError);
+    expect((thrown as GoogleReauthRequiredError).reason).toBe("no_refresh_token");
+    expect(stub.calls).toEqual([]);
+  });
+
+  it("still serves a cached token for a grant that has no refresh token", async () => {
+    // Usable now, unusable in an hour -- a real state (see the migration's
+    // comment). It must not be turned into an error while the token works.
+    const userId = await seedGrant({ refreshToken: null });
+    const stub = stubTokenEndpoint(() => refreshResponse("ya29.SHOULD-NOT-BE-REACHED"));
+
+    await expect(getGoogleAccessToken({ userId, config: CONFIG })).resolves.toBe(
+      SEEDED_ACCESS_TOKEN,
+    );
+    expect(stub.calls).toEqual([]);
+  });
+
+  it("discards a token refreshed for a grant the user disconnected mid-flight", async () => {
+    const userId = await seedGrant({ expiresAt: null });
+    // The DELETE lands while the exchange is in flight -- the user clicked
+    // "disconnect Gmail" between the read and the write.
+    const stub = stubTokenEndpoint(async () => {
+      await deleteGoogleOAuthToken(userId);
+      return refreshResponse("ya29.TOO-LATE");
+    });
+
+    const thrown = await getGoogleAccessToken({ userId, config: CONFIG }).catch(
+      (err: unknown) => err,
+    );
+
+    expect(stub.calls).toHaveLength(1);
+    expect(thrown).toBeInstanceOf(GoogleReauthRequiredError);
+    expect((thrown as GoogleReauthRequiredError).reason).toBe("no_grant");
+    // Critically, the row is NOT resurrected: a refresh must not undo a
+    // disconnect.
+    expect(await findGoogleConnection(userId)).toBeNull();
+  });
+});
+
+describe("getGoogleAccessToken: no token ever reaches a log or an error", () => {
+  /** Captures anything the code under test prints. */
+  function captureConsole(): unknown[][] {
+    const logged: unknown[][] = [];
+    for (const method of ["log", "info", "warn", "error", "debug"] as const) {
+      vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
+        logged.push(args);
+      });
+    }
+    return logged;
+  }
+
+  const secrets = [SEEDED_ACCESS_TOKEN, SEEDED_REFRESH_TOKEN, TEST_CLIENT_SECRET];
+
+  it("keeps both token values out of every failure path, and prints nothing at all", async () => {
+    const failures: [string, () => void][] = [
+      [
+        "invalid_grant whose description echoes our own tokens back",
+        () =>
+          stubTokenEndpoint(
+            () =>
+              new Response(
+                JSON.stringify({
+                  error: "invalid_grant",
+                  error_description: `refresh_token ${SEEDED_REFRESH_TOKEN} with client_secret ${TEST_CLIENT_SECRET} is revoked`,
+                }),
+                { status: 400 },
+              ),
+          ),
+      ],
+      [
+        "a 500 that echoes the whole request back",
+        () =>
+          stubTokenEndpoint(
+            (form) => new Response(`upstream rejected: ${form.toString()}`, { status: 500 }),
+          ),
+      ],
+      [
+        "a 200 that is not a token response at all",
+        () =>
+          stubTokenEndpoint(
+            (form) => new Response(JSON.stringify({ echo: form.toString() }), { status: 200 }),
+          ),
+      ],
+      [
+        "an unreachable Google",
+        () =>
+          vi.stubGlobal("fetch", async () => {
+            throw new Error("socket hang up");
+          }),
+      ],
+    ];
+
+    for (const [name, stub] of failures) {
+      const userId = await seedGrant({ expiresAt: null });
+      const logged = captureConsole();
+      stub();
+
+      const thrown = (await getGoogleAccessToken({ userId, config: CONFIG }).catch(
+        (err: unknown) => err,
+      )) as Error;
+
+      expect(thrown, name).toBeInstanceOf(Error);
+      for (const secret of secrets) {
+        expect(thrown.message, `${name}: message`).not.toContain(secret);
+        expect(thrown.stack ?? "", `${name}: stack`).not.toContain(secret);
+        expect(String(thrown), `${name}: toString`).not.toContain(secret);
+        expect(JSON.stringify(logged), `${name}: logs`).not.toContain(secret);
+      }
+      expect(logged, `${name}: printed something`).toEqual([]);
+
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("prints nothing on the happy path either", async () => {
+    const userId = await seedGrant({ expiresAt: null });
+    stubTokenEndpoint(() => refreshResponse("ya29.REFRESHED-ACCESS-TOKEN"));
+    const logged = captureConsole();
+
+    await getGoogleAccessToken({ userId, config: CONFIG });
+
+    expect(logged).toEqual([]);
+  });
+});
+
+describe("updateGoogleAccessToken", () => {
+  it("returns null, and creates nothing, when there is no grant to update", async () => {
+    const user = await createUser("vanished@example.com");
+
+    await expect(
+      updateGoogleAccessToken({
+        userId: user.id,
+        accessToken: "ya29.NEW",
+        accessTokenExpiresAt: new Date(T0.getTime() + 3_600_000),
+        refreshToken: null,
+      }),
+    ).resolves.toBeNull();
+
+    expect(await findGoogleConnection(user.id)).toBeNull();
+  });
+});

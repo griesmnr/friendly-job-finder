@@ -123,14 +123,29 @@ export interface GoogleConnection {
 /**
  * The decrypted tokens for one user's Google grant.
  *
- * Returned only by readGoogleTokens(), which exists for the one operation
+ * Returned only by readGoogleTokens(), which exists for the two operations
  * that cannot be done without the real credential: telling Google to revoke
- * the grant. Nothing may log, serialise into a response, or persist a value
- * of this type.
+ * the grant, and exchanging the refresh token for a fresh access token
+ * (src/integrations/google/access-token.ts). Nothing may log, serialise into
+ * a response, or persist a value of this type.
  */
 export interface GoogleTokens {
   accessToken: string;
   refreshToken: string | null;
+  /**
+   * When the access token above stops working, or null when Google never
+   * said.
+   *
+   * Carried alongside the tokens -- rather than making the refresher do a
+   * second read through findGoogleConnection -- because "is the cached token
+   * still usable" has to be decided from the SAME row the token came from.
+   * Two reads could straddle a concurrent refresh and pair a fresh expiry
+   * with a stale token, which is the one mistake here that produces a 401 at
+   * a moment the code has just decided everything is fine.
+   *
+   * A null means "assume it may already be dead": refresh before use.
+   */
+  accessTokenExpiresAt: Date | null;
 }
 
 /** A server-side session, keyed in the DB by the hash of the cookie's token. */

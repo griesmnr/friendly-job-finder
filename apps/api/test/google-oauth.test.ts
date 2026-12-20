@@ -15,10 +15,12 @@ import {
   type GoogleIdentity,
   GoogleIdentityError,
   GoogleOAuthError,
+  GoogleReauthRequiredError,
   GoogleTokenResponse,
   buildAuthorizationUrl,
   createPkcePair,
   createStateValue,
+  exchangeRefreshToken,
   grantedScopes,
   revokeGoogleToken,
 } from "../src/integrations/google/oauth.js";
@@ -44,6 +46,10 @@ const CONFIG = {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  // The no-leak test below spies on console. Restoring centrally means a
+  // failed assertion in it cannot leave console mocked for every later test
+  // in the file.
+  vi.restoreAllMocks();
 });
 
 describe("readGoogleOAuthConfig", () => {
@@ -554,6 +560,231 @@ describe("GoogleTokenResponse provenance", () => {
       }
       expect(() => new Forged()).toThrow(NOT_DIRECT);
     });
+  });
+});
+
+// --------------------------------------------------------------------------
+// exchangeRefreshToken (ticket fe288d1). The protocol half of the
+// access-token refresh: one POST, no database, no caching. The caching,
+// persistence and single-flight half is tested against a real Postgres in
+// test/google-token-refresh.test.ts.
+// --------------------------------------------------------------------------
+
+/** Distinctive, >=12 characters, so a leak is unmistakable in an assertion. */
+const STORED_REFRESH_TOKEN = "1//SECRET-STORED-REFRESH-TOKEN";
+const FRESH_ACCESS_TOKEN = "ya29.SECRET-FRESH-ACCESS-TOKEN";
+
+/** A refresh response (RFC 6749 §6 -- no id_token, usually no refresh_token). */
+function refreshResponseBody(overrides: Record<string, unknown> = {}): string {
+  const body: Record<string, unknown> = {
+    access_token: FRESH_ACCESS_TOKEN,
+    expires_in: 3599,
+    scope: ALL_SCOPES_GRANTED,
+    token_type: "Bearer",
+    ...overrides,
+  };
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) delete body[key];
+  }
+  return JSON.stringify(body);
+}
+
+describe("exchangeRefreshToken", () => {
+  it("posts a refresh_token grant and returns the new access token", async () => {
+    const stub = stubGoogle({ token: () => new Response(refreshResponseBody(), { status: 200 }) });
+
+    const refreshed = await exchangeRefreshToken({
+      config: CONFIG,
+      refreshToken: STORED_REFRESH_TOKEN,
+    });
+
+    expect(refreshed).toEqual({
+      accessToken: FRESH_ACCESS_TOKEN,
+      expiresInSeconds: 3599,
+      // Google normally does not rotate the refresh token.
+      refreshToken: null,
+      scope: ALL_SCOPES_GRANTED,
+    });
+
+    expect(stub.tokenCalls).toHaveLength(1);
+    const form = stub.tokenCalls[0];
+    expect(form.get("grant_type")).toBe("refresh_token");
+    expect(form.get("refresh_token")).toBe(STORED_REFRESH_TOKEN);
+    expect(form.get("client_id")).toBe(TEST_CLIENT_ID);
+    expect(form.get("client_secret")).toBe(TEST_CLIENT_SECRET);
+    // §6 takes neither of these. `scope` in particular must stay absent:
+    // naming one would narrow the token to it.
+    expect(form.get("redirect_uri")).toBeNull();
+    expect(form.get("scope")).toBeNull();
+    expect(form.get("code")).toBeNull();
+    expect(stub.otherCalls).toEqual([]);
+  });
+
+  it("surfaces a rotated refresh token when Google sends one", async () => {
+    stubGoogle({
+      token: () =>
+        new Response(refreshResponseBody({ refresh_token: "1//ROTATED-REFRESH-TOKEN" }), {
+          status: 200,
+        }),
+    });
+
+    const refreshed = await exchangeRefreshToken({
+      config: CONFIG,
+      refreshToken: STORED_REFRESH_TOKEN,
+    });
+
+    expect(refreshed.refreshToken).toBe("1//ROTATED-REFRESH-TOKEN");
+  });
+
+  it("reports a missing expires_in as null rather than inventing a lifetime", async () => {
+    stubGoogle({
+      token: () => new Response(refreshResponseBody({ expires_in: undefined }), { status: 200 }),
+    });
+
+    await expect(
+      exchangeRefreshToken({ config: CONFIG, refreshToken: STORED_REFRESH_TOKEN }),
+    ).resolves.toMatchObject({ expiresInSeconds: null });
+  });
+
+  it("turns invalid_grant into a typed re-consent error, not a transient one", async () => {
+    stubGoogle({
+      token: oauthErrorResponse(400, "invalid_grant", "Token has been expired or revoked."),
+    });
+
+    try {
+      await exchangeRefreshToken({ config: CONFIG, refreshToken: STORED_REFRESH_TOKEN });
+      expect.unreachable("should have thrown");
+    } catch (err) {
+      expect(err).toBeInstanceOf(GoogleReauthRequiredError);
+      expect((err as GoogleReauthRequiredError).reason).toBe("invalid_grant");
+      expect((err as GoogleReauthRequiredError).requiresReauth).toBe(true);
+      // Still a GoogleOAuthError, so existing catch sites keep working.
+      expect(err).toBeInstanceOf(GoogleOAuthError);
+      expect((err as Error).message).toContain("grant access again");
+    }
+  });
+
+  describe("does NOT ask for re-consent", () => {
+    /**
+     * The whole point of the typed error: a caller may retry these and must
+     * not send the user to a consent screen over any of them. Each case
+     * asserts the NEGATIVE instanceof, because "it threw a GoogleOAuthError"
+     * is true of the re-consent error too -- GoogleReauthRequiredError
+     * extends it -- so only the negative pins the distinction.
+     */
+    const transient: [string, () => void][] = [
+      ["a 500 from Google", () => stubGoogle({ token: oauthErrorResponse(500, "backend_error") })],
+      [
+        "a 503 whose body happens to say invalid_grant",
+        () =>
+          stubGoogle({
+            token: () => new Response(JSON.stringify({ error: "invalid_grant" }), { status: 503 }),
+          }),
+      ],
+      [
+        "a 429 rate limit",
+        () => stubGoogle({ token: oauthErrorResponse(429, "rateLimitExceeded") }),
+      ],
+      [
+        "a 400 for a DIFFERENT reason (an operator's misconfiguration, not the user's grant)",
+        () => stubGoogle({ token: oauthErrorResponse(400, "invalid_client", "Unauthorized") }),
+      ],
+      [
+        "a 400 that only MENTIONS invalid_grant in its description",
+        () =>
+          stubGoogle({
+            token: oauthErrorResponse(400, "invalid_request", "this is not an invalid_grant"),
+          }),
+      ],
+      [
+        "a network failure",
+        () =>
+          vi.stubGlobal("fetch", async () => {
+            throw new Error("getaddrinfo ENOTFOUND oauth2.googleapis.com");
+          }),
+      ],
+      [
+        "a non-JSON error page from something in between",
+        () =>
+          stubGoogle({
+            token: () => new Response("<html>502 Bad Gateway</html>", { status: 502 }),
+          }),
+      ],
+    ];
+
+    for (const [name, stub] of transient) {
+      it(name, async () => {
+        stub();
+        try {
+          await exchangeRefreshToken({ config: CONFIG, refreshToken: STORED_REFRESH_TOKEN });
+          expect.unreachable("should have thrown");
+        } catch (err) {
+          expect(err).toBeInstanceOf(GoogleOAuthError);
+          expect(err).not.toBeInstanceOf(GoogleReauthRequiredError);
+          expect((err as GoogleOAuthError).requiresReauth).toBe(false);
+        }
+        vi.unstubAllGlobals();
+      });
+    }
+  });
+
+  it("rejects a 200 that is not a usable refresh response", async () => {
+    for (const body of [
+      "",
+      "<html>not json</html>",
+      "[]",
+      JSON.stringify({ token_type: "Bearer" }),
+      JSON.stringify({ access_token: "" }),
+      JSON.stringify({ access_token: 42 }),
+    ]) {
+      stubGoogle({ token: () => new Response(body, { status: 200 }) });
+      const thrown = await exchangeRefreshToken({
+        config: CONFIG,
+        refreshToken: STORED_REFRESH_TOKEN,
+      }).catch((err: unknown) => err);
+      expect(thrown).toBeInstanceOf(GoogleOAuthError);
+      // A malformed 200 is Google (or a proxy) misbehaving, not a revoked
+      // grant: retryable, and NOT a reason to re-prompt anyone.
+      expect(thrown).not.toBeInstanceOf(GoogleReauthRequiredError);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("never puts a token value in the error, however hard the response tries", async () => {
+    // The hostile case: an error_description -- free text chosen by the
+    // server, and the one field describeOAuthError deliberately DOES
+    // surface -- echoing the credentials straight back at us.
+    const logged: unknown[][] = [];
+    for (const method of ["log", "info", "warn", "error", "debug"] as const) {
+      vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
+        logged.push(args);
+      });
+    }
+
+    stubGoogle({
+      token: oauthErrorResponse(
+        400,
+        "invalid_grant",
+        `refresh_token=${STORED_REFRESH_TOKEN} with client_secret=${TEST_CLIENT_SECRET} was rejected`,
+      ),
+    });
+
+    try {
+      await exchangeRefreshToken({ config: CONFIG, refreshToken: STORED_REFRESH_TOKEN });
+      expect.unreachable("should have thrown");
+    } catch (err) {
+      const error = err as Error;
+      expect(error).toBeInstanceOf(GoogleReauthRequiredError);
+      for (const text of [error.message, error.stack ?? "", String(error)]) {
+        expect(text).not.toContain(STORED_REFRESH_TOKEN);
+        expect(text).not.toContain(TEST_CLIENT_SECRET);
+      }
+      // The useful part still survives the scrubbing.
+      expect(error.message).toContain("invalid_grant");
+    }
+
+    expect(logged).toEqual([]);
+    vi.restoreAllMocks();
   });
 });
 
