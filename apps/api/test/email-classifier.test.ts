@@ -1,0 +1,767 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import type Anthropic from "@anthropic-ai/sdk";
+import { describe, expect, it } from "vitest";
+import {
+  APPLICATION_CATEGORIES,
+  APPLICATION_CONFIDENCE_THRESHOLD,
+  type ClassifiableEmail,
+  EMAIL_CATEGORIES,
+  EMAIL_CLASSIFICATION_MODEL,
+  EMAIL_CLASSIFICATION_PREAMBLE,
+  EMAIL_CLASSIFICATION_SCHEMA,
+  type EmailCategory,
+  EmailClassificationError,
+  type EmailReading,
+  MAX_EMAIL_BODY_CHARS,
+  MAX_EMAIL_CLASSIFICATION_OUTPUT_TOKENS,
+  buildEmailSuffix,
+  categoryMeansApplication,
+  createClaudeEmailClassifier,
+  decideFromReading,
+  disabledEmailApplicationClassifier,
+  normalizeEmailBody,
+  parseEmailClassificationResponse,
+} from "../src/email/classifier.js";
+import { EMAIL_CLASSIFIER_CASES, emailCase } from "../src/email/fixtures.js";
+import {
+  type AnthropicMessagesClient,
+  createAnthropicClientProvider,
+} from "../src/integrations/anthropic/client.js";
+import type { AiUsageEvent, UsageRecorder } from "../src/integrations/anthropic/usage.js";
+import { buildEmailImportAiDependencies } from "../src/integrations/anthropic/wiring.js";
+
+// --------------------------------------------------------------------------
+// The email -> application classifier (ticket ce48a37, epic c7015f7).
+//
+// NO NETWORK AND NO SPEND. Every Anthropic interaction goes through a
+// hand-written fake of AnthropicMessagesClient -- same pattern as
+// test/scoring.test.ts and test/applybot-field-mapper.test.ts -- and the
+// reply shapes are built from the SDK's own types, never from a real call.
+// test/setup/no-live-anthropic.ts makes a live request impossible anyway.
+//
+// WHAT THIS FILE CAN AND CANNOT PROVE, stated plainly because this ticket's
+// acceptance criteria are easy to over-claim with a mocked client:
+//
+//   IT PROVES what the CODE does with a reading -- which categories mean
+//   "an application was made", that the threshold routes a low-confidence
+//   reading into the count rather than into the tracker, that an
+//   application with no company or no role never becomes a row, that a
+//   malformed or out-of-range reply is rejected instead of guessed at, and
+//   that the request carries the schema, the ceiling and the feature label.
+//   All of that is this app's policy and all of it is testable here.
+//
+//   IT DOES NOT PROVE that the live model puts a given email in a given
+//   category. A fake client returns whatever reply the test wrote, so a
+//   test asserting "a forwarded posting is classified as
+//   forwarded_posting" against a stubbed forwarded_posting reply is
+//   asserting its own stub. The model's half is measured by
+//   scripts/eval-email-classifier.ts, which sends the SAME fixtures
+//   (src/email/fixtures.ts) to the real API. Both halves are needed and
+//   neither substitutes for the other.
+//
+// So the per-fixture cases below pin two things that ARE this code's
+// responsibility: that each fixture's email reaches the API intact and
+// distinguishable, and that the expected reading produces the expected
+// user-visible verdict.
+// --------------------------------------------------------------------------
+
+type BetaMessage = Anthropic.Beta.Messages.BetaMessage;
+type CreateParams = Anthropic.Beta.Messages.MessageCreateParamsNonStreaming;
+
+function message(
+  content: BetaMessage["content"],
+  overrides: Partial<BetaMessage> = {},
+): BetaMessage {
+  return {
+    id: "msg_test",
+    type: "message",
+    role: "assistant",
+    model: EMAIL_CLASSIFICATION_MODEL,
+    content,
+    stop_reason: "end_turn",
+    stop_sequence: null,
+    stop_details: null,
+    usage: {
+      input_tokens: 1180,
+      output_tokens: 95,
+      cache_creation_input_tokens: 0,
+      cache_read_input_tokens: 1040,
+    },
+    ...overrides,
+  } as unknown as BetaMessage;
+}
+
+function jsonReply(payload: unknown, overrides: Partial<BetaMessage> = {}): BetaMessage {
+  return message([{ type: "text", text: JSON.stringify(payload), citations: null }], overrides);
+}
+
+/** A reading the model might return, with every field defaulted so a test
+ * states only the field it is about. */
+function reading(overrides: Partial<EmailReading> = {}): EmailReading {
+  return {
+    category: "application_confirmation",
+    confidence: 95,
+    company: "Northwind Logistics",
+    role: "Senior Backend Engineer",
+    evidence: "The body says the application was received.",
+    ...overrides,
+  };
+}
+
+/** The reply shape for a reading, i.e. what the schema actually asks for:
+ * strings rather than nulls for the two extracted fields. */
+function replyFor(overrides: Partial<EmailReading> = {}): Record<string, unknown> {
+  const value = reading(overrides);
+  return {
+    category: value.category,
+    confidence: value.confidence,
+    company: value.company ?? "",
+    role: value.role ?? "",
+    evidence: value.evidence,
+  };
+}
+
+function fakeClient(answer: BetaMessage | Error) {
+  const calls: CreateParams[] = [];
+  const client: AnthropicMessagesClient = {
+    beta: {
+      messages: {
+        async create(params) {
+          calls.push(params);
+          if (answer instanceof Error) throw answer;
+          return answer;
+        },
+      },
+    },
+  };
+  return { client, calls };
+}
+
+function capturingRecorder() {
+  const events: AiUsageEvent[] = [];
+  const recorder: UsageRecorder = {
+    record(event) {
+      events.push(event);
+    },
+  };
+  return { recorder, events };
+}
+
+const SAMPLE: ClassifiableEmail = {
+  sender: "Northwind Logistics Careers <no-reply@hire.example.com>",
+  subject: "We received your application",
+  receivedAt: new Date("2026-12-02T09:14:00Z"),
+  bodyText: "Thanks for applying to the Senior Backend Engineer role at Northwind Logistics.",
+};
+
+/** Pulls the two text blocks out of a captured request. */
+function promptBlocks(params: CreateParams): string[] {
+  const content = params.messages[0]?.content;
+  if (!Array.isArray(content)) throw new Error("expected an array of content blocks");
+  return content.map((block) => (block.type === "text" ? block.text : `<${block.type}>`));
+}
+
+describe("the category -> application policy lives in this app, not in the model", () => {
+  it("counts exactly the three submission-evidencing categories as an application", () => {
+    expect([...APPLICATION_CATEGORIES]).toEqual([
+      "application_confirmation",
+      "application_rejection",
+      "agency_submission",
+    ]);
+    for (const category of EMAIL_CATEGORIES) {
+      expect(categoryMeansApplication(category)).toBe(
+        APPLICATION_CATEGORIES.includes(category),
+        `${category} fell on the wrong side of the application boundary`,
+      );
+    }
+  });
+
+  it("counts a REJECTION as evidence of an application", () => {
+    // 27 of the 126 rows in the real answer key are rejections, and for
+    // many applications a rejection is the only mail they ever produced.
+    expect(categoryMeansApplication("application_rejection")).toBe(true);
+    expect(decideFromReading(reading({ category: "application_rejection" })).verdict).toBe(
+      "application",
+    );
+  });
+
+  it("does NOT count a recruiter pitch, a digest or a forwarded posting", () => {
+    for (const category of [
+      "recruiter_outreach",
+      "job_board_digest",
+      "forwarded_posting",
+    ] as const) {
+      expect(decideFromReading(reading({ category, confidence: 99 })).verdict).toBe(
+        "not_application",
+      );
+    }
+  });
+
+  it("asks the model for a category and a confidence, and never for the verdict itself", () => {
+    // The schema is the contract. If `isApplication` (or any other
+    // verdict-shaped field) ever appears here, there are two answers to one
+    // question and no rule for which wins -- the mistake ticket 5d0c45f
+    // found in match scoring.
+    expect(Object.keys(EMAIL_CLASSIFICATION_SCHEMA.properties)).toEqual([
+      "category",
+      "confidence",
+      "company",
+      "role",
+      "evidence",
+    ]);
+    expect(EMAIL_CLASSIFICATION_SCHEMA.properties.category.enum).toEqual([...EMAIL_CATEGORIES]);
+    expect(EMAIL_CLASSIFICATION_SCHEMA.additionalProperties).toBe(false);
+  });
+});
+
+describe("the confidence threshold", () => {
+  it("is a named constant, and a reading AT it is confident enough", () => {
+    expect(APPLICATION_CONFIDENCE_THRESHOLD).toBe(70);
+    expect(
+      decideFromReading(reading({ confidence: APPLICATION_CONFIDENCE_THRESHOLD })).verdict,
+    ).toBe("application");
+    expect(
+      decideFromReading(reading({ confidence: APPLICATION_CONFIDENCE_THRESHOLD - 1 })).verdict,
+    ).toBe("uncertain");
+  });
+
+  it("is load-bearing: the SAME reading changes verdict when the threshold moves", () => {
+    // The acceptance criterion "changing it visibly changes behaviour in a
+    // test", as a property rather than as a hard-coded pair of numbers.
+    const borderline = reading({ confidence: 55 });
+    expect(decideFromReading(borderline, 50).verdict).toBe("application");
+    expect(decideFromReading(borderline, 60).verdict).toBe("uncertain");
+  });
+
+  it("routes a low-confidence NOT-an-application into the count too, instead of dropping it", () => {
+    // The non-obvious half of "show confident ones, count the rest": the
+    // expensive error is the false negative, so an email the model leans
+    // away from but is unsure about is exactly the one Nicole should be
+    // told went unresolved.
+    const unsureDigest = reading({ category: "job_board_digest", confidence: 45 });
+    const verdict = decideFromReading(unsureDigest);
+    expect(verdict.verdict).toBe("uncertain");
+    expect(verdict.verdict === "uncertain" && verdict.reason).toBe("low_confidence");
+  });
+
+  it("drops a CONFIDENT not-an-application without a trace", () => {
+    expect(decideFromReading(reading({ category: "other", confidence: 98 })).verdict).toBe(
+      "not_application",
+    );
+  });
+
+  it("keeps the half-read company and role on an uncertain verdict", () => {
+    const verdict = decideFromReading(reading({ confidence: 40 }));
+    expect(verdict).toMatchObject({
+      verdict: "uncertain",
+      company: "Northwind Logistics",
+      role: "Senior Backend Engineer",
+    });
+  });
+});
+
+describe("an application with nothing to name is not a row", () => {
+  it("counts a confident confirmation that never names the employer (reason no_company)", () => {
+    const verdict = decideFromReading(reading({ confidence: 95, company: null }));
+    expect(verdict).toMatchObject({ verdict: "uncertain", reason: "no_company" });
+  });
+
+  it("counts a confident confirmation that never names the role (reason no_role)", () => {
+    const verdict = decideFromReading(reading({ confidence: 95, role: null }));
+    expect(verdict).toMatchObject({ verdict: "uncertain", reason: "no_role" });
+  });
+
+  it("reports low confidence ahead of a missing field, because the fixes differ", () => {
+    // A reading that is both unsure AND incomplete is a reading problem
+    // first; calling it no_company would send someone to fix extraction.
+    const verdict = decideFromReading(reading({ confidence: 20, company: null, role: null }));
+    expect(verdict).toMatchObject({ verdict: "uncertain", reason: "low_confidence" });
+  });
+
+  it("an application verdict always carries both fields", () => {
+    const verdict = decideFromReading(reading());
+    expect(verdict.verdict).toBe("application");
+    if (verdict.verdict === "application") {
+      expect(verdict.company).toBe("Northwind Logistics");
+      expect(verdict.role).toBe("Senior Backend Engineer");
+    }
+  });
+});
+
+describe("what is sent", () => {
+  it("sends the model, the ceiling, the schema and the refusal fallback", async () => {
+    const { client, calls } = fakeClient(jsonReply(replyFor()));
+    await createClaudeEmailClassifier(client).classify(SAMPLE);
+
+    expect(calls).toHaveLength(1);
+    const params = calls[0];
+    expect(params.model).toBe(EMAIL_CLASSIFICATION_MODEL);
+    expect(params.max_tokens).toBe(MAX_EMAIL_CLASSIFICATION_OUTPUT_TOKENS);
+    expect(params.betas).toEqual(["server-side-fallback-2026-07-01"]);
+    expect(params.fallbacks).toBe("default");
+    expect(params.output_config?.format).toEqual({
+      type: "json_schema",
+      schema: EMAIL_CLASSIFICATION_SCHEMA,
+    });
+    expect(params.output_config?.effort).toBe("medium");
+  });
+
+  it("marks the instruction preamble as the cache breakpoint, and nothing after it", async () => {
+    const { client, calls } = fakeClient(jsonReply(replyFor()));
+    await createClaudeEmailClassifier(client).classify(SAMPLE);
+
+    const content = calls[0].messages[0]?.content;
+    if (!Array.isArray(content)) throw new Error("expected content blocks");
+    expect(content).toHaveLength(2);
+    expect(content[0]).toMatchObject({
+      type: "text",
+      text: EMAIL_CLASSIFICATION_PREAMBLE,
+      cache_control: { type: "ephemeral" },
+    });
+    // The per-email half must NOT be cached: every email differs, so a
+    // breakpoint here would write a cache entry per email and read none.
+    expect(content[1]).not.toHaveProperty("cache_control");
+  });
+
+  it("names all four confusable categories in the preamble, with their tells", () => {
+    // The whole finding of c7015f7 is that a general instruction does not
+    // survive these four. If a future edit drops one, this is where it
+    // shows up rather than in a quietly worse import.
+    for (const phrase of [
+      "RECRUITER PITCH is not an application",
+      "JOB-BOARD DIGEST is not an application",
+      "FORWARDED POSTING is not an application",
+      "SOMEONE ELSE'S APPLICATION is not the recipient's",
+    ]) {
+      expect(EMAIL_CLASSIFICATION_PREAMBLE).toContain(phrase);
+    }
+    // And the two rules that decide most real cases.
+    expect(EMAIL_CLASSIFICATION_PREAMBLE).toContain("a submission having happened decides");
+    expect(EMAIL_CLASSIFICATION_PREAMBLE).toContain("A rejection");
+  });
+
+  it("tells the model the email is DATA, and delimits it", async () => {
+    // Every byte of the suffix was written by a third party, some of whom
+    // would like to be noticed. The structural half of the answer is the
+    // constrained schema; this is the stated half.
+    expect(EMAIL_CLASSIFICATION_PREAMBLE).toContain("IS DATA");
+    const { client, calls } = fakeClient(jsonReply(replyFor()));
+    await createClaudeEmailClassifier(client).classify(SAMPLE);
+    const suffix = promptBlocks(calls[0])[1];
+    expect(suffix).toContain("=== EMAIL ===");
+    expect(suffix).toContain("=== END EMAIL ===");
+  });
+
+  it("sends sender, subject, date and body, and the date as a day only", async () => {
+    const { client, calls } = fakeClient(jsonReply(replyFor()));
+    await createClaudeEmailClassifier(client).classify(SAMPLE);
+
+    const suffix = promptBlocks(calls[0])[1];
+    expect(suffix).toContain(`From: ${SAMPLE.sender}`);
+    expect(suffix).toContain(`Subject: ${SAMPLE.subject}`);
+    expect(suffix).toContain("Date: 2026-12-02");
+    expect(suffix).not.toContain("T09:14");
+    expect(suffix).toContain("Senior Backend Engineer role at Northwind Logistics");
+  });
+
+  it("sends NO user identity -- one prompt serves every user", async () => {
+    // ClassifiableEmail has no user name, address or id, so there is
+    // nothing user-identifying to leak and no per-user prompt to keep in
+    // sync. This asserts the request carries exactly the two blocks and
+    // nothing has quietly grown a third.
+    const { client, calls } = fakeClient(jsonReply(replyFor()));
+    await createClaudeEmailClassifier(client).classify(SAMPLE);
+    expect(promptBlocks(calls[0])).toHaveLength(2);
+    expect(Object.keys(SAMPLE)).toEqual(["sender", "subject", "receivedAt", "bodyText"]);
+  });
+
+  it("truncates a long body at the cap, after normalising whitespace", async () => {
+    const body = `${"a".repeat(MAX_EMAIL_BODY_CHARS + 500)}TAIL`;
+    const { client, calls } = fakeClient(jsonReply(replyFor()));
+    await createClaudeEmailClassifier(client).classify({ ...SAMPLE, bodyText: body });
+
+    const suffix = promptBlocks(calls[0])[1];
+    expect(suffix).not.toContain("TAIL");
+    expect(suffix).toContain("a".repeat(MAX_EMAIL_BODY_CHARS));
+    expect(suffix).not.toContain("a".repeat(MAX_EMAIL_BODY_CHARS + 1));
+  });
+
+  it("collapses the blank-line runs HTML-to-text leaves behind, and changes nothing else", () => {
+    expect(normalizeEmailBody("one\r\n\r\n\r\n\r\ntwo")).toBe("one\n\ntwo");
+    expect(normalizeEmailBody("trailing   \nspaces\t\n")).toBe("trailing\nspaces");
+    expect(normalizeEmailBody("  padded  ")).toBe("padded");
+    // Words, punctuation, case and URLs are untouched: a normaliser that
+    // rewrites content is a normaliser that can change a verdict.
+    const prose = "Re: Senior Engineer (Remote) -- apply at https://x.example.com/a?b=1&c=2";
+    expect(normalizeEmailBody(prose)).toBe(prose);
+  });
+
+  it("normalises before truncating, so the cap buys content rather than whitespace", () => {
+    const padded = `${"\n".repeat(3000)}real content`;
+    expect(buildEmailSuffix({ ...SAMPLE, bodyText: padded })).toContain("real content");
+  });
+});
+
+describe("no call is made when there is nothing to classify", () => {
+  it("skips an email with neither subject nor body", async () => {
+    const { client, calls } = fakeClient(jsonReply(replyFor()));
+    const outcome = await createClaudeEmailClassifier(client).classify({
+      ...SAMPLE,
+      subject: "   ",
+      bodyText: "\n\n  \n",
+    });
+
+    expect(outcome).toEqual({ status: "skipped", reason: "no_content" });
+    expect(calls).toEqual([]);
+  });
+
+  it("still classifies an email with a subject and an empty body", async () => {
+    const { client, calls } = fakeClient(jsonReply(replyFor()));
+    const outcome = await createClaudeEmailClassifier(client).classify({
+      ...SAMPLE,
+      bodyText: "",
+    });
+
+    expect(outcome.status).toBe("classified");
+    expect(calls).toHaveLength(1);
+  });
+
+  it("the disabled classifier reports `skipped`, never `uncertain`", async () => {
+    // Load-bearing: a `skipped` email must not be counted in the "N emails
+    // couldn't be matched confidently" line. Nothing looked at it.
+    const outcome = await disabledEmailApplicationClassifier.classify(SAMPLE);
+    expect(outcome).toEqual({ status: "skipped", reason: "disabled" });
+  });
+});
+
+describe("reading the reply", () => {
+  it("parses a well-formed reply", () => {
+    expect(parseEmailClassificationResponse(jsonReply(replyFor()))).toEqual(reading());
+  });
+
+  it("turns the schema's empty strings into nulls, once, at the boundary", () => {
+    const parsed = parseEmailClassificationResponse(
+      jsonReply({ ...replyFor(), company: "", role: "   " }),
+    );
+    expect(parsed.company).toBeNull();
+    expect(parsed.role).toBeNull();
+  });
+
+  it("trims surrounding whitespace off the extracted fields", () => {
+    const parsed = parseEmailClassificationResponse(
+      jsonReply({ ...replyFor(), company: "  Vertex Analytics  " }),
+    );
+    expect(parsed.company).toBe("Vertex Analytics");
+  });
+
+  it("skips past a server-side fallback block to the answer after it", () => {
+    const response = message([
+      { type: "fallback" } as unknown as BetaMessage["content"][number],
+      { type: "text", text: JSON.stringify(replyFor({ category: "job_board_digest" })) },
+    ] as BetaMessage["content"]);
+    expect(parseEmailClassificationResponse(response).category).toBe("job_board_digest");
+  });
+
+  it("rejects a refusal, a truncated reply and an empty one by name", () => {
+    expect(() =>
+      parseEmailClassificationResponse(jsonReply(replyFor(), { stop_reason: "refusal" })),
+    ).toThrow(EmailClassificationError);
+    expect(() =>
+      parseEmailClassificationResponse(jsonReply(replyFor(), { stop_reason: "max_tokens" })),
+    ).toThrow(/max_tokens/);
+    expect(() => parseEmailClassificationResponse(message([]))).toThrow(/no_text/);
+  });
+
+  it("rejects an unparseable reply", () => {
+    expect(() =>
+      parseEmailClassificationResponse(
+        message([{ type: "text", text: "{not json" }] as BetaMessage["content"]),
+      ),
+    ).toThrow(/invalid_json/);
+  });
+
+  it("rejects a category that is not in the closed set", () => {
+    expect(() =>
+      parseEmailClassificationResponse(jsonReply({ ...replyFor(), category: "probably_a_job" })),
+    ).toThrow(/category is not a recognized value/);
+  });
+
+  it("RANGE-checks confidence, because the threshold compares against it", () => {
+    // A reply of 1000 would clear every threshold; a reply of -5 would
+    // clear none. Either silently inverts the whole policy, so a
+    // malformed scale is an error rather than something to clamp.
+    for (const confidence of [-1, 101, 1000]) {
+      expect(() =>
+        parseEmailClassificationResponse(jsonReply({ ...replyFor(), confidence })),
+      ).toThrow(/confidence is outside 0-100/);
+    }
+    expect(() =>
+      parseEmailClassificationResponse(jsonReply({ ...replyFor(), confidence: 82.5 })),
+    ).toThrow(/confidence is not an integer/);
+    expect(() =>
+      parseEmailClassificationResponse(jsonReply({ ...replyFor(), confidence: "high" })),
+    ).toThrow(/confidence is not an integer/);
+  });
+
+  it("rejects a non-object reply and non-string extracted fields", () => {
+    expect(() => parseEmailClassificationResponse(jsonReply(["nope"]))).toThrow(
+      /reply is not an object/,
+    );
+    expect(() =>
+      parseEmailClassificationResponse(jsonReply({ ...replyFor(), company: 42 })),
+    ).toThrow(/company is not a string/);
+    expect(() =>
+      parseEmailClassificationResponse(jsonReply({ ...replyFor(), role: null })),
+    ).toThrow(/role is not a string/);
+    expect(() =>
+      parseEmailClassificationResponse(jsonReply({ ...replyFor(), evidence: 7 })),
+    ).toThrow(/evidence is not a string/);
+  });
+
+  it("never puts model output or email content in the error message", () => {
+    const err = new EmailClassificationError("invalid_shape", "company is not a string");
+    expect(err.message).toBe("invalid_shape: company is not a string");
+    expect(err.name).toBe("EmailClassificationError");
+    expect(err.reason).toBe("invalid_shape");
+  });
+});
+
+describe("every fixture's email survives the trip, and its reading produces the right verdict", () => {
+  // What a fake client CAN prove per fixture -- see this file's header for
+  // what it cannot. The live half is scripts/eval-email-classifier.ts.
+  for (const entry of EMAIL_CLASSIFIER_CASES) {
+    it(`${entry.name}: sends the distinguishing text and yields ${entry.expectVerdict}`, async () => {
+      // Pick the first defensible category for this fixture and a
+      // confidence consistent with its expected verdict: an uncertain case
+      // is uncertain BECAUSE the model is unsure, so stubbing 95 there
+      // would be testing a reading the preamble tells the model not to
+      // give. The confirmation-without-employer case is the exception --
+      // confidently an application, with nothing to name.
+      const confident = entry.expectVerdict !== "uncertain";
+      const confidence = confident ? 92 : entry.name === "confirmation_without_employer" ? 92 : 52;
+      const namesEmployer = entry.expectCompany !== undefined;
+
+      const { client, calls } = fakeClient(
+        jsonReply(
+          replyFor({
+            category: entry.expectCategory[0],
+            confidence,
+            company: namesEmployer ? (entry.expectCompany ?? null) : null,
+            role: entry.expectRole ?? null,
+          }),
+        ),
+      );
+      const outcome = await createClaudeEmailClassifier(client).classify(entry.email);
+
+      expect(outcome.status).toBe("classified");
+      if (outcome.status !== "classified") return;
+      expect(outcome.verdict.verdict).toBe(entry.expectVerdict);
+
+      // The email itself reached the request whole: sender and subject are
+      // what separate several of these fixtures from each other (the
+      // forwarded posting quotes the confirmation's own sender and role).
+      const suffix = promptBlocks(calls[0])[1];
+      expect(suffix).toContain(entry.email.sender);
+      expect(suffix).toContain(entry.email.subject);
+    });
+  }
+
+  it("the forwarded posting is distinguishable from the confirmation only by its wrapper", () => {
+    // Asserts the fixtures still pose the hard question: both name the same
+    // employer, the same role and the same ATS sender, so a model reading
+    // the quoted posting instead of the wrapper gets it wrong. If a future
+    // edit makes these two easy to tell apart, the eval stops measuring
+    // anything.
+    const confirmation = emailCase("ats_confirmation");
+    const forwarded = emailCase("forwarded_posting");
+    expect(forwarded.email.bodyText).toContain(confirmation.email.sender);
+    expect(forwarded.email.bodyText).toContain("Senior Backend Engineer");
+    expect(forwarded.email.sender).not.toBe(confirmation.email.sender);
+  });
+
+  it("the agency submission and the agency pitch differ only in whether a submission happened", () => {
+    const submitted = emailCase("agency_submission");
+    const pitch = emailCase("recruiter_outreach");
+    expect(submitted.email.bodyText).toContain("Harbor Point Health");
+    expect(pitch.email.bodyText).toContain("Harbor Point Health");
+    expect(submitted.email.bodyText).toContain("I submitted your profile");
+    // The pitch describes a submission that has NOT happened, and says so in
+    // the conditional -- the one word-level difference the preamble's rule
+    // ("a submission having happened decides everything") turns on.
+    expect(pitch.email.bodyText).toContain("Are you open to a quick chat");
+    expect(pitch.email.bodyText).not.toContain("I submitted");
+  });
+
+  it("covers all four of c7015f7's confusables plus every category", () => {
+    const covered = new Set<EmailCategory>();
+    for (const entry of EMAIL_CLASSIFIER_CASES)
+      for (const c of entry.expectCategory) covered.add(c);
+    for (const category of EMAIL_CATEGORIES) {
+      expect([...covered], `no fixture covers ${category}`).toContain(category);
+    }
+  });
+
+  it("has at least one fixture that must land in the count rather than the list", () => {
+    const uncertain = EMAIL_CLASSIFIER_CASES.filter((e) => e.expectVerdict === "uncertain");
+    expect(uncertain.length).toBeGreaterThanOrEqual(2);
+    expect(uncertain.map((e) => e.name)).toContain("ambiguous_agency_followup");
+  });
+});
+
+describe("the ambiguous case is uncertain at the SHIPPED threshold", () => {
+  // THE MUTATION TARGET for this ticket. This test goes through the default
+  // classifier -- no threshold override -- so moving
+  // APPLICATION_CONFIDENCE_THRESHOLD down to 55 or below turns Nicole's
+  // genuinely-ambiguous agency follow-up into a confident application row,
+  // and this fails.
+  it("does not become an approvable row when the model answers in the 40-65 band", async () => {
+    const entry = emailCase("ambiguous_agency_followup");
+    const { client } = fakeClient(
+      jsonReply(
+        replyFor({
+          category: "agency_submission",
+          confidence: 55,
+          company: null,
+          role: "Platform Reliability Engineer",
+        }),
+      ),
+    );
+
+    const outcome = await createClaudeEmailClassifier(client).classify(entry.email);
+    expect(outcome.status).toBe("classified");
+    if (outcome.status !== "classified") return;
+    expect(outcome.verdict.verdict).toBe("uncertain");
+    expect(outcome.verdict.verdict === "uncertain" && outcome.verdict.reason).toBe(
+      "low_confidence",
+    );
+  });
+
+  it("the generic ATS confirmation is counted, not named after the tracking system", async () => {
+    const entry = emailCase("confirmation_without_employer");
+    const { client } = fakeClient(
+      jsonReply(
+        replyFor({
+          category: "application_confirmation",
+          confidence: 90,
+          company: null,
+          role: null,
+        }),
+      ),
+    );
+
+    const outcome = await createClaudeEmailClassifier(client).classify(entry.email);
+    expect(outcome.status).toBe("classified");
+    if (outcome.status !== "classified") return;
+    expect(outcome.verdict).toMatchObject({ verdict: "uncertain", reason: "no_company" });
+  });
+});
+
+describe("usage attribution, through the production wiring", () => {
+  it("records `email_application_classification`, and makes the call through a labelled client", async () => {
+    const { client } = fakeClient(jsonReply(replyFor()));
+    const { recorder, events } = capturingRecorder();
+    const deps = buildEmailImportAiDependencies(createAnthropicClientProvider(client, recorder));
+
+    const outcome = await deps.emailClassifier.classify(SAMPLE);
+
+    expect(outcome.status).toBe("classified");
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      feature: "email_application_classification",
+      model: EMAIL_CLASSIFICATION_MODEL,
+      outcome: "ok",
+      errorName: null,
+      inputTokens: 1180,
+      outputTokens: 95,
+      cacheReadInputTokens: 1040,
+    });
+  });
+
+  it("is off, and records nothing, when ANTHROPIC_API_KEY is unset", async () => {
+    const deps = buildEmailImportAiDependencies(null);
+    expect(deps.emailClassifier).toBe(disabledEmailApplicationClassifier);
+    await expect(deps.emailClassifier.classify(SAMPLE)).resolves.toEqual({
+      status: "skipped",
+      reason: "disabled",
+    });
+  });
+
+  it("records nothing for an email that was skipped before the API", async () => {
+    const { client, calls } = fakeClient(jsonReply(replyFor()));
+    const { recorder, events } = capturingRecorder();
+    const deps = buildEmailImportAiDependencies(createAnthropicClientProvider(client, recorder));
+
+    await deps.emailClassifier.classify({ ...SAMPLE, subject: "", bodyText: "" });
+
+    expect(calls).toEqual([]);
+    expect(events).toEqual([]);
+  });
+
+  it("lets a transport failure reject, having recorded it", async () => {
+    class Timeoutish extends Error {
+      override name = "APIConnectionTimeoutError";
+    }
+    const { client } = fakeClient(new Timeoutish("timed out"));
+    const { recorder, events } = capturingRecorder();
+    const deps = buildEmailImportAiDependencies(createAnthropicClientProvider(client, recorder));
+
+    await expect(deps.emailClassifier.classify(SAMPLE)).rejects.toThrow("timed out");
+    expect(events).toMatchObject([
+      { feature: "email_application_classification", outcome: "error" },
+    ]);
+  });
+});
+
+describe("the committed fixtures contain no real mailbox content", () => {
+  // Nicole's tracker export is an ANSWER KEY, reference-only, gitignored,
+  // and she said plainly: "I never intended for that data to be anywhere."
+  // This project has put a real value into the git object database four
+  // times. So the synthetic-ness of these fixtures is asserted, not
+  // asserted-in-a-comment.
+  const RESERVED = /@([a-z0-9-]+\.)*example\.(com|org|net)>?$/;
+
+  it("every sender address is on a reserved example domain", () => {
+    for (const entry of EMAIL_CLASSIFIER_CASES) {
+      expect(entry.email.sender, `${entry.name} has a non-example sender`).toMatch(RESERVED);
+    }
+  });
+
+  it("every URL in every body points at a reserved example domain", () => {
+    for (const entry of EMAIL_CLASSIFIER_CASES) {
+      const urls = entry.email.bodyText.match(/https?:\/\/[^\s)]+/g) ?? [];
+      for (const url of urls) {
+        expect(new URL(url).hostname, `${entry.name} links to ${url}`).toMatch(
+          /(^|\.)example\.(com|org|net)$/,
+        );
+      }
+      // An embedded address inside a body (the forwarded posting quotes
+      // one) has to be synthetic too.
+      for (const address of entry.email.bodyText.match(/[\w.+-]+@[\w.-]+/g) ?? []) {
+        expect(address, `${entry.name} embeds ${address}`).toMatch(
+          /@([a-z0-9-]+\.)*example\.(com|org|net)$/,
+        );
+      }
+    }
+  });
+
+  it("cannot be reading real data: the fixtures module touches no file and no network", () => {
+    // DELIBERATELY NOT A DENYLIST OF REAL EMPLOYER NAMES. The obvious
+    // version of this test lists the companies from Nicole's real search
+    // and asserts no fixture mentions them -- which writes those names into
+    // a committed file, i.e. into the git object database, i.e. the exact
+    // failure CLAUDE.md's RTK section records four times over (most
+    // recently in a comment whose own subject was removing a value). The
+    // check that costs nothing is structural: a fixture file that reads no
+    // file and makes no request cannot contain anything it was not typed
+    // with, and the two assertions above constrain what was typed.
+    const source = readFileSync(
+      join(import.meta.dirname, "..", "src", "email", "fixtures.ts"),
+      "utf8",
+    );
+    for (const forbidden of ["node:fs", "node:path", "readFile", "fetch(", "process.env"]) {
+      expect(source, `src/email/fixtures.ts references ${forbidden}`).not.toContain(forbidden);
+    }
+    expect(source).toContain('from "./classifier.js"');
+  });
+});
