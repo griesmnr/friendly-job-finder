@@ -1616,7 +1616,7 @@ describe("GET /auth/google/callback", () => {
       token: () =>
         new Response(
           tokenResponseBody({
-            expires_in: -3600,
+            expires_in: -8.64e12,
           }),
         ),
     });

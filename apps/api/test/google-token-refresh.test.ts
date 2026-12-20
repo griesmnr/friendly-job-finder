@@ -368,7 +368,7 @@ describe("getGoogleAccessToken: the cache and the skew window", () => {
     // and previously would produce an Invalid Date and a raw pg error. The
     // clamp's floor (Math.max with 0) prevents this.
     const userId = await seedGrant({ expiresAt: null });
-    stubTokenEndpoint(() => refreshResponse("ya29.NEGATIVE", { expires_in: -3600 }));
+    stubTokenEndpoint(() => refreshResponse("ya29.NEGATIVE", { expires_in: -8.64e12 }));
 
     await getGoogleAccessToken({ userId, config: CONFIG });
 
