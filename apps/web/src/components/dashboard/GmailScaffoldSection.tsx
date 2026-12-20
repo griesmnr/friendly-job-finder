@@ -113,8 +113,8 @@ import { cn } from "@/lib/utils";
  * "Update job statuses from email" while its result is showing now
  * collapses that result back to buttons-only -- a second way out, purely
  * additive, alongside the import flow's existing "Done" (which this ticket
- * does not touch; see checkPhase's own comment below for why "collapsed"
- * is a fourth phase and not a reuse of "idle").
+ * does not touch; see `CheckPhase`'s own comment below for what the
+ * separate "collapsed" phase does and does not buy).
  */
 
 type CheckOutcome =
@@ -214,12 +214,28 @@ function readableCheckOutcome(outcome: CheckOutcome): string {
  *     and a click from either runs a REAL check via `runCheck()`, which is
  *     the only place `nextOutcomeIndexRef` ever advances.
  *
- * "collapsed" still has to be its own phase rather than literally being
- * "idle" (as opposed to, say, a boolean layered on top of "checked") only
- * so the render logic below can hide the status line/found-list the same
- * way "idle" does, without needing a second condition everywhere "idle" is
- * checked. It carries no special click behaviour of its own anymore --
- * `handleCheckButtonClick` treats it exactly like "idle".
+ * Be honest about what "collapsed" now costs and buys. Since the click
+ * behaviour was corrected, it is NOT structurally required: it carries no
+ * special click behaviour (`handleCheckButtonClick` treats it exactly like
+ * "idle"), the button's `disabled` only ever tests "checking", and the
+ * render logic below never tests "idle" at all -- every condition there is
+ * a POSITIVE test for "checking" or "checked", so there is no "second
+ * condition everywhere `idle` is checked" to avoid. This ticket's
+ * adversarial review proved the point by deleting the value outright and
+ * collapsing to `setCheckPhase("idle")`: all 671 apps/web tests still
+ * passed. An earlier draft of this comment claimed the render logic
+ * required the extra phase; that claim was wrong and is corrected here.
+ *
+ * It is kept anyway, deliberately and at the corrected ticket's explicit
+ * instruction ("Keep from 5c45284: the `collapsed` phase distinct from
+ * `idle`"), because the two are only *behaviourally* identical, not
+ * *semantically*: "idle" means no check has ever run in this mount, while
+ * "collapsed" means one ran and the user dismissed its result. Nothing
+ * reads that distinction today. If something ever needs to (a "last
+ * checked" line, a "show last result" affordance, an analytics event that
+ * must not count a dismissal as a fresh page), the state is already there
+ * to read; if no such need arrives, this is a two-word type union entry
+ * and deleting it is a one-line change.
  */
 type CheckPhase = "idle" | "checking" | "checked" | "collapsed";
 
