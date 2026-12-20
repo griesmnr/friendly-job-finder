@@ -57,6 +57,16 @@ and that assumption is expensive to unwind later if built single-user-first.
       POSTGRES_HOST=postgres-test POSTGRES_PORT=5432 \
       POSTGRES_USER=jobsearch_test POSTGRES_PASSWORD=jobsearch_test POSTGRES_DB=jobsearch_test \
       rtk pnpm --filter @friendly-job-finder/api test
+
+  **A worktree always reports one test differently from /workspace.**
+  `apps/api/test/dev-env.test.ts` has a case conditional on `.env` being
+  present, and `.env` exists only at the repo root, never in a worktree. So
+  the same commit reads one higher on *passed* and one lower on *skipped* in
+  /workspace than it does in `.worktrees/<id>` -- the TOTAL is identical. As
+  of 2026-12-20 that is /workspace 2179 passed / 15 skipped versus a worktree
+  2178 / 16. Three separate agents have each had to work this out and explain
+  it in a report, and it reads exactly like a test the diff broke. State the
+  worktree figure when dispatching, and compare totals, not the split.
 - **Lint/format**: Biome (one tool, fast) — not ESLint+Prettier.
 - **Frontend polish**: Tailwind CSS + shadcn/ui + Framer Motion, especially
   for the logged-out splash page — this should look sharp, not placeholder.
