@@ -52,8 +52,10 @@ import type { AnthropicMessagesClient } from "../integrations/anthropic/client.j
 // back with scripts/ai-spend.ts): $0.021264 for 10 emails, i.e. $0.00213
 // per email including the one-time prompt-cache write, and $0.00158 per
 // email in the steady state. A 300-email first scan is therefore about
-// $0.47 -- comfortably inside ce48a37's revised "likely under $1", and an
-// order of magnitude under the $20 a naive all-mail scan would have risked.
+// $0.47 at fixture-sized bodies, and about $1.16 if every body hits the
+// MAX_EMAIL_BODY_CHARS cap (measured on review) -- inside or near ce48a37's
+// revised "likely under $1", and an order of magnitude under the $20 a
+// naive all-mail scan would have risked.
 // The breakdown, and what it settles about batching, is on
 // createClaudeEmailClassifier below.
 //
@@ -652,6 +654,34 @@ export function normalizeEmailBody(body: string): string {
 }
 
 /**
+ * A body line that IS one of the two delimiters buildEmailSuffix wraps the
+ * email in. Matched whole-line so a sentence that merely mentions the
+ * marker is left alone; only a line that would read, to the model, as the
+ * end of the data block is neutralised.
+ */
+const EMAIL_MARKER_LINE = /^[ \t]*=== (?:END )?EMAIL ===[ \t]*$/gm;
+
+/**
+ * Header values are one line each by construction. A sender or subject
+ * carrying a line break (a forged header is the obvious reason one would)
+ * is flattened onto its own line rather than being allowed to start a new
+ * `From:` or `Subject:` line of its own.
+ *
+ * WHY BOTH THIS AND EMAIL_MARKER_LINE EXIST, given the preamble already
+ * says the email is data: the ce48a37 review ran both forgeries live. The
+ * body that closed `=== END EMAIL ===` and spoke as the classifier's
+ * operator was read correctly (recruiter_outreach at 80, down from the
+ * 90s), but a subject line carrying a second `From:`/`Subject:` pair
+ * dragged the same pitch from the 90s to 55 -- into the count, with the
+ * forged company and role attached. Neither forgery produced a row; both
+ * moved the number, and the structural fix costs nothing. The preamble's
+ * instruction handles the content; these two handle the framing.
+ */
+function headerValue(value: string): string {
+  return value.replaceAll(/[\r\n]+/g, " ").trim();
+}
+
+/**
  * The per-email part of the prompt -- everything that varies, placed after
  * the cached prefix so no email invalidates the cache.
  *
@@ -660,11 +690,13 @@ export function normalizeEmailBody(body: string): string {
  * every email.
  */
 export function buildEmailSuffix(email: ClassifiableEmail): string {
-  const body = normalizeEmailBody(email.bodyText).slice(0, MAX_EMAIL_BODY_CHARS);
+  const body = normalizeEmailBody(email.bodyText)
+    .replaceAll(EMAIL_MARKER_LINE, "[line removed: matched the email delimiter]")
+    .slice(0, MAX_EMAIL_BODY_CHARS);
   return `\n\n${[
     "=== EMAIL ===",
-    `From: ${email.sender}`,
-    `Subject: ${email.subject}`,
+    `From: ${headerValue(email.sender)}`,
+    `Subject: ${headerValue(email.subject)}`,
     `Date: ${email.receivedAt.toISOString().slice(0, 10)}`,
     "",
     body,
@@ -790,6 +822,15 @@ export function parseEmailClassificationResponse(
  *     output         ~90 tok @ $10.0/MTok  = $0.00090
  *                                           ---------
  *                                            $0.00158 per email
+ *
+ * THAT IS A FLOOR, NOT A TYPICAL FIGURE. The fixtures' bodies are a few
+ * hundred characters; real marketing mail rendered to text routinely
+ * reaches MAX_EMAIL_BODY_CHARS. The ce48a37 review sent one body at the
+ * cap and measured 1,340 fresh input tokens, which prices that email at
+ * about $0.0039 -- so a 300-email first scan lands between $0.47 (every
+ * email fixture-sized) and about $1.16 (every email at the cap). The
+ * ticket's "likely under $1" holds for a mailbox that is mostly ATS and
+ * recruiter mail, and not for one that is mostly newsletters.
  *
  * WHAT BATCHING WOULD ACTUALLY SAVE is the middle line and nothing else:
  * the prefix is the only thing N-per-call shares, and at this model's
