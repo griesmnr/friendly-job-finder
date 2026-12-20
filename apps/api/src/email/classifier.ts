@@ -514,6 +514,40 @@ export const disabledEmailApplicationClassifier: EmailApplicationClassifier = {
  * perfectly good reading over three points of arithmetic would be the
  * fussiest possible failure mode. parseEmailClassificationResponse
  * guarantees the total is positive, so there is no division by zero here.
+ *
+ * ROUNDING, AND WHY THIS IS Math.round AND NOT Math.floor (ticket 66c1859,
+ * a deliberate call rather than whatever `Math.round` happened to do).
+ * Because the total is normalised rather than assumed to be 100, a weight
+ * total that is not exactly 100 can land the share EXACTLY on a
+ * half-integer -- 139/200 is 69.5, 61/200 is 30.5 -- which is unreachable
+ * when the model's integers happen to sum to 100 and only shows up because
+ * this function tolerates the totals that do not. Both of the examples
+ * above round UP under Math.round (JS rounds .5 away from zero for
+ * positives), and that is kept ON PURPOSE because of where the two
+ * thresholds in decideFromReading sit, not by accident of the builtin:
+ *
+ *   - AT THE TOP EDGE (>= APPLICATION_CONFIDENCE_THRESHOLD, currently 70):
+ *     69.5 -> 70 promotes a reply from the uncertain count to a row she
+ *     can act on. If that promotion is wrong, it costs one rejection
+ *     click -- the cheap error this file's threshold comment already
+ *     argues for accepting in order to avoid under-surfacing.
+ *   - AT THE BOTTOM EDGE (<= 100 - threshold, currently 30): 30.5 -> 31
+ *     keeps a reply OUT of the silently-dropped `not_application` bucket
+ *     and in the uncertain count instead. Flooring here would do the
+ *     opposite of the top edge: 30.5 -> 30 would silently drop a reply
+ *     that is, on its own numbers, only 69.5% confident it is NOT an
+ *     application -- turning a half-integer coin flip into the one
+ *     verdict this module cannot recover from, because `not_application`
+ *     leaves no trace for her to ever find.
+ *
+ * So Math.floor was rejected: it would match Math.round's lean at the top
+ * edge (fewer promoted rows -- fine on its own) but REVERSE it at the
+ * bottom edge, trading a cheap false positive for the most expensive false
+ * negative this file has -- the one with no count and no row, which the
+ * threshold comment above already identifies as the error to bias against.
+ * Math.round costs nothing at the bottom edge and only a cheap click at the
+ * top, so it is kept, and documented here rather than left as the
+ * unexamined default it was before this ticket.
  */
 export function applicationConfidence(
   categoryConfidence: Readonly<Record<EmailCategory, number>>,
@@ -870,8 +904,57 @@ export function normalizeEmailBody(body: string): string {
  * email in. Matched whole-line so a sentence that merely mentions the
  * marker is left alone; only a line that would read, to the model, as the
  * end of the data block is neutralised.
+ *
+ * WHAT COUNTS AS A LINE HERE IS JAVASCRIPT'S RULE, NOT the wider set
+ * HEADER_LINE_BREAK uses below, and the two are deliberately not the same
+ * yet. Measured, not assumed: with /m, `^` and `$` match around LF, CR,
+ * U+2028 and U+2029, so a forged delimiter separated by either unicode
+ * separator IS neutralised here -- but NEL (U+0085), VT and FF are not
+ * line terminators to JavaScript, and a delimiter preceded by one of those
+ * passes through intact even though UAX #14 calls all three mandatory
+ * breaks, which is exactly the argument HEADER_LINE_BREAK is built on. The
+ * asymmetry is a scope boundary, not a claim that the body is covered:
+ * ticket 66c1859 widened the header helper only, because teaching this
+ * regex a wider notion of "line" changes the body text sent to the model
+ * and deserves its own ticket and its own review.
  */
 const EMAIL_MARKER_LINE = /^[ \t]*=== (?:END )?EMAIL ===[ \t]*$/gm;
+
+/**
+ * Every character this module treats as ending a "line" inside a header
+ * value, for headerValue() below. Built from pieces with a comment on each
+ * so the class cannot silently narrow again the way it started: 7976cbf
+ * shipped with CR and LF only, and ticket 66c1859 widened it to the rest
+ * after an independent review asked whether other line-breaking characters
+ * were covered. NOT asserted to be exploitable today -- see that ticket's
+ * "honest severity" note: a unicode-line-separator forgery read identically
+ * to the clean baseline (95 vs 96, twice), because the model was never
+ * fooled by the unflattened text either. This is defence in depth against
+ * a surface that is not currently live, not a response to a demonstrated
+ * attack beyond the CR/LF one 7976cbf already closed.
+ */
+const HEADER_LINE_BREAK_CHARS =
+  "\\r" + // CR -- carriage return. Half of CRLF; a classic Mac line end on
+  // its own. The character 7976cbf's fix was written for.
+  "\\n" + // LF -- line feed. The other half of CRLF and the Unix line end.
+  // The other character 7976cbf's fix was written for.
+  "\\u0085" + // NEL, "next line" -- a legacy EBCDIC/mainframe line end that
+  // Unicode kept a codepoint for, and that Unicode's own line-breaking
+  // rules (UAX #14) still classify as a mandatory break.
+  "\\u000B" + // VT, vertical tab -- a C0 control character that UAX #14
+  // also classifies as a mandatory line break, not merely whitespace.
+  "\\u000C" + // FF, form feed -- ditto: a mandatory break under UAX #14,
+  // and historically a page/line break in plain-text rendering.
+  "\\u2028" + // LINE SEPARATOR -- the Unicode codepoint whose entire
+  // purpose, per the Unicode standard, is to separate lines.
+  "\\u2029"; // PARAGRAPH SEPARATOR -- ditto, one structural level up.
+// Together these are JavaScript's own definition of a line terminator for
+// `.`/`^`/`$`, PLUS NEL/VT/FF, which JS does not treat as line terminators
+// but Unicode's own line-breaking algorithm (UAX #14) does -- so a
+// renderer or parser downstream of this module that honours UAX #14, rather
+// than JS's narrower rule, is exactly the kind of thing this flattens
+// against before it ever gets the chance.
+const HEADER_LINE_BREAK = new RegExp(`[${HEADER_LINE_BREAK_CHARS}]+`, "g");
 
 /**
  * Header values are one line each by construction. A sender or subject
@@ -890,7 +973,7 @@ const EMAIL_MARKER_LINE = /^[ \t]*=== (?:END )?EMAIL ===[ \t]*$/gm;
  * instruction handles the content; these two handle the framing.
  */
 function headerValue(value: string): string {
-  return value.replaceAll(/[\r\n]+/g, " ").trim();
+  return value.replaceAll(HEADER_LINE_BREAK, " ").trim();
 }
 
 /**
