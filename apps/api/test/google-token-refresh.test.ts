@@ -790,6 +790,28 @@ describe("getGoogleAccessToken: forcing a refresh after a 401", () => {
     expect(stub.calls).toHaveLength(1);
   });
 
+  it("collapses the SECOND passes of several forced callers that all joined one cache read into ONE exchange", async () => {
+    // The storm, arriving through the second pass instead of the first: a
+    // plain caller's cache read is in flight, every forced caller joins it,
+    // every one of them gets the rejected token back, and every one of them
+    // goes round again. The first to go round registers an exchange
+    // synchronously; the rest must join THAT, not start their own. Without
+    // the dedup on the second pass this is one exchange per forced caller
+    // (reviewer probe, ticket 881ceef: fails deterministically with the
+    // map lookup removed, 'EXCHANGE-1' where 'EXCHANGE-0' is expected).
+    const userId = await seedGrant();
+    const stub = stubTokenEndpoint((_form, index) => refreshResponse(`ya29.EXCHANGE-${index}`));
+
+    const cacheRead = getGoogleAccessToken({ userId, config: CONFIG });
+    const forced = Array.from({ length: 3 }, () =>
+      getGoogleAccessToken({ userId, config: CONFIG, rejectedAccessToken: SEEDED_ACCESS_TOKEN }),
+    );
+
+    expect(await cacheRead).toBe(SEEDED_ACCESS_TOKEN);
+    expect(new Set(await Promise.all(forced))).toEqual(new Set(["ya29.EXCHANGE-0"]));
+    expect(stub.calls).toHaveLength(1);
+  });
+
   it("surfaces a revoked grant as re-consent-required on the FIRST forced refresh, not an hour later", async () => {
     const userId = await seedGrant();
     const stub = stubTokenEndpoint(() => invalidGrantResponse());
@@ -1030,16 +1052,29 @@ describe("getGoogleAccessToken: no token ever reaches a log or an error", () => 
     // to be in scope on a failing code path -- including the two failures
     // that are thrown before any exchange. Same assertions, same values, one
     // extra entry: the token the caller says was rejected.
-    const beforeAnyExchange: [string, () => void][] = [
+    // Each case says how its user is seeded, because the two pre-exchange
+    // failures are defined by what is NOT stored: no refresh token, or no
+    // grant at all.
+    const cases: [string, () => Promise<string>, () => void][] = [
+      ...failureStubs().map(([name, stub]): [string, () => Promise<string>, () => void] => [
+        name,
+        () => seedGrant({ expiresAt: null }),
+        stub,
+      ]),
       [
         "a forced refresh for a grant with no refresh token",
+        () => seedGrant({ refreshToken: null }),
+        () => stubTokenEndpoint(() => refreshResponse("ya29.SHOULD-NOT-BE-REACHED")),
+      ],
+      [
+        "a forced refresh for a user with no grant at all",
+        async () => (await createUser("forced-leak-no-grant@example.com")).id,
         () => stubTokenEndpoint(() => refreshResponse("ya29.SHOULD-NOT-BE-REACHED")),
       ],
     ];
 
-    for (const [name, stub] of [...failureStubs(), ...beforeAnyExchange]) {
-      const noRenewal = name.startsWith("a forced refresh for a grant with no");
-      const userId = await seedGrant(noRenewal ? { refreshToken: null } : { expiresAt: null });
+    for (const [name, seed, stub] of cases) {
+      const userId = await seed();
       const logged = captureConsole();
       stub();
 
