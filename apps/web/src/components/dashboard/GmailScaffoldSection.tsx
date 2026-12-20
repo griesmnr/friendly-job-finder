@@ -105,6 +105,16 @@ import { cn } from "@/lib/utils";
  * per-item approval, not weakened -- she decides each row individually,
  * same as before. The only thing that changed is WHEN the decision takes
  * effect (immediately) rather than WHETHER it's per-item (it still is).
+ *
+ * TICKET 260d8e7 (Nicole, verbatim: "if somebody has the job statuses from
+ * email and they hit it and it's showing all that, I don't want them to
+ * have to go to done if they don't want to see it anymore. Can that button
+ * be a thing that they can hit again to collapse it?"): clicking
+ * "Update job statuses from email" while its result is showing now
+ * collapses that result back to buttons-only -- a second way out, purely
+ * additive, alongside the import flow's existing "Done" (which this ticket
+ * does not touch; see `CheckPhase`'s own comment below for what the
+ * separate "collapsed" phase does and does not buy).
  */
 
 type CheckOutcome =
@@ -183,9 +193,55 @@ function readableCheckOutcome(outcome: CheckOutcome): string {
   }
 }
 
+/**
+ * TICKET 260d8e7 -- "collapsed" is its own phase, distinct from "idle",
+ * even though the two render identically (buttons only, nothing else).
+ *
+ * Round 1 of this ticket made that reuse mistake in the opposite
+ * direction: it treated "collapsed" as "must never reach `runCheck` again",
+ * on the theory that pressing the button a second time after collapsing
+ * should re-show the SAME cached outcome ("re-expand"). The ticket's own
+ * adversarial re-read caught that this was wrong: on a button whose job is
+ * "check my email", there is no such thing as a re-expand -- a user who
+ * hides a result and presses the button again is asking it to check again,
+ * not to peek at the last answer. So the corrected rule is simpler:
+ *
+ *   - "checked" (a result is currently SHOWING) -> COLLAPSE only. This is
+ *     Nicole's actual ask, and the only phase where a click must NOT run a
+ *     fresh check -- `checkOutcomeIndex` and `nextOutcomeIndexRef` are
+ *     both left exactly where they were (see `handleCheckButtonClick`).
+ *   - "collapsed" and "idle" both mean "no result is currently showing",
+ *     and a click from either runs a REAL check via `runCheck()`, which is
+ *     the only place `nextOutcomeIndexRef` ever advances.
+ *
+ * Be honest about what "collapsed" now costs and buys. Since the click
+ * behaviour was corrected, it is NOT structurally required: it carries no
+ * special click behaviour (`handleCheckButtonClick` treats it exactly like
+ * "idle"), the button's `disabled` only ever tests "checking", and the
+ * render logic below never tests "idle" at all -- every condition there is
+ * a POSITIVE test for "checking" or "checked", so there is no "second
+ * condition everywhere `idle` is checked" to avoid. This ticket's
+ * adversarial review proved the point by deleting the value outright and
+ * collapsing to `setCheckPhase("idle")`: all 671 apps/web tests still
+ * passed. An earlier draft of this comment claimed the render logic
+ * required the extra phase; that claim was wrong and is corrected here.
+ *
+ * It is kept anyway, deliberately and at the corrected ticket's explicit
+ * instruction ("Keep from 5c45284: the `collapsed` phase distinct from
+ * `idle`"), because the two are only *behaviourally* identical, not
+ * *semantically*: "idle" means no check has ever run in this mount, while
+ * "collapsed" means one ran and the user dismissed its result. Nothing
+ * reads that distinction today. If something ever needs to (a "last
+ * checked" line, a "show last result" affordance, an analytics event that
+ * must not count a dismissal as a fresh page), the state is already there
+ * to read; if no such need arrives, this is a two-word type union entry
+ * and deleting it is a one-line change.
+ */
+type CheckPhase = "idle" | "checking" | "checked" | "collapsed";
+
 export function GmailScaffoldSection() {
   // ---- Status-check sub-section (previews ticket 904e7bc) ----
-  const [checkPhase, setCheckPhase] = useState<"idle" | "checking" | "checked">("idle");
+  const [checkPhase, setCheckPhase] = useState<CheckPhase>("idle");
   // `null` until the first check settles -- the INDEX ACTUALLY SHOWN, kept
   // separate from `nextOutcomeIndexRef` below precisely so the first
   // settled check shows CHECK_OUTCOMES[0] ("no_changes", the honest common
@@ -223,6 +279,35 @@ export function GmailScaffoldSection() {
       setCheckOutcomeIndex(index);
       setCheckPhase("checked");
     }, FAKE_DELAY_MS);
+  }
+
+  /**
+   * TICKET 260d8e7 -- THE DECISION, corrected after this ticket's own
+   * adversarial re-read of its first draft (see the `CheckPhase` comment
+   * above for the full story of what changed and why):
+   *
+   *   - "checked" (a result is currently SHOWING) -> COLLAPSE, and ONLY
+   *     collapse. `checkOutcomeIndex` (what was shown) and
+   *     `nextOutcomeIndexRef` (what the NEXT real check will show) are
+   *     both left exactly where they were -- collapsing is a pure
+   *     visibility toggle, never an event that happens to the data. This
+   *     is the one case this ticket adds, and the only case where a click
+   *     must NOT reach `runCheck()`.
+   *   - every other non-disabled state ("idle", and "collapsed" after a
+   *     dismissal) -> runs a REAL check via `runCheck()`, same as before
+   *     this ticket existed. A check button that a user presses again,
+   *     having hidden the last result, is being asked to check again --
+   *     not to redisplay something stale. `runCheck` is still the only
+   *     place `nextOutcomeIndexRef` advances, so collapsing never
+   *     disturbs the rotation, but resuming from "collapsed" always does,
+   *     exactly as resuming from "idle" always did.
+   */
+  function handleCheckButtonClick() {
+    if (checkPhase === "checked") {
+      setCheckPhase("collapsed");
+      return;
+    }
+    runCheck();
   }
 
   const currentOutcome = checkOutcomeIndex !== null ? CHECK_OUTCOMES[checkOutcomeIndex] : null;
@@ -307,7 +392,7 @@ export function GmailScaffoldSection() {
           variant="secondary"
           data-testid="gmail-manual-check-button"
           disabled={checkPhase === "checking"}
-          onClick={runCheck}
+          onClick={handleCheckButtonClick}
         >
           {checkPhase === "checking" && (
             <span
