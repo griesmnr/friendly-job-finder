@@ -518,7 +518,7 @@ export const disabledEmailApplicationClassifier: EmailApplicationClassifier = {
  * ROUNDING, AND WHY THIS IS Math.round AND NOT Math.floor (ticket 66c1859,
  * a deliberate call rather than whatever `Math.round` happened to do).
  * Because the total is normalised rather than assumed to be 100, a weight
- * total that is not a multiple of 100 can land the share EXACTLY on a
+ * total that is not exactly 100 can land the share EXACTLY on a
  * half-integer -- 139/200 is 69.5, 61/200 is 30.5 -- which is unreachable
  * when the model's integers happen to sum to 100 and only shows up because
  * this function tolerates the totals that do not. Both of the examples
@@ -904,6 +904,19 @@ export function normalizeEmailBody(body: string): string {
  * email in. Matched whole-line so a sentence that merely mentions the
  * marker is left alone; only a line that would read, to the model, as the
  * end of the data block is neutralised.
+ *
+ * WHAT COUNTS AS A LINE HERE IS JAVASCRIPT'S RULE, NOT the wider set
+ * HEADER_LINE_BREAK uses below, and the two are deliberately not the same
+ * yet. Measured, not assumed: with /m, `^` and `$` match around LF, CR,
+ * U+2028 and U+2029, so a forged delimiter separated by either unicode
+ * separator IS neutralised here -- but NEL (U+0085), VT and FF are not
+ * line terminators to JavaScript, and a delimiter preceded by one of those
+ * passes through intact even though UAX #14 calls all three mandatory
+ * breaks, which is exactly the argument HEADER_LINE_BREAK is built on. The
+ * asymmetry is a scope boundary, not a claim that the body is covered:
+ * ticket 66c1859 widened the header helper only, because teaching this
+ * regex a wider notion of "line" changes the body text sent to the model
+ * and deserves its own ticket and its own review.
  */
 const EMAIL_MARKER_LINE = /^[ \t]*=== (?:END )?EMAIL ===[ \t]*$/gm;
 
