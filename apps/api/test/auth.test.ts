@@ -1583,6 +1583,81 @@ describe("GET /auth/google/callback", () => {
     expect(ttlMs).toBeLessThanOrEqual(3599 * 1000);
   });
 
+  it("clamps a large expires_in at sign-in to MAX_TOKEN_LIFETIME_SECONDS", async () => {
+    // Ticket a8ee6c0: the sign-in path previously had no clamp. A bogus
+    // large expires_in would make the stored token look valid until the
+    // user's next sign-in, every Gmail call failing with 401 for that whole
+    // time, and no code path re-examining it.
+    configureGoogle();
+    stubGoogle({
+      token: () =>
+        new Response(
+          tokenResponseBody({
+            expires_in: 10_000_000,
+          }),
+        ),
+    });
+    const app = buildApp({ logger: false });
+
+    await signInWithGoogle(app);
+
+    const row = (await tokenRows())[0];
+    const ttlMs = (row.access_token_expires_at as Date).getTime() - Date.now();
+    expect(ttlMs).toBeGreaterThan(3500 * 1000);
+    expect(ttlMs).toBeLessThanOrEqual(3600 * 1000);
+  });
+
+  it("clamps a negative expires_in at sign-in to 0, producing a valid timestamp and not an Invalid Date", async () => {
+    // Ticket a8ee6c0: a finite huge NEGATIVE value passes Number.isFinite
+    // and previously would produce an Invalid Date and a raw pg error at
+    // sign-in. The clamp's floor (Math.max with 0) prevents this.
+    configureGoogle();
+    stubGoogle({
+      token: () =>
+        new Response(
+          tokenResponseBody({
+            expires_in: -8.64e12,
+          }),
+        ),
+    });
+    const app = buildApp({ logger: false });
+
+    await signInWithGoogle(app);
+
+    const row = (await tokenRows())[0];
+    const expiry = row.access_token_expires_at as Date;
+    expect(expiry).toBeTruthy();
+    expect(expiry.getTime()).toBeLessThanOrEqual(Date.now());
+    expect(expiry.toString()).not.toBe("Invalid Date");
+  });
+
+  it("clamps a value above 8.64e12 at sign-in to MAX_TOKEN_LIFETIME_SECONDS", async () => {
+    // Ticket a8ee6c0: a value above 8.64e12 produces an Invalid Date when
+    // multiplied by 1000 and used with the Date constructor. The clamp's
+    // ceiling prevents this at sign-in.
+    configureGoogle();
+    stubGoogle({
+      token: () =>
+        new Response(
+          tokenResponseBody({
+            expires_in: 8.64e12,
+          }),
+        ),
+    });
+    const app = buildApp({ logger: false });
+
+    await signInWithGoogle(app);
+
+    const row = (await tokenRows())[0];
+    const expiry = row.access_token_expires_at as Date;
+    expect(expiry).toBeTruthy();
+    expect(expiry.toString()).not.toBe("Invalid Date");
+    // Should be clamped to 1 hour from now
+    const ttlMs = expiry.getTime() - Date.now();
+    expect(ttlMs).toBeGreaterThan(3500 * 1000);
+    expect(ttlMs).toBeLessThanOrEqual(3600 * 1000);
+  });
+
   it("keeps the stored refresh token when a later sign-in does not come with a new one", async () => {
     // Google only reissues a refresh token on a fresh grant or a
     // re-prompted consent. Overwriting unconditionally would silently

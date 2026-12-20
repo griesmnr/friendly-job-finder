@@ -362,6 +362,51 @@ describe("getGoogleAccessToken: the cache and the skew window", () => {
 
     expect((await readGoogleTokens(userId))?.accessTokenExpiresAt).toBeNull();
   });
+
+  it("clamps a negative expires_in to 0, producing a valid timestamp and not an Invalid Date", async () => {
+    // Ticket a8ee6c0: a finite huge NEGATIVE value passes Number.isFinite
+    // and previously would produce an Invalid Date and a raw pg error. The
+    // clamp's floor (Math.max with 0) prevents this.
+    const userId = await seedGrant({ expiresAt: null });
+    stubTokenEndpoint(() => refreshResponse("ya29.NEGATIVE", { expires_in: -8.64e12 }));
+
+    await getGoogleAccessToken({ userId, config: CONFIG });
+
+    const expiry = (await readGoogleTokens(userId))?.accessTokenExpiresAt;
+    expect(expiry).toBeTruthy();
+    expect(expiry?.getTime()).toBeLessThanOrEqual(Date.now());
+    expect(expiry?.toString()).not.toBe("Invalid Date");
+  });
+
+  it("clamps a value above 8.64e12 (MAX_SAFE_INTEGER / 100) to MAX_TOKEN_LIFETIME_SECONDS", async () => {
+    // Ticket a8ee6c0: a value above 8.64e12 produces an Invalid Date when
+    // multiplied by 1000 and used with the Date constructor. The clamp's
+    // ceiling prevents this.
+    const userId = await seedGrant({ expiresAt: null });
+    stubTokenEndpoint(() => refreshResponse("ya29.HUGE", { expires_in: 8.64e12 }));
+
+    await getGoogleAccessToken({ userId, config: CONFIG });
+
+    const expiry = (await readGoogleTokens(userId))?.accessTokenExpiresAt;
+    expect(expiry).toBeTruthy();
+    expect(expiry?.toString()).not.toBe("Invalid Date");
+    // Should be clamped to 1 hour from now
+    expect(expiry?.getTime()).toBeLessThanOrEqual(T0.getTime() + 3600 * 1000 + 100);
+  });
+
+  it("does not extend a legitimately short expires_in", async () => {
+    // Ticket a8ee6c0: the clamp should be a floor-and-ceiling, never
+    // something that raises a short expiry. 1 stays 1, 300 stays 300.
+    const userId = await seedGrant({ expiresAt: null });
+    stubTokenEndpoint(() => refreshResponse("ya29.SHORT", { expires_in: 300 }));
+
+    await getGoogleAccessToken({ userId, config: CONFIG });
+
+    const expiry = (await readGoogleTokens(userId))?.accessTokenExpiresAt;
+    expect(expiry).toBeTruthy();
+    // 300 seconds from T0, give or take a millisecond
+    expect(expiry?.getTime()).toBeCloseTo(T0.getTime() + 300 * 1000, 100);
+  });
 });
 
 describe("getGoogleAccessToken: concurrency", () => {

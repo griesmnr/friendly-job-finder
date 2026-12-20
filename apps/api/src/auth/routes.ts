@@ -38,6 +38,7 @@ import {
   grantedScopes,
   revokeGoogleToken,
 } from "../integrations/google/oauth.js";
+import { clampExpiresInSeconds } from "../integrations/google/token-lifetime.js";
 import type { ResumeAnalysisScheduler } from "../resumes/analysis.js";
 import { RESUME_TOKEN_COOKIE_NAME } from "../resumes/config.js";
 import {
@@ -602,7 +603,7 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
         accessTokenExpiresAt:
           tokens.expiresInSeconds === null
             ? null
-            : new Date(Date.now() + tokens.expiresInSeconds * 1000),
+            : new Date(Date.now() + clampExpiresInSeconds(tokens.expiresInSeconds) * 1000),
         scope: tokens.scope,
       });
 
