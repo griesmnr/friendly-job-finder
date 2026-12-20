@@ -386,4 +386,197 @@ describe("two overlapping search runs cannot both claim one imported application
     expect(await postingDescriptions(imported.id)).toHaveLength(1);
     expect(await getApplicationStatusHistory(imported.id)).toHaveLength(1);
   });
+
+  it("overlapping runs for the SAME URL: one upgrade, no error, one row, one snapshot", async () => {
+    // The implementer tested two different URLs; the fable review asked
+    // for the same URL, which is the realistic case (two source pipelines
+    // in one run both surfacing the same posting). The loser's UPDATE sees
+    // job_url already set, affects zero rows, falls through to the INSERT,
+    // and the unique index turns that into a null.
+    const userId = await newUser();
+    const imported = await importedApplication(userId, "Stripe", "Backend Engineer");
+    const url = "https://jobs.stripe.com/backend-same";
+
+    const results = await Promise.allSettled([
+      fromSearch(userId, "Stripe", "Backend Engineer", url),
+      fromSearch(userId, "Stripe, Inc.", "Backend Engineer", url),
+      fromSearch(userId, "STRIPE", "backend engineer", url),
+    ]);
+
+    expect(results.map((result) => result.status)).toEqual(["fulfilled", "fulfilled", "fulfilled"]);
+    expect(results.map((result) => (result.status === "fulfilled" ? result.value : "x"))).toEqual([
+      null,
+      null,
+      null,
+    ]);
+    const applications = await applicationsOf(userId);
+    expect(applications).toHaveLength(1);
+    expect(applications[0].id).toBe(imported.id);
+    expect(applications[0].jobUrl).toBe(url);
+    expect(await postingDescriptions(imported.id)).toHaveLength(1);
+  });
+});
+
+describe("the upgrade path when this user ALREADY tracks the posting's URL (fable review of ed55128)", () => {
+  it("does not throw, reports the posting as already tracked (null), and leaves the imported row as a visible duplicate", async () => {
+    // How this arises: a searched row holds URL X under one title; the
+    // posting is later rendered under another title (board edit, or the
+    // confirmation email's wording); the importer cannot match the searched
+    // row under the new title and creates an imported row for it; the next
+    // run finds X under the new title and picks the imported row as its
+    // one candidate. Before the fix the UPDATE raised 23505 inside the
+    // transaction, which runJobSearch recorded as a failed posting -- on
+    // every run, forever.
+    const userId = await newUser();
+    const url = "https://jobs.stripe.com/backend-retitled";
+    const searched = await fromSearch(userId, "Stripe", "Backend Engineer", url);
+    expect(searched).not.toBeNull();
+    const imported = await importedApplication(userId, "Stripe", "Senior Backend Engineer");
+
+    const result = await fromSearch(userId, "Stripe", "Senior Backend Engineer", url);
+
+    expect(result).toBeNull();
+    const applications = await applicationsOf(userId);
+    expect(applications).toHaveLength(2);
+    const byId = new Map(applications.map((application) => [application.id, application]));
+    // The searched row keeps the URL; the imported row is untouched and
+    // still URL-less -- two visible rows, not a silent merge and not an
+    // error.
+    expect(byId.get(searched?.id ?? "")?.jobUrl).toBe(url);
+    expect(byId.get(imported.id)?.jobUrl).toBeNull();
+    expect(await postingDescriptions(imported.id)).toEqual([]);
+    expect(await getApplicationStatusHistory(imported.id)).toHaveLength(1);
+  });
+});
+
+// --------------------------------------------------------------------------
+// NICOLE'S MEASURED SHAPES (ticket ed55128, comment #1), built synthetic as
+// comment #2 requires: an eleven-role company, the three prefix pairs, and
+// a URL-less population. None of these rows are hers; the shapes are.
+// --------------------------------------------------------------------------
+
+const ELEVEN_ROLES: readonly string[] = [
+  "Staff Software Engineer, Backend",
+  "Staff Software Engineer, Platform",
+  "Senior Software Engineer, Payments",
+  "Senior Software Engineer, Risk",
+  "Senior Software Engineer, Identity",
+  "Software Engineer, Growth",
+  "Software Engineer, Merchant Tools",
+  "Engineering Manager, Checkout",
+  "Engineering Manager, Data Platform",
+  "Principal Engineer",
+  "Principal Engineer, Infrastructure",
+];
+
+const PREFIX_PAIRS: Array<[company: string, short: string, long: string]> = [
+  ["Healthtrack", "Staff Engineer", "Staff Engineer, Automation"],
+  ["Counterweight Health", "Senior Software Engineer", "Senior Software Engineer, Agentic AI"],
+  ["Gitstack", "Senior Backend Engineer", "Senior Backend Engineer, Core DevOps: Artifact Central"],
+];
+
+describe("Nicole's measured shapes, synthetic (ticket ed55128 comment #1)", () => {
+  it("eleven imported roles at one company: a posting for one upgrades exactly that one and leaves ten untouched", async () => {
+    const userId = await newUser();
+    const imported: Application[] = [];
+    for (const role of ELEVEN_ROLES) {
+      imported.push(await importedApplication(userId, "Elevenfold", role));
+    }
+    expect(await applicationsOf(userId)).toHaveLength(11);
+
+    // Company spelled the registered way by the board, brand by the email.
+    const target = imported[6];
+    const created = await fromSearch(
+      userId,
+      "Elevenfold, Inc.",
+      ELEVEN_ROLES[6],
+      "https://jobs.elevenfold.example/merchant-tools",
+    );
+    expect(created).toBeNull();
+
+    const applications = await applicationsOf(userId);
+    expect(applications).toHaveLength(11);
+    for (const application of applications) {
+      if (application.id === target.id) {
+        expect(application.jobUrl).toBe("https://jobs.elevenfold.example/merchant-tools");
+        expect(await postingDescriptions(application.id)).toHaveLength(1);
+      } else {
+        // The URL-less population stays URL-less: a company-only rule
+        // would have had eleven candidates and this ticket's rule had one.
+        expect(application.jobUrl).toBeNull();
+        expect(await postingDescriptions(application.id)).toEqual([]);
+      }
+    }
+
+    // The import side sees one match per role, never eleven.
+    for (const [index, role] of ELEVEN_ROLES.entries()) {
+      const matches = await findApplicationMatchesForEmailImport(userId, "Elevenfold", role);
+      expect(matches.map((match) => match.id)).toEqual([imported[index].id]);
+    }
+  });
+
+  for (const [company, short, long] of PREFIX_PAIRS) {
+    it(`prefix pair at ${company}: importing the SHORT title and searching the LONG one are two applications`, async () => {
+      const userId = await newUser();
+      const imported = await importedApplication(userId, company, short);
+
+      const created = await fromSearch(
+        userId,
+        company,
+        long,
+        `https://jobs.example/${company}/long`,
+      );
+
+      expect(created).not.toBeNull();
+      expect(created?.role).toBe(long);
+      const applications = await applicationsOf(userId);
+      expect(applications).toHaveLength(2);
+      expect(applications.find((a) => a.id === imported.id)?.jobUrl).toBeNull();
+      expect(await postingDescriptions(imported.id)).toEqual([]);
+      // And the import side, asked about the LONG title, does not find the
+      // short row.
+      expect(await findApplicationMatchesForEmailImport(userId, company, long)).toHaveLength(1);
+      expect((await findApplicationMatchesForEmailImport(userId, company, long))[0].id).toBe(
+        created?.id,
+      );
+    });
+
+    it(`prefix pair at ${company}: importing the LONG title and searching the SHORT one are two applications`, async () => {
+      const userId = await newUser();
+      const imported = await importedApplication(userId, company, long);
+
+      const created = await fromSearch(
+        userId,
+        company,
+        short,
+        `https://jobs.example/${company}/short`,
+      );
+
+      expect(created).not.toBeNull();
+      expect(created?.role).toBe(short);
+      expect(await applicationsOf(userId)).toHaveLength(2);
+      expect((await applicationsOf(userId)).find((a) => a.id === imported.id)?.jobUrl).toBeNull();
+      // The import side, asked about the SHORT title, finds only the
+      // searched short row -- not the imported long one.
+      const matches = await findApplicationMatchesForEmailImport(userId, company, short);
+      expect(matches.map((match) => match.id)).toEqual([created?.id]);
+    });
+  }
+
+  it("importing the same URL-less application twice creates nothing the second time (epic c7015f7: importing twice does not create duplicates)", async () => {
+    // 21% of Nicole's rows have no URL, so the import side can never lean
+    // on one. The second scan asks the same question the first did and
+    // gets the row the first created -- the key, not the URL, carries it.
+    const userId = await newUser();
+    const imported = await importedApplication(userId, "Stripe", "Backend Engineer");
+    expect(imported.jobUrl).toBeNull();
+
+    const matches = await findApplicationMatchesForEmailImport(
+      userId,
+      "Stripe, Inc.",
+      "Backend Engineer",
+    );
+    expect(matches.map((match) => match.id)).toEqual([imported.id]);
+    expect(await applicationsOf(userId)).toHaveLength(1);
+  });
 });

@@ -210,6 +210,15 @@ const COMPANY_FORM_SUFFIXES: ReadonlySet<string> = new Set([
  *     has to reach "hewlett packard" (space). One rule for both characters
  *     breaks one of the two pairs.
  *
+ *     EXCEPT "+" AND "#", WHICH ARE KEPT AS LETTERS (fable review of
+ *     ed55128). They are the two symbols that routinely name a different
+ *     job: "C++ Developer", "C# Developer" and "C Developer" are three
+ *     postings, and treating them as symbols keyed all three to
+ *     "c developer" -- a silent merge, the direction this rule must never
+ *     err in. Kept, "c++ developer" / "c# developer" / "c developer" are
+ *     three keys. The cost is the usual one: "Engineer III+" and "Engineer
+ *     III" become two applications, which is a visible duplicate.
+ *
  * Letters in every script survive, because the strip is a punctuation
  * DENYLIST (\p{P}, \p{S}) rather than an [a-z0-9] allowlist -- an allowlist
  * would erase a CJK or Cyrillic company name down to the empty string and
@@ -224,7 +233,7 @@ function foldPunctuation(folded: string): string {
   const stripped = folded
     .replace(/&/g, " and ")
     .replace(/['.]/g, "")
-    .replace(/[\p{P}\p{S}]+/gu, " ")
+    .replace(/(?:(?![+#])[\p{P}\p{S}])+/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
   return stripped === "" ? folded : stripped;

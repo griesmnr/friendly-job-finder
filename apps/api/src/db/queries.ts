@@ -1005,6 +1005,15 @@ export interface CreateApplicationFromSearchInput {
  * multi-row lock, and therefore no lock-ordering deadlock between two runs
  * for the same user.
  *
+ * THE UPDATE CAN ALSO LOSE TO THE UNIQUE INDEX, which the predicate does
+ * not cover (fable review of ed55128): if this user ALREADY tracks this
+ * job_url on some other row, writing it onto the candidate raises
+ * unique_violation -- an UPDATE has no ON CONFLICT. That is handled with a
+ * savepoint at the call site below, and resolves the same way the insert
+ * path resolves a known URL: already tracked, return null, the imported row
+ * stays URL-less as a visible duplicate. See the inline comment for how the
+ * situation arises and why it must not surface as a failed posting.
+ *
  * DEDUP IS THE INSERT ITSELF. `ON CONFLICT ... DO NOTHING` against the
  * UNIQUE applications_user_id_job_url_idx (made unique by the
  * make-applications-job-url-unique migration), not a findApplicationByJobUrl
@@ -1078,11 +1087,38 @@ export async function createApplicationFromSearch(
         // The predicate, not the read above, is what makes this safe
         // against an overlapping run: the loser of that race affects zero
         // rows and falls through to the ordinary insert below.
-        const claimed = await client.query(
-          "UPDATE applications SET job_url = $1 WHERE id = $2 AND job_url IS NULL",
-          [input.jobUrl, matches[0].id],
-        );
-        if ((claimed.rowCount ?? 0) === 1) {
+        //
+        // THE SAVEPOINT IS FOR THE OTHER WAY THIS UPDATE CAN FAIL (fable
+        // review of ed55128): this user may ALREADY track input.jobUrl on
+        // a different row. The INSERT below absorbs that with ON CONFLICT
+        // DO NOTHING; an UPDATE has no such clause, so writing the URL onto
+        // the candidate raises 23505 against applications_user_id_job_url_idx
+        // -- which inside this BEGIN block would poison the transaction and
+        // reach runJobSearch as a failed posting (class 23, so
+        // isPostingDataError files it as the posting's own fault) on EVERY
+        // run from then on, for a posting that is in fact tracked. How it
+        // arises: a searched row holds URL X under one title; the board or
+        // the confirmation email later renders the same posting under
+        // another; the importer, unable to match the searched row under the
+        // new title, creates an imported row for it; the next run finds X
+        // under the new title and picks that imported row as its candidate.
+        // Rolling back to the savepoint lets the transaction continue to
+        // the insert path, which gives the honest answer -- already
+        // tracked, null -- and leaves the imported row URL-less as the
+        // rule's deliberate, visible duplicate rather than a silent merge.
+        await client.query("SAVEPOINT ed55128_upgrade");
+        let claimedCount = 0;
+        try {
+          const claimed = await client.query(
+            "UPDATE applications SET job_url = $1 WHERE id = $2 AND job_url IS NULL",
+            [input.jobUrl, matches[0].id],
+          );
+          claimedCount = claimed.rowCount ?? 0;
+        } catch (err) {
+          if ((err as { code?: unknown }).code !== "23505") throw err;
+          await client.query("ROLLBACK TO SAVEPOINT ed55128_upgrade");
+        }
+        if (claimedCount === 1) {
           await insertPostingSnapshot(client, matches[0].id, input.posting, {
             // Unlike the create path below, this application_id is NOT one
             // this transaction just made, so a snapshot could already

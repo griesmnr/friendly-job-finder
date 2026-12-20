@@ -89,6 +89,58 @@ const DIFFERENT_ROLE: Array<[name: string, a: string, b: string]> = [
   // the same job and will be tracked as two applications.
   ["reordered words are NOT matched (deliberate)", "Backend Engineer", "Engineer, Backend"],
   ["a different discipline", "Backend Engineer", "Frontend Engineer"],
+  // NICOLE'S MEASURED PREFIX COLLISIONS (ticket ed55128, comment #1): three
+  // real pairs from her tracker, each within ONE company, where the shorter
+  // title is a strict prefix of the longer. Any startsWith / includes /
+  // normalised-substring rule merges each pair and loses a real
+  // application. These are the regression tests the ticket names.
+  ["prefix collision 1: a trailing qualifier", "Staff Engineer", "Staff Engineer, Automation"],
+  [
+    "prefix collision 2: a trailing team",
+    "Senior Software Engineer",
+    "Senior Software Engineer, Agentic AI",
+  ],
+  [
+    "prefix collision 3: a trailing team with a colon",
+    "Senior Backend Engineer",
+    "Senior Backend Engineer, Core DevOps: Artifact Central",
+  ],
+  // '+' and '#' survive the fold (fable review of ed55128). Before that,
+  // all three of these keyed to "c developer".
+  ["C++ is not C", "C++ Developer", "C Developer"],
+  ["C# is not C++", "C# Developer", "C++ Developer"],
+];
+
+/**
+ * The three measured prefix pairs again, used by the test below that proves
+ * the hazard is REAL at the key level -- the long key does start with the
+ * short key -- so that exact equality, and nothing weaker, is what keeps
+ * them apart.
+ */
+const PREFIX_PAIRS: Array<[short: string, long: string]> = [
+  ["Staff Engineer", "Staff Engineer, Automation"],
+  ["Senior Software Engineer", "Senior Software Engineer, Agentic AI"],
+  ["Senior Backend Engineer", "Senior Backend Engineer, Core DevOps: Artifact Central"],
+];
+
+/**
+ * The 11-role company shape (ticket ed55128, comment #1: one real employer
+ * appears eleven times in Nicole's export, every row a different role).
+ * Synthetic titles; the point is that company-only dedup would collapse all
+ * eleven to one and the composite key must keep eleven.
+ */
+const ELEVEN_ROLES: readonly string[] = [
+  "Staff Software Engineer, Backend",
+  "Staff Software Engineer, Platform",
+  "Senior Software Engineer, Payments",
+  "Senior Software Engineer, Risk",
+  "Senior Software Engineer, Identity",
+  "Software Engineer, Growth",
+  "Software Engineer, Merchant Tools",
+  "Engineering Manager, Checkout",
+  "Engineering Manager, Data Platform",
+  "Principal Engineer",
+  "Principal Engineer, Infrastructure",
 ];
 
 describe("companyKey (ticket ed55128)", () => {
@@ -132,6 +184,25 @@ describe("roleKey (ticket ed55128)", () => {
       expect(roleKey(a)).not.toBe(roleKey(b));
     });
   }
+
+  it("the prefix hazard is real at the key level: each long key STARTS WITH its short key, and only exact equality keeps them apart", () => {
+    // This is the test that fails under a startsWith/includes mutation of
+    // either call site's comparison. If a future fold ever stops the long
+    // key from starting with the short one, the first assertion fails and
+    // the pair below should be re-examined, not deleted.
+    for (const [short, long] of PREFIX_PAIRS) {
+      expect(roleKey(long).startsWith(roleKey(short))).toBe(true);
+      expect(roleKey(long)).not.toBe(roleKey(short));
+    }
+  });
+
+  it("eleven distinct roles at one company are eleven distinct keys (company-only dedup would make them one)", () => {
+    const keys = new Set(ELEVEN_ROLES.map((role) => applicationMatchKey("Elevenfold", role)));
+    expect(keys.size).toBe(11);
+    // And they DO share the company half -- the eleven are split by role
+    // alone, which is the composite key doing exactly its job.
+    expect(new Set(ELEVEN_ROLES.map(() => companyKey("Elevenfold"))).size).toBe(1);
+  });
 
   it("is a WIDER fold than seen_job_titles' title_key, deliberately -- the two are not interchangeable", () => {
     // jobTitleKey keeps internal punctuation (test/job-title-key.test.ts
