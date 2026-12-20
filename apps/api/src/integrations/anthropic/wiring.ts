@@ -4,6 +4,11 @@ import {
   disabledFieldMapper,
 } from "../../applybot/fields/mapper.js";
 import {
+  type EmailApplicationClassifier,
+  createClaudeEmailClassifier,
+  disabledEmailApplicationClassifier,
+} from "../../email/classifier.js";
+import {
   type ResumeAnalyzer,
   createClaudeResumeAnalyzer,
   disabledResumeAnalyzer,
@@ -143,5 +148,51 @@ export function buildTailoringAiDependencies(
   return {
     tailoringSuggester: createClaudeTailoringSuggester(provider.forFeature("resume_tailoring")),
     tailoringScoreClient: provider.forFeature("tailoring_score_projection"),
+  };
+}
+
+/**
+ * The same decision again, for MAILBOX IMPORT -- deciding which of a user's
+ * emails represent applications they made (ticket ce48a37, epic c7015f7).
+ *
+ * Its own function rather than a field on AiDependencies above, for the
+ * reason that already separates the two functions before it: AiDependencies
+ * is exactly what src/server.ts hands to buildApp(), and buildApp has
+ * nothing to do with an email classifier yet. Nothing can call it -- the
+ * Gmail client that would supply the emails (ticket d50845b) does not
+ * exist, and this ticket is explicitly only the classifier. Putting a live,
+ * money-spending dependency into the API process's wiring with no caller is
+ * a larger claim than this ticket gets to make. The moment an import route
+ * exists, moving this into AiDependencies is a two-line change.
+ *
+ * It lives here, now, because the label and its forFeature() call have to
+ * land in the same change -- see ./usage.ts's AI_FEATURES entry for
+ * `email_application_classification`, and test/ai-usage.test.ts's "every
+ * label is actually wired to a call site" check, which fails on a label
+ * with no forFeature. Today the one caller is
+ * scripts/eval-email-classifier.ts, a hand-run live eval; it goes through
+ * this function rather than labelling a client itself, so the eval's spend
+ * is attributed exactly the way the eventual import's will be.
+ *
+ * `null` in means ANTHROPIC_API_KEY is unset: the classifier is off and
+ * every email reports `skipped: "disabled"` without a call -- deliberately
+ * NOT `uncertain`, so a mailbox nobody looked at never inflates the "N
+ * emails couldn't be matched confidently" count (see
+ * EmailClassifierOutcome's own doc comment).
+ */
+export interface EmailImportAiDependencies {
+  emailClassifier: EmailApplicationClassifier;
+}
+
+export function buildEmailImportAiDependencies(
+  provider: AnthropicClientProvider | null,
+): EmailImportAiDependencies {
+  if (provider === null) {
+    return { emailClassifier: disabledEmailApplicationClassifier };
+  }
+  return {
+    emailClassifier: createClaudeEmailClassifier(
+      provider.forFeature("email_application_classification"),
+    ),
   };
 }

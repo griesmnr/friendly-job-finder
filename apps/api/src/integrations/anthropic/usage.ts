@@ -166,6 +166,30 @@ export const AI_FEATURES = [
    * that scores through it is in the same commit.
    */
   "tailoring_score_projection",
+  /**
+   * Email -> application classification: one call per candidate email of a
+   * mailbox import, deciding whether that email represents an application
+   * the user made (src/email/classifier.ts, ticket ce48a37, epic c7015f7).
+   *
+   * THE ONE LABEL WHOSE SPEND IS BURSTY RATHER THAN PER-ACTION. Every other
+   * entry above is one call per upload, per job, per form or per tailoring
+   * click; this one is a few hundred calls the first time a user connects a
+   * mailbox and a handful per day afterwards. That is exactly the shape the
+   * report exists to show, and the reason ce48a37 asks for a measured
+   * per-email figure rather than an estimated one: a per-email price is the
+   * only number that makes "what will importing my mailbox cost" answerable
+   * before the import runs.
+   *
+   * Added WITH its call site, per this file's own rule:
+   * buildEmailImportAiDependencies in ./wiring.ts names the label and
+   * builds the classifier. Same honest limit as `applybot_field_mapping`
+   * and `resume_tailoring`: no ROUTE calls it yet -- there is no Gmail
+   * client to supply emails (ticket d50845b) -- so until one does, this
+   * label's rows come only from scripts/eval-email-classifier.ts, which a
+   * human runs by hand. Absent rows read, in a report, exactly like an
+   * import that cost nothing.
+   */
+  "email_application_classification",
 ] as const;
 
 export type AiFeature = (typeof AI_FEATURES)[number];
