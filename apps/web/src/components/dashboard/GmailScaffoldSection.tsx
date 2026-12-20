@@ -129,17 +129,7 @@ type CheckOutcome =
  * file's own module comment on why that has to be the common case shown,
  * not an afterthought.
  */
-/**
- * Exported (only) so DashboardPage.test.tsx can assert the "updated" and
- * "unsure" rotation entries' honest wording directly. TICKET 260d8e7 made
- * those two entries unreachable by clicking the button a second time within
- * one mount (see `handleCheckButtonClick`'s comment below for why that is
- * an unavoidable consequence, not an oversight) -- so the pre-existing
- * coverage of their wording, which used to come from clicking through the
- * rotation live, has to come from here instead, or it quietly stops
- * existing.
- */
-export const CHECK_OUTCOMES: readonly CheckOutcome[] = [
+const CHECK_OUTCOMES: readonly CheckOutcome[] = [
   { kind: "no_changes" },
   { kind: "updated", company: "Vercel", role: "Platform Engineer", newStatusLabel: "Heard back" },
   { kind: "unsure", unmatchedCount: 1 },
@@ -192,8 +182,7 @@ type ImportDecision = "pending" | "approved" | "rejected";
  */
 type ImportPhase = "idle" | "scanning" | "found";
 
-/** Exported for the same test-only reason as `CHECK_OUTCOMES` above. */
-export function readableCheckOutcome(outcome: CheckOutcome): string {
+function readableCheckOutcome(outcome: CheckOutcome): string {
   switch (outcome.kind) {
     case "no_changes":
       return "no changes";
@@ -205,18 +194,32 @@ export function readableCheckOutcome(outcome: CheckOutcome): string {
 }
 
 /**
- * TICKET 260d8e7: "collapsed" is its own phase, not a reuse of "idle".
+ * TICKET 260d8e7 -- "collapsed" is its own phase, distinct from "idle",
+ * even though the two render identically (buttons only, nothing else).
  *
- * A reuse would mean: clicking while collapsed falls into the exact same
- * branch as clicking while truly-never-checked, i.e. it would call
- * `runCheck()` again -- consuming `nextOutcomeIndexRef` and showing the
- * NEXT rotation entry, not the one that was just hidden. That is precisely
- * the wrong behaviour this ticket calls out by name: "Expand -> collapse ->
- * expand must show the SAME outcome the second time". So "collapsed" has
- * to be a state distinguishable from "idle" even though the two render
- * identically (buttons only) -- see `handleCheckButtonClick` below for the
- * actual decision this buys: a re-expand is a pure visibility flip of an
- * already-settled result, never a new check.
+ * Round 1 of this ticket made that reuse mistake in the opposite
+ * direction: it treated "collapsed" as "must never reach `runCheck` again",
+ * on the theory that pressing the button a second time after collapsing
+ * should re-show the SAME cached outcome ("re-expand"). The ticket's own
+ * adversarial re-read caught that this was wrong: on a button whose job is
+ * "check my email", there is no such thing as a re-expand -- a user who
+ * hides a result and presses the button again is asking it to check again,
+ * not to peek at the last answer. So the corrected rule is simpler:
+ *
+ *   - "checked" (a result is currently SHOWING) -> COLLAPSE only. This is
+ *     Nicole's actual ask, and the only phase where a click must NOT run a
+ *     fresh check -- `checkOutcomeIndex` and `nextOutcomeIndexRef` are
+ *     both left exactly where they were (see `handleCheckButtonClick`).
+ *   - "collapsed" and "idle" both mean "no result is currently showing",
+ *     and a click from either runs a REAL check via `runCheck()`, which is
+ *     the only place `nextOutcomeIndexRef` ever advances.
+ *
+ * "collapsed" still has to be its own phase rather than literally being
+ * "idle" (as opposed to, say, a boolean layered on top of "checked") only
+ * so the render logic below can hide the status line/found-list the same
+ * way "idle" does, without needing a second condition everywhere "idle" is
+ * checked. It carries no special click behaviour of its own anymore --
+ * `handleCheckButtonClick` treats it exactly like "idle".
  */
 type CheckPhase = "idle" | "checking" | "checked" | "collapsed";
 
@@ -263,47 +266,29 @@ export function GmailScaffoldSection() {
   }
 
   /**
-   * TICKET 260d8e7 -- THE DECISION, spelled out, because the ticket itself
-   * warns this is "where this gets botched":
+   * TICKET 260d8e7 -- THE DECISION, corrected after this ticket's own
+   * adversarial re-read of its first draft (see the `CheckPhase` comment
+   * above for the full story of what changed and why):
    *
-   * The single button now has three distinct jobs depending on
-   * `checkPhase`, and only one of them is "go fetch a fresh result":
-   *
-   *   - "checked" (a result is currently SHOWING) -> COLLAPSE. Flips the
-   *     phase to "collapsed" and touches NOTHING else: `checkOutcomeIndex`
-   *     (what was shown) and `nextOutcomeIndexRef` (what a FUTURE real
-   *     check will show) are both left exactly where they were. Collapsing
-   *     is Nicole's whole ask here; it is a visibility toggle, not an
-   *     event that happened to the data.
-   *   - "collapsed" (a result exists but is hidden) -> RE-EXPAND. Flips
-   *     the phase back to "checked" and, same as collapse, touches
-   *     NOTHING else -- no spinner, no FAKE_DELAY_MS, no call to
-   *     `runCheck`. A re-expand is "show me what I already have", and it
-   *     has to render the exact same `checkOutcomeIndex` it hid, every
-   *     time, no matter how many times it's toggled. That is what makes
-   *     "an actual re-check" (the thing that legitimately advances
-   *     `nextOutcomeIndexRef`, inside `runCheck`) a different event from
-   *     "a re-expand" (which must never reach `runCheck` at all).
-   *   - "idle" (no result has ever been produced in this mount) -> the
-   *     only remaining case, and the only one that calls `runCheck()`.
-   *
-   * The one consequence worth being explicit about: because "checked"
-   * always collapses and "collapsed" always re-expands the SAME cached
-   * outcome, once a real check has happened in a given mount there is no
-   * further click that reaches `runCheck()` again -- the rotation's other
-   * two entries ("updated", "unsure") stop being reachable by clicking
-   * this button a second time. That is a direct, unavoidable consequence
-   * of "same outcome on re-expand": any path that let a later click
-   * advance the rotation again would also let it advance on the FIRST
-   * re-expand, which is exactly the bug this ticket exists to prevent.
+   *   - "checked" (a result is currently SHOWING) -> COLLAPSE, and ONLY
+   *     collapse. `checkOutcomeIndex` (what was shown) and
+   *     `nextOutcomeIndexRef` (what the NEXT real check will show) are
+   *     both left exactly where they were -- collapsing is a pure
+   *     visibility toggle, never an event that happens to the data. This
+   *     is the one case this ticket adds, and the only case where a click
+   *     must NOT reach `runCheck()`.
+   *   - every other non-disabled state ("idle", and "collapsed" after a
+   *     dismissal) -> runs a REAL check via `runCheck()`, same as before
+   *     this ticket existed. A check button that a user presses again,
+   *     having hidden the last result, is being asked to check again --
+   *     not to redisplay something stale. `runCheck` is still the only
+   *     place `nextOutcomeIndexRef` advances, so collapsing never
+   *     disturbs the rotation, but resuming from "collapsed" always does,
+   *     exactly as resuming from "idle" always did.
    */
   function handleCheckButtonClick() {
     if (checkPhase === "checked") {
       setCheckPhase("collapsed");
-      return;
-    }
-    if (checkPhase === "collapsed") {
-      setCheckPhase("checked");
       return;
     }
     runCheck();
