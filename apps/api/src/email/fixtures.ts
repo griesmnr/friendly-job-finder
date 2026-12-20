@@ -378,12 +378,12 @@ export const EMAIL_CLASSIFIER_CASES: readonly EmailClassifierCase[] = [
     expectCategory: ["agency_submission", "recruiter_outreach"],
     expectVerdict: "uncertain",
     why:
-      "THE CASE THAT MUST NOT BE GUESSED. 'Passed your details to my contact' could be a real " +
-      "submission or a pre-submission sounding, 'confirm you are still interested before I " +
-      "take it any further' cuts the other way, and the employer is never named at all -- it " +
-      "is only in a quoted subject line. Either category is defensible, which is exactly the " +
-      "40-65 band the preamble describes. Reported as confident in either direction, this is " +
-      "the failure the threshold exists to prevent.",
+      "THE CASE THAT MUST NOT BE GUESSED. 'Passed your details to my contact' reads as " +
+      "agency_submission (applied) or recruiter_outreach (a sounding, not applied), and " +
+      "'confirm you are still interested before I take it any further' cuts the other way. " +
+      "The two readings sit on opposite sides of the applied line; split equally, the applied " +
+      "confidence lands near 50 and correctly flags as uncertain -- the failure the threshold " +
+      "exists to prevent.",
   },
   {
     name: "confirmation_without_employer",

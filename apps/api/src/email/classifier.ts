@@ -617,14 +617,15 @@ export function decideFromReading(
 export const EMAIL_CLASSIFICATION_MODEL = "claude-sonnet-5-5";
 
 /**
- * Hard cap on the reply. The schema is one enum value, one integer, two
- * short strings and one sentence -- a well-formed answer is well under 200
- * tokens -- so this is a ceiling, not a budget, and the only failure mode
- * it has (stop_reason "max_tokens", which parseEmailClassificationResponse
- * turns into a named error) is a reply that has run away. Smaller than
- * scoring's 2000 because this schema is smaller than scoring's; set
- * deliberately rather than copied, since this is the real code-enforced
- * limit on what one email can cost in output tokens -- the expensive kind.
+ * Hard cap on the reply. The schema is a distribution object (seven integers
+ * summing to 100), two short strings and one sentence -- a well-formed answer
+ * is well under 200 tokens -- so this is a ceiling, not a budget, and the only
+ * failure mode it has (stop_reason "max_tokens", which
+ * parseEmailClassificationResponse turns into a named error) is a reply that
+ * has run away. Smaller than scoring's 2000 because this schema is smaller than
+ * scoring's; set deliberately rather than copied, since this is the real
+ * code-enforced limit on what one email can cost in output tokens -- the
+ * expensive kind.
  */
 export const MAX_EMAIL_CLASSIFICATION_OUTPUT_TOKENS = 1500;
 
@@ -1170,8 +1171,8 @@ export function createClaudeEmailClassifier(
                 text: EMAIL_CLASSIFICATION_PREAMBLE,
                 // The cache breakpoint, and it is a MEASURED one rather
                 // than a hopeful one: the eval run's first call reported
-                // cache_creation_input_tokens 2,143 and every call after
-                // it reported cache_read_input_tokens 2,143, so this
+                // cache_creation_input_tokens 2,791 and every call after
+                // it reported cache_read_input_tokens 2,791, so this
                 // prefix does clear the API's minimum cacheable length
                 // (~1,024 tokens) with room to spare. Worth checking
                 // again if the preamble is ever cut down -- a too-short
