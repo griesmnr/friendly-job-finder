@@ -287,6 +287,24 @@ export function GmailScaffoldSection() {
         <Button
           type="button"
           size="sm"
+          variant="secondary"
+          data-testid="gmail-import-scan-button"
+          disabled={importPhase === "scanning"}
+          onClick={handleScanEmail}
+        >
+          {importPhase === "scanning" && (
+            <span
+              aria-hidden="true"
+              data-testid="gmail-import-spinner"
+              className="mr-2 h-3 w-3 animate-spin rounded-full border-2 border-current border-t-transparent"
+            />
+          )}
+          {importPhase === "scanning" ? "Scanning your inbox..." : "Import applications from email"}
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          variant="secondary"
           data-testid="gmail-manual-check-button"
           disabled={checkPhase === "checking"}
           onClick={runCheck}
@@ -299,22 +317,6 @@ export function GmailScaffoldSection() {
             />
           )}
           {checkPhase === "checking" ? "Checking email..." : "Update job statuses from email"}
-        </Button>
-        <Button
-          type="button"
-          size="sm"
-          data-testid="gmail-import-scan-button"
-          disabled={importPhase === "scanning"}
-          onClick={handleScanEmail}
-        >
-          {importPhase === "scanning" && (
-            <span
-              aria-hidden="true"
-              data-testid="gmail-import-spinner"
-              className="mr-2 h-3 w-3 animate-spin rounded-full border-2 border-current border-t-transparent"
-            />
-          )}
-          {importPhase === "scanning" ? "Scanning your inbox..." : "Scan email for applications"}
         </Button>
       </div>
 
