@@ -7,6 +7,7 @@ import {
   type VoluntaryDisclosures,
   isMatchScoreComponents,
 } from "@friendly-job-finder/shared";
+import type { PoolClient } from "pg";
 import { openSecret, sealSecret } from "../crypto/secrets.js";
 // Type-only, so this does NOT create a runtime import cycle with
 // src/integrations/anthropic/usage.ts (which imports recordAiUsageEvent
@@ -14,10 +15,12 @@ import { openSecret, sealSecret } from "../crypto/secrets.js";
 import type { AiUsageEvent } from "../integrations/anthropic/usage.js";
 import type { ScoredJobFields } from "../matching/scoring.js";
 import { MAX_SELECTED_RESUMES_FOR_SCORING } from "../resumes/config.js";
+import { applicationMatchKey } from "../validation/applicationMatchKey.js";
 import { jobTitleKey } from "../validation/jobTitleKey.js";
 import { getPool } from "./client.js";
 import type {
   Application,
+  ApplicationOrigin,
   ApplicationResumeScore,
   GoogleConnection,
   GoogleTokens,
@@ -53,6 +56,8 @@ interface ApplicationRow {
   role: string;
   notes: string | null;
   job_url: string | null;
+  /** Ticket ed55128. Provenance, not capability -- see ApplicationOrigin. */
+  origin: ApplicationOrigin;
   created_at: Date;
   // The six match-scoring columns are GONE from this table as of ticket
   // 2b94cb8 -- see ApplicationResumeScoreRow below.
@@ -93,6 +98,12 @@ const APPLICATION_COLUMNS = {
   role: "role",
   notes: "notes",
   job_url: "job_url",
+  // Ticket ed55128. Five bytes on every dashboard read, unlike the
+  // description column 1797700000000's header refused for the same list --
+  // and the UI ticket that must stop offering "Tailor resume" on a
+  // postingless row needs it there, so fetching it is the point rather
+  // than overhead.
+  origin: "origin",
   created_at: "created_at",
   // The six match-scoring columns (bde55f3, wired in here by 12f2508) were
   // DROPPED from `applications` by ticket 2b94cb8 and are not listed here
@@ -294,6 +305,7 @@ function mapApplicationRow(row: ApplicationRow): Application {
     role: row.role,
     notes: row.notes,
     jobUrl: row.job_url,
+    origin: row.origin,
     createdAt: row.created_at,
   };
 }
@@ -775,16 +787,95 @@ export interface CreateApplicationInput {
   notes?: string | null;
   /** The posting's URL, or omitted/null when there isn't one (see Application.jobUrl). */
   jobUrl?: string | null;
+  /**
+   * Ticket ed55128. Defaults to 'app', which is what every caller that
+   * existed before this ticket means: POST /applications and the tracker
+   * import both put the row there on the user's behalf. The email importer
+   * (epic c7015f7) passes 'email'.
+   *
+   * Passed through as an explicit column value rather than relying on the
+   * column default, so a caller that means 'email' says so in one place and
+   * TypeScript can check it against ApplicationOrigin -- the DEFAULT 'app' in
+   * the migration exists for the rows that were already there, not as the
+   * mechanism this function depends on.
+   */
+  origin?: ApplicationOrigin;
 }
 
 export async function createApplication(input: CreateApplicationInput): Promise<Application> {
   const result = await getPool().query<ApplicationRow>(
-    `INSERT INTO applications (user_id, company, role, notes, job_url)
-     VALUES ($1, $2, $3, $4, $5)
+    `INSERT INTO applications (user_id, company, role, notes, job_url, origin)
+     VALUES ($1, $2, $3, $4, $5, $6)
      RETURNING ${APPLICATION_SELECT}`,
-    [input.userId, input.company, input.role, input.notes ?? null, input.jobUrl ?? null],
+    [
+      input.userId,
+      input.company,
+      input.role,
+      input.notes ?? null,
+      input.jobUrl ?? null,
+      input.origin ?? "app",
+    ],
   );
   return mapApplicationRow(result.rows[0]);
+}
+
+/**
+ * EVERY APPLICATION OF THIS USER'S THAT THE EMAIL IMPORT WOULD CONSIDER THE
+ * SAME APPLICATION as the (company, role) it is about to create -- ticket
+ * ed55128, the SEARCH-THEN-IMPORT direction of the dedup rule.
+ *
+ * THE RULE: a match is equality of companyKey(company) AND roleKey(role)
+ * (src/validation/applicationMatchKey.ts, where the whole rule and every
+ * fold it applies are written out). Nothing fuzzier, nothing looser.
+ *
+ * THE POLICY THIS SERVES, stated here because the caller is a later ticket:
+ * the importer creates a row ONLY when this returns empty. One match or five,
+ * the answer is the same -- already tracked, create nothing -- and that is
+ * deliberately NOT the ambiguity handling createApplicationFromSearch uses.
+ * The difference is that this direction never has to PICK a row: it is
+ * deciding whether to INSERT, and there is no wrong row to mutate. Several
+ * matches do not make "this is already in the tracker" less true.
+ *
+ * DELIBERATELY UNFILTERED BY origin AND BY job_url, which is the whole point
+ * of this direction. The row an incoming email collides with is typically one
+ * live search created, so it HAS a job_url and origin = 'app' --
+ * findApplicationsWithoutJobUrlByCompanyAndRole (the tracker import's
+ * matcher) cannot see it, because that one is restricted to `job_url IS NULL`
+ * for 36e2c49's own reasons. This is the complement, not a duplicate of it.
+ *
+ * ORDERED OLDEST FIRST so the caller's "already tracked as ..." message names
+ * the application the user has had longest, and so the result is stable
+ * across repeat scans -- which are the normal case, not a backfill (Nicole,
+ * 2026-12-20).
+ *
+ * THE CANDIDATE SCAN IS BY user_id ALONE and the key comparison happens in
+ * process. No narrower SQL prefilter is possible without dropping real
+ * matches; see applicationMatchKey.ts's header for why, and for the stored-key
+ * column that is the answer if this ever gets hot.
+ *
+ * `company` and `role` MUST BE THE SAME VALIDATED STRINGS the caller would
+ * hand createApplication -- there is no typeof guard here, unlike
+ * createApplicationFromSearch's (whose inputs come straight off a job
+ * board's JSON). An importer that has not yet decided a company and a role
+ * is the "unsure" case epic c7015f7 rules out: it creates nothing, so it
+ * has no reason to ask this question at all.
+ */
+export async function findApplicationMatchesForEmailImport(
+  userId: string,
+  company: string,
+  role: string,
+): Promise<Application[]> {
+  const wanted = applicationMatchKey(company, role);
+  const result = await getPool().query<ApplicationRow>(
+    `SELECT ${APPLICATION_SELECT}
+     FROM applications
+     WHERE user_id = $1
+     ORDER BY created_at ASC, id ASC`,
+    [userId],
+  );
+  return result.rows
+    .filter((row) => applicationMatchKey(row.company, row.role) === wanted)
+    .map(mapApplicationRow);
 }
 
 /**
@@ -854,6 +945,42 @@ function nullableSnapshotText(value: unknown): string | null {
   return sanitized === "" ? null : sanitized;
 }
 
+/**
+ * Writes ticket 50c8135's posting snapshot for one application, inside the
+ * caller's transaction. Extracted when ticket ed55128 gave
+ * createApplicationFromSearch a second place that needs exactly the same
+ * six sanitized values -- the upgrade path -- so the two cannot drift into
+ * snapshotting different things.
+ *
+ * `ifAbsent` is the ONE difference between the two call sites and each
+ * passes it (or doesn't) for a documented reason; see
+ * createApplicationFromSearch.
+ */
+async function insertPostingSnapshot(
+  client: PoolClient,
+  applicationId: string,
+  posting: SearchPostingSnapshotInput,
+  opts: { ifAbsent?: boolean } = {},
+): Promise<void> {
+  await client.query(
+    `INSERT INTO application_postings
+       (application_id, description, location, location_type, pay_type, commitment)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     ${opts.ifAbsent === true ? "ON CONFLICT (application_id) DO NOTHING" : ""}`,
+    [
+      applicationId,
+      // NOT NULL in the schema: "no description" is stored as the empty
+      // string, which is what NormalizedJob itself uses for a posting
+      // whose source stated none.
+      nullableSnapshotText(posting.description) ?? "",
+      nullableSnapshotText(posting.location),
+      nullableSnapshotText(posting.locationType),
+      nullableSnapshotText(posting.payType),
+      nullableSnapshotText(posting.commitment),
+    ],
+  );
+}
+
 export interface CreateApplicationFromSearchInput {
   userId: string;
   company: string;
@@ -878,6 +1005,82 @@ export interface CreateApplicationFromSearchInput {
  * with its first status event, 'backlog' with source 'search' -- or does
  * nothing and returns null when this user already has an application with
  * this exact job_url.
+ *
+ * -----------------------------------------------------------------------
+ * UPGRADE IN PLACE (ticket ed55128): WHAT NULL MEANS NOW
+ * -----------------------------------------------------------------------
+ *
+ * There is a third outcome as of ed55128, and it also returns null. Before
+ * inserting, this looks for ONE application of this user's that the email
+ * importer created, that has no job_url, and whose (company, role) matches
+ * this posting under the dedup rule in
+ * src/validation/applicationMatchKey.ts. If it finds exactly one, it
+ * UPGRADES that row instead of inserting a new one: writes this posting's
+ * job_url onto it and gives it the application_postings snapshot it never
+ * had.
+ *
+ * WHY UPGRADE RATHER THAN DEDUPE-AWAY OR DUPLICATE. The imported row and
+ * this posting are the same application, and this posting carries exactly
+ * the two things the imported row lacks -- a URL and a snapshot. Both are
+ * ADDITIVE: the target has job_url IS NULL and no posting row, so writing
+ * them conflicts with nothing and overwrites nothing. Everything the user
+ * actually owns -- her notes, her status events, her created_at, the fact
+ * that she applied in March -- survives untouched, which a delete-and-
+ * recreate would destroy and a duplicate would split in half (one row with
+ * her real history, one fresh 'backlog' row, which is precisely the
+ * duplicate problem she is escaping between Claude Duet and this app).
+ *
+ * And it is the USEFUL answer, not merely the tidy one: the upgraded
+ * application now has a posting, so it becomes scoreable and tailorable,
+ * because that capability is the presence of an application_postings row
+ * (findUnscoredScorePairsForUser and the tailoring read path both INNER JOIN
+ * it) and nothing else. A second-class row stops being second-class.
+ *
+ * ORIGIN IS NOT CHANGED BY AN UPGRADE. The row stays origin = 'email'
+ * forever: where it came from did not change when what it knows did. See
+ * ApplicationOrigin in ./types.js -- a reader that wants to know what a row
+ * can DO must join application_postings, never read origin.
+ *
+ * EXACTLY ONE CANDIDATE, OR NO UPGRADE. Two matching imported rows means we
+ * cannot know which one this posting belongs to, and mutating the wrong one
+ * silently attaches a URL to an application it is not about. So the
+ * ambiguous case upgrades nothing and falls through to the ordinary INSERT,
+ * which produces a visible extra row the user can delete -- the rule errs
+ * toward duplicates over merges, for the reasons set out in
+ * applicationMatchKey.ts.
+ *
+ * SCOPED TO origin = 'email' ON PURPOSE. A URL-less MANUAL application is
+ * not upgraded, even when it matches. 36e2c49's second review round
+ * established that a URL-less row may deliberately be a referral or a
+ * "heard from someone" note for a DIFFERENT opening at the same company and
+ * title (tracker-export-README.md's Zillow collision), and made "a URL-less
+ * entry can only ever match a URL-less row" an invariant to stop exactly
+ * that merge. Restricting the upgrade to rows the importer created leaves
+ * that invariant alone and means this ticket changes the behaviour of NO row
+ * that exists today -- every pre-existing row is origin = 'app'.
+ *
+ * NO STATUS EVENT IS ADDED BY AN UPGRADE, and that is deliberate: the
+ * imported application already has its own status history, which may well be
+ * 'applied' or further. Appending a 'backlog' event would re-open an
+ * application the user has already sent.
+ *
+ * THE RACE IS CLOSED BY THE UPDATE'S OWN PREDICATE, not by the SELECT. Two
+ * overlapping runs can both read the same candidate; the `AND job_url IS
+ * NULL` on the UPDATE means only one of them can claim it (Postgres
+ * serialises the two on that single row and re-evaluates the predicate for
+ * the loser, who sees zero rows affected and falls through to the insert
+ * path, where the unique index finishes the job). No FOR UPDATE, no
+ * multi-row lock, and therefore no lock-ordering deadlock between two runs
+ * for the same user.
+ *
+ * THE UPDATE CAN ALSO LOSE TO THE UNIQUE INDEX, which the predicate does
+ * not cover (fable review of ed55128): if this user ALREADY tracks this
+ * job_url on some other row, writing it onto the candidate raises
+ * unique_violation -- an UPDATE has no ON CONFLICT. That is handled with a
+ * savepoint at the call site below, and resolves the same way the insert
+ * path resolves a known URL: already tracked, return null, the imported row
+ * stays URL-less as a visible duplicate. See the inline comment for how the
+ * situation arises and why it must not surface as a failed posting.
  *
  * DEDUP IS THE INSERT ITSELF. `ON CONFLICT ... DO NOTHING` against the
  * UNIQUE applications_user_id_job_url_idx (made unique by the
@@ -920,12 +1123,98 @@ export async function createApplicationFromSearch(
   const client = await getPool().connect();
   try {
     await client.query("BEGIN");
+
+    // ---- ed55128: upgrade an imported application in place, if there is
+    // exactly one this posting unambiguously belongs to. See this
+    // function's doc comment for every part of why. ----
+    //
+    // THE typeof GUARD IS NOT DEAD CODE, however the declared types read.
+    // company/role originate in third-party JSON and reach this function
+    // with whatever an adapter actually produced -- src/search/run.ts
+    // guards both with exactly this check before passing them on (and
+    // nullableSnapshotText below accepts `unknown` for the same stated
+    // reason), and a real adapter reporting a null company is in
+    // test/search-run.test.ts. The dedup rule is defined over text: a
+    // non-string company or role has no match key, so there is nothing to
+    // compare it to. Skipping straight to the insert leaves such a value
+    // behaving exactly as it did before this ticket -- Postgres decides,
+    // and the failure is that posting's own, not the run's.
+    if (typeof input.company === "string" && typeof input.role === "string") {
+      const candidates = await client.query<ApplicationRow>(
+        `SELECT ${APPLICATION_SELECT}
+         FROM applications
+         WHERE user_id = $1 AND job_url IS NULL AND origin = $2
+         ORDER BY created_at ASC, id ASC`,
+        [input.userId, "email" satisfies ApplicationOrigin],
+      );
+      const wantedKey = applicationMatchKey(input.company, input.role);
+      const matches = candidates.rows.filter(
+        (row) => applicationMatchKey(row.company, row.role) === wantedKey,
+      );
+      if (matches.length === 1) {
+        // The predicate, not the read above, is what makes this safe
+        // against an overlapping run: the loser of that race affects zero
+        // rows and falls through to the ordinary insert below.
+        //
+        // THE SAVEPOINT IS FOR THE OTHER WAY THIS UPDATE CAN FAIL (fable
+        // review of ed55128): this user may ALREADY track input.jobUrl on
+        // a different row. The INSERT below absorbs that with ON CONFLICT
+        // DO NOTHING; an UPDATE has no such clause, so writing the URL onto
+        // the candidate raises 23505 against applications_user_id_job_url_idx
+        // -- which inside this BEGIN block would poison the transaction and
+        // reach runJobSearch as a failed posting (class 23, so
+        // isPostingDataError files it as the posting's own fault) on EVERY
+        // run from then on, for a posting that is in fact tracked. How it
+        // arises: a searched row holds URL X under one title; the board or
+        // the confirmation email later renders the same posting under
+        // another; the importer, unable to match the searched row under the
+        // new title, creates an imported row for it; the next run finds X
+        // under the new title and picks that imported row as its candidate.
+        // Rolling back to the savepoint lets the transaction continue to
+        // the insert path, which gives the honest answer -- already
+        // tracked, null -- and leaves the imported row URL-less as the
+        // rule's deliberate, visible duplicate rather than a silent merge.
+        await client.query("SAVEPOINT ed55128_upgrade");
+        let claimedCount = 0;
+        try {
+          const claimed = await client.query(
+            "UPDATE applications SET job_url = $1 WHERE id = $2 AND job_url IS NULL",
+            [input.jobUrl, matches[0].id],
+          );
+          claimedCount = claimed.rowCount ?? 0;
+        } catch (err) {
+          if ((err as { code?: unknown }).code !== "23505") throw err;
+          await client.query("ROLLBACK TO SAVEPOINT ed55128_upgrade");
+        }
+        if (claimedCount === 1) {
+          await insertPostingSnapshot(client, matches[0].id, input.posting, {
+            // Unlike the create path below, this application_id is NOT one
+            // this transaction just made, so a snapshot could already
+            // exist (an application with a posting but no URL is not a
+            // shape anything writes today, but it is not a shape the
+            // schema forbids). Absorbing that keeps the URL upgrade, which
+            // is the half that cannot be recovered any other way, instead
+            // of failing the whole posting over a snapshot we would only
+            // be re-stating.
+            ifAbsent: true,
+          });
+          await client.query("COMMIT");
+          // Not a NEW application: the user already had this one, and the
+          // caller counts what it returns as newly created. Scoring for
+          // the pair it just became eligible for is picked up by the
+          // re-score sweep (src/search/missingScores.ts), which selects
+          // precisely "has a posting, has no score row".
+          return null;
+        }
+      }
+    }
+
     const inserted = await client.query<ApplicationRow>(
-      `INSERT INTO applications (user_id, company, role, job_url)
-       VALUES ($1, $2, $3, $4)
+      `INSERT INTO applications (user_id, company, role, job_url, origin)
+       VALUES ($1, $2, $3, $4, $5)
        ON CONFLICT (user_id, job_url) WHERE job_url IS NOT NULL DO NOTHING
        RETURNING ${APPLICATION_SELECT}`,
-      [input.userId, input.company, input.role, input.jobUrl],
+      [input.userId, input.company, input.role, input.jobUrl, "app" satisfies ApplicationOrigin],
     );
     if (inserted.rows.length === 0) {
       await client.query("ROLLBACK");
@@ -944,23 +1233,9 @@ export async function createApplicationFromSearch(
     // the application_id is the one this transaction just inserted, so a
     // conflict here would mean a snapshot for an application that did not
     // exist a statement ago, which is a bug worth the raised error rather
-    // than something to absorb.
-    await client.query(
-      `INSERT INTO application_postings
-         (application_id, description, location, location_type, pay_type, commitment)
-       VALUES ($1, $2, $3, $4, $5, $6)`,
-      [
-        application.id,
-        // NOT NULL in the schema: "no description" is stored as the empty
-        // string, which is what NormalizedJob itself uses for a posting
-        // whose source stated none.
-        nullableSnapshotText(input.posting.description) ?? "",
-        nullableSnapshotText(input.posting.location),
-        nullableSnapshotText(input.posting.locationType),
-        nullableSnapshotText(input.posting.payType),
-        nullableSnapshotText(input.posting.commitment),
-      ],
-    );
+    // than something to absorb. (The ed55128 upgrade path above passes
+    // ifAbsent for the opposite reason -- see there.)
+    await insertPostingSnapshot(client, application.id, input.posting);
     await client.query("COMMIT");
     return application;
   } catch (err) {

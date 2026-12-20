@@ -19,6 +19,42 @@ export interface User {
   createdAt: Date;
 }
 
+/**
+ * WHERE AN APPLICATION CAME FROM (ticket ed55128, epic c7015f7 section 1).
+ * Mirrors the applications_origin_check CHECK constraint -- see migration
+ * 1798000000000's header, which carries the full argument; the short version:
+ *
+ *  - "app": the app or its user put this record here. Live search
+ *    (createApplicationFromSearch), the user's own POST /applications
+ *    (createApplication), or the tracker import. DELIBERATELY COARSE: no
+ *    finer value is true of every row that existed before the column did,
+ *    and the search-vs-manual split can still be derived later from
+ *    status_events.source if anything ever needs it.
+ *  - "email": found by scanning the user's mailbox (epic c7015f7's importer).
+ *
+ * THIS IS PROVENANCE, NOT CAPABILITY. It does not say whether an application
+ * can be scored or tailored -- that is `EXISTS (SELECT 1 FROM
+ * application_postings WHERE application_id = ...)`, which is already false
+ * for every hand-typed application too, and which an upgraded imported
+ * application makes TRUE while keeping origin = 'email' forever. Reading this
+ * column to decide what a row can do is wrong in both directions at once;
+ * the migration header spells out how.
+ *
+ * Lives here rather than in packages/shared because nothing on the wire
+ * carries it yet: GET /applications's response shape is untouched by this
+ * ticket, and the UI treatment of imported rows is its own ticket. When that
+ * ticket needs it client-side, it moves to packages/shared the way
+ * StatusEventSource did -- and adding a value here still does not widen the
+ * CHECK, which needs its own migration.
+ */
+export type ApplicationOrigin = "app" | "email";
+
+export const APPLICATION_ORIGINS: readonly ApplicationOrigin[] = ["app", "email"];
+
+export function isApplicationOrigin(value: string): value is ApplicationOrigin {
+  return (APPLICATION_ORIGINS as readonly string[]).includes(value);
+}
+
 export interface Application {
   id: string;
   userId: string;
@@ -36,6 +72,8 @@ export interface Application {
    * anything else here starts rendering or redirecting on it too.
    */
   jobUrl: string | null;
+  /** See ApplicationOrigin above: provenance, never capability. */
+  origin: ApplicationOrigin;
   createdAt: Date;
   // NO MATCH-SCORING FIELDS HERE ANY MORE (ticket 2b94cb8, epic 2876bb5).
   // matchScore/rationale/levelFit/levelFitNote/strengths/gaps used to live

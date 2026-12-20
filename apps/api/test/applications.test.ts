@@ -1448,7 +1448,7 @@ describe("schema drift guards (ticket 9758507, following f33049c's job_url findi
   // ApplicationRow/Application, update BOTH of these tests' expected
   // column lists and the fixture below -- that is the maintenance cost of
   // a hand-maintained guard, traded deliberately for not needing a bigger
-  // framework for this table (7 columns as of ticket 2b94cb8, which moved
+  // framework for this table (8 columns as of ticket ed55128; 7 as of ticket 2b94cb8, which moved
   // the six match-scoring columns out to their own table -- guarded the
   // same way in test/application-resume-scores.test.ts).
 
@@ -1479,6 +1479,9 @@ describe("schema drift guards (ticket 9758507, following f33049c's job_url findi
       "role",
       "notes",
       "job_url",
+      // Ticket ed55128 (migration 1798000000000): provenance, not
+      // capability -- see ApplicationOrigin in src/db/types.ts.
+      "origin",
       "created_at",
     ].sort();
 
@@ -1512,11 +1515,16 @@ describe("schema drift guards (ticket 9758507, following f33049c's job_url findi
     expect(application.role).toBe("Staff Engineer");
     expect(application.notes).toBe("some notes");
     expect(application.jobUrl).toBe("https://example.com/drift-guard-job");
+    // createApplication was called without an `origin`, so this is also the
+    // assertion that its default really is 'app' (ticket ed55128) rather
+    // than reading back undefined from a SELECT that forgot the column.
+    expect(application.origin).toBe("app");
     expect(application.createdAt).toBeInstanceOf(Date);
-    // And nothing else: an Application is EXACTLY these seven fields as of
-    // ticket 2b94cb8. `toEqual` on the whole object is what would catch a
-    // stale match-scoring field left on the type and quietly read back as
-    // `undefined` from a table that no longer has the column.
+    // And nothing else: an Application is EXACTLY these eight fields as of
+    // ticket ed55128 (seven as of 2b94cb8, plus origin). `toEqual` on the
+    // whole object is what would catch a stale match-scoring field left on
+    // the type and quietly read back as `undefined` from a table that no
+    // longer has the column.
     expect(application).toEqual({
       id: created.id,
       userId: user.id,
@@ -1524,6 +1532,7 @@ describe("schema drift guards (ticket 9758507, following f33049c's job_url findi
       role: "Staff Engineer",
       notes: "some notes",
       jobUrl: "https://example.com/drift-guard-job",
+      origin: "app",
       createdAt: application.createdAt,
     });
   });
