@@ -105,6 +105,16 @@ import { cn } from "@/lib/utils";
  * per-item approval, not weakened -- she decides each row individually,
  * same as before. The only thing that changed is WHEN the decision takes
  * effect (immediately) rather than WHETHER it's per-item (it still is).
+ *
+ * TICKET 260d8e7 (Nicole, verbatim: "if somebody has the job statuses from
+ * email and they hit it and it's showing all that, I don't want them to
+ * have to go to done if they don't want to see it anymore. Can that button
+ * be a thing that they can hit again to collapse it?"): clicking
+ * "Update job statuses from email" while its result is showing now
+ * collapses that result back to buttons-only -- a second way out, purely
+ * additive, alongside the import flow's existing "Done" (which this ticket
+ * does not touch; see checkPhase's own comment below for why "collapsed"
+ * is a fourth phase and not a reuse of "idle").
  */
 
 type CheckOutcome =
@@ -119,7 +129,17 @@ type CheckOutcome =
  * file's own module comment on why that has to be the common case shown,
  * not an afterthought.
  */
-const CHECK_OUTCOMES: readonly CheckOutcome[] = [
+/**
+ * Exported (only) so DashboardPage.test.tsx can assert the "updated" and
+ * "unsure" rotation entries' honest wording directly. TICKET 260d8e7 made
+ * those two entries unreachable by clicking the button a second time within
+ * one mount (see `handleCheckButtonClick`'s comment below for why that is
+ * an unavoidable consequence, not an oversight) -- so the pre-existing
+ * coverage of their wording, which used to come from clicking through the
+ * rotation live, has to come from here instead, or it quietly stops
+ * existing.
+ */
+export const CHECK_OUTCOMES: readonly CheckOutcome[] = [
   { kind: "no_changes" },
   { kind: "updated", company: "Vercel", role: "Platform Engineer", newStatusLabel: "Heard back" },
   { kind: "unsure", unmatchedCount: 1 },
@@ -172,7 +192,8 @@ type ImportDecision = "pending" | "approved" | "rejected";
  */
 type ImportPhase = "idle" | "scanning" | "found";
 
-function readableCheckOutcome(outcome: CheckOutcome): string {
+/** Exported for the same test-only reason as `CHECK_OUTCOMES` above. */
+export function readableCheckOutcome(outcome: CheckOutcome): string {
   switch (outcome.kind) {
     case "no_changes":
       return "no changes";
@@ -183,9 +204,25 @@ function readableCheckOutcome(outcome: CheckOutcome): string {
   }
 }
 
+/**
+ * TICKET 260d8e7: "collapsed" is its own phase, not a reuse of "idle".
+ *
+ * A reuse would mean: clicking while collapsed falls into the exact same
+ * branch as clicking while truly-never-checked, i.e. it would call
+ * `runCheck()` again -- consuming `nextOutcomeIndexRef` and showing the
+ * NEXT rotation entry, not the one that was just hidden. That is precisely
+ * the wrong behaviour this ticket calls out by name: "Expand -> collapse ->
+ * expand must show the SAME outcome the second time". So "collapsed" has
+ * to be a state distinguishable from "idle" even though the two render
+ * identically (buttons only) -- see `handleCheckButtonClick` below for the
+ * actual decision this buys: a re-expand is a pure visibility flip of an
+ * already-settled result, never a new check.
+ */
+type CheckPhase = "idle" | "checking" | "checked" | "collapsed";
+
 export function GmailScaffoldSection() {
   // ---- Status-check sub-section (previews ticket 904e7bc) ----
-  const [checkPhase, setCheckPhase] = useState<"idle" | "checking" | "checked">("idle");
+  const [checkPhase, setCheckPhase] = useState<CheckPhase>("idle");
   // `null` until the first check settles -- the INDEX ACTUALLY SHOWN, kept
   // separate from `nextOutcomeIndexRef` below precisely so the first
   // settled check shows CHECK_OUTCOMES[0] ("no_changes", the honest common
@@ -223,6 +260,53 @@ export function GmailScaffoldSection() {
       setCheckOutcomeIndex(index);
       setCheckPhase("checked");
     }, FAKE_DELAY_MS);
+  }
+
+  /**
+   * TICKET 260d8e7 -- THE DECISION, spelled out, because the ticket itself
+   * warns this is "where this gets botched":
+   *
+   * The single button now has three distinct jobs depending on
+   * `checkPhase`, and only one of them is "go fetch a fresh result":
+   *
+   *   - "checked" (a result is currently SHOWING) -> COLLAPSE. Flips the
+   *     phase to "collapsed" and touches NOTHING else: `checkOutcomeIndex`
+   *     (what was shown) and `nextOutcomeIndexRef` (what a FUTURE real
+   *     check will show) are both left exactly where they were. Collapsing
+   *     is Nicole's whole ask here; it is a visibility toggle, not an
+   *     event that happened to the data.
+   *   - "collapsed" (a result exists but is hidden) -> RE-EXPAND. Flips
+   *     the phase back to "checked" and, same as collapse, touches
+   *     NOTHING else -- no spinner, no FAKE_DELAY_MS, no call to
+   *     `runCheck`. A re-expand is "show me what I already have", and it
+   *     has to render the exact same `checkOutcomeIndex` it hid, every
+   *     time, no matter how many times it's toggled. That is what makes
+   *     "an actual re-check" (the thing that legitimately advances
+   *     `nextOutcomeIndexRef`, inside `runCheck`) a different event from
+   *     "a re-expand" (which must never reach `runCheck` at all).
+   *   - "idle" (no result has ever been produced in this mount) -> the
+   *     only remaining case, and the only one that calls `runCheck()`.
+   *
+   * The one consequence worth being explicit about: because "checked"
+   * always collapses and "collapsed" always re-expands the SAME cached
+   * outcome, once a real check has happened in a given mount there is no
+   * further click that reaches `runCheck()` again -- the rotation's other
+   * two entries ("updated", "unsure") stop being reachable by clicking
+   * this button a second time. That is a direct, unavoidable consequence
+   * of "same outcome on re-expand": any path that let a later click
+   * advance the rotation again would also let it advance on the FIRST
+   * re-expand, which is exactly the bug this ticket exists to prevent.
+   */
+  function handleCheckButtonClick() {
+    if (checkPhase === "checked") {
+      setCheckPhase("collapsed");
+      return;
+    }
+    if (checkPhase === "collapsed") {
+      setCheckPhase("checked");
+      return;
+    }
+    runCheck();
   }
 
   const currentOutcome = checkOutcomeIndex !== null ? CHECK_OUTCOMES[checkOutcomeIndex] : null;
@@ -307,7 +391,7 @@ export function GmailScaffoldSection() {
           variant="secondary"
           data-testid="gmail-manual-check-button"
           disabled={checkPhase === "checking"}
-          onClick={runCheck}
+          onClick={handleCheckButtonClick}
         >
           {checkPhase === "checking" && (
             <span

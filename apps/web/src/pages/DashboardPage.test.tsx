@@ -11,6 +11,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { CHECK_OUTCOMES, readableCheckOutcome } from "@/components/dashboard/GmailScaffoldSection";
 import { STATUS_ROW_ACCENT_CLASS } from "@/components/dashboard/statusVisuals";
 import { FIRST_SEARCH_PREFS_SAVE_FLAG } from "@/pages/PreferencesPage";
 import DashboardPage, {
@@ -8430,10 +8431,34 @@ describe("DashboardPage", () => {
         }
       });
 
-      it("cycles to 'updated 1 application' on a second check, then to the honest 'unsure' case on a third", async () => {
+      /**
+       * TICKET 260d8e7 (Nicole: "Can that button be a thing that they can
+       * hit again to collapse it?"): clicking the check button while its
+       * result is showing now collapses it back to buttons-only, and
+       * clicking it again from there re-expands the SAME result.
+       *
+       * This replaces the old "cycles to 'updated'... then 'unsure'" test,
+       * which clicked this exact button three times in a row and expected
+       * three DIFFERENT outcomes. That expectation is now wrong on
+       * purpose: the ticket's own explicit acceptance criterion is
+       * "Expand -> collapse -> expand shows the same outcome, not the next
+       * one" -- i.e. exactly this three-click sequence, with the opposite
+       * assertion. A naive "collapse" that secretly reuses the idle
+       * click-path (and therefore calls `runCheck` again) would make this
+       * test fail by advancing to "updated" on the third click; see
+       * `handleCheckButtonClick`'s comment in GmailScaffoldSection.tsx for
+       * why that path is wrong, and the "rotation's 'updated' and
+       * 'unsure' entries" test below for where their wording is still
+       * covered now that clicking can no longer reach them.
+       */
+      it("collapses the result on a second click, then shows the SAME outcome on re-expand -- not the next rotation entry", async () => {
         vi.useFakeTimers({ shouldAdvanceTime: true });
         try {
-          fireEvent.click(screen.getByTestId("gmail-manual-check-button"));
+          const checkButton = screen.getByTestId("gmail-manual-check-button");
+
+          // Expand (the first, real check): settles on the rotation's
+          // honest opener.
+          fireEvent.click(checkButton);
           await act(async () => {
             await vi.advanceTimersByTimeAsync(1000);
           });
@@ -8442,29 +8467,103 @@ describe("DashboardPage", () => {
             "no_changes",
           );
 
-          fireEvent.click(screen.getByTestId("gmail-manual-check-button"));
-          await act(async () => {
-            await vi.advanceTimersByTimeAsync(1000);
-          });
-          const updatedLine = screen.getByTestId("gmail-check-status-line");
-          expect(updatedLine).toHaveAttribute("data-outcome", "updated");
-          expect(updatedLine).toHaveTextContent("updated 1 application");
+          // Collapse: the line disappears, the button stays enabled with
+          // its unchanged label, and this must NOT be a fresh check --
+          // nothing to await, no spinner should appear.
+          fireEvent.click(checkButton);
+          expect(screen.queryByTestId("gmail-check-status-line")).not.toBeInTheDocument();
+          expect(screen.queryByTestId("gmail-check-checking")).not.toBeInTheDocument();
+          expect(checkButton).toBeEnabled();
+          expect(checkButton).toHaveTextContent("Update job statuses from email");
 
-          fireEvent.click(screen.getByTestId("gmail-manual-check-button"));
-          await act(async () => {
-            await vi.advanceTimersByTimeAsync(1000);
-          });
-          // THE HONEST "UNSURE" CASE (904e7bc's own acceptance criterion):
-          // an email existed but couldn't be confidently attributed, so
-          // nothing changed, and the line must say so rather than
-          // silently reporting "no changes" as if nothing had been seen.
-          const unsureLine = screen.getByTestId("gmail-check-status-line");
-          expect(unsureLine).toHaveAttribute("data-outcome", "unsure");
-          expect(unsureLine).toHaveTextContent("no changes");
-          expect(unsureLine).toHaveTextContent("couldn't be matched confidently");
+          // Re-expand: THE ASSERTION MOST LIKELY TO BE MISSING. Same
+          // outcome as before collapsing, shown instantly (no settling
+          // delay needed, because this is not a new check).
+          fireEvent.click(checkButton);
+          const reExpandedLine = screen.getByTestId("gmail-check-status-line");
+          expect(reExpandedLine).toHaveAttribute("data-outcome", "no_changes");
+          expect(reExpandedLine).toHaveTextContent("no changes");
+
+          // Do it again. If collapsing or re-expanding advanced
+          // `nextOutcomeIndexRef` even once, this second round-trip would
+          // show "updated" instead of repeating "no_changes".
+          fireEvent.click(checkButton);
+          expect(screen.queryByTestId("gmail-check-status-line")).not.toBeInTheDocument();
+          fireEvent.click(checkButton);
+          expect(screen.getByTestId("gmail-check-status-line")).toHaveAttribute(
+            "data-outcome",
+            "no_changes",
+          );
         } finally {
           vi.useRealTimers();
         }
+      });
+
+      /**
+       * TICKET 260d8e7's other explicit requirement: "While a check is IN
+       * FLIGHT the button stays disabled... a second click must not
+       * cancel a running check or desync the rotation." The button's
+       * `disabled` attribute already prevents the DOM from firing a click
+       * at all here (same as every other disabled-button case in this
+       * file), so this test is about the OUTCOME staying correct through
+       * that window, not about re-implementing the browser's own
+       * disabled-button behaviour.
+       */
+      it("a click while the check is in flight does not cancel it or desync the rotation", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          const checkButton = screen.getByTestId("gmail-manual-check-button");
+
+          fireEvent.click(checkButton);
+          expect(checkButton).toBeDisabled();
+
+          // A click on a disabled native <button> does not dispatch to
+          // React's onClick (same contract jsdom and real browsers share),
+          // so this is a no-op -- proving it stays a no-op, not merely
+          // assuming so.
+          fireEvent.click(checkButton);
+          expect(checkButton).toBeDisabled();
+          expect(screen.getByTestId("gmail-check-checking")).toBeInTheDocument();
+
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(1000);
+          });
+
+          // Settles exactly once, on the rotation's first (honest) entry
+          // -- not skipped ahead, not run twice.
+          const line = screen.getByTestId("gmail-check-status-line");
+          expect(line).toHaveAttribute("data-outcome", "no_changes");
+          expect(checkButton).toBeEnabled();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      /**
+       * TICKET 260d8e7 made `CHECK_OUTCOMES`'s "updated" and "unsure"
+       * entries unreachable by clicking the check button a second time
+       * within one mount (see `handleCheckButtonClick`'s own comment in
+       * GmailScaffoldSection.tsx: a second click either collapses or
+       * re-expands the cached result, and neither ever calls `runCheck`
+       * again). That is a deliberate, unavoidable consequence of "same
+       * outcome on re-expand" -- not a gap -- but it does mean the
+       * pre-existing live-click coverage of these two entries' wording
+       * would otherwise silently disappear. This asserts it directly
+       * against the exported rotation data instead, so 904e7bc's "an
+       * email that cannot be confidently attributed changes nothing, and
+       * says so somewhere the user can see" stays checked even though it
+       * can no longer be reached by clicking through this test file.
+       */
+      it("the rotation's 'updated' and 'unsure' entries still report their honest wording", () => {
+        expect(CHECK_OUTCOMES[0]).toEqual({ kind: "no_changes" });
+        expect(readableCheckOutcome(CHECK_OUTCOMES[1])).toBe("updated 1 application");
+        // THE HONEST "UNSURE" CASE (904e7bc's own acceptance criterion):
+        // an email existed but couldn't be confidently attributed, so
+        // nothing changed, and the wording must say so rather than
+        // silently reporting "no changes" as if nothing had been seen.
+        const unsureText = readableCheckOutcome(CHECK_OUTCOMES[2]);
+        expect(unsureText).toContain("no changes");
+        expect(unsureText).toContain("couldn't be matched confidently");
       });
 
       it("shows a scanning state, then the found list with its honest unmatched-email count", async () => {
@@ -8689,23 +8788,45 @@ describe("DashboardPage", () => {
        * "rejected" per-row states (Added/Skipped) and the post-"Done"
        * idle state to this same rotation, since a restructure is exactly
        * where a coverage hole like that reopens.
+       *
+       * TICKET 260d8e7: this used to loop through all three CHECK_OUTCOMES
+       * entries by clicking the check button three times in a row. That no
+       * longer reaches "updated"/"unsure" (see the "rotation's 'updated'
+       * and 'unsure' entries" test above for why, and where their wording
+       * is covered instead) -- every click past the first now either
+       * collapses or re-expands the SAME cached outcome. So this walks the
+       * states clicking can actually still reach: checking -> checked
+       * (showing) -> collapsed (NEW) -> checked again (re-expanded) --
+       * which is exactly the set of states this ticket added or changed,
+       * and therefore exactly what "extend it to any new state you add"
+       * means here.
        */
       it("keeps every clickable state free of scaffold/mock/fake/preview narration, not just the initial one", async () => {
         vi.useFakeTimers({ shouldAdvanceTime: true });
         try {
-          // All three check outcomes, including the honest "unsure" one.
-          for (const state of ["no_changes", "updated", "unsure"]) {
-            fireEvent.click(screen.getByTestId("gmail-manual-check-button"));
-            expectNoBannedNarration("checking");
-            await act(async () => {
-              await vi.advanceTimersByTimeAsync(1000);
-            });
-            expect(screen.getByTestId("gmail-check-status-line")).toHaveAttribute(
-              "data-outcome",
-              state,
-            );
-            expectNoBannedNarration(`checked/${state}`);
-          }
+          const checkButton = screen.getByTestId("gmail-manual-check-button");
+
+          fireEvent.click(checkButton);
+          expectNoBannedNarration("checking");
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(1000);
+          });
+          expect(screen.getByTestId("gmail-check-status-line")).toHaveAttribute(
+            "data-outcome",
+            "no_changes",
+          );
+          expectNoBannedNarration("checked/no_changes");
+
+          fireEvent.click(checkButton);
+          expect(screen.queryByTestId("gmail-check-status-line")).not.toBeInTheDocument();
+          expectNoBannedNarration("collapsed");
+
+          fireEvent.click(checkButton);
+          expect(screen.getByTestId("gmail-check-status-line")).toHaveAttribute(
+            "data-outcome",
+            "no_changes",
+          );
+          expectNoBannedNarration("checked/no_changes (re-expanded)");
 
           fireEvent.click(screen.getByTestId("gmail-import-scan-button"));
           expectNoBannedNarration("scanning");
