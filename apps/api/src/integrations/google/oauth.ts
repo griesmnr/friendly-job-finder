@@ -239,11 +239,20 @@ export function buildAuthorizationUrl(input: AuthorizationUrlInput): string {
  * truncated text -- leaving a token prefix in the message. Found in review of
  * ticket fe288d1 with a 105-character refresh token after ~245 characters of
  * description: 40 characters of it came through.
+ *
+ * `secrets` is REQUIRED and deliberately has no default. It used to default
+ * to `[]`, which meant a call site opted out of scrubbing by saying nothing
+ * -- and two of the three did, so a hostile `error_description` put a whole
+ * refresh token or client secret into a thrown-then-logged message
+ * (ticket f044794). Required, the compiler enumerates the call sites
+ * instead. Pass every credential the failing request CARRIED, even when the
+ * list is empty for a documented reason: `[]` written out is a decision,
+ * `[]` by omission is an accident.
  */
 function describeOAuthError(
   status: number,
   body: string,
-  secrets: readonly (string | null)[] = [],
+  secrets: readonly (string | null)[],
 ): string {
   let detail = "";
   try {
@@ -477,7 +486,19 @@ export class GoogleTokenResponse {
     const body = await response.text();
 
     if (!response.ok) {
-      throw new GoogleOAuthError(describeOAuthError(response.status, body));
+      // Every credential the form above carried, scrubbed inside
+      // describeOAuthError so the scrub runs before its length cap. The
+      // client secret is the long-lived one; the authorization code and the
+      // PKCE verifier are single-use, but a code is redeemable for a refresh
+      // token while it lives and a verifier is the thing that proves the
+      // redemption is ours -- none of the three belongs in a log line.
+      throw new GoogleOAuthError(
+        describeOAuthError(response.status, body, [
+          input.config.clientSecret,
+          input.code,
+          input.codeVerifier,
+        ]),
+      );
     }
 
     let parsed: unknown;
@@ -790,5 +811,8 @@ export async function revokeGoogleToken(token: string): Promise<boolean> {
   if (response.status === 400 && body.includes("invalid_token")) {
     return true;
   }
-  throw new GoogleOAuthError(describeOAuthError(response.status, body));
+  // `token` is the one value this request carried, and on the path that
+  // matters it is the REFRESH token -- the longest-lived credential this app
+  // holds. Scrubbed inside describeOAuthError, before its length cap.
+  throw new GoogleOAuthError(describeOAuthError(response.status, body, [token]));
 }
