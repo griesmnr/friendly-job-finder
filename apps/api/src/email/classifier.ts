@@ -905,18 +905,36 @@ export function normalizeEmailBody(body: string): string {
  * marker is left alone; only a line that would read, to the model, as the
  * end of the data block is neutralised.
  *
- * WHAT COUNTS AS A LINE HERE IS JAVASCRIPT'S RULE, NOT the wider set
- * HEADER_LINE_BREAK uses below, and the two are deliberately not the same
- * yet. Measured, not assumed: with /m, `^` and `$` match around LF, CR,
- * U+2028 and U+2029, so a forged delimiter separated by either unicode
- * separator IS neutralised here -- but NEL (U+0085), VT and FF are not
- * line terminators to JavaScript, and a delimiter preceded by one of those
- * passes through intact even though UAX #14 calls all three mandatory
- * breaks, which is exactly the argument HEADER_LINE_BREAK is built on. The
- * asymmetry is a scope boundary, not a claim that the body is covered:
- * ticket 66c1859 widened the header helper only, because teaching this
- * regex a wider notion of "line" changes the body text sent to the model
- * and deserves its own ticket and its own review.
+ * WHAT COUNTS AS A LINE HERE IS JAVASCRIPT'S RULE, NOT the wider UAX #14
+ * class HEADER_LINE_BREAK uses below, AND TICKET bb04b50 LOOKED AT WIDENING
+ * IT TO MATCH AND DECIDED NOT TO. Measured, not assumed: with /m, `^` and
+ * `$` match around LF, CR, U+2028 and U+2029, so a forged delimiter
+ * separated by either unicode separator IS neutralised here -- but NEL
+ * (U+0085), VT and FF are not line terminators to JavaScript, and a
+ * delimiter preceded by one of those passes through intact even though UAX
+ * #14 calls all three mandatory breaks.
+ *
+ * THE TWO CONSTANTS FOLLOW DIFFERENT NOTIONS OF "LINE" ON PURPOSE, not by
+ * oversight, and the reason they can is that they protect against different
+ * readers. HEADER_LINE_BREAK exists for whatever parses `From:`/`Subject:`
+ * out of the assembled prompt text downstream of this module -- a reader
+ * this module does not control and cannot assume honours JavaScript's
+ * narrower rule, so it is deliberately widened to UAX #14's rule, the more
+ * conservative of the two notions of "line" a downstream parser might use.
+ * This regex exists for a reader this module DOES get to assume something
+ * about: the model itself, reading the assembled text as English, not
+ * running a regex engine over it. The ce48a37 review tested exactly this --
+ * a delimiter-forging subject separated by a unicode line separator read
+ * IDENTICALLY to the clean baseline (95 vs 96, twice) -- so widening this
+ * class would change the body text sent to the model (a real behaviour
+ * change, not a tidy) for zero measured gain against the one reader that
+ * matters here. Widening HEADER_LINE_BREAK cost nothing comparable: it only
+ * changes how a header value is flattened onto one line, not what the body
+ * says.
+ *
+ * If that measurement ever changes -- a model update that DOES get fooled
+ * by an unflattened NEL/VT/FF delimiter -- this is the constant to widen,
+ * and HEADER_LINE_BREAK_CHARS below is the pattern to copy.
  */
 const EMAIL_MARKER_LINE = /^[ \t]*=== (?:END )?EMAIL ===[ \t]*$/gm;
 
@@ -970,7 +988,14 @@ const HEADER_LINE_BREAK = new RegExp(`[${HEADER_LINE_BREAK_CHARS}]+`, "g");
  * dragged the same pitch from the 90s to 55 -- into the count, with the
  * forged company and role attached. Neither forgery produced a row; both
  * moved the number, and the structural fix costs nothing. The preamble's
- * instruction handles the content; these two handle the framing.
+ * instruction handles the content; these two handle the framing -- BUT NOT
+ * IDENTICALLY. This one runs against HEADER_LINE_BREAK's wider UAX #14
+ * class and catches a forged header after any of CR, LF, NEL, VT, FF,
+ * U+2028 or U+2029. EMAIL_MARKER_LINE, right above, deliberately stops at
+ * JavaScript's narrower set (CR, LF, U+2028, U+2029) and does not catch a
+ * forged `=== EMAIL ===` line after NEL, VT or FF -- see that constant's
+ * comment for why leaving it narrower is the considered choice, not a gap
+ * this one happens to paper over.
  */
 function headerValue(value: string): string {
   return value.replaceAll(HEADER_LINE_BREAK, " ").trim();
