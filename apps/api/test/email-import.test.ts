@@ -19,10 +19,11 @@ import {
   MESSAGE_BUDGET_PER_REQUEST,
   senderDomain,
 } from "../src/email/import/scan.js";
-import type {
-  GmailClient,
-  GmailMessageIdPage,
-  ListMessageIdsInput,
+import {
+  GmailApiError,
+  type GmailClient,
+  type GmailMessageIdPage,
+  type ListMessageIdsInput,
 } from "../src/integrations/google/gmail/client.js";
 import { buildApplicationMailQuery } from "../src/integrations/google/gmail/filter.js";
 import type { GmailMessage } from "../src/integrations/google/gmail/message.js";
@@ -193,6 +194,16 @@ interface FakeMailboxOptions {
    * buildApplicationMailQuery's parentheses exist to prevent.
    */
   honourWindow?: boolean;
+  /**
+   * Called before each listMessageIds answers, with the 1-based call index.
+   * Throwing from it is how the failure tests make Gmail fail at a chosen
+   * point -- the real client turns a 503 into a GmailApiError after its own
+   * retries, so throwing one here is where this double picks up.
+   */
+  onList?: (callIndex: number) => void;
+  /** Called before each getMessage answers. Throwing simulates a message
+   * that has gone (deleted from the mailbox after the listing saw it). */
+  onGet?: (messageId: string, callIndex: number) => void;
 }
 
 /**
@@ -214,6 +225,7 @@ function fakeMailbox(
   box.client = {
     async listMessageIds(input: ListMessageIdsInput): Promise<GmailMessageIdPage> {
       box.listQueries.push(input.query);
+      options.onList?.(box.listQueries.length);
       const afterMatch = /after:(\d+)/.exec(input.query);
       const afterMs = afterMatch === null ? 0 : Number(afterMatch[1]) * 1000;
       const matching = messages
@@ -246,6 +258,7 @@ function fakeMailbox(
     },
     async getMessage(messageId: string): Promise<GmailMessage> {
       box.fetched.push(messageId);
+      options.onGet?.(messageId, box.fetched.length);
       const found = messages.find((m) => m.id === messageId);
       if (found === undefined) throw new Error(`fake mailbox has no message ${messageId}`);
       return gmailMessage(found);
@@ -274,12 +287,19 @@ interface FakeClassifier {
  * returning hand-built verdicts, so the threshold and the applied/not-applied
  * partition exercised here are ce48a37's and not a second copy.
  */
-function fakeClassifier(messages: readonly FakeMessage[]): FakeClassifier {
+function fakeClassifier(
+  messages: readonly FakeMessage[],
+  onClassify?: (callIndex: number) => void,
+): FakeClassifier {
   const bySubject = new Map(messages.map((m) => [m.subject, m.reading]));
   const fake: FakeClassifier = { classifier: null as never, classified: [], seen: [] };
   fake.classifier = {
     async classify(email: ClassifiableEmail): Promise<EmailClassifierOutcome> {
       fake.seen.push(email);
+      // Before the reading is looked up, so a thrown fault costs the same
+      // bookkeeping a real failed Anthropic call would: the attempt is in
+      // `seen`, the success is not in `classified`.
+      onClassify?.(fake.seen.length);
       const reading = bySubject.get(email.subject);
       if (reading === undefined) throw new Error(`no reading scripted for "${email.subject}"`);
       if (reading === "skip") return { status: "skipped", reason: "no_content" };
@@ -311,6 +331,8 @@ interface HarnessOptions extends FakeMailboxOptions {
   messageBudget?: number;
   /** Replaces the classifier entirely -- used by the "feature off" test. */
   classifier?: EmailApplicationClassifier;
+  /** Throwing from this makes the scripted classifier fail on a chosen call. */
+  onClassify?: (callIndex: number) => void;
 }
 
 async function harness(
@@ -329,7 +351,7 @@ async function harness(
   });
 
   const mailbox = fakeMailbox(messages, options);
-  const classifier = fakeClassifier(messages);
+  const classifier = fakeClassifier(messages, options.onClassify);
   const app = buildApp({
     logger: false,
     gmailClientForUser: () => mailbox.client,
@@ -1193,6 +1215,204 @@ describe("POST /email-import/scan/look-further-back", () => {
       payload: { lookbackDays: 365 },
     });
     expect(response.statusCode).toBe(401);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A step that THROWS (ticket d558d48's review defect)
+// ---------------------------------------------------------------------------
+
+describe("a step that fails", () => {
+  it("does not leave a never-listed scan reporting itself complete", async () => {
+    // THE DEFECT, in its purest form. A brand-new scan has an empty queue and
+    // no cursor, which is also what a FINISHED scan looks like -- so without
+    // `pagesFetched > 0` the resume answered 200 complete, did no work, and
+    // told the user a mailbox nobody managed to read had nothing in it.
+    const h = await harness(MIXED_MAILBOX, {
+      onList: (call) => {
+        if (call === 1) throw new GmailApiError(503, "UNAVAILABLE", true, "listing messages");
+      },
+    });
+
+    const failed = await scan(h);
+    expect(failed.statusCode).toBe(502);
+    expect(failed.json().error).toBe("gmail_unavailable");
+
+    // The scan row exists and has listed nothing -- the state the old
+    // completeness check could not tell from "finished".
+    const row = await pool.query<{ pages_fetched: number }>(
+      "SELECT pages_fetched FROM email_import_scans WHERE user_id = $1",
+      [h.userId],
+    );
+    expect(row.rows).toHaveLength(1);
+    expect(row.rows[0].pages_fetched).toBe(0);
+
+    // The promise the failure response makes -- "the scan can be resumed" --
+    // is kept: the resume LISTS and finishes, rather than reporting an empty
+    // mailbox.
+    const resumed = (await resume(h)).json() as ScanJson;
+    expect(resumed.complete).toBe(true);
+    expect(resumed.examinedCount).toBe(5);
+    expect(resumed.rows).toHaveLength(3);
+  });
+
+  it("persists what it already classified, and the resume does not pay for it again", async () => {
+    // Anthropic fails on the third message of the step. The first two have
+    // been paid for; nothing may make the user pay for them twice.
+    const h = await harness(MIXED_MAILBOX, {
+      onClassify: (call) => {
+        if (call === 3) throw new Error("classifier unavailable");
+      },
+    });
+
+    const failed = await scan(h);
+    expect(failed.statusCode).toBe(500);
+    const classifiedBeforeResume = [...h.classifier.classified];
+    expect(classifiedBeforeResume).toHaveLength(2);
+
+    // Both verdicts are on disk, which is what makes the resume free.
+    const stored = await pool.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM email_import_messages WHERE user_id = $1",
+      [h.userId],
+    );
+    expect(stored.rows[0].n).toBe(2);
+
+    // And the walk itself was written back: the failing message is still at
+    // the head of the queue with the two untouched ones behind it, rather
+    // than the queue having rewound to "nothing listed".
+    const walk = await pool.query<{ pending_message_ids: string[]; pages_fetched: number }>(
+      "SELECT pending_message_ids, pages_fetched FROM email_import_scans WHERE user_id = $1",
+      [h.userId],
+    );
+    expect(walk.rows[0].pending_message_ids).toHaveLength(3);
+    expect(walk.rows[0].pages_fetched).toBe(1);
+
+    const resumed = (await resume(h)).json() as ScanJson;
+
+    expect(resumed.complete).toBe(true);
+    expect(resumed.examinedCount).toBe(5);
+    // FIVE classifications for five emails, each exactly once. The two from
+    // the failed step are not among the three the resume did.
+    expect(h.classifier.classified).toHaveLength(5);
+    expect(new Set(h.classifier.classified).size).toBe(5);
+    for (const subject of classifiedBeforeResume) {
+      expect(
+        h.classifier.classified.filter((s) => s === subject),
+        `${subject} was classified more than once`,
+      ).toHaveLength(1);
+    }
+    // The failing message was retried, not skipped, and not duplicated.
+    expect(h.mailbox.fetched).toHaveLength(6);
+  });
+
+  it("persists the counters and the queue a failed step advanced, so the resume does not re-fetch what left no verdict row", async () => {
+    // The half of the rescue write that verdict rows cannot cover. A SKIPPED
+    // message (no subject, no body -- nothing to pay for and nothing to
+    // record) leaves no row at all, so the claim step cannot recognise it on
+    // a later pass. Only the scan row's own counters and shortened queue
+    // remember that it was dealt with.
+    const withSkips: readonly FakeMessage[] = [
+      { ...MIXED_MAILBOX[4], reading: "skip" }, // the digest, newest
+      { ...MIXED_MAILBOX[3], reading: "skip" }, // the agency mail
+      MIXED_MAILBOX[2],
+      MIXED_MAILBOX[1],
+      MIXED_MAILBOX[0],
+    ];
+    const h = await harness(withSkips, {
+      onClassify: (call) => {
+        if (call === 3) throw new Error("classifier unavailable");
+      },
+    });
+
+    expect((await scan(h)).statusCode).toBe(500);
+    const fetchedAfterFailure = h.mailbox.fetched.length;
+    expect(fetchedAfterFailure).toBe(3);
+
+    // THE RESCUE WRITE, read directly: the two skips are counted, the three
+    // messages still to read are queued, and the page that was listed is
+    // recorded -- none of which any verdict row would have remembered.
+    const row = await pool.query<{
+      skipped_count: number;
+      pending_message_ids: string[];
+      pages_fetched: number;
+    }>(
+      "SELECT skipped_count, pending_message_ids, pages_fetched FROM email_import_scans WHERE user_id = $1",
+      [h.userId],
+    );
+    expect(row.rows[0]).toMatchObject({ skipped_count: 2, pages_fetched: 1 });
+    expect(row.rows[0].pending_message_ids).toHaveLength(3);
+
+    const resumed = (await resume(h)).json() as ScanJson;
+
+    expect(resumed.complete).toBe(true);
+    expect(resumed.skippedCount).toBe(2);
+    expect(resumed.examinedCount).toBe(3);
+    // Eight fetches is what a lost rescue write costs: the queue would rewind
+    // to the whole listing and the two skipped messages would be fetched a
+    // second time. Six is every message fetched once, plus the one retry.
+    expect(h.mailbox.fetched).toHaveLength(6);
+  });
+
+  it("a message that has gone from the mailbox costs ZERO classifications per retry, however many times it is retried", async () => {
+    // The closed-laptop case: a message listed before the laptop closed is
+    // deleted before it is fetched. It 404s on every resume -- recognising
+    // that as "gone" is a deliberate follow-up, not this ticket -- but it
+    // must not re-classify everything queued behind it on each attempt.
+    const h = await harness(MIXED_MAILBOX, {
+      onGet: (messageId) => {
+        if (messageId === "m-linear") {
+          throw new GmailApiError(404, "NOT_FOUND", false, "fetching message");
+        }
+      },
+    });
+
+    const first = await scan(h);
+    expect(first.statusCode).toBe(502);
+    // Newest first: the digest and the agency mail are read before the one
+    // that has gone.
+    expect(h.classifier.classified).toHaveLength(2);
+    const paidFor = [...h.classifier.classified];
+    const fetchesAfterFirst = h.mailbox.fetched.length;
+
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const again = await resume(h);
+      expect(again.statusCode, `resume attempt ${attempt}`).toBe(502);
+      // The missing message sits at the head of the queue, so each retry
+      // spends exactly one free failed fetch and nothing else.
+      expect(h.mailbox.fetched.length).toBe(fetchesAfterFirst + attempt);
+      expect(h.classifier.classified, `resume attempt ${attempt} re-classified`).toEqual(paidFor);
+    }
+
+    // And nothing was lost: the two verdicts already paid for are still
+    // stored, and the scan still reports itself unfinished rather than done.
+    const stored = await pool.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM email_import_messages WHERE user_id = $1",
+      [h.userId],
+    );
+    expect(stored.rows[0].n).toBe(2);
+  });
+
+  it("an older scan resumed after a newer one classified its queue pays nothing for those messages", async () => {
+    // Two presses of the button, the second while the first is unfinished.
+    // The older scan's queue was claim-filtered against the verdicts that
+    // existed when it was listed, not the ones that exist now.
+    const h = await harness(MIXED_MAILBOX, { messageBudget: 2 });
+
+    const firstScan = (await scan(h)).json() as ScanJson;
+    expect(firstScan.remaining).toBe(3);
+
+    const secondScan = (await scan(h)).json() as ScanJson;
+    expect(secondScan.scanId).not.toBe(firstScan.scanId);
+    expect(h.classifier.classified).toHaveLength(4);
+
+    // Now the older scan is resumed BY ID -- three ids queued, two of which
+    // the newer scan has since classified.
+    const resumed = (await resume(h, { scanId: firstScan.scanId })).json() as ScanJson;
+
+    expect(resumed.scanId).toBe(firstScan.scanId);
+    expect(h.classifier.classified).toHaveLength(5);
+    expect(new Set(h.classifier.classified).size).toBe(5);
+    expect(resumed.complete).toBe(true);
   });
 });
 

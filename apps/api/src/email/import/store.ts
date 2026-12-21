@@ -57,12 +57,28 @@ export interface EmailImportMessage {
 }
 
 /**
- * A scan is finished when it has nothing left to read AND nothing left to
- * list. Derived in one place on purpose -- see the migration header on why
- * there is no `status` column to disagree with this.
+ * A scan is finished when it has LISTED AT LEAST ONCE, has nothing left to
+ * read, and has nothing left to list. Derived in one place on purpose -- see
+ * the migration header on why there is no `status` column to disagree with
+ * this.
+ *
+ * `pagesFetched > 0` IS LOAD-BEARING AND WAS MISSING (ticket d558d48's
+ * review). A freshly created scan, and a scan whose first step died while
+ * listing, both have an empty queue and no cursor -- which the other two
+ * clauses alone read as "finished". The route answered 200 `complete: true`
+ * with `examinedCount: 0` and did no work: a mailbox nobody managed to read
+ * reported as a mailbox with nothing in it, which is the exact confusion
+ * this feature's counts exist to prevent.
+ *
+ * It is also the same fact the scan step's listing loop already tests
+ * (`pagesFetched === 0` meaning "never listed"), so before this clause
+ * existed there were two spellings of "not started" that disagreed. Now
+ * there is one.
  */
 export function isEmailImportScanComplete(scan: EmailImportScan): boolean {
-  return scan.pendingMessageIds.length === 0 && scan.nextPageToken === null;
+  return (
+    scan.pagesFetched > 0 && scan.pendingMessageIds.length === 0 && scan.nextPageToken === null
+  );
 }
 
 interface ScanRow {

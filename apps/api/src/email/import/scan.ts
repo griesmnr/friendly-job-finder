@@ -317,6 +317,17 @@ export interface EmailImportScanResponse {
  *     one mechanism, both requirements.
  *  3. READ AND CLASSIFY (the only phase that costs anything), up to the
  *     budget, one message at a time.
+ *
+ * EVERY PHASE SURVIVES A THROW, and that is a correctness property rather
+ * than politeness (ticket d558d48's review). Before it, the walk was written
+ * back only at the END of a successful step, so a Gmail 503 or one Anthropic
+ * error threw away the whole step: the route answered "nothing was lost --
+ * the scan can be resumed", and the resume then re-read and RE-CLASSIFIED
+ * every message the failed step had already paid for. A failure in this
+ * feature costs money, so the rule is that work already done is persisted
+ * before the failure is allowed out -- see the catch at the bottom, and the
+ * peek-then-shift in phase 3 that keeps the failing id at the head of the
+ * queue instead of silently dropping it.
  */
 export async function runEmailImportScanStep(
   deps: EmailImportScanDeps,
@@ -351,86 +362,156 @@ export async function runEmailImportScanStep(
     lookbackDays: scan.lookbackDays,
   });
   let listCalls = 0;
-  while (
-    pending.length === 0 &&
-    (pagesFetched === 0 || nextPageToken !== null) &&
-    listCalls < LIST_CALLS_PER_REQUEST
-  ) {
-    listCalls += 1;
-    const page = await gmail.listMessageIds({
-      query,
-      pageSize: LIST_PAGE_SIZE,
-      ...(nextPageToken === null ? {} : { pageToken: nextPageToken }),
-    });
-    pagesFetched += page.pagesFetched;
-    capped = page.capped;
-    nextPageToken = page.nextPageToken;
 
-    const claimed = await claimExaminedMessages(scan.userId, scan.id, page.messageIds);
-    const alreadyExamined = new Set(claimed.map((row) => row.gmailMessageId));
-    for (const id of page.messageIds) {
-      if (!alreadyExamined.has(id)) pending.push(id);
-    }
-  }
-
-  // ---- 3: read and classify, up to the budget ----
-  let examinedThisStep = 0;
-  while (pending.length > 0 && examinedThisStep < budget) {
-    const messageId = pending.shift() as string;
-    examinedThisStep += 1;
-
-    const message = await gmail.getMessage(messageId);
-
-    // THE OUT-OF-WINDOW GUARD. Gmail documents no operator precedence, so
-    // buildApplicationMailQuery's parentheses are reasoned and unproven --
-    // and the failure they prevent is silent, because unparenthesised the
-    // window bound simply stops applying while recent mail still matches.
-    // This turns that from an assumption into an enforced invariant: a
-    // message from before the window the user asked for is refused and
-    // counted, never imported. The counter is the alarm.
-    if (message.receivedAt.getTime() < scan.windowStart.getTime()) {
-      outOfWindowCount += 1;
-      continue;
-    }
-
-    const outcome = await deps.classifier.classify(toClassifiableEmail(message));
-    if (outcome.status === "skipped") {
-      // No call was made, so there is no verdict and no row -- see
-      // EmailClassifierOutcome on why this must never be counted as
-      // uncertain. Deliberately leaves no email_import_messages row, so a
-      // later scan (with the key set, say) examines it for real.
-      skippedCount += 1;
-      continue;
-    }
-
-    const verdict = outcome.verdict;
-    await recordEmailImportVerdict({
-      userId: scan.userId,
+  /**
+   * Writes back whatever the walk has achieved so far. Called on the way out
+   * of a SUCCESSFUL step and, by the catch below, on the way out of a failing
+   * one -- which is the whole point: the two must persist the same thing, so
+   * there is one function rather than two call sites that can drift.
+   */
+  const persistWalk = () =>
+    saveEmailImportScanWalk({
       scanId: scan.id,
-      gmailMessageId: message.id,
-      verdict: verdict.verdict,
-      uncertainReason: verdict.verdict === "uncertain" ? verdict.reason : null,
-      category: verdict.category,
-      applicationConfidence: verdict.applicationConfidence,
-      company: verdict.verdict === "not_application" ? null : verdict.company,
-      role: verdict.verdict === "not_application" ? null : verdict.role,
-      sender: message.sender,
-      senderDomain: senderDomain(message.sender),
-      receivedAt: message.receivedAt,
+      pendingMessageIds: pending,
+      nextPageToken,
+      pagesFetched,
+      capped,
+      skippedCount,
+      outOfWindowCount,
+      windowStart: scan.windowStart,
+      lookbackDays: scan.lookbackDays,
     });
+
+  try {
+    while (
+      pending.length === 0 &&
+      (pagesFetched === 0 || nextPageToken !== null) &&
+      listCalls < LIST_CALLS_PER_REQUEST
+    ) {
+      listCalls += 1;
+      const page = await gmail.listMessageIds({
+        query,
+        pageSize: LIST_PAGE_SIZE,
+        ...(nextPageToken === null ? {} : { pageToken: nextPageToken }),
+      });
+      pagesFetched += page.pagesFetched;
+      capped = page.capped;
+      nextPageToken = page.nextPageToken;
+
+      const claimed = await claimExaminedMessages(scan.userId, scan.id, page.messageIds);
+      const alreadyExamined = new Set(claimed.map((row) => row.gmailMessageId));
+      for (const id of page.messageIds) {
+        if (!alreadyExamined.has(id)) pending.push(id);
+      }
+    }
+
+    // ---- 2b: claim over a queue this step did NOT list ----
+    //
+    // `listCalls === 0` means the queue was carried over from an earlier
+    // step, i.e. this is a resume -- and the ids in it were claim-filtered
+    // against the verdicts that existed THEN, not the ones that exist now.
+    // Another scan of the same mailbox (a second press of the button) can
+    // have classified some of them in between, and re-classifying a message
+    // whose verdict is already paid for is the one mistake this whole design
+    // exists to avoid. One UPDATE, no API call, and skipped entirely on the
+    // common path where the loop above just filled the queue itself.
+    if (listCalls === 0 && pending.length > 0) {
+      const claimed = await claimExaminedMessages(scan.userId, scan.id, pending);
+      if (claimed.length > 0) {
+        const alreadyExamined = new Set(claimed.map((row) => row.gmailMessageId));
+        for (let i = pending.length - 1; i >= 0; i -= 1) {
+          if (alreadyExamined.has(pending[i])) pending.splice(i, 1);
+        }
+      }
+    }
+
+    // ---- 3: read and classify, up to the budget ----
+    //
+    // PEEK, WORK, THEN SHIFT -- never shift first. An id is removed from the
+    // queue only once something durable has happened to it: a verdict row, a
+    // skip counted, or an out-of-window refusal counted. If `getMessage` or
+    // `classify` throws, the id is still at the HEAD of the queue, so the
+    // catch below persists a queue that still contains it and the resume
+    // retries exactly that message and nothing else.
+    //
+    // That ordering is also what bounds the cost of a permanently failing
+    // message: a mail deleted from the mailbox between the listing and the
+    // fetch 404s forever, and because it stays at the head, every retry
+    // spends one (free) failed fetch and ZERO classifications, instead of
+    // re-classifying everything queued behind it on each attempt.
+    // Recognising such a message as gone and counting it -- rather than
+    // leaving the scan stuck on it -- is a deliberate follow-up, not part of
+    // this ticket: it needs a rule for which Gmail failures are permanent,
+    // and that rule belongs with the Gmail client.
+    let examinedThisStep = 0;
+    while (pending.length > 0 && examinedThisStep < budget) {
+      const messageId = pending[0];
+      examinedThisStep += 1;
+
+      const message = await gmail.getMessage(messageId);
+
+      // THE OUT-OF-WINDOW GUARD. Gmail documents no operator precedence, so
+      // buildApplicationMailQuery's parentheses are reasoned and unproven --
+      // and the failure they prevent is silent, because unparenthesised the
+      // window bound simply stops applying while recent mail still matches.
+      // This turns that from an assumption into an enforced invariant: a
+      // message from before the window the user asked for is refused and
+      // counted, never imported. The counter is the alarm.
+      if (message.receivedAt.getTime() < scan.windowStart.getTime()) {
+        outOfWindowCount += 1;
+        pending.shift();
+        continue;
+      }
+
+      const outcome = await deps.classifier.classify(toClassifiableEmail(message));
+      if (outcome.status === "skipped") {
+        // No call was made, so there is no verdict and no row -- see
+        // EmailClassifierOutcome on why this must never be counted as
+        // uncertain. Deliberately leaves no email_import_messages row, so a
+        // later scan (with the key set, say) examines it for real.
+        skippedCount += 1;
+        pending.shift();
+        continue;
+      }
+
+      const verdict = outcome.verdict;
+      await recordEmailImportVerdict({
+        userId: scan.userId,
+        scanId: scan.id,
+        gmailMessageId: message.id,
+        verdict: verdict.verdict,
+        uncertainReason: verdict.verdict === "uncertain" ? verdict.reason : null,
+        category: verdict.category,
+        applicationConfidence: verdict.applicationConfidence,
+        company: verdict.verdict === "not_application" ? null : verdict.company,
+        role: verdict.verdict === "not_application" ? null : verdict.role,
+        sender: message.sender,
+        senderDomain: senderDomain(message.sender),
+        receivedAt: message.receivedAt,
+      });
+      pending.shift();
+    }
+  } catch (err) {
+    // THE RESCUE WRITE. Everything this step achieved before the failure --
+    // the pages listed, the cursor, the counters, the shortened queue -- is
+    // persisted before the error is allowed out, so the resume the route
+    // promises is a real one and does not pay twice.
+    //
+    // A failing rescue must not mask the original error, which is the one
+    // worth reporting: same discipline as the ROLLBACK in
+    // approveEmailImportCandidate. The verdict rows already written are
+    // committed independently of this write, so even a lost rescue only
+    // costs re-FETCHING those messages, never re-classifying them -- the
+    // claim step recognises them.
+    try {
+      await persistWalk();
+    } catch {
+      // Swallowed deliberately; `err` is rethrown below.
+    }
+    throw err;
   }
 
-  const saved = await saveEmailImportScanWalk({
-    scanId: scan.id,
-    pendingMessageIds: pending,
-    nextPageToken,
-    pagesFetched,
-    capped,
-    skippedCount,
-    outOfWindowCount,
-    windowStart: scan.windowStart,
-    lookbackDays: scan.lookbackDays,
-  });
+  const saved = await persistWalk();
 
   return await buildEmailImportScanResponse(saved);
 }

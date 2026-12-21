@@ -218,9 +218,19 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
      *
      * There is deliberately no un-approve: ticket 1957c32 is open and is
      * Nicole's decision, so nothing in this schema or its routes can clear
-     * this column. Cascading on delete is therefore the only way it ever
-     * returns to NULL, and that is correct -- an application that no longer
-     * exists should not leave a message marked as having created it.
+     * this column. IT THEREFORE NEVER RETURNS TO NULL AT ALL. An earlier
+     * draft of this comment said cascading on delete was "the only way it
+     * ever returns to NULL", which is simply wrong about what CASCADE does:
+     * deleting the application deletes the whole message ROW, column
+     * included -- as the migration test asserts directly.
+     *
+     * The real consequence is worth keeping, because it is the one sharp
+     * edge here: deleting an imported application also destroys the verdict
+     * that was paid for to find it, so the next scan re-classifies that
+     * message and offers it again. That is defensible -- the application is
+     * gone, so re-offering it is right -- but it is a cost, and it is why
+     * nothing should start deleting applications in bulk without a thought
+     * for this table.
      */
     application_id: { type: "uuid", references: "applications", onDelete: "CASCADE" },
     created_at: { type: "timestamptz", notNull: true, default: pgm.func("now()") },
