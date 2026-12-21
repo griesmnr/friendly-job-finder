@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildApp } from "../src/app.js";
 import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
 import { generateToken, hashToken } from "../src/auth/tokens.js";
@@ -308,6 +308,40 @@ function fakeClassifier(
     },
   };
   return fake;
+}
+
+/**
+ * Makes the NEXT claim UPDATE fail once, then gets out of the way.
+ *
+ * A transient failure on that one statement is the realistic shape here -- a
+ * pooled connection reset while idle, which pg surfaces as "Connection
+ * terminated unexpectedly" and which the retry then serves from a fresh
+ * connection. It is injected at the pool rather than through a fake
+ * repository because the point is that the REAL claim statement failed partway
+ * through a real step, with everything either side of it working.
+ *
+ * Matched on "UPDATE email_import_messages", which is claimExaminedMessages
+ * and nothing else: recordEmailImportVerdict's statement is an INSERT whose
+ * conflict clause reads "DO UPDATE SET".
+ */
+function failNextClaimOnce(): () => void {
+  // pg's query() is a nine-overload signature and this double neither needs
+  // nor expresses it: it inspects the first argument and delegates the rest
+  // untouched, so one loose call signature is the honest type for it.
+  type LooseQuery = (...args: unknown[]) => Promise<unknown>;
+  const original = pool.query.bind(pool) as unknown as LooseQuery;
+  let fired = false;
+  const spy = vi.spyOn(pool, "query").mockImplementation(((...args: unknown[]) => {
+    const text = typeof args[0] === "string" ? args[0] : "";
+    if (!fired && text.includes("UPDATE email_import_messages")) {
+      fired = true;
+      return Promise.reject(
+        Object.assign(new Error("Connection terminated unexpectedly"), { code: "57P01" }),
+      );
+    }
+    return original(...args);
+  }) as never);
+  return () => spy.mockRestore();
 }
 
 interface Harness {
@@ -1303,6 +1337,47 @@ describe("a step that fails", () => {
     }
     // The failing message was retried, not skipped, and not duplicated.
     expect(h.mailbox.fetched).toHaveLength(6);
+  });
+
+  it("does not advance the cursor past a page whose ids it failed to queue", async () => {
+    // THE REGRESSION THE RESCUE WRITE INTRODUCED. A page is listed, then the
+    // claim UPDATE throws before any id reaches the queue. If the cursor had
+    // already advanced, the rescue would persist "a page listed, nothing to
+    // read, no cursor left" -- and the resume would answer `complete` having
+    // examined nothing, silently skipping a page of mail for good. That is
+    // worse than the bug the rescue fixed, because before it the step was
+    // discarded and the resume re-listed loudly.
+    const h = await harness(MIXED_MAILBOX);
+    const restore = failNextClaimOnce();
+
+    const failed = await scan(h);
+    restore();
+
+    expect(failed.statusCode).toBe(500);
+    expect(h.classifier.classified).toEqual([]);
+
+    // The scan row is at its pre-page values, all three of them together --
+    // `pages_fetched` is the one that discriminates, since a single-page
+    // mailbox leaves the cursor null either way.
+    const row = await pool.query<{
+      pages_fetched: number;
+      next_page_token: string | null;
+      pending_message_ids: string[];
+    }>(
+      `SELECT pages_fetched, next_page_token, pending_message_ids
+       FROM email_import_scans WHERE user_id = $1`,
+      [h.userId],
+    );
+    expect(row.rows[0]).toMatchObject({ pages_fetched: 0, next_page_token: null });
+    expect(row.rows[0].pending_message_ids).toEqual([]);
+
+    // And nothing was lost: the resume re-lists and examines the WHOLE
+    // mailbox, not merely "does not report complete".
+    const resumed = (await resume(h)).json() as ScanJson;
+    expect(resumed.complete).toBe(true);
+    expect(resumed.examinedCount).toBe(5);
+    expect(resumed.rows).toHaveLength(3);
+    expect(resumed.uncertainCount).toBe(1);
   });
 
   it("persists the counters and the queue a failed step advanced, so the resume does not re-fetch what left no verdict row", async () => {

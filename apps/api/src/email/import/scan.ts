@@ -394,15 +394,35 @@ export async function runEmailImportScanStep(
         pageSize: LIST_PAGE_SIZE,
         ...(nextPageToken === null ? {} : { pageToken: nextPageToken }),
       });
-      pagesFetched += page.pagesFetched;
-      capped = page.capped;
-      nextPageToken = page.nextPageToken;
 
       const claimed = await claimExaminedMessages(scan.userId, scan.id, page.messageIds);
       const alreadyExamined = new Set(claimed.map((row) => row.gmailMessageId));
       for (const id of page.messageIds) {
         if (!alreadyExamined.has(id)) pending.push(id);
       }
+
+      // THE CURSOR ADVANCES LAST, AND NOT A LINE EARLIER.
+      //
+      // These three used to sit directly under listMessageIds, which looks
+      // harmless and is not: the claim UPDATE between there and here can
+      // throw -- one pooled connection reset on idle is enough -- and the
+      // rescue write in the catch below would then persist an ADVANCED
+      // cursor for a page whose ids were never queued. The scan row would
+      // read "a page listed, nothing to read, no cursor left", the resume
+      // would answer `complete` having examined nothing, and a page of mail
+      // would be silently skipped for good.
+      //
+      // That is strictly worse than the bug the rescue write fixed: before
+      // the rescue existed, a throw here discarded the step and the resume
+      // simply re-listed. A rescue that persists a half-applied page turns a
+      // loud retry into a quiet loss. So the invariant is that `pending` and
+      // the cursor are only ever written together, and a throw anywhere in
+      // between leaves BOTH at their pre-page values -- the same rule the
+      // peek-then-shift in phase 3 follows for one message, applied to one
+      // page.
+      pagesFetched += page.pagesFetched;
+      capped = page.capped;
+      nextPageToken = page.nextPageToken;
     }
 
     // ---- 2b: claim over a queue this step did NOT list ----
