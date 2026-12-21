@@ -426,6 +426,33 @@ to catch this was the `-a`-less command above, which cannot catch anything.
 So: when reporting the removal of a value, **do not quote the value.** Say
 what shape it was and where it was. The report is itself a commit.
 
+### Related exception: bare `grep` in this shell SKIPS GITIGNORED FILES
+
+`grep` is a shell **function** here, not the binary. `declare -f grep` shows it
+routing to `ugrep` with `--ignore-files -I --exclude-dir=.git`. Measured
+2026-12-21 in a scratch repo with one tracked and one gitignored file both
+containing the same canary:
+
+    grep -rn "canary" .            -> tracked.txt only
+    command grep -rn "canary" .    -> tracked.txt AND ignored.txt
+
+So a working-tree search for a sensitive value **silently skips exactly the
+files most likely to hold it** -- in this repo that is `docx-samples/`,
+`tracker-export-*.json`, `tracker-export-README.md`, `.env` and
+`.worktrees/`. `-I` additionally skips binary files, which is the same hazard
+as the missing `-a` above, and `--exclude-dir=.git` hides the object
+database.
+
+**For any "does this value exist anywhere" question, use `command grep`**, and
+keep the positive control. The control catches the `-a` case but NOT this one:
+a control string that lives in a tracked file is found whether or not ignored
+files are searched. The two traps need separate checks.
+
+An agent on 2026-12-21 also hit the inverse -- bare `grep` returning nothing
+for strings definitely present in a file it was verifying -- and nearly
+concluded a revert had failed. It verified with a `python3` byte comparison
+instead, which is the right instinct.
+
 Lint, test and build filters are unaffected; this is specifically about
 using a token-reducing filter as a search tool. A filter whose job is to
 drop output is the wrong instrument for proving an absence.
