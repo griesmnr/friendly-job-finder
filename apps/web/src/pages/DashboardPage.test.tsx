@@ -3,6 +3,8 @@ import {
   type ApplicationResponse,
   type ApplicationResumeScoreResponse,
   type ApplicationStatusEventResponse,
+  type EmailImportCandidateResponse,
+  type EmailImportScanResponse,
   type ListApplicationsResponse,
   type SearchRunSummaryResponse,
   type SearchStatusResponse,
@@ -28,22 +30,23 @@ import DashboardPage, {
 // not silently rotting) until it is switched back on. The "ApplyBot hidden"
 // describe at the bottom flips it off.
 //
-// Ticket 7b83601: GMAIL_UI_SCAFFOLD_ENABLED gets the OPPOSITE default --
-// `false`, matching the real shipped constant -- because the critical case
-// for that flag is that every pre-existing test in this file (which knows
-// nothing about Gmail scaffolding) keeps proving the dashboard renders none
-// of it. The "Gmail scaffold on the dashboard" describe below is the only
-// place that flips it on.
+// Ticket 7b83601: GMAIL_UI_SCAFFOLD_ENABLED (renamed GMAIL_EMAIL_TOOLS_UI_ENABLED
+// by ticket 0022243 -- see that constant's own comment in lib/features.ts)
+// gets the OPPOSITE default -- `false`, matching the real shipped constant
+// -- because the critical case for that flag is that every pre-existing
+// test in this file (which knows nothing about Gmail scaffolding) keeps
+// proving the dashboard renders none of it. The "Gmail email tools on the
+// dashboard" describe below is the only place that flips it on.
 const featureFlags = vi.hoisted(() => ({
   applybotUiEnabled: true,
-  gmailUiScaffoldEnabled: false,
+  gmailEmailToolsUiEnabled: false,
 }));
 vi.mock("@/lib/features", () => ({
   get APPLYBOT_UI_ENABLED() {
     return featureFlags.applybotUiEnabled;
   },
-  get GMAIL_UI_SCAFFOLD_ENABLED() {
-    return featureFlags.gmailUiScaffoldEnabled;
+  get GMAIL_EMAIL_TOOLS_UI_ENABLED() {
+    return featureFlags.gmailEmailToolsUiEnabled;
   },
 }));
 
@@ -125,7 +128,7 @@ function makeApplication(
 describe("DashboardPage", () => {
   beforeEach(() => {
     featureFlags.applybotUiEnabled = true;
-    featureFlags.gmailUiScaffoldEnabled = false;
+    featureFlags.gmailEmailToolsUiEnabled = false;
     window.history.pushState({}, "", "/dashboard");
   });
 
@@ -8137,10 +8140,10 @@ describe("DashboardPage", () => {
    * component's own state machine (the honest "no changes first" /
    * "unsure" rotation, and the import approve/reject/create flow).
    */
-  describe("Gmail scaffold on the dashboard (ticket 7b83601, GMAIL_UI_SCAFFOLD_ENABLED; ticket c8c57e9 trim + search gate)", () => {
-    const GMAIL_SCAFFOLD_TEST_IDS = [
+  describe("Gmail email tools on the dashboard (ticket 7b83601, GMAIL_EMAIL_TOOLS_UI_ENABLED; ticket c8c57e9 trim + search gate; ticket 0022243 made the import half real)", () => {
+    const GMAIL_SECTION_TEST_IDS = [
       "dashboard-gmail-scaffold",
-      "gmail-scaffold-section",
+      "email-tools-section",
       "gmail-manual-check-button",
       "gmail-import-scan-button",
     ] as const;
@@ -8150,8 +8153,8 @@ describe("DashboardPage", () => {
      * 'scaffold'/'mock'/'fake'/'preview' string in the rendered DOM").
      * Checked against `document.body.textContent`, i.e. what is actually on
      * screen -- not against the source, and not against attributes (the
-     * `gmail-scaffold-*` test ids are deliberately NOT in scope; they are
-     * invisible to a user).
+     * `gmail-*-section`/`dashboard-gmail-scaffold` test ids are deliberately
+     * NOT in scope; they are invisible to a user).
      *
      * Review fix (c8c57e9 adversarial review): this lived inline in the
      * initial-state test only, which meant every state reachable by
@@ -8186,20 +8189,97 @@ describe("DashboardPage", () => {
       };
     }
 
+    /** One POST /email-import/scan or /email-import/scan/resume response body. */
+    function makeScanResponse(
+      overrides: Partial<EmailImportScanResponse> = {},
+    ): EmailImportScanResponse {
+      return {
+        scanId: "scan-1",
+        windowStart: "2026-09-01T00:00:00.000Z",
+        windowEnd: "2026-12-07T10:00:00.000Z",
+        lookbackDays: 90,
+        rows: [],
+        uncertainCount: 0,
+        notApplicationCount: 0,
+        approvedCount: 0,
+        alreadyTrackedCount: 0,
+        skippedCount: 0,
+        outOfWindowCount: 0,
+        examinedCount: 0,
+        oldestReceivedAt: null,
+        remaining: 0,
+        moreToList: false,
+        capped: false,
+        complete: true,
+        senderDomains: [],
+        ...overrides,
+      };
+    }
+
+    /** One approvable row inside a scan response's `rows`. */
+    function makeImportCandidate(
+      overrides: Partial<EmailImportCandidateResponse> = {},
+    ): EmailImportCandidateResponse {
+      return {
+        id: "cand-1",
+        company: "Stripe",
+        role: "Backend Engineer",
+        sender: "careers@stripe.com",
+        senderDomain: "stripe.com",
+        receivedAt: "2026-12-03T00:00:00.000Z",
+        category: "application_confirmation",
+        applicationConfidence: 92,
+        suggestedStatus: "applied",
+        ...overrides,
+      };
+    }
+
     /**
-     * `lastRun` is the one thing each test below varies (null -- never
+     * `lastRun` is the one thing most tests below vary (null -- never
      * searched; a completed run, possibly with zero new applications).
      * Every other endpoint gets a boring, successful response so the rest
      * of the dashboard mounts normally and isn't itself the reason
      * anything is/isn't on screen.
+     *
+     * `handlers` (ticket 0022243) answers the REAL email-import endpoints:
+     * a scan/resume step reaching fetch with no `onScanStep` configured, or
+     * an approve reaching fetch with no `onApprove` configured, throws
+     * immediately rather than falling through to the applications-list
+     * catch-all -- a silent wrong-shape body there would otherwise surface
+     * as a confusing downstream assertion failure instead of a clear "this
+     * test forgot to configure a handler".
      */
-    function mockFetchForGmailSection(lastRun: SearchRunSummaryResponse | null) {
+    function mockFetchForGmailSection(
+      lastRun: SearchRunSummaryResponse | null,
+      handlers: {
+        onScanStep?: () => Promise<Response>;
+        onApprove?: (candidateId: string) => Promise<Response>;
+      } = {},
+    ) {
       const applicationsBody: ListApplicationsResponse = {
         applications: [makeApplication({ id: "1", currentStatus: "applied" })],
         pagination: { limit: 20, offset: 0, total: 1 },
       };
       return vi.fn().mockImplementation((input: RequestInfo | URL) => {
         const url = typeof input === "string" ? input : input.toString();
+
+        if (url.includes("/email-import/candidates/") && url.includes("/approve")) {
+          if (!handlers.onApprove) {
+            throw new Error(
+              "mockFetchForGmailSection: an approve call reached fetch with no onApprove handler configured",
+            );
+          }
+          const match = /\/email-import\/candidates\/([^/]+)\/approve/.exec(url);
+          return handlers.onApprove(match ? decodeURIComponent(match[1]) : "");
+        }
+        if (url.includes("/email-import/scan")) {
+          if (!handlers.onScanStep) {
+            throw new Error(
+              "mockFetchForGmailSection: a scan step reached fetch with no onScanStep handler configured",
+            );
+          }
+          return handlers.onScanStep();
+        }
         if (url.includes("/search/status")) {
           return Promise.resolve(
             jsonResponse({ running: false, lastRun } satisfies SearchStatusResponse),
@@ -8224,8 +8304,96 @@ describe("DashboardPage", () => {
       });
     }
 
-    it("renders nothing from the Gmail scaffold when the flag is off -- the shipped default, so the dashboard stays byte-identical to today", async () => {
-      // featureFlags.gmailUiScaffoldEnabled is already `false` from the
+    /** A FIFO queue of scan-step outcomes -- consumed one per
+     * POST /email-import/scan or /email-import/scan/resume call, in the
+     * order this test expects them to happen. Throws if the component asks
+     * for more steps than the test queued, which is the point: an
+     * unexpected extra call is a bug worth seeing, not silently 200ing. */
+    function queuedScanSteps(
+      steps: ReadonlyArray<
+        | { ok: true; overrides?: Partial<EmailImportScanResponse> }
+        | { ok: false; status: number; error: string; message?: string }
+      >,
+    ): () => Promise<Response> {
+      const queue = [...steps];
+      return async () => {
+        const step = queue.shift();
+        if (!step) {
+          throw new Error(
+            "queuedScanSteps: ran out of queued responses -- the component asked for more scan steps than this test expected",
+          );
+        }
+        if (step.ok) return jsonResponse(makeScanResponse(step.overrides));
+        return jsonResponse(
+          { error: step.error, message: step.message ?? step.error },
+          step.status,
+        );
+      };
+    }
+
+    /** Same idea as queuedScanSteps, for POST .../candidates/:id/approve. */
+    function queuedApprove(
+      entries: ReadonlyArray<{ status: number; body: unknown }>,
+    ): (candidateId: string) => Promise<Response> {
+      const queue = [...entries];
+      return async () => {
+        const entry = queue.shift();
+        if (!entry) {
+          throw new Error("queuedApprove: ran out of queued responses");
+        }
+        return jsonResponse(entry.body, entry.status);
+      };
+    }
+
+    /**
+     * Like queuedScanSteps, but each step's response is held open until
+     * the test explicitly calls `resolveNext` -- needed whenever a test
+     * has to observe an INTERMEDIATE step's render before the next one
+     * starts. queuedScanSteps resolves every step immediately, and every
+     * `await` in the component's own stepping loop is still a genuine
+     * microtask yield -- but with nothing slowing any step down, all of
+     * them can settle inside the SAME microtask flush, before the test's
+     * own `await waitFor(...)` ever gets a turn to poll the DOM. That is
+     * not hypothetical: it is exactly what happened the first time the
+     * capped-note and multi-step-progress tests below were written against
+     * queuedScanSteps -- both raced straight through to the final
+     * `complete: true` step and never observed the intermediate one.
+     */
+    function gatedScanSteps(): {
+      onScanStep: () => Promise<Response>;
+      resolveNext: (
+        outcome:
+          | { ok: true; overrides?: Partial<EmailImportScanResponse> }
+          | { ok: false; status: number; error: string; message?: string },
+      ) => void;
+    } {
+      const pending: Array<(response: Response) => void> = [];
+      return {
+        onScanStep: () =>
+          new Promise<Response>((resolve) => {
+            pending.push(resolve);
+          }),
+        resolveNext: (outcome) => {
+          const resolve = pending.shift();
+          if (!resolve) {
+            throw new Error("gatedScanSteps: no step is currently waiting to be resolved");
+          }
+          if (outcome.ok) {
+            resolve(jsonResponse(makeScanResponse(outcome.overrides)));
+            return;
+          }
+          resolve(
+            jsonResponse(
+              { error: outcome.error, message: outcome.message ?? outcome.error },
+              outcome.status,
+            ),
+          );
+        },
+      };
+    }
+
+    it("renders nothing from the Gmail section when the flag is off -- the shipped default, so the dashboard stays byte-identical to today", async () => {
+      // featureFlags.gmailEmailToolsUiEnabled is already `false` from the
       // outer beforeEach -- not overridden here on purpose, because this
       // is the real shipped default this test has to prove, not a
       // specially-constructed one. A completed run IS present, to prove
@@ -8243,7 +8411,7 @@ describe("DashboardPage", () => {
         await Promise.resolve();
       });
 
-      for (const testId of GMAIL_SCAFFOLD_TEST_IDS) {
+      for (const testId of GMAIL_SECTION_TEST_IDS) {
         expect(screen.queryByTestId(testId)).not.toBeInTheDocument();
       }
       // Untouched neighbours still render, so this isn't a false negative
@@ -8252,7 +8420,7 @@ describe("DashboardPage", () => {
     });
 
     it("renders neither button when the flag is on but the user has never completed a search run (ticket c8c57e9's new gate -- the first thing a freshly nuked account will hit)", async () => {
-      featureFlags.gmailUiScaffoldEnabled = true;
+      featureFlags.gmailEmailToolsUiEnabled = true;
       vi.stubGlobal("fetch", mockFetchForGmailSection(null));
 
       render(<DashboardPage />);
@@ -8264,14 +8432,14 @@ describe("DashboardPage", () => {
         await Promise.resolve();
       });
 
-      for (const testId of GMAIL_SCAFFOLD_TEST_IDS) {
+      for (const testId of GMAIL_SECTION_TEST_IDS) {
         expect(screen.queryByTestId(testId)).not.toBeInTheDocument();
       }
       expect(screen.getByTestId("status-filter-pills")).toBeInTheDocument();
     });
 
     it("renders both buttons, in the right place, once a completed search run exists -- and no banner/scaffold/mock/fake/preview text anywhere", async () => {
-      featureFlags.gmailUiScaffoldEnabled = true;
+      featureFlags.gmailEmailToolsUiEnabled = true;
       vi.stubGlobal("fetch", mockFetchForGmailSection(makeGmailSectionSearchRun()));
 
       render(<DashboardPage />);
@@ -8350,7 +8518,7 @@ describe("DashboardPage", () => {
     });
 
     it("still renders both buttons when the completed run found zero new applications -- 'has searched' is not 'search found something'", async () => {
-      featureFlags.gmailUiScaffoldEnabled = true;
+      featureFlags.gmailEmailToolsUiEnabled = true;
       vi.stubGlobal(
         "fetch",
         mockFetchForGmailSection(makeGmailSectionSearchRun({ newApplicationCount: 0 })),
@@ -8366,18 +8534,18 @@ describe("DashboardPage", () => {
     });
 
     /**
-     * The state-machine coverage moved out of the deleted
-     * GmailScaffoldPage.test.tsx, now driven through the real dashboard
-     * mount (flag on, a completed run present) rather than the deleted
-     * standalone page. Fake timers (shouldAdvanceTime: true) coexist with
-     * the fetch-mock-driven mount the same way they already do elsewhere
-     * in this file (see "Run search now" above) -- real promise
-     * microtasks still resolve; only GmailScaffoldSection's own
-     * FAKE_DELAY_MS setTimeout needs advancing.
+     * 904e7bc is still unbuilt and explicitly out of ticket 0022243's
+     * scope -- "Update job statuses from email" is still exactly the fixed
+     * CHECK_OUTCOMES rotation scaffold ticket bc73c22 built, unchanged by
+     * 0022243. Every test in this describe is UNCHANGED from before 0022243
+     * except for the fetch-mock plumbing it shares with the real import
+     * flow next door, and the three tests that used to assert on BOTH
+     * buttons together, which were split so the import half could move to
+     * its own describe with real network mocks.
      */
-    describe("the buttons' own fake states", () => {
+    describe("the status-check button's fake states (904e7bc, unchanged by ticket 0022243)", () => {
       beforeEach(async () => {
-        featureFlags.gmailUiScaffoldEnabled = true;
+        featureFlags.gmailEmailToolsUiEnabled = true;
         vi.stubGlobal("fetch", mockFetchForGmailSection(makeGmailSectionSearchRun()));
         render(<DashboardPage />);
         await waitFor(() => {
@@ -8385,7 +8553,7 @@ describe("DashboardPage", () => {
         });
       });
 
-      it("makes no additional network call for either button's flow -- every transition is local state", async () => {
+      it("makes no network call at all -- every transition is local state", async () => {
         const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
         const callsBeforeClicking = fetchMock.mock.calls.length;
 
@@ -8395,15 +8563,10 @@ describe("DashboardPage", () => {
           await act(async () => {
             await vi.advanceTimersByTimeAsync(1000);
           });
-          fireEvent.click(screen.getByTestId("gmail-import-scan-button"));
+          fireEvent.click(screen.getByTestId("gmail-manual-check-button"));
           await act(async () => {
             await vi.advanceTimersByTimeAsync(1000);
           });
-          // TICKET e0eaaf8: approving now commits immediately -- there is
-          // no further "create" click in this flow any more, just the
-          // approve itself and then Done.
-          fireEvent.click(screen.getAllByTestId("gmail-import-approve-button")[0]);
-          fireEvent.click(screen.getByTestId("gmail-import-done-button"));
         } finally {
           vi.useRealTimers();
         }
@@ -8586,192 +8749,7 @@ describe("DashboardPage", () => {
         }
       });
 
-      it("shows a scanning state, then the found list with its honest unmatched-email count", async () => {
-        vi.useFakeTimers({ shouldAdvanceTime: true });
-        try {
-          fireEvent.click(screen.getByTestId("gmail-import-scan-button"));
-          expect(screen.getByTestId("gmail-import-scanning")).toBeInTheDocument();
-
-          await act(async () => {
-            await vi.advanceTimersByTimeAsync(1000);
-          });
-
-          expect(screen.queryByTestId("gmail-import-scanning")).not.toBeInTheDocument();
-          const items = screen.getAllByTestId("gmail-import-found-item");
-          expect(items).toHaveLength(3);
-          // THE HONEST CASE c7015f7 requires stay visible: emails that
-          // looked related but could not be confidently attributed must
-          // be reported, not silently dropped from the summary.
-          expect(screen.getByTestId("gmail-import-found-summary")).toHaveTextContent(
-            "2 other emails",
-          );
-          expect(screen.getByTestId("gmail-import-found-summary")).toHaveTextContent(
-            "couldn't be matched confidently",
-          );
-          for (const item of items) {
-            expect(item).toHaveAttribute("data-decision", "pending");
-          }
-        } finally {
-          vi.useRealTimers();
-        }
-      });
-
-      it("has no batch/create button anywhere in the import flow -- approving commits a row on the spot instead", async () => {
-        vi.useFakeTimers({ shouldAdvanceTime: true });
-        try {
-          fireEvent.click(screen.getByTestId("gmail-import-scan-button"));
-          await act(async () => {
-            await vi.advanceTimersByTimeAsync(1000);
-          });
-
-          // TICKET e0eaaf8 acceptance criterion: this test id must not
-          // exist anywhere in the found state, disabled or not.
-          expect(screen.queryByTestId("gmail-import-create-button")).not.toBeInTheDocument();
-          // "Done" replaces it, and -- unlike the deleted create button --
-          // is never disabled: leaving the list with nothing decided costs
-          // nothing (this is also what resolves ticket f47220c).
-          expect(screen.getByTestId("gmail-import-done-button")).toBeEnabled();
-        } finally {
-          vi.useRealTimers();
-        }
-      });
-
-      it("approving a row adds it immediately, with no further click, and visibly marks it imported (not searched)", async () => {
-        vi.useFakeTimers({ shouldAdvanceTime: true });
-        try {
-          fireEvent.click(screen.getByTestId("gmail-import-scan-button"));
-          await act(async () => {
-            await vi.advanceTimersByTimeAsync(1000);
-          });
-
-          const approveButtons = screen.getAllByTestId("gmail-import-approve-button");
-          const items = screen.getAllByTestId("gmail-import-found-item");
-
-          fireEvent.click(approveButtons[0]);
-
-          // THE HEADLINE CHANGE (ticket e0eaaf8): approving IS adding --
-          // no second "create"/"add approved" click exists or is needed.
-          expect(items[0]).toHaveAttribute("data-decision", "approved");
-          expect(items[0]).toHaveTextContent("Added");
-          // Review fix: the row's own status element carries
-          // data-status="added". The element and the attribute were
-          // introduced by this ticket and asserted nowhere, leaving the
-          // committed-state check resting entirely on a case-sensitive
-          // substring match against "Added".
-          expect(within(items[0]).getByTestId("gmail-import-item-status")).toHaveAttribute(
-            "data-status",
-            "added",
-          );
-          // The fixture count of "added" items reflects only approved
-          // rows: the other two are still pending, not added.
-          expect(items[1]).toHaveAttribute("data-decision", "pending");
-          expect(items[2]).toHaveAttribute("data-decision", "pending");
-
-          // THE VISIBLE DISTINCTION c7015f7 requires: an imported
-          // application is NOT the same thing as a searched one (no
-          // posting -> can't be scored or tailored), and that must be a
-          // badge on the row, not a fact a user discovers later. TICKET
-          // e0eaaf8 moved this from a separate done-phase summary onto the
-          // row itself, in place.
-          expect(screen.getByTestId("gmail-import-badge")).toHaveTextContent("Imported");
-          expect(screen.getByTestId("gmail-import-badge-caption")).toHaveTextContent(
-            "can't be scored or tailored",
-          );
-          // Stripe is item 0 in FOUND_IMPORT_ITEMS.
-          expect(items[0]).toHaveTextContent("Stripe");
-        } finally {
-          vi.useRealTimers();
-        }
-      });
-
-      it("rejecting a row shows it as skipped immediately, and toggling approve back off un-adds it (not an accumulating batch)", async () => {
-        vi.useFakeTimers({ shouldAdvanceTime: true });
-        try {
-          fireEvent.click(screen.getByTestId("gmail-import-scan-button"));
-          await act(async () => {
-            await vi.advanceTimersByTimeAsync(1000);
-          });
-
-          const [approveFirst] = screen.getAllByTestId("gmail-import-approve-button");
-          const [, rejectSecond] = screen.getAllByTestId("gmail-import-reject-button");
-          const items = screen.getAllByTestId("gmail-import-found-item");
-
-          fireEvent.click(rejectSecond);
-          expect(items[1]).toHaveAttribute("data-decision", "rejected");
-          expect(items[1]).toHaveTextContent("Skipped");
-          // Review fix, same reason as the "added" row above.
-          expect(within(items[1]).getByTestId("gmail-import-item-status")).toHaveAttribute(
-            "data-status",
-            "skipped",
-          );
-          // A skipped row never gets the "Imported" badge -- it was never
-          // added.
-          expect(items[1]).not.toHaveTextContent("Imported");
-
-          // Approve then un-approve the same row via its own control --
-          // same GitHub-style "change your mind" posture as before, just
-          // effective immediately.
-          fireEvent.click(approveFirst);
-          expect(items[0]).toHaveAttribute("data-decision", "approved");
-          fireEvent.click(approveFirst);
-          expect(items[0]).toHaveAttribute("data-decision", "pending");
-          expect(items[0]).not.toHaveTextContent("Added");
-          // Review fix: un-approving removes the committed-state element
-          // outright, not merely its text -- a pending row is back to
-          // "Would be added as", with no status element at all.
-          expect(
-            within(items[0]).queryByTestId("gmail-import-item-status"),
-          ).not.toBeInTheDocument();
-        } finally {
-          vi.useRealTimers();
-        }
-      });
-
-      it("'Done' clears the list back to the two top-level buttons, letting every state be previewed again (also resolves ticket f47220c)", async () => {
-        vi.useFakeTimers({ shouldAdvanceTime: true });
-        try {
-          fireEvent.click(screen.getByTestId("gmail-import-scan-button"));
-          await act(async () => {
-            await vi.advanceTimersByTimeAsync(1000);
-          });
-          fireEvent.click(screen.getAllByTestId("gmail-import-approve-button")[0]);
-
-          fireEvent.click(screen.getByTestId("gmail-import-done-button"));
-          expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
-
-          // Positive half of the assertion (same review-fix posture c8c57e9
-          // already established for this spot): "back to the initial
-          // state" has to mean the flow is runnable again, not just that
-          // the found list vanished.
-          const scanButton = screen.getByTestId("gmail-import-scan-button");
-          expect(scanButton).toBeEnabled();
-          expect(scanButton).toHaveTextContent("Import applications from email");
-          fireEvent.click(scanButton);
-          expect(screen.getByTestId("gmail-import-scanning")).toBeInTheDocument();
-          await act(async () => {
-            await vi.advanceTimersByTimeAsync(1000);
-          });
-          const items = screen.getAllByTestId("gmail-import-found-item");
-          expect(items).toHaveLength(3);
-          // A fresh scan starts every row pending again -- "Done" clearing
-          // state, not just hiding it.
-          for (const item of items) {
-            expect(item).toHaveAttribute("data-decision", "pending");
-          }
-        } finally {
-          vi.useRealTimers();
-        }
-      });
-
-      /**
-       * Both buttons go disabled and grow a spinner while their own fake
-       * work is in flight. Review fix (c8c57e9): the deleted page test
-       * asserted this for the check button and nothing here replaced it,
-       * and the scan button's disabled/spinner pair is NEW in this ticket
-       * (the old offer-state scan button had neither) and arrived with no
-       * coverage at all.
-       */
-      it("disables each button and shows its spinner while that button's own fake work is in flight", async () => {
+      it("disables the button and shows its spinner while the check's own fake work is in flight, without affecting the import button", async () => {
         vi.useFakeTimers({ shouldAdvanceTime: true });
         try {
           fireEvent.click(screen.getByTestId("gmail-manual-check-button"));
@@ -8785,41 +8763,12 @@ describe("DashboardPage", () => {
           });
           expect(screen.getByTestId("gmail-manual-check-button")).toBeEnabled();
           expect(screen.queryByTestId("gmail-check-spinner")).not.toBeInTheDocument();
-
-          fireEvent.click(screen.getByTestId("gmail-import-scan-button"));
-          expect(screen.getByTestId("gmail-import-scan-button")).toBeDisabled();
-          expect(screen.getByTestId("gmail-import-spinner")).toBeInTheDocument();
-          await act(async () => {
-            await vi.advanceTimersByTimeAsync(1000);
-          });
-          expect(screen.getByTestId("gmail-import-scan-button")).toBeEnabled();
-          expect(screen.queryByTestId("gmail-import-spinner")).not.toBeInTheDocument();
         } finally {
           vi.useRealTimers();
         }
       });
 
-      /**
-       * The banned-narration criterion, asserted in every state a click can
-       * reach -- not only the state the section opens in. Review fix
-       * (c8c57e9): with the check confined to the initial state, restoring
-       * the pre-ticket "Preview: start over" label on the done-state button
-       * passed all 667 tests. TICKET e0eaaf8 added the "approved"/
-       * "rejected" per-row states (Added/Skipped) and the post-"Done"
-       * idle state to this same rotation, since a restructure is exactly
-       * where a coverage hole like that reopens.
-       *
-       * TICKET 260d8e7: this loops through all three CHECK_OUTCOMES entries
-       * by clicking the check button, collapsing between each one (a click
-       * from "collapsed" runs a fresh check and advances to the next
-       * entry -- see the "all three outcomes stay reachable" test above).
-       * This walks every state the check button can now reach: checking ->
-       * checked (showing) -> collapsed (NEW) -> checking again -> checked
-       * on the next entry -- which is exactly the set of states this
-       * ticket added or changed, and therefore exactly what "extend it to
-       * any new state you add" means here.
-       */
-      it("keeps every clickable state free of scaffold/mock/fake/preview narration, not just the initial one", async () => {
+      it("keeps every clickable state free of scaffold/mock/fake/preview narration", async () => {
         vi.useFakeTimers({ shouldAdvanceTime: true });
         try {
           const checkButton = screen.getByTestId("gmail-manual-check-button");
@@ -8842,32 +8791,632 @@ describe("DashboardPage", () => {
             expect(screen.queryByTestId("gmail-check-status-line")).not.toBeInTheDocument();
             expectNoBannedNarration("collapsed");
           }
-
-          fireEvent.click(screen.getByTestId("gmail-import-scan-button"));
-          expectNoBannedNarration("scanning");
-          await act(async () => {
-            await vi.advanceTimersByTimeAsync(1000);
-          });
-          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
-          expectNoBannedNarration("found");
-
-          const [approveFirst] = screen.getAllByTestId("gmail-import-approve-button");
-          fireEvent.click(approveFirst);
-          expectNoBannedNarration("found/row-approved");
-
-          const [, rejectSecond] = screen.getAllByTestId("gmail-import-reject-button");
-          fireEvent.click(rejectSecond);
-          expectNoBannedNarration("found/row-rejected");
-
-          fireEvent.click(screen.getByTestId("gmail-import-done-button"));
-          // This is the state the inline check could not see before this
-          // ticket: back to idle, with neither the found list nor the old
-          // separate done-summary screen (now removed) present.
-          expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
-          expectNoBannedNarration("post-done/idle");
         } finally {
           vi.useRealTimers();
         }
+      });
+    });
+
+    /**
+     * TICKET 0022243: the import button's fixtures are gone -- every test
+     * here drives the real apps/api/src/email/import/routes.ts contract
+     * through a mocked fetch, via queuedScanSteps/queuedApprove above.
+     */
+    describe("the real email-import flow (ticket 0022243)", () => {
+      async function renderWithImportMocks(handlers: {
+        onScanStep?: () => Promise<Response>;
+        onApprove?: (candidateId: string) => Promise<Response>;
+      }) {
+        featureFlags.gmailEmailToolsUiEnabled = true;
+        vi.stubGlobal("fetch", mockFetchForGmailSection(makeGmailSectionSearchRun(), handlers));
+        render(<DashboardPage />);
+        const scanButton = await screen.findByTestId("gmail-import-scan-button");
+        return scanButton;
+      }
+
+      it("completes a single-step scan and shows the found rows, with the honest uncertain count", async () => {
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: {
+                complete: true,
+                examinedCount: 5,
+                uncertainCount: 2,
+                rows: [makeImportCandidate()],
+              },
+            },
+          ]),
+        });
+
+        fireEvent.click(scanButton);
+        expect(screen.getByTestId("gmail-import-scanning")).toBeInTheDocument();
+
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
+        });
+        expect(screen.queryByTestId("gmail-import-scanning")).not.toBeInTheDocument();
+
+        const items = screen.getAllByTestId("gmail-import-found-item");
+        expect(items).toHaveLength(1);
+        expect(screen.getByTestId("gmail-import-found-summary")).toHaveTextContent(
+          "2 other emails",
+        );
+        expect(screen.getByTestId("gmail-import-found-summary")).toHaveTextContent(
+          "couldn't be matched confidently",
+        );
+        expect(items[0]).toHaveAttribute("data-decision", "pending");
+        expect(items[0]).toHaveTextContent("Stripe");
+      });
+
+      /**
+       * THE ACCEPTANCE CRITERION: "a multi-step scan completes through
+       * repeated calls and shows progress." Three queued steps, the first
+       * two incomplete -- the component has to call
+       * POST /email-import/scan once and then POST /email-import/scan/resume
+       * twice more, carrying the SAME scanId forward, before it stops.
+       */
+      it("keeps stepping through multiple calls, carrying the scanId forward, until the response says complete", async () => {
+        // A raw mock, not mockFetchForGmailSection/gatedScanSteps, because
+        // this test also has to inspect each request's own body (to prove
+        // the scanId the FIRST response returned gets carried into every
+        // later /scan/resume call) -- something neither helper's
+        // `onScanStep` signature exposes. Still gated per-step (manual
+        // resolvers, not auto-resolving) for the same reason gatedScanSteps
+        // exists: nothing here may race ahead of the test's own assertions.
+        const pendingSteps: Array<(response: Response) => void> = [];
+        const sentScanIds: Array<string | undefined> = [];
+        let call = 0;
+        const fetchMock = vi
+          .fn()
+          .mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/email-import/scan")) {
+              const sent = JSON.parse(String(init?.body ?? "{}")) as { scanId?: string };
+              sentScanIds.push(sent.scanId);
+              call += 1;
+              return new Promise<Response>((resolve) => {
+                pendingSteps.push(resolve);
+              });
+            }
+            if (url.includes("/search/status")) {
+              return Promise.resolve(
+                jsonResponse({
+                  running: false,
+                  lastRun: makeGmailSectionSearchRun(),
+                } satisfies SearchStatusResponse),
+              );
+            }
+            if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+              return Promise.resolve(
+                jsonResponse({
+                  configured: true,
+                  titleInclude: [],
+                  nearLocations: [],
+                  remoteOk: false,
+                  dataSources: [],
+                }),
+              );
+            }
+            return Promise.resolve(
+              jsonResponse({
+                applications: [makeApplication({ id: "1", currentStatus: "applied" })],
+                pagination: { limit: 20, offset: 0, total: 1 },
+              } satisfies ListApplicationsResponse),
+            );
+          });
+        featureFlags.gmailEmailToolsUiEnabled = true;
+        vi.stubGlobal("fetch", fetchMock);
+        render(<DashboardPage />);
+        const scanButton = await screen.findByTestId("gmail-import-scan-button");
+
+        function resolveNextStep(overrides: Partial<EmailImportScanResponse>) {
+          const resolve = pendingSteps.shift();
+          if (!resolve) throw new Error("no scan step is currently waiting to be resolved");
+          resolve(jsonResponse(makeScanResponse(overrides)));
+        }
+
+        fireEvent.click(scanButton);
+
+        resolveNextStep({
+          scanId: "scan-9",
+          complete: false,
+          examinedCount: 25,
+          remaining: 10,
+          rows: [makeImportCandidate({ id: "cand-1" })],
+        });
+
+        // After the FIRST step: one row already visible, still stepping.
+        await waitFor(() => {
+          expect(screen.getAllByTestId("gmail-import-found-item")).toHaveLength(1);
+        });
+        expect(screen.getByTestId("gmail-import-progress")).toBeInTheDocument();
+        expect(screen.getByTestId("gmail-import-progress")).toHaveTextContent("25");
+
+        resolveNextStep({
+          scanId: "scan-9",
+          complete: false,
+          examinedCount: 50,
+          remaining: 5,
+          rows: [
+            makeImportCandidate({ id: "cand-1" }),
+            makeImportCandidate({ id: "cand-2", company: "Notion", role: "Senior Engineer" }),
+          ],
+        });
+
+        // After the SECOND step: two rows, still stepping -- progress is
+        // honest about not being finished, not merely silent.
+        await waitFor(() => {
+          expect(screen.getAllByTestId("gmail-import-found-item")).toHaveLength(2);
+        });
+        expect(screen.getByTestId("gmail-import-progress")).toBeInTheDocument();
+
+        resolveNextStep({
+          scanId: "scan-9",
+          complete: true,
+          examinedCount: 55,
+          remaining: 0,
+          rows: [
+            makeImportCandidate({ id: "cand-1" }),
+            makeImportCandidate({ id: "cand-2", company: "Notion", role: "Senior Engineer" }),
+          ],
+        });
+
+        // After the THIRD (final) step: complete, progress line gone.
+        await waitFor(() => {
+          expect(screen.queryByTestId("gmail-import-progress")).not.toBeInTheDocument();
+        });
+        expect(screen.getAllByTestId("gmail-import-found-item")).toHaveLength(2);
+        expect(call).toBe(3);
+        // The first call starts a brand-new scan (no scanId sent); every
+        // call after that must carry the FIRST response's scanId forward,
+        // never a fresh one.
+        expect(sentScanIds).toEqual([undefined, "scan-9", "scan-9"]);
+      });
+
+      /** `capped: true` must say "there is more", not look finished. */
+      it("shows a 'there's more mail' note while a step reports capped:true, and clears it once complete", async () => {
+        const gated = gatedScanSteps();
+        const scanButton = await renderWithImportMocks({ onScanStep: gated.onScanStep });
+
+        fireEvent.click(scanButton);
+
+        gated.resolveNext({
+          ok: true,
+          overrides: {
+            complete: false,
+            capped: true,
+            examinedCount: 25,
+            rows: [makeImportCandidate()],
+          },
+        });
+
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-capped-note")).toBeInTheDocument();
+        });
+        // Still visibly in progress -- capped:true must not look finished.
+        expect(screen.getByTestId("gmail-import-progress")).toBeInTheDocument();
+
+        gated.resolveNext({
+          ok: true,
+          overrides: { complete: true, capped: false, examinedCount: 30 },
+        });
+
+        await waitFor(() => {
+          expect(screen.queryByTestId("gmail-import-capped-note")).not.toBeInTheDocument();
+        });
+      });
+
+      /**
+       * Re-consent (GoogleReauthRequiredError -> `google_reauth_required`)
+       * has to render differently from any other failure, because it means
+       * something specific ("reconnect your mailbox") that a transient
+       * Gmail 502 does not.
+       */
+      it("renders re-consent distinctly from a generic failure, with a reconnect link", async () => {
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            { ok: false, status: 409, error: "google_reauth_required" },
+          ]),
+        });
+
+        fireEvent.click(scanButton);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-reconsent")).toBeInTheDocument();
+        });
+        expect(screen.queryByTestId("gmail-import-error")).not.toBeInTheDocument();
+        const link = screen.getByTestId("gmail-import-reconsent-link");
+        expect(link).toHaveAttribute("href", expect.stringContaining("/auth/google"));
+      });
+
+      it("renders a generic failure distinctly from re-consent, with no reconnect link", async () => {
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([{ ok: false, status: 502, error: "gmail_unavailable" }]),
+        });
+
+        fireEvent.click(scanButton);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-error")).toBeInTheDocument();
+        });
+        expect(screen.queryByTestId("gmail-import-reconsent")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("gmail-import-reconsent-link")).not.toBeInTheDocument();
+      });
+
+      /**
+       * 409 scan_already_running is a race (a double-click on Import before
+       * React's own `disabled` commits, or a step racing a second click
+       * that slipped through), not a server complaint -- it must be
+       * swallowed completely: no error banner, button clickable again.
+       */
+      it("swallows a 409 scan_already_running silently on the Import button, leaving it clickable again", async () => {
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            { ok: false, status: 409, error: "scan_already_running" },
+            { ok: true, overrides: { complete: true, rows: [makeImportCandidate()] } },
+          ]),
+        });
+
+        fireEvent.click(scanButton);
+
+        await waitFor(() => {
+          expect(scanButton).toBeEnabled();
+        });
+        expect(screen.queryByTestId("gmail-import-error")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("gmail-import-reconsent")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
+        expect(scanButton).toHaveTextContent("Import applications from email");
+
+        // The retry is a normal click, not special-cased recovery.
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
+        });
+      });
+
+      it("swallows a 409 scan_already_running silently when approving a row, leaving it pending and retryable", async () => {
+        const approve = vi.fn();
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: { complete: true, rows: [makeImportCandidate({ id: "cand-1" })] },
+            },
+          ]),
+          onApprove: async (candidateId) => {
+            approve(candidateId);
+            return jsonResponse({ error: "scan_already_running", message: "already running" }, 409);
+          },
+        });
+
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
+        });
+
+        const item = screen.getByTestId("gmail-import-found-item");
+        fireEvent.click(within(item).getByTestId("gmail-import-approve-button"));
+
+        await waitFor(() => {
+          expect(item).toHaveAttribute("data-decision", "pending");
+        });
+        expect(within(item).getByTestId("gmail-import-approve-button")).toBeEnabled();
+        expect(screen.queryByTestId("gmail-import-error")).not.toBeInTheDocument();
+        expect(approve).toHaveBeenCalledWith("cand-1");
+      });
+
+      it("disables the Import button and shows its spinner while the first scan step is in flight", async () => {
+        let resolveStep: (response: Response) => void = () => {};
+        const stepPromise = new Promise<Response>((resolve) => {
+          resolveStep = resolve;
+        });
+        const scanButton = await renderWithImportMocks({
+          onScanStep: () => stepPromise,
+        });
+
+        fireEvent.click(scanButton);
+        expect(scanButton).toBeDisabled();
+        expect(screen.getByTestId("gmail-import-spinner")).toBeInTheDocument();
+        // The check button is unaffected.
+        expect(screen.getByTestId("gmail-manual-check-button")).toBeEnabled();
+
+        await act(async () => {
+          resolveStep(jsonResponse(makeScanResponse({ complete: true })));
+          await stepPromise;
+        });
+
+        await waitFor(() => {
+          expect(scanButton).toBeEnabled();
+        });
+        expect(screen.queryByTestId("gmail-import-spinner")).not.toBeInTheDocument();
+      });
+
+      it("has no batch/create button anywhere in the import flow -- approving commits a row on the spot instead", async () => {
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            { ok: true, overrides: { complete: true, rows: [makeImportCandidate()] } },
+          ]),
+        });
+
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
+        });
+
+        expect(screen.queryByTestId("gmail-import-create-button")).not.toBeInTheDocument();
+        expect(screen.getByTestId("gmail-import-done-button")).toBeEnabled();
+      });
+
+      /**
+       * THE ACCEPTANCE CRITERION: "approving creates exactly one
+       * application and the row says so." Asserts the approve call fired
+       * exactly once with this candidate's id, and that a SECOND click (no
+       * un-approve, ticket 1957c32/945e806 deferred) does not call it
+       * again.
+       */
+      it("approving a row calls the real endpoint exactly once, creates exactly one application, and the row says so", async () => {
+        const approve = vi.fn();
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: {
+                complete: true,
+                rows: [
+                  makeImportCandidate({
+                    id: "cand-1",
+                    company: "Stripe",
+                    role: "Backend Engineer",
+                    suggestedStatus: "applied",
+                  }),
+                ],
+              },
+            },
+          ]),
+          onApprove: async (candidateId) => {
+            approve(candidateId);
+            return jsonResponse(
+              {
+                created: true,
+                application: {
+                  id: "app-1",
+                  company: "Stripe",
+                  role: "Backend Engineer",
+                  origin: "email",
+                  createdAt: "2026-12-20T00:00:00.000Z",
+                },
+                status: "applied",
+              },
+              201,
+            );
+          },
+        });
+
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
+        });
+
+        const item = screen.getByTestId("gmail-import-found-item");
+        const approveButton = within(item).getByTestId("gmail-import-approve-button");
+        fireEvent.click(approveButton);
+
+        await waitFor(() => {
+          expect(item).toHaveAttribute("data-decision", "approved");
+        });
+        expect(within(item).getByTestId("gmail-import-item-status")).toHaveAttribute(
+          "data-status",
+          "added",
+        );
+        expect(item).toHaveTextContent("Added as Applied");
+        // THE VISIBLE DISTINCTION c7015f7/ed55128 require: no job posting,
+        // so no scoring/tailoring yet -- true here because approving never
+        // attaches one, not because of anything read off `origin`.
+        expect(within(item).getByTestId("gmail-import-badge")).toHaveTextContent("Imported");
+        expect(within(item).getByTestId("gmail-import-badge-caption")).toHaveTextContent(
+          "can't be scored or tailored",
+        );
+        expect(approve).toHaveBeenCalledTimes(1);
+        expect(approve).toHaveBeenCalledWith("cand-1");
+        expect(approveButton).toBeDisabled();
+
+        // No un-approve: a second click (even though the button is
+        // disabled, same as every other disabled-button assertion in this
+        // file) must not re-fire the network call or change the row.
+        fireEvent.click(approveButton);
+        expect(approve).toHaveBeenCalledTimes(1);
+        expect(item).toHaveAttribute("data-decision", "approved");
+      });
+
+      /**
+       * `already_tracked`/`already_approved` are `ok:true` successes at
+       * the API layer (route's own comment: "it's already there" is the
+       * thing the user wanted), but MUST NOT get the "Imported, no
+       * posting" badge -- that claim is only true for a row THIS call just
+       * created, never for a duplicate whose existing application might
+       * already have a posting. ed55128's rule (never read `origin` for a
+       * capability claim) is honoured here by not claiming anything at all
+       * about a duplicate's posting.
+       */
+      it("renders an already-tracked duplicate without the Imported badge or any no-posting claim", async () => {
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: { complete: true, rows: [makeImportCandidate({ id: "cand-1" })] },
+            },
+          ]),
+          onApprove: async () =>
+            jsonResponse(
+              { created: false, reason: "already_tracked", applicationId: "app-2" },
+              200,
+            ),
+        });
+
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
+        });
+
+        const item = screen.getByTestId("gmail-import-found-item");
+        fireEvent.click(within(item).getByTestId("gmail-import-approve-button"));
+
+        await waitFor(() => {
+          expect(within(item).getByTestId("gmail-import-item-status")).toHaveAttribute(
+            "data-status",
+            "duplicate",
+          );
+        });
+        expect(item).toHaveTextContent("Already tracked");
+        expect(within(item).queryByTestId("gmail-import-badge")).not.toBeInTheDocument();
+        expect(item).not.toHaveTextContent("can't be scored or tailored");
+      });
+
+      it("rejecting a row shows it as skipped immediately, with no network call, and can be toggled back to pending", async () => {
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: {
+                complete: true,
+                rows: [
+                  makeImportCandidate({ id: "cand-1" }),
+                  makeImportCandidate({ id: "cand-2", company: "Notion", role: "Senior Engineer" }),
+                ],
+              },
+            },
+          ]),
+        });
+
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getAllByTestId("gmail-import-found-item")).toHaveLength(2);
+        });
+
+        const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
+        const callsBeforeRejecting = fetchMock.mock.calls.length;
+
+        const items = screen.getAllByTestId("gmail-import-found-item");
+        const rejectSecond = within(items[1]).getByTestId("gmail-import-reject-button");
+
+        fireEvent.click(rejectSecond);
+        expect(items[1]).toHaveAttribute("data-decision", "rejected");
+        expect(items[1]).toHaveTextContent("Skipped");
+        expect(items[1]).not.toHaveTextContent("Imported");
+
+        fireEvent.click(rejectSecond);
+        expect(items[1]).toHaveAttribute("data-decision", "pending");
+        expect(items[1]).not.toHaveTextContent("Skipped");
+
+        // Reject/un-reject is purely local state -- no network call either way.
+        expect(fetchMock.mock.calls.length).toBe(callsBeforeRejecting);
+      });
+
+      it("'Done' clears the import state, and a fresh click on Import starts a brand-new scan", async () => {
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: { complete: true, rows: [makeImportCandidate({ id: "cand-1" })] },
+            },
+            {
+              ok: true,
+              overrides: {
+                complete: true,
+                rows: [makeImportCandidate({ id: "cand-2", company: "Linear", role: "Engineer" })],
+              },
+            },
+          ]),
+        });
+
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
+        });
+        expect(screen.getByTestId("gmail-import-found-item")).toHaveTextContent("Stripe");
+
+        fireEvent.click(screen.getByTestId("gmail-import-done-button"));
+        expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
+        expect(scanButton).toBeEnabled();
+        expect(scanButton).toHaveTextContent("Import applications from email");
+
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
+        });
+        // A brand-new scan, not a resume of whatever "Done" cleared --
+        // this is the SECOND queued step's row, not the first's.
+        expect(screen.getByTestId("gmail-import-found-item")).toHaveTextContent("Linear");
+      });
+
+      it("keeps every reachable import state free of scaffold/mock/fake/preview narration", async () => {
+        const gated = gatedScanSteps();
+        const scanButton = await renderWithImportMocks({
+          onScanStep: gated.onScanStep,
+          onApprove: async () =>
+            jsonResponse(
+              {
+                created: true,
+                application: {
+                  id: "app-1",
+                  company: "Stripe",
+                  role: "Backend Engineer",
+                  origin: "email",
+                  createdAt: "2026-12-20T00:00:00.000Z",
+                },
+                status: "applied",
+              },
+              201,
+            ),
+        });
+
+        fireEvent.click(scanButton);
+        expectNoBannedNarration("scanning");
+
+        gated.resolveNext({
+          ok: true,
+          overrides: {
+            complete: false,
+            capped: true,
+            rows: [makeImportCandidate({ id: "cand-1" })],
+          },
+        });
+
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-capped-note")).toBeInTheDocument();
+        });
+        expectNoBannedNarration("stepping/capped");
+
+        gated.resolveNext({
+          ok: true,
+          overrides: {
+            complete: true,
+            rows: [
+              makeImportCandidate({ id: "cand-1" }),
+              makeImportCandidate({ id: "cand-2", company: "Linear", role: "Engineer" }),
+            ],
+          },
+        });
+
+        await waitFor(() => {
+          expect(screen.queryByTestId("gmail-import-progress")).not.toBeInTheDocument();
+        });
+        expectNoBannedNarration("found");
+
+        const items = screen.getAllByTestId("gmail-import-found-item");
+        fireEvent.click(within(items[0]).getByTestId("gmail-import-approve-button"));
+        await waitFor(() => {
+          expect(items[0]).toHaveAttribute("data-decision", "approved");
+        });
+        expectNoBannedNarration("found/row-approved");
+
+        fireEvent.click(within(items[1]).getByTestId("gmail-import-reject-button"));
+        expectNoBannedNarration("found/row-rejected");
+
+        fireEvent.click(screen.getByTestId("gmail-import-done-button"));
+        expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
+        expectNoBannedNarration("post-done/idle");
       });
     });
   });

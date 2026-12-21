@@ -1,7 +1,4 @@
-import type {
-  ApplicationStatus,
-  EmailImportCandidateResponse,
-} from "@friendly-job-finder/shared";
+import type { ApplicationStatus, EmailImportCandidateResponse } from "@friendly-job-finder/shared";
 import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -209,9 +206,9 @@ export function EmailToolsSection() {
   const [importPhase, setImportPhase] = useState<ImportPhase>("idle");
   const [importErrorMessage, setImportErrorMessage] = useState<string | null>(null);
   const [progress, setProgress] = useState<ScanProgress | null>(null);
-  const [candidatesById, setCandidatesById] = useState<Record<string, EmailImportCandidateResponse>>(
-    {},
-  );
+  const [candidatesById, setCandidatesById] = useState<
+    Record<string, EmailImportCandidateResponse>
+  >({});
   // Insertion order, distinct from `candidatesById`'s own key order (which
   // JS doesn't guarantee is stable the way an explicit array is) -- and
   // never pruned mid-session, including for a row that stops coming back
@@ -337,7 +334,8 @@ export function EmailToolsSection() {
   }
 
   function handleStartImportScan() {
-    const generation = (scanGenerationRef.current += 1);
+    scanGenerationRef.current += 1;
+    const generation = scanGenerationRef.current;
     setImportPhase("scanning");
     setImportErrorMessage(null);
     setProgress(null);
@@ -370,10 +368,16 @@ export function EmailToolsSection() {
           // so the click can be retried.
           return { ...previous, [id]: { kind: "pending" } };
         }
-        return { ...previous, [id]: { kind: "error", message: approveFailureMessage(result.code) } };
+        return {
+          ...previous,
+          [id]: { kind: "error", message: approveFailureMessage(result.code) },
+        };
       }
       if (result.created) {
-        return { ...previous, [id]: { kind: "approved", outcome: "created", status: result.status } };
+        return {
+          ...previous,
+          [id]: { kind: "approved", outcome: "created", status: result.status },
+        };
       }
       return { ...previous, [id]: { kind: "approved", outcome: result.reason } };
     });
@@ -537,8 +541,8 @@ export function EmailToolsSection() {
           ) : null}
           {progress?.capped ? (
             <p className="text-sm text-muted-foreground" data-testid="gmail-import-capped-note">
-              There's more mail in this window than one pass could check -- keep this open and
-              it'll keep going.
+              There's more mail in this window than one pass could check -- keep this open and it'll
+              keep going.
             </p>
           ) : null}
 

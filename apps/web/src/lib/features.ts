@@ -24,15 +24,34 @@
 export const APPLYBOT_UI_ENABLED = false;
 
 /**
- * Ticket bc73c22: gates GmailScaffoldSection, a UI-only preview (hard-coded
+ * RENAMED from GMAIL_UI_SCAFFOLD_ENABLED by ticket 0022243. Originally
+ * (ticket bc73c22) gated GmailScaffoldSection, a UI-only preview (hard-coded
  * fixtures, no Gmail API, no classifier, no network, no database) of the
  * Gmail status-check and email-import UX -- built to let Nicole judge the
  * shape before paying for the real backend (904e7bc, c7015f7).
  *
- * As of ticket 7b83601, this gates a SECTION rather than a standalone
- * route -- DashboardPage.tsx renders GmailScaffoldSection directly on the
- * real dashboard (between the status filter pills and the application
- * cards) when this is true. Same mechanism, same posture, as
+ * Ticket 0022243 made the email-IMPORT half of that section real (it now
+ * calls apps/api/src/email/import/routes.ts for real, in
+ * EmailToolsSection.tsx -- the renamed GmailScaffoldSection.tsx). The
+ * status-CHECK half did not: 904e7bc, which would make "Update job statuses
+ * from email" real, is still unbuilt, so that button is still exactly the
+ * fixture it always was. The ticket's own instruction was explicit --
+ * "do not leave a flag named 'scaffold' gating a shipped feature" -- so
+ * this got renamed rather than left as-is, but it was NOT retired: one
+ * genuinely-unfinished sibling still lives behind it, and shipping that
+ * fixture unguarded to every real user would be worse than the stale name
+ * it replaces. See EmailToolsSection.tsx's own module comment for the full
+ * reasoning, including why two independent flags (one per button) was
+ * considered and rejected as unrequested scope growth.
+ *
+ * Retire this flag for real once 904e7bc ships the status-check button's
+ * real backend -- at that point every button behind this gate is real and
+ * the gate has nothing left to justify it.
+ *
+ * Gates a SECTION on the real dashboard (ticket 7b83601) rather than a
+ * standalone route -- DashboardPage.tsx renders EmailToolsSection directly
+ * on the real dashboard (between the status filter pills and the
+ * application cards) when this is true. Same mechanism, same posture, as
  * APPLYBOT_UI_ENABLED above: with the flag false (the shipped default), a
  * real user's dashboard -- in dev or in production -- shows nothing from
  * this section.
@@ -42,11 +61,11 @@ export const APPLYBOT_UI_ENABLED = false;
  * the dashboard mount: `lastSearchRun !== null`. That second gate is not
  * about hiding scaffolding -- it is the real, permanent product rule that
  * a user who has never run a search sees neither button, flag aside. See
- * GmailScaffoldSection.tsx's own module comment for the full detail.
+ * EmailToolsSection.tsx's own module comment for the full detail.
  *
  * Flip this to `true` locally to view it on /dashboard (on an account that
  * has run at least one search) -- Vite's dev server picks up the edit via
- * HMR, no restart needed. See GmailScaffoldSection.tsx's own module
- * comment for exactly what is faked and why.
+ * HMR, no restart needed. Nicole's own working copy keeps this on `true`
+ * for exactly that reason; the committed default stays `false`.
  */
-export const GMAIL_UI_SCAFFOLD_ENABLED = false;
+export const GMAIL_EMAIL_TOOLS_UI_ENABLED = false;
