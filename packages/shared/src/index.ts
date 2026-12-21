@@ -1445,3 +1445,103 @@ export interface ApplyBotFillPlan {
   questions: ApplyBotQuestion[];
   rejectedMappings: ApplyBotRejectedMapping[];
 }
+
+// --------------------------------------------------------------------------
+// Email import (epic c7015f7; endpoints built on ticket d558d48, which
+// deliberately left the wire contract for ticket 0022243 -- apps/web's
+// first real consumer -- to pick. These mirror
+// apps/api/src/email/import/scan.ts's EmailImportScanResponse /
+// EmailImportCandidate / EmailImportSenderDomainCount and
+// apps/api/src/email/import/routes.ts's approve-route success bodies,
+// field-for-field, as of 0022243.
+//
+// Unlike most other response types in this file, apps/api does NOT import
+// these back -- its own local types in scan.ts/routes.ts stay the source of
+// truth there. 0022243 was explicitly told not to touch apps/api, so these
+// exist purely so apps/web has something typed to decode a fetch response
+// into. Keep the two in sync by hand; nothing enforces it structurally.
+// --------------------------------------------------------------------------
+
+/** Mirrors apps/api/src/email/classifier.ts's EMAIL_CATEGORIES, in the same
+ * fixed order that module documents (not alphabetical, not arbitrary). */
+export type EmailImportCategory =
+  | "application_confirmation"
+  | "application_rejection"
+  | "agency_submission"
+  | "recruiter_outreach"
+  | "job_board_digest"
+  | "forwarded_posting"
+  | "other";
+
+/** One approvable row -- mirrors EmailImportCandidate in scan.ts. No
+ * subject, no body, no model-authored evidence sentence ever crosses this
+ * boundary. */
+export interface EmailImportCandidateResponse {
+  id: string;
+  company: string;
+  role: string;
+  sender: string;
+  senderDomain: string | null;
+  /** ISO 8601. */
+  receivedAt: string;
+  category: EmailImportCategory;
+  applicationConfidence: number;
+  suggestedStatus: ApplicationStatus;
+}
+
+/** Mirrors EmailImportSenderDomainCount in scan.ts. apps/web renders
+ * nothing from this yet (0022243's explicit scope) -- it exists so the
+ * response type matches the wire shape in full. */
+export interface EmailImportSenderDomainCountResponse {
+  domain: string | null;
+  candidates: number;
+  uncertain: number;
+  notApplication: number;
+  total: number;
+}
+
+/** Mirrors EmailImportScanResponse in scan.ts -- the body every one of
+ * POST /email-import/scan, /scan/resume, and a confirmed
+ * /scan/look-further-back returns. */
+export interface EmailImportScanResponse {
+  scanId: string;
+  /** ISO 8601. */
+  windowStart: string;
+  windowEnd: string;
+  lookbackDays: number;
+  rows: EmailImportCandidateResponse[];
+  uncertainCount: number;
+  notApplicationCount: number;
+  approvedCount: number;
+  alreadyTrackedCount: number;
+  skippedCount: number;
+  outOfWindowCount: number;
+  examinedCount: number;
+  oldestReceivedAt: string | null;
+  remaining: number;
+  moreToList: boolean;
+  capped: boolean;
+  complete: boolean;
+  senderDomains: EmailImportSenderDomainCountResponse[];
+}
+
+/** The `application` object inside the 201 body from
+ * POST /email-import/candidates/:id/approve -- note `status` is a SIBLING
+ * of this object in that body (routes.ts sends `{created, application,
+ * status}`), not a field on it; see EmailImportApproveCreatedResponse. */
+export interface EmailImportApprovedApplicationResponse {
+  id: string;
+  company: string;
+  role: string;
+  origin: "app" | "email";
+  /** ISO 8601. */
+  createdAt: string;
+}
+
+/** The full 201 body from POST /email-import/candidates/:id/approve on
+ * the `created` outcome. */
+export interface EmailImportApproveCreatedResponse {
+  created: true;
+  application: EmailImportApprovedApplicationResponse;
+  status: ApplicationStatus;
+}
