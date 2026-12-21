@@ -1,0 +1,506 @@
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { requireSession } from "../../auth/session.js";
+import { GoogleOAuthNotConfiguredError } from "../../integrations/google/config.js";
+import { GmailError, GoogleReauthRequiredError } from "../../integrations/google/gmail/client.js";
+import { DEFAULT_LOOKBACK_DAYS } from "../../integrations/google/gmail/filter.js";
+import { EmailClassificationError } from "../classifier.js";
+import type { EmailCategory } from "../classifier.js";
+import {
+  type EmailImportScanDeps,
+  type EmailImportScanResponse,
+  type LookFurtherBackEstimate,
+  buildEmailImportScanResponse,
+  emailImportWindowStart,
+  estimateLookFurtherBack,
+  extendEmailImportScan,
+  runEmailImportScanStep,
+  statusForCategory,
+} from "./scan.js";
+import {
+  type EmailImportScan,
+  approveEmailImportCandidate,
+  createEmailImportScan,
+  getEmailImportMessage,
+  getEmailImportScan,
+  getLatestEmailImportScan,
+  isEmailImportScanComplete,
+} from "./store.js";
+
+/**
+ * THE FOUR EMAIL-IMPORT ENDPOINTS (ticket d558d48, epic c7015f7).
+ *
+ *   POST /email-import/scan                    start a scan, do one step
+ *   POST /email-import/scan/resume             do one more step
+ *   POST /email-import/scan/look-further-back  widen the window
+ *   POST /email-import/candidates/:id/approve  create one application
+ *
+ * Every one requires a session, like every other authenticated route here.
+ *
+ * -----------------------------------------------------------------------
+ * WHY RESUME TAKES scanId IN THE BODY AND DEFAULTS TO "THE LATEST ONE"
+ * -----------------------------------------------------------------------
+ *
+ * Because the thing it has to survive is a CLOSED LAPTOP, and a closed
+ * laptop takes the client's memory of the scan id with it. A resume route
+ * that could only be reached with an id the client no longer has would meet
+ * the letter of "resumable" and none of its point. So the id is optional and
+ * the default is this user's most recent scan -- which is the one she was
+ * looking at, because a scan is started by pressing a button and there is
+ * never a second one in flight.
+ *
+ * -----------------------------------------------------------------------
+ * NO MAILBOX CONTENT REACHES A LOG LINE FROM HERE
+ * -----------------------------------------------------------------------
+ *
+ * Not by care at each call site -- by having exactly one way out. Every
+ * handler funnels failures through `failure()` below, which logs the error's
+ * CLASS NAME and nothing else: not its message, not its stack, not a
+ * stringification of it. That is the same discipline the Gmail client's
+ * `transportReason` already applies to transport failures, applied to every
+ * error this feature can produce, including ones from libraries this code
+ * did not write.
+ *
+ * It matters here more than almost anywhere else in the app: the values
+ * passing through these handlers are a private mailbox's subjects, bodies,
+ * senders, and the classifier's model-authored `evidence` sentence, which
+ * EmailReading's own comment says to treat exactly like body content. An
+ * SDK that helpfully includes a request body in an exception message would
+ * otherwise put an email into the log, and no amount of reviewing THIS
+ * file's own log calls would catch that.
+ */
+
+export interface EmailImportRouteOptions {
+  deps: EmailImportScanDeps;
+}
+
+/**
+ * The widest window this app will ask Gmail for: ten years.
+ *
+ * Not a technical limit -- Gmail will happily answer `after:` bounds older
+ * than that. It is a cost ceiling, since every extra year of history is more
+ * mail to read at ce48a37's measured per-email price, and a request body is
+ * the wrong place to be able to spend an unbounded amount of someone's
+ * money. Ten years is comfortably longer than any job search's useful
+ * history.
+ */
+export const MAX_LOOKBACK_DAYS = 3650;
+
+interface ScanBody {
+  lookbackDays?: unknown;
+}
+
+interface ResumeBody {
+  scanId?: unknown;
+}
+
+interface LookFurtherBackBody {
+  scanId?: unknown;
+  lookbackDays?: unknown;
+  confirm?: unknown;
+}
+
+/** 400 payloads, and the shape every error in this file uses. */
+interface ErrorBody {
+  error: string;
+  message: string;
+}
+
+type Parsed<T> = { ok: true; value: T } | { ok: false; error: ErrorBody };
+
+function parseLookbackDays(raw: unknown, fallback: number): Parsed<number> {
+  if (raw === undefined || raw === null) return { ok: true, value: fallback };
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1 || raw > MAX_LOOKBACK_DAYS) {
+    return {
+      ok: false,
+      error: {
+        error: "invalid_lookback_days",
+        message: `lookbackDays must be a whole number of days between 1 and ${MAX_LOOKBACK_DAYS}.`,
+      },
+    };
+  }
+  return { ok: true, value: raw };
+}
+
+function parseScanId(raw: unknown): Parsed<string | null> {
+  if (raw === undefined || raw === null) return { ok: true, value: null };
+  if (typeof raw !== "string" || raw.trim() === "") {
+    return {
+      ok: false,
+      error: { error: "invalid_scan_id", message: "scanId must be a non-empty string." },
+    };
+  }
+  return { ok: true, value: raw };
+}
+
+const ALREADY_RUNNING: ErrorBody = {
+  error: "scan_already_running",
+  message: "An email import is already running for this account. Wait for it to answer.",
+};
+
+const NO_SCAN: ErrorBody = {
+  error: "no_scan",
+  message: "There is no email-import scan to resume for this account. Start one first.",
+};
+
+/**
+ * THE ONE EXIT FOR EVERY FAILURE, and the reason no mailbox content can
+ * reach a log line from this feature.
+ *
+ * `errorName` is the only thing taken off the error. Deliberately not
+ * `err.message`, not `err.stack`, not `String(err)`: the error may have been
+ * constructed by an SDK that put a request body in it, and this feature's
+ * request bodies are private email. The route's own response message is
+ * composed from values this process chose, exactly like
+ * describeGmailFailure's.
+ */
+function failure(request: FastifyRequest, reply: FastifyReply, err: unknown): FastifyReply {
+  const errorName = err instanceof Error && err.name !== "" ? err.name : "unknown error";
+
+  if (err instanceof GoogleOAuthNotConfiguredError) {
+    request.log.warn({ errorName }, "email import: Google OAuth is not configured on this server");
+    return reply.code(503).send({
+      error: "google_not_configured",
+      message:
+        "This server has no Google OAuth client configured, so it cannot read any mailbox. Nothing was scanned.",
+    } satisfies ErrorBody);
+  }
+
+  if (err instanceof GoogleReauthRequiredError) {
+    // THE ONE RE-CONSENT SIGNAL. d50845b's amended 401 rule: only
+    // `invalid_grant` from the token exchange proves the grant is gone, and
+    // only getGoogleAccessToken can see that -- a bare Gmail 401 is not
+    // evidence of revocation and must not send a user through consent.
+    request.log.info({ errorName }, "email import: Google access must be granted again");
+    return reply.code(409).send({
+      error: "google_reauth_required",
+      message:
+        "This account's Google access is no longer valid, so Gmail could not be read. Connect Google again.",
+    } satisfies ErrorBody);
+  }
+
+  if (err instanceof GmailError) {
+    request.log.warn({ errorName }, "email import: Gmail request failed");
+    return reply.code(502).send({
+      error: "gmail_unavailable",
+      message: "Gmail could not be read just now. Nothing was lost -- the scan can be resumed.",
+    } satisfies ErrorBody);
+  }
+
+  if (err instanceof EmailClassificationError) {
+    request.log.warn(
+      // `reason` is one of five fixed codes on the error class, not free
+      // text and not derived from the email -- safe, and the only thing
+      // that makes this failure diagnosable at all.
+      { errorName, reason: err.reason },
+      "email import: the classifier returned a reply that could not be read",
+    );
+    return reply.code(502).send({
+      error: "classifier_failed",
+      message: "An email could not be classified just now. The scan can be resumed.",
+    } satisfies ErrorBody);
+  }
+
+  request.log.error({ errorName }, "email import: unexpected failure");
+  return reply.code(500).send({
+    error: "email_import_failed",
+    message:
+      "The email import could not be completed. Nothing was lost -- the scan can be resumed.",
+  } satisfies ErrorBody);
+}
+
+export function registerEmailImportRoutes(
+  app: FastifyInstance,
+  options: EmailImportRouteOptions,
+): void {
+  const { deps } = options;
+
+  /**
+   * USER IDS WITH A SCAN STEP IN FLIGHT RIGHT NOW.
+   *
+   * Same guard, and the same reasoning, as SearchScheduler.trigger's 409:
+   * a step is a read-modify-write over the scan row's counters and work
+   * queue (see saveEmailImportScanWalk), so two of them at once on one scan
+   * would lose a counter and pay twice for the same emails. Added and
+   * removed synchronously around the await, so a second request arriving in
+   * the same tick cannot miss the entry.
+   *
+   * Keyed by USER and not by scan, because the first route has no scan id to
+   * key on yet, and because one user has one import in flight by
+   * construction: it is a button.
+   *
+   * Created per registration rather than at module scope so two apps in one
+   * test process do not share it. Per-process, with the residue
+   * saveEmailImportScanWalk's own comment states.
+   */
+  const inFlight = new Set<string>();
+
+  /**
+   * START A SCAN.
+   *
+   * Always a NEW scan rather than resuming whatever was last left open: the
+   * button this serves says "Import applications from email", and pressing
+   * it means "look now", over a window ending now. A half-finished scan from
+   * last week is still resumable by its id.
+   *
+   * Answers with the first step's results, not with an empty "started" --
+   * for a small mailbox that is the whole answer, and for a large one it is
+   * the first page of it with `remaining` saying so.
+   */
+  app.post<{ Body: ScanBody }>(
+    "/email-import/scan",
+    { preHandler: requireSession },
+    async (request, reply) => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+      const body = (request.body ?? {}) as ScanBody;
+
+      const lookbackDays = parseLookbackDays(body.lookbackDays, DEFAULT_LOOKBACK_DAYS);
+      if (!lookbackDays.ok) return reply.code(400).send(lookbackDays.error);
+
+      if (inFlight.has(user.id)) return reply.code(409).send(ALREADY_RUNNING);
+      inFlight.add(user.id);
+      try {
+        const windowEnd = new Date();
+        const scan = await createEmailImportScan({
+          userId: user.id,
+          windowEnd,
+          windowStart: emailImportWindowStart(windowEnd, lookbackDays.value),
+          lookbackDays: lookbackDays.value,
+        });
+        const response: EmailImportScanResponse = await runEmailImportScanStep(deps, scan);
+        return reply.code(201).send(response);
+      } catch (err) {
+        return failure(request, reply, err);
+      } finally {
+        inFlight.delete(user.id);
+      }
+    },
+  );
+
+  /**
+   * DO ONE MORE STEP OF A SCAN -- the closed-laptop endpoint.
+   *
+   * Idempotent in the only sense that matters here: resuming a finished scan
+   * does no Gmail work and no classification (there is nothing pending and
+   * nothing left to list), and simply reports the scan again. So a client
+   * that polls one time too many costs nothing.
+   */
+  app.post<{ Body: ResumeBody }>(
+    "/email-import/scan/resume",
+    { preHandler: requireSession },
+    async (request, reply) => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+      const body = (request.body ?? {}) as ResumeBody;
+
+      const scanId = parseScanId(body.scanId);
+      if (!scanId.ok) return reply.code(400).send(scanId.error);
+
+      if (inFlight.has(user.id)) return reply.code(409).send(ALREADY_RUNNING);
+      inFlight.add(user.id);
+      try {
+        const scan = await loadScan(user.id, scanId.value);
+        if (scan === null) return reply.code(404).send(NO_SCAN);
+
+        // A finished scan is reported, not re-walked. Checked here rather
+        // than inside the step so that "resume does no work when there is
+        // none" is visible at the route and cannot be reintroduced by a
+        // change to the step's listing condition -- but through the SAME
+        // derivation the response reports, never a second spelling of it.
+        if (isEmailImportScanComplete(scan)) {
+          return reply.code(200).send(await buildEmailImportScanResponse(scan));
+        }
+
+        const response: EmailImportScanResponse = await runEmailImportScanStep(deps, scan);
+        return reply.code(200).send(response);
+      } catch (err) {
+        return failure(request, reply, err);
+      } finally {
+        inFlight.delete(user.id);
+      }
+    },
+  );
+
+  /**
+   * LOOK FURTHER BACK, IN TWO HALVES, AND THE DEFAULT HALF IS THE FREE ONE.
+   *
+   * Without `confirm: true` this reports how many messages widening the
+   * window WOULD examine and examines none of them -- the cost is visible
+   * before it is spent, which is this part of the ticket's whole point. The
+   * estimate costs only messages.list calls, which are free.
+   *
+   * `confirm: true` widens the scan's own window and runs a step.
+   *
+   * It must widen: a `lookbackDays` at or below the scan's current one is
+   * rejected rather than silently accepted, because narrowing a window
+   * would strand the mail already classified inside it under a window that
+   * no longer contains it -- and "look further back" cannot mean "look less
+   * far back".
+   */
+  app.post<{ Body: LookFurtherBackBody }>(
+    "/email-import/scan/look-further-back",
+    { preHandler: requireSession },
+    async (request, reply) => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+      const body = (request.body ?? {}) as LookFurtherBackBody;
+
+      const scanId = parseScanId(body.scanId);
+      if (!scanId.ok) return reply.code(400).send(scanId.error);
+      if (body.lookbackDays === undefined || body.lookbackDays === null) {
+        return reply.code(400).send({
+          error: "invalid_lookback_days",
+          message: "lookbackDays is required: say how far back to look.",
+        } satisfies ErrorBody);
+      }
+      const lookbackDays = parseLookbackDays(body.lookbackDays, DEFAULT_LOOKBACK_DAYS);
+      if (!lookbackDays.ok) return reply.code(400).send(lookbackDays.error);
+      if (body.confirm !== undefined && typeof body.confirm !== "boolean") {
+        return reply.code(400).send({
+          error: "invalid_confirm",
+          message: "confirm must be a boolean.",
+        } satisfies ErrorBody);
+      }
+
+      if (inFlight.has(user.id)) return reply.code(409).send(ALREADY_RUNNING);
+      inFlight.add(user.id);
+      try {
+        const scan = await loadScan(user.id, scanId.value);
+        if (scan === null) return reply.code(404).send(NO_SCAN);
+
+        if (lookbackDays.value <= scan.lookbackDays) {
+          return reply.code(400).send({
+            error: "not_further_back",
+            message: `This scan already covers ${scan.lookbackDays} days. Looking further back needs a larger lookbackDays.`,
+          } satisfies ErrorBody);
+        }
+
+        if (body.confirm === true) {
+          const response: EmailImportScanResponse = await extendEmailImportScan(
+            deps,
+            scan,
+            lookbackDays.value,
+          );
+          return reply.code(200).send(response);
+        }
+
+        const estimate: LookFurtherBackEstimate = await estimateLookFurtherBack(
+          deps,
+          scan,
+          lookbackDays.value,
+        );
+        return reply.code(200).send({
+          scanId: scan.id,
+          examined: false,
+          ...estimate,
+        });
+      } catch (err) {
+        return failure(request, reply, err);
+      } finally {
+        inFlight.delete(user.id);
+      }
+    },
+  );
+
+  /**
+   * APPROVE ONE CANDIDATE -- creates the application IMMEDIATELY (ticket
+   * e0eaaf8). There is no batch create, and there is deliberately no
+   * un-approve: 1957c32 is open and is Nicole's decision.
+   *
+   * Dedup runs on EVERY approval, not only on the scan that produced the
+   * row, because minutes can pass between the two and the application may
+   * have arrived from a live search or by hand in between. A duplicate
+   * answers 200 naming the row that already tracks it -- not an error,
+   * because from the user's side "it's already there" is the thing she
+   * wanted to be true.
+   */
+  app.post<{ Params: { id: string } }>(
+    "/email-import/candidates/:id/approve",
+    { preHandler: requireSession },
+    async (request, reply) => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+
+      try {
+        const candidate = await getEmailImportMessage(user.id, request.params.id);
+        if (candidate === null) {
+          return reply.code(404).send({
+            error: "candidate_not_found",
+            message: "No such email-import candidate for this account.",
+          } satisfies ErrorBody);
+        }
+        if (
+          candidate.verdict !== "application" ||
+          candidate.company === null ||
+          candidate.role === null
+        ) {
+          // Not approvable, and this is the one place that has to say so:
+          // an `uncertain` row is counted, never offered, and c7015f7's rule
+          // is that an import which cannot confidently identify a company
+          // and a role is not created.
+          return reply.code(409).send({
+            error: "not_approvable",
+            message:
+              "This email was not confidently identified as an application with a company and a role, so no application can be created from it.",
+          } satisfies ErrorBody);
+        }
+
+        const category = candidate.category as EmailCategory;
+        const result = await approveEmailImportCandidate({
+          userId: user.id,
+          messageRowId: candidate.id,
+          company: candidate.company,
+          role: candidate.role,
+          status: statusForCategory(category),
+          // A FIXED CODE PLUS THE CATEGORY, which is one of seven constants
+          // -- never the subject, the body, or the model's evidence
+          // sentence. This string is stored and served back by GET
+          // /applications, so it is held to the same no-content rule as a
+          // log line.
+          rawNote: `Imported from email (${category})`,
+        });
+
+        if (result.outcome === "created") {
+          return reply.code(201).send({
+            created: true,
+            application: {
+              id: result.application.id,
+              company: result.application.company,
+              role: result.application.role,
+              origin: result.application.origin,
+              createdAt: result.application.createdAt.toISOString(),
+            },
+            status: result.status,
+          });
+        }
+
+        if (result.outcome === "duplicate") {
+          return reply.code(200).send({
+            created: false,
+            reason: "already_tracked",
+            applicationId: result.applicationId,
+          });
+        }
+
+        if (result.outcome === "not_found") {
+          // The row was deleted between the read above and the lock.
+          return reply.code(404).send({
+            error: "candidate_not_found",
+            message: "No such email-import candidate for this account.",
+          } satisfies ErrorBody);
+        }
+        return reply.code(200).send({
+          created: false,
+          reason: "already_approved",
+          applicationId: result.applicationId,
+        });
+      } catch (err) {
+        return failure(request, reply, err);
+      }
+    },
+  );
+}
+
+/** The named scan, or -- when no id was given -- this user's most recent
+ * one. See the module comment on why "most recent" is the right default. */
+async function loadScan(userId: string, scanId: string | null): Promise<EmailImportScan | null> {
+  return scanId === null
+    ? await getLatestEmailImportScan(userId)
+    : await getEmailImportScan(userId, scanId);
+}

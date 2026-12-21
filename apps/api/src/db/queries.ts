@@ -859,14 +859,24 @@ export async function createApplication(input: CreateApplicationInput): Promise<
  * board's JSON). An importer that has not yet decided a company and a role
  * is the "unsure" case epic c7015f7 rules out: it creates nothing, so it
  * has no reason to ask this question at all.
+ *
+ * `executor` (ticket d558d48, the first caller) runs the read on a caller's
+ * own transaction client instead of a fresh pooled connection. The approve
+ * path needs that: it decides whether to INSERT inside a transaction that
+ * has already locked the candidate row, and a read on a DIFFERENT connection
+ * would be answered from a snapshot that cannot see what that transaction is
+ * holding. Defaulted, so every existing caller is unchanged -- and the RULE
+ * itself (applicationMatchKey, applied below) is identical either way, which
+ * is the point: there is one dedup rule in this codebase, not two.
  */
 export async function findApplicationMatchesForEmailImport(
   userId: string,
   company: string,
   role: string,
+  executor: Pick<PoolClient, "query"> = getPool(),
 ): Promise<Application[]> {
   const wanted = applicationMatchKey(company, role);
-  const result = await getPool().query<ApplicationRow>(
+  const result = await executor.query<ApplicationRow>(
     `SELECT ${APPLICATION_SELECT}
      FROM applications
      WHERE user_id = $1

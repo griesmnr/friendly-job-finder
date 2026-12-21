@@ -48,6 +48,31 @@ function migrationFilesInOrder(): string[] {
     .sort((a, b) => Number(a.split("_")[0]) - Number(b.split("_")[0]));
 }
 
+/**
+ * HOW MANY MIGRATIONS COME BEFORE THIS TICKET'S -- by POSITION, not by
+ * counting back from the end.
+ *
+ * Corrected by ticket d558d48, which added the next migration and turned this
+ * block red. It read `files.length - THIS_TICKETS_MIGRATIONS.length`, which is
+ * "all but the last one" and equals "all before mine" only while mine IS the
+ * last one. So the forward block silently depended on being newest after all,
+ * in flat contradiction of the comment under it promising the opposite and of
+ * d17115d's whole point -- the first newer migration made it migrate PAST the
+ * column and then assert the column was absent.
+ *
+ * Whoever adds the next migration still does not need to touch this file.
+ */
+function migrationsBeforeThisTicket(): number {
+  const files = migrationFilesInOrder();
+  const index = files.indexOf(THIS_TICKETS_MIGRATIONS[0]);
+  if (index < 0) {
+    throw new Error(
+      `${THIS_TICKETS_MIGRATIONS[0]} is not in migrations/ -- this test cannot position itself.`,
+    );
+  }
+  return index;
+}
+
 function areTheseTheNewestMigrations(): boolean {
   return (
     JSON.stringify(migrationFilesInOrder().slice(-THIS_TICKETS_MIGRATIONS.length)) ===
@@ -125,8 +150,7 @@ afterAll(async () => {
 describe("add-origin-to-applications migration, forward (ticket ed55128)", () => {
   // No skipIf: nothing in this block depends on being the newest migration.
   it("adds origin as NOT NULL DEFAULT 'app', labels every pre-existing row 'app' with no backfill, and constrains the value set", async () => {
-    const upToJustBefore = migrationFilesInOrder().length - THIS_TICKETS_MIGRATIONS.length;
-    await migrate("up", { count: upToJustBefore });
+    await migrate("up", { count: migrationsBeforeThisTicket() });
 
     // The seven-column shape this ticket starts from.
     expect(await applicationColumns()).toEqual([
