@@ -642,11 +642,340 @@ describe("getGoogleAccessToken: what the caller must be able to tell apart", () 
   });
 });
 
+// --------------------------------------------------------------------------
+// Ticket 881ceef: forcing a refresh after a 401.
+//
+// The gap these cover: a cached access token is handed out for its whole
+// nominal hour, so a user who revokes access in their Google account gets an
+// hour of 401s that nothing re-examines, and the typed re-consent error only
+// appears at the next scheduled refresh.
+//
+// Every concurrency test below uses parkedTokenEndpoint for the reason set
+// out at that helper -- a Promise.all pair is not a detector here.
+// --------------------------------------------------------------------------
+describe("getGoogleAccessToken: forcing a refresh after a 401", () => {
+  it("exchanges for a rejected token even though the stored one looks fresh, and persists the replacement", async () => {
+    // The token has most of its hour left; only the 401 says otherwise.
+    const userId = await seedGrant();
+    const stub = stubTokenEndpoint(() => refreshResponse("ya29.REFRESHED-ACCESS-TOKEN"));
+
+    await expect(
+      getGoogleAccessToken({ userId, config: CONFIG, rejectedAccessToken: SEEDED_ACCESS_TOKEN }),
+    ).resolves.toBe("ya29.REFRESHED-ACCESS-TOKEN");
+
+    expect(stub.calls).toHaveLength(1);
+    expect(stub.calls[0]?.get("grant_type")).toBe("refresh_token");
+    const stored = await readGoogleTokens(userId);
+    expect(stored?.accessToken).toBe("ya29.REFRESHED-ACCESS-TOKEN");
+    expect(stored?.accessTokenExpiresAt?.getTime()).toBe(
+      T0.getTime() + TOKEN_LIFETIME_SECONDS * 1000,
+    );
+    expect(stub.otherCalls).toEqual([]);
+  });
+
+  it("leaves an unrelated cached token alone: naming a token that is not the stored one is not a force", async () => {
+    const userId = await seedGrant();
+    const stub = stubTokenEndpoint(() => refreshResponse("ya29.SHOULD-NOT-BE-REACHED"));
+
+    // A caller that 401d on a token from before the last refresh. Nothing to
+    // do: what is stored already supersedes it.
+    await expect(
+      getGoogleAccessToken({
+        userId,
+        config: CONFIG,
+        rejectedAccessToken: "ya29.SOME-OLDER-ACCESS-TOKEN",
+      }),
+    ).resolves.toBe(SEEDED_ACCESS_TOKEN);
+    expect(stub.calls).toEqual([]);
+  });
+
+  it("JOINS an in-flight refresh instead of starting a second exchange, and both callers get the same token", async () => {
+    const userId = await seedGrant({ expiresAt: null });
+    const parked = parkedTokenEndpoint((index) => refreshResponse(`ya29.EXCHANGE-${index}`));
+
+    // A scheduled refresh is parked at Google, so the stored row provably
+    // still holds the token the forced caller below is complaining about --
+    // the replacement exists only inside the parked exchange.
+    const scheduled = getGoogleAccessToken({ userId, config: CONFIG });
+    await parked.firstCallArrived;
+    const forced = getGoogleAccessToken({
+      userId,
+      config: CONFIG,
+      rejectedAccessToken: SEEDED_ACCESS_TOKEN,
+    });
+    parked.release();
+
+    expect(await scheduled).toBe("ya29.EXCHANGE-0");
+    expect(await forced).toBe("ya29.EXCHANGE-0");
+    expect(parked.stub.calls).toHaveLength(1);
+  });
+
+  it("collapses a 401 storm into ONE exchange", async () => {
+    // The real shape of a revocation: every Gmail call in flight 401s at
+    // once, and every one of them asks for a new token. Parked, so all eight
+    // read the stale row by construction.
+    const userId = await seedGrant();
+    const parked = parkedTokenEndpoint((index) => refreshResponse(`ya29.EXCHANGE-${index}`));
+
+    const first = getGoogleAccessToken({
+      userId,
+      config: CONFIG,
+      rejectedAccessToken: SEEDED_ACCESS_TOKEN,
+    });
+    await parked.firstCallArrived;
+    const rest = Array.from({ length: 7 }, () =>
+      getGoogleAccessToken({ userId, config: CONFIG, rejectedAccessToken: SEEDED_ACCESS_TOKEN }),
+    );
+    parked.release();
+
+    const tokens = await Promise.all([first, ...rest]);
+
+    expect(parked.stub.calls).toHaveLength(1);
+    expect(new Set(tokens)).toEqual(new Set(["ya29.EXCHANGE-0"]));
+  });
+
+  it("does not exchange again for a 401 that lands AFTER the replacement was stored", async () => {
+    // The other half of the storm, and the half a boolean `force` flag gets
+    // wrong: these callers were still holding the revoked token when their
+    // requests failed, but by the time their 401s get here the first one has
+    // already exchanged. "A refresh has happened since the token I used was
+    // issued" is true for them, so the answer is the stored token.
+    const userId = await seedGrant();
+    const stub = stubTokenEndpoint((_form, index) => refreshResponse(`ya29.EXCHANGE-${index}`));
+
+    const firstToReact = await getGoogleAccessToken({
+      userId,
+      config: CONFIG,
+      rejectedAccessToken: SEEDED_ACCESS_TOKEN,
+    });
+    expect(firstToReact).toBe("ya29.EXCHANGE-0");
+    expect(stub.calls).toHaveLength(1);
+
+    const concurrentLateComers = await Promise.all(
+      Array.from({ length: 7 }, () =>
+        getGoogleAccessToken({ userId, config: CONFIG, rejectedAccessToken: SEEDED_ACCESS_TOKEN }),
+      ),
+    );
+    // And one more on its own, so a single-flight collapse cannot be what is
+    // keeping the count down.
+    const lastLateComer = await getGoogleAccessToken({
+      userId,
+      config: CONFIG,
+      rejectedAccessToken: SEEDED_ACCESS_TOKEN,
+    });
+
+    expect(stub.calls).toHaveLength(1);
+    expect(new Set([...concurrentLateComers, lastLateComer])).toEqual(new Set(["ya29.EXCHANGE-0"]));
+  });
+
+  it("exchanges once the refresh it joined turns out to have been a cache read of the rejected token", async () => {
+    // A plain caller is mid-flight on a token that still LOOKS fresh, so its
+    // resolution is a cache read and it will hand back the very value Gmail
+    // has just rejected. Joining it was still right -- racing it is the bug
+    // the map exists to prevent -- but it settles nothing, so the forced
+    // caller has to exchange after it returns. Registration is synchronous,
+    // so the join here is not a timing accident.
+    const userId = await seedGrant();
+    const stub = stubTokenEndpoint(() => refreshResponse("ya29.REFRESHED-ACCESS-TOKEN"));
+
+    const cacheRead = getGoogleAccessToken({ userId, config: CONFIG });
+    const forced = getGoogleAccessToken({
+      userId,
+      config: CONFIG,
+      rejectedAccessToken: SEEDED_ACCESS_TOKEN,
+    });
+
+    expect(await cacheRead).toBe(SEEDED_ACCESS_TOKEN);
+    expect(await forced).toBe("ya29.REFRESHED-ACCESS-TOKEN");
+    expect(stub.calls).toHaveLength(1);
+  });
+
+  it("collapses the SECOND passes of several forced callers that all joined one cache read into ONE exchange", async () => {
+    // The storm, arriving through the second pass instead of the first: a
+    // plain caller's cache read is in flight, every forced caller joins it,
+    // every one of them gets the rejected token back, and every one of them
+    // goes round again. The first to go round registers an exchange
+    // synchronously; the rest must join THAT, not start their own. Without
+    // the dedup on the second pass this is one exchange per forced caller
+    // (reviewer probe, ticket 881ceef: fails deterministically with the
+    // map lookup removed, 'EXCHANGE-1' where 'EXCHANGE-0' is expected).
+    const userId = await seedGrant();
+    const stub = stubTokenEndpoint((_form, index) => refreshResponse(`ya29.EXCHANGE-${index}`));
+
+    // Pre-warm the pool so every caller below is served by an already-
+    // established connection. Otherwise the first second-pass's read ->
+    // exchange -> write can land before the other callers' own first-ever
+    // connections finish handshaking, so they read the already-replaced
+    // token and take the cache branch -- the test would then see one
+    // exchange even with the dedup gone. This makes them race for real.
+    await Promise.all(Array.from({ length: 6 }, () => readGoogleTokens(userId)));
+
+    const cacheRead = getGoogleAccessToken({ userId, config: CONFIG });
+    const forced = Array.from({ length: 3 }, () =>
+      getGoogleAccessToken({ userId, config: CONFIG, rejectedAccessToken: SEEDED_ACCESS_TOKEN }),
+    );
+
+    expect(await cacheRead).toBe(SEEDED_ACCESS_TOKEN);
+    expect(new Set(await Promise.all(forced))).toEqual(new Set(["ya29.EXCHANGE-0"]));
+    expect(stub.calls).toHaveLength(1);
+  });
+
+  it("surfaces a revoked grant as re-consent-required on the FIRST forced refresh, not an hour later", async () => {
+    const userId = await seedGrant();
+    const stub = stubTokenEndpoint(() => invalidGrantResponse());
+
+    // The blind spot itself: with no 401 signal the revoked token is handed
+    // straight back, for as long as its stored expiry says it is good.
+    await expect(getGoogleAccessToken({ userId, config: CONFIG })).resolves.toBe(
+      SEEDED_ACCESS_TOKEN,
+    );
+    expect(stub.calls).toEqual([]);
+
+    const thrown = await getGoogleAccessToken({
+      userId,
+      config: CONFIG,
+      rejectedAccessToken: SEEDED_ACCESS_TOKEN,
+    }).catch((err: unknown) => err);
+
+    expect(thrown).toBeInstanceOf(GoogleReauthRequiredError);
+    expect((thrown as GoogleReauthRequiredError).reason).toBe("invalid_grant");
+    expect((thrown as GoogleReauthRequiredError).requiresReauth).toBe(true);
+    expect(stub.calls).toHaveLength(1);
+    // Still not this function's business to disconnect the grant.
+    const stored = await readGoogleTokens(userId);
+    expect(stored?.refreshToken).toBe(SEEDED_REFRESH_TOKEN);
+    expect(stored?.accessToken).toBe(SEEDED_ACCESS_TOKEN);
+  });
+
+  it("gives every caller in a 401 storm the same typed re-consent error, from one exchange", async () => {
+    // Revocation causes the storm AND the invalid_grant, so this pair arrives
+    // together in practice: N callers must not mean N rejected exchanges.
+    const userId = await seedGrant();
+    const parked = parkedTokenEndpoint(() => invalidGrantResponse());
+
+    const first = getGoogleAccessToken({
+      userId,
+      config: CONFIG,
+      rejectedAccessToken: SEEDED_ACCESS_TOKEN,
+    }).catch((err: unknown) => err);
+    await parked.firstCallArrived;
+    const joiners = Array.from({ length: 3 }, () =>
+      getGoogleAccessToken({
+        userId,
+        config: CONFIG,
+        rejectedAccessToken: SEEDED_ACCESS_TOKEN,
+      }).catch((err: unknown) => err),
+    );
+    parked.release();
+
+    const reasons = await Promise.all([first, ...joiners]);
+
+    expect(parked.stub.calls).toHaveLength(1);
+    for (const reason of reasons) {
+      expect(reason).toBeInstanceOf(GoogleReauthRequiredError);
+      expect((reason as GoogleReauthRequiredError).reason).toBe("invalid_grant");
+    }
+  });
+
+  it("reports a Google outage on a forced refresh as retryable, NOT as re-consent-required", async () => {
+    const userId = await seedGrant();
+    stubTokenEndpoint(() => new Response("upstream is sad", { status: 503 }));
+
+    const thrown = await getGoogleAccessToken({
+      userId,
+      config: CONFIG,
+      rejectedAccessToken: SEEDED_ACCESS_TOKEN,
+    }).catch((err: unknown) => err);
+
+    expect(thrown).toBeInstanceOf(GoogleOAuthError);
+    expect(thrown).not.toBeInstanceOf(GoogleReauthRequiredError);
+    expect((thrown as GoogleOAuthError).requiresReauth).toBe(false);
+  });
+
+  it("does not resurrect a grant disconnected while a forced refresh was in flight", async () => {
+    const userId = await seedGrant();
+    const stub = stubTokenEndpoint(async () => {
+      await deleteGoogleOAuthToken(userId);
+      return refreshResponse("ya29.TOO-LATE");
+    });
+
+    const thrown = await getGoogleAccessToken({
+      userId,
+      config: CONFIG,
+      rejectedAccessToken: SEEDED_ACCESS_TOKEN,
+    }).catch((err: unknown) => err);
+
+    expect(stub.calls).toHaveLength(1);
+    expect(thrown).toBeInstanceOf(GoogleReauthRequiredError);
+    expect((thrown as GoogleReauthRequiredError).reason).toBe("no_grant");
+    expect(await findGoogleConnection(userId)).toBeNull();
+  });
+
+  it("still reports no_grant for a forced refresh when there is no grant at all, without calling Google", async () => {
+    const user = await createUser("forced-no-grant@example.com");
+    const stub = stubTokenEndpoint(() => refreshResponse("ya29.SHOULD-NOT-BE-REACHED"));
+
+    const thrown = await getGoogleAccessToken({
+      userId: user.id,
+      config: CONFIG,
+      rejectedAccessToken: SEEDED_ACCESS_TOKEN,
+    }).catch((err: unknown) => err);
+
+    expect(thrown).toBeInstanceOf(GoogleReauthRequiredError);
+    expect((thrown as GoogleReauthRequiredError).reason).toBe("no_grant");
+    expect(stub.calls).toEqual([]);
+  });
+
+  it("reports no_refresh_token rather than handing back a rejected token it cannot renew", async () => {
+    // Without the 401 this grant legitimately serves its cached token (there
+    // is a test above that insists on it). Once Google has rejected that
+    // token there is nothing to renew it with, so re-consent is the answer.
+    const userId = await seedGrant({ refreshToken: null });
+    const stub = stubTokenEndpoint(() => refreshResponse("ya29.SHOULD-NOT-BE-REACHED"));
+
+    const thrown = await getGoogleAccessToken({
+      userId,
+      config: CONFIG,
+      rejectedAccessToken: SEEDED_ACCESS_TOKEN,
+    }).catch((err: unknown) => err);
+
+    expect(thrown).toBeInstanceOf(GoogleReauthRequiredError);
+    expect((thrown as GoogleReauthRequiredError).reason).toBe("no_refresh_token");
+    expect(stub.calls).toEqual([]);
+  });
+
+  it("does not make one user's forced refresh wait behind another user's", async () => {
+    const userA = await seedGrant({ refreshToken: "1//USER-A-REFRESH-TOKEN" });
+    const userB = await seedGrant({ refreshToken: "1//USER-B-REFRESH-TOKEN" });
+    const parked = parkedTokenEndpoint((index) => refreshResponse(`ya29.EXCHANGE-${index}`));
+
+    const a = getGoogleAccessToken({
+      userId: userA,
+      config: CONFIG,
+      rejectedAccessToken: SEEDED_ACCESS_TOKEN,
+    });
+    await parked.firstCallArrived;
+    const b = getGoogleAccessToken({
+      userId: userB,
+      config: CONFIG,
+      rejectedAccessToken: SEEDED_ACCESS_TOKEN,
+    });
+    parked.release();
+
+    await Promise.all([a, b]);
+    // Two users, two exchanges -- the dedup must not have collapsed them.
+    expect(parked.stub.calls).toHaveLength(2);
+    expect(new Set(parked.stub.calls.map((form) => form.get("refresh_token")))).toEqual(
+      new Set(["1//USER-A-REFRESH-TOKEN", "1//USER-B-REFRESH-TOKEN"]),
+    );
+  });
+});
+
 describe("getGoogleAccessToken: no token ever reaches a log or an error", () => {
   /** Captures anything the code under test prints. */
   function captureConsole(): unknown[][] {
     const logged: unknown[][] = [];
-    for (const method of ["log", "info", "warn", "error", "debug"] as const) {
+    for (const method of ["log", "info", "warn", "error", "debug", "trace"] as const) {
       vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
         logged.push(args);
       });
@@ -656,8 +985,13 @@ describe("getGoogleAccessToken: no token ever reaches a log or an error", () => 
 
   const secrets = [SEEDED_ACCESS_TOKEN, SEEDED_REFRESH_TOKEN, TEST_CLIENT_SECRET];
 
-  it("keeps both token values out of every failure path, and prints nothing at all", async () => {
-    const failures: [string, () => void][] = [
+  /**
+   * Every way the exchange can fail, each arranged to hand our own
+   * credentials back to us -- which is the only way one of them could end up
+   * in a message, since nothing here echoes a request or a response body.
+   */
+  function failureStubs(): [string, () => void][] {
+    return [
       [
         "invalid_grant whose description echoes our own tokens back",
         () =>
@@ -694,8 +1028,10 @@ describe("getGoogleAccessToken: no token ever reaches a log or an error", () => 
           }),
       ],
     ];
+  }
 
-    for (const [name, stub] of failures) {
+  it("keeps both token values out of every failure path, and prints nothing at all", async () => {
+    for (const [name, stub] of failureStubs()) {
       const userId = await seedGrant({ expiresAt: null });
       const logged = captureConsole();
       stub();
@@ -716,6 +1052,72 @@ describe("getGoogleAccessToken: no token ever reaches a log or an error", () => 
       vi.unstubAllGlobals();
       vi.restoreAllMocks();
     }
+  });
+
+  it("keeps the REJECTED token value out of every forced-refresh failure path too", async () => {
+    // The forced path (ticket 881ceef) is handed a token value by its caller
+    // and compares it against the stored one, so it is a new way for a token
+    // to be in scope on a failing code path -- including the two failures
+    // that are thrown before any exchange. Same assertions, same values, one
+    // extra entry: the token the caller says was rejected.
+    // Each case says how its user is seeded, because the two pre-exchange
+    // failures are defined by what is NOT stored: no refresh token, or no
+    // grant at all.
+    const cases: [string, () => Promise<string>, () => void][] = [
+      ...failureStubs().map(([name, stub]): [string, () => Promise<string>, () => void] => [
+        name,
+        () => seedGrant({ expiresAt: null }),
+        stub,
+      ]),
+      [
+        "a forced refresh for a grant with no refresh token",
+        () => seedGrant({ refreshToken: null }),
+        () => stubTokenEndpoint(() => refreshResponse("ya29.SHOULD-NOT-BE-REACHED")),
+      ],
+      [
+        "a forced refresh for a user with no grant at all",
+        async () => (await createUser("forced-leak-no-grant@example.com")).id,
+        () => stubTokenEndpoint(() => refreshResponse("ya29.SHOULD-NOT-BE-REACHED")),
+      ],
+    ];
+
+    for (const [name, seed, stub] of cases) {
+      const userId = await seed();
+      const logged = captureConsole();
+      stub();
+
+      const thrown = (await getGoogleAccessToken({
+        userId,
+        config: CONFIG,
+        rejectedAccessToken: SEEDED_ACCESS_TOKEN,
+      }).catch((err: unknown) => err)) as Error;
+
+      expect(thrown, name).toBeInstanceOf(Error);
+      for (const secret of secrets) {
+        expect(thrown.message, `${name}: message`).not.toContain(secret);
+        expect(thrown.stack ?? "", `${name}: stack`).not.toContain(secret);
+        expect(String(thrown), `${name}: toString`).not.toContain(secret);
+        expect(JSON.stringify(logged), `${name}: logs`).not.toContain(secret);
+      }
+      expect(logged, `${name}: printed something`).toEqual([]);
+
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("prints nothing on a forced refresh that succeeds", async () => {
+    const userId = await seedGrant();
+    stubTokenEndpoint(() => refreshResponse("ya29.REFRESHED-ACCESS-TOKEN"));
+    const logged = captureConsole();
+
+    await getGoogleAccessToken({
+      userId,
+      config: CONFIG,
+      rejectedAccessToken: SEEDED_ACCESS_TOKEN,
+    });
+
+    expect(logged).toEqual([]);
   });
 
   it("prints nothing on the happy path either", async () => {
