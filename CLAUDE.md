@@ -58,6 +58,22 @@ and that assumption is expensive to unwind later if built single-user-first.
       POSTGRES_USER=jobsearch_test POSTGRES_PASSWORD=jobsearch_test POSTGRES_DB=jobsearch_test \
       rtk pnpm --filter @friendly-job-finder/api test
 
+  **To run ONE test, use `exec vitest`, not `test --`.** Measured
+  2026-12-20: `pnpm --filter @friendly-job-finder/api test -- <file> -t
+  '<name>'` does NOT filter -- it silently runs all 2,205 tests and takes
+  2m40s. The form that works takes **2 seconds**:
+
+      ALLOW_TEST_DB_TRUNCATE=1 POSTGRES_HOST=postgres-test POSTGRES_PORT=5432 \
+      POSTGRES_USER=jobsearch_test POSTGRES_PASSWORD=jobsearch_test \
+      POSTGRES_DB=jobsearch_test \
+      pnpm --filter @friendly-job-finder/api exec vitest run \
+        test/<file>.test.ts -t '<substring of the test name>'
+
+  The path is relative to `apps/api`. This matters most for mutation testing,
+  where the same test is run six or more times: an agent given the `test --`
+  form ran the full suite repeatedly, hit eighteen minutes, and abandoned the
+  measurement -- reporting success it had not established.
+
   **A worktree always reports one test differently from /workspace.**
   `apps/api/test/dev-env.test.ts` has a case conditional on `.env` being
   present, and `.env` exists only at the repo root, never in a worktree. So
