@@ -802,6 +802,14 @@ describe("getGoogleAccessToken: forcing a refresh after a 401", () => {
     const userId = await seedGrant();
     const stub = stubTokenEndpoint((_form, index) => refreshResponse(`ya29.EXCHANGE-${index}`));
 
+    // Pre-warm the pool so every caller below is served by an already-
+    // established connection. Otherwise the first second-pass's read ->
+    // exchange -> write can land before the other callers' own first-ever
+    // connections finish handshaking, so they read the already-replaced
+    // token and take the cache branch -- the test would then see one
+    // exchange even with the dedup gone. This makes them race for real.
+    await Promise.all(Array.from({ length: 6 }, () => readGoogleTokens(userId)));
+
     const cacheRead = getGoogleAccessToken({ userId, config: CONFIG });
     const forced = Array.from({ length: 3 }, () =>
       getGoogleAccessToken({ userId, config: CONFIG, rejectedAccessToken: SEEDED_ACCESS_TOKEN }),
