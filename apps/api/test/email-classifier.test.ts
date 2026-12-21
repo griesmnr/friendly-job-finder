@@ -595,16 +595,16 @@ describe("what is sent", () => {
   });
 
   it.each([
-    ["LF", "\n", true],
-    ["CR", "\r", true],
-    ["U+2028 LINE SEPARATOR", " ", true],
-    ["U+2029 PARAGRAPH SEPARATOR", " ", true],
-    ["U+0085 NEL (next line)", "", false],
-    ["U+000B VT (vertical tab)", "", false],
-    ["U+000C FF (form feed)", "", false],
+    { label: "LF", separator: "\n", neutralised: true },
+    { label: "CR", separator: "\r", neutralised: true },
+    { label: "U+2028 LINE SEPARATOR", separator: " ", neutralised: true },
+    { label: "U+2029 PARAGRAPH SEPARATOR", separator: " ", neutralised: true },
+    { label: "U+0085 NEL (next line)", separator: "", neutralised: false },
+    { label: "U+000B VT (vertical tab)", separator: "", neutralised: false },
+    { label: "U+000C FF (form feed)", separator: "", neutralised: false },
   ])(
-    "a forged delimiter line separated by %s is neutralised=%s (ticket bb04b50's documented asymmetry)",
-    (_label, separator, neutralised) => {
+    "a forged delimiter line separated by $label is neutralised=$neutralised (ticket bb04b50's documented asymmetry)",
+    ({ label: _label, separator, neutralised }) => {
       // EMAIL_MARKER_LINE follows JavaScript's own line-terminator rule, not
       // HEADER_LINE_BREAK's wider UAX #14 class -- see that constant's
       // comment in classifier.ts for why. This pins the actual transformation

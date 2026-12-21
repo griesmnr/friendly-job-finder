@@ -915,22 +915,19 @@ export function normalizeEmailBody(body: string): string {
  * #14 calls all three mandatory breaks.
  *
  * THE TWO CONSTANTS FOLLOW DIFFERENT NOTIONS OF "LINE" ON PURPOSE, not by
- * oversight, and the reason they can is that they protect against different
- * readers. HEADER_LINE_BREAK exists for whatever parses `From:`/`Subject:`
- * out of the assembled prompt text downstream of this module -- a reader
- * this module does not control and cannot assume honours JavaScript's
- * narrower rule, so it is deliberately widened to UAX #14's rule, the more
- * conservative of the two notions of "line" a downstream parser might use.
- * This regex exists for a reader this module DOES get to assume something
- * about: the model itself, reading the assembled text as English, not
- * running a regex engine over it. The ce48a37 review tested exactly this --
- * a delimiter-forging subject separated by a unicode line separator read
- * IDENTICALLY to the clean baseline (95 vs 96, twice) -- so widening this
- * class would change the body text sent to the model (a real behaviour
- * change, not a tidy) for zero measured gain against the one reader that
- * matters here. Widening HEADER_LINE_BREAK cost nothing comparable: it only
- * changes how a header value is flattened onto one line, not what the body
- * says.
+ * oversight. Widening HEADER_LINE_BREAK cost nothing: it only changes how a
+ * header value is flattened onto one line, not what the body says. Widening
+ * this regex changes the body text sent to the model (a real behaviour change,
+ * not a tidy), so it has to clear a higher bar: demonstrable gain in
+ * robustness against the reader that matters here, the model itself.
+ * Ticket 66c1859 measured a header-forging subject (not a delimiter) with
+ * U+2028 reading identically to the clean baseline (95 vs 96, twice). That
+ * is evidence for the header constant, not this one. Ticket ce48a37 measured
+ * a delimiter-forging body and found 72–80 (the score moved, not "zero gain").
+ * But a subject never reaches this constant -- it runs on the body only --
+ * so that measurement came from the other constant's surface. A NEL/VT/FF
+ * delimiter in a body is UNMEASURED. Widening this regex would change what
+ * the model sees; until there is measured gain, it stays as-is.
  *
  * If that measurement ever changes -- a model update that DOES get fooled
  * by an unflattened NEL/VT/FF delimiter -- this is the constant to widen,
