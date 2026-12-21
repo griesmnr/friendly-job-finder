@@ -2,8 +2,12 @@ import type {
   ApplicationPreferences,
   ApplicationPreferencesNudgeDismissedResponse,
   ApplicationPreferencesResponse,
+  ApplicationStatus,
   ApplicationStatusEventResponse,
   DataSourceId,
+  EmailImportApproveCreatedResponse,
+  EmailImportApprovedApplicationResponse,
+  EmailImportScanResponse,
   ListApplicationsResponse,
   ListResumesResponse,
   MatchScoreComponents,
@@ -1503,5 +1507,196 @@ export async function getTailoredResume(applicationId: string): Promise<GetTailo
     return { ok: true, data };
   } catch {
     return { ok: false };
+  }
+}
+
+// --------------------------------------------------------------------------
+// Email import (ticket 0022243, epic c7015f7) -- the client for
+// apps/api/src/email/import/routes.ts's four endpoints. See that file's
+// own module comment for the full shape; the short version:
+//
+//   - POST /email-import/scan runs ONE bounded step of a brand-new scan.
+//   - POST /email-import/scan/resume runs one more step of the most recent
+//     scan (or a named one). A scan is many requests, not one -- the UI
+//     calls this in a loop until the response's `complete` is true.
+//   - POST /email-import/candidates/:id/approve creates exactly one
+//     application from one candidate row, immediately.
+//
+// `/email-import/scan/look-further-back` has no client here: 0022243's
+// scope is the two settled buttons only, and that endpoint has no UI yet
+// (ticket's own explicit OUT-of-scope list).
+//
+// All three functions below share one failure shape, `EmailImportFailureCode`,
+// because EmailImportSection.tsx has to tell ONE specific code --
+// `google_reauth_required` -- apart from every other failure: that one
+// means "reconnect your mailbox" (GoogleReauthRequiredError at the route),
+// and nothing else does. Conflating it with a generic failure would send a
+// user through Google's consent screen for a transient Gmail 502, which is
+// exactly the mistake apps/api's own `failure()` handler was written to
+// prevent on the server side -- the client has to preserve that
+// distinction, not flatten it back into "something went wrong".
+// --------------------------------------------------------------------------
+
+/**
+ * Every `error` code apps/api's email-import routes can send, across all
+ * three endpoints this module calls, plus `network_error` for the three
+ * client-side failure modes (fetch threw, non-JSON body, JSON that didn't
+ * parse) that never carry a server-issued code at all. A string outside
+ * this union is still accepted at the type level (see the result types
+ * below) -- an unrecognized code is rendered as a generic failure, not a
+ * crash, so a server-side code this file hasn't been taught about yet
+ * degrades safely instead of throwing.
+ */
+export type EmailImportFailureCode =
+  | "google_not_configured"
+  | "google_reauth_required"
+  | "gmail_unavailable"
+  | "classifier_failed"
+  | "scan_already_running"
+  | "no_scan"
+  | "email_import_failed"
+  | "invalid_lookback_days"
+  | "invalid_scan_id"
+  | "candidate_not_found"
+  | "not_approvable"
+  | "network_error";
+
+/** Reads `{error, message}` off a non-2xx email-import response. Unlike
+ * `readFailure` above (which only bothers for a 400), every status this
+ * feature can return carries a meaningful `error` code -- 409
+ * `scan_already_running`/`google_reauth_required` chief among them -- so
+ * this always tries to read one. */
+async function readEmailImportFailure(
+  response: Response,
+): Promise<{ status: number; code: string }> {
+  try {
+    const body = (await response.json()) as { error?: unknown } | null;
+    return {
+      status: response.status,
+      code: typeof body?.error === "string" ? body.error : "email_import_failed",
+    };
+  } catch {
+    return { status: response.status, code: "email_import_failed" };
+  }
+}
+
+export type EmailImportScanResult =
+  | { ok: true; data: EmailImportScanResponse }
+  | { ok: false; status: number; code: EmailImportFailureCode | string };
+
+/** Shared by startEmailImportScan and resumeEmailImportScan -- both POST a
+ * JSON body and get back the same EmailImportScanResponse shape, whether
+ * this is the first step of a brand-new scan or one more step of an
+ * existing one. */
+async function postEmailImportScanStep(
+  path: string,
+  body: Record<string, unknown>,
+): Promise<EmailImportScanResult> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    return { ok: false, status: 0, code: "network_error" };
+  }
+
+  if (!response.ok) {
+    const failure = await readEmailImportFailure(response);
+    return { ok: false, ...failure };
+  }
+
+  try {
+    const data = (await response.json()) as EmailImportScanResponse;
+    return { ok: true, data };
+  } catch {
+    return { ok: false, status: 0, code: "network_error" };
+  }
+}
+
+/**
+ * POST /email-import/scan -- always starts a brand-new scan (see that
+ * route's own doc comment on why: the button this serves means "look now",
+ * not "pick up where I left off"). `lookbackDays` is omitted here on
+ * purpose everywhere this is called today: 0022243 ships no UI for
+ * choosing it, so every call takes the server's default (90 days).
+ */
+export function startEmailImportScan(lookbackDays?: number): Promise<EmailImportScanResult> {
+  return postEmailImportScanStep(
+    "/email-import/scan",
+    lookbackDays === undefined ? {} : { lookbackDays },
+  );
+}
+
+/**
+ * POST /email-import/scan/resume -- one more step of `scanId`, or (when
+ * omitted) this user's most recent scan. The closed-laptop endpoint: the
+ * UI never has to remember a scan id across a reload because the server
+ * already knows which one is "the" scan for this account.
+ */
+export function resumeEmailImportScan(scanId?: string): Promise<EmailImportScanResult> {
+  return postEmailImportScanStep(
+    "/email-import/scan/resume",
+    scanId === undefined ? {} : { scanId },
+  );
+}
+
+export type EmailImportApproveResult =
+  | {
+      ok: true;
+      created: true;
+      application: EmailImportApprovedApplicationResponse;
+      status: ApplicationStatus;
+    }
+  | {
+      ok: true;
+      created: false;
+      reason: "already_tracked" | "already_approved";
+      applicationId: string;
+    }
+  | { ok: false; status: number; code: EmailImportFailureCode | string };
+
+/**
+ * POST /email-import/candidates/:id/approve -- creates exactly one
+ * application immediately. `already_tracked`/`already_approved` are
+ * reported as `ok: true` with `created: false`, matching the route's own
+ * comment: from the user's side, "it's already there" is the thing she
+ * wanted to be true, not an error.
+ *
+ * Note the route's own `status` field sits ALONGSIDE `application` in the
+ * `created` body, not inside it (see EmailImportApproveCreatedResponse in
+ * packages/shared) -- easy to get wrong by nesting it, since every other
+ * field this call cares about does live on `application`.
+ */
+export async function approveEmailImportCandidate(
+  candidateId: string,
+): Promise<EmailImportApproveResult> {
+  let response: Response;
+  try {
+    response = await fetch(
+      `${API_BASE_URL}/email-import/candidates/${encodeURIComponent(candidateId)}/approve`,
+      { method: "POST" },
+    );
+  } catch {
+    return { ok: false, status: 0, code: "network_error" };
+  }
+
+  if (!response.ok) {
+    const failure = await readEmailImportFailure(response);
+    return { ok: false, ...failure };
+  }
+
+  try {
+    const data = (await response.json()) as
+      | EmailImportApproveCreatedResponse
+      | { created: false; reason: "already_tracked" | "already_approved"; applicationId: string };
+    if (data.created) {
+      return { ok: true, created: true, application: data.application, status: data.status };
+    }
+    return { ok: true, created: false, reason: data.reason, applicationId: data.applicationId };
+  } catch {
+    return { ok: false, status: 0, code: "network_error" };
   }
 }

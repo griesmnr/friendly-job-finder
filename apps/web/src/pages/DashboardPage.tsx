@@ -11,7 +11,7 @@ import { motion } from "framer-motion";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { ErrorBoundary } from "@/components/ErrorBoundary";
-import { GmailScaffoldSection } from "@/components/dashboard/GmailScaffoldSection";
+import { EmailToolsSection } from "@/components/dashboard/EmailToolsSection";
 import { ResumeScoreBars } from "@/components/dashboard/ResumeScoreBars";
 import {
   StatusFilterPills,
@@ -38,7 +38,7 @@ import {
   tailoredResumeFileUrl,
 } from "@/lib/api";
 import { deriveDisplayName } from "@/lib/displayName";
-import { APPLYBOT_UI_ENABLED, GMAIL_UI_SCAFFOLD_ENABLED } from "@/lib/features";
+import { APPLYBOT_UI_ENABLED, GMAIL_EMAIL_TOOLS_UI_ENABLED } from "@/lib/features";
 import { getTimeOfDayGreeting } from "@/lib/greeting";
 import { Link, navigate } from "@/lib/router";
 import { cn } from "@/lib/utils";
@@ -2381,14 +2381,16 @@ export default function DashboardPage() {
           <>
             {/*
               Ticket 7b83601: Nicole asked to judge the Gmail status-check
-              and email-import preview (GmailScaffoldSection, ticket
-              bc73c22) IN SITU on the real dashboard, with her real
-              applications around it. Still gated by
-              GMAIL_UI_SCAFFOLD_ENABLED (ships `false`), so a real user's
-              dashboard renders nothing extra here -- see that flag's own
-              comment in lib/features.ts and GmailScaffoldSection.tsx's
-              module comment for the full unreachability argument and what
-              every state previews.
+              and email-import preview (originally GmailScaffoldSection,
+              ticket bc73c22; renamed EmailToolsSection by ticket 0022243,
+              which also made the import half real) IN SITU on the real
+              dashboard, with her real applications around it. Still gated
+              by GMAIL_EMAIL_TOOLS_UI_ENABLED (ships `false`), so a real
+              user's dashboard renders nothing extra here -- see that
+              flag's own comment in lib/features.ts and
+              EmailToolsSection.tsx's module comment for the full
+              unreachability argument, what's real as of 0022243, and what
+              still isn't.
 
               Ticket c8c57e9 added the second half of this condition:
               `lastSearchRun !== null`. Neither button renders until the
@@ -2407,9 +2409,9 @@ export default function DashboardPage() {
               her judgment. Do not move this back below the filter block
               without a new ticket recording why.
             */}
-            {GMAIL_UI_SCAFFOLD_ENABLED && lastSearchRun !== null && (
+            {GMAIL_EMAIL_TOOLS_UI_ENABLED && lastSearchRun !== null && (
               <div className="mb-4" data-testid="dashboard-gmail-scaffold">
-                <GmailScaffoldSection />
+                <EmailToolsSection />
               </div>
             )}
 
