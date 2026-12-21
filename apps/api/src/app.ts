@@ -9,8 +9,19 @@ import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import { registerApplicationPreferencesRoutes } from "./application-preferences/routes.js";
 import { registerApplicationRoutes } from "./applications/routes.js";
 import { registerAuthRoutes } from "./auth/routes.js";
+import {
+  type EmailApplicationClassifier,
+  disabledEmailApplicationClassifier,
+} from "./email/classifier.js";
+import { registerEmailImportRoutes } from "./email/import/routes.js";
 import { processGitCommit, processStartedAt } from "./health/build-info.js";
 import type { AnthropicMessagesClient } from "./integrations/anthropic/client.js";
+import { readGoogleOAuthConfig } from "./integrations/google/config.js";
+import {
+  type GmailClient,
+  createGmailClient,
+  googleAccessTokenAuthorizer,
+} from "./integrations/google/gmail/client.js";
 import { redactSensitiveQuery } from "./logging/redact.js";
 import { registerPreferencesRoutes } from "./preferences/routes.js";
 import {
@@ -133,6 +144,53 @@ export interface BuildAppOptions {
    * `match_scoring`.
    */
   tailoringScoreClient?: AnthropicMessagesClient | null;
+  /**
+   * What the email-import scan classifies each candidate email with (ticket
+   * d558d48, epic c7015f7; src/email/classifier.ts). Defaults to
+   * `disabledEmailApplicationClassifier` -- so a test that builds an app
+   * without thinking about this gets "the classifier is off", every email
+   * reports `skipped: "disabled"`, and no live Anthropic request is
+   * possible. Same off-by-default contract as `resumeAnalyzer`,
+   * `anthropicClient` and `tailoringSuggester` above.
+   *
+   * src/server.ts is the one place that passes the real one, built by
+   * buildEmailImportAiDependencies (src/integrations/anthropic/wiring.ts) so
+   * the call is labelled `email_application_classification` and records its
+   * own spend.
+   */
+  emailClassifier?: EmailApplicationClassifier;
+  /**
+   * How the email import gets a Gmail client for one user (ticket d558d48).
+   *
+   * Defaults to the real one: this user's stored Google grant, through
+   * d50845b's client and fe288d1's token refresh. UNLIKE every other option
+   * here, the default is NOT a disabled stub -- it cannot reach Gmail
+   * without a grant either way, because `readGoogleOAuthConfig()` throws
+   * GoogleOAuthNotConfiguredError when the server has no OAuth client and
+   * the route answers 503, and a user with no stored grant gets
+   * GoogleReauthRequiredError and a 409. Read lazily, inside the factory,
+   * so building an app still touches no environment.
+   *
+   * A test passes its own to drive a fake mailbox; nothing in the suite
+   * reaches real Gmail, because no test has both a Google OAuth client
+   * configured and a stored grant with a live token.
+   */
+  gmailClientForUser?: (userId: string) => GmailClient;
+  /**
+   * How many messages ONE email-import scan request reads and classifies
+   * before answering with what is left. Defaults to
+   * MESSAGE_BUDGET_PER_REQUEST, which is the only value production ever
+   * uses.
+   *
+   * This exists as a seam for the same reason `requestTimeoutMs` above
+   * does: the property it configures is not observable from outside the
+   * process on any realistic timescale. The default budget is 25, so a test
+   * that wanted to see a scan stop mid-walk at the real number would need a
+   * 26-message fixture and 26 scripted classifications to assert a bound
+   * that has nothing to do with the number. Nothing but a test should pass
+   * this.
+   */
+  emailImportMessageBudget?: number;
 }
 
 const DEFAULT_SAMPLE_STATUS: ApplicationStatus = "applied";
@@ -186,6 +244,21 @@ export const REQUEST_TIMEOUT_MS = 5 * 60 * 1000;
 /** Node's own defaults for the two properties REQUEST_TIMEOUT_MS interacts with. */
 const DEFAULT_HEADERS_TIMEOUT_MS = 60 * 1000;
 const DEFAULT_CONNECTIONS_CHECKING_INTERVAL_MS = 30 * 1000;
+
+/**
+ * The production Gmail client for one user: their stored grant, through
+ * d50845b's client.
+ *
+ * `readGoogleOAuthConfig()` is called HERE, per request, rather than at boot
+ * -- a server with no Google credentials still starts and serves every other
+ * route (see that function's own error text), and this is where its absence
+ * turns into a 503 on the one feature that needs it.
+ */
+function defaultGmailClientForUser(userId: string): GmailClient {
+  return createGmailClient({
+    authorizer: googleAccessTokenAuthorizer({ userId, config: readGoogleOAuthConfig() }),
+  });
+}
 
 export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   const requestTimeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
@@ -449,6 +522,20 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   registerTailoredResumeRoutes(app, {
     tailoringSuggester: options.tailoringSuggester ?? disabledTailoringSuggester,
     scoreProjectionClient: options.tailoringScoreClient ?? null,
+  });
+  // Email import (ticket d558d48, epic c7015f7): the four endpoints the
+  // import UI calls, wiring the Gmail read client, the classifier, the token
+  // refresh and ed55128's dedup together. Same reasoning as every
+  // registration above about per-route plugin config.
+  registerEmailImportRoutes(app, {
+    deps: {
+      classifier: options.emailClassifier ?? disabledEmailApplicationClassifier,
+      gmailClientForUser:
+        options.gmailClientForUser ?? ((userId: string) => defaultGmailClientForUser(userId)),
+      ...(options.emailImportMessageBudget === undefined
+        ? {}
+        : { messageBudget: options.emailImportMessageBudget }),
+    },
   });
 
   return app;

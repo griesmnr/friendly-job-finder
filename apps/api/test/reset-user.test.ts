@@ -74,6 +74,11 @@ const TABLES = [
   "application_preferences",
   "voluntary_disclosures",
   "applybot_jobs",
+  // Ticket d558d48's email-import tables. Listed here so the "nothing of
+  // this user's is left behind" snapshot covers them too -- the cascade
+  // into them is exactly as untested as it is unlisted.
+  "email_import_scans",
+  "email_import_messages",
   "sessions",
   "google_oauth_tokens",
 ] as const;
@@ -216,6 +221,12 @@ async function snapshotUser(userId: string): Promise<Record<string, string[]>> {
       "SELECT to_jsonb(t)::text AS row FROM voluntary_disclosures t WHERE user_id = $1 ORDER BY 1",
     applybot_jobs:
       "SELECT to_jsonb(t)::text AS row FROM applybot_jobs t WHERE user_id = $1 ORDER BY 1",
+    // Both carry their own user_id (ticket d558d48), so neither needs the
+    // join-through-a-parent form status_events and the two score tables use.
+    email_import_scans:
+      "SELECT to_jsonb(t)::text AS row FROM email_import_scans t WHERE user_id = $1 ORDER BY 1",
+    email_import_messages:
+      "SELECT to_jsonb(t)::text AS row FROM email_import_messages t WHERE user_id = $1 ORDER BY 1",
     sessions: "SELECT to_jsonb(t)::text AS row FROM sessions t WHERE user_id = $1 ORDER BY 1",
     google_oauth_tokens:
       "SELECT to_jsonb(t)::text AS row FROM google_oauth_tokens t WHERE user_id = $1 ORDER BY 1",
@@ -325,6 +336,30 @@ async function seedUser(email: string, applicationCount: number): Promise<string
       ],
     );
   }
+  // One email-import scan and one classified message for it (ticket
+  // d558d48), so every table in TABLES really has rows for a seeded user --
+  // same reason as application_postings and tailored_resumes above. Written
+  // directly rather than through a real scan: a scan needs a mailbox, and
+  // the point here is the cascade, not the write path.
+  const seededScan = await pool.query<{ id: string }>(
+    `INSERT INTO email_import_scans (user_id, window_start, window_end, lookback_days)
+     VALUES ($1, now() - interval '90 days', now(), 90) RETURNING id`,
+    [user.id],
+  );
+  await pool.query(
+    `INSERT INTO email_import_messages
+       (user_id, scan_id, gmail_message_id, verdict, category, application_confidence,
+        company, role, sender, sender_domain, received_at)
+     VALUES ($1, $2, $3, 'application', 'application_confirmation', 90, $4, 'Engineer',
+             $5, 'example.com', now())`,
+    [
+      user.id,
+      seededScan.rows[0].id,
+      uniqueHash("gmail-message"),
+      `${email} Co 0`,
+      `Careers <careers@${encodeURIComponent(email)}.example.com>`,
+    ],
+  );
   await upsertSearchPreferences({
     userId: user.id,
     titleInclude: ["Engineer"],
@@ -611,7 +646,7 @@ describe("resetUser safety checks", () => {
     await seedUser(TARGET, 1);
     const result = await resetUser(pool, TARGET, { confirm: false });
     expect(result.mode).toBe("dry-run");
-    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(17);
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(21);
     // search_runs (ticket 615f83c) is known, so the guard does not refuse
     // with "Unexpected: search_runs.user_id -> users", and its rows are
     // counted.

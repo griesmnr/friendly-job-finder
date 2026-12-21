@@ -6,6 +6,7 @@ import { createAnthropicClientFromEnv } from "./integrations/anthropic/client.js
 import { createDbUsageRecorder } from "./integrations/anthropic/usage.js";
 import {
   buildAiDependencies,
+  buildEmailImportAiDependencies,
   buildTailoringAiDependencies,
 } from "./integrations/anthropic/wiring.js";
 import { createConfiguredSources } from "./search/sources.js";
@@ -44,6 +45,14 @@ const { resumeAnalyzer, anthropicClient } = buildAiDependencies(anthropicProvide
 // scoring.
 const { tailoringSuggester, tailoringScoreClient } =
   buildTailoringAiDependencies(anthropicProvider);
+// Email import (ticket d558d48, epic c7015f7): the same provider once more,
+// labelled `email_application_classification` by
+// buildEmailImportAiDependencies -- which was written by ce48a37 with no
+// caller precisely so this line would be the only thing needed to turn the
+// classifier on. Without its own label, a scan's per-email spend would be
+// indistinguishable from a search run's per-job scoring in ai_usage_events,
+// and "what did that scan cost" is a question this ticket has to answer.
+const { emailClassifier } = buildEmailImportAiDependencies(anthropicProvider);
 // Live search (ticket 395fabc): whichever of the 8 job-source adapters
 // have their env vars set (.env.example) -- see createConfiguredSources's
 // own comment for why an unconfigured source is never a startup error.
@@ -61,6 +70,11 @@ const app = buildApp({
   anthropicClient,
   tailoringSuggester,
   tailoringScoreClient,
+  // The Gmail client itself is not passed: buildApp's default already
+  // builds the real, per-user one from the stored grant (see
+  // defaultGmailClientForUser there), and there is no env-dependent choice
+  // to make here the way there is for the AI features.
+  emailClassifier,
 });
 const port = Number(process.env.PORT ?? 3000);
 

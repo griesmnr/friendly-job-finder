@@ -52,6 +52,13 @@
 //   tailored_resumes.application_id          -> applications CASCADE
 //                                       (..._create-tailored-resumes.ts)
 //   tailored_resumes.resume_id               -> resumes CASCADE (same migration)
+//   email_import_scans.user_id               -> users CASCADE
+//                                       (..._create-email-import-scans.ts)
+//   email_import_messages.user_id            -> users CASCADE (same migration)
+//   email_import_messages.scan_id            -> email_import_scans CASCADE
+//                                       (same migration)
+//   email_import_messages.application_id     -> applications CASCADE
+//                                       (same migration)
 //
 // application_resume_scores (ticket 2b94cb8) is the one table here that
 // reaches the user through TWO parents and has no user_id of its own: a
@@ -64,6 +71,15 @@
 // tailored_resumes (ticket 64d0d83) is the same shape, for the same reason:
 // a tailored attempt belongs to an (application, source resume) pair, both
 // of which are the user's, and it has no user_id of its own either.
+//
+// email_import_messages (ticket d558d48) is the first table here with
+// THREE cascading parents, and unlike the two above it DOES carry its own
+// user_id -- so the user path is direct and the other two (its scan, and
+// the application an approved row created) are additional routes to the
+// same deletion rather than the only ones. Nothing is reached twice that
+// would not have been reached once; what the extra FKs mean for the counts
+// is nothing, and what they mean for this list is that all three have to
+// be declared or assertExpectedForeignKeys refuses to run.
 //
 // (magic_link_tokens also cascaded but was dropped by
 // 1796316189146_drop-magic-link-tokens.ts.) Anonymous resume uploads that
@@ -182,6 +198,17 @@ export interface UserDataCounts {
   applicationPreferences: number;
   voluntaryDisclosures: number;
   applybotJobs: number;
+  /** Email-import scans (ticket d558d48) -- one per press of "Import
+   * applications from email", however many requests it took to finish. */
+  emailImportScans: number;
+  /**
+   * One row per message of this user's mailbox that has ever been read and
+   * classified (ticket d558d48). Normally the largest count here after
+   * status_events, and the only one that represents money already spent:
+   * deleting these means a future scan pays to classify the same mail
+   * again.
+   */
+  emailImportMessages: number;
   sessions: number;
   googleOAuthTokens: number;
 }
@@ -206,6 +233,14 @@ export const EXPECTED_CASCADE_FOREIGN_KEYS: readonly string[] = [
   "applybot_jobs.application_id -> applications",
   "applybot_jobs.user_id -> users",
   "applications.user_id -> users",
+  // Ticket d558d48's two email-import tables. `email_import_messages` has
+  // THREE parents (its user, its scan, and -- once approved -- the
+  // application it created), and all three cascade; see that migration's
+  // header on the sharp edge of the scan_id one.
+  "email_import_messages.application_id -> applications",
+  "email_import_messages.scan_id -> email_import_scans",
+  "email_import_messages.user_id -> users",
+  "email_import_scans.user_id -> users",
   "google_oauth_tokens.user_id -> users",
   "resumes.user_id -> users",
   "search_preferences.user_id -> users",
@@ -236,6 +271,11 @@ const USER_DATA_TABLES = [
   "application_preferences",
   "voluntary_disclosures",
   "applybot_jobs",
+  // Ticket d558d48's email-import scans, and the per-message verdicts that
+  // hang off them. Listed BEFORE sessions only to keep the printed order
+  // roughly "biggest/most interesting first"; nothing depends on it.
+  "email_import_scans",
+  "email_import_messages",
   "sessions",
   "google_oauth_tokens",
 ];
@@ -315,6 +355,13 @@ async function lockUserData(client: PoolClient, userId: string): Promise<void> {
     "application_preferences",
     "voluntary_disclosures",
     "applybot_jobs",
+    // email_import_scans BEFORE email_import_messages: parents first,
+    // matching the order the cascade itself works through, and the same
+    // rule applications/status_events follow above. Both carry their own
+    // user_id, so neither needs the join-through-a-parent treatment
+    // status_events and application_resume_scores get.
+    "email_import_scans",
+    "email_import_messages",
     "sessions",
     "google_oauth_tokens",
   ]) {
@@ -395,6 +442,8 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
     application_preferences: number;
     voluntary_disclosures: number;
     applybot_jobs: number;
+    email_import_scans: number;
+    email_import_messages: number;
     sessions: number;
     google_oauth_tokens: number;
   }>(
@@ -419,6 +468,8 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
        (SELECT count(*) FROM application_preferences WHERE user_id = $1)::int AS application_preferences,
        (SELECT count(*) FROM voluntary_disclosures WHERE user_id = $1)::int AS voluntary_disclosures,
        (SELECT count(*) FROM applybot_jobs WHERE user_id = $1)::int AS applybot_jobs,
+       (SELECT count(*) FROM email_import_scans WHERE user_id = $1)::int AS email_import_scans,
+       (SELECT count(*) FROM email_import_messages WHERE user_id = $1)::int AS email_import_messages,
        (SELECT count(*) FROM sessions WHERE user_id = $1)::int AS sessions,
        (SELECT count(*) FROM google_oauth_tokens WHERE user_id = $1)::int AS google_oauth_tokens`,
     [userId],
@@ -437,6 +488,8 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
     applicationPreferences: row.application_preferences,
     voluntaryDisclosures: row.voluntary_disclosures,
     applybotJobs: row.applybot_jobs,
+    emailImportScans: row.email_import_scans,
+    emailImportMessages: row.email_import_messages,
     sessions: row.sessions,
     googleOAuthTokens: row.google_oauth_tokens,
   };
@@ -564,6 +617,8 @@ export function formatResult(result: ResetUserResult): string {
     ["application_preferences", counts.applicationPreferences],
     ["voluntary_disclosures", counts.voluntaryDisclosures],
     ["applybot_jobs", counts.applybotJobs],
+    ["email_import_scans", counts.emailImportScans],
+    ["email_import_messages", counts.emailImportMessages],
     ["sessions", counts.sessions],
     ["google_oauth_tokens", counts.googleOAuthTokens],
   ] as const;

@@ -1,0 +1,659 @@
+import type { ApplicationStatus } from "@friendly-job-finder/shared";
+import { findApplicationMatchesForEmailImport } from "../../db/queries.js";
+import type { GmailClient } from "../../integrations/google/gmail/client.js";
+import {
+  DEFAULT_LOOKBACK_DAYS,
+  buildApplicationMailQuery,
+} from "../../integrations/google/gmail/filter.js";
+import type { GmailMessage } from "../../integrations/google/gmail/message.js";
+import type {
+  ClassifiableEmail,
+  EmailApplicationClassifier,
+  EmailCategory,
+} from "../classifier.js";
+import {
+  type EmailImportMessage,
+  type EmailImportScan,
+  claimExaminedMessages,
+  filterUnexaminedMessageIds,
+  isEmailImportScanComplete,
+  listEmailImportMessagesForScan,
+  recordEmailImportVerdict,
+  saveEmailImportScanWalk,
+} from "./store.js";
+
+/**
+ * THE SCAN ENGINE (ticket d558d48, epic c7015f7): the part of the email
+ * import that walks a mailbox, and the only place the four merged
+ * foundations meet.
+ *
+ * It owns no policy of its own. The window bound and the filter are
+ * d50845b's (buildApplicationMailQuery); the applied/not-applied decision is
+ * ce48a37's (decideFromReading, called inside the classifier); the dedup
+ * rule is ed55128's (findApplicationMatchesForEmailImport); the token
+ * refresh and the 401 rule are fe288d1's and 881ceef's, inside the Gmail
+ * client. What this file adds is the ORDER those are called in, the
+ * per-request work budget, and the arithmetic of the counts the response
+ * carries.
+ *
+ * -----------------------------------------------------------------------
+ * WHY A SCAN IS MANY REQUESTS AND NOT ONE
+ * -----------------------------------------------------------------------
+ *
+ * One classification is an Anthropic call of a second or two, and a first
+ * 90-day scan of a real mailbox is a few hundred emails. There is no HTTP
+ * request in which that finishes. So each request does a BOUNDED amount of
+ * work (MESSAGE_BUDGET_PER_REQUEST below), writes what it learned, and
+ * reports what is left; the client comes back for the rest. Resumability is
+ * not a feature bolted onto this design, it IS the design -- which is also
+ * what makes "survives a closed laptop" true for free, since the state
+ * between requests is entirely in the database.
+ */
+
+/**
+ * How many messages one request will fetch and classify.
+ *
+ * Chosen against the two real limits. At ce48a37's measured ~1-2s per
+ * classification this is well inside any proxy's idle timeout, and at its
+ * measured $0.00236/email it is well under a cent of spend per request --
+ * so a user who closes the laptop mid-scan loses, at worst, the work of one
+ * request. Raising it trades a longer-held request for fewer round trips;
+ * nothing here depends on the exact number.
+ */
+export const MESSAGE_BUDGET_PER_REQUEST = 25;
+
+/** Ids per Gmail list page. Below GMAIL_MAX_PAGE_SIZE on purpose: the walk
+ * is bounded by the client's own page cap, and a smaller page makes the
+ * cursor a finer-grained resume point. */
+export const LIST_PAGE_SIZE = 100;
+
+/**
+ * How many times one request will call listMessageIds before giving up and
+ * reporting what it has.
+ *
+ * Each call is itself a walk of up to the client's own page cap, so this is a
+ * bound on a bound. It exists only so that a re-scan of a very large,
+ * entirely-already-classified mailbox -- where every listing is immediately
+ * emptied by the claim step -- cannot hold one request open indefinitely
+ * walking free pages. The scan simply continues on the next request.
+ */
+export const LIST_CALLS_PER_REQUEST = 10;
+
+export interface EmailImportScanDeps {
+  /** A Gmail client bound to one user's stored grant. Built per request so
+   * the 401 latch is per operation, as d50845b requires. */
+  gmailClientForUser(userId: string): GmailClient;
+  classifier: EmailApplicationClassifier;
+  /** Messages read and classified per request. Defaults to
+   * MESSAGE_BUDGET_PER_REQUEST. Nothing but a test should set it. */
+  messageBudget?: number;
+}
+
+/**
+ * THE WINDOW'S START, computed exactly the way buildApplicationMailQuery
+ * computes the `after:` bound it hands Gmail -- SECOND-TRUNCATED, from the
+ * same arithmetic.
+ *
+ * It has to be the same value to the second, not merely about the same.
+ * The out-of-window guard below compares every message's receivedAt against
+ * this; a window start even a few hundred milliseconds finer than the bound
+ * Gmail actually received would make a message that legitimately matched
+ * `after:` look like it came from outside the window, and the guard would
+ * silently discard real mail at the boundary. test/email-import.test.ts
+ * asserts the query string and this function agree, so they cannot drift.
+ */
+export function emailImportWindowStart(windowEnd: Date, lookbackDays: number): Date {
+  return new Date(Math.floor((windowEnd.getTime() - lookbackDays * 86_400_000) / 1000) * 1000);
+}
+
+export { DEFAULT_LOOKBACK_DAYS };
+
+/**
+ * THE GMAIL -> CLASSIFIER ADAPTER, and item 7 of this ticket's refined
+ * scope: d50845b matched the classifier's four field names STRUCTURALLY,
+ * without importing from src/email/ (another agent held that directory at
+ * the time), and asked this ticket to either make the import real or test
+ * that the shapes agree.
+ *
+ * This makes it real. The function is a cast in behaviour and a PROOF in
+ * type-checking: it accepts a GmailMessage and returns a ClassifiableEmail,
+ * so the day either shape changes a field name or a type, this line stops
+ * compiling -- which is strictly stronger than a runtime test, though
+ * test/email-import.test.ts carries one of those too for the field SET.
+ *
+ * It deliberately narrows rather than passes the whole message through: a
+ * GmailMessage carries `id` and `threadId`, which are Gmail-specific
+ * handles the classifier must never see (see ClassifiableEmail's own
+ * comment on why a Gmail field in the prompt is the thing to prevent).
+ */
+export function toClassifiableEmail(message: GmailMessage): ClassifiableEmail {
+  return {
+    sender: message.sender,
+    subject: message.subject,
+    receivedAt: message.receivedAt,
+    bodyText: message.bodyText,
+  };
+}
+
+/**
+ * THE DOMAIN OF A From HEADER, lowercased, or null when there isn't one.
+ *
+ * Parsed from the last "@" of the angle-bracketed address when there is one
+ * and of the whole string otherwise, because a display name may itself
+ * contain an "@" ("nicole@home <careers@acme.example>") and taking the FIRST
+ * one would attribute that mail to the wrong domain. Null -- rather than a
+ * guess or an empty string -- for anything with no address in it at all, so
+ * the per-domain breakdown has one honest "could not tell" bucket instead of
+ * a fake domain.
+ */
+export function senderDomain(sender: string): string | null {
+  const angled = /<([^<>]*)>\s*$/.exec(sender);
+  const address = (angled === null ? sender : angled[1]).trim();
+  const at = address.lastIndexOf("@");
+  if (at < 0) return null;
+  const domain = address
+    .slice(at + 1)
+    .trim()
+    .toLowerCase();
+  // A trailing ">" or stray punctuation would otherwise become part of the
+  // domain and split one sender across two buckets.
+  const cleaned = domain.replace(/[>;,\s]+$/, "");
+  return cleaned === "" ? null : cleaned;
+}
+
+/**
+ * THE STATUS AN APPROVED IMPORT STARTS AT.
+ *
+ * NOT status tracking (ticket 904e7bc, out of scope here). This is the
+ * single status_events row every application creator in this codebase
+ * writes with its insert -- createApplicationFromSearch writes 'backlog'
+ * with source 'search', scripts/import-tracker.ts writes the tracker's own
+ * status with source 'manual' -- and leaving it out would create the first
+ * statusless application in the app.
+ *
+ * Only `application_rejection` moves off the floor, and it has to: 27 of
+ * the 126 rows in Nicole's real tracker export are rejections (ce48a37's
+ * ground-truth note), so importing them as 'applied' would misreport a
+ * fifth of her history as live.
+ *
+ * THE DEFAULT BRANCH IS REACHABLE, which is why it is written as one.
+ * `category` is the LEADING category while the verdict comes from the SUM
+ * over the applied side, so a reply spread 24/23/23 across the three
+ * applied categories and 30 on `other` is confidently an application whose
+ * leading category is not one. 'applied' is the honest floor there: an
+ * application was made, and nothing says it was rejected.
+ */
+export function statusForCategory(category: EmailCategory): ApplicationStatus {
+  return category === "application_rejection" ? "rejected" : "applied";
+}
+
+/** One approvable row. No subject, no body, no model-authored evidence --
+ * see the migration header on what is deliberately not stored or returned. */
+export interface EmailImportCandidate {
+  /** The email_import_messages row id -- what approve-one takes. */
+  id: string;
+  company: string;
+  role: string;
+  /** The From header verbatim, so the row names its sender to a human. */
+  sender: string;
+  senderDomain: string | null;
+  /** ISO 8601 (JSON has no Date). */
+  receivedAt: string;
+  category: EmailCategory;
+  /** The share of the reply's belief on the applied side, 0-100. NOT
+   * "how sure the model was" -- see EmailApplicationVerdict. */
+  applicationConfidence: number;
+  /** What approving it will create the application as. */
+  suggestedStatus: ApplicationStatus;
+}
+
+/**
+ * ONE SENDER DOMAIN'S NUMBERS -- the second of the two checks d50845b's
+ * review asked this ticket to carry.
+ *
+ * The open question it exists to settle is whether the three high-volume job
+ * boards in APPLICATION_MAIL_FILTER's sender list earn their place or should
+ * be "cut first": they are the domains most likely to flood a scan with
+ * digests that cost a classification each and produce nothing. That question
+ * is answered by the RATIO, which is why this carries three counts and not
+ * just the one the scope line asks for.
+ *
+ * `candidates` counts every message this domain produced with an
+ * `application` verdict -- including ones already approved or already
+ * tracked, which are candidates this domain found, not failures. The
+ * `rows` array in the response is the narrower "still approvable" set and
+ * will not add up to these numbers; that is intended.
+ */
+export interface EmailImportSenderDomainCount {
+  /** null when the From header carried no parseable address. */
+  domain: string | null;
+  candidates: number;
+  uncertain: number;
+  notApplication: number;
+  total: number;
+}
+
+export interface EmailImportScanResponse {
+  scanId: string;
+  /** ISO 8601. */
+  windowStart: string;
+  windowEnd: string;
+  lookbackDays: number;
+  /** Approvable rows -- confident, company and role known, not already
+   * tracked, not already approved. */
+  rows: EmailImportCandidate[];
+  /**
+   * THE HONEST COUNT (Nicole's "show confident ones, count the rest",
+   * recorded on this ticket): how many emails in this window the classifier
+   * read and could not resolve confidently.
+   *
+   * `not_application` verdicts are NOT in here, and that exclusion is the
+   * point. They are the "this was never an application" bucket -- a
+   * newsletter, a forwarded posting -- and folding them in would inflate
+   * this number with mail the user has no reason to think about, which is
+   * precisely the failure epic c7015f7 warns about for long lists. Nor are
+   * `skipped` messages, which nothing looked at; those are
+   * `skippedCount` below.
+   */
+  uncertainCount: number;
+  /** Read and confidently found not to be an application. Reported so the
+   * uncertain count above can be read as the narrow thing it is. */
+  notApplicationCount: number;
+  /** Already approved out of this scan's rows. */
+  approvedCount: number;
+  /** Confident candidates the tracker already holds -- ed55128's rule said
+   * so. This is the number that makes a steady-state re-scan read as
+   * "nothing new" rather than as "found nothing". */
+  alreadyTrackedCount: number;
+  /** Read but never classified: the feature was off, or the email had
+   * neither subject nor body. Never folded into uncertainCount. */
+  skippedCount: number;
+  /** Messages Gmail returned that arrived BEFORE windowStart, and were
+   * therefore refused. Should be 0; see the migration header. */
+  outOfWindowCount: number;
+  /** Every message this scan currently accounts for. A scan that found
+   * nothing has 0 here; an all-uncertain scan has N here and an empty
+   * `rows` -- which is how the two read differently. */
+  examinedCount: number;
+  /** The oldest receivedAt among this scan's messages, ISO 8601, or null.
+   * The empirical check on Gmail's operator precedence: on a real run it
+   * must be at or after windowStart. */
+  oldestReceivedAt: string | null;
+  /** Listed and not yet read. Zero with `complete` false means there is
+   * more to LIST, not nothing to do. */
+  remaining: number;
+  /** True when Gmail still has unlisted mail in this window -- i.e. the scan
+   * is carrying a cursor and another request will fetch more ids. */
+  moreToList: boolean;
+  /**
+   * d50845b's page cap as of THE MOST RECENT LISTING: true when that call
+   * stopped with results still left.
+   *
+   * Which, because this scan always continues from the cursor, means it ends
+   * up FALSE on a completed scan -- the cap delayed the walk, it never
+   * truncated it. That is the honest reading of the flag here and is worth
+   * stating, because the flag's own purpose in GmailMessageIdPage is to stop
+   * a caller presenting a prefix as the whole mailbox, and this caller never
+   * does. It tracks `moreToList` exactly; it is carried separately because
+   * d50845b's contract is what it is and collapsing them would hide a future
+   * divergence.
+   */
+  capped: boolean;
+  complete: boolean;
+  senderDomains: EmailImportSenderDomainCount[];
+}
+
+/**
+ * RUNS ONE BOUNDED STEP OF A SCAN and returns the whole scan's state.
+ *
+ * The order of the three phases is the cost argument for the entire feature:
+ *
+ *  1. LIST (free). Gmail's messages.list, walked by d50845b's client to
+ *     completion or to its own page cap, which it REPORTS. Ids only.
+ *  2. CLAIM (free, one UPDATE). Any of those ids this user's mailbox has
+ *     already been read for keeps its stored verdict and is dropped from
+ *     the work queue. This is why the second scan of a window costs nothing
+ *     and why a resumed scan does not re-classify what it already did --
+ *     one mechanism, both requirements.
+ *  3. READ AND CLASSIFY (the only phase that costs anything), up to the
+ *     budget, one message at a time.
+ */
+export async function runEmailImportScanStep(
+  deps: EmailImportScanDeps,
+  scan: EmailImportScan,
+): Promise<EmailImportScanResponse> {
+  const budget = deps.messageBudget ?? MESSAGE_BUDGET_PER_REQUEST;
+  const gmail = deps.gmailClientForUser(scan.userId);
+
+  const pending = [...scan.pendingMessageIds];
+  let nextPageToken = scan.nextPageToken;
+  let pagesFetched = scan.pagesFetched;
+  let capped = scan.capped;
+  let skippedCount = scan.skippedCount;
+  let outOfWindowCount = scan.outOfWindowCount;
+
+  // ---- 1 + 2: top the work queue up while it is empty and there is more ----
+  //
+  // Only while it is EMPTY. Listing on top of queued work would hold the
+  // request open for a page walk the user is not waiting on, and the cursor
+  // is only a useful resume point once the ids before it have been dealt with.
+  //
+  // A LOOP RATHER THAN ONE CALL, because of the steady state this feature
+  // lives in: on a re-scan every id a listing returns is already classified,
+  // so the claim below empties the queue again and a single call would end
+  // the request having done nothing but move the cursor. "Nothing new" is the
+  // NORMAL outcome (Nicole, on c7015f7), and it should not take one HTTP
+  // request per page to reach it. Bounded by LIST_CALLS_PER_REQUEST so a very
+  // large already-scanned mailbox still answers promptly -- listing is free,
+  // but it is not instant.
+  const query = buildApplicationMailQuery({
+    now: scan.windowEnd,
+    lookbackDays: scan.lookbackDays,
+  });
+  let listCalls = 0;
+  while (
+    pending.length === 0 &&
+    (pagesFetched === 0 || nextPageToken !== null) &&
+    listCalls < LIST_CALLS_PER_REQUEST
+  ) {
+    listCalls += 1;
+    const page = await gmail.listMessageIds({
+      query,
+      pageSize: LIST_PAGE_SIZE,
+      ...(nextPageToken === null ? {} : { pageToken: nextPageToken }),
+    });
+    pagesFetched += page.pagesFetched;
+    capped = page.capped;
+    nextPageToken = page.nextPageToken;
+
+    const claimed = await claimExaminedMessages(scan.userId, scan.id, page.messageIds);
+    const alreadyExamined = new Set(claimed.map((row) => row.gmailMessageId));
+    for (const id of page.messageIds) {
+      if (!alreadyExamined.has(id)) pending.push(id);
+    }
+  }
+
+  // ---- 3: read and classify, up to the budget ----
+  let examinedThisStep = 0;
+  while (pending.length > 0 && examinedThisStep < budget) {
+    const messageId = pending.shift() as string;
+    examinedThisStep += 1;
+
+    const message = await gmail.getMessage(messageId);
+
+    // THE OUT-OF-WINDOW GUARD. Gmail documents no operator precedence, so
+    // buildApplicationMailQuery's parentheses are reasoned and unproven --
+    // and the failure they prevent is silent, because unparenthesised the
+    // window bound simply stops applying while recent mail still matches.
+    // This turns that from an assumption into an enforced invariant: a
+    // message from before the window the user asked for is refused and
+    // counted, never imported. The counter is the alarm.
+    if (message.receivedAt.getTime() < scan.windowStart.getTime()) {
+      outOfWindowCount += 1;
+      continue;
+    }
+
+    const outcome = await deps.classifier.classify(toClassifiableEmail(message));
+    if (outcome.status === "skipped") {
+      // No call was made, so there is no verdict and no row -- see
+      // EmailClassifierOutcome on why this must never be counted as
+      // uncertain. Deliberately leaves no email_import_messages row, so a
+      // later scan (with the key set, say) examines it for real.
+      skippedCount += 1;
+      continue;
+    }
+
+    const verdict = outcome.verdict;
+    await recordEmailImportVerdict({
+      userId: scan.userId,
+      scanId: scan.id,
+      gmailMessageId: message.id,
+      verdict: verdict.verdict,
+      uncertainReason: verdict.verdict === "uncertain" ? verdict.reason : null,
+      category: verdict.category,
+      applicationConfidence: verdict.applicationConfidence,
+      company: verdict.verdict === "not_application" ? null : verdict.company,
+      role: verdict.verdict === "not_application" ? null : verdict.role,
+      sender: message.sender,
+      senderDomain: senderDomain(message.sender),
+      receivedAt: message.receivedAt,
+    });
+  }
+
+  const saved = await saveEmailImportScanWalk({
+    scanId: scan.id,
+    pendingMessageIds: pending,
+    nextPageToken,
+    pagesFetched,
+    capped,
+    skippedCount,
+    outOfWindowCount,
+    windowStart: scan.windowStart,
+    lookbackDays: scan.lookbackDays,
+  });
+
+  return await buildEmailImportScanResponse(saved);
+}
+
+/**
+ * Turns a scan's stored rows into the response, RE-RUNNING DEDUP over every
+ * unapproved candidate.
+ *
+ * Dedup on every scan, not just the first (this ticket's scope item 5): the
+ * import entry point is permanent, so every scan after the first is
+ * incremental and its candidate list is mostly mail whose application is
+ * already tracked. Those are counted, not offered. This is also why the
+ * check is here, on the way out, rather than at classification time -- an
+ * application created between a scan's first request and its fifth has to
+ * affect the rows the fifth one returns.
+ */
+export async function buildEmailImportScanResponse(
+  scan: EmailImportScan,
+): Promise<EmailImportScanResponse> {
+  const messages = await listEmailImportMessagesForScan(scan.id);
+
+  const rows: EmailImportCandidate[] = [];
+  let uncertainCount = 0;
+  let notApplicationCount = 0;
+  let approvedCount = 0;
+  let alreadyTrackedCount = 0;
+  const byDomain = new Map<string, EmailImportSenderDomainCount>();
+
+  for (const message of messages) {
+    const key = message.senderDomain ?? " null";
+    let bucket = byDomain.get(key);
+    if (bucket === undefined) {
+      bucket = {
+        domain: message.senderDomain,
+        candidates: 0,
+        uncertain: 0,
+        notApplication: 0,
+        total: 0,
+      };
+      byDomain.set(key, bucket);
+    }
+    bucket.total += 1;
+
+    if (message.verdict === "uncertain") {
+      uncertainCount += 1;
+      bucket.uncertain += 1;
+      continue;
+    }
+    if (message.verdict === "not_application") {
+      notApplicationCount += 1;
+      bucket.notApplication += 1;
+      continue;
+    }
+
+    bucket.candidates += 1;
+    if (message.applicationId !== null) {
+      approvedCount += 1;
+      continue;
+    }
+
+    // The CHECK constraint on email_import_messages guarantees both are
+    // non-null on an `application` verdict; narrowed rather than asserted so
+    // a hand-edited row cannot reach createApplication with a null.
+    if (message.company === null || message.role === null) continue;
+
+    const matches = await findApplicationMatchesForEmailImport(
+      message.userId,
+      message.company,
+      message.role,
+    );
+    if (matches.length > 0) {
+      alreadyTrackedCount += 1;
+      continue;
+    }
+
+    rows.push(candidateFromMessage(message, message.company, message.role));
+  }
+
+  const senderDomains = [...byDomain.values()].sort(
+    (a, b) =>
+      b.candidates - a.candidates ||
+      b.total - a.total ||
+      (a.domain ?? "￿").localeCompare(b.domain ?? "￿"),
+  );
+
+  return {
+    scanId: scan.id,
+    windowStart: scan.windowStart.toISOString(),
+    windowEnd: scan.windowEnd.toISOString(),
+    lookbackDays: scan.lookbackDays,
+    rows,
+    uncertainCount,
+    notApplicationCount,
+    approvedCount,
+    alreadyTrackedCount,
+    skippedCount: scan.skippedCount,
+    outOfWindowCount: scan.outOfWindowCount,
+    examinedCount: messages.length,
+    // listEmailImportMessagesForScan orders by received_at ASC.
+    oldestReceivedAt: messages.length > 0 ? messages[0].receivedAt.toISOString() : null,
+    remaining: scan.pendingMessageIds.length,
+    moreToList: scan.nextPageToken !== null,
+    capped: scan.capped,
+    complete: isEmailImportScanComplete(scan),
+    senderDomains,
+  };
+}
+
+function candidateFromMessage(
+  message: EmailImportMessage,
+  company: string,
+  role: string,
+): EmailImportCandidate {
+  const category = message.category as EmailCategory;
+  return {
+    id: message.id,
+    company,
+    role,
+    sender: message.sender,
+    senderDomain: message.senderDomain,
+    receivedAt: message.receivedAt.toISOString(),
+    category,
+    applicationConfidence: message.applicationConfidence,
+    suggestedStatus: statusForCategory(category),
+  };
+}
+
+export interface LookFurtherBackEstimate {
+  /** The widened window's own start, ISO 8601. */
+  windowStart: string;
+  lookbackDays: number;
+  /**
+   * HOW MANY MESSAGES EXTENDING THE WINDOW WOULD ACTUALLY EXAMINE -- the
+   * number this ticket exists to report BEFORE the cost is spent.
+   *
+   * Already-classified mail is excluded, because re-listing the original 90
+   * days is free and re-reading it is not: a widened window re-lists
+   * everything the first one did, and only the ids with no stored verdict
+   * cost anything.
+   */
+  wouldExamine: number;
+  /** Listed by the widened query and already classified, so free. */
+  alreadyExamined: number;
+  /** The widened listing hit the client's page cap, so `wouldExamine` is a
+   * floor rather than the whole number. */
+  capped: boolean;
+}
+
+/**
+ * LOOK-FURTHER-BACK, ESTIMATE HALF: lists the widened window and reports
+ * what reading it would cost, WITHOUT reading anything.
+ *
+ * It makes no getMessage call and no classifier call -- only
+ * messages.list, which is free -- and that is a structural property of this
+ * function rather than a promise about how it is used: there is no code path
+ * here that can classify. "The cost is visible before it is spent" is
+ * enforced by the function not being able to spend it.
+ */
+export async function estimateLookFurtherBack(
+  deps: EmailImportScanDeps,
+  scan: EmailImportScan,
+  lookbackDays: number,
+): Promise<LookFurtherBackEstimate> {
+  const gmail = deps.gmailClientForUser(scan.userId);
+  const windowStart = emailImportWindowStart(scan.windowEnd, lookbackDays);
+  const page = await gmail.listMessageIds({
+    query: buildApplicationMailQuery({ now: scan.windowEnd, lookbackDays }),
+    pageSize: LIST_PAGE_SIZE,
+  });
+  const unexamined = await filterUnexaminedMessageIds(scan.userId, page.messageIds);
+  return {
+    windowStart: windowStart.toISOString(),
+    lookbackDays,
+    wouldExamine: unexamined.length,
+    alreadyExamined: page.messageIds.length - unexamined.length,
+    capped: page.capped,
+  };
+}
+
+/**
+ * LOOK-FURTHER-BACK, COMMIT HALF: widens the scan's own window and queues
+ * the mail that widening exposed, then runs one ordinary step.
+ *
+ * The scan keeps its identity and its counts rather than becoming a second
+ * scan, because from the user's side this is the same act of looking -- she
+ * asked for more of the same window, not for a new report. The widened
+ * window is written to the scan row, so a resume after this point resumes
+ * the WIDER walk.
+ */
+export async function extendEmailImportScan(
+  deps: EmailImportScanDeps,
+  scan: EmailImportScan,
+  lookbackDays: number,
+): Promise<EmailImportScanResponse> {
+  const gmail = deps.gmailClientForUser(scan.userId);
+  const windowStart = emailImportWindowStart(scan.windowEnd, lookbackDays);
+  const page = await gmail.listMessageIds({
+    query: buildApplicationMailQuery({ now: scan.windowEnd, lookbackDays }),
+    pageSize: LIST_PAGE_SIZE,
+  });
+
+  const claimed = await claimExaminedMessages(scan.userId, scan.id, page.messageIds);
+  const alreadyExamined = new Set(claimed.map((row) => row.gmailMessageId));
+  const pending = [...scan.pendingMessageIds];
+  const queued = new Set(pending);
+  for (const id of page.messageIds) {
+    if (!alreadyExamined.has(id) && !queued.has(id)) {
+      pending.push(id);
+      queued.add(id);
+    }
+  }
+
+  const widened = await saveEmailImportScanWalk({
+    scanId: scan.id,
+    pendingMessageIds: pending,
+    nextPageToken: page.nextPageToken,
+    pagesFetched: scan.pagesFetched + page.pagesFetched,
+    capped: page.capped,
+    skippedCount: scan.skippedCount,
+    outOfWindowCount: scan.outOfWindowCount,
+    windowStart,
+    lookbackDays,
+  });
+
+  return await runEmailImportScanStep(deps, widened);
+}

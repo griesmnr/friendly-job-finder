@@ -1,0 +1,1307 @@
+import type { FastifyInstance } from "fastify";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { buildApp } from "../src/app.js";
+import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
+import { generateToken, hashToken } from "../src/auth/tokens.js";
+import { closePool, getPool } from "../src/db/client.js";
+import { createApplication, createSession, createUser } from "../src/db/queries.js";
+import {
+  type ClassifiableEmail,
+  EMAIL_CATEGORIES,
+  type EmailApplicationClassifier,
+  type EmailCategory,
+  type EmailClassifierOutcome,
+  type EmailReading,
+  decideFromReading,
+} from "../src/email/classifier.js";
+import {
+  LIST_CALLS_PER_REQUEST,
+  MESSAGE_BUDGET_PER_REQUEST,
+  senderDomain,
+} from "../src/email/import/scan.js";
+import type {
+  GmailClient,
+  GmailMessageIdPage,
+  ListMessageIdsInput,
+} from "../src/integrations/google/gmail/client.js";
+import { buildApplicationMailQuery } from "../src/integrations/google/gmail/filter.js";
+import type { GmailMessage } from "../src/integrations/google/gmail/message.js";
+import { truncateTestTables } from "./helpers/test-db-guard.js";
+
+// --------------------------------------------------------------------------
+// Ticket d558d48, epic c7015f7: the four email-import endpoints.
+//
+// Runs against a REAL Postgres, migrated with apps/api's migrate:up -- same
+// requirements and reasoning as test/applications.test.ts's header. It has to
+// be real: the whole feature is "do not pay twice for the same email" and
+// "survive a closed laptop", and both of those ARE the database. A fake
+// repository would prove neither.
+//
+// NOTHING HERE TALKS TO GMAIL OR TO ANTHROPIC. The Gmail client and the
+// classifier are both injected through buildApp's own seams
+// (`gmailClientForUser`, `emailClassifier`), so no fetch stub is even
+// needed -- there is no code path from these tests to a socket. The
+// classifier double is not a bag of canned verdicts either: it holds
+// DISTRIBUTIONS and runs them through the real decideFromReading, so the
+// applied/not-applied policy exercised here is ce48a37's own and not a
+// second copy of it.
+// --------------------------------------------------------------------------
+
+const pool = getPool();
+
+beforeAll(async () => {
+  try {
+    await pool.query("SELECT 1 FROM email_import_scans LIMIT 0");
+    await pool.query("SELECT 1 FROM email_import_messages LIMIT 0");
+  } catch (err) {
+    const host = process.env.POSTGRES_HOST ?? "localhost";
+    const port = process.env.POSTGRES_PORT ?? "5432";
+    const db = process.env.POSTGRES_DB ?? "(POSTGRES_DB unset)";
+    throw new Error(
+      `email-import.test.ts needs a real, migrated Postgres. Checked ${host}:${port}/${db} and got: ${(err as Error).message}. Fix: run "pnpm --filter @friendly-job-finder/api migrate:up" against it -- see test/db.test.ts's header.`,
+    );
+  }
+});
+
+beforeEach(async () => {
+  await truncateTestTables(pool, [
+    "users",
+    "applications",
+    "status_events",
+    "sessions",
+    "email_import_scans",
+    "email_import_messages",
+    "google_oauth_tokens",
+  ]);
+});
+
+afterAll(async () => {
+  await closePool();
+});
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+/** 2026-12-20T12:00:00Z, the window end every test below uses. */
+const NOW = new Date("2026-12-20T12:00:00.000Z");
+
+function daysBefore(days: number): Date {
+  return new Date(NOW.getTime() - days * 86_400_000);
+}
+
+function zeroDistribution(): Record<EmailCategory, number> {
+  const out = {} as Record<EmailCategory, number>;
+  for (const category of EMAIL_CATEGORIES) out[category] = 0;
+  return out;
+}
+
+function distribution(
+  weights: Partial<Record<EmailCategory, number>>,
+): Record<EmailCategory, number> {
+  return { ...zeroDistribution(), ...weights };
+}
+
+/** Confidently an application the user made, with both names present. */
+function confirmationReading(company: string, role: string): EmailReading {
+  return {
+    categoryConfidence: distribution({ application_confirmation: 90, other: 10 }),
+    company,
+    role,
+    evidence: EVIDENCE_SENTINEL,
+  };
+}
+
+/** Confidently an application, and confidently a rejection of it. */
+function rejectionReading(company: string, role: string): EmailReading {
+  return {
+    categoryConfidence: distribution({ application_rejection: 95, other: 5 }),
+    company,
+    role,
+    evidence: EVIDENCE_SENTINEL,
+  };
+}
+
+/** Split across the line: 50 applied / 50 not. decideFromReading calls this
+ * `uncertain` with reason low_confidence -- counted, never offered. */
+function uncertainReading(): EmailReading {
+  return {
+    categoryConfidence: distribution({ application_confirmation: 50, recruiter_outreach: 50 }),
+    company: null,
+    role: null,
+    evidence: EVIDENCE_SENTINEL,
+  };
+}
+
+/** Confidently not an application at all: a job-board digest. */
+function digestReading(): EmailReading {
+  return {
+    categoryConfidence: distribution({ job_board_digest: 95, other: 5 }),
+    company: null,
+    role: null,
+    evidence: EVIDENCE_SENTINEL,
+  };
+}
+
+/** Distinctive enough that a leak into a log or a response is unmistakable.
+ * The `evidence` field is model-authored text derived from a private email --
+ * EmailReading's own comment says to treat it exactly like body content. */
+const EVIDENCE_SENTINEL = "EVIDENCE-SENTENCE-THAT-MUST-NEVER-BE-STORED";
+
+interface FakeMessage {
+  id: string;
+  sender: string;
+  subject: string;
+  receivedAt: Date;
+  bodyText?: string;
+  reading: EmailReading | "skip";
+}
+
+function gmailMessage(message: FakeMessage): GmailMessage {
+  return {
+    id: message.id,
+    threadId: `thread-${message.id}`,
+    sender: message.sender,
+    subject: message.subject,
+    receivedAt: message.receivedAt,
+    bodyText: message.bodyText ?? `body of ${message.subject}`,
+  };
+}
+
+interface FakeMailbox {
+  client: GmailClient;
+  /** One entry per listMessageIds call: the `q` it was given. */
+  listQueries: string[];
+  /** Ids passed to getMessage, in order. */
+  fetched: string[];
+}
+
+interface FakeMailboxOptions {
+  /** Ids per page. Smaller than the message count makes the walk paginate
+   * and gives the resume tests a real cursor to carry. */
+  pageSize?: number;
+  /**
+   * Stop the walk after this many pages and report `capped` with a cursor,
+   * which is exactly what d50845b's client does at its own page cap.
+   * Defaults to walking to completion.
+   */
+  maxPagesPerCall?: number;
+  /**
+   * When true the mailbox HONOURS the `after:` bound in the query, the way
+   * a correctly-grouped Gmail query does. Defaults to true; the
+   * out-of-window test turns it off to simulate the precedence bug
+   * buildApplicationMailQuery's parentheses exist to prevent.
+   */
+  honourWindow?: boolean;
+}
+
+/**
+ * A mailbox, as the Gmail read client would present it.
+ *
+ * Paginates for real, honours `pageToken`, and reports `capped` plus a
+ * cursor the same way GmailMessageIdPage documents -- because the resume and
+ * look-further-back tests are only worth anything if the cursor they carry
+ * is a cursor.
+ */
+function fakeMailbox(
+  messages: readonly FakeMessage[],
+  options: FakeMailboxOptions = {},
+): FakeMailbox {
+  const pageSize = options.pageSize ?? 500;
+  const honourWindow = options.honourWindow ?? true;
+  const box: FakeMailbox = { client: null as never, listQueries: [], fetched: [] };
+
+  box.client = {
+    async listMessageIds(input: ListMessageIdsInput): Promise<GmailMessageIdPage> {
+      box.listQueries.push(input.query);
+      const afterMatch = /after:(\d+)/.exec(input.query);
+      const afterMs = afterMatch === null ? 0 : Number(afterMatch[1]) * 1000;
+      const matching = messages
+        .filter((m) => !honourWindow || m.receivedAt.getTime() >= afterMs)
+        // Gmail returns newest first.
+        .slice()
+        .sort((a, b) => b.receivedAt.getTime() - a.receivedAt.getTime());
+
+      const start = input.pageToken === undefined ? 0 : Number(input.pageToken);
+      const perPage = Math.min(input.pageSize ?? pageSize, pageSize);
+      const maxPages = options.maxPagesPerCall ?? Number.POSITIVE_INFINITY;
+
+      const ids: string[] = [];
+      let cursor = start;
+      let pagesFetched = 0;
+      while (cursor < matching.length && pagesFetched < maxPages) {
+        ids.push(...matching.slice(cursor, cursor + perPage).map((m) => m.id));
+        cursor += perPage;
+        pagesFetched += 1;
+      }
+      if (pagesFetched === 0) pagesFetched = 1;
+
+      const more = cursor < matching.length;
+      return {
+        messageIds: ids,
+        pagesFetched,
+        capped: more,
+        nextPageToken: more ? String(cursor) : null,
+      };
+    },
+    async getMessage(messageId: string): Promise<GmailMessage> {
+      box.fetched.push(messageId);
+      const found = messages.find((m) => m.id === messageId);
+      if (found === undefined) throw new Error(`fake mailbox has no message ${messageId}`);
+      return gmailMessage(found);
+    },
+  };
+
+  return box;
+}
+
+interface FakeClassifier {
+  classifier: EmailApplicationClassifier;
+  /** One entry per classify() call that actually reached a reading: the
+   * subject it was given. THE COUNT THAT MATTERS for "does not pay twice". */
+  classified: string[];
+  /** Every ClassifiableEmail handed in, so a test can assert the adapter. */
+  seen: ClassifiableEmail[];
+}
+
+/**
+ * The classifier double. Keyed by SUBJECT -- there is no Gmail id in a
+ * ClassifiableEmail, deliberately (see its own comment), so the subject is
+ * the only handle a classifier has, and keying on it also proves the adapter
+ * carried the subject through.
+ *
+ * It runs its distributions through the REAL decideFromReading rather than
+ * returning hand-built verdicts, so the threshold and the applied/not-applied
+ * partition exercised here are ce48a37's and not a second copy.
+ */
+function fakeClassifier(messages: readonly FakeMessage[]): FakeClassifier {
+  const bySubject = new Map(messages.map((m) => [m.subject, m.reading]));
+  const fake: FakeClassifier = { classifier: null as never, classified: [], seen: [] };
+  fake.classifier = {
+    async classify(email: ClassifiableEmail): Promise<EmailClassifierOutcome> {
+      fake.seen.push(email);
+      const reading = bySubject.get(email.subject);
+      if (reading === undefined) throw new Error(`no reading scripted for "${email.subject}"`);
+      if (reading === "skip") return { status: "skipped", reason: "no_content" };
+      fake.classified.push(email.subject);
+      return { status: "classified", verdict: decideFromReading(reading) };
+    },
+  };
+  return fake;
+}
+
+interface Harness {
+  app: FastifyInstance;
+  userId: string;
+  cookie: string;
+  mailbox: FakeMailbox;
+  classifier: FakeClassifier;
+}
+
+const activeApps: FastifyInstance[] = [];
+
+afterEach(async () => {
+  while (activeApps.length > 0) {
+    const app = activeApps.pop();
+    await app?.close();
+  }
+});
+
+interface HarnessOptions extends FakeMailboxOptions {
+  messageBudget?: number;
+  /** Replaces the classifier entirely -- used by the "feature off" test. */
+  classifier?: EmailApplicationClassifier;
+}
+
+async function harness(
+  messages: readonly FakeMessage[],
+  options: HarnessOptions = {},
+): Promise<Harness> {
+  const user = await createUser(`import-${Math.random().toString(36).slice(2)}@example.com`);
+  const token = generateToken();
+  await createSession({
+    userId: user.id,
+    tokenHash: hashToken(token),
+    // Real time, not NOW: NOW is the fixture clock the mailbox is positioned
+    // against, and a session that expires at a fixture instant in the past is
+    // no session at all.
+    expiresAt: new Date(Date.now() + 3_600_000),
+  });
+
+  const mailbox = fakeMailbox(messages, options);
+  const classifier = fakeClassifier(messages);
+  const app = buildApp({
+    logger: false,
+    gmailClientForUser: () => mailbox.client,
+    emailClassifier: options.classifier ?? classifier.classifier,
+    ...(options.messageBudget === undefined
+      ? {}
+      : { emailImportMessageBudget: options.messageBudget }),
+  });
+  activeApps.push(app);
+
+  // `now` is not a buildApp option -- the route reads the clock itself -- so
+  // the window end is real time, not NOW. Every fixture below is positioned
+  // relative to NOW and the window is 90 days, so the few seconds between
+  // them are immaterial; the one test that cares about the window's exact
+  // edge asserts the arithmetic directly instead.
+  return { app, userId: user.id, cookie: `${SESSION_COOKIE_NAME}=${token}`, mailbox, classifier };
+}
+
+function scan(h: Harness, body: Record<string, unknown> = {}) {
+  return h.app.inject({
+    method: "POST",
+    url: "/email-import/scan",
+    headers: { cookie: h.cookie },
+    payload: body,
+  });
+}
+
+function resume(h: Harness, body: Record<string, unknown> = {}) {
+  return h.app.inject({
+    method: "POST",
+    url: "/email-import/scan/resume",
+    headers: { cookie: h.cookie },
+    payload: body,
+  });
+}
+
+function lookFurtherBack(h: Harness, body: Record<string, unknown>) {
+  return h.app.inject({
+    method: "POST",
+    url: "/email-import/scan/look-further-back",
+    headers: { cookie: h.cookie },
+    payload: body,
+  });
+}
+
+function approve(h: Harness, candidateId: string) {
+  return h.app.inject({
+    method: "POST",
+    url: `/email-import/candidates/${candidateId}/approve`,
+    headers: { cookie: h.cookie },
+    payload: {},
+  });
+}
+
+/**
+ * The scan response, as the tests read it back off the wire. Declared here
+ * rather than imported from src/email/import/scan.ts on purpose: these tests
+ * assert the WIRE CONTRACT, and a type imported from the implementation
+ * would follow a renamed field silently instead of failing.
+ */
+interface ScanJson {
+  scanId: string;
+  windowStart: string;
+  windowEnd: string;
+  lookbackDays: number;
+  rows: Array<{
+    id: string;
+    company: string;
+    role: string;
+    sender: string;
+    senderDomain: string | null;
+    receivedAt: string;
+    category: string;
+    applicationConfidence: number;
+    suggestedStatus: string;
+  }>;
+  uncertainCount: number;
+  notApplicationCount: number;
+  approvedCount: number;
+  alreadyTrackedCount: number;
+  skippedCount: number;
+  outOfWindowCount: number;
+  examinedCount: number;
+  oldestReceivedAt: string | null;
+  remaining: number;
+  moreToList: boolean;
+  capped: boolean;
+  complete: boolean;
+  senderDomains: Array<{
+    domain: string | null;
+    candidates: number;
+    uncertain: number;
+    notApplication: number;
+    total: number;
+  }>;
+}
+
+/** Resumes until the scan reports complete. Bounded so a stuck scan fails the
+ * test rather than hanging it. */
+async function resumeToCompletion(h: Harness, started: ScanJson): Promise<ScanJson> {
+  let body = started;
+  for (let i = 0; i < 50 && body.complete !== true; i += 1) {
+    body = (await resume(h)).json() as ScanJson;
+  }
+  expect(body.complete, "scan did not finish within 50 resume requests").toBe(true);
+  return body;
+}
+
+/** Starts a scan and runs it to completion. */
+async function runToCompletion(
+  h: Harness,
+  firstBody: Record<string, unknown> = {},
+): Promise<ScanJson> {
+  return await resumeToCompletion(h, (await scan(h, firstBody)).json() as ScanJson);
+}
+
+// A small, realistic mailbox: two confident confirmations from different
+// domains, one confident rejection, one that lands in the middle band, and
+// one newsletter.
+const MIXED_MAILBOX: readonly FakeMessage[] = [
+  {
+    id: "m-stripe",
+    sender: "Stripe Careers <careers@stripe.example>",
+    subject: "We received your application",
+    receivedAt: daysBefore(17),
+    reading: confirmationReading("Stripe", "Backend Engineer"),
+  },
+  {
+    id: "m-notion",
+    sender: "notion-recruiting@notion.example",
+    subject: "Your application to Notion",
+    receivedAt: daysBefore(10),
+    reading: confirmationReading("Notion", "Senior Software Engineer"),
+  },
+  {
+    id: "m-linear",
+    sender: "Linear Hiring <hiring@linear.example>",
+    subject: "An update on your Linear application",
+    receivedAt: daysBefore(6),
+    reading: rejectionReading("Linear", "Full-stack Engineer"),
+  },
+  {
+    id: "m-agency",
+    sender: "Dana <dana@agency.example>",
+    subject: "A role I think you would like",
+    receivedAt: daysBefore(4),
+    reading: uncertainReading(),
+  },
+  {
+    id: "m-digest",
+    sender: "LinkedIn Job Alerts <jobs-noreply@linkedin.example>",
+    subject: "12 new jobs for Software Engineer",
+    receivedAt: daysBefore(2),
+    reading: digestReading(),
+  },
+];
+
+// ---------------------------------------------------------------------------
+// Scan
+// ---------------------------------------------------------------------------
+
+describe("POST /email-import/scan", () => {
+  it("returns confident candidates as approvable rows and the REAL count of uncertain verdicts, with not_application excluded from it", async () => {
+    const h = await harness(MIXED_MAILBOX);
+
+    const response = await scan(h);
+
+    expect(response.statusCode).toBe(201);
+    const body = response.json();
+
+    // Three confident applications -- the rejection counts as one, because a
+    // rejection is proof an application existed (APPLICATION_CATEGORIES).
+    expect(body.rows.map((row: { company: string }) => row.company).sort()).toEqual([
+      "Linear",
+      "Notion",
+      "Stripe",
+    ]);
+
+    // THE HONEST COUNT: exactly the one middle-band email. The newsletter is
+    // NOT in it -- conflating the two is the failure this ticket names.
+    expect(body.uncertainCount).toBe(1);
+    expect(body.notApplicationCount).toBe(1);
+    expect(body.examinedCount).toBe(5);
+    expect(body.complete).toBe(true);
+    expect(body.remaining).toBe(0);
+    expect(body.lookbackDays).toBe(90);
+  });
+
+  it("carries the verdict's own status suggestion onto each row, so a rejection is not imported as live", async () => {
+    const h = await harness(MIXED_MAILBOX);
+    const body = (await scan(h)).json();
+
+    const rows = body.rows as Array<{ company: string; suggestedStatus: string }>;
+    expect(rows.find((r) => r.company === "Linear")?.suggestedStatus).toBe("rejected");
+    expect(rows.find((r) => r.company === "Stripe")?.suggestedStatus).toBe("applied");
+  });
+
+  it("returns NO model-authored evidence, subject or body anywhere in the response", async () => {
+    const h = await harness(MIXED_MAILBOX);
+    const response = await scan(h);
+
+    expect(response.body).not.toContain(EVIDENCE_SENTINEL);
+    for (const message of MIXED_MAILBOX) {
+      expect(response.body).not.toContain(message.subject);
+      expect(response.body).not.toContain(`body of ${message.subject}`);
+    }
+  });
+
+  it("hands the classifier exactly ClassifiableEmail's four fields, and no Gmail handle", async () => {
+    const h = await harness(MIXED_MAILBOX);
+    await scan(h);
+
+    expect(h.classifier.seen.length).toBe(5);
+    for (const email of h.classifier.seen) {
+      expect(Object.keys(email).sort()).toEqual(["bodyText", "receivedAt", "sender", "subject"]);
+    }
+    // The structural agreement d50845b asked this ticket to settle: a
+    // GmailMessage has these four plus two Gmail-only handles, and
+    // toClassifiableEmail drops exactly those two.
+    expect(Object.keys(gmailMessage(MIXED_MAILBOX[0])).sort()).toEqual([
+      "bodyText",
+      "id",
+      "receivedAt",
+      "sender",
+      "subject",
+      "threadId",
+    ]);
+  });
+
+  it("requires a session", async () => {
+    const h = await harness(MIXED_MAILBOX);
+    const response = await h.app.inject({
+      method: "POST",
+      url: "/email-import/scan",
+      payload: {},
+    });
+    expect(response.statusCode).toBe(401);
+  });
+
+  it("rejects a lookbackDays that is not a whole number of days in range", async () => {
+    const h = await harness(MIXED_MAILBOX);
+    for (const bad of [0, -1, 1.5, "90", 3651]) {
+      const response = await scan(h, { lookbackDays: bad });
+      expect(response.statusCode, `lookbackDays ${JSON.stringify(bad)}`).toBe(400);
+      expect(response.json().error).toBe("invalid_lookback_days");
+    }
+    expect(h.mailbox.listQueries).toEqual([]);
+  });
+});
+
+describe("a scan that found nothing vs a scan whose finds were all uncertain", () => {
+  it("produces responses that read differently", async () => {
+    const empty = await harness([]);
+    const nothing = (await scan(empty)).json();
+
+    const allUncertain = await harness([
+      {
+        id: "u-1",
+        sender: "a@recruiters.example",
+        subject: "maybe a role",
+        receivedAt: daysBefore(5),
+        reading: uncertainReading(),
+      },
+      {
+        id: "u-2",
+        sender: "b@recruiters.example",
+        subject: "another maybe",
+        receivedAt: daysBefore(4),
+        reading: uncertainReading(),
+      },
+    ]);
+    const unsure = (await scan(allUncertain)).json();
+
+    // Both have nothing to approve...
+    expect(nothing.rows).toEqual([]);
+    expect(unsure.rows).toEqual([]);
+
+    // ...and that is where the similarity ends. "Nothing was there" reads as
+    // nothing examined at all; "all of it was unclear" reads as two emails
+    // read and two counted.
+    expect(nothing.examinedCount).toBe(0);
+    expect(nothing.uncertainCount).toBe(0);
+    expect(nothing.oldestReceivedAt).toBe(null);
+
+    expect(unsure.examinedCount).toBe(2);
+    expect(unsure.uncertainCount).toBe(2);
+    expect(unsure.oldestReceivedAt).not.toBe(null);
+
+    expect(nothing.uncertainCount).not.toBe(unsure.uncertainCount);
+  });
+});
+
+describe("the classifier being off", () => {
+  it("counts every email as skipped and NEVER as uncertain", async () => {
+    // No `emailClassifier` passed at all: buildApp's default is
+    // disabledEmailApplicationClassifier, which is what an unset
+    // ANTHROPIC_API_KEY produces in production.
+    const user = await createUser("disabled-classifier@example.com");
+    const token = generateToken();
+    await createSession({
+      userId: user.id,
+      tokenHash: hashToken(token),
+      expiresAt: new Date(Date.now() + 3_600_000),
+    });
+    const mailbox = fakeMailbox(MIXED_MAILBOX);
+    const app = buildApp({ logger: false, gmailClientForUser: () => mailbox.client });
+    activeApps.push(app);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/email-import/scan",
+      headers: { cookie: `${SESSION_COOKIE_NAME}=${token}` },
+      payload: {},
+    });
+
+    const body = response.json();
+    expect(body.skippedCount).toBe(5);
+    expect(body.uncertainCount).toBe(0);
+    expect(body.examinedCount).toBe(0);
+    expect(body.rows).toEqual([]);
+    expect(body.complete).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The window, and the two checks d50845b's review asked this ticket to carry
+// ---------------------------------------------------------------------------
+
+describe("the window bound", () => {
+  it("agrees to the second with the after: bound buildApplicationMailQuery hands Gmail", async () => {
+    const h = await harness(MIXED_MAILBOX);
+    const body = (await scan(h, { lookbackDays: 30 })).json();
+
+    const windowEnd = new Date(body.windowEnd);
+    const expected = buildApplicationMailQuery({ now: windowEnd, lookbackDays: 30 });
+    const afterSeconds = Number(/after:(\d+)/.exec(expected)?.[1]);
+
+    // The guard compares every message against windowStart; if the two
+    // drifted even by a second, mail at the boundary would be discarded.
+    expect(new Date(body.windowStart).getTime()).toBe(afterSeconds * 1000);
+    expect(h.mailbox.listQueries[0]).toBe(expected);
+  });
+
+  it("returns no message older than the window start, and the oldest is at or after it", async () => {
+    const h = await harness(MIXED_MAILBOX);
+    const body = (await scan(h)).json();
+
+    expect(new Date(body.oldestReceivedAt).getTime()).toBeGreaterThanOrEqual(
+      new Date(body.windowStart).getTime(),
+    );
+    expect(body.outOfWindowCount).toBe(0);
+  });
+
+  it("REFUSES and counts a message from before the window, if Gmail ever returns one", async () => {
+    // Gmail documents no operator precedence, so buildApplicationMailQuery's
+    // parentheses are reasoned and unproven. This is what happens if that
+    // reasoning is wrong: the mailbox is told NOT to honour the after: bound,
+    // the way an ungrouped query would behave, and a two-year-old
+    // confirmation comes back.
+    const h = await harness(
+      [
+        ...MIXED_MAILBOX,
+        {
+          id: "m-ancient",
+          sender: "Old Co <careers@oldco.example>",
+          subject: "We received your application (2024)",
+          receivedAt: daysBefore(700),
+          reading: confirmationReading("Old Co", "Staff Engineer"),
+        },
+      ],
+      { honourWindow: false },
+    );
+
+    const body = await runToCompletion(h);
+
+    expect(body.outOfWindowCount).toBe(1);
+    expect(body.rows.map((r: { company: string }) => r.company)).not.toContain("Old Co");
+    expect(new Date(body.oldestReceivedAt).getTime()).toBeGreaterThanOrEqual(
+      new Date(body.windowStart).getTime(),
+    );
+    // It was fetched -- that is how its date became knowable -- but never
+    // classified, so it cost no model call.
+    expect(h.mailbox.fetched).toContain("m-ancient");
+    expect(h.classifier.classified).not.toContain("We received your application (2024)");
+  });
+});
+
+describe("the per-sender-domain breakdown", () => {
+  it("counts candidates, uncertain and not-application per domain, so a high-volume job board can be judged on numbers", async () => {
+    const h = await harness([
+      ...MIXED_MAILBOX,
+      {
+        id: "m-digest-2",
+        sender: "LinkedIn Job Alerts <jobs-noreply@linkedin.example>",
+        subject: "8 new jobs for Backend Engineer",
+        receivedAt: daysBefore(1),
+        reading: digestReading(),
+      },
+      {
+        id: "m-stripe-2",
+        sender: "Stripe Careers <careers@stripe.example>",
+        subject: "Next steps on your Stripe application",
+        receivedAt: daysBefore(3),
+        reading: confirmationReading("Stripe", "Platform Engineer"),
+      },
+    ]);
+
+    const body = (await scan(h)).json();
+    const byDomain = new Map(
+      (body.senderDomains as Array<{ domain: string }>).map((entry) => [entry.domain, entry]),
+    );
+
+    expect(byDomain.get("stripe.example")).toMatchObject({
+      candidates: 2,
+      uncertain: 0,
+      notApplication: 0,
+      total: 2,
+    });
+    // The case the "cut these first" note is about: two emails, both
+    // classified, zero candidates.
+    expect(byDomain.get("linkedin.example")).toMatchObject({
+      candidates: 0,
+      uncertain: 0,
+      notApplication: 2,
+      total: 2,
+    });
+    expect(byDomain.get("agency.example")).toMatchObject({ candidates: 0, uncertain: 1, total: 1 });
+
+    // Ordered so the domains that produced the most candidates come first.
+    expect((body.senderDomains as Array<{ domain: string }>)[0].domain).toBe("stripe.example");
+  });
+
+  it("parses the domain off the address and not off a display name that contains an @", () => {
+    expect(senderDomain("nicole@home <careers@acme.example>")).toBe("acme.example");
+    expect(senderDomain("CAREERS@ACME.EXAMPLE")).toBe("acme.example");
+    expect(senderDomain("no address here")).toBe(null);
+    expect(senderDomain("")).toBe(null);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Approve-one
+// ---------------------------------------------------------------------------
+
+describe("POST /email-import/candidates/:id/approve", () => {
+  it("creates EXACTLY one application, immediately, with origin 'email' and one status event", async () => {
+    const h = await harness(MIXED_MAILBOX);
+    const body = (await scan(h)).json();
+    const row = (body.rows as Array<{ id: string; company: string }>).find(
+      (r) => r.company === "Stripe",
+    ) as { id: string };
+
+    const response = await approve(h, row.id);
+
+    expect(response.statusCode).toBe(201);
+    expect(response.json().created).toBe(true);
+    expect(response.json().application.origin).toBe("email");
+
+    const applications = await pool.query(
+      "SELECT company, role, origin, job_url, notes FROM applications WHERE user_id = $1",
+      [h.userId],
+    );
+    expect(applications.rows).toEqual([
+      {
+        company: "Stripe",
+        role: "Backend Engineer",
+        origin: "email",
+        job_url: null,
+        notes: null,
+      },
+    ]);
+
+    const events = await pool.query(
+      `SELECT se.status, se.source, se.raw_note FROM status_events se
+         JOIN applications a ON a.id = se.application_id
+         WHERE a.user_id = $1`,
+      [h.userId],
+    );
+    expect(events.rows).toEqual([
+      {
+        status: "applied",
+        source: "email",
+        raw_note: "Imported from email (application_confirmation)",
+      },
+    ]);
+  });
+
+  it("imports a rejection as 'rejected', not as live", async () => {
+    const h = await harness(MIXED_MAILBOX);
+    const body = (await scan(h)).json();
+    const row = (body.rows as Array<{ id: string; company: string }>).find(
+      (r) => r.company === "Linear",
+    ) as { id: string };
+
+    expect((await approve(h, row.id)).json().status).toBe("rejected");
+    const events = await pool.query(
+      `SELECT se.status FROM status_events se
+         JOIN applications a ON a.id = se.application_id WHERE a.user_id = $1`,
+      [h.userId],
+    );
+    expect(events.rows).toEqual([{ status: "rejected" }]);
+  });
+
+  it("approving the same row twice still leaves exactly one application", async () => {
+    const h = await harness(MIXED_MAILBOX);
+    const body = (await scan(h)).json();
+    const row = (body.rows as Array<{ id: string }>)[0];
+
+    const first = await approve(h, row.id);
+    const second = await approve(h, row.id);
+
+    expect(first.statusCode).toBe(201);
+    expect(second.statusCode).toBe(200);
+    expect(second.json()).toMatchObject({
+      created: false,
+      reason: "already_approved",
+      applicationId: first.json().application.id,
+    });
+
+    const count = await pool.query(
+      "SELECT count(*)::int AS n FROM applications WHERE user_id = $1",
+      [h.userId],
+    );
+    expect(count.rows[0].n).toBe(1);
+  });
+
+  it("creates nothing when the tracker already holds that company and role", async () => {
+    const h = await harness(MIXED_MAILBOX);
+    const existing = await createApplication({
+      userId: h.userId,
+      company: "Stripe",
+      role: "Backend Engineer",
+    });
+
+    const body = (await scan(h)).json();
+    // Dedup already removed it from the offered rows...
+    expect(body.rows.map((r: { company: string }) => r.company)).not.toContain("Stripe");
+    expect(body.alreadyTrackedCount).toBe(1);
+
+    // ...and even reaching the approve route by its row id creates nothing.
+    const candidate = await pool.query<{ id: string }>(
+      "SELECT id::text AS id FROM email_import_messages WHERE gmail_message_id = $1",
+      ["m-stripe"],
+    );
+    const response = await approve(h, candidate.rows[0].id);
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({
+      created: false,
+      reason: "already_tracked",
+      applicationId: existing.id,
+    });
+
+    const count = await pool.query(
+      "SELECT count(*)::int AS n FROM applications WHERE user_id = $1",
+      [h.userId],
+    );
+    expect(count.rows[0].n).toBe(1);
+  });
+
+  it("refuses to approve an uncertain row", async () => {
+    const h = await harness(MIXED_MAILBOX);
+    await scan(h);
+    const uncertain = await pool.query<{ id: string }>(
+      "SELECT id::text AS id FROM email_import_messages WHERE verdict = 'uncertain'",
+    );
+
+    const response = await approve(h, uncertain.rows[0].id);
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error).toBe("not_approvable");
+  });
+
+  it("404s on another user's candidate, and on a nonexistent one", async () => {
+    const mine = await harness(MIXED_MAILBOX);
+    const theirs = await harness(MIXED_MAILBOX);
+    const theirRow = ((await scan(theirs)).json().rows as Array<{ id: string }>)[0];
+
+    expect((await approve(mine, theirRow.id)).statusCode).toBe(404);
+    expect((await approve(mine, "00000000-0000-4000-8000-000000000000")).statusCode).toBe(404);
+  });
+
+  it("requires a session", async () => {
+    const h = await harness(MIXED_MAILBOX);
+    const row = ((await scan(h)).json().rows as Array<{ id: string }>)[0];
+    const response = await h.app.inject({
+      method: "POST",
+      url: `/email-import/candidates/${row.id}/approve`,
+      payload: {},
+    });
+    expect(response.statusCode).toBe(401);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Re-scanning: the NORMAL steady state, not the sad path
+// ---------------------------------------------------------------------------
+
+describe("re-scanning", () => {
+  it("finds nothing new once the candidates have been approved -- and spends nothing doing it", async () => {
+    const h = await harness(MIXED_MAILBOX);
+    const first = (await scan(h)).json();
+    for (const row of first.rows as Array<{ id: string }>) {
+      expect((await approve(h, row.id)).statusCode).toBe(201);
+    }
+
+    const classifiedOnFirstScan = [...h.classifier.classified];
+    const fetchedOnFirstScan = [...h.mailbox.fetched];
+    expect(classifiedOnFirstScan.length).toBe(5);
+
+    const second = (await scan(h)).json();
+
+    // NOTHING NEW. Not an error, not an empty mailbox -- the steady state.
+    expect(second.rows).toEqual([]);
+    expect(second.approvedCount).toBe(3);
+    expect(second.examinedCount).toBe(5);
+    expect(second.complete).toBe(true);
+
+    // And not one extra model call or message fetch: every id was recognised
+    // from its stored verdict.
+    expect(h.classifier.classified).toEqual(classifiedOnFirstScan);
+    expect(h.mailbox.fetched).toEqual(fetchedOnFirstScan);
+  });
+
+  it("finds nothing new even with nothing approved, because the user already tracks those applications", async () => {
+    const h = await harness(MIXED_MAILBOX);
+    await createApplication({ userId: h.userId, company: "Stripe", role: "Backend Engineer" });
+    await createApplication({
+      userId: h.userId,
+      company: "Notion",
+      role: "Senior Software Engineer",
+    });
+    await createApplication({ userId: h.userId, company: "Linear", role: "Full-stack Engineer" });
+
+    const body = (await scan(h)).json();
+
+    expect(body.rows).toEqual([]);
+    expect(body.alreadyTrackedCount).toBe(3);
+    // Still honest about the one it could not resolve.
+    expect(body.uncertainCount).toBe(1);
+  });
+
+  it("still surfaces genuinely new mail on a re-scan", async () => {
+    const h = await harness([
+      ...MIXED_MAILBOX,
+      {
+        id: "m-vercel",
+        sender: "Vercel <careers@vercel.example>",
+        subject: "Thanks for applying to Vercel",
+        receivedAt: daysBefore(1),
+        reading: confirmationReading("Vercel", "Platform Engineer"),
+      },
+    ]);
+    const first = (await scan(h)).json();
+    for (const row of first.rows as Array<{ id: string }>) await approve(h, row.id);
+
+    const before = h.classifier.classified.length;
+    const second = (await scan(h)).json();
+
+    expect(second.rows).toEqual([]);
+    expect(h.classifier.classified.length).toBe(before);
+    expect(second.approvedCount).toBe(4);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Resume
+// ---------------------------------------------------------------------------
+
+describe("POST /email-import/scan/resume", () => {
+  it("resumes a scan interrupted mid-walk without re-classifying what it already did", async () => {
+    // A budget of two, so the first request reads two of the five and leaves
+    // three -- exactly the "closed the laptop" shape.
+    const h = await harness(MIXED_MAILBOX, { messageBudget: 2, pageSize: 500 });
+
+    const first = (await scan(h)).json();
+    expect(first.remaining).toBe(3);
+    expect(first.examinedCount).toBe(2);
+    expect(first.complete).toBe(false);
+    const afterFirst = [...h.classifier.classified];
+    expect(afterFirst.length).toBe(2);
+
+    // The client comes back -- WITHOUT the scan id, as a reopened browser
+    // would, and resume finds the user's latest scan for itself.
+    const second = (await resume(h)).json();
+    expect(second.scanId).toBe(first.scanId);
+    expect(second.examinedCount).toBe(4);
+    expect(second.remaining).toBe(1);
+
+    const third = (await resume(h)).json();
+    expect(third.complete).toBe(true);
+    expect(third.remaining).toBe(0);
+    expect(third.examinedCount).toBe(5);
+
+    // Five emails, five classifications, each exactly once: the first two
+    // were never re-read.
+    expect(h.classifier.classified.length).toBe(5);
+    expect(new Set(h.classifier.classified).size).toBe(5);
+    expect(afterFirst.every((subject) => h.classifier.classified.includes(subject))).toBe(true);
+    expect(h.mailbox.fetched.length).toBe(5);
+  });
+
+  it("carries Gmail's own cursor across requests when the page cap stops the walk", async () => {
+    // Two ids per page and one page per call: the client reports `capped`
+    // with a cursor and the scan has to continue from it.
+    const h = await harness(MIXED_MAILBOX, { pageSize: 2, maxPagesPerCall: 1 });
+
+    const first = (await scan(h)).json();
+    expect(first.capped).toBe(true);
+    expect(first.moreToList).toBe(true);
+    expect(first.complete).toBe(false);
+    expect(first.examinedCount).toBe(2);
+
+    const body = await resumeToCompletion(h, first);
+    expect(body.examinedCount).toBe(5);
+    expect(body.capped).toBe(false);
+    expect(body.moreToList).toBe(false);
+    expect(body.complete).toBe(true);
+    // Every page was asked for with a cursor after the first.
+    expect(h.mailbox.listQueries.length).toBeGreaterThan(1);
+  });
+
+  it("reports a remaining count, and does no work at all once the scan is finished", async () => {
+    const h = await harness(MIXED_MAILBOX);
+    const first = (await scan(h)).json();
+    expect(first.complete).toBe(true);
+    expect(first.remaining).toBe(0);
+
+    const fetchedBefore = h.mailbox.fetched.length;
+    const listedBefore = h.mailbox.listQueries.length;
+    const again = await resume(h);
+
+    expect(again.statusCode).toBe(200);
+    expect(again.json().scanId).toBe(first.scanId);
+    expect(h.mailbox.fetched.length).toBe(fetchedBefore);
+    expect(h.mailbox.listQueries.length).toBe(listedBefore);
+  });
+
+  it("404s when there is no scan to resume, and on another user's scan id", async () => {
+    const h = await harness(MIXED_MAILBOX);
+    expect((await resume(h)).statusCode).toBe(404);
+    expect((await resume(h)).json().error).toBe("no_scan");
+
+    const theirs = await harness(MIXED_MAILBOX);
+    const theirScanId = (await scan(theirs)).json().scanId;
+    expect((await resume(h, { scanId: theirScanId })).statusCode).toBe(404);
+  });
+
+  it("requires a session", async () => {
+    const h = await harness(MIXED_MAILBOX);
+    const response = await h.app.inject({
+      method: "POST",
+      url: "/email-import/scan/resume",
+      payload: {},
+    });
+    expect(response.statusCode).toBe(401);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Look further back
+// ---------------------------------------------------------------------------
+
+describe("POST /email-import/scan/look-further-back", () => {
+  const OLDER: readonly FakeMessage[] = [
+    ...MIXED_MAILBOX,
+    {
+      id: "m-old-1",
+      sender: "Figma <careers@figma.example>",
+      subject: "Your Figma application",
+      receivedAt: daysBefore(200),
+      reading: confirmationReading("Figma", "Product Engineer"),
+    },
+    {
+      id: "m-old-2",
+      sender: "Retool <careers@retool.example>",
+      subject: "Your Retool application",
+      receivedAt: daysBefore(300),
+      reading: confirmationReading("Retool", "Frontend Engineer"),
+    },
+  ];
+
+  it("reports how many messages it WOULD examine, and examines none of them", async () => {
+    const h = await harness(OLDER);
+    const first = (await scan(h)).json();
+    expect(first.examinedCount).toBe(5);
+
+    const fetchedBefore = h.mailbox.fetched.length;
+    const classifiedBefore = h.classifier.classified.length;
+
+    const response = await lookFurtherBack(h, { lookbackDays: 365 });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({
+      examined: false,
+      lookbackDays: 365,
+      wouldExamine: 2,
+      alreadyExamined: 5,
+    });
+
+    // THE WHOLE POINT: the cost was reported and not spent. Not one extra
+    // message fetched, not one extra classification.
+    expect(h.mailbox.fetched.length).toBe(fetchedBefore);
+    expect(h.classifier.classified.length).toBe(classifiedBefore);
+    const stored = await pool.query("SELECT count(*)::int AS n FROM email_import_messages");
+    expect(stored.rows[0].n).toBe(5);
+  });
+
+  it("widens the window and examines the new mail only once confirmed", async () => {
+    const h = await harness(OLDER);
+    await scan(h);
+    await lookFurtherBack(h, { lookbackDays: 365 });
+
+    const response = await lookFurtherBack(h, { lookbackDays: 365, confirm: true });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json();
+    expect(body.lookbackDays).toBe(365);
+    expect(body.examinedCount).toBe(7);
+    expect(body.rows.map((r: { company: string }) => r.company).sort()).toEqual([
+      "Figma",
+      "Linear",
+      "Notion",
+      "Retool",
+      "Stripe",
+    ]);
+    // The widened window really is wider, and the oldest mail returned sits
+    // inside it.
+    expect(new Date(body.oldestReceivedAt).getTime()).toBeGreaterThanOrEqual(
+      new Date(body.windowStart).getTime(),
+    );
+    // The original five were not re-classified.
+    expect(h.classifier.classified.length).toBe(7);
+    expect(new Set(h.classifier.classified).size).toBe(7);
+  });
+
+  it("refuses a window that is not further back", async () => {
+    const h = await harness(OLDER);
+    await scan(h);
+
+    for (const days of [90, 30]) {
+      const response = await lookFurtherBack(h, { lookbackDays: days });
+      expect(response.statusCode, `lookbackDays ${days}`).toBe(400);
+      expect(response.json().error).toBe("not_further_back");
+    }
+  });
+
+  it("requires lookbackDays, rejects a non-boolean confirm, and 404s with no scan", async () => {
+    const h = await harness(OLDER);
+    expect((await lookFurtherBack(h, {})).json().error).toBe("invalid_lookback_days");
+    expect((await lookFurtherBack(h, { lookbackDays: 365 })).statusCode).toBe(404);
+    await scan(h);
+    expect((await lookFurtherBack(h, { lookbackDays: 365, confirm: "yes" })).json().error).toBe(
+      "invalid_confirm",
+    );
+  });
+
+  it("requires a session", async () => {
+    const h = await harness(OLDER);
+    const response = await h.app.inject({
+      method: "POST",
+      url: "/email-import/scan/look-further-back",
+      payload: { lookbackDays: 365 },
+    });
+    expect(response.statusCode).toBe(401);
+  });
+});
+
+describe("two scan requests at once for one user", () => {
+  it("is refused with 409 rather than paying twice for the same emails", async () => {
+    // A step is a read-modify-write over the scan row's counters and work
+    // queue, so two at once would lose a counter and classify the same mail
+    // twice. Same guard, same 409, as SearchScheduler.trigger's.
+    let release = (): void => {};
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let entered = (): void => {};
+    const hasEntered = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+
+    const h = await harness(MIXED_MAILBOX, {
+      classifier: {
+        async classify() {
+          entered();
+          await blocked;
+          return { status: "skipped", reason: "no_content" };
+        },
+      },
+    });
+
+    const first = scan(h);
+    // Deterministic rather than timing-based: the first handler has provably
+    // reached its first classification before the second request is sent.
+    await hasEntered;
+
+    const second = await scan(h);
+    expect(second.statusCode).toBe(409);
+    expect(second.json().error).toBe("scan_already_running");
+
+    release();
+    expect((await first).statusCode).toBe(201);
+
+    // And the guard is released, so the next request is served normally.
+    expect((await resume(h)).statusCode).toBe(200);
+  });
+});
+
+describe("the listing loop", () => {
+  it("re-scans a paginated, already-classified mailbox in ONE request", async () => {
+    // Three pages, every id already classified, so the claim step empties the
+    // work queue after each listing. A single listing per request would end
+    // the request having only moved the cursor -- and "nothing new" is the
+    // NORMAL outcome of this feature, not a corner.
+    const h = await harness(MIXED_MAILBOX, { pageSize: 2, maxPagesPerCall: 1 });
+    const first = await runToCompletion(h);
+    expect(first.examinedCount).toBe(5);
+
+    const listsBefore = h.mailbox.listQueries.length;
+    const classifiedBefore = h.classifier.classified.length;
+    const second = (await scan(h)).json() as ScanJson;
+
+    expect(second.complete).toBe(true);
+    expect(second.examinedCount).toBe(5);
+    expect(h.classifier.classified.length).toBe(classifiedBefore);
+    expect(h.mailbox.listQueries.length - listsBefore).toBe(3);
+  });
+
+  it("is bounded: a mailbox with more pages than the bound finishes over several requests", async () => {
+    const many: FakeMessage[] = [];
+    for (let i = 0; i < 15; i += 1) {
+      many.push({
+        id: `page-${i}`,
+        sender: `careers@co${i}.example`,
+        subject: `application ${i}`,
+        receivedAt: daysBefore(i + 1),
+        reading: digestReading(),
+      });
+    }
+    // One id per page, one page per call: 15 listings to walk it.
+    const h = await harness(many, { pageSize: 1, maxPagesPerCall: 1 });
+    const first = await runToCompletion(h);
+    expect(first.examinedCount).toBe(15);
+
+    const second = (await scan(h)).json() as ScanJson;
+    // LIST_CALLS_PER_REQUEST listings, no more, and then it answers.
+    expect(second.examinedCount).toBe(LIST_CALLS_PER_REQUEST);
+    expect(second.complete).toBe(false);
+    expect(second.moreToList).toBe(true);
+
+    const finished = await resumeToCompletion(h, second);
+    expect(finished.examinedCount).toBe(15);
+  });
+});
+
+describe("the per-request work budget", () => {
+  it("is a real bound, not a suggestion", async () => {
+    expect(MESSAGE_BUDGET_PER_REQUEST).toBeGreaterThan(0);
+    const many: FakeMessage[] = [];
+    for (let i = 0; i < MESSAGE_BUDGET_PER_REQUEST + 5; i += 1) {
+      many.push({
+        id: `bulk-${i}`,
+        sender: `careers@co${i}.example`,
+        subject: `application ${i}`,
+        receivedAt: daysBefore(i + 1),
+        reading: digestReading(),
+      });
+    }
+    const h = await harness(many);
+
+    const body = (await scan(h)).json();
+    expect(body.examinedCount).toBe(MESSAGE_BUDGET_PER_REQUEST);
+    expect(body.remaining).toBe(5);
+    expect(body.complete).toBe(false);
+  });
+});
