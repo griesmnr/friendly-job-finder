@@ -9028,6 +9028,9 @@ describe("DashboardPage", () => {
         expect(screen.queryByTestId("gmail-import-error")).not.toBeInTheDocument();
         const link = screen.getByTestId("gmail-import-reconsent-link");
         expect(link).toHaveAttribute("href", expect.stringContaining("/auth/google"));
+        // Review fix: the two failure states are new in 0022243 and were
+        // the only reachable states the narration sweep below never saw.
+        expectNoBannedNarration("reconsent");
       });
 
       it("renders a generic failure distinctly from re-consent, with no reconnect link", async () => {
@@ -9042,6 +9045,7 @@ describe("DashboardPage", () => {
         });
         expect(screen.queryByTestId("gmail-import-reconsent")).not.toBeInTheDocument();
         expect(screen.queryByTestId("gmail-import-reconsent-link")).not.toBeInTheDocument();
+        expectNoBannedNarration("import-error");
       });
 
       /**
@@ -9271,6 +9275,139 @@ describe("DashboardPage", () => {
         expect(item).toHaveTextContent("Already tracked");
         expect(within(item).queryByTestId("gmail-import-badge")).not.toBeInTheDocument();
         expect(item).not.toHaveTextContent("can't be scored or tailored");
+      });
+
+      /**
+       * ADVERSARIAL REVIEW FIX (ticket 0022243). The inverse of the
+       * acceptance criterion above -- "approving creates exactly one
+       * application and the row says so" -- is the more dangerous half:
+       * the row must never say so when the server REFUSED. Before this
+       * test, replacing the whole non-409 failure branch with the
+       * `created` one (badge, "Added as Applied", and the no-posting
+       * caption, on a row no application exists for) passed all 680
+       * apps/web tests. The 409 test next door only covers the one code
+       * that is swallowed, so nothing watched the branch that actually
+       * renders a failure.
+       *
+       * `candidate_not_found` rather than `not_approvable` on purpose:
+       * 404 is the reachable one (routes.ts returns it both for an
+       * unknown id and for a row deleted between its read and the lock),
+       * whereas `not_approvable` cannot be reached from a row this UI
+       * offers -- `rows` only ever carries `application` verdicts with a
+       * company and a role, and recordEmailImportVerdict's ON CONFLICT
+       * updates only `scan_id`, so a row's verdict never changes under it.
+       */
+      it("shows an approve failure as an error on the row -- never as 'Added' -- and leaves it retryable", async () => {
+        const approve = vi.fn();
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: { complete: true, rows: [makeImportCandidate({ id: "cand-1" })] },
+            },
+          ]),
+          onApprove: async (candidateId) => {
+            approve(candidateId);
+            return jsonResponse(
+              { error: "candidate_not_found", message: "No such email-import candidate." },
+              404,
+            );
+          },
+        });
+
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
+        });
+
+        const item = screen.getByTestId("gmail-import-found-item");
+        fireEvent.click(within(item).getByTestId("gmail-import-approve-button"));
+
+        await waitFor(() => {
+          expect(item).toHaveAttribute("data-decision", "error");
+        });
+        expect(within(item).getByTestId("gmail-import-item-status")).toHaveAttribute(
+          "data-status",
+          "error",
+        );
+        expect(item).toHaveTextContent("isn't available to import anymore");
+        // None of the claims that belong only to a row this call created.
+        expect(within(item).queryByTestId("gmail-import-badge")).not.toBeInTheDocument();
+        expect(within(item).queryByTestId("gmail-import-badge-caption")).not.toBeInTheDocument();
+        expect(item).not.toHaveTextContent("Added as");
+        // Not a dead end: the row can be retried without a fresh scan.
+        expect(within(item).getByTestId("gmail-import-approve-button")).toBeEnabled();
+        expect(approve).toHaveBeenCalledTimes(1);
+        expectNoBannedNarration("found/row-approve-failed");
+      });
+
+      /**
+       * ADVERSARIAL REVIEW FIX (ticket 0022243). The stepping loop's
+       * cancellation mechanism -- `scanGenerationRef`, checked after every
+       * await -- had no test: deleting the check outright left all 680
+       * apps/web tests green. Without it, clicking "Done" mid-scan clears
+       * the list and then the step already in flight puts it straight back,
+       * and the loop keeps spending steps on a scan the user has dismissed.
+       *
+       * Same mechanism, and the same reason for testing it, as this page's
+       * existing "stops polling and fires no further requests once
+       * unmounted mid-poll (the generation-based cancellation mechanism)".
+       */
+      it("stops stepping when 'Done' is clicked mid-scan -- a step resolving afterwards must not repopulate the cleared list or start another", async () => {
+        const gated = gatedScanSteps();
+        let stepCalls = 0;
+        const scanButton = await renderWithImportMocks({
+          onScanStep: () => {
+            stepCalls += 1;
+            return gated.onScanStep();
+          },
+        });
+
+        fireEvent.click(scanButton);
+        gated.resolveNext({
+          ok: true,
+          overrides: {
+            complete: false,
+            examinedCount: 25,
+            rows: [makeImportCandidate({ id: "cand-1" })],
+          },
+        });
+
+        await waitFor(() => {
+          expect(screen.getAllByTestId("gmail-import-found-item")).toHaveLength(1);
+        });
+        // The second step is already in flight by the time the first
+        // render lands -- that in-flight step is what this test is about.
+        await waitFor(() => {
+          expect(stepCalls).toBe(2);
+        });
+
+        fireEvent.click(screen.getByTestId("gmail-import-done-button"));
+        expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
+
+        // ...and now it answers, with MORE rows than the user ever saw.
+        await act(async () => {
+          gated.resolveNext({
+            ok: true,
+            overrides: {
+              complete: false,
+              examinedCount: 50,
+              rows: [
+                makeImportCandidate({ id: "cand-1" }),
+                makeImportCandidate({ id: "cand-2", company: "Notion", role: "Senior Engineer" }),
+              ],
+            },
+          });
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+
+        expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("gmail-import-progress")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("gmail-import-scanning")).not.toBeInTheDocument();
+        // No third step: the loop stopped, it did not merely stop rendering.
+        expect(stepCalls).toBe(2);
+        expect(scanButton).toBeEnabled();
+        expect(scanButton).toHaveTextContent("Import applications from email");
       });
 
       it("rejecting a row shows it as skipped immediately, with no network call, and can be toggled back to pending", async () => {
