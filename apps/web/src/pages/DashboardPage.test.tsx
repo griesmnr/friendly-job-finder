@@ -9698,7 +9698,9 @@ describe("DashboardPage", () => {
         vi.stubGlobal(
           "fetch",
           mockFetchForGmailSection(makeGmailSectionSearchRun(), {
-            onScanStep: queuedScanSteps([{ ok: true, overrides: { complete: true, ...overrides } }]),
+            onScanStep: queuedScanSteps([
+              { ok: true, overrides: { complete: true, ...overrides } },
+            ]),
             ...handlers,
           }),
         );
@@ -9882,9 +9884,7 @@ describe("DashboardPage", () => {
         );
 
         const choice = screen.getByTestId("gmail-status-choice");
-        fireEvent.click(
-          within(choice).getAllByTestId("gmail-status-choice-candidate-button")[0],
-        );
+        fireEvent.click(within(choice).getAllByTestId("gmail-status-choice-candidate-button")[0]);
 
         await waitFor(() => {
           expect(choice).toHaveAttribute("data-decision", "error");
@@ -9893,9 +9893,9 @@ describe("DashboardPage", () => {
           "can't be changed by this email",
         );
         // Still retryable -- the candidates are still there.
-        expect(
-          within(choice).getAllByTestId("gmail-status-choice-candidate-button"),
-        ).toHaveLength(2);
+        expect(within(choice).getAllByTestId("gmail-status-choice-candidate-button")).toHaveLength(
+          2,
+        );
         expectNoBannedNarration("choice/refused");
       });
 

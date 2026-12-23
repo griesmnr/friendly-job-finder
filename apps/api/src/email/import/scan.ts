@@ -14,6 +14,14 @@ import type {
   EmailApplicationClassifier,
   EmailCategory,
 } from "../classifier.js";
+import { statusForCategory } from "./status-category.js";
+import {
+  type EmailStatusChoice,
+  type EmailStatusUpdate,
+  decideEmailStatus,
+  isStatusEligibleMessage,
+  statusUpdateForWire,
+} from "./status-updates.js";
 import {
   type EmailImportMessage,
   type EmailImportScan,
@@ -25,14 +33,6 @@ import {
   recordEmailImportVerdict,
   saveEmailImportScanWalk,
 } from "./store.js";
-import { statusForCategory } from "./status-category.js";
-import {
-  type EmailStatusChoice,
-  type EmailStatusUpdate,
-  decideEmailStatus,
-  isStatusEligibleMessage,
-  statusUpdateForWire,
-} from "./status-updates.js";
 
 /**
  * THE SCAN ENGINE (ticket d558d48, epic c7015f7): the part of the email
@@ -723,7 +723,9 @@ export async function buildEmailImportScanResponse(
   // rows, against the alternative of a conditional that has to be kept in
   // step with every branch below that needs it.
   const applications = await listApplicationsWithCurrentStatus(scan.userId);
-  const applicationsById = new Map(applications.map((row) => [row.application.id, row.application]));
+  const applicationsById = new Map(
+    applications.map((row) => [row.application.id, row.application]),
+  );
 
   for (const message of messages) {
     const key = message.senderDomain ?? " null";

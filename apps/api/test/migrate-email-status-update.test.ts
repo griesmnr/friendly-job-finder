@@ -176,10 +176,9 @@ describe("add-status-update-to-email-import-messages, forward (ticket 904e7bc)",
     survivingScan = await seedScan(survivingUser);
     survivingMessage = await seedMessage(survivingUser, survivingScan);
 
-    const before = await pool.query(
-      `SELECT * FROM ${s}.email_import_messages WHERE id = $1`,
-      [survivingMessage],
-    );
+    const before = await pool.query(`SELECT * FROM ${s}.email_import_messages WHERE id = $1`, [
+      survivingMessage,
+    ]);
     expect(before.rows).toHaveLength(1);
     expect(await hasColumn("status_applied_at")).toBe(false);
 
@@ -243,20 +242,19 @@ describe("add-status-update-to-email-import-messages, forward (ticket 904e7bc)",
     const messageId = await seedMessage(userId, scanId);
 
     await expect(
-      pool.query(
-        `UPDATE ${s}.email_import_messages SET status_application_id = $2 WHERE id = $1`,
-        [messageId, applicationId],
-      ),
+      pool.query(`UPDATE ${s}.email_import_messages SET status_application_id = $2 WHERE id = $1`, [
+        messageId,
+        applicationId,
+      ]),
     ).rejects.toThrow(/status_update_check/);
 
     // A timestamp with no id is LEGAL and must stay legal -- it is exactly
     // what ON DELETE SET NULL leaves behind, so a symmetric
     // `(a IS NULL) = (b IS NULL)` constraint would make a delete fail.
     await expect(
-      pool.query(
-        `UPDATE ${s}.email_import_messages SET status_applied_at = now() WHERE id = $1`,
-        [messageId],
-      ),
+      pool.query(`UPDATE ${s}.email_import_messages SET status_applied_at = now() WHERE id = $1`, [
+        messageId,
+      ]),
     ).resolves.toBeDefined();
   });
 

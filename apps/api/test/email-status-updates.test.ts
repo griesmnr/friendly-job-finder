@@ -219,7 +219,11 @@ async function harness(messages: readonly FakeMessage[]): Promise<Harness> {
     },
   };
 
-  h.app = buildApp({ logger: false, gmailClientForUser: () => client, emailClassifier: classifier });
+  h.app = buildApp({
+    logger: false,
+    gmailClientForUser: () => client,
+    emailClassifier: classifier,
+  });
   activeApps.push(h.app);
   return h;
 }
@@ -498,9 +502,7 @@ describe("a status email matching exactly one application", () => {
 
     expect(await statusesOf(applicationId)).toEqual(["applied", "rejected"]);
     // And nothing was re-read or re-classified on the later scans.
-    expect(h.classified).toEqual([
-      "Update on your application to Dropbox (m-dropbox)",
-    ]);
+    expect(h.classified).toEqual(["Update on your application to Dropbox (m-dropbox)"]);
   });
 });
 
@@ -570,7 +572,9 @@ describe("a status email matching more than one application", () => {
   it("answers already_applied on a second pick, without writing a second event", async () => {
     const { h, staff, body } = await affirmHarness();
 
-    expect((await pickStatus(h, body.statusChoices[0].messageId, { applicationId: staff })).statusCode).toBe(200);
+    expect(
+      (await pickStatus(h, body.statusChoices[0].messageId, { applicationId: staff })).statusCode,
+    ).toBe(200);
     const second = await pickStatus(h, body.statusChoices[0].messageId, {
       applicationId: staff,
     });
@@ -790,7 +794,11 @@ describe("which half of the scan owns an email (Nicole's ownership rule)", () =>
     expect(body.statusUpdates).toEqual([]);
     expect(body.statusChoices).toEqual([]);
     expect(body.rows).toHaveLength(1);
-    expect(body.rows[0]).toMatchObject({ company: "Google", role: null, suggestedStatus: "applied" });
+    expect(body.rows[0]).toMatchObject({
+      company: "Google",
+      role: null,
+      suggestedStatus: "applied",
+    });
     expect(await statusesOf(existing)).toEqual(["applied"]);
   });
 
@@ -859,12 +867,7 @@ describe("ownership of a status update", () => {
   it("never lets one account's mail touch another account's application", async () => {
     const h = await harness([rejection("m-dropbox", "Dropbox", "Product Manager")]);
     const stranger = await createUser(`stranger-${Math.random().toString(36).slice(2)}@x.example`);
-    const theirs = await trackedApplication(
-      stranger.id,
-      "Dropbox",
-      "Product Manager",
-      "applied",
-    );
+    const theirs = await trackedApplication(stranger.id, "Dropbox", "Product Manager", "applied");
 
     const body = await runScan(h);
 

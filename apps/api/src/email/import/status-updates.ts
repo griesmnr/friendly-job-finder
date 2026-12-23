@@ -140,9 +140,7 @@ import type { EmailImportMessage } from "./store.js";
  * the same posture, and for the same reason, as APPLICATION_CATEGORIES in
  * ../classifier.ts.
  */
-export const COMPANY_LEVEL_STATUS_CATEGORIES: readonly EmailCategory[] = [
-  "application_rejection",
-];
+export const COMPANY_LEVEL_STATUS_CATEGORIES: readonly EmailCategory[] = ["application_rejection"];
 
 /**
  * HOW FAR ALONG THE FUNNEL EACH NON-TERMINAL STATUS SITS (ticket 49da638's
