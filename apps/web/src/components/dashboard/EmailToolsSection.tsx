@@ -408,6 +408,27 @@ export function EmailToolsSection() {
    * unmounted) must not resurrect state nobody is looking at anymore. */
   const departureTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
+  /**
+   * GUARDS `pendingCount` AGAINST A STALE SERVER READ OVERWRITING A NEWER
+   * LOCAL DECREMENT (adversarial review fix, ticket 8cbe57b). Same idiom as
+   * `scanGenerationRef` above, applied to the same kind of race: approving a
+   * row while a `refreshPendingCount` call is in flight decrements the
+   * count locally (she just made that decision; it is not provisional), and
+   * without this guard the in-flight read -- which asked the question
+   * BEFORE she decided -- could land afterward and overwrite her decrement
+   * with the older number, ticking the button's count back UP right after
+   * she acted.
+   *
+   * Bumped by EVERY write to `pendingCount`, local or server-sourced,
+   * before that write happens, and a read in flight only applies if the
+   * generation it captured when it was DISPATCHED is still current when it
+   * RESOLVES. This also orders two overlapping `refreshPendingCount` calls
+   * correctly regardless of which happens to resolve first: whichever was
+   * dispatched LATER is the one whose result survives, never the one that
+   * merely answered first.
+   */
+  const pendingCountGenerationRef = useRef(0);
+
   function clearRowDepartures() {
     for (const timer of departureTimersRef.current.values()) clearTimeout(timer);
     departureTimersRef.current.clear();
@@ -466,12 +487,23 @@ export function EmailToolsSection() {
     departureTimersRef.current.set(id, settleTimer);
   }
 
-  /** Re-reads the global pending count from the server (ticket 8cbe57b).
+  /**
+   * Re-reads the global pending count from the server (ticket 8cbe57b).
    * Best-effort: a failed read leaves whatever was last known on screen
    * rather than blanking a number she was already looking at over a
-   * transient failure of a feature this button does not depend on. */
+   * transient failure of a feature this button does not depend on.
+   *
+   * THE GENERATION IS CLAIMED BEFORE THE AWAIT, not after -- claiming it
+   * were the result land would make the check compare the ref to itself
+   * and never catch anything. Capturing it here is what lets a local
+   * decrement (handleApproveRow bumps the same ref) made WHILE this request
+   * is in flight mark this exact response stale by the time it resolves.
+   */
   async function refreshPendingCount() {
+    pendingCountGenerationRef.current += 1;
+    const generation = pendingCountGenerationRef.current;
     const result = await getEmailImportPendingCount();
+    if (pendingCountGenerationRef.current !== generation) return; // superseded
     if (result.ok) setPendingCount(result.pendingCount);
   }
 
@@ -648,26 +680,34 @@ export function EmailToolsSection() {
     setChoiceDecisions((previous) => ({ ...previous, [messageId]: { kind: "picking" } }));
     const result = await pickEmailStatusUpdate(messageId, applicationId);
 
-    setChoiceDecisions((previous) => {
-      if (!result.ok) {
-        return {
-          ...previous,
-          [messageId]: { kind: "error", message: pickFailureMessage(result.code) },
-        };
-      }
-      if (!result.updated) {
-        return { ...previous, [messageId]: { kind: "picked_already" } };
-      }
-      return {
+    if (!result.ok) {
+      setChoiceDecisions((previous) => ({
         ...previous,
-        [messageId]: {
-          kind: "picked",
-          company: result.company,
-          role: result.role,
-          status: result.status,
-        },
-      };
-    });
+        [messageId]: { kind: "error", message: pickFailureMessage(result.code) },
+      }));
+      return;
+    }
+
+    setChoiceDecisions((previous) => ({
+      ...previous,
+      [messageId]: result.updated
+        ? { kind: "picked", company: result.company, role: result.role, status: result.status }
+        : { kind: "picked_already" },
+    }));
+
+    // THE PENDING COUNT MUST DROP HERE TOO (adversarial review fix, ticket
+    // 8cbe57b). The server's count is `rows.length + statusChoices.length`,
+    // and picking (`updated: true`) or being told it is already resolved
+    // (`updated: false`/`already_applied`) both mean this message's
+    // `status_applied_at` is now set, which is exactly what removes it from
+    // `statusChoices` server-side. Before this fix she could resolve every
+    // ambiguous choice on screen and the button would still read its
+    // original count until her next reload or scan. Same generation guard
+    // as handleApproveRow's own decrement, and for the identical reason: a
+    // `refreshPendingCount` read dispatched before this pick must not land
+    // afterward and undo it.
+    pendingCountGenerationRef.current += 1;
+    setPendingCount((previous) => (previous === null ? previous : Math.max(0, previous - 1)));
   }
 
   async function handleApproveRow(id: string) {
@@ -718,6 +758,14 @@ export function EmailToolsSection() {
     // `null` (never successfully read) or, in principle, stale relative to
     // a second device's approvals; this call is never the one that invents
     // a negative number on screen.
+    //
+    // BUMPS pendingCountGenerationRef (adversarial review fix, ticket
+    // 8cbe57b): this decrement is a real decision that just happened and
+    // must win over anything already in flight -- a `refreshPendingCount`
+    // read that was dispatched before this moment answers a question asked
+    // before she acted, and must not land afterward and overwrite this
+    // with the older number.
+    pendingCountGenerationRef.current += 1;
     setPendingCount((previous) => (previous === null ? previous : Math.max(0, previous - 1)));
   }
 

@@ -1,7 +1,6 @@
 import type { ApplicationStatus } from "@friendly-job-finder/shared";
 import {
   type ApplicationWithCurrentStatus,
-  findApplicationMatchesForEmailImport,
   listApplicationsWithCurrentStatus,
 } from "../../db/queries.js";
 import type { GmailClient } from "../../integrations/google/gmail/client.js";
@@ -10,6 +9,7 @@ import {
   buildApplicationMailQuery,
 } from "../../integrations/google/gmail/filter.js";
 import type { GmailMessage } from "../../integrations/google/gmail/message.js";
+import { sameApplication } from "../../validation/applicationMatchKey.js";
 import type {
   ClassifiableEmail,
   EmailApplicationClassifier,
@@ -44,9 +44,12 @@ import {
  * It owns no policy of its own. The window bound and the filter are
  * d50845b's (buildApplicationMailQuery); the applied/not-applied decision is
  * ce48a37's (decideFromReading, called inside the classifier); the dedup
- * rule is ed55128's (findApplicationMatchesForEmailImport); the token
- * refresh and the 401 rule are fe288d1's and 881ceef's, inside the Gmail
- * client. What this file adds is the ORDER those are called in, the
+ * rule is ed55128's (sameApplication) -- applied here over the already-
+ * fetched applications array (matchingApplications), not via a second
+ * database round trip through findApplicationMatchesForEmailImport, which
+ * ticket 8cbe57b's review found being paid once per unsettled message; the
+ * token refresh and the 401 rule are fe288d1's and 881ceef's, inside the
+ * Gmail client. What this file adds is the ORDER those are called in, the
  * per-request work budget, and the arithmetic of the counts the response
  * carries.
  *
@@ -698,6 +701,42 @@ interface ClassifiedEmailImportMessages {
 }
 
 /**
+ * THE DEDUP CHECK, IN MEMORY (adversarial review fix, ticket 8cbe57b).
+ *
+ * This used to be a call to findApplicationMatchesForEmailImport -- which is
+ * NOT an indexed lookup, it is `SELECT * FROM applications WHERE user_id =
+ * $1` with the match done in JS (src/db/queries.ts's own comment on why: the
+ * fold needs Unicode normalisation Postgres can't do without an extension
+ * this app doesn't deploy). Calling it ONCE PER MESSAGE means the pending
+ * count re-fetches this user's entire application table once per unsettled
+ * candidate: measured at 152 real applications, 160 unsettled messages cost
+ * 162 queries and ~300ms to produce a single integer -- paid on every
+ * dashboard mount and after every completed scan, including the common case
+ * where the answer is zero.
+ *
+ * `applications` is handed to classifyEmailImportMessages ALREADY -- same
+ * `WHERE user_id = $1`, same `ORDER BY created_at ASC, id ASC`
+ * (listApplicationsWithCurrentStatus's own comment says so explicitly). So
+ * this filters that array in memory instead of asking Postgres a second
+ * time for data it already has. This drops the whole loop to the TWO
+ * queries classifyEmailImportMessages's caller already pays for, at any N.
+ *
+ * Same contract as findApplicationMatchesForEmailImport, including the
+ * short-circuit: a null role matches nothing, not even another unknown
+ * role (ticket a4a782c's central hazard -- see sameApplication).
+ */
+function matchingApplications(
+  company: string,
+  role: string | null,
+  applications: readonly ApplicationWithCurrentStatus[],
+): ApplicationWithCurrentStatus[] {
+  if (role === null) return [];
+  return applications.filter((row) =>
+    sameApplication(company, role, row.application.company, row.application.role),
+  );
+}
+
+/**
  * THE PER-MESSAGE CLASSIFICATION, extracted from buildEmailImportScanResponse
  * (ticket 8cbe57b) so countPendingEmailImportDecisions can reuse it verbatim
  * over a different message set rather than inventing a second definition of
@@ -705,11 +744,14 @@ interface ClassifiedEmailImportMessages {
  * changed by the extraction -- see buildEmailImportScanResponse's own
  * comment for why this RE-RUNS DEDUP and the status decision on every call
  * rather than trusting anything stored.
+ *
+ * SYNCHRONOUS, not async -- matchingApplications above is the only thing
+ * this loop used to await, and it never touches the database now.
  */
-async function classifyEmailImportMessages(
+function classifyEmailImportMessages(
   messages: readonly EmailImportMessage[],
   applications: readonly ApplicationWithCurrentStatus[],
-): Promise<ClassifiedEmailImportMessages> {
+): ClassifiedEmailImportMessages {
   const rows: EmailImportCandidate[] = [];
   let uncertainCount = 0;
   let notApplicationCount = 0;
@@ -779,14 +821,14 @@ async function classifyEmailImportMessages(
     // offered and rendered as an explicit unknown.
     if (message.company === null) continue;
 
-    const matches = await findApplicationMatchesForEmailImport(
-      message.userId,
+    const matches = matchingApplications(
       message.company,
       // A null role returns no matches, so an unknown-title email is never
       // counted as already tracked and two of them from one employer both
       // appear. The merge that would otherwise happen is ticket a4a782c's
       // central hazard -- see sameApplication.
       message.role,
+      applications,
     );
     if (matches.length > 0) {
       // UNCHANGED MEANING, and deliberately counted BEFORE the status
@@ -979,7 +1021,7 @@ export async function buildEmailImportScanResponse(
   // rows, against the alternative of a conditional that has to be kept in
   // step with every branch below that needs it.
   const applications = await listApplicationsWithCurrentStatus(scan.userId);
-  const classified = await classifyEmailImportMessages(messages, applications);
+  const classified = classifyEmailImportMessages(messages, applications);
 
   return {
     scanId: scan.id,
@@ -1053,7 +1095,7 @@ export async function countPendingEmailImportDecisions(userId: string): Promise<
     listApplicationVerdictMessagesForUser(userId),
     listApplicationsWithCurrentStatus(userId),
   ]);
-  const classified = await classifyEmailImportMessages(messages, applications);
+  const classified = classifyEmailImportMessages(messages, applications);
   return classified.rows.length + classified.statusChoices.length;
 }
 
