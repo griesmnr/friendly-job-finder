@@ -4,6 +4,7 @@ import {
   type ApplicationResumeScoreResponse,
   type ApplicationStatusEventResponse,
   type EmailImportCandidateResponse,
+  type EmailImportPendingCountResponse,
   type EmailImportScanResponse,
   type EmailStatusChoiceResponse,
   type EmailStatusUpdateResponse,
@@ -15,6 +16,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { ROW_LEAVE_MS, ROW_SETTLE_MS } from "@/components/dashboard/EmailToolsSection";
 import { STATUS_ROW_ACCENT_CLASS } from "@/components/dashboard/statusVisuals";
 import { UNKNOWN_ROLE_LABEL } from "@/lib/unknownRole";
 import { FIRST_SEARCH_PREFS_SAVE_FLAG } from "@/pages/PreferencesPage";
@@ -8599,6 +8601,11 @@ describe("DashboardPage", () => {
         onApprove?: (candidateId: string) => Promise<Response>;
         /** POST /email-import/candidates/:id/status (ticket 904e7bc). */
         onPickStatus?: (candidateId: string, applicationId: string) => Promise<Response>;
+        /** GET /email-import/pending-count (ticket 8cbe57b). Defaults to a
+         * boring 0 -- "every other endpoint gets a boring, successful
+         * response" extends to this one too, since most tests below have
+         * nothing to say about the global pending count. */
+        onPendingCount?: () => Promise<Response>;
       } = {},
     ) {
       const applicationsBody: ListApplicationsResponse = {
@@ -8608,6 +8615,15 @@ describe("DashboardPage", () => {
       return vi.fn().mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
         const url = typeof input === "string" ? input : input.toString();
 
+        if (url.includes("/email-import/pending-count")) {
+          const respond =
+            handlers.onPendingCount ??
+            (() =>
+              Promise.resolve(
+                jsonResponse({ pendingCount: 0 } satisfies EmailImportPendingCountResponse),
+              ));
+          return respond();
+        }
         if (url.includes("/email-import/candidates/") && url.includes("/status")) {
           if (!handlers.onPickStatus) {
             throw new Error(
@@ -8891,6 +8907,8 @@ describe("DashboardPage", () => {
       async function renderWithImportMocks(handlers: {
         onScanStep?: () => Promise<Response>;
         onApprove?: (candidateId: string) => Promise<Response>;
+        /** GET /email-import/pending-count (ticket 8cbe57b). */
+        onPendingCount?: () => Promise<Response>;
       }) {
         featureFlags.gmailEmailToolsUiEnabled = true;
         vi.stubGlobal("fetch", mockFetchForGmailSection(makeGmailSectionSearchRun(), handlers));
@@ -9675,6 +9693,329 @@ describe("DashboardPage", () => {
         expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
         expectNoBannedNarration("post-done/idle");
       });
+
+      /**
+       * TICKET 8cbe57b, Nicole's dogfood feedback: "disappear softly after
+       * you approve" (so approved rows leave), and a pending count on the
+       * button that "could have the total pending in the parens" and
+       * survives pressing Done or leaving before sorting. Her own decision,
+       * answered separately when she was asked about skipped rows: "no dont
+       * make the skipped ones disappear... they can be left until the user
+       * wants to decide" -- so a rejected row is the control case proving
+       * this ticket did NOT touch e0eaaf8's stay-visible behaviour for
+       * anything but an approval.
+       */
+      describe("approved rows disappear softly; skipped rows do not; the pending count survives a reload (ticket 8cbe57b)", () => {
+        /**
+         * THE CASE SHE NAMED: "if they do hit done or leave before sorting."
+         * No scan has EVER run in this test -- the count has to come from
+         * somewhere that is not `rowOrder` (empty) or any scan response
+         * (none exists), which is the entire reason
+         * GET /email-import/pending-count exists at all.
+         */
+        it("shows the server's pending count on the button before any scan has ever run, in her exact format", async () => {
+          featureFlags.gmailEmailToolsUiEnabled = true;
+          vi.stubGlobal(
+            "fetch",
+            mockFetchForGmailSection(makeGmailSectionSearchRun(), {
+              onPendingCount: async () =>
+                jsonResponse({ pendingCount: 39 } satisfies EmailImportPendingCountResponse),
+            }),
+          );
+
+          render(<DashboardPage />);
+          const button = await screen.findByTestId("gmail-email-update-button");
+
+          await waitFor(() => {
+            expect(button).toHaveTextContent("Update from email (39)");
+          });
+          expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
+        });
+
+        it("shows no parenthetical at all for a confirmed zero -- not '(0)'", async () => {
+          featureFlags.gmailEmailToolsUiEnabled = true;
+          vi.stubGlobal(
+            "fetch",
+            mockFetchForGmailSection(makeGmailSectionSearchRun(), {
+              onPendingCount: async () =>
+                jsonResponse({ pendingCount: 0 } satisfies EmailImportPendingCountResponse),
+            }),
+          );
+
+          render(<DashboardPage />);
+          const button = await screen.findByTestId("gmail-email-update-button");
+
+          // There is no event to `waitFor` here distinguishing "read zero"
+          // from "hasn't read yet" (both render the same bare label), so
+          // this settles on the catch-all's own completion instead.
+          await waitFor(() => {
+            expect(screen.getByTestId("application-list")).toBeInTheDocument();
+          });
+          expect(button).toHaveTextContent("Update from email");
+          expect(button.textContent ?? "").not.toContain("(0)");
+          expect(button.textContent ?? "").not.toContain("(");
+        });
+
+        it("decrements the on-screen pending count the moment a row is approved, without waiting on a second network read", async () => {
+          const scanButton = await renderWithImportMocks({
+            onPendingCount: async () =>
+              jsonResponse({ pendingCount: 5 } satisfies EmailImportPendingCountResponse),
+            onScanStep: queuedScanSteps([
+              {
+                ok: true,
+                overrides: { complete: true, rows: [makeImportCandidate({ id: "cand-1" })] },
+              },
+            ]),
+            onApprove: async () =>
+              jsonResponse(
+                {
+                  created: true,
+                  application: {
+                    id: "app-1",
+                    company: "Stripe",
+                    role: "Backend Engineer",
+                    origin: "email",
+                    createdAt: "2026-12-20T00:00:00.000Z",
+                  },
+                  status: "applied",
+                },
+                201,
+              ),
+          });
+
+          await waitFor(() => {
+            expect(scanButton).toHaveTextContent("Update from email (5)");
+          });
+
+          fireEvent.click(scanButton);
+          await waitFor(() => {
+            expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
+          });
+
+          const item = screen.getByTestId("gmail-import-found-item");
+          fireEvent.click(within(item).getByTestId("gmail-import-approve-button"));
+
+          await waitFor(() => {
+            expect(scanButton).toHaveTextContent("Update from email (4)");
+          });
+        });
+
+        /**
+         * ADVERSARIAL REVIEW FIX, ticket 8cbe57b: a scan's completion fires
+         * its own `refreshPendingCount` (so newly-discovered candidates are
+         * reflected), with no generation guard against a decrement landing
+         * WHILE that read is still in flight. Without the fix, this
+         * sequence reads "(5) -> approve -> (4) -> the stale pre-approve
+         * read resolves -> back to (5)" -- the count ticking UP right after
+         * she made a decision, which is the one direction this number must
+         * never move on its own.
+         *
+         * Reproduced by leaving the scan-completion read deliberately
+         * unanswered until AFTER the approve has already decremented, then
+         * answering it with the number the server genuinely held before
+         * that approve -- proving the stale answer is discarded rather than
+         * merely "hasn't arrived yet".
+         */
+        it("a pending-count read still in flight when she approves does not undo that decrement once it resolves", async () => {
+          const pendingResolvers: Array<(response: Response) => void> = [];
+          const scanButton = await renderWithImportMocks({
+            onPendingCount: () =>
+              new Promise<Response>((resolve) => {
+                pendingResolvers.push(resolve);
+              }),
+            onScanStep: queuedScanSteps([
+              {
+                ok: true,
+                overrides: { complete: true, rows: [makeImportCandidate({ id: "cand-1" })] },
+              },
+            ]),
+            onApprove: async () =>
+              jsonResponse(
+                {
+                  created: true,
+                  application: {
+                    id: "app-1",
+                    company: "Stripe",
+                    role: "Backend Engineer",
+                    origin: "email",
+                    createdAt: "2026-12-20T00:00:00.000Z",
+                  },
+                  status: "applied",
+                },
+                201,
+              ),
+          });
+
+          // The mount-time read -- answered right away.
+          await waitFor(() => {
+            expect(pendingResolvers).toHaveLength(1);
+          });
+          const mountRead = pendingResolvers.shift();
+          if (!mountRead) throw new Error("mount-time pending-count read never reached fetch");
+          mountRead(jsonResponse({ pendingCount: 5 } satisfies EmailImportPendingCountResponse));
+          await waitFor(() => {
+            expect(scanButton).toHaveTextContent("Update from email (5)");
+          });
+
+          // Run the scan to completion. Its own completion fires a SECOND
+          // pending-count read -- left deliberately unanswered.
+          fireEvent.click(scanButton);
+          await waitFor(() => {
+            expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
+          });
+          await waitFor(() => {
+            expect(pendingResolvers).toHaveLength(1);
+          });
+
+          // Approve WHILE that second read is still in flight.
+          const item = screen.getByTestId("gmail-import-found-item");
+          fireEvent.click(within(item).getByTestId("gmail-import-approve-button"));
+          await waitFor(() => {
+            expect(scanButton).toHaveTextContent("Update from email (4)");
+          });
+
+          // NOW the stale read answers, with the number the server actually
+          // held at the moment it was asked -- before this approve.
+          const staleRead = pendingResolvers.shift();
+          if (!staleRead) throw new Error("the scan-completion pending-count read never fired");
+          staleRead(jsonResponse({ pendingCount: 5 } satisfies EmailImportPendingCountResponse));
+          await act(async () => {
+            await Promise.resolve();
+          });
+
+          // It must have been discarded as stale, not applied.
+          expect(scanButton).toHaveTextContent("Update from email (4)");
+        });
+
+        /**
+         * THE REMOVAL ITSELF. jsdom has no layout and cannot see a fade or a
+         * collapsing max-height, so what this asserts is the mechanism the
+         * fade is KEYED ON (`data-leaving`, ROW_SETTLE_MS, ROW_LEAVE_MS) and
+         * the row's actual departure from the DOM once both have elapsed --
+         * the visual softness itself needs a human's eye on a real browser.
+         */
+        it("marks an approved row as leaving, then removes it from the list once the departure timers elapse", async () => {
+          vi.useFakeTimers({ shouldAdvanceTime: true });
+          try {
+            const scanButton = await renderWithImportMocks({
+              onScanStep: queuedScanSteps([
+                {
+                  ok: true,
+                  overrides: { complete: true, rows: [makeImportCandidate({ id: "cand-1" })] },
+                },
+              ]),
+              onApprove: async () =>
+                jsonResponse(
+                  {
+                    created: true,
+                    application: {
+                      id: "app-1",
+                      company: "Stripe",
+                      role: "Backend Engineer",
+                      origin: "email",
+                      createdAt: "2026-12-20T00:00:00.000Z",
+                    },
+                    status: "applied",
+                  },
+                  201,
+                ),
+            });
+
+            await act(async () => {
+              fireEvent.click(scanButton);
+              await vi.advanceTimersByTimeAsync(0);
+            });
+            await waitFor(() => {
+              expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
+            });
+
+            const item = screen.getByTestId("gmail-import-found-item");
+            fireEvent.click(within(item).getByTestId("gmail-import-approve-button"));
+            await act(async () => {
+              await vi.advanceTimersByTimeAsync(0);
+            });
+            // Fully visible, "Added as Applied" and all -- not yet leaving.
+            // Settling BEFORE fading is the whole reason this is two
+            // timers: a row with no prior frame at full opacity never
+            // visibly fades.
+            expect(item).not.toHaveAttribute("data-leaving", "true");
+            expect(item).toHaveTextContent("Added as Applied");
+
+            await act(async () => {
+              await vi.advanceTimersByTimeAsync(ROW_SETTLE_MS);
+            });
+            expect(screen.getByTestId("gmail-import-found-item")).toHaveAttribute(
+              "data-leaving",
+              "true",
+            );
+            // Still in the document mid-fade -- "animated, not instant".
+            expect(screen.getByTestId("gmail-import-found-item")).toHaveAttribute(
+              "data-decision",
+              "approved",
+            );
+
+            await act(async () => {
+              await vi.advanceTimersByTimeAsync(ROW_LEAVE_MS);
+            });
+            expect(screen.queryByTestId("gmail-import-found-item")).not.toBeInTheDocument();
+          } finally {
+            vi.useRealTimers();
+          }
+        });
+
+        /**
+         * THE CONTROL CASE for the decision above: skipping is deferral, not
+         * approval, and must never start the same departure. Carried well
+         * past ROW_SETTLE_MS + ROW_LEAVE_MS specifically to prove this is not
+         * merely "hasn't left yet" but "was never going to".
+         */
+        it("never marks a rejected row as leaving, and never removes it, even long after an approved row's own departure would have finished", async () => {
+          vi.useFakeTimers({ shouldAdvanceTime: true });
+          try {
+            const scanButton = await renderWithImportMocks({
+              onScanStep: queuedScanSteps([
+                {
+                  ok: true,
+                  overrides: {
+                    complete: true,
+                    rows: [
+                      makeImportCandidate({ id: "cand-1" }),
+                      makeImportCandidate({
+                        id: "cand-2",
+                        company: "Notion",
+                        role: "Senior Engineer",
+                      }),
+                    ],
+                  },
+                },
+              ]),
+            });
+
+            await act(async () => {
+              fireEvent.click(scanButton);
+              await vi.advanceTimersByTimeAsync(0);
+            });
+            await waitFor(() => {
+              expect(screen.getAllByTestId("gmail-import-found-item")).toHaveLength(2);
+            });
+
+            const items = screen.getAllByTestId("gmail-import-found-item");
+            fireEvent.click(within(items[1]).getByTestId("gmail-import-reject-button"));
+            expect(items[1]).toHaveAttribute("data-decision", "rejected");
+            expect(items[1]).not.toHaveAttribute("data-leaving", "true");
+
+            await act(async () => {
+              await vi.advanceTimersByTimeAsync(ROW_SETTLE_MS + ROW_LEAVE_MS + 1000);
+            });
+
+            expect(screen.getAllByTestId("gmail-import-found-item")).toHaveLength(2);
+            expect(items[1]).toHaveAttribute("data-decision", "rejected");
+            expect(items[1]).not.toHaveAttribute("data-leaving", "true");
+          } finally {
+            vi.useRealTimers();
+          }
+        });
+      });
     });
 
     /**
@@ -9691,6 +10032,8 @@ describe("DashboardPage", () => {
           onScanStep?: () => Promise<Response>;
           onApprove?: (candidateId: string) => Promise<Response>;
           onPickStatus?: (candidateId: string, applicationId: string) => Promise<Response>;
+          /** GET /email-import/pending-count (ticket 8cbe57b). */
+          onPendingCount?: () => Promise<Response>;
         },
         overrides: Partial<EmailImportScanResponse>,
       ) {
@@ -9867,6 +10210,49 @@ describe("DashboardPage", () => {
           within(choice).queryByTestId("gmail-status-choice-candidate-button"),
         ).not.toBeInTheDocument();
         expectNoBannedNarration("choice/picked");
+      });
+
+      /**
+       * ADVERSARIAL REVIEW FIX, ticket 8cbe57b: the pending count is
+       * `rows.length + statusChoices.length` server-side, and picking sets
+       * `status_applied_at`, which removes this message from
+       * `statusChoices` on the server. Before this fix, handlePickStatusChoice
+       * touched only `choiceDecisions` -- the button kept its pre-pick
+       * count until the next scan or reload even though she had just
+       * resolved the only thing left to decide about this email.
+       */
+      it("decrements the pending count once she picks -- the server's count just dropped too", async () => {
+        const onPickStatus = vi
+          .fn()
+          .mockImplementation(async (_candidateId: string, applicationId: string) =>
+            jsonResponse({
+              updated: true,
+              applicationId,
+              company: "Affirm",
+              role: "Staff Engineer",
+              status: "rejected",
+            }),
+          );
+        const button = await renderAndScan(
+          {
+            onPickStatus,
+            onPendingCount: async () =>
+              jsonResponse({ pendingCount: 5 } satisfies EmailImportPendingCountResponse),
+          },
+          { examinedCount: 3, statusChoices: [makeStatusChoice()] },
+        );
+
+        await waitFor(() => {
+          expect(button).toHaveTextContent("Update from email (5)");
+        });
+
+        const choice = screen.getByTestId("gmail-status-choice");
+        fireEvent.click(within(choice).getAllByTestId("gmail-status-choice-candidate-button")[1]);
+
+        await waitFor(() => {
+          expect(choice).toHaveAttribute("data-decision", "picked");
+        });
+        expect(button).toHaveTextContent("Update from email (4)");
       });
 
       it("reports a refused transition on the choice itself, without pretending anything changed", async () => {

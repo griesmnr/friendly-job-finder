@@ -1545,6 +1545,21 @@ export interface EmailImportSenderDomainCountResponse {
   total: number;
 }
 
+/**
+ * GET /email-import/pending-count's body (ticket 8cbe57b) -- how many of
+ * this user's examined emails are still something she has to decide about,
+ * across every scan she has ever run, not only one in memory right now.
+ *
+ * Mirrors apps/api's local `EmailImportPendingCountBody` in routes.ts; see
+ * countPendingEmailImportDecisions in apps/api/src/email/import/scan.ts for
+ * the full definition of "pending" (an approvable row OR an unpicked status
+ * choice; a SKIPPED row counts too, because skipping is deferral, not a
+ * decision, and writes nothing server-side to say otherwise).
+ */
+export interface EmailImportPendingCountResponse {
+  pendingCount: number;
+}
+
 /** Mirrors EmailImportScanResponse in scan.ts -- the body every one of
  * POST /email-import/scan, /scan/resume, and a confirmed
  * /scan/look-further-back returns. */

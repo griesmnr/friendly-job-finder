@@ -476,6 +476,16 @@ function approve(h: Harness, candidateId: string) {
   });
 }
 
+/** GET /email-import/pending-count (ticket 8cbe57b) -- no scanId, no body:
+ * the whole point is that it needs neither. */
+function pendingCount(h: Harness) {
+  return h.app.inject({
+    method: "GET",
+    url: "/email-import/pending-count",
+    headers: { cookie: h.cookie },
+  });
+}
+
 /**
  * DELETE /applications/:id for this harness's user (ticket 945e806).
  *
@@ -1131,6 +1141,108 @@ describe("POST /email-import/candidates/:id/approve", () => {
       method: "POST",
       url: `/email-import/candidates/${row.id}/approve`,
       payload: {},
+    });
+    expect(response.statusCode).toBe(401);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The pending count (ticket 8cbe57b) -- Nicole's "Update from email (39)".
+//
+// THE PROPERTY THAT MATTERS: this reads correctly with NO scan object in
+// play at all -- no scanId in the request, nothing in server memory tying
+// it to the scan that found the rows. That is the whole reason this
+// endpoint exists rather than a field on EmailImportScanResponse: it is
+// what makes the count survive a page reload after Done, which is the case
+// Nicole named ("if they do hit done or leave before sorting").
+// ---------------------------------------------------------------------------
+
+describe("GET /email-import/pending-count", () => {
+  it("is zero before anything has ever been examined", async () => {
+    const h = await harness(MIXED_MAILBOX);
+    const response = await pendingCount(h);
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ pendingCount: 0 });
+  });
+
+  it("counts exactly the rows a scan would offer -- the three confident, unapproved candidates", async () => {
+    const h = await harness(MIXED_MAILBOX);
+    const scanBody = (await scan(h)).json();
+    expect(scanBody.rows).toHaveLength(3); // Stripe, Notion, Linear -- see the scan describe above.
+
+    const response = await pendingCount(h);
+    expect(response.json()).toEqual({ pendingCount: 3 });
+  });
+
+  /**
+   * THE RELOAD CASE, PROVEN AT THE WIRE LEVEL. This request carries no
+   * scanId and this test never passes one anywhere -- `pendingCount` reads
+   * the global, persisted table directly, exactly as a freshly reloaded
+   * dashboard with nothing in memory would. If this ever regressed into a
+   * read scoped by the most recent scan, this test would still pass (one
+   * scan ran); the NEXT test is the one that would catch that regression.
+   */
+  it("answers with no scanId in the request at all, and no scan has to still be the 'latest' one", async () => {
+    const h = await harness(MIXED_MAILBOX);
+    await scan(h);
+
+    // A second, brand-new scan over the SAME window -- re-scanning is the
+    // permanent, normal case (ticket ed55128's header). It reclaims the same
+    // messages and finds nothing new; the pending count must not care which
+    // scan is "latest" because it is not reading any particular scan's rows.
+    await scan(h);
+
+    const response = await pendingCount(h);
+    expect(response.json()).toEqual({ pendingCount: 3 });
+  });
+
+  it("decreases by exactly one after a row is approved, and also excludes a message dedup now covers -- even though its application_id is never set", async () => {
+    const h = await harness(MIXED_MAILBOX);
+    const scanBody = (await scan(h)).json();
+    const rows = scanBody.rows as Array<{ id: string; company: string }>;
+
+    expect((await pendingCount(h)).json()).toEqual({ pendingCount: 3 });
+
+    await approve(h, (rows.find((r) => r.company === "Stripe") as { id: string }).id);
+    expect((await pendingCount(h)).json()).toEqual({ pendingCount: 2 });
+
+    // A SEPARATE PATH NOW TRACKS NOTION (e.g. a live search finding the same
+    // posting, or the user adding it by hand) -- company and role match the
+    // Notion candidate message's exactly, so dedup now covers it too.
+    // Terminal ('rejected') on purpose: isLegalEmailStatusTransition refuses
+    // every transition out of a terminal status, which is what keeps the
+    // Notion confirmation's implied "applied" fully settled as "already
+    // tracked, nothing to do" (statusUnchangedCount) rather than landing in
+    // `statusChoices` as a still-pending auto-apply -- countPendingEmailImportDecisions
+    // never runs applyEmailImportStatusUpdate itself (see its own doc
+    // comment on why), so a message that COULD still legally auto-apply
+    // would correctly keep counting as pending here, not be mistaken for
+    // settled.
+    const existing = await createApplication({
+      userId: h.userId,
+      company: "Notion",
+      role: "Senior Software Engineer",
+    });
+    await pool.query(
+      "INSERT INTO status_events (application_id, status, source, raw_note) VALUES ($1, 'rejected', 'manual', 'test fixture')",
+      [existing.id],
+    );
+
+    // approveEmailImportCandidate's "duplicate" outcome never sets this
+    // message's application_id (see store.ts's own comment on that), so a
+    // naive `application_id IS NULL` count would still call this row
+    // pending. It must not: classifyEmailImportMessages re-runs the SAME
+    // dedup and status-decision checks buildEmailImportScanResponse runs,
+    // which is the entire reason countPendingEmailImportDecisions reuses it
+    // instead of a second, cheaper definition of "pending".
+    expect((await pendingCount(h)).json()).toEqual({ pendingCount: 1 });
+  });
+
+  it("requires a session", async () => {
+    const h = await harness(MIXED_MAILBOX);
+    const response = await h.app.inject({
+      method: "GET",
+      url: "/email-import/pending-count",
     });
     expect(response.statusCode).toBe(401);
   });

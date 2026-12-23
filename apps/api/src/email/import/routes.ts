@@ -11,6 +11,7 @@ import {
   type LookFurtherBackEstimate,
   applyEmailImportStatusUpdates,
   buildEmailImportScanResponse,
+  countPendingEmailImportDecisions,
   emailImportWindowStart,
   estimateLookFurtherBack,
   extendEmailImportScan,
@@ -29,7 +30,8 @@ import {
 } from "./store.js";
 
 /**
- * THE FOUR EMAIL-IMPORT ENDPOINTS (ticket d558d48, epic c7015f7).
+ * THE EMAIL-IMPORT ENDPOINTS (ticket d558d48, epic c7015f7; pending count
+ * ticket 8cbe57b).
  *
  *   POST /email-import/scan                    start a scan, do one step
  *   POST /email-import/scan/resume             do one more step
@@ -37,13 +39,20 @@ import {
  *   POST /email-import/candidates/:id/approve  create one application
  *   POST /email-import/candidates/:id/status   move one EXISTING application
  *                                              (ticket 904e7bc)
+ *   GET  /email-import/pending-count           how many are still undecided,
+ *                                              across every scan ever run
+ *                                              (ticket 8cbe57b)
  *
- * The last two are the two halves of Nicole's one button, and they are the
+ * The middle two are the two halves of Nicole's one button, and they are the
  * only two places a scan's findings turn into a change. Which of them an
  * email is eligible for is decided by the scan, never by the client: a
  * message with status candidates is never offered as a create candidate, and
  * `/status` refuses any application the message could not be about. Pressing
  * the wrong one is a 409, not a mis-filed application.
+ *
+ * The last one is the only GET and the only one with no scan in play at all
+ * -- see countPendingEmailImportDecisions in ./scan.ts for why the count it
+ * answers cannot be read off any scan response.
  *
  * Every one requires a session, like every other authenticated route here.
  *
@@ -670,6 +679,37 @@ export function registerEmailImportRoutes(
       }
     },
   );
+
+  /**
+   * THE PENDING COUNT (ticket 8cbe57b) -- "Update from email (39)".
+   *
+   * A plain GET, no scan involved: it exists specifically for the moment
+   * there is nothing in memory at all, which is the case Nicole named --
+   * "if they do hit done or leave before sorting" and come back later or
+   * reload. See countPendingEmailImportDecisions for what "pending" means
+   * and why it cannot be read off a scan response.
+   *
+   * No `inFlight` guard: this reads, it never writes, so it cannot race a
+   * scan step's read-modify-write over the scan row the way starting or
+   * resuming one can.
+   */
+  app.get("/email-import/pending-count", { preHandler: requireSession }, async (request, reply) => {
+    const user = request.authUser as NonNullable<typeof request.authUser>;
+    try {
+      const pendingCount = await countPendingEmailImportDecisions(user.id);
+      return reply.code(200).send({ pendingCount } satisfies EmailImportPendingCountBody);
+    } catch (err) {
+      return failure(request, reply, err);
+    }
+  });
+}
+
+/** GET /email-import/pending-count's body. Declared locally rather than
+ * imported from packages/shared, matching this file's existing posture
+ * (scan.ts/routes.ts keep their own local types as the source of truth; see
+ * the EmailImportScanResponse mirror's own comment in packages/shared). */
+interface EmailImportPendingCountBody {
+  pendingCount: number;
 }
 
 /** The named scan, or -- when no id was given -- this user's most recent

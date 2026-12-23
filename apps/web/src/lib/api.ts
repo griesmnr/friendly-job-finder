@@ -7,6 +7,7 @@ import type {
   DataSourceId,
   EmailImportApproveCreatedResponse,
   EmailImportApprovedApplicationResponse,
+  EmailImportPendingCountResponse,
   EmailImportScanResponse,
   EmailStatusUpdateAlreadyAppliedResponse,
   EmailStatusUpdateAppliedResponse,
@@ -1813,6 +1814,51 @@ export async function pickEmailStatusUpdate(
       };
     }
     return { ok: true, updated: false, reason: data.reason, applicationId: data.applicationId };
+  } catch {
+    return { ok: false, status: 0, code: "network_error" };
+  }
+}
+
+export type EmailImportPendingCountResult =
+  | { ok: true; pendingCount: number }
+  | { ok: false; status: number; code: EmailImportFailureCode | string };
+
+/**
+ * GET /email-import/pending-count (ticket 8cbe57b) -- how many of this
+ * user's examined emails are still awaiting a decision, across every scan
+ * she has ever run.
+ *
+ * THE ONE CALL THAT NEEDS NO SCAN IN MEMORY AT ALL. This is what makes the
+ * pending count survive pressing Done and a full page reload ("if they do
+ * hit done or leave before sorting, we could have the total pending in the
+ * parens on the button") -- EmailImportScanResponse's own counts are scoped
+ * to one scan's own messages and cannot answer that; see
+ * apps/api/src/email/import/scan.ts's countPendingEmailImportDecisions for
+ * the server-side definition this mirrors.
+ */
+export async function getEmailImportPendingCount(): Promise<EmailImportPendingCountResult> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}/email-import/pending-count`);
+  } catch {
+    return { ok: false, status: 0, code: "network_error" };
+  }
+
+  if (!response.ok) {
+    const failure = await readEmailImportFailure(response);
+    return { ok: false, ...failure };
+  }
+
+  try {
+    const data = (await response.json()) as Partial<EmailImportPendingCountResponse> | null;
+    // A 200 with no recognizable shape is treated as a failure here, not as
+    // "zero pending" -- the same posture the tailored-resume indicator takes
+    // on an unrecognized 200 (DashboardPage.test.tsx's own comment on that).
+    // A test's catch-all applications-list body is exactly this case.
+    if (typeof data?.pendingCount !== "number") {
+      return { ok: false, status: 0, code: "network_error" };
+    }
+    return { ok: true, pendingCount: data.pendingCount };
   } catch {
     return { ok: false, status: 0, code: "network_error" };
   }

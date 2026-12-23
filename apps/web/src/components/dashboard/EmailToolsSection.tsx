@@ -12,6 +12,7 @@ import {
   type EmailImportFailureCode,
   type EmailImportScanResult,
   approveEmailImportCandidate,
+  getEmailImportPendingCount,
   googleSignInUrl,
   pickEmailStatusUpdate,
   resumeEmailImportScan,
@@ -73,6 +74,41 @@ import { cn } from "@/lib/utils";
  * automatic or ambiguous, whether a transition was legal, and which
  * applications a given email could be about are all decided by apps/api and
  * arrive decided -- see apps/api/src/email/import/status-updates.ts.
+ *
+ * ==========================================================================
+ * APPROVED ROWS LEAVE; SKIPPED ROWS DO NOT (TICKET 8CBE57B)
+ * ==========================================================================
+ *
+ * Nicole, after hand-approving 42 real rows in one sitting: "Maybe they
+ * could disappear softly after you approve to make more room... by the end
+ * of this, its a massive amount of screen real estate." This REVERSES
+ * ticket e0eaaf8's deliberate "the list stays visible after approving, so
+ * she can see what she did" -- right at three fake rows, wrong at her real
+ * scale, where the thing it protected (seeing what she'd just done) is now
+ * a wall between her and the rows she has not decided yet.
+ *
+ * REJECTING IS DIFFERENT, AND STAYS DIFFERENT, BY HER OWN WORD: "no dont
+ * make the skipped ones disappear. they can be left until the user wants to
+ * decide." In her model, skipping is not a decision -- it is deferral, "not
+ * now" rather than "no" -- so a skipped row keeps its place in the list,
+ * marked, so she can come back to it. (It was already the one state here
+ * with no server write to lose by reversing a decision about it: there is
+ * no reject/skip endpoint, see RowDecision below.)
+ *
+ * THE PENDING COUNT ON THE BUTTON is her own answer to what e0eaaf8's
+ * stay-visible behaviour protected: once an approved row is gone, the count
+ * is how she knows there is more to do. It has to survive pressing Done and
+ * a full page reload with no scan in memory -- "if they do hit done or
+ * leave before sorting" -- so it is NOT derived from `rowOrder` (which is
+ * empty on a fresh mount); it is read from
+ * GET /email-import/pending-count, a new endpoint this ticket added because
+ * no existing scan response carries a count scoped any wider than one
+ * scan's own messages. See getEmailImportPendingCount (lib/api.ts) and
+ * countPendingEmailImportDecisions (apps/api/src/email/import/scan.ts) for
+ * the full reasoning, including why it counts a skipped row too: skipping
+ * writes nothing server-side, so the server's "pending" and Nicole's
+ * "undecided" are already the same set without this file doing anything
+ * special to keep them that way.
  *
  * ==========================================================================
  * WHY THE GATE (GMAIL_EMAIL_TOOLS_UI_ENABLED, lib/features.ts) STILL STANDS
@@ -294,6 +330,24 @@ function pickFailureMessage(code: string): string {
   }
 }
 
+/**
+ * HOW LONG AN APPROVED ROW STAYS, FULLY VISIBLE, BEFORE IT STARTS TO FADE
+ * (ticket 8cbe57b). Long enough to actually read "Added as Applied" -- this
+ * is not a cosmetic nicety, it is why this is two timers and not one; see
+ * scheduleRowDeparture's own comment.
+ */
+export const ROW_SETTLE_MS = 650;
+
+/**
+ * THE FADE/COLLAPSE ITSELF (ticket 8cbe57b). Mirrored by this file's own
+ * `duration-300` Tailwind class on the leaving row -- if one changes, change
+ * the other. jsdom has no layout and cannot verify the visual fade; what
+ * this file's tests assert is the `data-leaving` attribute this is keyed
+ * off of, and the row's actual removal once this elapses. The fade itself
+ * needs a human's eye on a real browser.
+ */
+export const ROW_LEAVE_MS = 300;
+
 export function EmailToolsSection() {
   // ---- The scan: both halves, one button (ticket 904e7bc) ----
 
@@ -304,17 +358,38 @@ export function EmailToolsSection() {
     Record<string, EmailImportCandidateResponse>
   >({});
   // Insertion order, distinct from `candidatesById`'s own key order (which
-  // JS doesn't guarantee is stable the way an explicit array is) -- and
-  // never pruned mid-session, including for a row that stops coming back
-  // in later steps' `rows` because it's now approved/already-tracked. The
-  // settled rule is "the list stays visible" -- a row leaving the server's
-  // own `rows` array the moment it's approved must not make it vanish from
-  // this screen.
+  // JS doesn't guarantee is stable the way an explicit array is). A row
+  // stopping to come back in a later step's `rows` because it's now
+  // approved/already-tracked must not make it vanish from here on its
+  // own -- removal from THIS array is this file's own decision, made in
+  // scheduleRowDeparture, not an accident of the server no longer
+  // mentioning it.
+  //
+  // UNTIL TICKET 8CBE57B, nothing ever removed an id from this array -- "the
+  // list stays visible" was the settled rule (e0eaaf8). It no longer is, for
+  // approved rows: see this file's module comment, "APPROVED ROWS LEAVE;
+  // SKIPPED ROWS DO NOT". A skipped (rejected) row is still never removed.
   const [rowOrder, setRowOrder] = useState<string[]>([]);
   const [decisions, setDecisions] = useState<Record<string, RowDecision>>({});
   /** Per-choice state (ticket 904e7bc). Keyed by the message row id the
    * server reports, the same handle the pick endpoint takes. */
   const [choiceDecisions, setChoiceDecisions] = useState<Record<string, ChoiceDecision>>({});
+  /** Approved rows mid-departure (ticket 8cbe57b) -- see scheduleRowDeparture.
+   * A row's id is in here for exactly ROW_LEAVE_MS, between the moment it
+   * starts fading and the moment it leaves `rowOrder` for good. */
+  const [leavingRowIds, setLeavingRowIds] = useState<Set<string>>(new Set());
+  /**
+   * THE PENDING COUNT (ticket 8cbe57b) -- "Update from email (39)". `null`
+   * before the first successful read, which renders as no parenthetical at
+   * all (the same as a confirmed zero) rather than a wrong number; see
+   * pendingCountLabel below for where that distinction is actually drawn.
+   *
+   * SURVIVES resetImportState ON PURPOSE. Her whole point was that this
+   * number has to outlast Done and a reload -- clearing it when the visible
+   * scan state clears would defeat it the moment she used the button that
+   * exists to let her defer, which is exactly the case this number is for.
+   */
+  const [pendingCount, setPendingCount] = useState<number | null>(null);
 
   /**
    * GUARDS THE STEPPING LOOP against two things happening after an await:
@@ -327,6 +402,39 @@ export function EmailToolsSection() {
    */
   const scanGenerationRef = useRef(0);
 
+  /** Pending `setTimeout` handles for rows currently leaving (ticket
+   * 8cbe57b), keyed by row id so resetImportState and unmount can cancel
+   * them -- a timer that fires after Done (or after the whole section has
+   * unmounted) must not resurrect state nobody is looking at anymore. */
+  const departureTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+
+  /**
+   * GUARDS `pendingCount` AGAINST A STALE SERVER READ OVERWRITING A NEWER
+   * LOCAL DECREMENT (adversarial review fix, ticket 8cbe57b). Same idiom as
+   * `scanGenerationRef` above, applied to the same kind of race: approving a
+   * row while a `refreshPendingCount` call is in flight decrements the
+   * count locally (she just made that decision; it is not provisional), and
+   * without this guard the in-flight read -- which asked the question
+   * BEFORE she decided -- could land afterward and overwrite her decrement
+   * with the older number, ticking the button's count back UP right after
+   * she acted.
+   *
+   * Bumped by EVERY write to `pendingCount`, local or server-sourced,
+   * before that write happens, and a read in flight only applies if the
+   * generation it captured when it was DISPATCHED is still current when it
+   * RESOLVES. This also orders two overlapping `refreshPendingCount` calls
+   * correctly regardless of which happens to resolve first: whichever was
+   * dispatched LATER is the one whose result survives, never the one that
+   * merely answered first.
+   */
+  const pendingCountGenerationRef = useRef(0);
+
+  function clearRowDepartures() {
+    for (const timer of departureTimersRef.current.values()) clearTimeout(timer);
+    departureTimersRef.current.clear();
+    setLeavingRowIds(new Set());
+  }
+
   function resetImportState() {
     scanGenerationRef.current += 1;
     setImportPhase("idle");
@@ -336,12 +444,76 @@ export function EmailToolsSection() {
     setRowOrder([]);
     setDecisions({});
     setChoiceDecisions({});
+    clearRowDepartures();
   }
 
+  /**
+   * ONE ROW'S SOFT DEPARTURE (ticket 8cbe57b, Nicole's phrase: "disappear
+   * softly"). Two timers, not one, because a row that starts fading the
+   * INSTANT it is marked approved never visibly fades at all -- there is no
+   * prior frame at full opacity for a browser to transition from, so the
+   * first (and only) paint would already be the end state. So: stay exactly
+   * as rendered today (full opacity, "Added as Applied", the badge) for
+   * ROW_SETTLE_MS -- long enough to actually read it -- THEN start the
+   * fade/collapse (`leavingRowIds`, which this file's CSS keys its
+   * `duration-300` transition on) for ROW_LEAVE_MS, and only then leave
+   * `rowOrder` for good.
+   *
+   * Idempotent against being called twice for the same id (it is only ever
+   * called once per id in practice, from handleApproveRow's single success
+   * path, but a guard here is cheaper than relitigating that invariant
+   * every time this file changes).
+   */
+  function scheduleRowDeparture(id: string) {
+    if (departureTimersRef.current.has(id)) return;
+    const settleTimer = setTimeout(() => {
+      setLeavingRowIds((previous) => {
+        const next = new Set(previous);
+        next.add(id);
+        return next;
+      });
+      const leaveTimer = setTimeout(() => {
+        departureTimersRef.current.delete(id);
+        setRowOrder((previous) => previous.filter((rowId) => rowId !== id));
+        setLeavingRowIds((previous) => {
+          if (!previous.has(id)) return previous;
+          const next = new Set(previous);
+          next.delete(id);
+          return next;
+        });
+      }, ROW_LEAVE_MS);
+      departureTimersRef.current.set(id, leaveTimer);
+    }, ROW_SETTLE_MS);
+    departureTimersRef.current.set(id, settleTimer);
+  }
+
+  /**
+   * Re-reads the global pending count from the server (ticket 8cbe57b).
+   * Best-effort: a failed read leaves whatever was last known on screen
+   * rather than blanking a number she was already looking at over a
+   * transient failure of a feature this button does not depend on.
+   *
+   * THE GENERATION IS CLAIMED BEFORE THE AWAIT, not after -- claiming it
+   * were the result land would make the check compare the ref to itself
+   * and never catch anything. Capturing it here is what lets a local
+   * decrement (handleApproveRow bumps the same ref) made WHILE this request
+   * is in flight mark this exact response stale by the time it resolves.
+   */
+  async function refreshPendingCount() {
+    pendingCountGenerationRef.current += 1;
+    const generation = pendingCountGenerationRef.current;
+    const result = await getEmailImportPendingCount();
+    if (pendingCountGenerationRef.current !== generation) return; // superseded
+    if (result.ok) setPendingCount(result.pendingCount);
+  }
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: mount-only read of the pending count, and mount-only teardown of the stepping loop and any in-flight row departures.
   useEffect(() => {
+    void refreshPendingCount();
     return () => {
       // Stop any in-flight stepping loop from touching state after unmount.
       scanGenerationRef.current += 1;
+      clearRowDepartures();
     };
   }, []);
 
@@ -433,6 +605,12 @@ export function EmailToolsSection() {
 
       if (result.data.complete) {
         setImportPhase("idle");
+        // A finished scan can have discovered candidates the pending count
+        // read on mount knew nothing about (ticket 8cbe57b) -- re-read it
+        // rather than leave the button under-reporting until the next
+        // reload. Not awaited: nothing downstream of this return depends on
+        // it, and the generation check above has already run for this step.
+        void refreshPendingCount();
         return;
       }
 
@@ -502,26 +680,34 @@ export function EmailToolsSection() {
     setChoiceDecisions((previous) => ({ ...previous, [messageId]: { kind: "picking" } }));
     const result = await pickEmailStatusUpdate(messageId, applicationId);
 
-    setChoiceDecisions((previous) => {
-      if (!result.ok) {
-        return {
-          ...previous,
-          [messageId]: { kind: "error", message: pickFailureMessage(result.code) },
-        };
-      }
-      if (!result.updated) {
-        return { ...previous, [messageId]: { kind: "picked_already" } };
-      }
-      return {
+    if (!result.ok) {
+      setChoiceDecisions((previous) => ({
         ...previous,
-        [messageId]: {
-          kind: "picked",
-          company: result.company,
-          role: result.role,
-          status: result.status,
-        },
-      };
-    });
+        [messageId]: { kind: "error", message: pickFailureMessage(result.code) },
+      }));
+      return;
+    }
+
+    setChoiceDecisions((previous) => ({
+      ...previous,
+      [messageId]: result.updated
+        ? { kind: "picked", company: result.company, role: result.role, status: result.status }
+        : { kind: "picked_already" },
+    }));
+
+    // THE PENDING COUNT MUST DROP HERE TOO (adversarial review fix, ticket
+    // 8cbe57b). The server's count is `rows.length + statusChoices.length`,
+    // and picking (`updated: true`) or being told it is already resolved
+    // (`updated: false`/`already_applied`) both mean this message's
+    // `status_applied_at` is now set, which is exactly what removes it from
+    // `statusChoices` server-side. Before this fix she could resolve every
+    // ambiguous choice on screen and the button would still read its
+    // original count until her next reload or scan. Same generation guard
+    // as handleApproveRow's own decrement, and for the identical reason: a
+    // `refreshPendingCount` read dispatched before this pick must not land
+    // afterward and undo it.
+    pendingCountGenerationRef.current += 1;
+    setPendingCount((previous) => (previous === null ? previous : Math.max(0, previous - 1)));
   }
 
   async function handleApproveRow(id: string) {
@@ -531,27 +717,56 @@ export function EmailToolsSection() {
     setDecisions((previous) => ({ ...previous, [id]: { kind: "approving" } }));
     const result = await approveEmailImportCandidate(id);
 
-    setDecisions((previous) => {
-      if (!result.ok) {
-        if (result.code === "scan_already_running") {
-          // Swallowed here too, same reasoning as the scan loop: a race,
-          // not a user-facing failure. The row just goes back to pending
-          // so the click can be retried.
-          return { ...previous, [id]: { kind: "pending" } };
-        }
-        return {
-          ...previous,
-          [id]: { kind: "error", message: approveFailureMessage(result.code) },
-        };
+    if (!result.ok) {
+      if (result.code === "scan_already_running") {
+        // Swallowed here too, same reasoning as the scan loop: a race, not
+        // a user-facing failure. The row just goes back to pending so the
+        // click can be retried.
+        setDecisions((previous) => ({ ...previous, [id]: { kind: "pending" } }));
+        return;
       }
-      if (result.created) {
-        return {
-          ...previous,
-          [id]: { kind: "approved", outcome: "created", status: result.status },
-        };
-      }
-      return { ...previous, [id]: { kind: "approved", outcome: result.reason } };
-    });
+      setDecisions((previous) => ({
+        ...previous,
+        [id]: { kind: "error", message: approveFailureMessage(result.code) },
+      }));
+      return;
+    }
+
+    if (result.created) {
+      setDecisions((previous) => ({
+        ...previous,
+        [id]: { kind: "approved", outcome: "created", status: result.status },
+      }));
+    } else {
+      setDecisions((previous) => ({
+        ...previous,
+        [id]: { kind: "approved", outcome: result.reason },
+      }));
+    }
+
+    // THE ROW LEAVES (ticket 8cbe57b: "disappear softly after you
+    // approve"), whichever success outcome this was -- created, already
+    // tracked, or already approved all read the same to her: this one is
+    // handled, so it stops taking up room. Rejecting does NOT do this; see
+    // handleRejectRow and this file's module comment.
+    scheduleRowDeparture(id);
+    // Decremented locally rather than re-read from the server: the decision
+    // that removes this row from "pending" just happened on THIS request,
+    // and a round trip to confirm what this response already proved would
+    // only buy a chance to show a stale number in between. Floored at 0
+    // rather than trusting the arithmetic blindly -- `pendingCount` can be
+    // `null` (never successfully read) or, in principle, stale relative to
+    // a second device's approvals; this call is never the one that invents
+    // a negative number on screen.
+    //
+    // BUMPS pendingCountGenerationRef (adversarial review fix, ticket
+    // 8cbe57b): this decrement is a real decision that just happened and
+    // must win over anything already in flight -- a `refreshPendingCount`
+    // read that was dispatched before this moment answers a question asked
+    // before she acted, and must not land afterward and overwrite this
+    // with the older number.
+    pendingCountGenerationRef.current += 1;
+    setPendingCount((previous) => (previous === null ? previous : Math.max(0, previous - 1)));
   }
 
   function handleRejectRow(id: string) {
@@ -567,6 +782,15 @@ export function EmailToolsSection() {
 
   const scanning = importPhase === "scanning";
   const hasFoundAnything = rowOrder.length > 0 || progress !== null;
+  /**
+   * THE BUTTON'S PARENTHETICAL (ticket 8cbe57b), Nicole's own format:
+   * "Update from email (39)". Empty string -- not "(0)" -- for both a
+   * confirmed zero and an unread count (`null`, before the mount fetch
+   * resolves or if it failed): neither is a number worth printing, and the
+   * acceptance criterion is explicit that zero reads as no parenthetical at
+   * all, not as a different number from "unknown".
+   */
+  const pendingCountLabel = pendingCount !== null && pendingCount > 0 ? ` (${pendingCount})` : "";
   /** The settled result line: only once the walk has STOPPED, so the count it
    * names cannot be a half-walked one. A scan still stepping shows its own
    * in-flight line further down instead. */
@@ -599,7 +823,7 @@ export function EmailToolsSection() {
               className="mr-2 h-3 w-3 animate-spin rounded-full border-2 border-current border-t-transparent"
             />
           )}
-          {scanning ? "Checking your email..." : "Update from email"}
+          {scanning ? "Checking your email..." : `Update from email${pendingCountLabel}`}
         </Button>
         <p className="text-sm text-muted-foreground" data-testid="gmail-email-update-helper">
           We'll look through your recent email for job applications you've made and any updates on
@@ -882,16 +1106,29 @@ export function EmailToolsSection() {
                     : decision.kind === "error"
                       ? "error"
                       : "pending";
+              // THE SOFT DEPARTURE ITSELF (ticket 8cbe57b). `isLeaving` is
+              // only ever true for an APPROVED row (scheduleRowDeparture is
+              // only ever called from the approve success path) -- a
+              // rejected/skipped row never gets here because Nicole's own
+              // decision on this ticket is that skipping is deferral, not a
+              // decision, and keeps its place in the list.
+              const isLeaving = leavingRowIds.has(id);
 
               return (
                 <li
                   key={id}
                   data-testid="gmail-import-found-item"
                   data-decision={dataDecision}
+                  data-leaving={isLeaving ? "true" : undefined}
                   className={cn(
-                    "rounded-md border p-3 text-sm transition-colors",
+                    "rounded-md border p-3 text-sm transition-all duration-300 ease-out",
                     isApproved && "border-emerald-600/60 bg-emerald-600/10",
                     isRejected && "border-border/50 bg-muted/40 opacity-60",
+                    // The fade+collapse jsdom cannot see (no layout, no real
+                    // transitionend) but a human on a real browser can --
+                    // ROW_LEAVE_MS is this file's own promise to match
+                    // `duration-300` above.
+                    isLeaving && "m-0 max-h-0 overflow-hidden border-0 p-0 opacity-0",
                   )}
                 >
                   <div className="flex items-center gap-2">
