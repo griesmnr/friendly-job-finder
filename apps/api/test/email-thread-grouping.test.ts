@@ -252,6 +252,8 @@ interface ScanJson {
   alreadyTrackedCount: number;
   threadGroupedCount: number;
   applicationDeletedCount: number;
+  /** Ticket c62e5f7: ROWS she set aside -- one per group, not per message. */
+  dismissedCount: number;
   examinedCount: number;
   complete: boolean;
   statusUpdates: Array<{
@@ -263,6 +265,17 @@ interface ScanJson {
   }>;
   statusChoices: Array<{ messageId: string; company: string; role: string | null }>;
   statusUnchangedCount: number;
+}
+
+/** POST /email-import/candidates/:id/dismiss -- set one offered ROW aside
+ * (ticket c62e5f7). The id is always the group's representative, because
+ * that is the only id `rows` ever carries. */
+function dismissRow(h: Harness, messageRowId: string) {
+  return h.app.inject({
+    method: "POST",
+    url: `/email-import/candidates/${messageRowId}/dismiss`,
+    headers: { cookie: h.cookie },
+  });
 }
 
 function approve(h: Harness, messageRowId: string) {
@@ -449,6 +462,159 @@ describe("messages sharing a Gmail thread produce one application", () => {
     const body = await rereadScan(h);
     expect(body.rows).toHaveLength(2);
     expect(body.threadGroupedCount).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 1b. A SKIPPED ROW IS A SKIPPED CONVERSATION (ticket c62e5f7)
+// ---------------------------------------------------------------------------
+
+describe("a skipped row and the rest of its thread", () => {
+  /**
+   * THE SIBLING-PROMOTION LOOP, CLOSED.
+   *
+   * `rows[].id` is one message's id because something has to be approvable,
+   * but the ROW stands for a whole conversation. So a skip recorded only
+   * against that one message leaves the thread's other candidates untouched,
+   * and the next scan simply promotes one of them to representative and
+   * offers it as a fresh unmarked row -- the same conversation back again,
+   * which is exactly the bug this ticket exists to remove, in a narrower
+   * shape.
+   *
+   * It is her real data, not a hypothetical: step 2 measured her seven
+   * untitled Google messages as FOUR threads, so some of those threads carry
+   * several.
+   */
+  it("does not promote a sibling when the offered row is set aside -- the conversation stays skipped", async () => {
+    const h = await harness([
+      message("m-1", "thread-recruiter", "Smartsheet", null, "application_confirmation", 9),
+      message("m-2", "thread-recruiter", "Smartsheet", null, "application_confirmation", 6),
+      message("m-3", "thread-recruiter", "Smartsheet", null, "application_confirmation", 3),
+    ]);
+
+    const first = await runScan(h);
+    expect(first.rows).toHaveLength(1);
+    expect((await dismissRow(h, first.rows[0].id)).statusCode).toBe(200);
+
+    const classifiedBefore = [...h.classified];
+    const second = await runScan(h);
+
+    // NOT ONE ROW. Checked per MESSAGE instead of per group, this was m-2,
+    // offered as a brand-new candidate with Approve and Reject both live.
+    expect(second.rows).toEqual([]);
+    // ONE skipped ROW, not three skipped messages: the unit is what she saw.
+    expect(second.dismissedCount).toBe(1);
+    // The two she was never shown are still the siblings they always were.
+    expect(second.threadGroupedCount).toBe(2);
+    expect(second.examinedCount).toBe(3);
+    expect(second.approvedCount).toBe(0);
+    // And nothing was paid to establish any of it.
+    expect(h.classified).toEqual(classifiedBefore);
+
+    // Still exactly one decision owed, which is what the button said before
+    // she skipped too: deferral does not reduce the work.
+    expect(await pendingCount(h)).toBe(1);
+  });
+
+  it("sets aside only the row she skipped when one thread legitimately holds two applications", async () => {
+    // THE OTHER WAY TO GET THIS WRONG. Dismissing the whole THREAD ID would
+    // have taken both of these, because the veto in canShareThreadGroup opens
+    // two groups inside one conversation -- ed55128's measured Healthie
+    // prefix pair, both applications she actually made. The flag is per
+    // GROUP, so skipping one row leaves the other offered.
+    const h = await harness([
+      message(
+        "m-1",
+        "thread-recruiter",
+        "Healthie",
+        "Staff Engineer",
+        "application_confirmation",
+        9,
+      ),
+      message(
+        "m-2",
+        "thread-recruiter",
+        "Healthie",
+        "Staff Engineer, Automation",
+        "application_confirmation",
+        6,
+      ),
+    ]);
+
+    const first = await runScan(h);
+    expect(first.rows).toHaveLength(2);
+    const skipped = first.rows.find((row) => row.role === "Staff Engineer") as { id: string };
+    expect((await dismissRow(h, skipped.id)).statusCode).toBe(200);
+
+    const second = await runScan(h);
+    expect(second.rows.map((row) => row.role)).toEqual(["Staff Engineer, Automation"]);
+    expect(second.dismissedCount).toBe(1);
+    // One offered plus one set aside: both still hers to decide.
+    expect(await pendingCount(h)).toBe(2);
+
+    // And the one she did not skip still creates a real application.
+    expect((await approve(h, second.rows[0].id)).statusCode).toBe(201);
+    expect(await applicationRows(h.userId)).toEqual([
+      { company: "Healthie", role: "Staff Engineer, Automation" },
+    ]);
+  });
+
+  it("keeps the conversation skipped when a TITLED message arrives in it later", async () => {
+    // A DELIBERATE CHOICE, named here because it is the one that could
+    // reasonably have gone the other way. "The titled one wins" makes the new
+    // message the thread's representative, and offering it would be arguable
+    // -- it carries information the row she skipped did not.
+    //
+    // It stays skipped, because grouping's own rule is that one conversation
+    // is one application and she said "not now" about that conversation.
+    // Re-offering it as a fresh unmarked candidate is precisely what she
+    // objected to; a row she has to skip again every scan is not improved by
+    // having gained a job title.
+    const h = await harness([
+      message("m-untitled", "thread-google", "Google", null, "application_confirmation", 9),
+    ]);
+
+    const first = await runScan(h);
+    expect(first.rows).toHaveLength(1);
+    expect((await dismissRow(h, first.rows[0].id)).statusCode).toBe(200);
+
+    h.mailbox.push(
+      message(
+        "m-titled",
+        "thread-google",
+        "Google",
+        "Staff Software Engineer",
+        "application_confirmation",
+        6,
+      ),
+    );
+
+    const second = await runScan(h);
+    expect(second.rows).toEqual([]);
+    expect(second.dismissedCount).toBe(1);
+    expect(second.examinedCount).toBe(2);
+    // One conversation, one decision owed -- not two.
+    expect(await pendingCount(h)).toBe(1);
+  });
+
+  it("still offers a DIFFERENT thread's row at the same employer", async () => {
+    // Her Google shape: several conversations with one employer, and an
+    // unknown role never dedups (a4a782c). Skipping one must not quietly
+    // retire the others.
+    const h = await harness([
+      message("m-a", "thread-a", "Google", null, "application_confirmation", 9),
+      message("m-b", "thread-b", "Google", null, "application_confirmation", 6),
+    ]);
+
+    const first = await runScan(h);
+    expect(first.rows).toHaveLength(2);
+    expect((await dismissRow(h, first.rows[0].id)).statusCode).toBe(200);
+
+    const second = await runScan(h);
+    expect(second.rows).toHaveLength(1);
+    expect(second.rows[0].id).toBe(first.rows[1].id);
+    expect(second.dismissedCount).toBe(1);
+    expect(await pendingCount(h)).toBe(2);
   });
 });
 

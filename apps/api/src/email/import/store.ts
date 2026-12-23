@@ -937,8 +937,7 @@ export async function dismissEmailImportCandidate(
 export type RestoreEmailImportCandidateResult =
   /** No longer set aside. Also the answer for a row that was not set aside to
    * begin with -- the end state is what was asked for either way. */
-  | { outcome: "restored" }
-  | { outcome: "not_found" };
+  { outcome: "restored" } | { outcome: "not_found" };
 
 /**
  * UN-SETS-ASIDE ONE CANDIDATE (ticket c62e5f7).
