@@ -342,6 +342,12 @@ interface ScanProgress {
    * would double-count an update that two steps both report. */
   statusUpdates: EmailStatusUpdateResponse[];
   statusChoices: EmailStatusChoiceResponse[];
+  /** Ticket c62e5f7's fable review: how many offered-but-skipped candidates
+   * this scan recognised and left out of `rows` -- already on the wire
+   * (apps/api's store never puts a dismissed row in `rows`), just never
+   * rendered. Same "replaced, not merged" reasoning as the two fields
+   * above: the server recomputes it from stored facts on every step. */
+  dismissedCount: number;
 }
 
 type ImportPhase = "idle" | "scanning" | "reconsent" | "error";
@@ -609,6 +615,7 @@ export function EmailToolsSection() {
     examinedCount: number;
     statusUpdates: EmailStatusUpdateResponse[];
     statusChoices: EmailStatusChoiceResponse[];
+    dismissedCount: number;
   }) {
     if (data.rows.length > 0) {
       setCandidatesById((previous) => {
@@ -636,6 +643,7 @@ export function EmailToolsSection() {
       // server-side.
       statusUpdates: data.statusUpdates,
       statusChoices: data.statusChoices,
+      dismissedCount: data.dismissedCount,
     });
   }
 
@@ -1195,6 +1203,20 @@ export function EmailToolsSection() {
                 {progress.uncertainCount === 1 ? "" : "s"} looked related but couldn't be matched
                 confidently, so nothing was created for{" "}
                 {progress.uncertainCount === 1 ? "it" : "them"}.
+              </>
+            ) : null}
+            {/* Ticket c62e5f7's fable review: a skip stays counted as
+                pending (comment #1's ruling, not re-litigated here), so
+                without this sentence the "Update from email" button can
+                read a pending count this panel's own numbers don't add up
+                to -- "Found 0" with nothing on screen to say why. This
+                makes the count accountable, not actionable: there is
+                still no way to un-skip one from here, on purpose. */}
+            {progress && progress.dismissedCount > 0 ? (
+              <>
+                {" "}
+                {progress.dismissedCount} you skipped earlier{" "}
+                {progress.dismissedCount === 1 ? "isn't" : "aren't"} shown.
               </>
             ) : null}
           </p>

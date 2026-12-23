@@ -9113,6 +9113,43 @@ describe("DashboardPage", () => {
       });
 
       // ------------------------------------------------------------------
+      // TICKET c62e5f7 (fable review, comment #3): a durable skip stays
+      // counted as pending on purpose, but the exact flow this enables --
+      // skip the untitled pile, press Done, scan again -- used to land on
+      // "Found 0 possible applications" with nothing on screen to explain
+      // a nonzero count on the "Update from email" button. dismissedCount
+      // was already on the wire; it just rendered nowhere.
+      // ------------------------------------------------------------------
+      it("names the skipped candidates in the summary when a re-scan offers nothing new (ticket c62e5f7)", async () => {
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: {
+                complete: true,
+                examinedCount: 5,
+                rows: [],
+                dismissedCount: 2,
+              },
+            },
+          ]),
+        });
+
+        fireEvent.click(scanButton);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
+        });
+
+        expect(screen.getByTestId("gmail-import-found-summary")).toHaveTextContent(
+          "Found 0 possible applications in your inbox.",
+        );
+        expect(screen.getByTestId("gmail-import-found-summary")).toHaveTextContent(
+          "2 you skipped earlier aren't shown.",
+        );
+      });
+
+      // ------------------------------------------------------------------
       // TICKET a4a782c: a candidate whose job title is UNKNOWN is still
       // offered, and the row she is about to approve must not read as
       // "Affirm -- " with a value that failed to load.
