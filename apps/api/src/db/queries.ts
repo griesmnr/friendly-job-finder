@@ -958,9 +958,10 @@ export interface ApplicationWithCurrentStatus {
  * getApplicationStatusHistory's `detected_at ASC, id ASC` read from the other
  * end, and exactly what markApplicationNotInterested locks and reads. Three
  * spellings of one ordering would be three chances to disagree about which
- * event is current; these agree by construction, and
- * test/email-status-updates.ts pins the tie-break (two events at the same
- * instant resolve by id) against a real database.
+ * event is current, so test/email-status-updates.test.ts asserts this one
+ * against getCurrentApplicationStatus directly, over a history written OUT OF
+ * ORDER -- the only arrangement in which a wrong ORDER BY and a right one
+ * give different answers.
  *
  * ORDERED OLDEST FIRST, matching findApplicationMatchesForEmailImport, so a
  * choice list the user is shown is stable across the repeat scans that are

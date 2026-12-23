@@ -126,9 +126,10 @@ import type { EmailImportMessage } from "./store.js";
  * 3. WHICH TRANSITIONS ARE LEGAL -- forward, or out, never back
  * ------------------------------------------------------------------
  *
- * See EMAIL_STATUS_TRANSITION_RULE below. The short version: email may move
- * an application FORWARD along the funnel, or into a terminal outcome, and
- * may never move one BACKWARD or out of a terminal status.
+ * See isLegalEmailStatusTransition below, which states the rule and the case
+ * behind every clause of it. The short version: email may move an application
+ * FORWARD along the funnel, or into a terminal outcome, and may never move one
+ * BACKWARD or out of a terminal status.
  */
 
 /**

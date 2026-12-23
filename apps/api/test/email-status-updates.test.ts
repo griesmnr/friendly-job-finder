@@ -9,7 +9,14 @@ import { buildApp } from "../src/app.js";
 import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
 import { generateToken, hashToken } from "../src/auth/tokens.js";
 import { closePool, getPool } from "../src/db/client.js";
-import { addStatusEvent, createApplication, createSession, createUser } from "../src/db/queries.js";
+import {
+  addStatusEvent,
+  createApplication,
+  createSession,
+  createUser,
+  getCurrentApplicationStatus,
+  listApplicationsWithCurrentStatus,
+} from "../src/db/queries.js";
 import {
   EMAIL_CATEGORIES,
   type EmailApplicationClassifier,
@@ -387,6 +394,50 @@ describe("which transitions email may make (ticket 904e7bc, question 3)", () => 
         expect(isLegalEmailStatusTransition(from, to), `${from} -> ${to}`).toBe(false);
       }
     }
+  });
+});
+
+describe("which status counts as current", () => {
+  /**
+   * listApplicationsWithCurrentStatus derives "current" with its own ORDER BY,
+   * which is a THIRD spelling of an ordering src/db/queries.ts already has two
+   * of. This pins it against getCurrentApplicationStatus -- and does it over a
+   * history written OUT OF ORDER, which is the only arrangement where a wrong
+   * ORDER BY and a right one give different answers: insert `rejected` with the
+   * LATEST detected_at second-to-last, so "newest row" and "newest timestamp"
+   * disagree.
+   */
+  it("agrees with getCurrentApplicationStatus even when the events were written out of order", async () => {
+    const user = await createUser(`current-${Math.random().toString(36).slice(2)}@example.com`);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Dropbox",
+      role: "Product Manager",
+    });
+    await addStatusEvent({
+      applicationId: application.id,
+      status: "applied",
+      source: "manual",
+      detectedAt: daysBefore(10),
+    });
+    await addStatusEvent({
+      applicationId: application.id,
+      status: "rejected",
+      source: "email",
+      detectedAt: daysBefore(1),
+    });
+    // Written LAST, dated EARLIEST -- a row ordering would pick this one.
+    await addStatusEvent({
+      applicationId: application.id,
+      status: "backlog",
+      source: "search",
+      detectedAt: daysBefore(30),
+    });
+
+    const [row] = await listApplicationsWithCurrentStatus(user.id);
+    expect(row.application.id).toBe(application.id);
+    expect(row.currentStatus).toBe("rejected");
+    expect(row.currentStatus).toBe(await getCurrentApplicationStatus(application.id));
   });
 });
 
