@@ -14,22 +14,26 @@ FIXTURE 1-plain-colour.docx
       why: THE BASE CASE: append a bullet to the end of a role's bullet list (numId 1, ilvl 0, ListParagraph).
       new text: "Partnered with the carrier-sourcing team on a rate-benchmarking review"...
       sites written: 1
+      note: donor: modal of 1 interior sibling(s)
       note: anchor's dominant text run has no w:rPr of its own; the new run carries none either (correct -- both then inherit from the paragraph style)
   [applied] after p11 (body, style=ListParagraph, numId=1, ilvl=1)
       why: SECOND-LEVEL BULLET: anchor is ilvl 1. A clone must carry ilvl, not just numId, or the new bullet jumps a level.
       new text: "Documented the scorecard definitions so the depots stopped reporting t"...
       sites written: 1
+      note: donor: two-item list, no interior sibling to prefer
       note: anchor's dominant text run has no w:rPr of its own; the new run carries none either (correct -- both then inherit from the paragraph style)
   [applied] after p14 (body, style=ListParagraph, numId=2, ilvl=0)
       why: MID-LIST INSERTION INTO A DECIMAL LIST (numId 2). The items after it must renumber, not restart.
       new text: "Reduced depot-to-depot variance in load acceptance from nineteen point"...
       sites written: 1
+      note: donor: modal of 1 interior sibling(s)
       note: anchor's dominant text run has no w:rPr of its own; the new run carries none either (correct -- both then inherit from the paragraph style)
   [applied] after p17 (body, style=-, numId=-, ilvl=-)
       why: AN EXTRA SKILL LINE, not a bullet. The anchor is a label run plus a content run with DIFFERENT formatting -- the case where 'inherit the first run's rPr' is wrong.
       new text: "Certifications:  APICS CSCP (2023), Lean Six Sigma Green Belt"
       sites written: 1
       note: anchor has NO w:pPr of its own, so there is nothing to clone: the new paragraph inherits the document default style. Correct if the anchor was a plain body paragraph; wrong if the anchor got its look from a style applied to a RANGE.
+      note: donor: non-list anchor
       note: anchor is 2 runs with DIFFERENT formatting; inherited the dominant run's w:rPr. Inheriting the FIRST run's instead would have produced different-looking text (this anchor starts with a differently formatted label/lead-in)
 
   zip integrity ......... ok 10
@@ -58,6 +62,7 @@ FIXTURE 2-two-column-colour.docx
       why: A BULLET INSIDE A FLOWING TWO-COLUMN SECTION. Nothing in the file says which column it lands in.
       new text: "Built the accessibility checklist the design team now runs before ever"...
       sites written: 1
+      note: donor: two-item list, no interior sibling to prefer
       note: anchor's dominant text run has no w:rPr of its own; the new run carries none either (correct -- both then inherit from the paragraph style)
   [refused] after p2 (body, style=-, numId=-, ilvl=-)
       why: HAZARD PROBE: the anchor's w:pPr carries the w:sectPr. Must be REFUSED -- anything inserted after it belongs to the next section.
@@ -87,10 +92,12 @@ FIXTURE 3-table-colour.docx
       why: SIDEBAR LIST WHOSE BULLET COMES FROM THE STYLE (ResumeBullet carries numId 4), not from a w:numPr on the paragraph. The only shape where copying w:pStyle alone is sufficient.
       new text: "Prometheus / Grafana"
       sites written: 1
+      note: donor: non-list anchor
   [applied] after p14 (tbl, style=ListParagraph, numId=1, ilvl=0)
       why: A BULLET INSIDE A FIXED-WIDTH TABLE CELL. The cell cannot get wider, so the growth goes downward.
       new text: "Introduced error-budget policy across six service teams and tied relea"...
       sites written: 1
+      note: donor: two-item list, no interior sibling to prefer
       note: anchor's dominant text run has no w:rPr of its own; the new run carries none either (correct -- both then inherit from the paragraph style)
 
   zip integrity ......... ok 10
@@ -121,11 +128,13 @@ FIXTURE 4-text-box-colour.docx
       why: THE WORST CASE NICOLE NAMED: a new line inside the FIXED-HEIGHT header text box. Must also be mirrored into the mc:Fallback copy.
       new text: "Hardware program delivery  |  multi-site launch  |  vendor management"
       sites written: 2
+      note: donor: non-list anchor
       note: mirrored into the mc:Fallback (VML) copy of the same text box, so both copies agree
   [applied] after p18 (txbx, style=ListParagraph, numId=1, ilvl=0)
       why: The same thing in the AUTOFIT box next to it, as the control: same mechanism, different container, different outcome.
       new text: "Supplier qualification, NPI readiness reviews, and build-to-ship sched"...
       sites written: 2
+      note: donor: sole list member, no sibling to prefer
       note: anchor's dominant text run has no w:rPr of its own; the new run carries none either (correct -- both then inherit from the paragraph style)
       note: mirrored into the mc:Fallback (VML) copy of the same text box, so both copies agree
 
@@ -156,10 +165,12 @@ FIXTURE 5-google-docs-export.docx
       why: GOOGLE EXPORT: every run carries a full explicit w:rPr, so a new run that carries none is visibly a different font size and colour. The no-rpr policy makes that visible.
       new text: "Introduced contract tests between the ingestion service and six downst"...
       sites written: 1
+      note: donor: two-item list, no interior sibling to prefer
   [applied] after p6 (body, style=-, numId=1, ilvl=0)
       why: ANCHORED ON A BULLET THAT CONTAINS A HYPERLINK. Spike 1's substitution absorbed the hyperlink here; an insertion should not, because a new w:p is a new scope.
       new text: "Added Airflow sensors so the warehouse load no longer started before i"...
       sites written: 1
+      note: donor: two-item list, no interior sibling to prefer
 
   zip integrity ......... ok 10
   XML well formed ....... ok
@@ -188,10 +199,12 @@ FIXTURE 6-exact-height-row.docx
       why: INTO THE SHORTER CELL of an EXACT-height row. The row's height is set by the other cell, so this one has room: the safe half of the contrast.
       new text: "CDISC SDTM, 2024"
       sites written: 1
+      note: donor: modal of 1 interior sibling(s)
   [applied] after p10 (tbl, style=ListParagraph, numId=1, ilvl=0)
       why: INTO THE TALLEST CELL of the same EXACT-height row -- the cell that sets the height. This is a fixed-height container that is NOT a text box, and it clips the same way.
       new text: "Standardised the data-transfer agreements with three CROs and cut reco"...
       sites written: 1
+      note: donor: two-item list, no interior sibling to prefer
       note: anchor's dominant text run has no w:rPr of its own; the new run carries none either (correct -- both then inherit from the paragraph style)
 
   zip integrity ......... ok 10
@@ -221,16 +234,19 @@ FIXTURE 7-page-boundary.docx
       why: PAGE BOUNDARY, bullet 1 of 3. The document already ends within about three lines of the bottom of page one.
       new text: "Standardised the chart of accounts across four acquisitions, which is "...
       sites written: 1
+      note: donor: modal of 2 interior sibling(s)
       note: anchor's dominant text run has no w:rPr of its own; the new run carries none either (correct -- both then inherit from the paragraph style)
   [applied] after p14 (body, style=ListParagraph, numId=1, ilvl=0)
       why: PAGE BOUNDARY, bullet 2 of 3.
       new text: "Replaced the manual depot allocation with a driver-based model the con"...
       sites written: 1
+      note: donor: modal of 2 interior sibling(s)
       note: anchor's dominant text run has no w:rPr of its own; the new run carries none either (correct -- both then inherit from the paragraph style)
   [applied] after p23 (body, style=ListParagraph, numId=1, ilvl=0)
       why: PAGE BOUNDARY, bullet 3 of 3. Three bullets is an ordinary tailoring pass, not a stress test.
       new text: "Rebuilt the inventory reserve calculation and reconciled two years of "...
       sites written: 1
+      note: donor: two-item list, no interior sibling to prefer
       note: anchor's dominant text run has no w:rPr of its own; the new run carries none either (correct -- both then inherit from the paragraph style)
 
   zip integrity ......... ok 10

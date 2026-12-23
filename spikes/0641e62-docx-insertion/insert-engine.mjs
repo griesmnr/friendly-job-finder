@@ -41,6 +41,178 @@
 import { parseParagraphs, encodeXml } from "./ooxml-model.mjs";
 import { partAsString, setPart, textCarryingParts } from "./docx-io.mjs";
 
+const NUMID_RE = /<w:numId w:val="(\d+)"\/>/;
+function numIdOf(p) {
+  return NUMID_RE.exec(p?.pPrXml ?? "")?.[1] ?? null;
+}
+
+function attrVal(pPrXml, tag, name) {
+  if (!pPrXml) return undefined;
+  const re = new RegExp(`<w:${tag}\\b[^>]*\\bw:${name}="([^"]*)"`);
+  return re.exec(pPrXml)?.[1];
+}
+
+/**
+ * Remove one attribute from a paragraph's own <w:spacing> element, but only
+ * when it carries a value that would actually render (anything but "0" or
+ * absent). This is deliberately conservative: a "0" or missing attribute is
+ * not wrong, and editing it anyway would be a change with no purpose and a
+ * bigger diff to review for nothing.
+ */
+function stripSpacingAttrIfNonzero(pPrXml, name) {
+  if (!pPrXml) return { xml: pPrXml, removed: false };
+  const val = attrVal(pPrXml, "spacing", name);
+  if (val === undefined || /^0+$/.test(val)) return { xml: pPrXml, removed: false };
+  const xml = pPrXml.replace(new RegExp(`(<w:spacing\\b[^>]*?)\\s+w:${name}="[^"]*"`), "$1");
+  return { xml, removed: xml !== pPrXml };
+}
+
+/**
+ * Set (or add) w:spacing/@w:after on a pPr that is becoming the list's new
+ * last item's donor. Three cases, cheapest first: the pPr already has a
+ * <w:spacing> element with its own w:after (replace the value); has a
+ * <w:spacing> element without one (add the attribute); has no <w:spacing>
+ * element at all (insert one at a schema-legal position -- before w:ind,
+ * else before the paragraph-mark w:rPr, else just before the closing tag;
+ * ECMA-376 CT_PPrBase puts w:spacing right there). Not measured as needed on
+ * either staged document -- every bullet there already has a <w:spacing>
+ * element -- but a donor pPr with none should not silently keep a missing
+ * trailing separator.
+ */
+function withSpacingAfter(pPrXml, value) {
+  if (!pPrXml) return pPrXml;
+  if (/<w:spacing\b/.test(pPrXml)) {
+    if (/<w:spacing\b[^>]*\bw:after="/.test(pPrXml)) {
+      return pPrXml.replace(/(<w:spacing\b[^>]*\bw:after=")[^"]*(")/, `$1${value}$2`);
+    }
+    return pPrXml.replace(/<w:spacing\b/, `<w:spacing w:after="${value}"`);
+  }
+  if (/<w:ind\b/.test(pPrXml)) return pPrXml.replace(/<w:ind\b/, `<w:spacing w:after="${value}"/><w:ind`);
+  if (/<w:rPr>/.test(pPrXml)) return pPrXml.replace(/<w:rPr>/, `<w:spacing w:after="${value}"/><w:rPr>`);
+  return pPrXml.replace(/<\/w:pPr>$/, `<w:spacing w:after="${value}"/></w:pPr>`);
+}
+
+/**
+ * The maximal run of paragraphs, contiguous in document order, that share
+ * the anchor's own w:numId -- the same grouping rule the real-validation
+ * harness's edit-plan.mjs uses to find "the document's own bullet lists"
+ * (RULE B there), but centred on an arbitrary anchor paragraph instead of
+ * scanning the whole part from the top. Returns just [anchor] when the
+ * anchor has no w:numId, or has one but no same-numId neighbour.
+ */
+function listSiblings(paras, anchorIndex) {
+  const anchor = paras[anchorIndex];
+  const numId = numIdOf(anchor);
+  if (!numId) return [anchor];
+  let start = anchorIndex;
+  let end = anchorIndex;
+  while (start > 0 && numIdOf(paras[start - 1]) === numId && paras[start - 1].index === paras[start].index - 1) start--;
+  while (end < paras.length - 1 && numIdOf(paras[end + 1]) === numId && paras[end + 1].index === paras[end].index + 1) end++;
+  return paras.slice(start, end + 1);
+}
+
+/**
+ * DONOR SELECTION -- deliberately a SEPARATE decision from anchor selection.
+ *
+ * (Ticket 8d85c3d.) The anchor says WHERE the new paragraph goes -- it is
+ * whatever rule or human review chose the splice point, and that choice is
+ * made before this function is ever called. This function answers a
+ * different question: whose <w:pPr> the new paragraph's formatting comes
+ * FROM. It is tempting to let the anchor answer both, because cloning the
+ * anchor's own pPr is the simplest thing that type-checks -- and it is also
+ * wrong whenever the anchor happens to sit at an EDGE of its list. Edge
+ * anchors are not rare: "append to this list" naturally anchors on the last
+ * item, and a last item that also carries a w:sectPr (common -- resumes
+ * built as one section per job) forces a retry one item earlier, which in a
+ * two-item list IS the first item. Measured on both staged real documents
+ * (nicole-1-tech: every list's last bullet carries w:sectPr, forcing the
+ * retry, which lands on the first bullet in every two-item list; friend-1:
+ * no list has a w:sectPr, so direct last-item insertion succeeds and the
+ * LAST bullet becomes the donor instead) -- two different documents, two
+ * different routes, same underlying mistake. Re-merging anchor and donor
+ * back into one decision silently reproduces this ticket. Keep them apart:
+ * this function never looks at why the anchor was chosen, only at the
+ * anchor's position within its own list.
+ */
+function selectDonor(paras, anchorIndex) {
+  const anchor = paras[anchorIndex];
+  if (!numIdOf(anchor)) {
+    // Not a bulleted paragraph at all (e.g. an inserted skill line) -- this
+    // ticket's mechanism doesn't apply. Clone the anchor, exactly as before.
+    return { pPrXml: sanitizePPr(anchor.pPrXml).xml, source: "non-list anchor", adjustments: [], anchorWasListLast: false };
+  }
+
+  const siblings = listSiblings(paras, anchorIndex); // includes the anchor; length >= 1
+  const trueLast = siblings[siblings.length - 1];
+  const anchorWasListLast = trueLast === anchor;
+  const interior = siblings.length > 2 ? siblings.slice(1, -1) : [];
+
+  let baseXml, source;
+  if (interior.length > 0) {
+    // MODAL: the shape most of the list's INTERIOR bullets actually have.
+    // Deliberately not "the one immediately-adjacent interior item" --
+    // modal is more robust when interior bullets are not perfectly uniform
+    // (measured on nicole-1-tech: one interior bullet in an otherwise-
+    // uniform list of three has its own minor pPr difference; modal still
+    // picks the majority shape). With exactly one interior sibling this
+    // trivially returns that sibling's shape, which is also correct.
+    const shapeOf = (p) => sanitizePPr(p.pPrXml).xml ?? "";
+    const counts = new Map();
+    for (const p of interior) counts.set(shapeOf(p), (counts.get(shapeOf(p)) ?? 0) + 1);
+    let bestShape = shapeOf(interior[0]);
+    let bestCount = 0;
+    for (const [shape, count] of counts) {
+      if (count > bestCount) {
+        bestCount = count;
+        bestShape = shape;
+      }
+    }
+    baseXml = bestShape;
+    source = `modal of ${interior.length} interior sibling(s)`;
+  } else {
+    // DEGENERATE: a one-bullet list (siblings.length === 1, the anchor is
+    // simultaneously first and last) or a two-bullet list (siblings.length
+    // === 2, no interior exists). Both have the same base answer: clone the
+    // anchor, because there is nothing else to clone. This is Nicole's
+    // named case and the measured cause on nicole-1-tech.
+    baseXml = sanitizePPr(anchor.pPrXml).xml;
+    source = siblings.length === 1 ? "sole list member, no sibling to prefer" : "two-item list, no interior sibling to prefer";
+  }
+
+  const adjustments = [];
+
+  // The new paragraph is always spliced in strictly AFTER an existing one,
+  // so it can never legitimately be FIRST: strip any first-only
+  // spacing-before the base shape happens to carry, regardless of where
+  // that shape came from.
+  const stripBefore = stripSpacingAttrIfNonzero(baseXml, "before");
+  let pPrXml = stripBefore.xml;
+  if (stripBefore.removed) adjustments.push("stripped w:spacing/@w:before (new paragraph can never be first)");
+
+  if (anchorWasListLast) {
+    // SYMMETRIC CASE. The new paragraph IS becoming the list's new last
+    // item, which means it NEEDS the trailing separator the list's true
+    // last item carried -- and an interior-modal base shape, or a
+    // degenerate base shape that isn't itself the true last, may not have
+    // one. Take the value from the true last item currently in the list,
+    // not from the base shape.
+    const afterVal = attrVal(trueLast.pPrXml, "spacing", "after");
+    if (afterVal !== undefined && !/^0+$/.test(afterVal)) {
+      const withAfter = withSpacingAfter(pPrXml, afterVal);
+      if (withAfter !== pPrXml) adjustments.push(`inherited w:spacing/@w:after="${afterVal}" from the list's true last item (this paragraph becomes the new last)`);
+      pPrXml = withAfter;
+    }
+  } else {
+    // Not becoming last -- the base shape should not carry a last-only
+    // trailing space either, on the same reasoning as spacing-before above.
+    const stripAfter = stripSpacingAttrIfNonzero(pPrXml, "after");
+    pPrXml = stripAfter.xml;
+    if (stripAfter.removed) adjustments.push("stripped w:spacing/@w:after (new paragraph is not becoming the list's last item)");
+  }
+
+  return { pPrXml, source, adjustments, anchorWasListLast };
+}
+
 /** Strip the two pPr children that must never be cloned. */
 export function sanitizePPr(pPrXml) {
   if (!pPrXml) return { xml: null, stripped: [] };
@@ -91,17 +263,29 @@ function anchorRunRPr(para) {
  *
  * `policy` selects how much of the anchor is inherited, which is the
  * experiment: each wrong policy is a distinct, nameable, visible failure.
+ *
+ * `opts.donor`, when given (policy "clone" only), is the result of
+ * `selectDonor` -- a pPr already chosen and sanitised by a decision separate
+ * from "which paragraph is the anchor". Without it, this falls back to the
+ * pre-8d85c3d behaviour of cloning the anchor's own pPr, which the other
+ * (deliberately wrong) policies still do on purpose for comparison.
  */
-export function buildParagraph(anchor, text, policy) {
+export function buildParagraph(anchor, text, policy, opts = {}) {
   const notes = [];
-  const san = sanitizePPr(anchor.pPrXml);
-  if (san.stripped.length) notes.push(`stripped from cloned pPr: ${san.stripped.join(", ")}`);
-
   let pPr;
   switch (policy) {
-    case "clone":
-      pPr = san.xml ?? "";
+    case "clone": {
+      if (opts.donor) {
+        pPr = opts.donor.pPrXml ?? "";
+        notes.push(`donor: ${opts.donor.source}`);
+        if (opts.donor.adjustments.length) notes.push(...opts.donor.adjustments.map((a) => `donor adjustment: ${a}`));
+      } else {
+        const san = sanitizePPr(anchor.pPrXml);
+        if (san.stripped.length) notes.push(`stripped from cloned pPr: ${san.stripped.join(", ")}`);
+        pPr = san.xml ?? "";
+      }
       break;
+    }
     case "style-only": {
       const style = /<w:pStyle w:val="([^"]+)"\/>/.exec(anchor.pPrXml ?? "")?.[1];
       pPr = style ? `<w:pPr><w:pStyle w:val="${style}"/></w:pPr>` : "";
@@ -112,10 +296,13 @@ export function buildParagraph(anchor, text, policy) {
       pPr = "";
       notes.push("policy no-ppr: the new paragraph inherits nothing -- it is a Normal body paragraph");
       break;
-    case "no-rpr":
+    case "no-rpr": {
+      const san = sanitizePPr(anchor.pPrXml);
+      if (san.stripped.length) notes.push(`stripped from cloned pPr: ${san.stripped.join(", ")}`);
       pPr = san.xml ?? "";
       notes.push("policy no-rpr: pPr cloned but the new run carries no w:rPr, so it falls back to docDefaults");
       break;
+    }
     default:
       throw new Error(`unknown policy ${policy}`);
   }
@@ -246,21 +433,62 @@ export function applyInsertions(pkg, insertions, { policy = "clone", mode = "bat
       );
     }
 
-    const built = buildParagraph(anchor, ins.text, policy);
+    // DONOR SELECTION happens here, separately from the anchor resolved
+    // above -- see selectDonor's header comment for why the two must never
+    // be re-merged. Only policy "clone" uses it; the other policies are
+    // deliberate comparisons against anchor-cloning itself and are
+    // untouched by this ticket.
+    const donor = policy === "clone" ? selectDonor(paras, ins.after.index) : undefined;
+
+    const built = buildParagraph(anchor, ins.text, policy, donor ? { donor } : {});
     item.notes.push(...built.notes);
     item.newParagraphXml = built.xml;
-    pushSplice(splices, ins.after.part, { at: anchor.xmlEnd, xml: built.xml, order: 0 });
+    pushSplice(splices, ins.after.part, { at: anchor.xmlEnd, xml: built.xml, order: 0, kind: "insert" });
+
+    // THE SYMMETRIC CASE (ticket 8d85c3d). If the anchor was its list's LAST
+    // item, it is about to stop being last -- the new paragraph takes that
+    // place. A last-only trailing w:spacing/@w:after on the ANCHOR's own
+    // pPr is now stale: left alone, it stays attached to the anchor and
+    // strands its gap between the anchor and the new paragraph, in the
+    // middle of the list, instead of at the list's true end (measured live
+    // on friend-1.COMBINED.docx: every list there ends with spacing-after
+    // and no w:sectPr, so direct last-item insertion succeeds and this is
+    // exactly what happens). This is a second, deliberate mutation site --
+    // the one exception in this engine to "never touch a paragraph that
+    // isn't the one being inserted" -- and it edits only the ANCHOR's own
+    // <w:pPr> byte range, never anything else about it.
+    if (donor?.anchorWasListLast && anchor.pPrXml && anchor.pPrStart !== undefined) {
+      const { xml: neutAnchorPPr, removed } = stripSpacingAttrIfNonzero(anchor.pPrXml, "after");
+      if (removed) {
+        pushSplice(splices, ins.after.part, {
+          at: anchor.pPrStart,
+          end: anchor.pPrEnd,
+          xml: neutAnchorPPr,
+          order: 1,
+          kind: "replace",
+        });
+        item.notes.push(
+          "anchor was the list's last item: stripped its own now-stale w:spacing/@w:after so the trailing gap does not strand itself mid-list",
+        );
+      }
+    }
 
     // THE TEXT-BOX TWIN. The same visible paragraph physically exists twice:
     // once under mc:Choice (what Word 2010+ draws) and once under mc:Fallback
     // (what older Word, several third-party readers and some ATS text
     // extractors read). A bullet added to only one copy means the document
     // disagrees with itself: the reader sees five bullets, the ATS sees four.
+    // NOTE: the twin is cloned straight from its own pPr, not through
+    // selectDonor -- text boxes are out of this ticket's measured scope
+    // (neither staged document's affected lists are in one), so the twin
+    // does not get the donor-selection or symmetric-case fix. If a twin
+    // list ever shows the same defect, it needs its own listSiblings pass
+    // scoped to the txbx-fallback paragraphs, which this does not provide.
     const twin = fallbackTwin(parsed.get(ins.after.part) ?? [], anchor);
     if (anchor.container === "txbx") {
       if (twin) {
         const twinBuilt = buildParagraph(twin, ins.text, policy);
-        pushSplice(splices, ins.after.part, { at: twin.xmlEnd, xml: twinBuilt.xml, order: 0 });
+        pushSplice(splices, ins.after.part, { at: twin.xmlEnd, xml: twinBuilt.xml, order: 0, kind: "insert" });
         item.sites = 2;
         item.notes.push("mirrored into the mc:Fallback (VML) copy of the same text box, so both copies agree");
       } else {
@@ -270,19 +498,25 @@ export function applyInsertions(pkg, insertions, { policy = "clone", mode = "bat
     report.items.push(item);
   }
 
-  // 2. Apply descending by byte offset so earlier offsets stay valid.
+  // 2. Apply descending by byte offset so earlier offsets stay valid. Each
+  //    splice is either an INSERT (xml goes in at `at`, nothing removed) or
+  //    a REPLACE (the range [at, end) is replaced by `xml` -- used only by
+  //    the symmetric-case anchor edit above). Both are byte-offset
+  //    operations against the pristine string, so the same descending-order
+  //    application keeps every earlier offset valid.
   for (const [part, list] of splices) {
     let xml = partAsString(pkg, part);
     list.sort((a, b) => b.at - a.at || b.order - a.order);
-    for (const s of list) xml = xml.slice(0, s.at) + s.xml + xml.slice(s.at);
+    for (const s of list) xml = xml.slice(0, s.at) + s.xml + xml.slice(s.end ?? s.at);
     setPart(pkg, part, xml);
   }
 
   // 3. Report what the insertion did to every downstream handle. Any handle
   //    the review UI is still holding at or after an insertion point now
-  //    points one paragraph too early.
+  //    points one paragraph too early. Only INSERT splices shift handles --
+  //    a REPLACE (the symmetric-case anchor edit) adds no paragraph.
   for (const [part, list] of splices) {
-    const added = list.map((s) => s.at).sort((a, b) => a - b);
+    const added = list.filter((s) => s.kind !== "replace").map((s) => s.at).sort((a, b) => a - b);
     report.indexShift.push({ part, inserted: added.length });
   }
   return report;
