@@ -291,3 +291,76 @@ export function roleKey(role: string): string {
 export function applicationMatchKey(company: string, role: string): string {
   return `${companyKey(company)}${KEY_SEPARATOR}${roleKey(role)}`;
 }
+
+/**
+ * WHETHER TWO (company, role) PAIRS ARE THE SAME APPLICATION -- the rule in
+ * this file's header, as a predicate, and THE ONLY COMPARISON ANY CALLER
+ * SHOULD USE.
+ *
+ * -----------------------------------------------------------------------
+ * AN UNKNOWN ROLE MATCHES NOTHING. NOT EVEN ANOTHER UNKNOWN ROLE.
+ * -----------------------------------------------------------------------
+ *
+ * Ticket a4a782c. `applications.role` is nullable as of migration
+ * 1798200000000, because the email classifier can be certain an application
+ * was made and certain of the employer while naming no job title -- 42 of
+ * the 53 unresolved messages on Nicole's real import, seventeen of them at
+ * confidence 100. Those rows now exist, so this rule has to say what they
+ * match.
+ *
+ * They match NOTHING. A null role is not a value that can be equal to
+ * something; it is the absence of the one half of the key that distinguishes
+ * two applications at the same employer. Treating two absences as equal is
+ * not a conservative reading of the rule, it is the single outcome the rule
+ * is written to prevent:
+ *
+ *   Affirm appears ELEVEN times in Nicole's real tracker export, every one
+ *   a different role (ed55128's measured cases). A key that ignores the
+ *   role collapses eleven applications into one. The 42 no-role messages
+ *   span only 31 distinct companies, so eleven of THEM share an employer
+ *   with another no-role message -- the same collapse, a company at a time,
+ *   silently, on the import her tracker is being rebuilt from.
+ *
+ * So two no-role emails from one employer produce TWO applications. Some of
+ * those pairs are genuinely the same application reported twice, and that is
+ * accepted on purpose: this file's header sets out why the rule errs toward
+ * duplicates and never toward merges, and nothing about a missing title
+ * changes that arithmetic. A duplicate is a row she can see; a merge is an
+ * application that never existed.
+ *
+ * ONE HONEST CAVEAT, because the header's phrase is "visible and deletable"
+ * and only the first word is true today: there is no delete endpoint
+ * (ticket 945e806, deferred by Nicole). An unwanted duplicate is visible,
+ * and for now that is all it is. The direction of the error is still the
+ * right one -- a visible row she cannot yet remove is recoverable, and an
+ * application that was never created is not -- but the cost is higher than
+ * the header implies until 945e806 lands.
+ *
+ * -----------------------------------------------------------------------
+ * WHY THIS IS A PREDICATE AND NOT A NULLABLE KEY
+ * -----------------------------------------------------------------------
+ *
+ * The obvious shape -- let applicationMatchKey take `string | null` and
+ * return some distinguished key for the unknown case -- CANNOT express this
+ * rule, and fails in the silent direction. Every string is equal to itself,
+ * so whatever that key were, two unknown-role rows would key alike and
+ * merge; and if it returned `null` instead, `null === null` is `true` in
+ * JavaScript and TypeScript raises no objection at all to comparing two
+ * `string | null`s with `===`. The call site would read exactly as it does
+ * today and be wrong.
+ *
+ * So `applicationMatchKey` keeps `role: string`. That is deliberate type
+ * design and not an oversight: it is what makes passing a possibly-null role
+ * a COMPILE error at every call site, which is the only enforcement
+ * available here. The nullability lives in this function, where the refusal
+ * is written once, in one place, as the first line of the body.
+ */
+export function sameApplication(
+  aCompany: string,
+  aRole: string | null,
+  bCompany: string,
+  bRole: string | null,
+): boolean {
+  if (aRole === null || bRole === null) return false;
+  return applicationMatchKey(aCompany, aRole) === applicationMatchKey(bCompany, bRole);
+}
