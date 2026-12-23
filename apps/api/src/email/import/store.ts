@@ -649,6 +649,34 @@ export async function listEmailImportMessagesForScan(
 }
 
 /**
+ * EVERY `application`-VERDICT MESSAGE THIS USER HAS, ACROSS EVERY SCAN SHE
+ * HAS EVER RUN -- not scoped to one scan's own `scan_id` the way
+ * listEmailImportMessagesForScan is (ticket 8cbe57b).
+ *
+ * This is the global candidate set countPendingEmailImportDecisions needs: a
+ * message classified as an application two scans ago, over a window that
+ * does not overlap today's, still belongs in "how many are left to decide",
+ * and `WHERE scan_id = $1` would not find it -- only `WHERE user_id = $1` can.
+ *
+ * Filtered to `verdict = 'application'` at the query, not left to the
+ * caller's loop, because the two other verdicts (`uncertain`,
+ * `not_application`) can never become a row or a status choice and reading
+ * them here would only cost a bigger result set for no purpose this caller
+ * has.
+ */
+export async function listApplicationVerdictMessagesForUser(
+  userId: string,
+): Promise<EmailImportMessage[]> {
+  const result = await getPool().query<MessageRow>(
+    `SELECT ${MESSAGE_SELECT} FROM email_import_messages
+     WHERE user_id = $1 AND verdict = 'application'
+     ORDER BY received_at ASC, id ASC`,
+    [userId],
+  );
+  return result.rows.map(mapMessageRow);
+}
+
+/**
  * MARKS EVERY IMPORTED MESSAGE THAT CREATED THIS APPLICATION AS ONE WHOSE
  * APPLICATION THE USER DELETED (ticket 945e806), and reports how many.
  *

@@ -1,5 +1,6 @@
 import type { ApplicationStatus } from "@friendly-job-finder/shared";
 import {
+  type ApplicationWithCurrentStatus,
   findApplicationMatchesForEmailImport,
   listApplicationsWithCurrentStatus,
 } from "../../db/queries.js";
@@ -29,6 +30,7 @@ import {
   claimExaminedMessages,
   filterUnexaminedMessageIds,
   isEmailImportScanComplete,
+  listApplicationVerdictMessagesForUser,
   listEmailImportMessagesForScan,
   recordEmailImportVerdict,
   saveEmailImportScanWalk,
@@ -676,34 +678,38 @@ export async function applyEmailImportStatusUpdates(scan: EmailImportScan): Prom
   }
 }
 
-/**
- * Turns a scan's stored rows into the response, RE-RUNNING DEDUP over every
- * unapproved candidate AND the status decision over every status-eligible one.
- *
- * Dedup on every scan, not just the first (this ticket's scope item 5): the
- * import entry point is permanent, so every scan after the first is
- * incremental and its candidate list is mostly mail whose application is
- * already tracked. Those are counted, not offered. This is also why the
- * check is here, on the way out, rather than at classification time -- an
- * application created between a scan's first request and its fifth has to
- * affect the rows the fifth one returns.
- *
- * THE SAME ARGUMENT NOW COVERS THE STATUS HALF (ticket 904e7bc), which is why
- * the choices are derived here and never stored: the set of applications a
- * status email could be about changes while a scan is open, so the only
- * honest candidate list is the one computed against the applications that
- * exist at the moment the response is built.
- *
- * IT STILL WRITES NOTHING. applyEmailImportStatusUpdates is a separate call
- * that its two callers (the scan step, and the resume route's
- * already-complete branch) make FIRST -- see the `apply` case below for what
- * this function does if it is ever reached without that having happened.
- */
-export async function buildEmailImportScanResponse(
-  scan: EmailImportScan,
-): Promise<EmailImportScanResponse> {
-  const messages = await listEmailImportMessagesForScan(scan.id);
+/** Everything the per-message loop below produces. Its own interface, not
+ * inlined, because two callers now need it (ticket 8cbe57b): a scan's own
+ * response, scoped to that scan's messages, and the global pending count,
+ * scoped to every `application`-verdict message this user has ever had
+ * examined. Both read the SAME classification so "pending" can never
+ * silently disagree between the two. */
+interface ClassifiedEmailImportMessages {
+  rows: EmailImportCandidate[];
+  uncertainCount: number;
+  notApplicationCount: number;
+  approvedCount: number;
+  applicationDeletedCount: number;
+  alreadyTrackedCount: number;
+  statusUpdates: EmailStatusUpdate[];
+  statusChoices: EmailStatusChoice[];
+  statusUnchangedCount: number;
+  senderDomains: EmailImportSenderDomainCount[];
+}
 
+/**
+ * THE PER-MESSAGE CLASSIFICATION, extracted from buildEmailImportScanResponse
+ * (ticket 8cbe57b) so countPendingEmailImportDecisions can reuse it verbatim
+ * over a different message set rather than inventing a second definition of
+ * "pending" that could drift from what a scan actually shows. No behaviour
+ * changed by the extraction -- see buildEmailImportScanResponse's own
+ * comment for why this RE-RUNS DEDUP and the status decision on every call
+ * rather than trusting anything stored.
+ */
+async function classifyEmailImportMessages(
+  messages: readonly EmailImportMessage[],
+  applications: readonly ApplicationWithCurrentStatus[],
+): Promise<ClassifiedEmailImportMessages> {
   const rows: EmailImportCandidate[] = [];
   let uncertainCount = 0;
   let notApplicationCount = 0;
@@ -715,14 +721,6 @@ export async function buildEmailImportScanResponse(
   let statusUnchangedCount = 0;
   const byDomain = new Map<string, EmailImportSenderDomainCount>();
 
-  // ONE READ FOR THE WHOLE LOOP, rather than per message. Needed by both the
-  // status decision and by `statusUpdates`, which names the APPLICATION's own
-  // company and role (the row on her dashboard) rather than the email's
-  // reading of them. Fetched unconditionally, including for a scan with no
-  // application verdicts in it at all: one indexed query on a few hundred
-  // rows, against the alternative of a conditional that has to be kept in
-  // step with every branch below that needs it.
-  const applications = await listApplicationsWithCurrentStatus(scan.userId);
   const applicationsById = new Map(
     applications.map((row) => [row.application.id, row.application]),
   );
@@ -932,16 +930,68 @@ export async function buildEmailImportScanResponse(
   );
 
   return {
-    scanId: scan.id,
-    windowStart: scan.windowStart.toISOString(),
-    windowEnd: scan.windowEnd.toISOString(),
-    lookbackDays: scan.lookbackDays,
     rows,
     uncertainCount,
     notApplicationCount,
     approvedCount,
     applicationDeletedCount,
     alreadyTrackedCount,
+    statusUpdates,
+    statusChoices,
+    statusUnchangedCount,
+    senderDomains,
+  };
+}
+
+/**
+ * Turns a scan's stored rows into the response, RE-RUNNING DEDUP over every
+ * unapproved candidate AND the status decision over every status-eligible one.
+ *
+ * Dedup on every scan, not just the first (this ticket's scope item 5): the
+ * import entry point is permanent, so every scan after the first is
+ * incremental and its candidate list is mostly mail whose application is
+ * already tracked. Those are counted, not offered. This is also why the
+ * check is here, on the way out, rather than at classification time -- an
+ * application created between a scan's first request and its fifth has to
+ * affect the rows the fifth one returns.
+ *
+ * THE SAME ARGUMENT NOW COVERS THE STATUS HALF (ticket 904e7bc), which is why
+ * the choices are derived here and never stored: the set of applications a
+ * status email could be about changes while a scan is open, so the only
+ * honest candidate list is the one computed against the applications that
+ * exist at the moment the response is built.
+ *
+ * IT STILL WRITES NOTHING. applyEmailImportStatusUpdates is a separate call
+ * that its two callers (the scan step, and the resume route's
+ * already-complete branch) make FIRST -- see the `apply` case below for what
+ * this function does if it is ever reached without that having happened.
+ */
+export async function buildEmailImportScanResponse(
+  scan: EmailImportScan,
+): Promise<EmailImportScanResponse> {
+  const messages = await listEmailImportMessagesForScan(scan.id);
+
+  // ONE READ FOR THE WHOLE LOOP, rather than per message. Needed by both the
+  // status decision and by `statusUpdates`, which names the APPLICATION's own
+  // company and role (the row on her dashboard) rather than the email's
+  // reading of them. Fetched unconditionally, including for a scan with no
+  // application verdicts in it at all: one indexed query on a few hundred
+  // rows, against the alternative of a conditional that has to be kept in
+  // step with every branch below that needs it.
+  const applications = await listApplicationsWithCurrentStatus(scan.userId);
+  const classified = await classifyEmailImportMessages(messages, applications);
+
+  return {
+    scanId: scan.id,
+    windowStart: scan.windowStart.toISOString(),
+    windowEnd: scan.windowEnd.toISOString(),
+    lookbackDays: scan.lookbackDays,
+    rows: classified.rows,
+    uncertainCount: classified.uncertainCount,
+    notApplicationCount: classified.notApplicationCount,
+    approvedCount: classified.approvedCount,
+    applicationDeletedCount: classified.applicationDeletedCount,
+    alreadyTrackedCount: classified.alreadyTrackedCount,
     skippedCount: scan.skippedCount,
     outOfWindowCount: scan.outOfWindowCount,
     examinedCount: messages.length,
@@ -951,11 +1001,60 @@ export async function buildEmailImportScanResponse(
     moreToList: scan.nextPageToken !== null,
     capped: scan.capped,
     complete: isEmailImportScanComplete(scan),
-    senderDomains,
-    statusUpdates,
-    statusChoices,
-    statusUnchangedCount,
+    senderDomains: classified.senderDomains,
+    statusUpdates: classified.statusUpdates,
+    statusChoices: classified.statusChoices,
+    statusUnchangedCount: classified.statusUnchangedCount,
   };
+}
+
+/**
+ * THE GLOBAL PENDING COUNT (ticket 8cbe57b): how many of this user's
+ * examined emails are still something she has to decide about, across EVERY
+ * scan she has ever run -- not only the one (if any) in memory right now.
+ *
+ * THIS IS WHY IT EXISTS AS ITS OWN FUNCTION, SEPARATE FROM A SCAN. Nicole's
+ * count has to survive pressing Done and a full page reload ("if they do hit
+ * done or leave before sorting, we could have the total pending in the
+ * parens on the button"), and no count on EmailImportScanResponse answers
+ * that: `rows`/`uncertainCount`/etc. there are scoped to the messages THAT
+ * scan's own window reclaimed (listEmailImportMessagesForScan's
+ * `WHERE scan_id = $1`), so a candidate from a scan run two weeks ago, over a
+ * window that does not overlap today's, is invisible to it. "Pending" here
+ * means the same thing it means on screen: an `application`-verdict message
+ * that would still render as an approvable row, OR as an ambiguous status
+ * choice she has not picked yet -- a SKIPPED row counts too, because
+ * skipping writes nothing server-side (RowDecision's "rejected" is
+ * client-only, by design: see EmailToolsSection.tsx) and Nicole's own
+ * decision on this ticket is explicit that a skip is deferral, not a
+ * decision -- "they can be left until the user wants to decide" -- so it
+ * must keep counting as work left to do.
+ *
+ * Reuses classifyEmailImportMessages -- the exact per-message classification
+ * buildEmailImportScanResponse runs -- over every `application`-verdict
+ * message this user has, rather than a second, cheaper definition of
+ * "pending" that could silently disagree with what a scan would actually
+ * show her.
+ *
+ * DELIBERATELY DOES NOT CALL applyEmailImportStatusUpdates FIRST. That
+ * function writes status events, and a GET that exists only to answer "how
+ * many are left" must not mutate anything on the way to answering. The one
+ * consequence: a message whose status change is legal and unambiguous but
+ * has not yet been auto-applied (classifyEmailImportMessages's `apply`
+ * branch) is counted here as a status choice rather than correctly
+ * invisible -- exactly the gap that branch's own comment already names as
+ * unreachable through the real scan routes, reached here because this is
+ * the one caller allowed to ask without having applied first. It corrects
+ * itself the moment any scan step next runs for this user, the same way the
+ * rest of this feature already tolerates a transient lag between steps.
+ */
+export async function countPendingEmailImportDecisions(userId: string): Promise<number> {
+  const [messages, applications] = await Promise.all([
+    listApplicationVerdictMessagesForUser(userId),
+    listApplicationsWithCurrentStatus(userId),
+  ]);
+  const classified = await classifyEmailImportMessages(messages, applications);
+  return classified.rows.length + classified.statusChoices.length;
 }
 
 function candidateFromMessage(
