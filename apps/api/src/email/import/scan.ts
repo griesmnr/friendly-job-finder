@@ -9,13 +9,14 @@ import {
   buildApplicationMailQuery,
 } from "../../integrations/google/gmail/filter.js";
 import type { GmailMessage } from "../../integrations/google/gmail/message.js";
-import { companyKey, sameApplication } from "../../validation/applicationMatchKey.js";
+import { sameApplication } from "../../validation/applicationMatchKey.js";
 import type {
   ClassifiableEmail,
   EmailApplicationClassifier,
   EmailCategory,
 } from "../classifier.js";
 import { statusForCategory } from "./status-category.js";
+import { sameThreadApplication } from "./thread-grouping.js";
 import {
   type EmailStatusChoice,
   type EmailStatusUpdate,
@@ -26,6 +27,7 @@ import {
 import {
   type EmailImportMessage,
   type EmailImportScan,
+  type EmailImportThreadApplication,
   applyEmailImportStatusUpdate,
   claimExaminedMessages,
   filterUnexaminedMessageIds,
@@ -854,85 +856,18 @@ type CandidateMessage = EmailImportMessage & { company: string };
 /**
  * MAY THESE TWO CANDIDATES OF ONE THREAD BE THE SAME APPLICATION?
  *
- * Sharing a thread id is the identity; this is the one piece of evidence
- * allowed to CONTRADICT it.
+ * A thin wrapper over ./thread-grouping.ts's `sameThreadApplication`, which
+ * carries the whole of the rule and the reasoning behind it -- the
+ * titled/untitled decision, the two-known-titles veto, and why the company is
+ * compared through `companyKey`. IT IS THE SAME FUNCTION approve-one's thread
+ * guard calls, and that is the review's finding rather than tidiness: when
+ * this rule lived here alone and the guard matched on the thread id by itself,
+ * the two disagreed in the one direction that loses a real application.
  *
- * --------------------------------------------------------------------
- * THE DECISION THIS STEP WAS ASKED TO MAKE: an untitled message and a
- * titled message in one thread are the SAME application, and the TITLED
- * ONE WINS.
- * --------------------------------------------------------------------
- *
- * A thread is one conversation about one role, so the ATS confirmation that
- * names the role and the recruiter reply that does not are the same
- * application seen twice. Taking the title is strictly more information at no
- * merge risk, because it was the THREAD ID -- not the title -- that
- * established identity. Nothing is being matched here; a title is only being
- * preferred over its own absence.
- *
- * THE CAVEAT, AND HOW FAR IT REACHES. Step 1's implementer flagged that this
- * is the one case where grouping could CHANGE AN EXISTING ROW'S ROLE rather
- * than merely suppress a duplicate, and asked whether that should apply to a
- * row created by an earlier scan. IT MUST NOT, and this code is why it
- * cannot: the preference is expressed by choosing which UNCREATED candidate is
- * offered, and an application that already exists has no candidate left to
- * choose -- its message carries an `application_id` and left the loop at
- * `approvedCount` long before this runs. So:
- *
- *   - within one thread's not-yet-created candidates: the titled one is
- *     offered, whatever order the mail arrived in;
- *   - against a row an earlier scan already created: nothing is retitled,
- *     ever, and the later titled message is simply not offered a second row.
- *
- * Four reasons that is the right side of the line, and they compound:
- *
- *  1. THERE IS NO UNDO FOR A WRONG TITLE. The only hand-set path in this
- *     codebase is mark-not-interested (f1c6cc0) and it touches status, not
- *     role. ./status-updates.ts reached the same conclusion for status, in
- *     the same words: "an unrecoverable error does not get to be weighed
- *     against friction."
- *  2. A ROLE IS HALF THE MATCH KEY. Rewriting it silently changes what every
- *     future dedup, status match and widened-rejection decision does to that
- *     row. Suppressing a duplicate is reversible -- the row can be offered
- *     again, and 945e806's delete exists; a changed key is not.
- *  3. THE TICKET SAYS SO. "Grouping applies at CREATION. It cannot
- *     retroactively merge rows she has already approved -- that is 945e806's
- *     delete, and her action, not the importer's." Retitling an approved row
- *     is an importer-initiated mutation of exactly that kind.
- *  4. THE GAIN IS COSMETIC. A nicer label on a row she already has, bought
- *     with an unrecoverable write.
- *
- * --------------------------------------------------------------------
- * TWO *KNOWN AND DIFFERENT* TITLES IN ONE THREAD STAY TWO ROWS
- * --------------------------------------------------------------------
- *
- * This is the veto, and it is the regression guard the ticket names. A
- * recruiter thread can genuinely carry two openings ("we also have X"), and
- * the thread id cannot tell that case from one role discussed twice. When
- * both sides name a title and `sameApplication` says those titles are
- * different applications, grouping DECLINES and the thread produces two rows
- * -- the only direction this project has ever been willing to be wrong in,
- * because a duplicate is a row she can see and delete while a merge is an
- * application that never existed (a4a782c). ed55128's measured prefix
- * collisions ("Staff Engineer" / "Staff Engineer, Automation") are exactly
- * the shape that must survive this, and `sameApplication` -- unchanged -- is
- * what recognises them.
- *
- * The company is compared the same way and for the same reason: two different
- * employers named inside one thread are not one application, and silently
- * keeping whichever one happened to be the representative would lose the
- * other. `companyKey` rather than `===` so "Stripe" and "Stripe, Inc." are
- * still one employer -- again the existing rule, not a new one.
- *
- * Both companies are non-null by CandidateMessage's own narrowing, so there
- * is no "unknown employer" case to decide here.
+ * Both companies are non-null by CandidateMessage's own narrowing.
  */
 function canShareThreadGroup(a: CandidateMessage, b: CandidateMessage): boolean {
-  if (companyKey(a.company) !== companyKey(b.company)) return false;
-  // An unknown role on either side contradicts nothing -- the thread id is
-  // the identity and a missing title is the absence of evidence against it.
-  if (a.role === null || b.role === null) return true;
-  return sameApplication(a.company, a.role, b.company, b.role);
+  return sameThreadApplication(a.company, a.role, b.company, b.role);
 }
 
 /**
@@ -944,9 +879,18 @@ function canShareThreadGroup(a: CandidateMessage, b: CandidateMessage): boolean 
  * between two requests over the same data.
  *
  * `threadApplications` is the cross-scan half (see
- * listEmailImportThreadApplications): a thread that has ALREADY produced an
- * application gets no row at all, even when this scan holds none of the
+ * listEmailImportThreadApplications): a candidate whose thread has ALREADY
+ * produced an application gets no row, even when this scan holds none of the
  * messages that created it.
+ *
+ * AND IT IS SUPPRESSED ONLY WHEN THE SAME VETO ALLOWS IT (review fix, probe
+ * E). Suppressing on the thread id alone lost a real application: "Staff
+ * Engineer" approved in one scan, "Staff Engineer, Automation" arriving in the
+ * same thread in the next, offered no row, counted in no bucket she can see,
+ * and absent from the pending count. A thread can legitimately hold two
+ * applications, so the existing row's company and role have to be compared the
+ * same way two candidates' are -- `sameThreadApplication`, one rule, three
+ * call sites.
  *
  * A NULL THREAD ID NEVER GROUPS. It means "examined before migration
  * 1798400000000, not yet backfilled" -- not "no thread" -- so two NULLs are
@@ -957,7 +901,7 @@ function canShareThreadGroup(a: CandidateMessage, b: CandidateMessage): boolean 
  */
 function groupCandidatesByThread(
   candidates: readonly CandidateMessage[],
-  threadApplications: ReadonlyMap<string, string>,
+  threadApplications: ReadonlyMap<string, readonly EmailImportThreadApplication[]>,
 ): { rows: EmailImportCandidate[]; threadGroupedCount: number } {
   const groups: ThreadCandidateGroup[] = [];
   /** Groups opened for each thread id. A list, not one group, because the
@@ -971,10 +915,21 @@ function groupCandidatesByThread(
       groups.push({ representative: message });
       continue;
     }
-    if (threadApplications.has(threadId)) {
-      // This thread already has a row on her dashboard. Counted, never
-      // offered -- and NOT counted as `alreadyTrackedCount`, which is a
-      // statement about the match key and would stop being true.
+    const existing = threadApplications.get(threadId);
+    if (
+      existing !== undefined &&
+      existing.some((application) =>
+        sameThreadApplication(application.company, application.role, message.company, message.role),
+      )
+    ) {
+      // This thread already has a row on her dashboard that this message
+      // could be about. Counted, never offered -- and NOT counted as
+      // `alreadyTrackedCount`, which is a statement about the match key and
+      // would stop being true.
+      //
+      // `.some`, not `.has`: a thread holding TWO applications suppresses a
+      // third message matching EITHER of them, and suppresses a message
+      // matching NEITHER not at all. That second half is the probe-E fix.
       threadGroupedCount += 1;
       continue;
     }
@@ -1041,7 +996,7 @@ function groupCandidatesByThread(
 function classifyEmailImportMessages(
   messages: readonly EmailImportMessage[],
   applications: readonly ApplicationWithCurrentStatus[],
-  threadApplications: ReadonlyMap<string, string>,
+  threadApplications: ReadonlyMap<string, readonly EmailImportThreadApplication[]>,
 ): ClassifiedEmailImportMessages {
   /** Messages the loop below decided should CREATE an application, in
    * received_at order. Grouped into `rows` after the loop. */

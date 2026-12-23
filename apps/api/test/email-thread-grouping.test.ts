@@ -18,6 +18,7 @@ import {
   type EmailReading,
   decideFromReading,
 } from "../src/email/classifier.js";
+import { approveEmailImportCandidate } from "../src/email/import/store.js";
 import type { GmailClient, GmailMessageIdPage } from "../src/integrations/google/gmail/client.js";
 import type { GmailMessage } from "../src/integrations/google/gmail/message.js";
 import { truncateTestTables } from "./helpers/test-db-guard.js";
@@ -784,5 +785,319 @@ describe("an untitled and a titled message in one thread", () => {
     );
     expect(stored.rows[0].role).toBeNull();
     expect(await applicationRows(h.userId)).toEqual([{ company: "Google", role: null }]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5. THE FOUR PROBES THE ADVERSARIAL REVIEW LANDED
+//
+// Every one of these loses a REAL application, and every one of them passed
+// the first version of this file -- because the veto tests there stopped at
+// `rows.length === 2` and never approved anything. The rule ran in the scan's
+// grouping pass only; approve-one matched on the thread id alone and the
+// cross-scan suppression did too. The three call sites now ask one function.
+// ---------------------------------------------------------------------------
+
+/** Inserts an already-examined, unapproved candidate row directly, so the
+ * concurrency trials below do not need a scan each. Same column set as
+ * test/email-thread-backfill.test.ts's seed. */
+async function seedCandidate(
+  userId: string,
+  scanId: string,
+  gmailMessageId: string,
+  threadId: string | null,
+  company: string,
+  role: string | null,
+): Promise<string> {
+  const result = await pool.query<{ id: string }>(
+    `INSERT INTO email_import_messages
+       (user_id, scan_id, gmail_message_id, thread_id, verdict, uncertain_reason, category,
+        application_confidence, company, role, sender, sender_domain, received_at)
+     VALUES ($1, $2, $3, $4, 'application', NULL, 'application_confirmation', 100,
+             $5, $6, $7, $8, now())
+     RETURNING id::text AS id`,
+    [
+      userId,
+      scanId,
+      gmailMessageId,
+      threadId,
+      company,
+      role,
+      `careers@${company.toLowerCase().replace(/[^a-z]/g, "")}.example`,
+      `${company.toLowerCase().replace(/[^a-z]/g, "")}.example`,
+    ],
+  );
+  return result.rows[0].id;
+}
+
+async function seedScan(userId: string): Promise<string> {
+  const result = await pool.query<{ id: string }>(
+    `INSERT INTO email_import_scans (user_id, window_start, window_end, lookback_days)
+     VALUES ($1, now() - interval '90 days', now(), 90)
+     RETURNING id::text AS id`,
+    [userId],
+  );
+  return result.rows[0].id;
+}
+
+describe("probe A: an in-thread prefix pair, APPROVED", () => {
+  it("creates two applications, because the thread guard asks the same veto", async () => {
+    // The first version offered two rows and then refused the second approval
+    // with 200 `already_tracked` naming the OTHER application -- which the UI
+    // renders as success. One application existed where two should, silently.
+    const h = await harness([
+      message("m-1", "thread-ats", "Healthie", "Staff Engineer", "application_confirmation", 9),
+      message(
+        "m-2",
+        "thread-ats",
+        "Healthie",
+        "Staff Engineer, Automation",
+        "application_confirmation",
+        6,
+      ),
+    ]);
+
+    const body = await runScan(h);
+    expect(body.rows).toHaveLength(2);
+
+    const first = await approve(h, body.rows[0].id);
+    expect(first.statusCode).toBe(201);
+    const second = await approve(h, body.rows[1].id);
+    expect(second.statusCode, JSON.stringify(second.json())).toBe(201);
+
+    expect(await applicationRows(h.userId)).toEqual([
+      { company: "Healthie", role: "Staff Engineer" },
+      { company: "Healthie", role: "Staff Engineer, Automation" },
+    ]);
+  });
+});
+
+describe("probe B: two employers in one thread, APPROVED", () => {
+  it("creates both, rather than refusing the second as a duplicate of the first", async () => {
+    const h = await harness([
+      message("m-1", "thread-forward", "Stripe", null, "application_confirmation", 9),
+      message("m-2", "thread-forward", "GitLab", null, "application_confirmation", 6),
+    ]);
+
+    const body = await runScan(h);
+    expect(body.rows.map((row) => row.company)).toEqual(["Stripe", "GitLab"]);
+    for (const row of body.rows) {
+      const result = await approve(h, row.id);
+      expect(result.statusCode, JSON.stringify(result.json())).toBe(201);
+    }
+    expect(await applicationRows(h.userId)).toEqual([
+      { company: "GitLab", role: null },
+      { company: "Stripe", role: null },
+    ]);
+  });
+});
+
+describe("probe E: a cross-scan prefix pair", () => {
+  it("OFFERS the second role rather than suppressing it on the thread id alone", async () => {
+    // The worst of the four, because it was invisible: `rows: []`,
+    // `pendingCount: 0`, and a tally in `threadGroupedCount` -- a real
+    // application dropped with nothing anywhere she could see it.
+    const h = await harness([
+      message("m-1", "thread-ats", "Healthie", "Staff Engineer", "application_confirmation", 20),
+    ]);
+    const first = await runScan(h);
+    expect(first.rows).toHaveLength(1);
+    const created = await approve(h, first.rows[0].id);
+    expect(created.statusCode).toBe(201);
+
+    // The second role arrives in the SAME thread, read by a later scan.
+    h.mailbox.push(
+      message(
+        "m-2",
+        "thread-ats",
+        "Healthie",
+        "Staff Engineer, Automation",
+        "application_confirmation",
+        2,
+      ),
+    );
+    const second = await runScan(h);
+
+    expect(second.rows).toHaveLength(1);
+    expect(second.rows[0].role).toBe("Staff Engineer, Automation");
+    expect(second.threadGroupedCount).toBe(0);
+    expect(await pendingCount(h)).toBe(1);
+
+    const alsoCreated = await approve(h, second.rows[0].id);
+    expect(alsoCreated.statusCode, JSON.stringify(alsoCreated.json())).toBe(201);
+    expect(await applicationRows(h.userId)).toEqual([
+      { company: "Healthie", role: "Staff Engineer" },
+      { company: "Healthie", role: "Staff Engineer, Automation" },
+    ]);
+  });
+
+  it("still suppresses a cross-scan message the existing row COULD be about", async () => {
+    // The other side of the same condition, and the behaviour probe E must not
+    // be allowed to undo: an untitled sibling of an approved untitled row is
+    // still one conversation, still one application.
+    const h = await harness([
+      message("m-1", "thread-ats", "Healthie", null, "application_confirmation", 20),
+    ]);
+    const first = await runScan(h);
+    expect((await approve(h, first.rows[0].id)).statusCode).toBe(201);
+
+    h.mailbox.push(message("m-2", "thread-ats", "Healthie", null, "application_confirmation", 2));
+    const second = await runScan(h);
+    expect(second.rows).toEqual([]);
+    expect(second.threadGroupedCount).toBe(1);
+    expect(await pendingCount(h)).toBe(0);
+    expect(await applicationRows(h.userId)).toEqual([{ company: "Healthie", role: null }]);
+  });
+
+  it("does not re-offer a third message once a thread holds two applications", async () => {
+    // MEASURED, and it is ed55128's rule rather than this one that catches it:
+    // a third message naming a role one of the two applications already has
+    // matches `sameApplication` EXACTLY, so the per-message loop consumes it
+    // as `alreadyTrackedCount` before the grouping pass ever sees it -- which
+    // is why `threadGroupedCount` is 0 here and not 1. Asserted rather than
+    // assumed, because the first version of this test assumed 1 and the real
+    // answer is more reassuring: the match key already covered this case, and
+    // probe E's fix did not open a hole in it.
+    const h = await harness([
+      message("m-1", "thread-ats", "Healthie", "Staff Engineer", "application_confirmation", 20),
+      message(
+        "m-2",
+        "thread-ats",
+        "Healthie",
+        "Staff Engineer, Automation",
+        "application_confirmation",
+        18,
+      ),
+    ]);
+    const first = await runScan(h);
+    expect(first.rows).toHaveLength(2);
+    for (const row of first.rows) expect((await approve(h, row.id)).statusCode).toBe(201);
+
+    // A third message naming the SECOND of the two roles.
+    h.mailbox.push(
+      message(
+        "m-3",
+        "thread-ats",
+        "Healthie",
+        "Staff Engineer, Automation",
+        "application_confirmation",
+        2,
+      ),
+    );
+    const second = await runScan(h);
+    expect(second.rows).toEqual([]);
+    expect(second.alreadyTrackedCount).toBe(1);
+    expect(second.statusUnchangedCount).toBe(1);
+    expect(second.threadGroupedCount).toBe(0);
+    expect(await applicationRows(h.userId)).toHaveLength(2);
+  });
+
+  it("suppresses an UNTITLED third message against a thread holding two applications", async () => {
+    // THIS is the case grouping owns, and the one the map's list-per-thread
+    // exists for: an unknown role never dedups (a4a782c), so ed55128's rule
+    // returns nothing and the message would otherwise become a third row.
+    const h = await harness([
+      message("m-1", "thread-ats", "Healthie", "Staff Engineer", "application_confirmation", 20),
+      message(
+        "m-2",
+        "thread-ats",
+        "Healthie",
+        "Staff Engineer, Automation",
+        "application_confirmation",
+        18,
+      ),
+    ]);
+    const first = await runScan(h);
+    expect(first.rows).toHaveLength(2);
+    for (const row of first.rows) expect((await approve(h, row.id)).statusCode).toBe(201);
+
+    h.mailbox.push(message("m-3", "thread-ats", "Healthie", null, "application_confirmation", 2));
+    const second = await runScan(h);
+    expect(second.rows).toEqual([]);
+    expect(second.threadGroupedCount).toBe(1);
+    expect(second.alreadyTrackedCount).toBe(0);
+    expect(await applicationRows(h.userId)).toHaveLength(2);
+  });
+});
+
+describe("two tabs approving two messages of one thread", () => {
+  it("serialises: the second client BLOCKS on the first client's thread lock", async () => {
+    // THE DETERMINISTIC INTERLEAVE, in the style of step 2's race tests: the
+    // claim is about a lock, so it is tested as a lock rather than inferred
+    // from an outcome. Client 1 holds the thread's rows; client 2 asks for the
+    // same set with a short `lock_timeout` and must be REFUSED (55P03). Before
+    // the fix the two statements named disjoint rows and both returned at once.
+    const user = await createUser(`lock-${Math.random().toString(36).slice(2)}@example.com`);
+    const scanId = await seedScan(user.id);
+    const a = await seedCandidate(user.id, scanId, "g-a", "thread-ats", "Toast", null);
+    const b = await seedCandidate(user.id, scanId, "g-b", "thread-ats", "Toast", null);
+    expect(a).not.toBe(b);
+
+    const lockThread = `SELECT id FROM email_import_messages
+       WHERE user_id = $1 AND thread_id = $2 ORDER BY id ASC FOR UPDATE`;
+
+    const one = await pool.connect();
+    const two = await pool.connect();
+    try {
+      await one.query("BEGIN");
+      const held = await one.query(lockThread, [user.id, "thread-ats"]);
+      // Client 1's lock covers BOTH messages, not just its own.
+      expect(held.rows).toHaveLength(2);
+
+      await two.query("BEGIN");
+      await two.query("SET LOCAL lock_timeout = '250ms'");
+      let code: string | undefined;
+      try {
+        await two.query(lockThread, [user.id, "thread-ats"]);
+      } catch (err) {
+        code = (err as { code?: string }).code;
+      }
+      // 55P03 lock_not_available: client 2 could not take the set client 1
+      // holds, which is exactly the serialisation the guard needs.
+      expect(code).toBe("55P03");
+      await two.query("ROLLBACK");
+      await one.query("ROLLBACK");
+    } finally {
+      one.release();
+      two.release();
+    }
+  });
+
+  it("creates exactly one application when both approvals run concurrently", async () => {
+    // The end-to-end form of the same claim, over the REAL approve path. The
+    // review measured 15 of 15 trials producing two applications before the
+    // fix; the assertion here is on the invariant, not on which client wins.
+    const user = await createUser(`race-${Math.random().toString(36).slice(2)}@example.com`);
+    const scanId = await seedScan(user.id);
+
+    for (let trial = 0; trial < 15; trial += 1) {
+      const threadId = `thread-${trial}`;
+      const a = await seedCandidate(user.id, scanId, `a-${trial}`, threadId, "Toast", null);
+      const b = await seedCandidate(user.id, scanId, `b-${trial}`, threadId, "Toast", null);
+
+      const results = await Promise.all(
+        [a, b].map((messageRowId) =>
+          approveEmailImportCandidate({
+            userId: user.id,
+            messageRowId,
+            company: "Toast",
+            role: null,
+            status: "applied",
+            rawNote: "Imported from email (application_confirmation)",
+          }),
+        ),
+      );
+
+      const outcomes = results.map((r) => r.outcome).sort();
+      expect(outcomes, `trial ${trial}`).toEqual(["created", "duplicate"]);
+
+      const created = await pool.query<{ n: string }>(
+        `SELECT count(*) AS n FROM applications a
+         JOIN email_import_messages m ON m.application_id = a.id
+         WHERE m.user_id = $1 AND m.thread_id = $2`,
+        [user.id, threadId],
+      );
+      expect(Number(created.rows[0].n), `trial ${trial}`).toBe(1);
+    }
   });
 });

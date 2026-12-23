@@ -8,6 +8,7 @@ import {
 import type { Application, ApplicationOrigin } from "../../db/types.js";
 import type { EmailCategory, UncertainReason } from "../classifier.js";
 import { statusForStoredCategory } from "./status-category.js";
+import { sameThreadApplication } from "./thread-grouping.js";
 // Value imports from ./status-updates.ts, which imports only TYPES back from
 // this module -- so there is no runtime cycle, the same arrangement
 // src/db/queries.ts documents for its AiUsageEvent import.
@@ -676,9 +677,30 @@ export async function listApplicationVerdictMessagesForUser(
   return result.rows.map(mapMessageRow);
 }
 
+/** One application a Gmail thread has already produced, with the company and
+ * role of the row that exists on the dashboard RIGHT NOW.
+ *
+ * THE COMPANY AND ROLE ARE THE POINT, and their absence was a real defect
+ * (adversarial review, probe E). A thread id alone is not enough to suppress
+ * a candidate: a thread can legitimately carry two applications -- Gmail
+ * threads by References AND by same-subject/same-sender proximity, and one
+ * employer's ATS confirmations carry identical subjects, so two of Nicole's
+ * eleven Affirm confirmations, or ed55128's measured Healthie prefix pair
+ * applied in one week, plausibly share one. Suppressing on the id alone
+ * dropped the second of such a pair with no row and no count anywhere she
+ * could see it.
+ *
+ * Read from `applications`, not from the message that created it, because the
+ * dashboard row is what the user would be shown a duplicate OF. */
+export interface EmailImportThreadApplication {
+  applicationId: string;
+  company: string;
+  /** NULL for a row with no known job title (ticket a4a782c). */
+  role: string | null;
+}
+
 /**
- * WHICH GMAIL THREADS HAVE ALREADY PRODUCED AN APPLICATION, for this user --
- * thread id to the id of the application one of its messages created
+ * WHICH APPLICATIONS EACH GMAIL THREAD HAS ALREADY PRODUCED, for this user
  * (ticket 7e57bb7, step 3).
  *
  * THIS IS THE CROSS-SCAN HALF OF THREAD GROUPING, and it cannot be derived
@@ -690,11 +712,16 @@ export async function listApplicationVerdictMessagesForUser(
  * which is the exact duplicate this ticket exists to stop. One indexed query
  * over `(user_id, thread_id)` answers it for every window at once.
  *
- * `application_id IS NOT NULL` IS LOAD-BEARING IN BOTH DIRECTIONS. It is what
- * makes the map mean "a row on her dashboard right now", and it is also why a
- * thread whose application she has DELETED (945e806, which nulls the column --
- * see markEmailImportMessagesApplicationDeleted) is absent here, so that
- * thread's other messages become offerable again. That is deliberate and
+ * A LIST PER THREAD, NOT ONE ROW. See EmailImportThreadApplication: a thread
+ * can hold two genuinely distinct applications, and once it does, a third
+ * message matching the SECOND of them must be suppressed too. Returning only
+ * the first would make that depend on which application a message happened to
+ * resemble.
+ *
+ * THE INNER JOIN IS THE "STILL EXISTS" TEST. A thread whose application the
+ * user has DELETED (945e806, which nulls `application_id` -- see
+ * markEmailImportMessagesApplicationDeleted) contributes nothing here, so
+ * that thread's other messages become offerable again. Deliberate, and it
  * matches the precedent in that function's own header: only the message that
  * CREATED the deleted application is retired forever; a sibling that merely
  * stood behind it is a visible offer she can skip, not a silent merge. A
@@ -703,25 +730,31 @@ export async function listApplicationVerdictMessagesForUser(
  *
  * `thread_id IS NOT NULL` for the reason stated on EmailImportMessage.threadId:
  * NULL means "not asked yet", never "no thread", and is never a grouping key.
- *
- * DISTINCT ON takes the OLDEST message's application when a thread somehow
- * holds two -- which the approve-time guard in approveEmailImportCandidate
- * now prevents, but which historical rows (approved before this step existed)
- * can still contain. Reporting the first is stable and arbitrary-free; the
- * alternative of returning both would make callers pick, which is the same
- * decision one layer further out.
  */
 export async function listEmailImportThreadApplications(
   userId: string,
-): Promise<Map<string, string>> {
-  const result = await getPool().query<{ thread_id: string; application_id: string }>(
-    `SELECT DISTINCT ON (thread_id) thread_id, application_id::text AS application_id
-     FROM email_import_messages
-     WHERE user_id = $1 AND thread_id IS NOT NULL AND application_id IS NOT NULL
-     ORDER BY thread_id, received_at ASC, id ASC`,
+): Promise<Map<string, EmailImportThreadApplication[]>> {
+  const result = await getPool().query<{
+    thread_id: string;
+    application_id: string;
+    company: string;
+    role: string | null;
+  }>(
+    `SELECT m.thread_id, a.id::text AS application_id, a.company, a.role
+     FROM email_import_messages m
+     JOIN applications a ON a.id = m.application_id
+     WHERE m.user_id = $1 AND m.thread_id IS NOT NULL AND m.application_id IS NOT NULL
+     ORDER BY m.thread_id, m.received_at ASC, m.id ASC`,
     [userId],
   );
-  return new Map(result.rows.map((row) => [row.thread_id, row.application_id]));
+  const byThread = new Map<string, EmailImportThreadApplication[]>();
+  for (const row of result.rows) {
+    const existing = byThread.get(row.thread_id);
+    const entry = { applicationId: row.application_id, company: row.company, role: row.role };
+    if (existing === undefined) byThread.set(row.thread_id, [entry]);
+    else existing.push(entry);
+  }
+  return byThread;
 }
 
 /**
@@ -892,25 +925,70 @@ export async function approveEmailImportCandidate(
   try {
     await client.query("BEGIN");
 
-    const locked = await client.query<{
-      application_id: string | null;
-      application_deleted_at: Date | null;
-      thread_id: string | null;
-    }>(
-      `SELECT application_id::text AS application_id, application_deleted_at, thread_id
-       FROM email_import_messages
-       WHERE id = $1 AND user_id = $2
-       FOR UPDATE`,
+    // ---- THE LOCK, WIDENED TO THE WHOLE THREAD (review fix) ----
+    //
+    // `FOR UPDATE` on message A does not serialise against `FOR UPDATE` on
+    // message B, so the per-row lock this used to take closed only the
+    // "approve the SAME message twice" race and not the one thread grouping
+    // actually has: two tabs holding two scan responses can name two DIFFERENT
+    // messages of one thread (the titled one wins, so a titled message's
+    // arrival changes which id is offered). Driving the real approve path
+    // twice concurrently produced two applications in 15 of 15 trials.
+    //
+    // So the lock set is every message row of the thread. Two clients
+    // approving two messages of one thread contend on the same rows and
+    // serialise; the second then sees what the first committed.
+    //
+    // `ORDER BY id ASC` IS WHAT KEEPS IT DEADLOCK-FREE. Every client on a
+    // thread takes the same rows in the same order, so no cycle can form --
+    // which is also why the thread id is read WITHOUT a lock first, rather
+    // than locking this row and then widening, the shape that DOES deadlock
+    // (A holds row A and wants {A,B}; B holds row B and wants {A,B}).
+    //
+    // Reading the thread id unlocked is safe because it is immutable once set:
+    // recordEmailImportVerdict only COALESCEs a NULL, and the backfill's
+    // UPDATE is `AND thread_id IS NULL`. The one consequence is that a row
+    // being backfilled concurrently with this read takes the NULL branch and
+    // skips the guard -- which is exactly what a not-yet-backfilled row has
+    // always done, and the next approval of that thread sees the filled value.
+    const peeked = await client.query<{ thread_id: string | null }>(
+      `SELECT thread_id FROM email_import_messages WHERE id = $1 AND user_id = $2`,
       [input.messageRowId, input.userId],
     );
-    if (locked.rows.length === 0) {
-      // Deleted between the route's read and this lock. Nothing to do, and
-      // not an error worth a 500 -- the route maps it to the same 404 the
-      // read would have produced.
+    if (peeked.rows.length === 0) {
       await client.query("ROLLBACK");
       return { outcome: "not_found" };
     }
-    const existingApplicationId = locked.rows[0].application_id;
+    const threadId = peeked.rows[0].thread_id;
+
+    const lockOneRow = `SELECT id::text AS id, application_id::text AS application_id,
+              application_deleted_at
+       FROM email_import_messages
+       WHERE id = $1 AND user_id = $2
+       FOR UPDATE`;
+    const lockWholeThread = `SELECT id::text AS id, application_id::text AS application_id,
+              application_deleted_at
+       FROM email_import_messages
+       WHERE user_id = $1 AND thread_id = $2
+       ORDER BY id ASC
+       FOR UPDATE`;
+    const locked = await client.query<{
+      id: string;
+      application_id: string | null;
+      application_deleted_at: Date | null;
+    }>(
+      threadId === null ? lockOneRow : lockWholeThread,
+      threadId === null ? [input.messageRowId, input.userId] : [input.userId, threadId],
+    );
+    const mine = locked.rows.find((row) => row.id === input.messageRowId);
+    if (mine === undefined) {
+      // Deleted between the peek above and this lock. Nothing to do, and not
+      // an error worth a 500 -- the route maps it to the same 404 the read
+      // would have produced.
+      await client.query("ROLLBACK");
+      return { outcome: "not_found" };
+    }
+    const existingApplicationId = mine.application_id;
     if (existingApplicationId !== null) {
       await client.query("ROLLBACK");
       return { outcome: "already_approved", applicationId: existingApplicationId };
@@ -922,7 +1000,7 @@ export async function approveEmailImportCandidate(
     // otherwise create a second application from the very message whose
     // application the user just removed, which is the same loop the scan
     // response's exclusion closes, reached through a different door.
-    if (locked.rows[0].application_deleted_at !== null) {
+    if (mine.application_deleted_at !== null) {
       await client.query("ROLLBACK");
       return { outcome: "application_deleted" };
     }
@@ -942,39 +1020,51 @@ export async function approveEmailImportCandidate(
 
     // ---- THE THREAD GUARD (ticket 7e57bb7, step 3) ----
     //
-    // ONE GMAIL THREAD CREATES ONE APPLICATION, and this is the durable half
-    // of that promise. The scan response already collapses a thread's
-    // candidates to a single offered row, but `rows` is a view computed per
-    // request: two tabs holding two different scan responses can each name a
-    // DIFFERENT message of the same thread as its representative (the titled
-    // one wins, so the arrival of a titled message changes which id is
-    // offered), and approving both would create exactly the two rows grouping
-    // exists to prevent. The row lock above only makes ONE message idempotent.
+    // ONE GMAIL THREAD CREATES ONE APPLICATION -- the durable half of that
+    // promise, since `rows` is a view computed per request and a client can
+    // still name a message the current response no longer offers.
+    //
+    // IT ASKS THE SAME QUESTION THE SCAN'S GROUPING PASS ASKS, through the
+    // SAME function (sameThreadApplication), and that was the review's finding:
+    // matching on the thread id ALONE refused the second of a thread's two
+    // genuinely distinct candidates. Approving ed55128's Healthie prefix pair
+    // answered 200 `already_tracked` naming the OTHER application, and the UI
+    // renders that as success -- so one application existed where two should,
+    // silently. A thread carrying two employers behaved the same way.
+    //
+    // So the comparison is against the SIBLING'S APPLICATION, not its message:
+    // the row on her dashboard is the thing a duplicate would be a duplicate
+    // of. `already_tracked` is the right answer only when it is TRUE.
     //
     // CHECKED AFTER ed55128's DEDUP, not before, because the match key is the
-    // established rule and grouping is an additional input to it -- so the
-    // reason a candidate is refused is reported as the strongest one that
-    // applies. Both answer `duplicate`, which is the honest outcome for each:
-    // the tracker already holds this.
+    // established rule and grouping is an additional input to it -- so a
+    // refusal names the strongest reason that applies. Both answer
+    // `duplicate`, which is honest for each: the tracker already holds this.
     //
-    // A NULL thread id SKIPS THIS ENTIRELY. NULL means "not asked yet" and is
-    // never a grouping key -- two historical rows with no stored thread id are
-    // not one conversation, for the same reason two missing roles are not one
-    // role (a4a782c). Run on THIS client, inside the lock's snapshot, exactly
-    // as the dedup above is.
-    const threadId = locked.rows[0].thread_id;
+    // A NULL thread id SKIPPED THIS ENTIRELY, above: NULL means "not asked
+    // yet" and is never a grouping key -- two historical rows with no stored
+    // thread id are not one conversation, for the same reason two missing
+    // roles are not one role (a4a782c). Run on THIS client, inside the
+    // thread-wide lock taken above, exactly as the dedup is.
     if (threadId !== null) {
-      const sibling = await client.query<{ application_id: string }>(
-        `SELECT application_id::text AS application_id
-         FROM email_import_messages
-         WHERE user_id = $1 AND thread_id = $2 AND application_id IS NOT NULL AND id <> $3
-         ORDER BY received_at ASC, id ASC
-         LIMIT 1`,
+      const siblings = await client.query<{
+        application_id: string;
+        company: string;
+        role: string | null;
+      }>(
+        `SELECT a.id::text AS application_id, a.company, a.role
+         FROM email_import_messages m
+         JOIN applications a ON a.id = m.application_id
+         WHERE m.user_id = $1 AND m.thread_id = $2 AND m.id <> $3
+         ORDER BY m.received_at ASC, m.id ASC`,
         [input.userId, threadId, input.messageRowId],
       );
-      if (sibling.rows.length > 0) {
+      const sameThread = siblings.rows.find((sibling) =>
+        sameThreadApplication(sibling.company, sibling.role, input.company, input.role),
+      );
+      if (sameThread !== undefined) {
         await client.query("ROLLBACK");
-        return { outcome: "duplicate", applicationId: sibling.rows[0].application_id };
+        return { outcome: "duplicate", applicationId: sameThread.application_id };
       }
     }
 
