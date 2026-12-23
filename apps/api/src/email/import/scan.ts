@@ -263,6 +263,20 @@ export interface EmailImportScanResponse {
   notApplicationCount: number;
   /** Already approved out of this scan's rows. */
   approvedCount: number;
+  /**
+   * Candidates whose approved application the user has since DELETED
+   * (ticket 945e806) -- examined, paid for, and never offered again.
+   *
+   * Its own count rather than silence, so the arithmetic of this response
+   * still adds up: without it these rows would be examined, be counted as
+   * candidates by their sender domain, and appear in none of the buckets a
+   * reader can see -- which is the exact "the numbers don't add up" confusion
+   * `skippedCount` and `notApplicationCount` exist to prevent. And its own
+   * count rather than folded into `approvedCount`, because the two say
+   * opposite things: one is "this became a row on your dashboard", the other
+   * is "it did and you removed it".
+   */
+  applicationDeletedCount: number;
   /** Confident candidates the tracker already holds -- ed55128's rule said
    * so. This is the number that makes a steady-state re-scan read as
    * "nothing new" rather than as "found nothing". */
@@ -559,6 +573,7 @@ export async function buildEmailImportScanResponse(
   let uncertainCount = 0;
   let notApplicationCount = 0;
   let approvedCount = 0;
+  let applicationDeletedCount = 0;
   let alreadyTrackedCount = 0;
   const byDomain = new Map<string, EmailImportSenderDomainCount>();
 
@@ -589,6 +604,21 @@ export async function buildEmailImportScanResponse(
     }
 
     bucket.candidates += 1;
+    // THE RE-OFFER LOOP, CLOSED (ticket 945e806). This row was approved and
+    // the user then deleted the application it created. The message row
+    // survives the delete on purpose -- the FK is ON DELETE SET NULL as of
+    // migration 1798300000000 -- so claimExaminedMessages still recognises
+    // the Gmail id and no scan ever pays to classify this email again. What
+    // it must NOT do is come back as a candidate, and nothing about the
+    // row's other columns can say that: after the delete it reads exactly
+    // like a classified, never-approved message, which is to say like a
+    // candidate. So the flag is checked BEFORE the dedup call below (which
+    // would find nothing, the application being gone) and counted rather
+    // than offered.
+    if (message.applicationDeletedAt !== null) {
+      applicationDeletedCount += 1;
+      continue;
+    }
     if (message.applicationId !== null) {
       approvedCount += 1;
       continue;
@@ -634,6 +664,7 @@ export async function buildEmailImportScanResponse(
     uncertainCount,
     notApplicationCount,
     approvedCount,
+    applicationDeletedCount,
     alreadyTrackedCount,
     skippedCount: scan.skippedCount,
     outOfWindowCount: scan.outOfWindowCount,

@@ -231,6 +231,16 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
      * gone, so re-offering it is right -- but it is a cost, and it is why
      * nothing should start deleting applications in bulk without a thought
      * for this table.
+     *
+     * SUPERSEDED, 2026-12-22, by migration 1798300000000 (ticket 945e806),
+     * which is what happened when something did start deleting
+     * applications. That paragraph's "defensible" turned out to be wrong in
+     * both directions: the re-classification is a real repeat cost, and the
+     * re-offer is a LOOP -- the user deletes five wrong rows, re-scans, and
+     * they come straight back. This FK is now ON DELETE SET NULL and the row
+     * carries an `application_deleted_at` instant instead. Everything above
+     * describes what THIS migration created, which is still what it created;
+     * read 1798300000000's header for the schema as it now stands.
      */
     application_id: { type: "uuid", references: "applications", onDelete: "CASCADE" },
     created_at: { type: "timestamptz", notNull: true, default: pgm.func("now()") },
