@@ -37,6 +37,7 @@ import {
   upsertSearchPreferences,
   upsertVoluntaryDisclosures,
 } from "../src/db/queries.js";
+import { approveEmailImportCandidate } from "../src/email/import/store.js";
 import { assertDisposableTestDatabase, truncateTestTables } from "./helpers/test-db-guard.js";
 
 // --------------------------------------------------------------------------
@@ -794,8 +795,9 @@ type Outcome<T> = { ok: true; value: T } | { ok: false; code: string };
  *
  * "Some backend in this database" is unambiguous here: vitest runs test
  * files one at a time (vitest.config.ts, fileParallelism: false), the
- * reset itself is idle inside afterCountForTest rather than waiting, and
- * the check below confirms nothing was already waiting before `run` began.
+ * reset itself is idle inside afterCountForTest or afterUserRowLockForTest
+ * rather than waiting, and the check below confirms nothing was already
+ * waiting before `run` began.
  */
 async function startConcurrent<T>(run: () => Promise<T>): Promise<{
   verdict: "blocked" | "not blocked";
@@ -1112,6 +1114,180 @@ describe("resetUser --confirm under concurrent writes: printed counts are exactl
     expect(await concurrent?.outcome).toEqual(c.after);
     expect((await snapshotUser(targetId))[c.table]).toEqual([]);
     expect(await snapshotUser(bystanderId)).toEqual(bystanderBefore);
+  });
+});
+
+// --------------------------------------------------------------------------
+// TICKET 0539b7f: the approve/reset wait-for CYCLE, between two TABLES.
+//
+// Not the same defect as f4cfe8d's and not fixed by anything f4cfe8d did.
+// Both halves order their ROWS identically (`email_import_messages ... ORDER
+// BY id`), and the cycle was still real:
+//
+//   approveEmailImportCandidate  locks the thread's email_import_messages
+//                                rows FOR UPDATE, then INSERTs into
+//                                `applications` -- whose FK check wants
+//                                FOR KEY SHARE on the user's `users` row.
+//   resetUser (--confirm)        locks that `users` row FOR UPDATE first,
+//                                and reaches email_import_messages late in
+//                                lockUserData's table loop.
+//
+// Approve holds messages and wants users; the reset holds users and wants
+// messages. Measured as 40P01. The fix is at the approve site: it now takes
+// `users FOR KEY SHARE` -- the lock its own insert was always going to need
+// -- BEFORE the thread lock, so it waits holding nothing and the cycle has no
+// second edge.
+//
+// WHY THE SECOND TEST HOOK EXISTS. afterCountForTest runs when the reset
+// already holds every row it will touch, so a concurrent transaction can only
+// BLOCK on it -- it can never be the other half of a cycle.
+// afterUserRowLockForTest stops the reset in the one window that matters:
+// users locked, email_import_messages not yet. Both halves of the
+// reproduction are therefore the REAL production code paths, not statements
+// copied into the test; a hand-written copy of reset's two statements would
+// check the test's own premise rather than this repo's.
+//
+// WHAT MAKES IT DETERMINISTIC (and it is not a sleep). The only wait is
+// startConcurrent's poll of pg_stat_activity for an actual lock wait -- a
+// condition, not a duration. Its "not blocked" verdict is unreachable here:
+// approve must touch the users row on every path (via the FK check before the
+// fix, via the explicit lock after it) and the reset is holding that row FOR
+// UPDATE, so approve cannot finish while the hook is open. Load can only make
+// the poll take more iterations; it cannot let the hook return before approve
+// is committed to its position. There are no retries and no threshold-tuned
+// timeouts, and the Postgres deadlock detector's own 1s deadlock_timeout
+// fires regardless of load -- which side it picks as the victim does not
+// matter, because both sides' outcomes are asserted.
+// --------------------------------------------------------------------------
+describe("approve + reset-user take the users row in the same order (ticket 0539b7f)", () => {
+  const CANDIDATE_COMPANY = "Deadlock Probe Industries";
+  const CANDIDATE_ROLE = "Staff Platform Engineer";
+
+  /**
+   * One more email-import candidate for `userId`, on its own Gmail thread,
+   * naming a company and role that match NOTHING seedUser created.
+   *
+   * Both of those matter. A company/role pair matching an existing
+   * application would make approve answer `duplicate` from ed55128's dedup
+   * and ROLL BACK before the INSERT INTO applications -- the exact statement
+   * whose FK check is one edge of the cycle -- so the test would stop
+   * exercising the thing it is named for. seedUser's own message row is
+   * deliberately NOT reused for this reason: its company is
+   * `${email} Co 0`, which is one of the applications it seeds.
+   *
+   * A non-null thread_id is also deliberate: it selects approve's
+   * thread-wide `WHERE user_id = $1 AND thread_id = $2 ORDER BY id ASC FOR
+   * UPDATE` (ticket 7e57bb7), which is the lock shape the ticket is about,
+   * rather than the single-row fallback a NULL thread id takes.
+   */
+  async function seedApprovableCandidate(userId: string): Promise<string> {
+    const scan = await pool.query<{ id: string }>(
+      "SELECT id FROM email_import_scans WHERE user_id = $1 ORDER BY id LIMIT 1",
+      [userId],
+    );
+    expect(scan.rows).toHaveLength(1);
+    const inserted = await pool.query<{ id: string }>(
+      `INSERT INTO email_import_messages
+         (user_id, scan_id, gmail_message_id, thread_id, verdict, category,
+          application_confidence, company, role, sender, sender_domain, received_at)
+       VALUES ($1, $2, $3, $4, 'application', 'application_confirmation', 93, $5, $6,
+               'Careers <careers@deadlock-probe.example.com>', 'deadlock-probe.example.com',
+               now())
+       RETURNING id::text AS id`,
+      [
+        userId,
+        scan.rows[0].id,
+        uniqueHash("gmail-message"),
+        `thread-0539b7f-${uniqueHash("thread")}`,
+        CANDIDATE_COMPANY,
+        CANDIDATE_ROLE,
+      ],
+    );
+    return inserted.rows[0].id;
+  }
+
+  function approve(userId: string, messageRowId: string) {
+    return approveEmailImportCandidate({
+      userId,
+      messageRowId,
+      company: CANDIDATE_COMPANY,
+      role: CANDIDATE_ROLE,
+      status: "applied",
+      rawNote: "Imported from email (application_confirmation)",
+    });
+  }
+
+  it("an approve that lands while the reset holds the users row WAITS instead of deadlocking", async () => {
+    const targetId = await seedUser(TARGET, 1);
+    const bystanderId = await seedUser(BYSTANDER, 1);
+    const bystanderBefore = await snapshotUser(bystanderId);
+    const messageRowId = await seedApprovableCandidate(targetId);
+
+    let pendingApprove: Awaited<ReturnType<typeof startConcurrent>> | undefined;
+    const result = await resetUser(pool, TARGET, {
+      confirm: true,
+      afterUserRowLockForTest: async () => {
+        // The reset holds `users FOR UPDATE` and NOTHING else yet. Before
+        // the fix, approve got past its thread lock here and then stalled on
+        // the users row with those message rows held -- so the reset's own
+        // email_import_messages lock, taken moments later, closed the cycle
+        // and Postgres aborted one of them with 40P01.
+        pendingApprove = await startConcurrent(() => approve(targetId, messageRowId));
+        // True before AND after the fix, so this is NOT the discriminator --
+        // only the position changes (the FK check inside the INSERT before,
+        // the explicit `users FOR KEY SHARE` before the thread lock after).
+        // It is asserted because it is the precondition for the rest: if
+        // approve had returned early instead of waiting, nothing below would
+        // be measuring a lock interaction at all.
+        expect(pendingApprove.verdict).toBe("blocked");
+      },
+    });
+
+    // THE DISCRIMINATOR, and it is two assertions because either side can be
+    // the deadlock's victim. Before the fix one of them carries 40P01: the
+    // reset rolling back (resetUser rejects, failing this await) or approve
+    // rolling back ({ ok: false, code: "40P01" } below). Nicole sees the
+    // second one as a 500 on her click with the candidate still unapproved.
+    expect(result.mode).toBe("deleted");
+    // `not_found`, not `created`: the reset committed while approve waited,
+    // so the users row and the cascade-deleted candidate are both gone by
+    // the time approve looks. That is the intended outcome of this race --
+    // the account was deleted -- and the route turns it into a 404. The
+    // point of the ticket is that it is a clean answer rather than an abort.
+    expect(await pendingApprove?.outcome).toEqual({
+      ok: true,
+      value: { outcome: "not_found" },
+    });
+
+    // Nothing of the approve leaked past the reset, and no other account was
+    // touched.
+    const targetAfter = await snapshotUser(targetId);
+    for (const table of TABLES) {
+      expect(targetAfter[table], `target ${table} after`).toEqual([]);
+    }
+    expect(await snapshotUser(bystanderId)).toEqual(bystanderBefore);
+  });
+
+  it("the same candidate really does reach the INSERT when no reset is in flight", async () => {
+    // KEEPS THE TEST ABOVE HONEST. Its `blocked` verdict is satisfied by
+    // approve waiting at EITHER position, and after the fix approve waits on
+    // the users row before it has evaluated dedup at all -- so a fixture
+    // that silently stopped reaching `INSERT INTO applications` (a company
+    // that started matching a seeded application, say) would leave that test
+    // green while it no longer reproduced anything. This one pins the
+    // fixture: the same candidate, approved with nothing contending,
+    // actually creates the application whose FK check is one edge of the
+    // cycle.
+    const targetId = await seedUser(TARGET, 1);
+    const messageRowId = await seedApprovableCandidate(targetId);
+
+    const outcome = await approve(targetId, messageRowId);
+    expect(outcome.outcome).toBe("created");
+    const created = await pool.query<{ company: string; role: string | null }>(
+      "SELECT company, role FROM applications WHERE user_id = $1 AND origin = 'email'",
+      [targetId],
+    );
+    expect(created.rows).toEqual([{ company: CANDIDATE_COMPANY, role: CANDIDATE_ROLE }]);
   });
 });
 

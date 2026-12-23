@@ -1062,6 +1062,88 @@ export async function approveEmailImportCandidate(
   try {
     await client.query("BEGIN");
 
+    // ---- THE USERS ROW FIRST, BEFORE ANY MESSAGE ROW (ticket 0539b7f) ----
+    //
+    // A LOCK ORDER IS A PROPERTY OF A *PAIR* OF SITES, NOT OF ONE. Everything
+    // below this line was individually correct before this statement existed
+    // and still is; the defect lived entirely in how it interleaved with
+    // scripts/reset-user.ts, and neither file could be read on its own to see
+    // it. That is the same framing lockUserData's doc comment in that script
+    // carries, and it is deliberately repeated at both ends: read the two
+    // together or not at all.
+    //
+    // THE CYCLE, measured as a real 40P01 and not reasoned about:
+    //
+    //   this transaction  holds the thread's email_import_messages rows (the
+    //                     lock below), then INSERTs into `applications` --
+    //                     and that insert's foreign-key check takes
+    //                     FOR KEY SHARE on the user's `users` row.
+    //   reset-user.ts     holds that same `users` row FOR UPDATE
+    //                     (findExactlyOneUser), then works down to
+    //                     email_import_messages in lockUserData's table loop.
+    //
+    // Approve holds messages and wants users; the reset holds users and wants
+    // messages. Two tables, two sites, each correctly ordered on its own --
+    // exactly the table-level case that auditing row-level ORDER BY cannot
+    // catch (ticket f4cfe8d did that audit and found this).
+    //
+    // Reachable in precisely the thing Nicole does routinely: run reset-user
+    // against her own account with the dev server live while she is in the
+    // import UI. The consequence is a clean abort, not corruption -- the
+    // reset rolling back is harmless -- but approve rolling back is a 500 on
+    // her click with the candidate left unapproved, which reads to her as the
+    // button not working.
+    //
+    // THE FIX IS TO TAKE A LOCK THIS TRANSACTION ALREADY NEEDED, EARLIER. The
+    // FK check was always going to take FOR KEY SHARE on this row; acquiring
+    // it here means the wait happens while this transaction holds NOTHING, so
+    // the cycle loses its second edge. No new conflict class is introduced
+    // anywhere -- on the path that commits, the set of locks this
+    // transaction ends up holding is unchanged, only the moment one of them
+    // is acquired. The refusal paths (`already_approved`, `duplicate`,
+    // `not_found`) are the exception: this KEY SHARE now sits ahead of all
+    // three, so a refusal that used to return immediately will instead wait
+    // behind an in-flight reset. Harmless, but it is a real behavior change
+    // on those paths, not "unchanged".
+    //
+    // FOR KEY SHARE, NOT FOR NO KEY UPDATE, and the three differences are all
+    // load-bearing:
+    //
+    //  - The only strength that CONFLICTS with KEY SHARE is FOR UPDATE.
+    //    Two sites take it on a users row: reset-user's findExactlyOneUser
+    //    (scripts/reset-user.ts), explicitly, with `FOR UPDATE` -- the one
+    //    site this pairs with -- and sign-in's findOrCreateUserByEmail
+    //    (src/db/queries.ts), implicitly: its
+    //    `INSERT ... ON CONFLICT (email) DO UPDATE` makes Postgres's
+    //    ExecOnConflictUpdate take the conflicting tuple at
+    //    LockTupleExclusive regardless of what the SET clause changes, so a
+    //    held KEY SHARE blocks it exactly as a held FOR UPDATE would.
+    //
+    //    That conflict with sign-in already existed before this fix, through
+    //    every FK insert's own FOR KEY SHARE on this row -- approve's
+    //    included. This fix only widens approve's window from
+    //    insert-time-to-commit to BEGIN-to-commit, which is milliseconds,
+    //    and it cannot form a new cycle: the upsert is a single autocommit
+    //    statement that holds nothing while it waits.
+    //  - It does NOT self-conflict, so two approvals for one user still
+    //    serialise on the THREAD rows and nowhere else. That granularity is
+    //    ticket 7e57bb7's and widening it here would make every approval for
+    //    an account queue behind every other for no reason.
+    //  - It does NOT conflict with FOR NO KEY UPDATE, so this adds no
+    //    coupling to setSelectedResumesForScoring or linkPendingResumeToUser
+    //    (src/db/queries.ts, ticket f4cfe8d), which take the same row at that
+    //    strength on their way to `resumes`. Their users-then-resumes order
+    //    and this users-then-messages order agree on the one row every such
+    //    pair shares, which is what makes "the users row first" a property of
+    //    the codebase rather than of a single pair.
+    //
+    // A ZERO-ROW RESULT IS DELIBERATELY NOT HANDLED HERE: it means the
+    // account was deleted while this waited, and the peek immediately below
+    // then finds no message row and answers `not_found` -- the same 404 any
+    // vanished candidate already gets. One refusal path, not two spellings of
+    // one.
+    await client.query("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE", [input.userId]);
+
     // ---- THE LOCK, WIDENED TO THE WHOLE THREAD (review fix) ----
     //
     // `FOR UPDATE` on message A does not serialise against `FOR UPDATE` on
