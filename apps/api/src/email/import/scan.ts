@@ -823,8 +823,7 @@ function matchingApplications(
  */
 
 /**
- * ONE THREAD'S GROUP: the candidate currently standing for it, and how many
- * others it absorbed.
+ * ONE THREAD'S GROUP: the candidate currently standing for it.
  *
  * `representative` IS A MESSAGE, NOT A SYNTHESISED COMPANY/ROLE PAIR, and
  * that is load-bearing rather than a convenience. `rows[].id` is the message
@@ -837,8 +836,6 @@ function matchingApplications(
  */
 interface ThreadCandidateGroup {
   representative: CandidateMessage;
-  /** Candidates folded into this one. Reported as `threadGroupedCount`. */
-  absorbed: number;
 }
 
 /**
@@ -971,7 +968,7 @@ function groupCandidatesByThread(
   for (const message of candidates) {
     const threadId = message.threadId;
     if (threadId === null) {
-      groups.push({ representative: message, absorbed: 0 });
+      groups.push({ representative: message });
       continue;
     }
     if (threadApplications.has(threadId)) {
@@ -984,7 +981,7 @@ function groupCandidatesByThread(
 
     const opened = byThread.get(threadId);
     if (opened === undefined) {
-      const group: ThreadCandidateGroup = { representative: message, absorbed: 0 };
+      const group: ThreadCandidateGroup = { representative: message };
       groups.push(group);
       byThread.set(threadId, [group]);
       continue;
@@ -992,13 +989,12 @@ function groupCandidatesByThread(
     const compatible = opened.find((group) => canShareThreadGroup(group.representative, message));
     if (compatible === undefined) {
       // Two known, differing titles (or employers) in one thread: the veto.
-      const group: ThreadCandidateGroup = { representative: message, absorbed: 0 };
+      const group: ThreadCandidateGroup = { representative: message };
       groups.push(group);
       opened.push(group);
       continue;
     }
 
-    compatible.absorbed += 1;
     threadGroupedCount += 1;
     // THE TITLED ONE WINS -- and only ever by replacing which UNCREATED
     // candidate is offered. Order-independent on purpose: a titled message
