@@ -60,11 +60,20 @@ const THREAD_INDEX = `${MESSAGES}_user_id_thread_id_idx`;
  * it; two NULLs are not the same thread, for precisely the reason two missing
  * roles are not the same role.
  *
- * The CHECK forbids the empty string and whitespace, matching
- * gmail_message_id's own check, so the placeholder above is unstorable rather
+ * The CHECK forbids the empty string, SPELLED EXACTLY AS gmail_message_id's
+ * own check on the same table, so the placeholder above is unstorable rather
  * than merely discouraged. parseGmailMessage already refuses a message whose
  * threadId is absent or empty (GmailMessageShapeError), so nothing in the app
  * can produce one; this makes a hand-written INSERT unable to either.
+ *
+ * ITS ONE MEASURED LIMIT, stated rather than left to be discovered: Postgres's
+ * one-argument `btrim` strips SPACES only, so a value made entirely of tabs or
+ * newlines passes the check. That is true of `gmail_message_id` today and is
+ * left identical on purpose -- a thread_id stricter than the message id beside
+ * it would be two rules for one kind of value, and the hazard this check
+ * actually exists for is a deliberate '' or 'unknown' placeholder, not a tab.
+ * Nothing in the app can write either: the only writers are the scan and the
+ * backfill, and both get their value from parseGmailMessage.
  *
  * -----------------------------------------------------------------------
  * EFFECT ON EXISTING ROWS: NONE, AND NO REFILL IS AUTOMATIC

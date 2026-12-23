@@ -25,10 +25,7 @@ import {
   MESSAGE_BUDGET_PER_REQUEST,
   senderDomain,
 } from "../src/email/import/scan.js";
-import {
-  createEmailImportScan,
-  recordEmailImportVerdict,
-} from "../src/email/import/store.js";
+import { createEmailImportScan, recordEmailImportVerdict } from "../src/email/import/store.js";
 import {
   GmailApiError,
   type GmailClient,
