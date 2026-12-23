@@ -119,6 +119,15 @@
 // A transaction that already holds one of those locks makes lockUserData
 // wait for it to finish; the count statements run after that, so they see
 // its result.
+//
+// Two orderings are doing work in there and they are not the same thing.
+// TABLE order (parents before children) is what keeps a concurrent
+// FK-checking insert blocking on a parent this transaction already holds
+// instead of racing it. ROW order within each table (ticket f4cfe8d) is
+// what keeps this script from deadlocking against the APP locking the same
+// rows -- the app's own sites order by id, so these do too. See
+// lockUserData's doc comment; the row ordering looks like decoration from
+// inside either call site alone, which is why it is spelled out at both.
 // --------------------------------------------------------------------------
 
 import { realpathSync } from "node:fs";
@@ -376,15 +385,42 @@ async function assertExpectedForeignKeys(client: PoolClient): Promise<void> {
  * Locks FOR UPDATE every row the delete of `userId` will remove (the users
  * row must already be locked). See the header's LOCKING section for why
  * each one is needed and why it must be FOR UPDATE.
+ *
+ * EVERY MULTI-ROW LOCK HERE CARRIES AN EXPLICIT ORDER BY (ticket f4cfe8d),
+ * and that is the point of them rather than tidiness. A lock order is only
+ * a property of a PAIR of transactions: it protects nothing unless the
+ * OTHER site that locks the same rows agrees on it. Without an ORDER BY,
+ * Postgres is free to lock a user's rows in whatever order the plan
+ * happens to produce -- scan order, which can differ between two
+ * concurrent statements -- so this script and the app can each hold a row
+ * the other is waiting for. That is the exact defect ticket 63b9edb's
+ * review REPRODUCED in setSelectedResumesForScoring (four concurrent PUTs
+ * gave [200, 200, 200, 500] with a genuine 40P01), and it was reintroduced
+ * here the moment a second site locked the same table unordered. Nicole
+ * runs this script against her own account with the dev server live, which
+ * is precisely the interleaving required.
+ *
+ * So: when adding a table here, give it a deterministic ORDER BY on its
+ * primary key, and do not delete an existing one as redundant -- redundant
+ * is what it looks like from inside one call site, which is the only place
+ * you can't see the bug from. The single-row-per-user tables say so
+ * inline instead, because for those there is no order to get wrong.
+ *
+ * The ORDER BY also has to be the same KEY at both sites, not merely
+ * present at both; `id` is used everywhere a table has one, matching
+ * src/db/queries.ts.
  */
 async function lockUserData(client: PoolClient, userId: string): Promise<void> {
   // Applications before status_events: parents first, matching the order
   // the cascade itself works through.
-  await client.query("SELECT 1 FROM applications WHERE user_id = $1 FOR UPDATE", [userId]);
+  await client.query("SELECT 1 FROM applications WHERE user_id = $1 ORDER BY id FOR UPDATE", [
+    userId,
+  ]);
   await client.query(
     `SELECT 1 FROM status_events se
        JOIN applications a ON a.id = se.application_id
        WHERE a.user_id = $1
+       ORDER BY se.id
        FOR UPDATE OF se`,
     [userId],
   );
@@ -400,25 +436,50 @@ async function lockUserData(client: PoolClient, userId: string): Promise<void> {
   // so acquiring them in the same order here means that save and this
   // reset can never each hold what the other is waiting for. Same
   // lock-order reasoning as application_resume_scores below.
-  for (const table of [
-    "resumes",
-    "search_preferences",
-    "seen_job_titles",
-    "search_runs",
-    "application_preferences",
-    "voluntary_disclosures",
-    "applybot_jobs",
+  // [table, the column to lock its rows in order of, or null when the table
+  // holds AT MOST ONE row per user]. Only these constant names are ever
+  // spliced into SQL; the user id goes in as a bind parameter. See this
+  // function's doc comment for why the ordering is load-bearing and the
+  // nulls are spelled out rather than left blank.
+  const userOwnedTables: [table: string, orderBy: string | null][] = [
+    // resumes: the table ticket f4cfe8d is actually about -- the app locks
+    // these same rows in setSelectedResumesForScoring and
+    // linkPendingResumeToUser (src/db/queries.ts), both `ORDER BY id`.
+    ["resumes", "id"],
+    // PRIMARY KEY (user_id): one row per user, so there is no second row
+    // to invert an order against.
+    ["search_preferences", null],
+    // PRIMARY KEY (user_id, title_key) -- no id column, so title_key is
+    // what makes this deterministic. upsertSearchPreferences is the other
+    // writer (ticket 43b1ee8); it reaches these rows through INSERT ...
+    // ON CONFLICT and DELETE rather than an explicit FOR UPDATE, so there
+    // is no second ORDER BY to match today, and this one is what any
+    // future explicit lock has to agree with.
+    ["seen_job_titles", "title_key"],
+    ["search_runs", "id"],
+    // PRIMARY KEY (user_id) -- one row per user, as above.
+    ["application_preferences", null],
+    ["voluntary_disclosures", null],
+    ["applybot_jobs", "id"],
     // email_import_scans BEFORE email_import_messages: parents first,
     // matching the order the cascade itself works through, and the same
     // rule applications/status_events follow above. Both carry their own
     // user_id, so neither needs the join-through-a-parent treatment
     // status_events and application_resume_scores get.
-    "email_import_scans",
-    "email_import_messages",
-    "sessions",
-    "google_oauth_tokens",
-  ]) {
-    await client.query(`SELECT 1 FROM ${table} WHERE user_id = $1 FOR UPDATE`, [userId]);
+    ["email_import_scans", "id"],
+    // email_import_messages is locked by the app too -- src/email/import/
+    // store.ts's approveEmailImportCandidate takes the whole thread
+    // `ORDER BY id ASC` for exactly this reason. Same key, same direction.
+    ["email_import_messages", "id"],
+    ["sessions", "id"],
+    // PRIMARY KEY (user_id) -- one row per user, as above.
+    ["google_oauth_tokens", null],
+  ];
+  for (const [table, orderBy] of userOwnedTables) {
+    await client.query(
+      `SELECT 1 FROM ${table} WHERE user_id = $1${orderBy === null ? "" : ` ORDER BY ${orderBy}`} FOR UPDATE`,
+      [userId],
+    );
   }
 
   // application_resume_scores (ticket 2b94cb8) has no user_id of its own --
@@ -443,6 +504,7 @@ async function lockUserData(client: PoolClient, userId: string): Promise<void> {
     `SELECT 1 FROM application_resume_scores ars
        JOIN applications a ON a.id = ars.application_id
        WHERE a.user_id = $1
+       ORDER BY ars.application_id, ars.resume_id
        FOR UPDATE OF ars`,
     [userId],
   );
@@ -460,6 +522,7 @@ async function lockUserData(client: PoolClient, userId: string): Promise<void> {
     `SELECT 1 FROM tailored_resumes tr
        JOIN applications a ON a.id = tr.application_id
        WHERE a.user_id = $1
+       ORDER BY tr.id
        FOR UPDATE OF tr`,
     [userId],
   );
@@ -476,6 +539,7 @@ async function lockUserData(client: PoolClient, userId: string): Promise<void> {
     `SELECT 1 FROM application_postings ap
        JOIN applications a ON a.id = ap.application_id
        WHERE a.user_id = $1
+       ORDER BY ap.application_id
        FOR UPDATE OF ap`,
     [userId],
   );

@@ -39,8 +39,11 @@ import type { ScoringTarget } from "./run.js";
  *     the same gap and says "a re-score pass for (application, checked
  *     resume) pairs with no row would close that; see the follow-up ticket
  *     filed alongside this one" -- the unnamed follow-up is 50c8135, and
- *     this file is that pass. The race ITSELF is still its own open ticket
- *     and is NOT addressed here.
+ *     this file is that pass. The race ITSELF was never addressed here; it
+ *     was closed by ticket f4cfe8d, which made both write paths take the
+ *     users row (src/db/queries.ts). So this cause produces no NEW pairs,
+ *     but the pairs it already produced still need healing, which is what
+ *     this file does.
  *  3. A USER CHECKING A RESUME AFTER A SEARCH RUN. The applications
  *     already exist, so the newly checked resume has no row for ANY of
  *     them. This is not a failure mode at all, it is ordinary use, and it
@@ -54,7 +57,8 @@ import type { ScoringTarget } from "./run.js";
  * covers a cause nobody has thought of yet. It does NOT fix any of the
  * three causes: the drain timeout stays 8s (the ticket rules out raising
  * it -- a longer drain pushes against the real SIGKILL grace window), and
- * the f4cfe8d race stays open.
+ * the f4cfe8d race was open when this file was written (it has since been
+ * fixed in src/db/queries.ts, but not by anything here).
  *
  * -----------------------------------------------------------------------
  * WHEN IT RUNS, AND WHY THERE -- THE TRIGGER DECISION
