@@ -262,7 +262,7 @@ export async function importTrackerData(
   // that fallback can't tell it apart from a sibling entry in the same
   // export any better than it can tell it apart from an existing database
   // row. Scoping the original fix to NO_URL-vs-NO_URL missed exactly the
-  // shape tracker-export-README.md's Zillow warning describes: a posting
+  // shape tracker-export-README.md's posting-vs-referral warning describes: a posting
   // entry (has a URL) alongside a separate "heard from a referral" record
   // for the same role (no URL) -- those would otherwise silently merge via
   // the NO_URL entry's fallback match finding the job_url entry's newly
@@ -331,7 +331,7 @@ export async function importTrackerData(
           // (e.g. a "heard" record) ALONGSIDE a brand-new job_url entry
           // for the same company+role would let the job_url entry quietly
           // take over that no-URL application's history -- the exact
-          // Zillow-collision shape the field guide warned about, just
+          // same-company-same-role collision shape the field guide warned about, just
           // triggered a batch later than the mixA/mixB bugs: the takeover
           // was never reported, and the no-URL entry would be silently
           // and permanently skipped on every future run instead of ever

@@ -20,19 +20,18 @@ import { truncateTestTables } from "./helpers/test-db-guard.js";
 // requirements and reasoning as test/db.test.ts and test/applications.test.ts's
 // headers. See test/db.test.ts for setup steps if these fail to connect.
 //
-// Fixtures below are hand-built excerpts in the real tracker export's shape
-// (see tracker-export-README.md, gitignored, not committed) rather than a
-// copy of the real 140-entry file: the real file is Nicole's personal job-
-// search data and never gets committed, so a test that depended on it being
-// present would fail on any clean checkout/CI. The real file was read by
-// hand (see the ticket) to confirm the Zillow fixture below matches its
-// actual shape: two Zillow entries with no job_url, same company, but
-// DIFFERENT roles ("Senior Software Development Engineer - Big Data" vs.
-// "Warm intro from Ben") -- so they do NOT collide under (company, role)
+// Fixtures below are entirely synthetic, hand-built in the tracker export's
+// general shape (see tracker-export-README.md, gitignored, not committed)
+// rather than any copy of a real export: a real export is personal job-
+// search data and never gets committed, so a test that depended on one being
+// present would fail on any clean checkout/CI. The "Larkbridge" fixture
+// further down exists to exercise one shape the field guide calls out: two
+// entries for the same company, both missing job_url, with DIFFERENT role
+// strings -- one an ordinary posting title, the other a referral note (not
+// a posting at all) -- so they do NOT collide under (company, role)
 // fallback matching. The genuine-collision test further down instead
 // constructs a same-company-same-role pair by hand, to prove the "skip as
-// ambiguous" path actually works for the case the field guide warned about,
-// even though the real sample happens not to exercise it.
+// ambiguous" path actually works for that case too.
 // --------------------------------------------------------------------------
 
 const OWNER_EMAIL = "nicole@griesmeyer.org";
@@ -107,7 +106,7 @@ describe("buildNotes", () => {
   it("includes every sparse field that's present, labeled, without inventing a column per field", () => {
     const notes = buildNotes(
       entry({
-        co: "Zillow",
+        co: "Larkbridge",
         role: "SDE",
         status: "need",
         need: "Wait for referral",
@@ -177,10 +176,10 @@ describe("importTrackerData", () => {
     const user = await createUser(OWNER_EMAIL);
     const data = exportOf([
       entry({
-        co: "Honor",
+        co: "Northstar",
         role: "Senior Backend Engineer",
         status: "sent",
-        job_url: "https://job-boards.greenhouse.io/honor/jobs/8382000002",
+        job_url: "https://job-boards.greenhouse.io/northstar/jobs/1234567890",
       }),
     ]);
 
@@ -193,9 +192,9 @@ describe("importTrackerData", () => {
     );
     expect(rows.rows).toEqual([
       {
-        company: "Honor",
+        company: "Northstar",
         role: "Senior Backend Engineer",
-        job_url: "https://job-boards.greenhouse.io/honor/jobs/8382000002",
+        job_url: "https://job-boards.greenhouse.io/northstar/jobs/1234567890",
       },
     ]);
   });
@@ -207,14 +206,14 @@ describe("importTrackerData", () => {
     // must still find it.
     const existing = await createApplication({
       userId: user.id,
-      company: "  headway ",
-      role: "SENIOR APPLIED AI ENGINEER, AI PLATFORM",
+      company: "  meridian ",
+      role: "SENIOR MACHINE LEARNING ENGINEER, GROWTH TEAM",
     });
 
     const data = exportOf([
       entry({
-        co: "Headway",
-        role: "Senior Applied AI Engineer, AI Platform",
+        co: "Meridian",
+        role: "Senior Machine Learning Engineer, Growth Team",
         status: "sent", // was never given a status event yet -> treated as changed
         job_url: "NO_URL",
       }),
@@ -225,8 +224,8 @@ describe("importTrackerData", () => {
     expect(summary.created).toBe(0);
     expect(summary.updated).toEqual([
       {
-        company: "Headway",
-        role: "Senior Applied AI Engineer, AI Platform",
+        company: "Meridian",
+        role: "Senior Machine Learning Engineer, Growth Team",
         from: null,
         to: "applied",
       },
@@ -235,19 +234,19 @@ describe("importTrackerData", () => {
     expect(history.map((e) => e.status)).toEqual(["applied"]);
   });
 
-  it("resolves the Zillow-style case correctly: two distinct NO_URL entries for the same company " +
+  it("resolves the Larkbridge-style case correctly: two distinct NO_URL entries for the same company " +
     "but DIFFERENT roles never collide, each gets its own application", async () => {
     await createUser(OWNER_EMAIL);
     const data = exportOf([
       entry({
-        co: "Zillow",
-        role: "Senior Software Development Engineer - Big Data",
+        co: "Larkbridge",
+        role: "Senior Software Engineer - Recommendations Team",
         status: "need",
         job_url: "NO_URL",
       }),
       entry({
-        co: "Zillow",
-        role: "Warm intro from Ben",
+        co: "Larkbridge",
+        role: "Warm intro from Jordan",
         status: "heard",
         job_url: "NO_URL",
       }),
@@ -265,9 +264,10 @@ describe("importTrackerData", () => {
     const user = await createUser(OWNER_EMAIL);
     // Two existing applications that really do share the same normalized
     // company+role (e.g. two separate manual entries, or two different
-    // postings for an identical title) -- exactly the scenario the field
-    // guide's Zillow warning was about, constructed by hand since the
-    // real sample file doesn't happen to contain an actual collision.
+    // postings for an identical title) -- exactly the same-company-same-role
+    // collision shape the field guide warns about, constructed by hand since
+    // a same-company-different-role fixture like the one above doesn't
+    // happen to exercise it.
     await createApplication({ userId: user.id, company: "Acme Corp", role: "Backend Engineer" });
     await createApplication({ userId: user.id, company: "Acme Corp", role: "Backend Engineer" });
 
@@ -346,27 +346,32 @@ describe("importTrackerData", () => {
     await createUser(OWNER_EMAIL);
     const data = exportOf([
       entry({
-        co: "Honor",
+        co: "Northstar",
         role: "Backend Engineer",
         status: "sent",
-        job_url: "https://honor.example/1",
+        job_url: "https://northstar.example/1",
       }),
       entry({
-        co: "Fictiv",
+        co: "Forgeworks",
         role: "Platform Engineer",
         status: "backlog",
-        job_url: "https://fictiv.example/2",
+        job_url: "https://forgeworks.example/2",
       }),
-      entry({ co: "Headway", role: "AI Engineer", status: "short", job_url: "NO_URL" }),
-      entry({ co: "Amperity", role: "SDE II", status: "closed", job_url: "NO_URL" }),
+      entry({ co: "Meridian", role: "AI Engineer", status: "short", job_url: "NO_URL" }),
+      entry({ co: "Datavane", role: "SDE II", status: "closed", job_url: "NO_URL" }),
       entry({
-        co: "People Inc",
+        co: "Civitas Inc",
         role: "SWE 1",
         status: "rejected",
-        job_url: "https://people.example/3",
+        job_url: "https://civitas.example/3",
       }),
-      entry({ co: "Zillow", role: "Senior SDE - Big Data", status: "need", job_url: "NO_URL" }),
-      entry({ co: "Zillow", role: "Warm intro from Ben", status: "heard", job_url: "NO_URL" }),
+      entry({ co: "Larkbridge", role: "Senior SDE - Big Data", status: "need", job_url: "NO_URL" }),
+      entry({
+        co: "Larkbridge",
+        role: "Warm intro from Jordan",
+        status: "heard",
+        job_url: "NO_URL",
+      }),
     ]);
 
     const first = await importTrackerData(data, OWNER_EMAIL);
@@ -430,7 +435,7 @@ describe("importTrackerData", () => {
     await createUser(OWNER_EMAIL);
     // Exactly the reviewer's repro shape: a URL'd posting entry plus a
     // separate no-URL "heard back" record for the same role -- the
-    // scenario tracker-export-README.md's Zillow warning describes.
+    // scenario tracker-export-README.md's posting-vs-referral warning describes.
     const data = exportOf([
       entry({ co: "MixCo", role: "Eng", status: "heard", job_url: "NO_URL" }),
       entry({ co: "MixCo", role: "Eng", status: "sent", job_url: "https://mixco.example/1" }),
@@ -471,7 +476,7 @@ describe("importTrackerData", () => {
     // An earlier export already created a no-URL application (e.g. a
     // "heard from a referral" record with no link).
     const earlierExport = exportOf([
-      entry({ co: "ZillowC", role: "Eng", status: "heard", job_url: "NO_URL" }),
+      entry({ co: "LarkbridgeC", role: "Eng", status: "heard", job_url: "NO_URL" }),
     ]);
     const earlier = await importTrackerData(earlierExport, OWNER_EMAIL);
     expect(earlier.created).toBe(1);
@@ -482,11 +487,16 @@ describe("importTrackerData", () => {
     // company+role. The job_url entry's direct lookup misses (it's a
     // new URL), so it would otherwise fall back to backfilling the
     // existing no-URL application -- exactly the ambiguous collision
-    // the field guide's Zillow warning describes, just surfacing a
+    // the field guide's posting-vs-referral warning describes, just surfacing a
     // batch later than it would for two brand-new entries.
     const laterExport = exportOf([
-      entry({ co: "ZillowC", role: "Eng", status: "heard", job_url: "NO_URL" }),
-      entry({ co: "ZillowC", role: "Eng", status: "sent", job_url: "https://zillowc.example/1" }),
+      entry({ co: "LarkbridgeC", role: "Eng", status: "heard", job_url: "NO_URL" }),
+      entry({
+        co: "LarkbridgeC",
+        role: "Eng",
+        status: "sent",
+        job_url: "https://larkbridgec.example/1",
+      }),
     ]);
 
     for (let i = 0; i < 3; i++) {
@@ -500,7 +510,7 @@ describe("importTrackerData", () => {
       expect(result.unchanged).toBe(0);
       expect(result.skippedAmbiguous).toHaveLength(2);
       for (const skipped of result.skippedAmbiguous) {
-        expect(skipped).toMatchObject({ company: "ZillowC", role: "Eng" });
+        expect(skipped).toMatchObject({ company: "LarkbridgeC", role: "Eng" });
       }
 
       // The pre-existing no-URL application's history is untouched:
@@ -555,9 +565,9 @@ describe("importTrackerData", () => {
   it("review fix #3: an entry that used to be NO_URL and now has a real job_url backfills " +
     "the existing no-URL application's job_url instead of creating a duplicate", async () => {
     const user = await createUser(OWNER_EMAIL);
-    // First export: Fictiv/Platform Engineer has no link yet.
+    // First export: Forgeworks/Platform Engineer has no link yet.
     const firstExport = exportOf([
-      entry({ co: "Fictiv", role: "Platform Engineer", status: "backlog", job_url: "NO_URL" }),
+      entry({ co: "Forgeworks", role: "Platform Engineer", status: "backlog", job_url: "NO_URL" }),
     ]);
     const first = await importTrackerData(firstExport, OWNER_EMAIL);
     expect(first.created).toBe(1);
@@ -567,10 +577,10 @@ describe("importTrackerData", () => {
     // status has moved on to "sent".
     const secondExport = exportOf([
       entry({
-        co: "Fictiv",
+        co: "Forgeworks",
         role: "Platform Engineer",
         status: "sent",
-        job_url: "https://fictiv.example/platform-engineer",
+        job_url: "https://forgeworks.example/platform-engineer",
       }),
     ]);
     const second = await importTrackerData(secondExport, OWNER_EMAIL);
@@ -580,14 +590,16 @@ describe("importTrackerData", () => {
     expect(await countRows("applications")).toBe(1);
     expect(second.created).toBe(0);
     expect(second.updated).toEqual([
-      { company: "Fictiv", role: "Platform Engineer", from: "backlog", to: "applied" },
+      { company: "Forgeworks", role: "Platform Engineer", from: "backlog", to: "applied" },
     ]);
 
     const applications = await pool.query<{ job_url: string | null }>(
       "SELECT job_url FROM applications WHERE user_id = $1",
       [user.id],
     );
-    expect(applications.rows).toEqual([{ job_url: "https://fictiv.example/platform-engineer" }]);
+    expect(applications.rows).toEqual([
+      { job_url: "https://forgeworks.example/platform-engineer" },
+    ]);
 
     // A third run of the SAME (second) export must now be a true no-op:
     // the direct job_url lookup finds it this time, so idempotency holds.
