@@ -200,11 +200,13 @@ describe("DELETE /applications/:id (ticket 945e806)", () => {
     // the cascade unnoticed -- which is the difference between "we tested the
     // cascade" and "the cascade cannot change without us hearing about it".
     //
-    // 'c' is CASCADE and 'n' is SET NULL (pg_constraint.confdeltype). Both
-    // are deliberate and the single 'n' is this ticket's whole point: see
-    // migration 1798300000000 on why destroying an imported message's
-    // classifier verdict along with its application turned delete into a
-    // paid-for loop.
+    // 'c' is CASCADE and 'n' is SET NULL (pg_constraint.confdeltype). Every
+    // one is deliberate, and the two 'n's are the same decision made twice:
+    // migration 1798300000000 (ticket 945e806) on why destroying an imported
+    // message's classifier VERDICT along with its application turned delete
+    // into a paid-for loop, and migration 1798500000000 (ticket 904e7bc) on
+    // why destroying the record that the same email has already MOVED a
+    // status would make the next scan apply the same rejection again.
     //
     // A new child table makes this fail with its own name in the diff, which
     // is the moment to decide whether its rows SHOULD go with an application
@@ -226,8 +228,9 @@ describe("DELETE /applications/:id (ticket 945e806)", () => {
       { fk: "application_postings.application_id", on_delete: "c" },
       { fk: "application_resume_scores.application_id", on_delete: "c" },
       { fk: "applybot_jobs.application_id", on_delete: "c" },
-      // THE ONE THAT MUST NOT CASCADE (ticket 945e806).
+      // THE TWO THAT MUST NOT CASCADE (tickets 945e806 and 904e7bc).
       { fk: "email_import_messages.application_id", on_delete: "n" },
+      { fk: "email_import_messages.status_application_id", on_delete: "n" },
       { fk: "status_events.application_id", on_delete: "c" },
       { fk: "tailored_resumes.application_id", on_delete: "c" },
     ]);

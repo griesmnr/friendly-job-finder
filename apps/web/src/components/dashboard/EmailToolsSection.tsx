@@ -1,4 +1,10 @@
-import type { ApplicationStatus, EmailImportCandidateResponse } from "@friendly-job-finder/shared";
+import {
+  type ApplicationStatus,
+  type EmailImportCandidateResponse,
+  type EmailStatusChoiceResponse,
+  type EmailStatusUpdateResponse,
+  NAME_UPDATED_APPLICATIONS_UP_TO,
+} from "@friendly-job-finder/shared";
 import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -7,6 +13,7 @@ import {
   type EmailImportScanResult,
   approveEmailImportCandidate,
   googleSignInUrl,
+  pickEmailStatusUpdate,
   resumeEmailImportScan,
   startEmailImportScan,
 } from "@/lib/api";
@@ -14,96 +21,189 @@ import { roleLabel } from "@/lib/unknownRole";
 import { cn } from "@/lib/utils";
 
 /**
- * TICKET 0022243 -- this file renamed from GmailScaffoldSection.tsx and its
- * import half went from a hard-coded fixture to the real
- * apps/api/src/email/import/routes.ts endpoints. The status-check half
- * (CHECK_OUTCOMES etc. below) did NOT: 904e7bc, the ticket that would make
- * "Update job statuses from email" real, is explicitly out of this
- * ticket's scope, so that button is still exactly the scaffold ticket
- * bc73c22 built -- same fixed rotation, same setTimeout, same honest
- * "no_changes first" ordering. See that section's own comment further
- * down for the unchanged reasoning.
+ * ONE BUTTON: "Update from email" (ticket 904e7bc, Nicole's decision of
+ * 2026-12-22, superseding the two-button design).
+ *
+ * This file used to carry two buttons -- a real email IMPORT (ticket 0022243)
+ * and a fixture STATUS CHECK whose backend did not exist. 904e7bc built the
+ * backend and Nicole collapsed the two into one:
+ *
+ *   > Update from email
+ *   > We'll look through your recent email for job applications you've made
+ *   > and any updates on ones you're already tracking.
+ *
+ * (Her approved copy, verbatim, and rendered verbatim below. She chose
+ * "Update from email" over "Catch up from email" and "Sync with email".)
  *
  * ==========================================================================
- * WHY THE GATE (GMAIL_UI_SCAFFOLD_ENABLED, lib/features.ts) STAYS, RENAMED
+ * WHY ONE BUTTON IS A BETTER DESIGN AND NOT JUST A TIDIER ONE
  * ==========================================================================
  *
- * The ticket's instruction was explicit: don't leave a flag NAMED
- * "scaffold" gating a SHIPPED feature. Two ways to satisfy that were on
- * the table -- retire the flag outright, or keep a flag with an honest
- * name. Retiring it was rejected: this section still contains one
- * genuinely-unfinished sibling (the status-check button above), and
- * shipping that fixture to every real user the moment this ticket merges
- * would be worse than the thing the instruction is warning against. Two
- * independent flags (one per button) was also on the table and rejected as
- * unrequested scope growth -- nothing about the settled design calls for
- * the two buttons to be independently gated, and the dispatch ticket asks
- * for scope discipline, not a new axis of control Nicole never asked for.
+ * She spotted the ordering dependency first -- "hopefully somebody does the
+ * import work before they do the status update work", because running status
+ * first means fewer applications exist and more status emails match nothing.
+ * The resolution dissolves the problem instead of solving it: BOTH halves read
+ * the same emails. One scan fetches and classifies each message in the window
+ * exactly once; what differs is only what happens to the verdict. An email
+ * about an application we do not have creates one; an email about one we DO
+ * have moves its status. So one pass does both, in the right order, and two
+ * buttons would have meant two sets of Gmail fetches and -- at the window
+ * boundary -- the risk of paying to classify one message twice.
  *
- * So: ONE flag remains, renamed GMAIL_EMAIL_TOOLS_UI_ENABLED (lib/features.ts),
- * gating this whole section exactly as GMAIL_UI_SCAFFOLD_ENABLED did --
- * still `false` as the committed default, with Nicole's working copy
- * flipping it to `true` so she sees the real import flow the moment this
- * lands (her note on the ticket). What changed is what the flag MEANS: not
- * "this is a UI preview with no backend," but "this section still carries
- * an unfinished sibling feature." Retire it for real once 904e7bc ships
- * the status-check button's real backend -- at that point every button
- * behind this gate is real and the gate has nothing left to justify it.
+ * ==========================================================================
+ * WHAT THIS COMPONENT RENDERS, AND WHAT IT DOES NOT DECIDE
+ * ==========================================================================
+ *
+ * Four things can come back from a scan, and each has exactly one shape here:
+ *
+ *  1. STATUS UPDATES ALREADY APPLIED (`statusUpdates`) -- named in the result
+ *     line, up to NAME_UPDATED_APPLICATIONS_UP_TO of them, counted beyond it.
+ *     These were applied by the server, with no asking, because each matched
+ *     exactly one application. Nothing here can approve or undo one.
+ *  2. AMBIGUOUS STATUS EMAILS (`statusChoices`) -- a short list of candidate
+ *     applications and NOTHING has happened to any of them. She picks; the
+ *     pick endpoint applies it. "Approving a change she was always going to
+ *     approve is pure friction; approving a CHOICE BETWEEN CANDIDATES is her
+ *     supplying knowledge the system does not have."
+ *  3. APPLICATIONS TO CREATE (`rows`) -- the import half, unchanged from
+ *     ticket 0022243 down to the last data-testid.
+ *  4. NOTHING (`no changes`) -- the normal outcome, said plainly.
+ *
+ * The component chooses no policy of its own. Whether a status change was
+ * automatic or ambiguous, whether a transition was legal, and which
+ * applications a given email could be about are all decided by apps/api and
+ * arrive decided -- see apps/api/src/email/import/status-updates.ts.
+ *
+ * ==========================================================================
+ * WHY THE GATE (GMAIL_EMAIL_TOOLS_UI_ENABLED, lib/features.ts) STILL STANDS
+ * ==========================================================================
+ *
+ * Its documented retirement condition ("retire this flag for real once
+ * 904e7bc ships the status-check button's real backend") is now MET: there is
+ * no fixture left behind this gate. It is kept anyway, and that is a
+ * deliberate decision rather than an oversight -- flipping it does not merely
+ * tidy a flag, it SHIPS this whole section to every real user, and that is
+ * Nicole's call to make and not this ticket's. The flag's justification has
+ * changed from "this hides an unfinished feature" to "this is the switch that
+ * launches a finished one", and it should be retired by whoever decides to
+ * launch it.
  *
  * The second gate, `lastSearchRun !== null`, is unchanged and is not this
  * component's concern -- see DashboardPage.tsx's own comment at the call
  * site.
  */
 
-type CheckOutcome =
-  | { kind: "no_changes" }
-  | { kind: "updated"; company: string; role: string; newStatusLabel: string }
-  | { kind: "unsure"; unmatchedCount: number };
-
 /**
- * Fixed rotation, not random: a scaffold used for UX review has to be
- * deterministic so the same click always shows the same next state, and so
- * a test can assert on it. "no_changes" first on purpose -- 904e7bc says
- * plainly that is what the real check will find most of the time.
+ * Status labels this section has to show.
+ *
+ * TWO of these are what an email can SET -- `applied` and `rejected`, the only
+ * values apps/api's statusForCategory can return. The rest are needed as of
+ * ticket 904e7bc for a different job: a status choice names each candidate
+ * application's CURRENT status, so she can tell the one at `interviewing`
+ * from the one already `rejected`, and that can be any of the nine.
+ *
+ * A `Record`, not a `Partial<Record>`, now that it has to be total: an
+ * ApplicationStatus added to packages/shared without a label here is a compile
+ * error rather than a raw enum value appearing on screen. Still not a shared
+ * import of DashboardPage's STATUS_META, which is private to that file and
+ * carries colours and ordering this section has no use for.
  */
-const CHECK_OUTCOMES: readonly CheckOutcome[] = [
-  { kind: "no_changes" },
-  { kind: "updated", company: "Vercel", role: "Platform Engineer", newStatusLabel: "Heard back" },
-  { kind: "unsure", unmatchedCount: 1 },
-];
-
-/** Purely cosmetic delay so the spinner state is actually visible to a human looking at this page. */
-const FAKE_DELAY_MS = 700;
-
-function readableCheckOutcome(outcome: CheckOutcome): string {
-  switch (outcome.kind) {
-    case "no_changes":
-      return "no changes";
-    case "updated":
-      return "updated 1 application";
-    case "unsure":
-      return `no changes (${outcome.unmatchedCount} email${outcome.unmatchedCount === 1 ? "" : "s"} couldn't be matched confidently)`;
-  }
-}
-
-/**
- * "collapsed" is its own phase, distinct from "idle", even though the two
- * render identically (buttons only, nothing else) -- see ticket 260d8e7's
- * full reasoning, carried over unchanged from the scaffold.
- */
-type CheckPhase = "idle" | "checking" | "checked" | "collapsed";
-
-/** Server-chosen status labels this section ever has to show -- today
- * exactly the two values apps/api's statusForCategory can return. Not the
- * full nine-status map DashboardPage's STATUS_META owns, on purpose: that
- * map is private to DashboardPage, and this section needs only these two. */
-const IMPORT_STATUS_LABELS: Partial<Record<ApplicationStatus, string>> = {
+const IMPORT_STATUS_LABELS: Record<ApplicationStatus, string> = {
+  backlog: "Backlog",
+  needs_action: "Needs action",
   applied: "Applied",
+  heard_back: "Heard back",
+  interviewing: "Interviewing",
+  offer: "Offer",
   rejected: "Rejected",
+  closed: "Closed",
+  not_interested: "Not interested",
 };
 
 function importStatusLabel(status: ApplicationStatus): string {
   return IMPORT_STATUS_LABELS[status] ?? status;
+}
+
+/** "Company -- Role", with an unknown title spelled out rather than left as
+ * a blank (ticket a4a782c). One helper so the result line, the choice list
+ * and the create list all name an application the same way. */
+function applicationLabel(company: string, role: string | null): string {
+  return `${company} -- ${roleLabel(role)}`;
+}
+
+/**
+ * THE NAMES OF THE UPDATED APPLICATIONS, as one readable fragment -- or a
+ * COUNT once there are more than NAME_UPDATED_APPLICATIONS_UP_TO of them.
+ *
+ * This is Nicole's feedback item 7 (060931e), answered: "lets be specific
+ * about which job application is updated when we checked for status updates
+ * instead of just saying we updated 1 application. Idk what to do if many are
+ * updated, that might make a mess."
+ *
+ * So: name them when few, count them when many. The threshold is THREE and
+ * lives in packages/shared (mirroring apps/api's own constant, where the
+ * reasoning is written out) rather than as a literal here -- the number is a
+ * product decision about how one line reads, not a rendering detail.
+ *
+ * The response always carries every name; this function is the only place
+ * that decides how many of them to say.
+ */
+function updatedApplicationsFragment(updates: readonly EmailStatusUpdateResponse[]): string {
+  if (updates.length > NAME_UPDATED_APPLICATIONS_UP_TO) {
+    return `updated ${updates.length} applications`;
+  }
+  const names = updates.map((update) => applicationLabel(update.company, update.role));
+  if (names.length === 1) return `updated ${names[0]}`;
+  // "A, B and C" -- an Oxford-comma-free list, because the names themselves
+  // contain commas often enough ("Engineer, Senior") that one more would read
+  // as part of a title.
+  return `updated ${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+/** The three shapes the one-line result can take. Kept as the SAME three
+ * values the previous (fixture) status line published through
+ * `data-outcome`, because they are the honest vocabulary for this feature and
+ * the tests, the copy and Nicole's own reading of it are all built on them. */
+type CheckOutcomeKind = "no_changes" | "updated" | "unsure";
+
+interface CheckOutcome {
+  kind: CheckOutcomeKind;
+  text: string;
+}
+
+/**
+ * WHAT THE SCAN DID, IN ONE LINE, modelled on the search's own
+ * ("Manual search - Dec 16, 2:16 PM - Found 16 new") because it answers the
+ * same question and should not invent a second vocabulary for it.
+ *
+ * "NO CHANGES IS NORMAL" IS THE WHOLE POSTURE HERE, and it survives from the
+ * scaffold rounds unchanged: this feature will legitimately find nothing most
+ * of the time, and a tracker that silently changes nothing is
+ * indistinguishable from a broken one. So "no changes" is stated plainly, and
+ * the honest uncertain count is stated with it rather than hidden.
+ *
+ * ORDER MATTERS. Updates win over the uncertain count: something DID happen,
+ * and leading with what could not be read would bury it. An uncertain count
+ * with no updates is `unsure` -- still "no changes", with the reason.
+ *
+ * `statusChoices` deliberately do NOT make this line read as "updated".
+ * Nothing has happened to them; the line stays honest and the choices render
+ * underneath it as the question they are.
+ */
+function readableCheckOutcome(
+  updates: readonly EmailStatusUpdateResponse[],
+  uncertainCount: number,
+): CheckOutcome {
+  if (updates.length > 0) {
+    return { kind: "updated", text: updatedApplicationsFragment(updates) };
+  }
+  if (uncertainCount > 0) {
+    return {
+      kind: "unsure",
+      text: `no changes (${uncertainCount} email${uncertainCount === 1 ? "" : "s"} couldn't be matched confidently)`,
+    };
+  }
+  return { kind: "no_changes", text: "no changes" };
 }
 
 /**
@@ -160,49 +260,42 @@ interface ScanProgress {
   complete: boolean;
   remaining: number;
   examinedCount: number;
+  /** Ticket 904e7bc. Replaced wholesale by each step's response rather than
+   * accumulated: the server rebuilds the full picture on every step from
+   * stored facts, so the latest response IS the whole answer, and merging
+   * would double-count an update that two steps both report. */
+  statusUpdates: EmailStatusUpdateResponse[];
+  statusChoices: EmailStatusChoiceResponse[];
 }
 
 type ImportPhase = "idle" | "scanning" | "reconsent" | "error";
 
+/** ONE STATUS CHOICE'S LOCAL STATE (ticket 904e7bc). Mirrors RowDecision's
+ * asymmetry for the same reason: picking calls the network and there is no
+ * un-pick, so a picked choice is final on this screen. */
+type ChoiceDecision =
+  | { kind: "pending" }
+  | { kind: "picking" }
+  | { kind: "picked"; company: string; role: string | null; status: ApplicationStatus }
+  | { kind: "picked_already" }
+  | { kind: "error"; message: string };
+
+function pickFailureMessage(code: string): string {
+  switch (code as EmailImportFailureCode) {
+    case "status_change_refused":
+      return "That application's status can't be changed by this email, so nothing changed.";
+    case "not_a_status_candidate":
+      return "That application isn't one this email could be about, so nothing changed.";
+    case "not_a_status_update":
+    case "candidate_not_found":
+      return "This email isn't available to apply anymore.";
+    default:
+      return "Couldn't update that one just now. Try again.";
+  }
+}
+
 export function EmailToolsSection() {
-  // ---- Status-check sub-section (previews ticket 904e7bc; UNCHANGED) ----
-  const [checkPhase, setCheckPhase] = useState<CheckPhase>("idle");
-  const [checkOutcomeIndex, setCheckOutcomeIndex] = useState<number | null>(null);
-  const nextOutcomeIndexRef = useRef(0);
-  const checkTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-
-  useEffect(() => {
-    return () => {
-      if (checkTimerRef.current !== undefined) clearTimeout(checkTimerRef.current);
-    };
-  }, []);
-
-  function runCheck() {
-    if (checkTimerRef.current !== undefined) clearTimeout(checkTimerRef.current);
-    setCheckPhase("checking");
-    checkTimerRef.current = setTimeout(() => {
-      const index = nextOutcomeIndexRef.current;
-      nextOutcomeIndexRef.current = (index + 1) % CHECK_OUTCOMES.length;
-      setCheckOutcomeIndex(index);
-      setCheckPhase("checked");
-    }, FAKE_DELAY_MS);
-  }
-
-  function handleCheckButtonClick() {
-    if (checkPhase === "checked") {
-      setCheckPhase("collapsed");
-      return;
-    }
-    runCheck();
-  }
-
-  const currentOutcome = checkOutcomeIndex !== null ? CHECK_OUTCOMES[checkOutcomeIndex] : null;
-  const checkStatusLine =
-    checkPhase === "checked" && currentOutcome !== null
-      ? `Checked just now · ${readableCheckOutcome(currentOutcome)}`
-      : null;
-
-  // ---- Email-import sub-section (ticket c7015f7 -- REAL as of 0022243) ----
+  // ---- The scan: both halves, one button (ticket 904e7bc) ----
 
   const [importPhase, setImportPhase] = useState<ImportPhase>("idle");
   const [importErrorMessage, setImportErrorMessage] = useState<string | null>(null);
@@ -219,6 +312,9 @@ export function EmailToolsSection() {
   // this screen.
   const [rowOrder, setRowOrder] = useState<string[]>([]);
   const [decisions, setDecisions] = useState<Record<string, RowDecision>>({});
+  /** Per-choice state (ticket 904e7bc). Keyed by the message row id the
+   * server reports, the same handle the pick endpoint takes. */
+  const [choiceDecisions, setChoiceDecisions] = useState<Record<string, ChoiceDecision>>({});
 
   /**
    * GUARDS THE STEPPING LOOP against two things happening after an await:
@@ -239,6 +335,7 @@ export function EmailToolsSection() {
     setCandidatesById({});
     setRowOrder([]);
     setDecisions({});
+    setChoiceDecisions({});
   }
 
   useEffect(() => {
@@ -255,6 +352,8 @@ export function EmailToolsSection() {
     complete: boolean;
     remaining: number;
     examinedCount: number;
+    statusUpdates: EmailStatusUpdateResponse[];
+    statusChoices: EmailStatusChoiceResponse[];
   }) {
     if (data.rows.length > 0) {
       setCandidatesById((previous) => {
@@ -274,6 +373,14 @@ export function EmailToolsSection() {
       complete: data.complete,
       remaining: data.remaining,
       examinedCount: data.examinedCount,
+      // REPLACED, NOT MERGED. The server recomputes both of these from stored
+      // facts on every step over the whole scan, so the newest response is
+      // already the complete picture -- accumulating would report one update
+      // twice the moment a second step re-reported it, which is exactly the
+      // double-count `status_applied_at` exists to make impossible
+      // server-side.
+      statusUpdates: data.statusUpdates,
+      statusChoices: data.statusChoices,
     });
   }
 
@@ -343,6 +450,7 @@ export function EmailToolsSection() {
     setCandidatesById({});
     setRowOrder([]);
     setDecisions({});
+    setChoiceDecisions({});
     void runScanSteps(generation, () => startEmailImportScan());
   }
 
@@ -352,6 +460,68 @@ export function EmailToolsSection() {
    * server-side even though this screen forgets it). */
   function handleDoneWithImport() {
     resetImportState();
+  }
+
+  /**
+   * THE ONE BUTTON (ticket 904e7bc).
+   *
+   * COLLAPSE ON A SECOND CLICK is carried over unchanged from the scaffold
+   * rounds (ticket 260d8e7) and is the reason this is not simply
+   * `handleStartImportScan`: once a settled result is on screen, the button
+   * puts it away rather than paying for a second scan she did not ask for.
+   *
+   * Collapsing IS "Done" -- the same resetImportState, not a second kind of
+   * hiding. The scaffold needed `collapsed` as a phase distinct from `idle`
+   * only because it had a fixed rotation that a collapse must not advance;
+   * with a real scan there is no rotation to desync, so a click from a
+   * collapsed state is simply a fresh scan, which is what it always meant.
+   *
+   * A click during `reconsent` or `error` RETRIES rather than collapsing:
+   * there is no result to put away, and "try again" is the only thing that
+   * button can usefully mean in those states.
+   */
+  function handleUpdateFromEmailClick() {
+    // `hasFoundAnything` itself is derived further down, after the handlers;
+    // spelled out here rather than hoisting the whole derivation past them,
+    // and kept as one expression so there is no second definition of "there
+    // is something on screen".
+    const showingResults = rowOrder.length > 0 || progress !== null;
+    if (importPhase === "idle" && showingResults) {
+      resetImportState();
+      return;
+    }
+    handleStartImportScan();
+  }
+
+  async function handlePickStatusChoice(messageId: string, applicationId: string) {
+    const current = choiceDecisions[messageId]?.kind ?? "pending";
+    // No un-pick, for exactly RowDecision's reason: the pick writes a status
+    // event server-side and there is no endpoint that takes one back.
+    if (current === "picking" || current === "picked" || current === "picked_already") return;
+
+    setChoiceDecisions((previous) => ({ ...previous, [messageId]: { kind: "picking" } }));
+    const result = await pickEmailStatusUpdate(messageId, applicationId);
+
+    setChoiceDecisions((previous) => {
+      if (!result.ok) {
+        return {
+          ...previous,
+          [messageId]: { kind: "error", message: pickFailureMessage(result.code) },
+        };
+      }
+      if (!result.updated) {
+        return { ...previous, [messageId]: { kind: "picked_already" } };
+      }
+      return {
+        ...previous,
+        [messageId]: {
+          kind: "picked",
+          company: result.company,
+          role: result.role,
+          status: result.status,
+        },
+      };
+    });
   }
 
   async function handleApproveRow(id: string) {
@@ -397,18 +567,30 @@ export function EmailToolsSection() {
 
   const scanning = importPhase === "scanning";
   const hasFoundAnything = rowOrder.length > 0 || progress !== null;
+  /** The settled result line: only once the walk has STOPPED, so the count it
+   * names cannot be a half-walked one. A scan still stepping shows its own
+   * in-flight line further down instead. */
+  const checkOutcome =
+    !scanning && progress !== null
+      ? readableCheckOutcome(progress.statusUpdates, progress.uncertainCount)
+      : null;
+  const statusChoices = progress?.statusChoices ?? [];
 
   return (
     <div data-testid="email-tools-section" className="flex flex-col gap-4">
-      {/* The whole ask: just the two buttons, side by side, nothing explaining them. */}
-      <div className="flex flex-wrap items-center gap-2">
+      {/*
+        ONE BUTTON, and the helper text Nicole approved verbatim underneath it
+        (ticket 904e7bc). The copy is the deliverable here as much as the
+        behaviour is -- see this file's header for the full decision.
+      */}
+      <div className="flex flex-col items-start gap-1">
         <Button
           type="button"
           size="sm"
           variant="secondary"
-          data-testid="gmail-import-scan-button"
+          data-testid="gmail-email-update-button"
           disabled={scanning}
-          onClick={handleStartImportScan}
+          onClick={handleUpdateFromEmailClick}
         >
           {scanning && (
             <span
@@ -417,45 +599,21 @@ export function EmailToolsSection() {
               className="mr-2 h-3 w-3 animate-spin rounded-full border-2 border-current border-t-transparent"
             />
           )}
-          {scanning ? "Scanning your inbox..." : "Import applications from email"}
+          {scanning ? "Checking your email..." : "Update from email"}
         </Button>
-        <Button
-          type="button"
-          size="sm"
-          variant="secondary"
-          data-testid="gmail-manual-check-button"
-          disabled={checkPhase === "checking"}
-          onClick={handleCheckButtonClick}
-        >
-          {checkPhase === "checking" && (
-            <span
-              aria-hidden="true"
-              data-testid="gmail-check-spinner"
-              className="mr-2 h-3 w-3 animate-spin rounded-full border-2 border-current border-t-transparent"
-            />
-          )}
-          {checkPhase === "checking" ? "Checking email..." : "Update job statuses from email"}
-        </Button>
+        <p className="text-sm text-muted-foreground" data-testid="gmail-email-update-helper">
+          We'll look through your recent email for job applications you've made and any updates on
+          ones you're already tracking.
+        </p>
       </div>
 
-      {checkPhase === "checking" ? (
-        <p
-          className="text-sm font-medium"
-          data-testid="gmail-check-checking"
-          // biome-ignore lint/a11y/useSemanticElements: async-status live region, matching the same choice already made for TailoredResumeDialog's loading state.
-          role="status"
-        >
-          Checking email to update job statuses...
-        </p>
-      ) : null}
-
-      {checkPhase === "checked" && checkStatusLine && currentOutcome ? (
+      {checkOutcome !== null ? (
         <p
           className="text-sm text-muted-foreground"
           data-testid="gmail-check-status-line"
-          data-outcome={currentOutcome.kind}
+          data-outcome={checkOutcome.kind}
         >
-          {checkStatusLine}
+          Checked just now · {checkOutcome.text}
         </p>
       ) : null}
 
@@ -500,6 +658,166 @@ export function EmailToolsSection() {
         <p className="text-sm text-destructive" data-testid="gmail-import-error" role="alert">
           {importErrorMessage}
         </p>
+      ) : null}
+
+      {/*
+        AMBIGUOUS STATUS EMAILS (ticket 904e7bc) -- "press -> list -> decide
+        -> Done", the pattern Nicole already accepted, applied to the one
+        question the system genuinely cannot answer: WHICH of several
+        applications at this employer is this email about.
+
+        NOTHING HAS HAPPENED TO ANY OF THESE, and the copy says so in those
+        words. Rendered as its own block above the create list rather than
+        inside it, because a choice is not a candidate: there is no Approve
+        and no Reject here, only the applications themselves and an escape.
+      */}
+      {statusChoices.length > 0 ? (
+        <div data-testid="gmail-status-choices" className="flex flex-col gap-2">
+          <p className="text-sm text-muted-foreground" data-testid="gmail-status-choices-summary">
+            {statusChoices.length} email{statusChoices.length === 1 ? "" : "s"} could be about more
+            than one of your applications, so nothing was changed. Which{" "}
+            {statusChoices.length === 1 ? "is it" : "are they"} about?
+          </p>
+          <ul className="flex flex-col gap-2">
+            {statusChoices.map((choice) => {
+              const decision = choiceDecisions[choice.messageId] ?? { kind: "pending" };
+              // "Add it as a new application" goes through the ORDINARY approve
+              // path and therefore lands in `decisions`, not here -- so both
+              // maps have to be consulted to know whether this choice is
+              // finished. Without the second half the buttons would stay live
+              // after she had already added a new row, and a candidate click
+              // would then get a bare "isn't available anymore" from a server
+              // that is right and unhelpful.
+              const rowDecision = decisions[choice.messageId];
+              const settled =
+                decision.kind === "picked" ||
+                decision.kind === "picked_already" ||
+                rowDecision?.kind === "approved";
+              const busy = decision.kind === "picking" || rowDecision?.kind === "approving";
+              return (
+                <li
+                  key={choice.messageId}
+                  data-testid="gmail-status-choice"
+                  data-decision={decision.kind}
+                  className={cn(
+                    "rounded-md border p-3 text-sm transition-colors",
+                    settled && "border-emerald-600/60 bg-emerald-600/10",
+                  )}
+                >
+                  <p className="font-medium">
+                    {applicationLabel(choice.company, choice.role)} &mdash;{" "}
+                    {importStatusLabel(choice.status).toLowerCase()}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    Email from {choice.sender} · {new Date(choice.receivedAt).toLocaleDateString()}
+                  </p>
+                  {decision.kind === "picked" ? (
+                    <p
+                      className="text-xs font-medium text-emerald-700 dark:text-emerald-400"
+                      data-testid="gmail-status-choice-result"
+                      data-status="updated"
+                    >
+                      {applicationLabel(decision.company, decision.role)} is now{" "}
+                      {importStatusLabel(decision.status)}.
+                    </p>
+                  ) : decision.kind === "picked_already" ? (
+                    <p
+                      className="text-xs font-medium text-muted-foreground"
+                      data-testid="gmail-status-choice-result"
+                      data-status="already"
+                    >
+                      Already applied.
+                    </p>
+                  ) : decision.kind === "error" ? (
+                    <p
+                      className="text-xs font-medium text-destructive"
+                      data-testid="gmail-status-choice-result"
+                      data-status="error"
+                    >
+                      {decision.message}
+                    </p>
+                  ) : busy ? (
+                    <p className="text-xs text-muted-foreground">Updating...</p>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">
+                      Nothing has changed yet. Pick the one it's about:
+                    </p>
+                  )}
+                  {settled ? null : (
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      {choice.candidates.map((candidate) => (
+                        <Button
+                          key={candidate.applicationId}
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          data-testid="gmail-status-choice-candidate-button"
+                          data-application-id={candidate.applicationId}
+                          disabled={busy}
+                          onClick={() => {
+                            void handlePickStatusChoice(choice.messageId, candidate.applicationId);
+                          }}
+                        >
+                          {applicationLabel(candidate.company, candidate.role)}
+                          {candidate.currentStatus === null
+                            ? ""
+                            : ` (${importStatusLabel(candidate.currentStatus)})`}
+                        </Button>
+                      ))}
+                      {/*
+                        THE ESCAPE, and it is not a convenience. The candidate
+                        list is every application she has at this employer, and
+                        for an email naming no job title (42 of the 53
+                        unresolved messages on her real import) the right answer
+                        is often "none of these -- it is one I never tracked".
+                        Before this ticket such an email CREATED a row, so
+                        without this the change would have removed her only way
+                        to get one, which is the silent-merge direction ticket
+                        a4a782c forbids. It reuses the ordinary approve
+                        endpoint: the message has created nothing, so it is
+                        still an approvable candidate.
+                      */}
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        data-testid="gmail-status-choice-new-button"
+                        disabled={busy}
+                        onClick={() => {
+                          void handleApproveRow(choice.messageId);
+                        }}
+                      >
+                        None of these &mdash; add it as a new application
+                      </Button>
+                    </div>
+                  )}
+                  {/* The escape's own outcome. Its own line because the
+                      escape goes through the approve endpoint, so its
+                      success and its failure arrive in `decisions` rather
+                      than in `choiceDecisions` -- and a failure with nowhere
+                      to render would be a button that silently did nothing. */}
+                  {rowDecision?.kind === "approved" ? (
+                    <p
+                      className="text-xs font-medium text-emerald-700 dark:text-emerald-400"
+                      data-testid="gmail-status-choice-added"
+                      data-status="added"
+                    >
+                      Added as a new application.
+                    </p>
+                  ) : rowDecision?.kind === "error" ? (
+                    <p
+                      className="text-xs font-medium text-destructive"
+                      data-testid="gmail-status-choice-added"
+                      data-status="error"
+                    >
+                      {rowDecision.message}
+                    </p>
+                  ) : null}
+                </li>
+              );
+            })}
+          </ul>
+        </div>
       ) : null}
 
       {/* RESULTS: visible from the moment the first step answers, even if

@@ -648,19 +648,25 @@ describe("resetUser safety checks", () => {
     const result = await resetUser(pool, TARGET, { confirm: false });
     expect(result.mode).toBe("dry-run");
     expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(20);
-    // Ticket 945e806: email_import_messages.application_id is the one foreign
-    // key into user data that deliberately does NOT cascade (migration
-    // 1798300000000 made it ON DELETE SET NULL, so deleting an application
-    // keeps the classifier verdict that was paid for to find it). It is still
-    // DECLARED -- the guard refuses to run on any key it does not know about,
-    // whatever that key's action -- and it is declared in the list that says
+    // Tickets 945e806 and 904e7bc: the two foreign keys into user data that
+    // deliberately do NOT cascade, both on email_import_messages and both for
+    // the same reason -- deleting an application must not destroy the row
+    // recording what the app already PAID to learn about that email
+    // (its classifier verdict, migration 1798300000000) or what that email has
+    // already DONE (its status change, migration 1798500000000). Both are
+    // still DECLARED -- the guard refuses to run on any key it does not know
+    // about, whatever that key's action -- and declared in the list that says
     // which action to expect, so a key that silently stopped cascading is
     // still caught.
-    expect(EXPECTED_SET_NULL_FOREIGN_KEYS).toEqual([
+    expect([...EXPECTED_SET_NULL_FOREIGN_KEYS].sort()).toEqual([
       "email_import_messages.application_id -> applications",
+      "email_import_messages.status_application_id -> applications",
     ]);
     expect(EXPECTED_CASCADE_FOREIGN_KEYS).not.toContain(
       "email_import_messages.application_id -> applications",
+    );
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).not.toContain(
+      "email_import_messages.status_application_id -> applications",
     );
     expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain(
       "email_import_messages.scan_id -> email_import_scans",

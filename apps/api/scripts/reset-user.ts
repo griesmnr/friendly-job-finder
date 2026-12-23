@@ -260,7 +260,8 @@ export const EXPECTED_CASCADE_FOREIGN_KEYS: readonly string[] = [
 
 /**
  * The foreign keys into user data that are deliberately NOT ON DELETE
- * CASCADE. Exactly one, and it is a decision with a ticket behind it.
+ * CASCADE. Two, both on the same table, and both are decisions with a ticket
+ * behind them.
  *
  * `email_import_messages.application_id` became ON DELETE SET NULL in
  * migration 1798300000000 (ticket 945e806), because cascading destroyed the
@@ -269,17 +270,25 @@ export const EXPECTED_CASCADE_FOREIGN_KEYS: readonly string[] = [
  * classify it a second time, and offer the same row straight back. See that
  * migration's header for the full argument.
  *
- * IT CHANGES NOTHING FOR THIS SCRIPT. `email_import_messages` carries its own
- * `user_id` with a direct CASCADE to `users`, so every one of this user's
- * message rows is still removed by deleting the user; this FK was only ever
- * an additional route to the same deletion. The counts below are unaffected
- * for the same reason.
+ * `email_import_messages.status_application_id` arrived ON DELETE SET NULL in
+ * migration 1798500000000 (ticket 904e7bc), for exactly that reason applied to
+ * the other thing an email can do to the tracker: move an existing
+ * application's status. Cascading would delete the row recording that this
+ * email has already had its say, and the next scan would then apply the same
+ * rejection a second time.
+ *
+ * NEITHER CHANGES ANYTHING FOR THIS SCRIPT. `email_import_messages` carries
+ * its own `user_id` with a direct CASCADE to `users`, so every one of this
+ * user's message rows is still removed by deleting the user; both of these
+ * were only ever an additional route to the same deletion. The counts below
+ * are unaffected for the same reason.
  *
  * Kept as its own list rather than by softening the check: anything else that
  * stops cascading is still drift, and this script still refuses to run on it.
  */
 export const EXPECTED_SET_NULL_FOREIGN_KEYS: readonly string[] = [
   "email_import_messages.application_id -> applications",
+  "email_import_messages.status_application_id -> applications",
 ];
 
 const USER_DATA_TABLES = [

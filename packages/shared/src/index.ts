@@ -1571,6 +1571,70 @@ export interface EmailImportScanResponse {
   capped: boolean;
   complete: boolean;
   senderDomains: EmailImportSenderDomainCountResponse[];
+  /** Applications this scan's mail already MOVED (ticket 904e7bc), named --
+   * see EmailStatusUpdateResponse. Always the complete list; the naming
+   * threshold is the client's, against NAME_UPDATED_APPLICATIONS_UP_TO. */
+  statusUpdates: EmailStatusUpdateResponse[];
+  /** Status emails that matched more than one application. A question, not a
+   * result: nothing has happened to any candidate. */
+  statusChoices: EmailStatusChoiceResponse[];
+  /** Status emails that matched exactly one application whose status could
+   * not legally change -- the ordinary, correct no-op. */
+  statusUnchangedCount: number;
+}
+
+/**
+ * HOW MANY UPDATED APPLICATIONS THE RESULT LINE NAMES before it switches to
+ * counting them (Nicole's dogfood feedback item 7: "lets be specific about
+ * which job application is updated... Idk what to do if many are updated,
+ * that might make a mess").
+ *
+ * Mirrors NAME_UPDATED_APPLICATIONS_UP_TO in
+ * apps/api/src/email/import/status-updates.ts, where the reasoning for the
+ * number THREE is written out in full. Lives here as well, rather than only
+ * there, because apps/web depends on this package and not on apps/api -- and
+ * duplicating the number is still better than apps/web inventing a second
+ * one.
+ */
+export const NAME_UPDATED_APPLICATIONS_UP_TO = 3;
+
+/** One application an email actually moved -- mirrors EmailStatusUpdate in
+ * apps/api/src/email/import/status-updates.ts. */
+export interface EmailStatusUpdateResponse {
+  /** The email_import_messages row that moved it. */
+  messageId: string;
+  /** Null when the application has since been deleted; `company`/`role` then
+   * come from the email rather than from the application. */
+  applicationId: string | null;
+  company: string;
+  /** Null for an application with no known job title (a4a782c). */
+  role: string | null;
+  status: ApplicationStatus;
+}
+
+/** One application a status email might be about -- mirrors
+ * EmailStatusChoiceCandidate. */
+export interface EmailStatusChoiceCandidateResponse {
+  applicationId: string;
+  company: string;
+  role: string | null;
+  currentStatus: ApplicationStatus | null;
+}
+
+/** One status email that matched several applications, with the choice --
+ * mirrors EmailStatusChoice. No subject, no body, no model-authored evidence
+ * sentence, exactly as EmailImportCandidateResponse carries none. */
+export interface EmailStatusChoiceResponse {
+  /** The email_import_messages row id -- what the pick endpoint takes. */
+  messageId: string;
+  company: string;
+  role: string | null;
+  sender: string;
+  /** ISO 8601. */
+  receivedAt: string;
+  /** What picking one of the candidates would set it to. */
+  status: ApplicationStatus;
+  candidates: EmailStatusChoiceCandidateResponse[];
 }
 
 /** The `application` object inside the 201 body from
@@ -1593,4 +1657,23 @@ export interface EmailImportApproveCreatedResponse {
   created: true;
   application: EmailImportApprovedApplicationResponse;
   status: ApplicationStatus;
+}
+
+/** The 200 body from POST /email-import/candidates/:id/status when the
+ * picked change was applied (ticket 904e7bc). */
+export interface EmailStatusUpdateAppliedResponse {
+  updated: true;
+  applicationId: string;
+  company: string;
+  role: string | null;
+  status: ApplicationStatus;
+}
+
+/** The 200 body from the same endpoint when this email had already moved a
+ * status -- not an error; see the route's own comment. */
+export interface EmailStatusUpdateAlreadyAppliedResponse {
+  updated: false;
+  reason: "already_applied";
+  /** Null when the application it moved has since been deleted. */
+  applicationId: string | null;
 }

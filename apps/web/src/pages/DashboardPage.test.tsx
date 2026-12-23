@@ -5,6 +5,8 @@ import {
   type ApplicationStatusEventResponse,
   type EmailImportCandidateResponse,
   type EmailImportScanResponse,
+  type EmailStatusChoiceResponse,
+  type EmailStatusUpdateResponse,
   type ListApplicationsResponse,
   type SearchRunSummaryResponse,
   type SearchStatusResponse,
@@ -8433,8 +8435,12 @@ describe("DashboardPage", () => {
     const GMAIL_SECTION_TEST_IDS = [
       "dashboard-gmail-scaffold",
       "email-tools-section",
-      "gmail-manual-check-button",
-      "gmail-import-scan-button",
+      // ONE button as of ticket 904e7bc (Nicole's decision, 2026-12-22):
+      // "Update from email" replaced both "Import applications from email"
+      // and "Update job statuses from email". Its helper text is listed too,
+      // because the copy is as much the deliverable as the button is.
+      "gmail-email-update-button",
+      "gmail-email-update-helper",
     ] as const;
 
     /**
@@ -8502,6 +8508,53 @@ describe("DashboardPage", () => {
         capped: false,
         complete: true,
         senderDomains: [],
+        statusUpdates: [],
+        statusChoices: [],
+        statusUnchangedCount: 0,
+        ...overrides,
+      };
+    }
+
+    /** One already-applied status update inside a scan response's
+     * `statusUpdates` (ticket 904e7bc). */
+    function makeStatusUpdate(
+      overrides: Partial<EmailStatusUpdateResponse> = {},
+    ): EmailStatusUpdateResponse {
+      return {
+        messageId: "msg-1",
+        applicationId: "app-1",
+        company: "Dropbox",
+        role: "Product Manager",
+        status: "rejected",
+        ...overrides,
+      };
+    }
+
+    /** One ambiguous status email inside a scan response's `statusChoices`. */
+    function makeStatusChoice(
+      overrides: Partial<EmailStatusChoiceResponse> = {},
+    ): EmailStatusChoiceResponse {
+      return {
+        messageId: "msg-choice-1",
+        company: "Affirm",
+        role: null,
+        sender: "no-reply@affirm.example",
+        receivedAt: "2026-12-03T00:00:00.000Z",
+        status: "rejected",
+        candidates: [
+          {
+            applicationId: "app-a",
+            company: "Affirm",
+            role: "Backend Engineer",
+            currentStatus: "applied",
+          },
+          {
+            applicationId: "app-b",
+            company: "Affirm",
+            role: "Staff Engineer",
+            currentStatus: "interviewing",
+          },
+        ],
         ...overrides,
       };
     }
@@ -8544,15 +8597,30 @@ describe("DashboardPage", () => {
       handlers: {
         onScanStep?: () => Promise<Response>;
         onApprove?: (candidateId: string) => Promise<Response>;
+        /** POST /email-import/candidates/:id/status (ticket 904e7bc). */
+        onPickStatus?: (candidateId: string, applicationId: string) => Promise<Response>;
       } = {},
     ) {
       const applicationsBody: ListApplicationsResponse = {
         applications: [makeApplication({ id: "1", currentStatus: "applied" })],
         pagination: { limit: 20, offset: 0, total: 1 },
       };
-      return vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      return vi.fn().mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
         const url = typeof input === "string" ? input : input.toString();
 
+        if (url.includes("/email-import/candidates/") && url.includes("/status")) {
+          if (!handlers.onPickStatus) {
+            throw new Error(
+              "mockFetchForGmailSection: a status pick reached fetch with no onPickStatus handler configured",
+            );
+          }
+          const match = /\/email-import\/candidates\/([^/]+)\/status/.exec(url);
+          const sent = JSON.parse(String(init?.body ?? "{}")) as { applicationId?: string };
+          return handlers.onPickStatus(
+            match ? decodeURIComponent(match[1]) : "",
+            sent.applicationId ?? "",
+          );
+        }
         if (url.includes("/email-import/candidates/") && url.includes("/approve")) {
           if (!handlers.onApprove) {
             throw new Error(
@@ -8728,7 +8796,7 @@ describe("DashboardPage", () => {
       expect(screen.getByTestId("status-filter-pills")).toBeInTheDocument();
     });
 
-    it("renders both buttons, in the right place, once a completed search run exists -- and no banner/scaffold/mock/fake/preview text anywhere", async () => {
+    it("renders ONE button, with Nicole's label and helper text, in the right place, once a completed search run exists -- and no banner/scaffold/mock/fake/preview text anywhere", async () => {
       featureFlags.gmailEmailToolsUiEnabled = true;
       vi.stubGlobal("fetch", mockFetchForGmailSection(makeGmailSectionSearchRun()));
 
@@ -8742,62 +8810,54 @@ describe("DashboardPage", () => {
       const gmailSection = screen.getByTestId("dashboard-gmail-scaffold");
       const list = screen.getByTestId("application-list");
 
-      // The exact wording Nicole approved, asserted as text and not only
-      // by test id -- the approved copy IS the deliverable here, and a test
-      // that only looks up data-testid would not notice it changing
-      // (review fix, c8c57e9).
-      const checkButton = screen.getByTestId("gmail-manual-check-button");
-      const scanButton = screen.getByTestId("gmail-import-scan-button");
-      expect(checkButton).toHaveTextContent("Update job statuses from email");
-      expect(scanButton).toHaveTextContent("Import applications from email");
+      // TICKET 904e7bc: the two buttons collapsed into one. Asserted as text
+      // and not only by test id -- the approved copy IS the deliverable here,
+      // and a test that only looked up data-testid would not notice it
+      // changing (review fix, c8c57e9, which this inherits).
+      const updateButton = screen.getByTestId("gmail-email-update-button");
+      expect(updateButton).toHaveTextContent("Update from email");
 
-      // TICKET 8ccf4ac ("the buttons are still too bright... black with
-      // white text"): round 2 (e0eaaf8) put both buttons on `default`,
-      // which in THIS app's dark theme renders near-white (`--primary` is
-      // `210 40% 98%` there) -- the opposite of de-emphasised. `secondary`
-      // is the dark-surface/light-text token pair Nicole is actually
-      // describing, and button.tsx's `buttonVariants` only puts
-      // `bg-secondary` on the `secondary` variant -- `default` is
-      // `bg-primary ...`, `outline` is `border border-border bg-background
-      // ...`, neither mentions `bg-secondary` anywhere in their class
-      // lists. So this fails exactly the way a silent revert to `default`
-      // or `outline` should: a bare `toHaveClass("bg-secondary")` would
-      // also pass for a hand-rolled `className="bg-secondary ..."` with no
-      // `variant` prop at all, but the ticket explicitly requires the
-      // token go through the variant, not a hand-rolled class -- that part
-      // is enforced by reading the diff/source, not by this assertion
-      // alone.
-      expect(checkButton).toHaveClass("bg-secondary");
-      expect(scanButton).toHaveClass("bg-secondary");
+      // ...and the retired labels are GONE, not merely unasserted. Both were
+      // chosen by Nicole herself at the time ("Import applications from
+      // email" on 2026-12-20) and are explicitly retired by her 2026-12-22
+      // decision, so leaving either on screen would be shipping a label she
+      // has since replaced.
+      const onScreen = document.body.textContent ?? "";
+      expect(onScreen).not.toContain("Import applications from email");
+      expect(onScreen).not.toContain("Update job statuses from email");
+      expect(screen.queryByTestId("gmail-manual-check-button")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("gmail-import-scan-button")).not.toBeInTheDocument();
 
-      // TICKET 8ccf4ac: the import button goes FIRST now, before the
-      // status-check button -- not merely that both exist. Same
-      // compareDocumentPosition technique as the section/pills/list
-      // ordering below: neither button contains the other, so a plain
-      // DOCUMENT_POSITION_FOLLOWING equality check is enough.
-      expect(scanButton.compareDocumentPosition(checkButton)).toBe(
-        Node.DOCUMENT_POSITION_FOLLOWING,
+      // THE HELPER TEXT, VERBATIM. Nicole approved this sentence word for
+      // word; `toHaveTextContent` normalises whitespace, so JSX line-wrapping
+      // inside the paragraph is not what this is sensitive to -- a changed
+      // word is.
+      expect(screen.getByTestId("gmail-email-update-helper")).toHaveTextContent(
+        "We'll look through your recent email for job applications you've made and any updates on ones you're already tracking.",
       );
 
-      // Nothing but the two buttons until one is clicked: no result line,
-      // no found list (review fix -- the deleted GmailScaffoldPage.test.tsx
-      // asserted this via its now-removed idle-copy elements and nothing
-      // here replaced it).
+      // TICKET 8ccf4ac ("the buttons are still too bright... black with
+      // white text"): `secondary` is the dark-surface/light-token pair she
+      // is describing, and button.tsx's `buttonVariants` only puts
+      // `bg-secondary` on that variant. Carried forward unchanged onto the
+      // one button that remains.
+      expect(updateButton).toHaveClass("bg-secondary");
+
+      // Nothing but the button and its helper until it is clicked: no result
+      // line, no found list, no choices.
       expect(screen.queryByTestId("gmail-check-status-line")).not.toBeInTheDocument();
       expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("gmail-status-choices")).not.toBeInTheDocument();
 
       // TICKET e0eaaf8 acceptance criterion: no batch/create button
-      // anywhere in the import flow, in any state -- checked here in the
-      // state where it would previously have been disabled-but-present.
+      // anywhere in the import flow, in any state.
       expect(screen.queryByTestId("gmail-import-create-button")).not.toBeInTheDocument();
 
       // DOM order proves placement in the spot the ticket named: the Gmail
-      // section now renders BEFORE the status filter pills, which render
-      // before the card list -- not merely that all three exist somewhere
-      // on the page. None of the three contains any of the others, so
+      // section renders BEFORE the status filter pills, which render before
+      // the card list. None of the three contains any of the others, so
       // compareDocumentPosition returns the single
-      // DOCUMENT_POSITION_FOLLOWING bit with nothing else set, which is
-      // safe to assert on with plain equality (no bitmask math needed).
+      // DOCUMENT_POSITION_FOLLOWING bit with nothing else set.
       expect(gmailSection.compareDocumentPosition(pills)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
       expect(pills.compareDocumentPosition(list)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
 
@@ -8807,7 +8867,7 @@ describe("DashboardPage", () => {
       expectNoBannedNarration("initial");
     });
 
-    it("still renders both buttons when the completed run found zero new applications -- 'has searched' is not 'search found something'", async () => {
+    it("still renders the button when the completed run found zero new applications -- 'has searched' is not 'search found something'", async () => {
       featureFlags.gmailEmailToolsUiEnabled = true;
       vi.stubGlobal(
         "fetch",
@@ -8819,272 +8879,7 @@ describe("DashboardPage", () => {
       await waitFor(() => {
         expect(screen.getByTestId("dashboard-gmail-scaffold")).toBeInTheDocument();
       });
-      expect(screen.getByTestId("gmail-manual-check-button")).toBeInTheDocument();
-      expect(screen.getByTestId("gmail-import-scan-button")).toBeInTheDocument();
-    });
-
-    /**
-     * 904e7bc is still unbuilt and explicitly out of ticket 0022243's
-     * scope -- "Update job statuses from email" is still exactly the fixed
-     * CHECK_OUTCOMES rotation scaffold ticket bc73c22 built, unchanged by
-     * 0022243. Every test in this describe is UNCHANGED from before 0022243
-     * except for the fetch-mock plumbing it shares with the real import
-     * flow next door, and the three tests that used to assert on BOTH
-     * buttons together, which were split so the import half could move to
-     * its own describe with real network mocks.
-     */
-    describe("the status-check button's fake states (904e7bc, unchanged by ticket 0022243)", () => {
-      beforeEach(async () => {
-        featureFlags.gmailEmailToolsUiEnabled = true;
-        vi.stubGlobal("fetch", mockFetchForGmailSection(makeGmailSectionSearchRun()));
-        render(<DashboardPage />);
-        await waitFor(() => {
-          expect(screen.getByTestId("gmail-manual-check-button")).toBeInTheDocument();
-        });
-      });
-
-      it("makes no network call at all -- every transition is local state", async () => {
-        const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
-        const callsBeforeClicking = fetchMock.mock.calls.length;
-
-        vi.useFakeTimers({ shouldAdvanceTime: true });
-        try {
-          fireEvent.click(screen.getByTestId("gmail-manual-check-button"));
-          await act(async () => {
-            await vi.advanceTimersByTimeAsync(1000);
-          });
-          fireEvent.click(screen.getByTestId("gmail-manual-check-button"));
-          await act(async () => {
-            await vi.advanceTimersByTimeAsync(1000);
-          });
-        } finally {
-          vi.useRealTimers();
-        }
-
-        expect(fetchMock.mock.calls.length).toBe(callsBeforeClicking);
-      });
-
-      it("settles the status check on 'no changes' first -- the honest, most common outcome (904e7bc: 'the real check will usually find nothing')", async () => {
-        vi.useFakeTimers({ shouldAdvanceTime: true });
-        try {
-          fireEvent.click(screen.getByTestId("gmail-manual-check-button"));
-          expect(screen.getByTestId("gmail-check-checking")).toBeInTheDocument();
-
-          await act(async () => {
-            await vi.advanceTimersByTimeAsync(1000);
-          });
-
-          const line = screen.getByTestId("gmail-check-status-line");
-          expect(line).toHaveAttribute("data-outcome", "no_changes");
-          expect(line).toHaveTextContent("no changes");
-          expect(screen.queryByTestId("gmail-check-checking")).not.toBeInTheDocument();
-        } finally {
-          vi.useRealTimers();
-        }
-      });
-
-      /**
-       * TICKET 260d8e7, round 2 (the ticket's own adversarial re-read of
-       * round 1's spec): "Collapsing must not advance the rotation" is
-       * correct and unchanged, but round 1 also claimed a click from
-       * "collapsed" should re-show the SAME outcome ("re-expand"). That
-       * was wrong -- there is no re-expand on a button whose job is
-       * "check my email"; a click from "collapsed" is another check, and
-       * must show the NEXT rotation entry. This test proves collapsing
-       * itself consumed nothing: if it had touched `nextOutcomeIndexRef`,
-       * the check below would skip straight to "unsure" instead of
-       * landing on "updated" -- the one-position gap IS the assertion.
-       */
-      it("collapsing does not advance the rotation -- a click from collapsed runs a fresh check showing the very next outcome", async () => {
-        vi.useFakeTimers({ shouldAdvanceTime: true });
-        try {
-          const checkButton = screen.getByTestId("gmail-manual-check-button");
-
-          // First real check: the rotation's honest opener.
-          fireEvent.click(checkButton);
-          await act(async () => {
-            await vi.advanceTimersByTimeAsync(1000);
-          });
-          expect(screen.getByTestId("gmail-check-status-line")).toHaveAttribute(
-            "data-outcome",
-            "no_changes",
-          );
-
-          // Collapse: the line disappears, the button stays enabled with
-          // its unchanged label, and nothing settles -- this is a pure
-          // visibility toggle, not a check.
-          fireEvent.click(checkButton);
-          expect(screen.queryByTestId("gmail-check-status-line")).not.toBeInTheDocument();
-          expect(screen.queryByTestId("gmail-check-checking")).not.toBeInTheDocument();
-          expect(checkButton).toBeEnabled();
-          expect(checkButton).toHaveTextContent("Update job statuses from email");
-
-          // A click from "collapsed" IS a fresh check: the spinner shows,
-          // and once it settles it must be "updated" (index 1, the very
-          // next entry) -- not "no_changes" again (which would mean this
-          // click did nothing) and not "unsure" (which would mean the
-          // collapse itself silently consumed index 1).
-          fireEvent.click(checkButton);
-          expect(screen.getByTestId("gmail-check-checking")).toBeInTheDocument();
-          await act(async () => {
-            await vi.advanceTimersByTimeAsync(1000);
-          });
-          const nextLine = screen.getByTestId("gmail-check-status-line");
-          expect(nextLine).toHaveAttribute("data-outcome", "updated");
-          expect(nextLine).toHaveTextContent("updated 1 application");
-        } finally {
-          vi.useRealTimers();
-        }
-      });
-
-      /**
-       * THE REGRESSION TEST for this ticket's whole original spec error,
-       * written as one test per the corrected ticket's explicit
-       * instruction: all three CHECK_OUTCOMES entries must stay reachable
-       * by clicking alone, in order, with a collapse interleaved between
-       * every single check -- proving collapsing never eats a rotation
-       * slot and the sequence survives being repeatedly hidden and
-       * re-triggered. Also exercises the honest "unsure" case (904e7bc's
-       * own acceptance criterion: an email that cannot be confidently
-       * attributed changes nothing, and says so) and confirms the
-       * rotation wraps back to the opener afterwards.
-       */
-      it("all three outcomes stay reachable by clicking alone, with a collapse interleaved between every check", async () => {
-        vi.useFakeTimers({ shouldAdvanceTime: true });
-        try {
-          const checkButton = screen.getByTestId("gmail-manual-check-button");
-
-          async function checkAndSettle() {
-            fireEvent.click(checkButton);
-            await act(async () => {
-              await vi.advanceTimersByTimeAsync(1000);
-            });
-          }
-
-          function collapse() {
-            fireEvent.click(checkButton);
-            expect(screen.queryByTestId("gmail-check-status-line")).not.toBeInTheDocument();
-          }
-
-          await checkAndSettle();
-          expect(screen.getByTestId("gmail-check-status-line")).toHaveAttribute(
-            "data-outcome",
-            "no_changes",
-          );
-          collapse();
-
-          await checkAndSettle();
-          expect(screen.getByTestId("gmail-check-status-line")).toHaveAttribute(
-            "data-outcome",
-            "updated",
-          );
-          collapse();
-
-          await checkAndSettle();
-          const unsureLine = screen.getByTestId("gmail-check-status-line");
-          expect(unsureLine).toHaveAttribute("data-outcome", "unsure");
-          expect(unsureLine).toHaveTextContent("no changes");
-          expect(unsureLine).toHaveTextContent("couldn't be matched confidently");
-          collapse();
-
-          // The rotation wraps: a fourth check, after a third collapse,
-          // returns to the opener rather than erroring or sticking.
-          await checkAndSettle();
-          expect(screen.getByTestId("gmail-check-status-line")).toHaveAttribute(
-            "data-outcome",
-            "no_changes",
-          );
-        } finally {
-          vi.useRealTimers();
-        }
-      });
-
-      /**
-       * TICKET 260d8e7's other explicit requirement: "While a check is IN
-       * FLIGHT the button stays disabled... a second click must not
-       * cancel a running check or desync the rotation." The button's
-       * `disabled` attribute already prevents the DOM from firing a click
-       * at all here (same as every other disabled-button case in this
-       * file), so this test is about the OUTCOME staying correct through
-       * that window, not about re-implementing the browser's own
-       * disabled-button behaviour.
-       */
-      it("a click while the check is in flight does not cancel it or desync the rotation", async () => {
-        vi.useFakeTimers({ shouldAdvanceTime: true });
-        try {
-          const checkButton = screen.getByTestId("gmail-manual-check-button");
-
-          fireEvent.click(checkButton);
-          expect(checkButton).toBeDisabled();
-
-          // A click on a disabled native <button> does not dispatch to
-          // React's onClick (same contract jsdom and real browsers share),
-          // so this is a no-op -- proving it stays a no-op, not merely
-          // assuming so.
-          fireEvent.click(checkButton);
-          expect(checkButton).toBeDisabled();
-          expect(screen.getByTestId("gmail-check-checking")).toBeInTheDocument();
-
-          await act(async () => {
-            await vi.advanceTimersByTimeAsync(1000);
-          });
-
-          // Settles exactly once, on the rotation's first (honest) entry
-          // -- not skipped ahead, not run twice.
-          const line = screen.getByTestId("gmail-check-status-line");
-          expect(line).toHaveAttribute("data-outcome", "no_changes");
-          expect(checkButton).toBeEnabled();
-        } finally {
-          vi.useRealTimers();
-        }
-      });
-
-      it("disables the button and shows its spinner while the check's own fake work is in flight, without affecting the import button", async () => {
-        vi.useFakeTimers({ shouldAdvanceTime: true });
-        try {
-          fireEvent.click(screen.getByTestId("gmail-manual-check-button"));
-          expect(screen.getByTestId("gmail-manual-check-button")).toBeDisabled();
-          expect(screen.getByTestId("gmail-check-spinner")).toBeInTheDocument();
-          // The other button is unaffected -- one button's in-flight state
-          // does not lock the whole section.
-          expect(screen.getByTestId("gmail-import-scan-button")).toBeEnabled();
-          await act(async () => {
-            await vi.advanceTimersByTimeAsync(1000);
-          });
-          expect(screen.getByTestId("gmail-manual-check-button")).toBeEnabled();
-          expect(screen.queryByTestId("gmail-check-spinner")).not.toBeInTheDocument();
-        } finally {
-          vi.useRealTimers();
-        }
-      });
-
-      it("keeps every clickable state free of scaffold/mock/fake/preview narration", async () => {
-        vi.useFakeTimers({ shouldAdvanceTime: true });
-        try {
-          const checkButton = screen.getByTestId("gmail-manual-check-button");
-
-          // All three check outcomes, including the honest "unsure" one,
-          // each reached via a fresh check -- collapsing in between.
-          for (const state of ["no_changes", "updated", "unsure"]) {
-            fireEvent.click(checkButton);
-            expectNoBannedNarration("checking");
-            await act(async () => {
-              await vi.advanceTimersByTimeAsync(1000);
-            });
-            expect(screen.getByTestId("gmail-check-status-line")).toHaveAttribute(
-              "data-outcome",
-              state,
-            );
-            expectNoBannedNarration(`checked/${state}`);
-
-            fireEvent.click(checkButton);
-            expect(screen.queryByTestId("gmail-check-status-line")).not.toBeInTheDocument();
-            expectNoBannedNarration("collapsed");
-          }
-        } finally {
-          vi.useRealTimers();
-        }
-      });
+      expect(screen.getByTestId("gmail-email-update-button")).toBeInTheDocument();
     });
 
     /**
@@ -9100,7 +8895,7 @@ describe("DashboardPage", () => {
         featureFlags.gmailEmailToolsUiEnabled = true;
         vi.stubGlobal("fetch", mockFetchForGmailSection(makeGmailSectionSearchRun(), handlers));
         render(<DashboardPage />);
-        const scanButton = await screen.findByTestId("gmail-import-scan-button");
+        const scanButton = await screen.findByTestId("gmail-email-update-button");
         return scanButton;
       }
 
@@ -9235,7 +9030,7 @@ describe("DashboardPage", () => {
         featureFlags.gmailEmailToolsUiEnabled = true;
         vi.stubGlobal("fetch", fetchMock);
         render(<DashboardPage />);
-        const scanButton = await screen.findByTestId("gmail-import-scan-button");
+        const scanButton = await screen.findByTestId("gmail-email-update-button");
 
         function resolveNextStep(overrides: Partial<EmailImportScanResponse>) {
           const resolve = pendingSteps.shift();
@@ -9397,7 +9192,7 @@ describe("DashboardPage", () => {
         expect(screen.queryByTestId("gmail-import-error")).not.toBeInTheDocument();
         expect(screen.queryByTestId("gmail-import-reconsent")).not.toBeInTheDocument();
         expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
-        expect(scanButton).toHaveTextContent("Import applications from email");
+        expect(scanButton).toHaveTextContent("Update from email");
 
         // The retry is a normal click, not special-cased recovery.
         fireEvent.click(scanButton);
@@ -9437,7 +9232,7 @@ describe("DashboardPage", () => {
         expect(approve).toHaveBeenCalledWith("cand-1");
       });
 
-      it("disables the Import button and shows its spinner while the first scan step is in flight", async () => {
+      it("disables the button and shows its spinner while the first scan step is in flight", async () => {
         let resolveStep: (response: Response) => void = () => {};
         const stepPromise = new Promise<Response>((resolve) => {
           resolveStep = resolve;
@@ -9449,8 +9244,6 @@ describe("DashboardPage", () => {
         fireEvent.click(scanButton);
         expect(scanButton).toBeDisabled();
         expect(screen.getByTestId("gmail-import-spinner")).toBeInTheDocument();
-        // The check button is unaffected.
-        expect(screen.getByTestId("gmail-manual-check-button")).toBeEnabled();
 
         await act(async () => {
           resolveStep(jsonResponse(makeScanResponse({ complete: true })));
@@ -9734,7 +9527,7 @@ describe("DashboardPage", () => {
         // No third step: the loop stopped, it did not merely stop rendering.
         expect(stepCalls).toBe(2);
         expect(scanButton).toBeEnabled();
-        expect(scanButton).toHaveTextContent("Import applications from email");
+        expect(scanButton).toHaveTextContent("Update from email");
       });
 
       it("rejecting a row shows it as skipped immediately, with no network call, and can be toggled back to pending", async () => {
@@ -9803,7 +9596,7 @@ describe("DashboardPage", () => {
         fireEvent.click(screen.getByTestId("gmail-import-done-button"));
         expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
         expect(scanButton).toBeEnabled();
-        expect(scanButton).toHaveTextContent("Import applications from email");
+        expect(scanButton).toHaveTextContent("Update from email");
 
         fireEvent.click(scanButton);
         await waitFor(() => {
@@ -9881,6 +9674,336 @@ describe("DashboardPage", () => {
         fireEvent.click(screen.getByTestId("gmail-import-done-button"));
         expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
         expectNoBannedNarration("post-done/idle");
+      });
+    });
+
+    /**
+     * TICKET 904e7bc, the status half of the one button. These drive the real
+     * contract through a mocked fetch exactly as the import half above does;
+     * the RULES they report on (which application an email is about, whether a
+     * transition is legal, auto versus ask) are the API's and are tested
+     * against a real database in apps/api/test/email-status-updates.test.ts.
+     * What is tested here is what Nicole SEES.
+     */
+    describe("status updates from email (ticket 904e7bc)", () => {
+      async function renderAndScan(
+        handlers: {
+          onScanStep?: () => Promise<Response>;
+          onApprove?: (candidateId: string) => Promise<Response>;
+          onPickStatus?: (candidateId: string, applicationId: string) => Promise<Response>;
+        },
+        overrides: Partial<EmailImportScanResponse>,
+      ) {
+        featureFlags.gmailEmailToolsUiEnabled = true;
+        vi.stubGlobal(
+          "fetch",
+          mockFetchForGmailSection(makeGmailSectionSearchRun(), {
+            onScanStep: queuedScanSteps([
+              { ok: true, overrides: { complete: true, ...overrides } },
+            ]),
+            ...handlers,
+          }),
+        );
+        render(<DashboardPage />);
+        const button = await screen.findByTestId("gmail-email-update-button");
+        fireEvent.click(button);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-check-status-line")).toBeInTheDocument();
+        });
+        return button;
+      }
+
+      it("NAMES one updated application rather than counting it -- Nicole's feedback item 7, answered", async () => {
+        await renderAndScan({}, { examinedCount: 4, statusUpdates: [makeStatusUpdate()] });
+
+        const line = screen.getByTestId("gmail-check-status-line");
+        expect(line).toHaveAttribute("data-outcome", "updated");
+        expect(line).toHaveTextContent("updated Dropbox -- Product Manager");
+        // Not the thing she complained about.
+        expect(line).not.toHaveTextContent("updated 1 application");
+        expectNoBannedNarration("updated/one");
+      });
+
+      /**
+       * THE THRESHOLD, FROM BOTH SIDES (NAME_UPDATED_APPLICATIONS_UP_TO = 3).
+       * Written as one test per boundary rather than a loop, because the two
+       * sides assert OPPOSITE things and a loop would hide which side broke.
+       */
+      it("names three updated applications -- the last count that still gets named", async () => {
+        await renderAndScan(
+          {},
+          {
+            examinedCount: 9,
+            statusUpdates: [
+              makeStatusUpdate({ messageId: "m1", applicationId: "a1" }),
+              makeStatusUpdate({
+                messageId: "m2",
+                applicationId: "a2",
+                company: "Stripe",
+                role: "Backend Engineer",
+              }),
+              makeStatusUpdate({
+                messageId: "m3",
+                applicationId: "a3",
+                company: "Acme",
+                role: null,
+              }),
+            ],
+          },
+        );
+
+        const line = screen.getByTestId("gmail-check-status-line");
+        expect(line).toHaveAttribute("data-outcome", "updated");
+        expect(line).toHaveTextContent(
+          "updated Dropbox -- Product Manager, Stripe -- Backend Engineer and Acme -- Unknown role",
+        );
+        expect(line).not.toHaveTextContent("3 applications");
+      });
+
+      it("counts four updated applications instead of naming them -- the first count that would be a mess", async () => {
+        await renderAndScan(
+          {},
+          {
+            examinedCount: 12,
+            statusUpdates: [
+              makeStatusUpdate({ messageId: "m1", applicationId: "a1" }),
+              makeStatusUpdate({ messageId: "m2", applicationId: "a2", company: "Stripe" }),
+              makeStatusUpdate({ messageId: "m3", applicationId: "a3", company: "Acme" }),
+              makeStatusUpdate({ messageId: "m4", applicationId: "a4", company: "Notion" }),
+            ],
+          },
+        );
+
+        const line = screen.getByTestId("gmail-check-status-line");
+        expect(line).toHaveAttribute("data-outcome", "updated");
+        expect(line).toHaveTextContent("updated 4 applications");
+        // The names are deliberately NOT on the line at this size.
+        expect(line).not.toHaveTextContent("Dropbox");
+      });
+
+      it("says 'no changes' plainly when the scan moved nothing -- the normal outcome, not a failure", async () => {
+        await renderAndScan({}, { examinedCount: 6, statusUnchangedCount: 2 });
+
+        const line = screen.getByTestId("gmail-check-status-line");
+        expect(line).toHaveAttribute("data-outcome", "no_changes");
+        expect(line).toHaveTextContent("no changes");
+        expect(screen.queryByTestId("gmail-status-choices")).not.toBeInTheDocument();
+        expectNoBannedNarration("no-changes");
+      });
+
+      it("keeps the honest uncertain count on the result line when nothing changed", async () => {
+        await renderAndScan({}, { examinedCount: 6, uncertainCount: 2 });
+
+        const line = screen.getByTestId("gmail-check-status-line");
+        expect(line).toHaveAttribute("data-outcome", "unsure");
+        expect(line).toHaveTextContent("no changes");
+        expect(line).toHaveTextContent("couldn't be matched confidently");
+      });
+
+      /**
+       * NICOLE'S AUTO-VERSUS-ASK RULE, on the ask side: an email matching
+       * several applications surfaces as a choice and CHANGES NOTHING until
+       * she picks. The "changes nothing" half is asserted the only way a
+       * client can assert it -- no request was made.
+       */
+      it("surfaces an ambiguous status email as a choice, and sends nothing until she picks", async () => {
+        const onPickStatus = vi.fn();
+        await renderAndScan(
+          { onPickStatus },
+          { examinedCount: 3, statusChoices: [makeStatusChoice()] },
+        );
+
+        const choice = screen.getByTestId("gmail-status-choice");
+        expect(choice).toHaveAttribute("data-decision", "pending");
+        expect(choice).toHaveTextContent("Nothing has changed yet");
+        // Both candidates are offered, each naming its CURRENT status so she
+        // can tell them apart.
+        const candidates = within(choice).getAllByTestId("gmail-status-choice-candidate-button");
+        expect(candidates).toHaveLength(2);
+        expect(candidates[0]).toHaveTextContent("Affirm -- Backend Engineer (Applied)");
+        expect(candidates[1]).toHaveTextContent("Affirm -- Staff Engineer (Interviewing)");
+
+        // THE WHOLE CLAIM: nothing has been applied.
+        expect(onPickStatus).not.toHaveBeenCalled();
+        // And the line does not claim otherwise.
+        expect(screen.getByTestId("gmail-check-status-line")).toHaveAttribute(
+          "data-outcome",
+          "no_changes",
+        );
+        expectNoBannedNarration("choice/pending");
+      });
+
+      it("applies the picked application -- and only that one -- when she chooses", async () => {
+        const onPickStatus = vi
+          .fn()
+          .mockImplementation(async (_candidateId: string, applicationId: string) =>
+            jsonResponse({
+              updated: true,
+              applicationId,
+              company: "Affirm",
+              role: "Staff Engineer",
+              status: "rejected",
+            }),
+          );
+        await renderAndScan(
+          { onPickStatus },
+          { examinedCount: 3, statusChoices: [makeStatusChoice()] },
+        );
+
+        const choice = screen.getByTestId("gmail-status-choice");
+        const candidates = within(choice).getAllByTestId("gmail-status-choice-candidate-button");
+        fireEvent.click(candidates[1]);
+
+        await waitFor(() => {
+          expect(choice).toHaveAttribute("data-decision", "picked");
+        });
+        expect(onPickStatus).toHaveBeenCalledTimes(1);
+        expect(onPickStatus).toHaveBeenCalledWith("msg-choice-1", "app-b");
+        expect(within(choice).getByTestId("gmail-status-choice-result")).toHaveTextContent(
+          "Affirm -- Staff Engineer is now Rejected",
+        );
+        // No un-pick: the buttons are gone once it is settled.
+        expect(
+          within(choice).queryByTestId("gmail-status-choice-candidate-button"),
+        ).not.toBeInTheDocument();
+        expectNoBannedNarration("choice/picked");
+      });
+
+      it("reports a refused transition on the choice itself, without pretending anything changed", async () => {
+        const onPickStatus = async () =>
+          jsonResponse(
+            {
+              error: "status_change_refused",
+              message: "That application's status can't be changed by this email.",
+            },
+            409,
+          );
+        await renderAndScan(
+          { onPickStatus },
+          { examinedCount: 3, statusChoices: [makeStatusChoice()] },
+        );
+
+        const choice = screen.getByTestId("gmail-status-choice");
+        fireEvent.click(within(choice).getAllByTestId("gmail-status-choice-candidate-button")[0]);
+
+        await waitFor(() => {
+          expect(choice).toHaveAttribute("data-decision", "error");
+        });
+        expect(within(choice).getByTestId("gmail-status-choice-result")).toHaveTextContent(
+          "can't be changed by this email",
+        );
+        // Still retryable -- the candidates are still there.
+        expect(within(choice).getAllByTestId("gmail-status-choice-candidate-button")).toHaveLength(
+          2,
+        );
+        expectNoBannedNarration("choice/refused");
+      });
+
+      /**
+       * THE ESCAPE. Before this ticket an untitled rejection at a known
+       * employer CREATED a row; now it becomes a choice, so "none of these"
+       * has to remain reachable or the change would have removed her only way
+       * to record an application she never tracked.
+       */
+      it("offers 'none of these' on an ambiguous choice, which adds a new application through the ordinary approve route", async () => {
+        const onApprove = vi.fn().mockImplementation(async (candidateId: string) =>
+          jsonResponse(
+            {
+              created: true,
+              application: {
+                id: "app-new",
+                company: "Affirm",
+                role: null,
+                origin: "email",
+                createdAt: "2026-12-22T00:00:00.000Z",
+              },
+              status: "rejected",
+              candidateId,
+            },
+            201,
+          ),
+        );
+        await renderAndScan(
+          { onApprove },
+          { examinedCount: 3, statusChoices: [makeStatusChoice()] },
+        );
+
+        const choice = screen.getByTestId("gmail-status-choice");
+        fireEvent.click(within(choice).getByTestId("gmail-status-choice-new-button"));
+
+        await waitFor(() => {
+          expect(within(choice).getByTestId("gmail-status-choice-added")).toBeInTheDocument();
+        });
+        expect(onApprove).toHaveBeenCalledWith("msg-choice-1");
+        expect(within(choice).getByTestId("gmail-status-choice-added")).toHaveTextContent(
+          "Added as a new application",
+        );
+        // Settled: the candidate buttons are gone, so a stray click cannot
+        // then try to apply a status to a message that has just created a row.
+        expect(
+          within(choice).queryByTestId("gmail-status-choice-candidate-button"),
+        ).not.toBeInTheDocument();
+        expectNoBannedNarration("choice/added-new");
+      });
+
+      /**
+       * COLLAPSE ON A SECOND CLICK, carried over from ticket 260d8e7 and now
+       * on the single button. Asserted with a one-step queue: a second scan
+       * would ask for a second step and `queuedScanSteps` throws when it runs
+       * out, so this test fails loudly if the click re-scans instead of
+       * collapsing.
+       */
+      it("collapses the result on a second click rather than paying for another scan", async () => {
+        const button = await renderAndScan(
+          {},
+          { examinedCount: 4, statusUpdates: [makeStatusUpdate()] },
+        );
+
+        expect(screen.getByTestId("gmail-check-status-line")).toBeInTheDocument();
+
+        fireEvent.click(button);
+
+        expect(screen.queryByTestId("gmail-check-status-line")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
+        expect(button).toBeEnabled();
+        expect(button).toHaveTextContent("Update from email");
+        // The helper text stays -- it labels the button, it is not a result.
+        expect(screen.getByTestId("gmail-email-update-helper")).toBeInTheDocument();
+        expectNoBannedNarration("collapsed");
+      });
+
+      it("shows no settled result line while the scan is still stepping -- a half-walked count must not read as the answer", async () => {
+        const gated = gatedScanSteps();
+        featureFlags.gmailEmailToolsUiEnabled = true;
+        vi.stubGlobal(
+          "fetch",
+          mockFetchForGmailSection(makeGmailSectionSearchRun(), { onScanStep: gated.onScanStep }),
+        );
+        render(<DashboardPage />);
+        const button = await screen.findByTestId("gmail-email-update-button");
+
+        fireEvent.click(button);
+        gated.resolveNext({
+          ok: true,
+          overrides: { complete: false, examinedCount: 25, statusUpdates: [makeStatusUpdate()] },
+        });
+
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-progress")).toBeInTheDocument();
+        });
+        expect(screen.queryByTestId("gmail-check-status-line")).not.toBeInTheDocument();
+
+        gated.resolveNext({
+          ok: true,
+          overrides: { complete: true, examinedCount: 40, statusUpdates: [makeStatusUpdate()] },
+        });
+
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-check-status-line")).toBeInTheDocument();
+        });
+        expect(screen.getByTestId("gmail-check-status-line")).toHaveTextContent(
+          "updated Dropbox -- Product Manager",
+        );
       });
     });
   });

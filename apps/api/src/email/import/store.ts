@@ -1,9 +1,21 @@
 import type { ApplicationStatus, StatusEventSource } from "@friendly-job-finder/shared";
 import type { PoolClient } from "pg";
 import { getPool } from "../../db/client.js";
-import { findApplicationMatchesForEmailImport } from "../../db/queries.js";
+import {
+  findApplicationMatchesForEmailImport,
+  listApplicationsWithCurrentStatus,
+} from "../../db/queries.js";
 import type { Application, ApplicationOrigin } from "../../db/types.js";
 import type { EmailCategory, UncertainReason } from "../classifier.js";
+import { statusForStoredCategory } from "./status-category.js";
+// Value imports from ./status-updates.ts, which imports only TYPES back from
+// this module -- so there is no runtime cycle, the same arrangement
+// src/db/queries.ts documents for its AiUsageEvent import.
+import {
+  isLegalEmailStatusTransition,
+  isStatusEligibleMessage,
+  statusCandidatesFor,
+} from "./status-updates.js";
 
 /**
  * THE EMAIL IMPORT'S STORAGE LAYER (ticket d558d48, epic c7015f7) -- every
@@ -78,6 +90,25 @@ export interface EmailImportMessage {
    * buildEmailImportScanResponse and by approve-one.
    */
   applicationDeletedAt: Date | null;
+  /**
+   * The application whose STATUS this email moved (ticket 904e7bc), or NULL.
+   *
+   * NULL MEANS TWO DIFFERENT THINGS and must never be read alone: either this
+   * email never moved a status, or it did and the user has since deleted the
+   * application it moved (the FK is ON DELETE SET NULL, migration
+   * 1798500000000). `statusAppliedAt` is what tells those apart.
+   */
+  statusApplicationId: string | null;
+  /**
+   * When this email's status change was applied, or NULL for an email that
+   * has never applied one.
+   *
+   * THE FLAG THE WHOLE STATUS PATH TURNS ON. It is what makes the apply
+   * idempotent under the message row's own lock, and what keeps a scan's
+   * reported result from decaying to "no changes" on its own second request
+   * -- see migration 1798500000000's header for both.
+   */
+  statusAppliedAt: Date | null;
 }
 
 /**
@@ -160,13 +191,17 @@ interface MessageRow {
   received_at: Date;
   application_id: string | null;
   application_deleted_at: Date | null;
+  status_application_id: string | null;
+  status_applied_at: Date | null;
 }
 
 const MESSAGE_SELECT = `id::text AS id, user_id::text AS user_id, scan_id::text AS scan_id,
                         gmail_message_id, thread_id, verdict, uncertain_reason, category,
                         application_confidence, company, role, sender, sender_domain,
                         received_at, application_id::text AS application_id,
-                        application_deleted_at`;
+                        application_deleted_at,
+                        status_application_id::text AS status_application_id,
+                        status_applied_at`;
 
 function mapMessageRow(row: MessageRow): EmailImportMessage {
   return {
@@ -186,6 +221,8 @@ function mapMessageRow(row: MessageRow): EmailImportMessage {
     receivedAt: row.received_at,
     applicationId: row.application_id,
     applicationDeletedAt: row.application_deleted_at,
+    statusApplicationId: row.status_application_id,
+    statusAppliedAt: row.status_applied_at,
   };
 }
 
@@ -656,6 +693,15 @@ export async function listEmailImportMessagesForScan(
  * function is what additionally makes such a row un-offerable, and only the
  * paths that call it get that.
  *
+ * IT DELIBERATELY IGNORES `status_application_id` (ticket 904e7bc), and the
+ * asymmetry is the point. A message that CREATED the deleted application has
+ * to be marked, because without the mark it reads exactly like an unapproved
+ * candidate and would be offered again. A message that merely UPDATED that
+ * application's status needs no mark: `status_applied_at` is already set and
+ * already excludes it from the status path forever, and the FK's
+ * ON DELETE SET NULL clears the dangling reference. Marking it as well would
+ * be a second spelling of one fact -- see migration 1798500000000's header.
+ *
  * `AND application_deleted_at IS NULL` makes it idempotent: a second delete
  * of the same id (impossible today -- the application is gone -- but free to
  * guarantee) cannot move the timestamp forward.
@@ -869,6 +915,200 @@ export async function approveEmailImportCandidate(
   } catch (err) {
     // A failed ROLLBACK (connection already gone) must not mask the original
     // error, which is the one worth reporting.
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export type ApplyEmailImportStatusUpdateResult =
+  | {
+      outcome: "applied";
+      applicationId: string;
+      company: string;
+      role: string | null;
+      status: ApplicationStatus;
+    }
+  /** This email has already moved a status. Idempotent, not an error: a
+   * second scan step, or a click that raced one, gets the same answer and
+   * writes nothing. `applicationId` is null when the application it moved has
+   * since been deleted. */
+  | { outcome: "already_applied"; applicationId: string | null }
+  /** The change this email implies is not a legal move from where the
+   * application already is -- see isLegalEmailStatusTransition. */
+  | { outcome: "illegal_transition"; currentStatus: ApplicationStatus | null }
+  /** The named application is not one this email could be about. Only
+   * reachable from the pick endpoint (the scan path picks from the set
+   * itself), and the reason that endpoint cannot be used to set an arbitrary
+   * application to an arbitrary status. */
+  | { outcome: "not_a_candidate" }
+  /** The message row or the application was gone by the time the locks were
+   * taken. */
+  | { outcome: "not_found" }
+  /** The message is not eligible for the status path at all: not an
+   * `application` verdict, no company, or it already CREATED an application
+   * (Nicole's ownership rule -- no email is ever eligible for both). */
+  | { outcome: "not_eligible" };
+
+export interface ApplyEmailImportStatusUpdateInput {
+  userId: string;
+  /** The email_import_messages row id. */
+  messageRowId: string;
+  /** The application to move. From the scan's own one-candidate decision, or
+   * from the user's pick among several. */
+  applicationId: string;
+  /** A FIXED CODE, never email content. See the route. */
+  rawNote: string;
+}
+
+/**
+ * APPLY ONE EMAIL'S STATUS CHANGE TO ONE EXISTING APPLICATION, AS ONE
+ * TRANSACTION (ticket 904e7bc) -- the only writer of a status change from
+ * email, shared by the scan's automatic path and the user's hand-picked one.
+ *
+ * ONE FUNCTION FOR BOTH, deliberately. The auto path and the pick path differ
+ * only in WHO chose the application; every rule about whether the change may
+ * happen at all is identical, and a second implementation of it would be the
+ * place the two silently diverge. So the pick endpoint cannot set an
+ * application to a status the scan would have refused -- it goes through this.
+ *
+ * -----------------------------------------------------------------------
+ * THE LOCK ORDER IS APPLICATION FIRST, MESSAGE SECOND, AND THAT IS NOT
+ * ARBITRARY
+ * -----------------------------------------------------------------------
+ *
+ * src/applications/delete.ts locks `applications FOR UPDATE` and then updates
+ * `email_import_messages` (markEmailImportMessagesApplicationDeleted). Taking
+ * the two in the opposite order here would give two concurrent transactions a
+ * genuine deadlock cycle -- one user pressing "Update from email" while a
+ * delete of the same application is in flight is enough. Postgres would detect
+ * it and abort one, which is survivable but is a 500 for something that has a
+ * free fix: acquire them in the same order everywhere.
+ *
+ * approveEmailImportCandidate locks the message row and then INSERTS an
+ * application, which takes no lock on any existing application row, so it
+ * cannot participate in such a cycle either way.
+ *
+ * -----------------------------------------------------------------------
+ * EVERY DECISION IS RE-MADE UNDER THE LOCKS
+ * -----------------------------------------------------------------------
+ *
+ * The caller has already decided (decideEmailStatus, on an unlocked read) --
+ * and that decision is advisory. Between it and this transaction the
+ * application can have been deleted, its status can have moved, another scan
+ * step can have applied this very email, or the user can have created a new
+ * application that makes the match ambiguous. So the candidate set and the
+ * transition are computed AGAIN here, on this transaction's own client so
+ * they read the snapshot the locks are holding -- the same discipline, and
+ * the same reason, as approve-one re-running dedup inside its own
+ * transaction rather than trusting the scan response that produced the click.
+ *
+ * `WHERE status_applied_at IS NULL` on the final UPDATE is the last line of
+ * that defence, and it is what makes "one email, one status event" true rather
+ * than merely likely.
+ */
+export async function applyEmailImportStatusUpdate(
+  input: ApplyEmailImportStatusUpdateInput,
+): Promise<ApplyEmailImportStatusUpdateResult> {
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+
+    // 1. The application, first -- see the lock-order note above. Scoped by
+    //    user_id in the WHERE clause, so an id belonging to another account
+    //    simply does not exist here.
+    const application = await client.query<{
+      id: string;
+      company: string;
+      role: string | null;
+    }>(
+      `SELECT id::text AS id, company, role
+       FROM applications
+       WHERE id = $1 AND user_id = $2
+       FOR UPDATE`,
+      [input.applicationId, input.userId],
+    );
+    if (application.rows.length === 0) {
+      await client.query("ROLLBACK");
+      return { outcome: "not_found" };
+    }
+
+    // 2. The message row.
+    const locked = await client.query<MessageRow>(
+      `SELECT ${MESSAGE_SELECT} FROM email_import_messages
+       WHERE id = $1 AND user_id = $2
+       FOR UPDATE`,
+      [input.messageRowId, input.userId],
+    );
+    if (locked.rows.length === 0) {
+      await client.query("ROLLBACK");
+      return { outcome: "not_found" };
+    }
+    const message = mapMessageRow(locked.rows[0]);
+
+    if (message.statusAppliedAt !== null) {
+      await client.query("ROLLBACK");
+      return { outcome: "already_applied", applicationId: message.statusApplicationId };
+    }
+    if (!isStatusEligibleMessage(message)) {
+      await client.query("ROLLBACK");
+      return { outcome: "not_eligible" };
+    }
+
+    // 3. The candidate set and the transition, re-derived on this client.
+    const applications = await listApplicationsWithCurrentStatus(input.userId, client);
+    const { candidates } = statusCandidatesFor(message, applications);
+    const picked = candidates.find((row) => row.application.id === input.applicationId);
+    if (picked === undefined) {
+      await client.query("ROLLBACK");
+      return { outcome: "not_a_candidate" };
+    }
+
+    const status = statusForStoredCategory(message.category);
+    if (!isLegalEmailStatusTransition(picked.currentStatus, status)) {
+      await client.query("ROLLBACK");
+      return { outcome: "illegal_transition", currentStatus: picked.currentStatus };
+    }
+
+    // 4. The status event itself -- source 'email', exactly as every other
+    //    email-born status event in this codebase.
+    //
+    //    `detected_at` is GREATEST(now(), the newest existing event), the
+    //    same expression markApplicationNotInterested uses and for the same
+    //    reason: "current status" is defined as the event with the newest
+    //    detected_at, so an event stamped at or before an existing one would
+    //    be written and have no effect at all. (Reachable here: a status
+    //    event written by a test fixture, a script, or an import with an
+    //    explicit detectedAt can legitimately sit in the future.)
+    const source: StatusEventSource = "email";
+    await client.query(
+      `INSERT INTO status_events (application_id, status, source, raw_note, detected_at)
+       VALUES (
+         $1, $2, $3, $4,
+         GREATEST(now(), (SELECT max(detected_at) FROM status_events WHERE application_id = $1))
+       )`,
+      [input.applicationId, status, source, input.rawNote],
+    );
+
+    await client.query(
+      `UPDATE email_import_messages
+       SET status_application_id = $2, status_applied_at = now(), updated_at = now()
+       WHERE id = $1 AND status_applied_at IS NULL`,
+      [input.messageRowId, input.applicationId],
+    );
+
+    await client.query("COMMIT");
+    return {
+      outcome: "applied",
+      applicationId: input.applicationId,
+      company: application.rows[0].company,
+      role: application.rows[0].role,
+      status,
+    };
+  } catch (err) {
+    // A failed ROLLBACK (connection already gone) must not mask the original
+    // error -- same discipline as approveEmailImportCandidate above.
     await client.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
