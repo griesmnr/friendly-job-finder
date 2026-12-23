@@ -250,16 +250,41 @@ export interface ApplicationMailQueryInput {
  * HER OWN SENT MAIL is excluded with `-from:me` (ticket d5a1ecd): the query
  * previously had no `in:inbox`, no `labelIds` and no `-from:me`, so
  * `users.messages.list` returned every reply she wrote and paid to classify
- * it -- 28 of the 427 messages in her first real scan. `-from:me` is placed
- * INSIDE the same outer parenthesised group as the union, immediately
- * before it, rather than as a separate top-level term next to
- * `after:<seconds>` -- for the same reason the union itself is
- * parenthesised: a term sitting outside that one group would only AND with
- * whichever branch of the union happens to be adjacent to it, not with the
- * union as a whole, once anything gets rearranged. Keeping everything after
- * the window bound inside a single balanced group is also what the
- * paren-balance test below asserts, so getting this wrong fails loudly
- * rather than quietly.
+ * it -- 28 of the 427 messages in her first real scan. This excludes by the
+ * From header only, so mail merely addressed to her or CC'ing her is
+ * untouched; `me` rather than her literal address is what keeps this
+ * correct in a codebase other people will use. One real, non-blocking loss
+ * worth knowing: an apply-by-email flow would make her own sent message the
+ * only record of that application, and this filter hides it from the scan.
+ * Measured zero in her window (28 sent messages, 0 applications), but that
+ * could change.
+ *
+ * WHAT ACTUALLY MAKES `-from:me` SAFE HERE, and what does not. It is
+ * tempting to think `-from:me`'s POSITION relative to the union's outer
+ * group is what matters -- it is not. `after:X -from:me ((phrases) OR
+ * (senders))` has no top-level `OR`: at the top level there are exactly
+ * three terms (`after:X`, `-from:me`, and the one parenthesised union), so
+ * implicit AND joins all three regardless of which order they sit in. The
+ * real hazard, the SAME one the union's own parens exist to prevent, is a
+ * top-level `OR` -- which reappears the moment the union's wrapping paren
+ * is lost, e.g.
+ *
+ *     after:X (-from:me (phrases) OR (senders))
+ *
+ * Despite `-from:me` still sitting "inside the outer group" here, this now
+ * reads as `(-from:me AND (phrases)) OR (senders)`: the exclusion silently
+ * applies to the phrase branch only, and every sender-matched message from
+ * her own address is let back in. So the thing to preserve is not where
+ * `-from:me` sits among the top-level terms, but that the union stays
+ * wrapped as ONE group no matter what else is added beside it.
+ *
+ * The existing "wraps the whole union in parentheses" test below does NOT
+ * catch this mutation: there is still exactly one top-level paren spanning
+ * from right after `after:X` to the end of the string (it just encloses one
+ * fewer level of nesting than it should), so that test's depth-returns-to-
+ * zero-only-at-the-end check still passes. A second test closes that gap by
+ * checking the group that opens immediately after `-from:me ` specifically
+ * -- that it, not some other paren, is the one that closes at the very end.
  *
  * Spam and trash are excluded, but not here: users.messages.list omits them
  * unless `includeSpamTrash` is set, which the client leaves off by default
@@ -283,9 +308,10 @@ export function buildApplicationMailQuery(input: ApplicationMailQueryInput): str
   const senderTerms = APPLICATION_MAIL_FILTER.senderDomains.map((domain) => `from:${domain}`);
   const unionGroup = `(${phraseTerms.join(" OR ")}) OR (${senderTerms.join(" OR ")})`;
 
-  // `-from:me` sits inside the same outer group as the union (see the
-  // function's doc comment) so it ANDs with the union as a whole, not with
-  // whichever branch is textually adjacent to it.
+  // `unionGroup` is wrapped in its OWN paren here, on top of the one it
+  // already carries internally -- that double wrap, not -from:me's
+  // position, is what keeps -from:me ANDed with the union as a whole rather
+  // than with one branch of it. See the function's doc comment for why.
   const query = `after:${afterSeconds} (-from:me (${unionGroup}))`;
 
   if (query.length > GMAIL_QUERY_MAX_CHARS) {
