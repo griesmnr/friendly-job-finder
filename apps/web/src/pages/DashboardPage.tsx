@@ -39,7 +39,7 @@ import {
   tailoredResumeFileUrl,
 } from "@/lib/api";
 import { deriveDisplayName } from "@/lib/displayName";
-import { APPLYBOT_UI_ENABLED, GMAIL_EMAIL_TOOLS_UI_ENABLED } from "@/lib/features";
+import { APPLYBOT_UI_ENABLED } from "@/lib/features";
 import { getTimeOfDayGreeting } from "@/lib/greeting";
 import { Link, navigate } from "@/lib/router";
 import { roleLabel } from "@/lib/unknownRole";
@@ -2442,22 +2442,20 @@ export default function DashboardPage() {
               and email-import preview (originally GmailScaffoldSection,
               ticket bc73c22; renamed EmailToolsSection by ticket 0022243,
               which also made the import half real) IN SITU on the real
-              dashboard, with her real applications around it. Still gated
-              by GMAIL_EMAIL_TOOLS_UI_ENABLED (ships `false`), so a real
-              user's dashboard renders nothing extra here -- see that
-              flag's own comment in lib/features.ts and
-              EmailToolsSection.tsx's module comment for the full
-              unreachability argument, what's real as of 0022243, and what
-              still isn't.
+              dashboard, with her real applications around it. Ticket
+              2dd48a2 retired the UI flag that used to gate this -- the
+              feature is fully integrated and shipping to every real user
+              now.
 
-              Ticket c8c57e9 added the second half of this condition:
-              `lastSearchRun !== null`. Neither button renders until the
-              user has a completed search run on record, even with the
-              flag on -- a brand-new account must reach "Run search now"
-              before it reaches anything Gmail-related. A run that
-              completed with `newApplicationCount: 0` still counts; this is
-              deliberately not a result-count check, only a "has searched
-              at all" one.
+              Ticket c8c57e9 added the condition that remains:
+              `lastSearchRun !== null`. This is Nicole's explicit, repeated
+              product requirement, independent of the flag that used to sit
+              beside it: the section must not render until the user has a
+              completed search run on record -- a brand-new account must
+              reach "Run search now" before it reaches anything
+              Gmail-related. A run that completed with
+              `newApplicationCount: 0` still counts; this is deliberately
+              not a result-count check, only a "has searched at all" one.
 
               Ticket e0eaaf8: placement is now SETTLED, not provisional --
               Nicole looked at this mounted below the status filter
@@ -2467,7 +2465,7 @@ export default function DashboardPage() {
               her judgment. Do not move this back below the filter block
               without a new ticket recording why.
             */}
-            {GMAIL_EMAIL_TOOLS_UI_ENABLED && lastSearchRun !== null && (
+            {lastSearchRun !== null && (
               <div className="mb-4" data-testid="dashboard-gmail-scaffold">
                 <EmailToolsSection />
               </div>

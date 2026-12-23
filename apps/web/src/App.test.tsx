@@ -3,13 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App.tsx";
 
 // Ticket 028607b: forced per test; the real constant ships `false`
-// (lib/features.ts). GMAIL_UI_SCAFFOLD_ENABLED (renamed
-// GMAIL_EMAIL_TOOLS_UI_ENABLED by ticket 0022243 -- see that constant's own
-// comment) is mocked too, fixed at the real shipped `false` -- not toggled
-// by any test in this file (App.tsx itself no longer reads it, as of ticket
-// c8c57e9 removing its /dev/gmail-scaffold route, but DashboardPage.tsx
-// still does when a test here routes to /dashboard, and that import needs
-// a real value from this mocked module rather than `undefined`).
+// (lib/features.ts). Ticket 2dd48a2 removed the Gmail email-tools UI flag
+// this file used to mock alongside it (originally named for a scaffold,
+// ticket bc73c22, then renamed when the feature went real) -- the
+// email-tools section it gated is no longer behind a flag at all, so there
+// is nothing left for this mock to fix.
 const featureFlags = vi.hoisted(() => ({
   applybotUiEnabled: false,
 }));
@@ -17,7 +15,6 @@ vi.mock("@/lib/features", () => ({
   get APPLYBOT_UI_ENABLED() {
     return featureFlags.applybotUiEnabled;
   },
-  GMAIL_EMAIL_TOOLS_UI_ENABLED: false,
 }));
 
 describe("App", () => {

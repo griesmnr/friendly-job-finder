@@ -36,23 +36,19 @@ import DashboardPage, {
 // not silently rotting) until it is switched back on. The "ApplyBot hidden"
 // describe at the bottom flips it off.
 //
-// Ticket 7b83601: GMAIL_UI_SCAFFOLD_ENABLED (renamed GMAIL_EMAIL_TOOLS_UI_ENABLED
-// by ticket 0022243 -- see that constant's own comment in lib/features.ts)
-// gets the OPPOSITE default -- `false`, matching the real shipped constant
-// -- because the critical case for that flag is that every pre-existing
-// test in this file (which knows nothing about Gmail scaffolding) keeps
-// proving the dashboard renders none of it. The "Gmail email tools on the
-// dashboard" describe below is the only place that flips it on.
+// Ticket 2dd48a2 removed the Gmail email-tools UI flag (originally named
+// for a scaffold, ticket bc73c22; renamed by ticket 0022243 when the
+// feature went real) -- the section it used to gate is fully integrated
+// and ships to every real user now. The only remaining gate on that
+// section is `lastSearchRun !== null`, which is not a flag and has
+// nothing to mock here; see the "Gmail email tools on the dashboard"
+// describe below.
 const featureFlags = vi.hoisted(() => ({
   applybotUiEnabled: true,
-  gmailEmailToolsUiEnabled: false,
 }));
 vi.mock("@/lib/features", () => ({
   get APPLYBOT_UI_ENABLED() {
     return featureFlags.applybotUiEnabled;
-  },
-  get GMAIL_EMAIL_TOOLS_UI_ENABLED() {
-    return featureFlags.gmailEmailToolsUiEnabled;
   },
 }));
 
@@ -141,7 +137,6 @@ function makeApplication(
 describe("DashboardPage", () => {
   beforeEach(() => {
     featureFlags.applybotUiEnabled = true;
-    featureFlags.gmailEmailToolsUiEnabled = false;
     window.history.pushState({}, "", "/dashboard");
   });
 
@@ -8428,13 +8423,13 @@ describe("DashboardPage", () => {
    * underneath, removing the banner/preamble entirely, and (c) added a
    * second, independent gate: neither button renders until
    * `lastSearchRun !== null`. This describe proves all three: the WIRING
-   * (present in the right place only once both gates are satisfied,
-   * completely absent when either is not), the new gate itself, the
+   * (present in the right place only once the gate is satisfied,
+   * completely absent when it is not), the gate itself, the
    * absence of any scaffold/mock/fake/preview/banner text, and the
    * component's own state machine (the honest "no changes first" /
    * "unsure" rotation, and the import approve/reject/create flow).
    */
-  describe("Gmail email tools on the dashboard (ticket 7b83601, GMAIL_EMAIL_TOOLS_UI_ENABLED; ticket c8c57e9 trim + search gate; ticket 0022243 made the import half real)", () => {
+  describe("Gmail email tools on the dashboard (ticket 7b83601; ticket c8c57e9 trim + search gate; ticket 0022243 made the import half real; ticket 2dd48a2 removed the UI flag)", () => {
     const GMAIL_SECTION_TEST_IDS = [
       "dashboard-gmail-scaffold",
       "email-tools-section",
@@ -8445,8 +8440,8 @@ describe("DashboardPage", () => {
       // NOT "gmail-email-update-helper" (removed here, review fix,
       // ticket 9f87110): since that ticket moved the helper text into a
       // closed-by-default tooltip, its absence is already implied by the
-      // whole section being absent (the two gate tests below only ever
-      // assert absence over this list) -- keeping it here asserted nothing
+      // whole section being absent (the gate test below only ever
+      // asserts absence over this list) -- keeping it here asserted nothing
       // this array's own entries didn't already cover, and the old comment
       // ("the copy is as much the deliverable as the button is") no longer
       // matches what this list is for. The copy's own verbatim-text
@@ -8798,35 +8793,7 @@ describe("DashboardPage", () => {
       };
     }
 
-    it("renders nothing from the Gmail section when the flag is off -- the shipped default, so the dashboard stays byte-identical to today", async () => {
-      // featureFlags.gmailEmailToolsUiEnabled is already `false` from the
-      // outer beforeEach -- not overridden here on purpose, because this
-      // is the real shipped default this test has to prove, not a
-      // specially-constructed one. A completed run IS present, to prove
-      // the flag alone (not the search gate) is what's hiding this.
-      vi.stubGlobal("fetch", mockFetchForGmailSection(makeGmailSectionSearchRun()));
-
-      render(<DashboardPage />);
-
-      await waitFor(() => {
-        expect(screen.getByTestId("application-list")).toBeInTheDocument();
-      });
-      // Let anything else in flight (preferences GETs, score polling) settle
-      // so absence is not just "not rendered yet".
-      await act(async () => {
-        await Promise.resolve();
-      });
-
-      for (const testId of GMAIL_SECTION_TEST_IDS) {
-        expect(screen.queryByTestId(testId)).not.toBeInTheDocument();
-      }
-      // Untouched neighbours still render, so this isn't a false negative
-      // from the whole dashboard failing to render.
-      expect(screen.getByTestId("status-filter-pills")).toBeInTheDocument();
-    });
-
-    it("renders neither button when the flag is on but the user has never completed a search run (ticket c8c57e9's new gate -- the first thing a freshly nuked account will hit)", async () => {
-      featureFlags.gmailEmailToolsUiEnabled = true;
+    it("renders neither button when the user has never completed a search run (ticket c8c57e9's gate -- the first thing a freshly nuked account will hit; the only gate left since ticket 2dd48a2 removed the flag)", async () => {
       vi.stubGlobal("fetch", mockFetchForGmailSection(null));
 
       render(<DashboardPage />);
@@ -8845,7 +8812,6 @@ describe("DashboardPage", () => {
     });
 
     it("renders ONE button, with Nicole's label, in the right place, once a completed search run exists -- and no banner/scaffold/mock/fake/preview text anywhere, and no permanent helper paragraph", async () => {
-      featureFlags.gmailEmailToolsUiEnabled = true;
       vi.stubGlobal("fetch", mockFetchForGmailSection(makeGmailSectionSearchRun()));
 
       render(<DashboardPage />);
@@ -8931,7 +8897,6 @@ describe("DashboardPage", () => {
      */
     describe("the helper tooltip (ticket 9f87110)", () => {
       beforeEach(() => {
-        featureFlags.gmailEmailToolsUiEnabled = true;
         vi.stubGlobal("fetch", mockFetchForGmailSection(makeGmailSectionSearchRun()));
       });
 
@@ -9042,7 +9007,6 @@ describe("DashboardPage", () => {
     });
 
     it("still renders the button when the completed run found zero new applications -- 'has searched' is not 'search found something'", async () => {
-      featureFlags.gmailEmailToolsUiEnabled = true;
       vi.stubGlobal(
         "fetch",
         mockFetchForGmailSection(makeGmailSectionSearchRun({ newApplicationCount: 0 })),
@@ -9070,7 +9034,6 @@ describe("DashboardPage", () => {
         /** POST/DELETE /email-import/candidates/:id/dismiss (ticket c62e5f7). */
         onDismiss?: (candidateId: string, dismissed: boolean) => Promise<Response>;
       }) {
-        featureFlags.gmailEmailToolsUiEnabled = true;
         vi.stubGlobal("fetch", mockFetchForGmailSection(makeGmailSectionSearchRun(), handlers));
         render(<DashboardPage />);
         const scanButton = await screen.findByTestId("gmail-email-update-button");
@@ -9279,7 +9242,6 @@ describe("DashboardPage", () => {
               } satisfies ListApplicationsResponse),
             );
           });
-        featureFlags.gmailEmailToolsUiEnabled = true;
         vi.stubGlobal("fetch", fetchMock);
         render(<DashboardPage />);
         const scanButton = await screen.findByTestId("gmail-email-update-button");
@@ -10146,7 +10108,6 @@ describe("DashboardPage", () => {
          * GET /email-import/pending-count exists at all.
          */
         it("shows the server's pending count on the button before any scan has ever run, in her exact format", async () => {
-          featureFlags.gmailEmailToolsUiEnabled = true;
           vi.stubGlobal(
             "fetch",
             mockFetchForGmailSection(makeGmailSectionSearchRun(), {
@@ -10165,7 +10126,6 @@ describe("DashboardPage", () => {
         });
 
         it("shows no parenthetical at all for a confirmed zero -- not '(0)'", async () => {
-          featureFlags.gmailEmailToolsUiEnabled = true;
           vi.stubGlobal(
             "fetch",
             mockFetchForGmailSection(makeGmailSectionSearchRun(), {
@@ -10469,7 +10429,6 @@ describe("DashboardPage", () => {
         },
         overrides: Partial<EmailImportScanResponse>,
       ) {
-        featureFlags.gmailEmailToolsUiEnabled = true;
         vi.stubGlobal(
           "fetch",
           mockFetchForGmailSection(makeGmailSectionSearchRun(), {
@@ -10800,7 +10759,6 @@ describe("DashboardPage", () => {
 
       it("shows no settled result line while the scan is still stepping -- a half-walked count must not read as the answer", async () => {
         const gated = gatedScanSteps();
-        featureFlags.gmailEmailToolsUiEnabled = true;
         vi.stubGlobal(
           "fetch",
           mockFetchForGmailSection(makeGmailSectionSearchRun(), { onScanStep: gated.onScanStep }),
