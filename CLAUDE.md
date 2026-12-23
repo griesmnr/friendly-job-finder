@@ -91,6 +91,38 @@ and that assumption is expensive to unwind later if built single-user-first.
 - Commands run through `rtk` (see the RTK section below) — build, test,
   lint, git, pnpm, every one of them, not a sample.
 
+## Feature Flags: only when Nicole asks
+
+**Do not add a feature flag unless Nicole explicitly asks for one.** Stated
+2026-12-23, after `GMAIL_EMAIL_TOOLS_UI_ENABLED` was removed (ticket
+`2dd48a2`):
+
+> "we really didn't need the feature flags since I was doing only local
+> development ... I was just hoping that it would disappear, but I should have
+> explicitly said that."
+
+She is the only user, she develops locally, and she pushes from her own Mac.
+A flag protecting her from her own in-progress work buys nothing and costs
+something real: she kept `GMAIL_EMAIL_TOOLS_UI_ENABLED` flipped to `true` as
+an uncommitted edit while `features.test.ts` asserted it shipped `false`, so
+**every gate run had to check the file out and restore it afterwards**. Three
+gate runs were confused by it and two adversarial reviewers independently had
+to diagnose it as a false red.
+
+**The legitimate case, in her words: "ApplyBot is a perfect use of the feature
+flag because we are not sure when we're coming back to that."** So the test is
+not risk, it is *schedule uncertainty* -- a flag is right when work is parked
+for an unknown length of time and its half-built UI would otherwise be
+reachable. `APPLYBOT_UI_ENABLED` stays for exactly that reason.
+
+**A flow preference is not a feature flag.** Her distinction, same
+conversation. `lastSearchRun !== null` -- the rule that the email-tools
+section does not appear until the user has run at least one search -- reads
+like a gate but describes the *product*. It survives; the flag around it did
+not. When removing a flag, check whether the condition next to it is
+describing our uncertainty about shipping or describing how the thing is meant
+to behave. Only the first kind comes out.
+
 ## Model Roster and Escalation Ladder
 
 Weakest to strongest: haiku → sonnet → opus → fable
