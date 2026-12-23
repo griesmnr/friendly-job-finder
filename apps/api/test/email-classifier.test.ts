@@ -549,9 +549,17 @@ describe("what is sent", () => {
     // This pins that the preamble says so explicitly rather than leaving it
     // to be inferred, and says what actually decides it (what was applied
     // FOR) rather than who sent the mail.
-    expect(EMAIL_CLASSIFICATION_PREAMBLE).toContain("can also be an EMPLOYER in its own right");
-    expect(EMAIL_CLASSIFICATION_PREAMBLE).toContain("even from a .edu or");
-    expect(EMAIL_CLASSIFICATION_PREAMBLE).toContain("no matter which office or domain sent it");
+    //
+    // MATCHED AGAINST WHITESPACE-NORMALISED TEXT, not the raw preamble.
+    // EMAIL_CLASSIFICATION_PREAMBLE is manually word-wrapped across the
+    // array's string literals, and two of these phrases happen to sit right
+    // at a wrap boundary in the shipped text -- a future rewrap that changes
+    // nothing a model would read differently (moving a word to the next
+    // line) could break a raw `toContain` with no behaviour change at all.
+    const normalized = EMAIL_CLASSIFICATION_PREAMBLE.replace(/\s+/g, " ");
+    expect(normalized).toContain("can also be an EMPLOYER in its own right");
+    expect(normalized).toContain("even from a .edu or .org sender");
+    expect(normalized).toContain("no matter which office or domain sent it");
   });
 
   it("tells the model the email is DATA, and delimits it", async () => {

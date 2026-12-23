@@ -690,7 +690,7 @@ export function decideFromReading(
  * (src/integrations/anthropic/pricing.ts), which turns the ticket's
  * revised "first real scan is likely under $1" into roughly two, and
  * nothing measured says the extra capability buys accuracy HERE: the whole
- * difficulty of this task is knowing which four shapes look alike, and
+ * difficulty of this task is knowing which look-alike shapes to tell apart, and
  * that knowledge is in EMAIL_CLASSIFICATION_PREAMBLE, not in the model's
  * reasoning depth. Revisit with the deferred real-mail measurement -- which
  * can compare both models over the same answer key for a few dollars -- and
@@ -727,7 +727,7 @@ export const MAX_EMAIL_BODY_CHARS = 4000;
 
 /**
  * The reply is constrained to this. Field descriptions are the ones the
- * model actually reads, so the four confusable categories are described
+ * model actually reads, so the five confusable categories are described
  * HERE as well as in the preamble -- the schema is the part of a request a
  * model cannot skim past.
  *
@@ -1236,12 +1236,18 @@ export function parseEmailClassificationResponse(
  * ai_usage_events, 2026-12-20, re-measured after the review's schema fix):
  * input 2,747 / output 1,948 / cache write 2,791 / cache read 30,701
  * tokens, $0.035022 for 12 emails. The prefix cached on call 1 and was read
- * back on all eleven others -- 2,791 tokens every time -- so the
- * steady-state email costs:
+ * back on all eleven others -- 2,791 tokens every time, AT THAT TIME.
  *
- *     fresh input   ~229 tok @ $2.00/MTok  = $0.00046
- *     cached prefix 2,791 tok @ $0.10/MTok = $0.00028
- *     output        ~162 tok @ $10.0/MTok  = $0.00162
+ * TICKET 50a475c'S FIFTH CONFUSABLE GREW THE CACHED PREFIX, so the 2,791
+ * figure above is a historical record of the preamble as it stood on
+ * 2026-12-20, not the shipped number. Re-measured live after that ticket's
+ * change (same method, same eval script): the prefix is 3,348 tokens,
+ * confirmed across every call in the same run. The steady-state email now
+ * costs:
+ *
+ *     fresh input   ~231 tok @ $2.00/MTok  = $0.00046
+ *     cached prefix 3,348 tok @ $0.10/MTok = $0.00033
+ *     output        ~156 tok @ $10.0/MTok  = $0.00156
  *                                           ---------
  *                                            $0.00236 per email
  *
@@ -1256,10 +1262,11 @@ export function parseEmailClassificationResponse(
  *
  * WHAT BATCHING WOULD ACTUALLY SAVE is the middle line and nothing else:
  * the prefix is the only thing N-per-call shares, and at this model's
- * cache-read rate it is already down to 12% of an email's price. Batching
+ * cache-read rate it is already down to 14% of an email's price (up from
+ * 12% before ticket 50a475c's fifth confusable grew the prefix). Batching
  * ten emails per call removes nine of every ten prefix reads, i.e.
- * $0.00025 per email -- about 11% -- which on a 300-email first scan is
- * SEVEN CENTS off $0.71.
+ * $0.00030 per email -- about 13% -- which on a 300-email first scan is
+ * NINE CENTS off $0.71.
  *
  * WHAT BATCHING WOULD NOT SAVE AT ALL is the other 88%, and the review's
  * schema fix made that MORE lopsided rather than less: the bodies are sent
@@ -1274,7 +1281,7 @@ export function parseEmailClassificationResponse(
  * and the import reports it in the count; batched, it loses the whole
  * batch, and max_tokens becomes likelier because the ceiling has to carry
  * N answers. Worse, a batch invites the model to compare emails against
- * each other -- the four confusable categories are exactly the kind of
+ * each other -- the five confusable categories are exactly the kind of
  * thing that gets resolved by contrast with a neighbour, which means a
  * verdict would depend on which other emails happened to land in the same
  * call, and an eval against fixtures would stop predicting production.
@@ -1345,9 +1352,11 @@ export function createClaudeEmailClassifier(
                 text: EMAIL_CLASSIFICATION_PREAMBLE,
                 // The cache breakpoint, and it is a MEASURED one rather
                 // than a hopeful one: the eval run's first call reported
-                // cache_creation_input_tokens 2,791 and every call after
-                // it reported cache_read_input_tokens 2,791, so this
-                // prefix does clear the API's minimum cacheable length
+                // cache_creation_input_tokens 3,348 and every call after
+                // it reported cache_read_input_tokens 3,348 (up from 2,791
+                // before ticket 50a475c's fifth confusable grew the
+                // preamble), so this prefix does clear the API's minimum
+                // cacheable length
                 // (~1,024 tokens) with room to spare. Worth checking
                 // again if the preamble is ever cut down -- a too-short
                 // prefix silently creates no cache entry and is priced as

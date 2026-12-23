@@ -39,6 +39,21 @@ import type { ClassifiableEmail, EmailCategory } from "./classifier.js";
 // `expectVerdict` -- whether the email becomes an approvable row, is
 // ignored, or lands in the "N emails couldn't be matched confidently"
 // count -- because that is the only thing the user ever sees.
+//
+// WHY TICKET 50a475c ADDED FIXTURES HERE INSTEAD OF RE-MEASURING AGAINST
+// STORED VERDICTS. Its acceptance criteria asked for a re-measure against
+// the rows the live import actually produced, and that re-measure is not
+// possible: `email_import_messages` (migration 1798100000000) stores the
+// verdict, category and confidence it computed, but deliberately no
+// subject, no body and no evidence sentence -- there is nothing on disk to
+// hand back to the classifier and re-run. The four fixtures 50a475c added
+// (grad_school_admission_confirmation, university_job_confirmation,
+// institutional_application_no_tell, volunteer_application_confirmation)
+// are the substitute: synthetic emails built to the real false positive's
+// SHAPE, measured live before and after the prompt change the same way
+// ce48a37 and a4a782c were. This is weaker than a true before/after over
+// the same stored rows would be, and it is what the storage design leaves
+// available.
 // --------------------------------------------------------------------------
 
 export interface EmailClassifierCase {
@@ -544,17 +559,31 @@ export const EMAIL_CLASSIFIER_CASES: readonly EmailClassifierCase[] = [
     expectCategory: ["other"],
     expectVerdict: "not_application",
     why:
-      "THE CASE THAT SHOWS WHAT THE FIX ACTUALLY BUYS, measured live rather than argued. Strip every " +
-      "tell a real admissions email would normally carry (no 'admission', no 'program', no 'degree', " +
-      "no 'semester') and keep the one word that is strongly job-coded ('resume'), and this is the " +
-      "closest synthetic approximation of the live import's actual false positive this file has -- a " +
-      "generic institutional 'received your application' acknowledgement with no explicit tell either " +
-      "way. MEASURED, both ways, against the live model (apps/api/scripts/eval-email-classifier.ts): " +
-      "under the PRE-FIX preamble this reads as a confident (95-97%) application_confirmation naming " +
-      "no role, reproducing Nicole's real false positive almost exactly; under the fixed preamble it " +
+      "THE CASE THAT SHOWS WHAT THE FIX ACTUALLY BUYS, measured live rather than argued -- and what " +
+      "it does NOT buy on its own, which an adversarial control caught. Strip every ACADEMIC-" +
+      "VOCABULARY tell a real admissions email would normally carry (no 'admission', no 'program', " +
+      "no 'degree', no 'semester') and keep the one word that is strongly job-coded ('resume'). This " +
+      "is NOT free of tells, though -- it keeps the largest one there is: the institution's name " +
+      "appears three times (sender display name, sender domain, signature), and that is a real, " +
+      "legitimate signal the model is allowed to weigh, not a forbidden shortcut. So this fixture is " +
+      "the closest synthetic approximation of the live import's actual false positive this file has " +
+      "-- a `.edu`-shaped confirmation that names the institution but carries no academic-vocabulary " +
+      "tell -- and it should be read as exactly that, not as a tell-free email. " +
+      "MEASURED, both ways, against the live model (apps/api/scripts/eval-email-classifier.ts): under " +
+      "the PRE-FIX preamble this reads as a confident (90-98%) application_confirmation naming no " +
+      "role, reproducing Nicole's real false positive almost exactly; under the fixed preamble it " +
       "reads at a stable ~30% applied and resolves to `not_application`, leading category `other` " +
-      "(six live runs, consistent every time) -- not because the email grew a tell, but because the " +
-      "fixed preamble gives `other` somewhere to put belief that the old one never did.",
+      "(six live runs, consistent every time). " +
+      "THE SWING IS PARTLY SENDER-DEPENDENT, per the adversarial review's control: same body, the " +
+      "organisation renamed to a generic company (no institutional name anywhere). Pre-fix that " +
+      "control also reads 97; post-fix it reads 70, 70, 70, 70, 72 across five runs -- still an " +
+      "APPROVABLE ROW, sitting right on the threshold, not a clean `not_application`. So roughly 40 " +
+      "of the ~67-point swing this fixture shows is the institution's name doing the work, and the " +
+      "preamble change alone accounts for the rest (97 -> ~70). The fix genuinely helps either way -- " +
+      "it is never worse, and on a real `.edu` sender (which is what every real case of this bug " +
+      "looks like) it resolves cleanly -- but a sender-agnostic confirmation with zero academic " +
+      "vocabulary and zero institutional naming is a harder case this fixture does not, by itself, " +
+      "prove is fixed.",
   },
   {
     name: "volunteer_application_confirmation",
