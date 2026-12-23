@@ -23,10 +23,12 @@ import {
   applyEmailImportStatusUpdate,
   approveEmailImportCandidate,
   createEmailImportScan,
+  dismissEmailImportCandidate,
   getEmailImportMessage,
   getEmailImportScan,
   getLatestEmailImportScan,
   isEmailImportScanComplete,
+  restoreEmailImportCandidate,
 } from "./store.js";
 
 /**
@@ -39,18 +41,31 @@ import {
  *   POST /email-import/candidates/:id/approve  create one application
  *   POST /email-import/candidates/:id/status   move one EXISTING application
  *                                              (ticket 904e7bc)
+ *   POST   /email-import/candidates/:id/dismiss  set one row aside, undecided
+ *   DELETE /email-import/candidates/:id/dismiss  put it back in play
+ *                                              (both ticket c62e5f7)
  *   GET  /email-import/pending-count           how many are still undecided,
  *                                              across every scan ever run
  *                                              (ticket 8cbe57b)
  *
- * The middle two are the two halves of Nicole's one button, and they are the
- * only two places a scan's findings turn into a change. Which of them an
+ * /approve and /status are the two halves of Nicole's one button, and they
+ * are the only two places a scan's findings turn into a change. Which of them an
  * email is eligible for is decided by the scan, never by the client: a
  * message with status candidates is never offered as a create candidate, and
  * `/status` refuses any application the message could not be about. Pressing
  * the wrong one is a 409, not a mis-filed application.
  *
- * The last one is the only GET and the only one with no scan in play at all
+ * THE DISMISS PAIR CHANGES NOTHING ABOUT ANY APPLICATION, which is what makes
+ * it a different kind of endpoint from those two: it records that the user
+ * has NOT decided yet. A dismissed row is not offered again, and still counts
+ * as pending -- see countPendingEmailImportDecisions for why both halves of
+ * that are deliberate. There are two routes rather than one toggle because
+ * the Reject button has always been a toggle (ticket 8cbe57b), and an
+ * idempotent endpoint per DIRECTION cannot be made to disagree with the
+ * screen by two clicks arriving out of order, which a single flip-it endpoint
+ * can.
+ *
+ * The pending-count route is the only GET and the only one with no scan in play at all
  * -- see countPendingEmailImportDecisions in ./scan.ts for why the count it
  * answers cannot be read off any scan response.
  *
@@ -190,6 +205,14 @@ const ALREADY_RUNNING: ErrorBody = {
 const CANDIDATE_NOT_FOUND: ErrorBody = {
   error: "candidate_not_found",
   message: "No such email-import candidate for this account.",
+};
+
+/** Ticket c62e5f7. The candidate exists and this account owns it; what does
+ * not exist is anything left to defer about it. */
+const NOT_DISMISSABLE: ErrorBody = {
+  error: "not_dismissable",
+  message:
+    "This email isn't an undecided candidate, so there's nothing to set aside -- it was either never offered, or it's already been decided.",
 };
 
 const NO_SCAN: ErrorBody = {
@@ -681,6 +704,92 @@ export function registerEmailImportRoutes(
   );
 
   /**
+   * SET ONE ROW ASIDE WITHOUT DECIDING IT (ticket c62e5f7) -- the server side
+   * of the Reject button.
+   *
+   * THE BUG THIS CLOSES. A skip used to be React state and nothing else, and
+   * `resetImportState()` cleared it from three call sites including Done. So
+   * "they can be left until the user wants to decide" (Nicole) shipped as
+   * "they can be left until she presses Done": she skipped ten rows, pressed
+   * Done, and the next scan offered all ten again as fresh unmarked
+   * candidates. The pending count was right the whole time, which is exactly
+   * what hid it -- the button honestly said ten things were left while the
+   * list had lost WHICH ten.
+   *
+   * IDEMPOTENT: dismissing an already-dismissed row answers 200 without
+   * moving the timestamp. Two clicks are a user action, not a server
+   * complaint, and a 409 for a row already in the state asked for would be a
+   * lie the client would have to special-case.
+   *
+   * No `inFlight` guard, for the reason approve-one has none: there is no
+   * read-modify-write over the scan row here, and the store's own WHERE
+   * clause is what settles a race with a concurrent approve -- whichever
+   * lands first, the other finds the row no longer matching and says so.
+   */
+  app.post<{ Params: { id: string } }>(
+    "/email-import/candidates/:id/dismiss",
+    { preHandler: requireSession },
+    async (request, reply) => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+      try {
+        // ONE STATEMENT, NOT A READ THEN A WRITE. Unlike /approve and
+        // /status, which must read the candidate to know what to create or
+        // move, every rule about whether this row may be set aside is
+        // expressible in a WHERE clause -- so it lives there, and there is no
+        // window for a concurrent approve to land in between. See
+        // dismissEmailImportCandidate.
+        const result = await dismissEmailImportCandidate(user.id, request.params.id);
+        if (result.outcome === "not_found") {
+          return reply.code(404).send(CANDIDATE_NOT_FOUND);
+        }
+        if (result.outcome === "not_dismissable") {
+          return reply.code(409).send(NOT_DISMISSABLE);
+        }
+        return reply.code(200).send({ dismissed: true } satisfies EmailImportDismissBody);
+      } catch (err) {
+        return failure(request, reply, err);
+      }
+    },
+  );
+
+  /**
+   * PUT A SET-ASIDE ROW BACK IN PLAY (ticket c62e5f7).
+   *
+   * THIS EXISTS BECAUSE THE REJECT BUTTON IS A TOGGLE, not because
+   * un-dismissing was asked for in its own right: `handleRejectRow` flips a
+   * row between "Skipped." and pending on successive clicks and has done
+   * since 8cbe57b. Persisting only the first half of that toggle would leave
+   * the screen saying "pending" while the server said "set aside", and the
+   * row would then vanish from the next scan having just been shown as back
+   * in play.
+   *
+   * WHAT IT IS NOT: a way back to a skip from an EARLIER session. Nothing
+   * surfaces a dismissed row again -- see countPendingEmailImportDecisions,
+   * which states that cost rather than leaving it to be discovered.
+   *
+   * Idempotent, and deliberately NOT fussy about eligibility: clearing the
+   * flag can never produce a state the schema forbids, and a row that was
+   * never set aside is already in the state this asks for. The only failure
+   * is the row not existing.
+   */
+  app.delete<{ Params: { id: string } }>(
+    "/email-import/candidates/:id/dismiss",
+    { preHandler: requireSession },
+    async (request, reply) => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+      try {
+        const result = await restoreEmailImportCandidate(user.id, request.params.id);
+        if (result.outcome === "not_found") {
+          return reply.code(404).send(CANDIDATE_NOT_FOUND);
+        }
+        return reply.code(200).send({ dismissed: false } satisfies EmailImportDismissBody);
+      } catch (err) {
+        return failure(request, reply, err);
+      }
+    },
+  );
+
+  /**
    * THE PENDING COUNT (ticket 8cbe57b) -- "Update from email (39)".
    *
    * A plain GET, no scan involved: it exists specifically for the moment
@@ -710,6 +819,20 @@ export function registerEmailImportRoutes(
  * the EmailImportScanResponse mirror's own comment in packages/shared). */
 interface EmailImportPendingCountBody {
   pendingCount: number;
+}
+
+/**
+ * Both dismiss routes' body (ticket c62e5f7): the row's resulting STATE, not a
+ * report of what changed.
+ *
+ * `{ dismissed: true }` from the POST and `{ dismissed: false }` from the
+ * DELETE, in BOTH the "it changed" and the "it was already like that" cases --
+ * which is what makes the pair idempotent from the client's side as well as
+ * the database's. Deliberately NOT a timestamp: the client renders "Skipped."
+ * and nothing about when.
+ */
+interface EmailImportDismissBody {
+  dismissed: boolean;
 }
 
 /** The named scan, or -- when no id was given -- this user's most recent

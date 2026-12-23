@@ -4,6 +4,7 @@ import {
   type ApplicationResumeScoreResponse,
   type ApplicationStatusEventResponse,
   type EmailImportCandidateResponse,
+  type EmailImportDismissResponse,
   type EmailImportPendingCountResponse,
   type EmailImportScanResponse,
   type EmailStatusChoiceResponse,
@@ -8507,6 +8508,7 @@ describe("DashboardPage", () => {
         notApplicationCount: 0,
         approvedCount: 0,
         applicationDeletedCount: 0,
+        dismissedCount: 0,
         alreadyTrackedCount: 0,
         threadGroupedCount: 0,
         skippedCount: 0,
@@ -8614,6 +8616,15 @@ describe("DashboardPage", () => {
          * response" extends to this one too, since most tests below have
          * nothing to say about the global pending count. */
         onPendingCount?: () => Promise<Response>;
+        /**
+         * POST/DELETE /email-import/candidates/:id/dismiss (ticket c62e5f7).
+         * Defaults to a boring success echoing the direction asked for, like
+         * `onPendingCount` -- most tests here have nothing to say about the
+         * skip write, but every skip now MAKES one, so falling through to the
+         * catch-all (a 200 with an applications body) would read as a failed
+         * write and put the row into an error state.
+         */
+        onDismiss?: (candidateId: string, dismissed: boolean) => Promise<Response>;
       } = {},
     ) {
       const applicationsBody: ListApplicationsResponse = {
@@ -8644,6 +8655,19 @@ describe("DashboardPage", () => {
             match ? decodeURIComponent(match[1]) : "",
             sent.applicationId ?? "",
           );
+        }
+        if (url.includes("/email-import/candidates/") && url.includes("/dismiss")) {
+          const match = /\/email-import\/candidates\/([^/]+)\/dismiss/.exec(url);
+          // THE METHOD IS THE DIRECTION (ticket c62e5f7): POST sets a row
+          // aside, DELETE puts it back. One path, so the test double has to
+          // read `init.method` to know which was asked for -- and asserting
+          // on it is how the toggle's two halves are told apart below.
+          const dismissed = String(init?.method ?? "GET").toUpperCase() === "POST";
+          const respond =
+            handlers.onDismiss ??
+            (() =>
+              Promise.resolve(jsonResponse({ dismissed } satisfies EmailImportDismissResponse)));
+          return respond(match ? decodeURIComponent(match[1]) : "", dismissed);
         }
         if (url.includes("/email-import/candidates/") && url.includes("/approve")) {
           if (!handlers.onApprove) {
@@ -9043,6 +9067,8 @@ describe("DashboardPage", () => {
         onApprove?: (candidateId: string) => Promise<Response>;
         /** GET /email-import/pending-count (ticket 8cbe57b). */
         onPendingCount?: () => Promise<Response>;
+        /** POST/DELETE /email-import/candidates/:id/dismiss (ticket c62e5f7). */
+        onDismiss?: (candidateId: string, dismissed: boolean) => Promise<Response>;
       }) {
         featureFlags.gmailEmailToolsUiEnabled = true;
         vi.stubGlobal("fetch", mockFetchForGmailSection(makeGmailSectionSearchRun(), handlers));
@@ -9084,6 +9110,80 @@ describe("DashboardPage", () => {
         );
         expect(items[0]).toHaveAttribute("data-decision", "pending");
         expect(items[0]).toHaveTextContent("Stripe");
+        // TICKET c62e5f7 (fable re-review): with nothing dismissed, the
+        // "N you skipped earlier aren't shown" sentence must not render at
+        // all -- this is the common case for every user, not an edge.
+        expect(screen.getByTestId("gmail-import-found-summary")).not.toHaveTextContent(
+          "skipped earlier",
+        );
+      });
+
+      // ------------------------------------------------------------------
+      // TICKET c62e5f7 (fable re-review): pins the exact singular wording
+      // ("1 you skipped earlier isn't shown.") so a mutation that only
+      // special-cases 0 for "isn't"/"aren't" can't survive.
+      // ------------------------------------------------------------------
+      it("uses singular wording when exactly one candidate was skipped earlier", async () => {
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: {
+                complete: true,
+                examinedCount: 5,
+                rows: [],
+                dismissedCount: 1,
+              },
+            },
+          ]),
+        });
+
+        fireEvent.click(scanButton);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
+        });
+
+        expect(screen.getByTestId("gmail-import-found-summary")).toHaveTextContent(
+          "1 you skipped earlier isn't shown.",
+        );
+      });
+
+      // ------------------------------------------------------------------
+      // TICKET c62e5f7 (fable review, comment #3): a durable skip stays
+      // counted as pending on purpose, but the exact flow this enables --
+      // skip the untitled pile, press Done, scan again -- used to land on
+      // "Found 0 possible applications" with nothing on screen to explain
+      // a nonzero count on the "Update from email" button. dismissedCount
+      // was already on the wire; it just rendered nowhere.
+      // ------------------------------------------------------------------
+      it("names the skipped candidates in the summary when a re-scan offers nothing new (ticket c62e5f7)", async () => {
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: {
+                complete: true,
+                examinedCount: 5,
+                rows: [],
+                dismissedCount: 2,
+              },
+            },
+          ]),
+        });
+
+        fireEvent.click(scanButton);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
+        });
+
+        expect(screen.getByTestId("gmail-import-found-summary")).toHaveTextContent(
+          "Found 0 possible applications in your inbox.",
+        );
+        expect(screen.getByTestId("gmail-import-found-summary")).toHaveTextContent(
+          "2 you skipped earlier aren't shown.",
+        );
       });
 
       // ------------------------------------------------------------------
@@ -9682,7 +9782,22 @@ describe("DashboardPage", () => {
         expect(scanButton).toHaveTextContent("Update from email");
       });
 
-      it("rejecting a row shows it as skipped immediately, with no network call, and can be toggled back to pending", async () => {
+      /**
+       * TICKET C62E5F7 REWROTE THIS TEST, and the rewrite is the point.
+       *
+       * It used to assert "with no network call", because a skip WAS purely
+       * local state -- which is precisely the bug: `resetImportState()`
+       * cleared it from three call sites including Done, so the next scan
+       * offered every skipped row again as a fresh unmarked candidate. "They
+       * can be left until the user wants to decide" (Nicole) shipped as
+       * "until she presses Done".
+       *
+       * So the optimistic rendering is unchanged -- "Skipped." still appears
+       * on the click, before any response -- and a write now goes out behind
+       * it, in BOTH directions, because the Reject button is a toggle.
+       */
+      it("rejecting a row shows it as skipped immediately AND writes the skip, and toggling back un-writes it", async () => {
+        const dismissCalls: Array<{ candidateId: string; dismissed: boolean }> = [];
         const scanButton = await renderWithImportMocks({
           onScanStep: queuedScanSteps([
             {
@@ -9696,6 +9811,10 @@ describe("DashboardPage", () => {
               },
             },
           ]),
+          onDismiss: (candidateId, dismissed) => {
+            dismissCalls.push({ candidateId, dismissed });
+            return Promise.resolve(jsonResponse({ dismissed }));
+          },
         });
 
         fireEvent.click(scanButton);
@@ -9703,23 +9822,202 @@ describe("DashboardPage", () => {
           expect(screen.getAllByTestId("gmail-import-found-item")).toHaveLength(2);
         });
 
-        const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
-        const callsBeforeRejecting = fetchMock.mock.calls.length;
-
         const items = screen.getAllByTestId("gmail-import-found-item");
         const rejectSecond = within(items[1]).getByTestId("gmail-import-reject-button");
 
         fireEvent.click(rejectSecond);
+        // OPTIMISTIC: this is asserted BEFORE awaiting anything, so it holds
+        // on the click itself and not merely once the write has answered.
         expect(items[1]).toHaveAttribute("data-decision", "rejected");
         expect(items[1]).toHaveTextContent("Skipped");
         expect(items[1]).not.toHaveTextContent("Imported");
+
+        await waitFor(() => {
+          expect(dismissCalls).toEqual([{ candidateId: "cand-2", dismissed: true }]);
+        });
+        // The row she did NOT skip is untouched, and nothing was written for it.
+        expect(items[0]).toHaveAttribute("data-decision", "pending");
 
         fireEvent.click(rejectSecond);
         expect(items[1]).toHaveAttribute("data-decision", "pending");
         expect(items[1]).not.toHaveTextContent("Skipped");
 
-        // Reject/un-reject is purely local state -- no network call either way.
-        expect(fetchMock.mock.calls.length).toBe(callsBeforeRejecting);
+        // THE OTHER HALF OF THE TOGGLE, and the reason the endpoint is a pair:
+        // without this, the screen would say "pending" about a row the server
+        // had set aside, and it would vanish from the next scan having just
+        // been shown as back in play.
+        await waitFor(() => {
+          expect(dismissCalls).toEqual([
+            { candidateId: "cand-2", dismissed: true },
+            { candidateId: "cand-2", dismissed: false },
+          ]);
+        });
+        // Still skipped-then-restored and nothing else: no approve, and no
+        // stray third write from the two clicks.
+        expect(items[1]).toHaveAttribute("data-decision", "pending");
+      });
+
+      /**
+       * THE COUNT MUST NOT MOVE WHEN SHE SKIPS -- this ticket's design
+       * question, as the button renders it.
+       *
+       * A dismissed row STILL COUNTS as pending, because skipping is deferral
+       * and the work is still hers. The opposite behaviour is the tempting
+       * one and is the failure the count exists to prevent: a button that
+       * ticked down on every skip would read "(0)" for a pile of rows she had
+       * decided nothing about.
+       */
+      it("leaves the pending count alone when a row is skipped, and when the skip is undone", async () => {
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: { complete: true, rows: [makeImportCandidate({ id: "cand-1" })] },
+            },
+          ]),
+          onPendingCount: () =>
+            Promise.resolve(
+              jsonResponse({ pendingCount: 7 } satisfies EmailImportPendingCountResponse),
+            ),
+        });
+
+        await waitFor(() => {
+          expect(scanButton).toHaveTextContent("Update from email (7)");
+        });
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getAllByTestId("gmail-import-found-item")).toHaveLength(1);
+        });
+
+        const item = screen.getAllByTestId("gmail-import-found-item")[0];
+        const reject = within(item).getByTestId("gmail-import-reject-button");
+
+        fireEvent.click(reject);
+        await waitFor(() => {
+          expect(item).toHaveTextContent("Skipped");
+        });
+        expect(scanButton).toHaveTextContent("Update from email (7)");
+
+        fireEvent.click(reject);
+        await waitFor(() => {
+          expect(item).not.toHaveTextContent("Skipped");
+        });
+        expect(scanButton).toHaveTextContent("Update from email (7)");
+      });
+
+      /**
+       * A FAILED SKIP MUST NOT LOOK LIKE A SAVED ONE. The optimism above is
+       * only honest if it is reconciled: leaving "Skipped." on screen after
+       * the write failed would recreate this ticket's bug one row at a time,
+       * and she would have no way to know.
+       */
+      it("reverts a skipped row to an error when the write fails, and the retry can still succeed", async () => {
+        let attempts = 0;
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: { complete: true, rows: [makeImportCandidate({ id: "cand-1" })] },
+            },
+          ]),
+          onDismiss: (_candidateId, dismissed) => {
+            attempts += 1;
+            if (attempts === 1) {
+              return Promise.resolve(
+                jsonResponse({ error: "email_import_failed", message: "nope" }, 500),
+              );
+            }
+            return Promise.resolve(jsonResponse({ dismissed }));
+          },
+        });
+
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getAllByTestId("gmail-import-found-item")).toHaveLength(1);
+        });
+
+        const item = screen.getAllByTestId("gmail-import-found-item")[0];
+        const reject = within(item).getByTestId("gmail-import-reject-button");
+
+        fireEvent.click(reject);
+        await waitFor(() => {
+          expect(item).toHaveAttribute("data-decision", "error");
+        });
+        expect(item).toHaveTextContent("Couldn't save that skip just now");
+        // The claim that matters: she is NOT left looking at a "Skipped." row
+        // whose skip was never stored.
+        expect(item).not.toHaveTextContent("Skipped.");
+
+        // And the control is still live, so the retry is one click.
+        fireEvent.click(reject);
+        await waitFor(() => {
+          expect(item).toHaveAttribute("data-decision", "rejected");
+        });
+        expect(item).toHaveTextContent("Skipped");
+        expect(attempts).toBe(2);
+      });
+
+      /**
+       * TWO FAST CLICKS ON ONE ROW ARE TWO OPPOSITE WRITES, AND THEY MUST BE
+       * SENT IN ORDER.
+       *
+       * Both endpoints are idempotent, which makes each write safe -- but
+       * idempotence says nothing about ORDER, and a POST then a DELETE
+       * arriving the other way round leaves the server holding the opposite
+       * of what the screen shows. So the second write is not DISPATCHED until
+       * the first has answered (see `dismissChainRef`), which this proves by
+       * holding the first response open and checking no second request left.
+       */
+      it("does not send a row's second skip write until the first has answered", async () => {
+        const sent: boolean[] = [];
+        let releaseFirst: ((response: Response) => void) | null = null;
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: { complete: true, rows: [makeImportCandidate({ id: "cand-1" })] },
+            },
+          ]),
+          onDismiss: (_candidateId, dismissed) => {
+            sent.push(dismissed);
+            if (sent.length === 1) {
+              return new Promise<Response>((resolve) => {
+                releaseFirst = resolve;
+              });
+            }
+            return Promise.resolve(jsonResponse({ dismissed }));
+          },
+        });
+
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getAllByTestId("gmail-import-found-item")).toHaveLength(1);
+        });
+
+        const item = screen.getAllByTestId("gmail-import-found-item")[0];
+        const reject = within(item).getByTestId("gmail-import-reject-button");
+
+        fireEvent.click(reject);
+        await waitFor(() => {
+          expect(sent).toEqual([true]);
+        });
+
+        // The second click, while the first write is still in flight. The
+        // SCREEN updates immediately -- that is the optimism, unchanged --
+        // but the request must wait its turn.
+        fireEvent.click(reject);
+        expect(item).toHaveAttribute("data-decision", "pending");
+        await Promise.resolve();
+        expect(sent).toEqual([true]);
+
+        (releaseFirst as unknown as (response: Response) => void)(
+          jsonResponse({ dismissed: true }),
+        );
+        await waitFor(() => {
+          expect(sent).toEqual([true, false]);
+        });
+        // The later click is the one that stands, in both places.
+        expect(item).toHaveAttribute("data-decision", "pending");
       });
 
       it("'Done' clears the import state, and a fresh click on Import starts a brand-new scan", async () => {

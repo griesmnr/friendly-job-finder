@@ -476,6 +476,26 @@ function approve(h: Harness, candidateId: string) {
   });
 }
 
+/** POST /email-import/candidates/:id/dismiss (ticket c62e5f7) -- set one row
+ * aside without deciding it. */
+function dismiss(h: Harness, candidateId: string) {
+  return h.app.inject({
+    method: "POST",
+    url: `/email-import/candidates/${candidateId}/dismiss`,
+    headers: { cookie: h.cookie },
+  });
+}
+
+/** DELETE on the same path -- put it back in play. The Reject button is a
+ * toggle, so the server side of it is a pair. */
+function restore(h: Harness, candidateId: string) {
+  return h.app.inject({
+    method: "DELETE",
+    url: `/email-import/candidates/${candidateId}/dismiss`,
+    headers: { cookie: h.cookie },
+  });
+}
+
 /** GET /email-import/pending-count (ticket 8cbe57b) -- no scanId, no body:
  * the whole point is that it needs neither. */
 function pendingCount(h: Harness) {
@@ -550,6 +570,8 @@ interface ScanJson {
   uncertainCount: number;
   notApplicationCount: number;
   approvedCount: number;
+  /** Ticket c62e5f7: rows she set aside -- not offered again, still pending. */
+  dismissedCount: number;
   alreadyTrackedCount: number;
   skippedCount: number;
   outOfWindowCount: number;
@@ -1245,6 +1267,332 @@ describe("GET /email-import/pending-count", () => {
       url: "/email-import/pending-count",
     });
     expect(response.statusCode).toBe(401);
+  });
+
+  /**
+   * THE N+1 THAT WAS FIXED, PINNED SO IT STAYS FIXED.
+   *
+   * 8cbe57b's adversarial review measured this endpoint calling
+   * findApplicationMatchesForEmailImport -- `SELECT <all columns> FROM
+   * applications WHERE user_id = $1`, with the matching done in JS -- ONCE
+   * PER unsettled message: 162 queries and ~300ms at her real figures (152
+   * applications, 160 unsettled messages) to produce a single integer, paid
+   * on every dashboard mount and after every completed scan, including the
+   * common case where the answer is zero. The fix filters the applications
+   * array classifyEmailImportMessages already RECEIVES.
+   *
+   * ASSERTED AS A CONSTANT RATHER THAN AS A NUMBER, deliberately. Pinning
+   * "exactly 4 queries" would break on any unrelated change to how a session
+   * is looked up and would say nothing about scaling, which is the actual
+   * property. Comparing a small mailbox against a 10x one catches the
+   * regression this exists to catch -- a per-message query makes the two
+   * differ by construction -- and the absolute ceiling below catches a
+   * per-request blow-up that happened to scale with nothing.
+   *
+   * Seeded through recordEmailImportVerdict rather than through a scan: the
+   * claim under test is about the READ, and paying for 44 fake
+   * classifications to set it up would make this the slowest test in the file
+   * for no gain.
+   */
+  it("answers in a CONSTANT number of queries however many candidates and applications there are", async () => {
+    async function queriesToCount(candidates: number, applications: number): Promise<number> {
+      const h = await harness([]);
+      const importScan = await createEmailImportScan({
+        userId: h.userId,
+        windowStart: daysBefore(90),
+        windowEnd: NOW,
+        lookbackDays: 90,
+      });
+      for (let i = 0; i < candidates; i += 1) {
+        await recordEmailImportVerdict({
+          userId: h.userId,
+          scanId: importScan.id,
+          gmailMessageId: `pending-count-${i}`,
+          threadId: `pending-count-thread-${i}`,
+          verdict: "application",
+          uncertainReason: null,
+          category: "application_confirmation",
+          applicationConfidence: 95,
+          company: `Employer ${i}`,
+          role: `Engineer ${i}`,
+          sender: `careers@employer${i}.example`,
+          senderDomain: `employer${i}.example`,
+          receivedAt: daysBefore(10),
+        });
+      }
+      for (let i = 0; i < applications; i += 1) {
+        await createApplication({
+          userId: h.userId,
+          company: `Unrelated ${i}`,
+          role: `Role ${i}`,
+        });
+      }
+      // A SET-ASIDE ROW IS IN THE MEASUREMENT TOO (ticket c62e5f7): it is
+      // still counted as pending, so it must still be counted for free.
+      if (candidates > 0) {
+        const firstRow = await pool.query<{ id: string }>(
+          "SELECT id::text AS id FROM email_import_messages WHERE user_id = $1 LIMIT 1",
+          [h.userId],
+        );
+        expect((await dismiss(h, firstRow.rows[0].id)).statusCode).toBe(200);
+      }
+
+      let queries = 0;
+      const original = pool.query.bind(pool) as unknown as (...args: unknown[]) => Promise<unknown>;
+      const spy = vi.spyOn(pool, "query").mockImplementation(((...args: unknown[]) => {
+        queries += 1;
+        return original(...args);
+      }) as never);
+      try {
+        const response = await pendingCount(h);
+        expect(response.statusCode).toBe(200);
+        expect(response.json()).toEqual({ pendingCount: candidates });
+      } finally {
+        spy.mockRestore();
+      }
+      return queries;
+    }
+
+    const small = await queriesToCount(4, 5);
+    const large = await queriesToCount(40, 50);
+
+    // THE SCALING CLAIM. An N+1 makes these differ by 36 by construction.
+    expect(large).toBe(small);
+    // And the constant itself is small -- the three reads in the
+    // Promise.all plus the session lookup, nothing per message.
+    expect(small).toBeLessThanOrEqual(6);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Setting a row aside without deciding it (ticket c62e5f7)
+// ---------------------------------------------------------------------------
+
+/**
+ * THE BUG THIS BLOCK EXISTS FOR.
+ *
+ * A skip was written NOWHERE. `email_import_messages` had no column that
+ * could hold one and there was no skip endpoint, so a skip was React state
+ * and `resetImportState()` cleared it from three call sites INCLUDING the
+ * Done button. Nicole's instruction was "no dont make the skipped ones
+ * disappear. they can be left until the user wants to decide"; what shipped
+ * was "they can be left until she presses Done".
+ *
+ *   She skips ten rows -> presses Done -> the ten skips are gone at that
+ *   moment, no reload involved -> the next scan offers all ten again as
+ *   fresh unmarked candidates. She re-skips every one, every time.
+ *
+ * Pressing Done is a CLIENT-SIDE reset and reaches no endpoint at all, which
+ * is exactly why the server-side test for "survives Done" is this: dismiss,
+ * then start a brand-new scan with nothing carried over. That is strictly
+ * more than Done did -- it throws away the scan as well as the screen.
+ *
+ * Both halves of 945e806's discipline are asserted, through the real routes:
+ * the candidate does not return, AND nothing is paid to find that out.
+ */
+describe("setting a row aside without deciding it", () => {
+  const ONE_CONFIRMATION: readonly FakeMessage[] = [
+    {
+      id: "m-affirm",
+      sender: "Affirm Careers <careers@affirm.example>",
+      subject: "We got your application",
+      receivedAt: daysBefore(5),
+      reading: confirmationReading("Affirm", "Staff Engineer"),
+    },
+  ];
+
+  it("survives Done, a reload and the next scan -- not re-offered, still counted, and free", async () => {
+    const h = await harness(ONE_CONFIRMATION);
+
+    const first = (await scan(h)).json() as ScanJson;
+    expect(first.rows).toHaveLength(1);
+    expect(first.dismissedCount).toBe(0);
+
+    const dismissed = await dismiss(h, first.rows[0].id);
+    expect(dismissed.statusCode).toBe(200);
+    expect(dismissed.json()).toEqual({ dismissed: true });
+
+    const classifiedBefore = [...h.classifier.classified];
+    const fetchedBefore = [...h.mailbox.fetched];
+    expect(classifiedBefore).toHaveLength(1);
+
+    // A BRAND-NEW SCAN, which is more than Done throws away: Done clears the
+    // screen, this clears the screen AND the scan.
+    const second = (await scan(h)).json() as ScanJson;
+
+    // IT DOES NOT COME BACK.
+    expect(second.rows).toEqual([]);
+    // Counted, not hidden -- so the response's arithmetic still adds up: one
+    // message examined, one accounted for.
+    expect(second.dismissedCount).toBe(1);
+    expect(second.examinedCount).toBe(1);
+    // And not mislabelled as any of the things it is not. Each of these would
+    // be a lie about a row she has not decided.
+    expect(second.approvedCount).toBe(0);
+    expect(second.alreadyTrackedCount).toBe(0);
+    expect(second.applicationDeletedCount).toBe(0);
+    expect(second.uncertainCount).toBe(0);
+    expect(second.complete).toBe(true);
+
+    // NOT ONE EXTRA ANTHROPIC CALL AND NOT ONE EXTRA GMAIL FETCH. The message
+    // row survives untouched, so the claim step still recognises the Gmail id
+    // for free -- 945e806's lesson, which a skip gets without needing a
+    // second mechanism because nothing about a skip removes anything.
+    expect(h.classifier.classified).toEqual(classifiedBefore);
+    expect(h.mailbox.fetched).toEqual(fetchedBefore);
+
+    // AND IT STILL COUNTS AS PENDING -- this ticket's design question,
+    // answered. Read with no scanId in the request at all, which is the
+    // reload case: skipping is DEFERRAL, so the work is still hers and the
+    // button must not tell her she is finished.
+    expect((await pendingCount(h)).json()).toEqual({ pendingCount: 1 });
+  });
+
+  it("is idempotent: a second skip of the same row answers 200 and does not move the timestamp", async () => {
+    const h = await harness(ONE_CONFIRMATION);
+    const first = (await scan(h)).json() as ScanJson;
+    const candidateId = first.rows[0].id;
+
+    expect((await dismiss(h, candidateId)).statusCode).toBe(200);
+    const firstStamp = await pool.query<{ dismissed_at: Date }>(
+      "SELECT dismissed_at FROM email_import_messages WHERE id = $1",
+      [candidateId],
+    );
+
+    // A double click is a user action, not a server complaint.
+    const again = await dismiss(h, candidateId);
+    expect(again.statusCode).toBe(200);
+    expect(again.json()).toEqual({ dismissed: true });
+
+    const secondStamp = await pool.query<{ dismissed_at: Date }>(
+      "SELECT dismissed_at FROM email_import_messages WHERE id = $1",
+      [candidateId],
+    );
+    expect(secondStamp.rows[0].dismissed_at).toEqual(firstStamp.rows[0].dismissed_at);
+  });
+
+  it("puts a row back in play when the skip is undone -- the other half of the Reject toggle", async () => {
+    const h = await harness(ONE_CONFIRMATION);
+    const first = (await scan(h)).json() as ScanJson;
+    const candidateId = first.rows[0].id;
+
+    expect((await dismiss(h, candidateId)).statusCode).toBe(200);
+    expect(((await scan(h)).json() as ScanJson).rows).toEqual([]);
+
+    const restored = await restore(h, candidateId);
+    expect(restored.statusCode).toBe(200);
+    expect(restored.json()).toEqual({ dismissed: false });
+
+    // Offered again, with the same message row id -- the toggle really is a
+    // toggle and not a one-way door within a session.
+    const third = (await scan(h)).json() as ScanJson;
+    expect(third.rows).toHaveLength(1);
+    expect(third.rows[0].id).toBe(candidateId);
+    expect(third.dismissedCount).toBe(0);
+    expect((await pendingCount(h)).json()).toEqual({ pendingCount: 1 });
+
+    // Undoing a skip that was never made is the same answer: the end state is
+    // what was asked for either way.
+    expect((await restore(h, candidateId)).statusCode).toBe(200);
+  });
+
+  it("lets her change her mind and approve a row she skipped, clearing the skip", async () => {
+    // The Approve button stays live on a skipped row, so this is an ordinary
+    // path -- and the one the schema's dismissed_check made the approve
+    // transaction clear the flag for, in the same statement.
+    const h = await harness(ONE_CONFIRMATION);
+    const first = (await scan(h)).json() as ScanJson;
+    const candidateId = first.rows[0].id;
+    expect((await dismiss(h, candidateId)).statusCode).toBe(200);
+
+    const created = await approve(h, candidateId);
+    expect(created.statusCode).toBe(201);
+    expect(await applicationCount(h.userId)).toBe(1);
+
+    const row = await pool.query<{ dismissed_at: Date | null; application_id: string | null }>(
+      "SELECT dismissed_at, application_id::text AS application_id FROM email_import_messages WHERE id = $1",
+      [candidateId],
+    );
+    expect(row.rows[0].dismissed_at).toBeNull();
+    expect(row.rows[0].application_id).not.toBeNull();
+
+    // Reported as approved, not as set aside, and no longer pending at all.
+    const second = (await scan(h)).json() as ScanJson;
+    expect(second.rows).toEqual([]);
+    expect(second.approvedCount).toBe(1);
+    expect(second.dismissedCount).toBe(0);
+    expect((await pendingCount(h)).json()).toEqual({ pendingCount: 0 });
+  });
+
+  it("refuses to set aside a row that has already been decided", async () => {
+    const h = await harness(ONE_CONFIRMATION);
+    const first = (await scan(h)).json() as ScanJson;
+    const candidateId = first.rows[0].id;
+    expect((await approve(h, candidateId)).statusCode).toBe(201);
+
+    // 409, not 404: the candidate exists and this account owns it. What does
+    // not exist is anything left to defer about it.
+    const refused = await dismiss(h, candidateId);
+    expect(refused.statusCode).toBe(409);
+    expect(refused.json()).toMatchObject({ error: "not_dismissable" });
+
+    // And the approval is untouched.
+    expect(await applicationCount(h.userId)).toBe(1);
+  });
+
+  it("refuses to set aside an uncertain row, which was never offered in the first place", async () => {
+    const h = await harness(MIXED_MAILBOX);
+    await scan(h);
+    const uncertain = await pool.query<{ id: string }>(
+      "SELECT id::text AS id FROM email_import_messages WHERE user_id = $1 AND verdict = 'uncertain'",
+      [h.userId],
+    );
+    expect(uncertain.rows).toHaveLength(1);
+
+    const refused = await dismiss(h, uncertain.rows[0].id);
+    expect(refused.statusCode).toBe(409);
+    expect(refused.json()).toMatchObject({ error: "not_dismissable" });
+  });
+
+  it("cannot set aside another account's candidate, and says 'no such candidate' rather than 'forbidden'", async () => {
+    const owner = await harness(ONE_CONFIRMATION);
+    const stranger = await harness(ONE_CONFIRMATION);
+    const candidateId = ((await scan(owner)).json() as ScanJson).rows[0].id;
+
+    // Indistinguishable from a candidate that never existed -- a message row
+    // id is a uuid in a URL.
+    expect((await dismiss(stranger, candidateId)).statusCode).toBe(404);
+    expect((await restore(stranger, candidateId)).statusCode).toBe(404);
+
+    const row = await pool.query<{ dismissed_at: Date | null }>(
+      "SELECT dismissed_at FROM email_import_messages WHERE id = $1",
+      [candidateId],
+    );
+    expect(row.rows[0].dismissed_at).toBeNull();
+  });
+
+  it("requires a session on both directions", async () => {
+    const h = await harness(ONE_CONFIRMATION);
+    const candidateId = ((await scan(h)).json() as ScanJson).rows[0].id;
+    const url = `/email-import/candidates/${candidateId}/dismiss`;
+
+    expect((await h.app.inject({ method: "POST", url })).statusCode).toBe(401);
+    expect((await h.app.inject({ method: "DELETE", url })).statusCode).toBe(401);
+  });
+
+  it("leaves the rows she did not skip exactly where they were", async () => {
+    const h = await harness(MIXED_MAILBOX);
+    const first = (await scan(h)).json() as ScanJson;
+    expect(first.rows).toHaveLength(3); // Stripe, Notion, Linear.
+
+    const stripe = first.rows.find((row) => row.company === "Stripe") as { id: string };
+    expect((await dismiss(h, stripe.id)).statusCode).toBe(200);
+
+    const second = (await scan(h)).json() as ScanJson;
+    expect(second.rows.map((row) => row.company).sort()).toEqual(["Linear", "Notion"]);
+    expect(second.dismissedCount).toBe(1);
+    // Three decisions still owed: two offered, one set aside.
+    expect((await pendingCount(h)).json()).toEqual({ pendingCount: 3 });
   });
 });
 
