@@ -121,6 +121,13 @@ function makeApplication(
         ? [makeResumeScore({ matchScore: matchScore ?? null, rationale: rationale ?? null })]
         : []),
     bestMatchScore: bestMatchScore ?? (usesShorthand ? (matchScore ?? null) : null),
+    // Ticket 6b20ce5. Defaults match what every EXISTING fixture in this
+    // file implicitly assumed before these fields existed: a scoreable,
+    // search/manually-created row (`hasPosting: true`, `origin: "app"`).
+    // The "no posting" / "imported" describe block below overrides both
+    // explicitly -- that is the ONLY place in this file that should.
+    hasPosting: true,
+    origin: "app",
     ...rest,
   };
 }
@@ -3943,6 +3950,210 @@ describe("DashboardPage", () => {
     });
   });
 
+  describe("hasPosting capability / origin provenance (ticket 6b20ce5)", () => {
+    // ed55128's "both wrong directions" rule, carried into the UI: `origin`
+    // must never answer "can this be scored or tailored", and `hasPosting`
+    // must never answer "where did this come from". These tests assert
+    // both fields independently, against fixtures that deliberately put
+    // them in the "surprising" combination each direction needs.
+
+    it("never shows a pending 'Scoring...' bar for an application with no posting, even with checked-but-unscored resumes (the never-finishing-score defect)", () => {
+      const application = makeApplication({
+        id: "1",
+        company: "Acme",
+        role: "Engineer",
+        currentStatus: "backlog",
+        hasPosting: false,
+        resumeScores: [makeResumeScore({ resumeId: "r1", matchScore: null })],
+        bestMatchScore: null,
+      });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      expect(screen.queryByTestId("resume-score-bar-pending")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("resume-score-bars")).not.toBeInTheDocument();
+    });
+
+    it("still shows the pending bar for an application that HAS a posting (a genuinely in-flight score, unaffected by this ticket)", () => {
+      const application = makeApplication({
+        id: "1",
+        company: "Acme",
+        role: "Engineer",
+        currentStatus: "backlog",
+        hasPosting: true,
+        resumeScores: [makeResumeScore({ resumeId: "r1", matchScore: null })],
+        bestMatchScore: null,
+      });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      expect(screen.getByTestId("resume-score-bar-pending")).toBeInTheDocument();
+    });
+
+    it("does not offer 'Tailor resume' on an application with no posting, even on a non-terminal status (the 409 dead-end)", () => {
+      const application = makeApplication({
+        id: "1",
+        company: "Acme",
+        role: "Engineer",
+        currentStatus: "backlog",
+        jobUrl: "https://example.com/job",
+        hasPosting: false,
+      });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      expect(screen.queryByTestId("tailor-resume-button")).not.toBeInTheDocument();
+    });
+
+    it("still offers 'Tailor resume' on an application that HAS a posting (unaffected by this ticket)", () => {
+      const application = makeApplication({
+        id: "1",
+        company: "Acme",
+        role: "Engineer",
+        currentStatus: "backlog",
+        jobUrl: "https://example.com/job",
+        hasPosting: true,
+      });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      expect(screen.getByTestId("tailor-resume-button")).toBeInTheDocument();
+    });
+
+    it("derives both the missing score state and the hidden tailor button from hasPosting, NOT from origin -- a hand-typed ('app') row with no posting is unscoreable too", () => {
+      const application = makeApplication({
+        id: "1",
+        company: "Acme",
+        role: "Engineer",
+        currentStatus: "backlog",
+        jobUrl: "https://example.com/job",
+        origin: "app",
+        hasPosting: false,
+        resumeScores: [makeResumeScore({ resumeId: "r1", matchScore: null })],
+      });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      expect(screen.queryByTestId("resume-score-bar-pending")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("tailor-resume-button")).not.toBeInTheDocument();
+      // And no provenance label either -- "app" is not "email".
+      expect(screen.queryByTestId("application-provenance")).not.toBeInTheDocument();
+    });
+
+    it("derives scoreability from hasPosting, NOT from origin -- an imported ('email') row a later search upgraded IS scoreable and tailorable", () => {
+      const application = makeApplication({
+        id: "1",
+        company: "Acme",
+        role: "Engineer",
+        currentStatus: "backlog",
+        jobUrl: "https://example.com/job",
+        origin: "email",
+        hasPosting: true,
+        resumeScores: [makeResumeScore({ resumeId: "r1", matchScore: 72 })],
+        bestMatchScore: 72,
+      });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      expect(screen.getByTestId("resume-score-bar-number")).toHaveTextContent("72%");
+      expect(screen.getByTestId("tailor-resume-button")).toBeInTheDocument();
+      // Still shows provenance -- `origin` never changes on an upgrade (ed55128).
+      expect(screen.getByTestId("application-provenance")).toHaveTextContent("Added from email");
+    });
+
+    it("shows 'Added from email' provenance for an origin:'email' row", () => {
+      const application = makeApplication({
+        id: "1",
+        company: "Acme",
+        role: "Engineer",
+        currentStatus: "backlog",
+        origin: "email",
+      });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      expect(screen.getByTestId("application-provenance")).toHaveTextContent("Added from email");
+    });
+
+    it("shows no provenance label for an origin:'app' row", () => {
+      const application = makeApplication({
+        id: "1",
+        company: "Acme",
+        role: "Engineer",
+        currentStatus: "backlog",
+        origin: "app",
+      });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      expect(screen.queryByTestId("application-provenance")).not.toBeInTheDocument();
+    });
+
+    it("never says WHY scoring/tailoring are unavailable -- the provenance label is the only copy this ticket adds, and it never mentions posting/score/tailor", () => {
+      const application = makeApplication({
+        id: "1",
+        company: "Acme",
+        role: "Engineer",
+        currentStatus: "backlog",
+        origin: "email",
+        hasPosting: false,
+        resumeScores: [makeResumeScore({ resumeId: "r1", matchScore: null })],
+      });
+      const { container } = render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      const text = container.textContent ?? "";
+      expect(text).toContain("Added from email");
+      expect(text.toLowerCase()).not.toContain("posting");
+      expect(text.toLowerCase()).not.toContain("score");
+    });
+  });
+
   describe("'Not interested' button (ticket f1c6cc0)", () => {
     function makeDismissEvent(
       overrides: Partial<ApplicationStatusEventResponse> = {},
@@ -7471,6 +7682,76 @@ describe("DashboardPage", () => {
           // Confirmed stopped: advancing further makes no more calls.
           await advanceInChunks(5 * SCORE_REFETCH_INTERVAL_MS, SCORE_REFETCH_INTERVAL_MS);
           expect(applicationsCallCount).toBe(callsAfterSecondExpiry);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("never starts (or stalls) the score-poll loop for an application with no posting -- it is never 'outstanding' (ticket 6b20ce5)", async () => {
+        // Before this ticket's fix to outstandingScoreKeys, an
+        // application with no posting snapshot had every checked
+        // resume's matchScore permanently null -- indistinguishable, to
+        // this loop, from a pair that is merely SLOW. That armed a real
+        // episode for a pair that was never going to resolve, which
+        // eventually expires and shows "score-refetch-stalled" (a false
+        // "having trouble" message for a row that was never going to
+        // score in the first place). The fix is that such a row
+        // contributes NO outstanding keys at all, so no episode ever
+        // starts: this test proves that by advancing well past both the
+        // ordinary poll interval and the stall backstop and finding no
+        // extra /applications calls and no stalled message.
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          const unscoreable: ListApplicationsResponse = {
+            applications: [
+              makeApplication({
+                id: "app-1",
+                company: "Acme Co",
+                role: "Engineer",
+                hasPosting: false,
+                resumeScores: [makeResumeScore({ resumeId: "r1", matchScore: null })],
+                bestMatchScore: null,
+              }),
+            ],
+            pagination: { limit: 20, offset: 0, total: 1 },
+          };
+
+          let applicationsCallCount = 0;
+          const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+              return Promise.resolve(preferencesResponse());
+            }
+            if (url.includes("/search/status")) {
+              return Promise.resolve(
+                jsonResponse(statusResponse({ running: false, lastRun: null })),
+              );
+            }
+            if (url.includes("/applications") && !url.includes("/tailored-resume")) {
+              applicationsCallCount += 1;
+            }
+            return Promise.resolve(jsonResponse(unscoreable));
+          });
+          vi.stubGlobal("fetch", fetchMock);
+
+          render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(applicationsCallCount).toBe(1);
+          });
+          // ResumeScoreBars' own hasPosting guard: no pending bar at all.
+          expect(screen.queryByTestId("resume-score-bar-pending")).not.toBeInTheDocument();
+
+          await advanceInChunks(
+            SCORE_REFETCH_TIMEOUT_MS + 5 * SCORE_REFETCH_INTERVAL_MS,
+            SCORE_REFETCH_INTERVAL_MS,
+          );
+
+          // No poll loop ever started, so no further /applications calls
+          // happened beyond the initial mount-time load.
+          expect(applicationsCallCount).toBe(1);
+          // And no false "having trouble" message either.
+          expect(screen.queryByTestId("score-refetch-stalled")).not.toBeInTheDocument();
         } finally {
           vi.useRealTimers();
         }

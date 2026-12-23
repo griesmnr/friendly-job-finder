@@ -135,6 +135,21 @@ function sortResumeScoresForDisplay(
  * auto-selected, or a user who has unchecked everything) -- there is
  * nothing to compare yet, so no track is drawn at all.
  *
+ * ALSO RENDERS NOTHING WHEN `hasPosting` IS FALSE (ticket 6b20ce5). An
+ * application with no `application_postings` snapshot can never be
+ * scored -- sweepMissingScores' own query INNER JOINs that table (see
+ * findUnscoredScorePairsForUser in apps/api/src/db/queries.ts) -- so
+ * EVERY entry `resumeScores` could hold for such an application has
+ * `matchScore: null` and always will. Drawing those as pending bars would
+ * render "Scoring..." for a score that will never arrive: the exact
+ * never-finishing state this ticket exists to stop. There is nothing
+ * dishonest about rendering nothing here instead -- unlike the terminal-
+ * status/no-jobUrl cases elsewhere on the card, this is not "temporarily
+ * unavailable," it is "there is nothing to show, and never will be" --
+ * and per Nicole's own direction (2026-12-21) the card's job is to make
+ * the row's PROVENANCE visible (ApplicationRow's own "Added from email"
+ * line), not to explain what scoring couldn't do.
+ *
  * Ticket 01c4324 pulled this component's own "How well did your
  * resume(s) score against this job?" label out to a single header above
  * the whole list, on the PM's read of a question Nicole was never
@@ -155,9 +170,12 @@ function sortResumeScoresForDisplay(
 export function ResumeScoreBars({
   resumeScores,
   bestMatchScore,
+  hasPosting,
 }: {
   resumeScores: ApplicationResumeScoreResponse[];
   bestMatchScore: number | null;
+  /** See this component's own doc comment above -- ticket 6b20ce5. */
+  hasPosting: boolean;
 }) {
   const [rationaleOpen, setRationaleOpen] = useState(false);
   // Which resume's full-name tap-tooltip is open, if any -- lifted up
@@ -168,7 +186,12 @@ export function ResumeScoreBars({
   // below it) even though the doc comment on the label claimed otherwise.
   const [revealedResumeId, setRevealedResumeId] = useState<string | null>(null);
 
-  if (resumeScores.length === 0) {
+  // Ticket 6b20ce5: checked BEFORE the empty-resumeScores check below, not
+  // after -- order doesn't change the result (both return null) but this
+  // one is the never-finishing-score defect's actual fix, so it reads as
+  // the primary guard, not an afterthought bolted beneath the pre-existing
+  // one.
+  if (!hasPosting || resumeScores.length === 0) {
     return null;
   }
 

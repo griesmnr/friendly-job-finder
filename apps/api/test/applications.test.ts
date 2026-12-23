@@ -7,6 +7,7 @@ import {
   addStatusEvent,
   createAnonymousResumeUpload,
   createApplication,
+  createApplicationFromSearch,
   createSession,
   createUser,
   getApplicationStatusHistory,
@@ -51,6 +52,10 @@ beforeEach(async () => {
     "sessions",
     "resumes",
     "application_resume_scores",
+    // Ticket 6b20ce5's own tests exercise createApplicationFromSearch,
+    // which writes a posting snapshot alongside the application it
+    // creates/upgrades.
+    "application_postings",
   ]);
 });
 
@@ -1069,6 +1074,146 @@ describe("GET /applications", () => {
     expect(
       (response.json() as { pagination: { limit: number; offset: number } }).pagination,
     ).toEqual({ limit: 10, offset: 0, total: 1 });
+  });
+});
+
+/**
+ * ticket 6b20ce5 (and ed55128, which established the rule this ticket
+ * reaffirms): `hasPosting` is the CAPABILITY field (derived from
+ * application_postings), `origin` is PROVENANCE -- and reading one to
+ * answer the other's question is wrong in BOTH directions. These tests
+ * assert both wrong directions against the real wire response, not just
+ * the query layer, because that is what the dashboard actually reads.
+ */
+describe("GET /applications -- hasPosting/origin (ticket 6b20ce5)", () => {
+  /** Irrelevant to this ticket; one shape for every createApplicationFromSearch call. */
+  const POSTING = {
+    description: "Build things.",
+    location: "Remote",
+    locationType: "remote",
+    payType: "salary",
+    commitment: "full_time",
+  };
+
+  it("is false for a hand-typed application with no posting (origin 'app') -- the FIRST wrong direction ed55128 names", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("hand-typed@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Hand Typed Co",
+      role: "Engineer",
+    });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as {
+      applications: Array<{ id: string; hasPosting: boolean; origin: string }>;
+    };
+    const returned = body.applications.find((a) => a.id === application.id);
+    expect(returned?.origin).toBe("app");
+    expect(returned?.hasPosting).toBe(false);
+  });
+
+  it("is true for a live-search-created application, which always has a posting snapshot", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("search-created@example.com");
+    const token = await signInAs(user.id);
+    const created = await createApplicationFromSearch({
+      userId: user.id,
+      company: "Search Co",
+      role: "Engineer",
+      jobUrl: "https://jobs.example.com/search-co/engineer",
+      rawNote: "Found by live search.",
+      posting: POSTING,
+    });
+    if (created === null) throw new Error("expected createApplicationFromSearch to insert a row");
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as {
+      applications: Array<{ id: string; hasPosting: boolean; origin: string }>;
+    };
+    const returned = body.applications.find((a) => a.id === created.id);
+    expect(returned?.origin).toBe("app");
+    expect(returned?.hasPosting).toBe(true);
+  });
+
+  it("is false for a freshly imported (email) application with no posting, and carries provenance", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("imported@example.com");
+    const token = await signInAs(user.id);
+    const imported = await createApplication({
+      userId: user.id,
+      company: "Imported Co",
+      role: "Engineer",
+      origin: "email",
+    });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as {
+      applications: Array<{ id: string; hasPosting: boolean; origin: string }>;
+    };
+    const returned = body.applications.find((a) => a.id === imported.id);
+    expect(returned?.origin).toBe("email");
+    expect(returned?.hasPosting).toBe(false);
+  });
+
+  it("is true for an imported application a later search upgrades in place, while origin stays 'email' forever -- the SECOND wrong direction ed55128 names", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("upgraded@example.com");
+    const token = await signInAs(user.id);
+    const imported = await createApplication({
+      userId: user.id,
+      company: "Upgrade Co",
+      role: "Staff Engineer",
+      origin: "email",
+    });
+    // ed55128's upgrade path: no job_url, matching (company, role), origin
+    // 'email' -- exactly one candidate, so this mutates `imported` in place
+    // (writes job_url + the posting snapshot) and returns null rather than
+    // inserting a second row.
+    const upgradeResult = await createApplicationFromSearch({
+      userId: user.id,
+      company: "Upgrade Co",
+      role: "Staff Engineer",
+      jobUrl: "https://jobs.example.com/upgrade-co/staff-engineer",
+      rawNote: "Found by live search.",
+      posting: POSTING,
+    });
+    expect(upgradeResult).toBeNull();
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as {
+      applications: Array<{ id: string; hasPosting: boolean; origin: string }>;
+    };
+    expect(body.applications).toHaveLength(1);
+    const returned = body.applications[0];
+    expect(returned.id).toBe(imported.id);
+    expect(returned.origin).toBe("email");
+    expect(returned.hasPosting).toBe(true);
   });
 });
 

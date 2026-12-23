@@ -9,6 +9,7 @@ import { requireSession } from "../auth/session.js";
 import {
   APPLICATION_SORT_ORDERS,
   type ApplicationSortOrder,
+  findApplicationIdsWithPostings,
   getApplicationStatusHistory,
   listApplicationsForUser,
   listResumeScoresForApplications,
@@ -254,6 +255,18 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
         applications.map((application) => application.id),
       );
 
+      // ONE query for the whole page's `hasPosting` capability field
+      // (ticket 6b20ce5), same "batch it, don't N+1 it" posture as
+      // scoresByApplication just above. See
+      // findApplicationIdsWithPostings's own doc comment for why this is
+      // the capability check itself -- `origin` below is a SEPARATE field,
+      // read straight off `application`, and must never be used to answer
+      // "can this be scored or tailored?"
+      const applicationIdsWithPostings = await findApplicationIdsWithPostings(
+        user.id,
+        applications.map((application) => application.id),
+      );
+
       // One getApplicationStatusHistory call per application. Fine at this
       // scale (bounded by `limit`, at most MAX_LIMIT per page) -- a single
       // batched query joining status_events for every application on the
@@ -285,6 +298,12 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
             createdAt: application.createdAt.toISOString(),
             currentStatus: latest?.status ?? null,
             bestMatchScore: winner?.matchScore ?? null,
+            // Ticket 6b20ce5. hasPosting is the CAPABILITY field (from the
+            // batched join above); origin is PROVENANCE (straight off the
+            // row) -- see ApplicationResponse's own doc comments in
+            // packages/shared for why these must stay two separate fields.
+            hasPosting: applicationIdsWithPostings.has(application.id),
+            origin: application.origin,
             resumeScores: resumeScores.map(toResumeScoreResponse),
             statusHistory: fullHistory.slice(-STATUS_HISTORY_LIMIT).map((event) => ({
               id: event.id,

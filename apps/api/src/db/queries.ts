@@ -1853,6 +1853,47 @@ export async function listApplicationsForUser(
   };
 }
 
+/**
+ * Which of `applicationIds` (scoped to `userId`) have a saved
+ * `application_postings` snapshot -- ticket 6b20ce5's batched read for GET
+ * /applications's `hasPosting` capability field, ONE query for the whole
+ * page rather than a per-row EXISTS.
+ *
+ * THIS IS THE CAPABILITY CHECK ITSELF (see ApplicationOrigin's doc comment
+ * in ./types.js and ApplicationResponse.hasPosting in packages/shared):
+ * membership in the returned set is defined by the presence of an
+ * application_postings row, nothing else. It deliberately does not read
+ * `origin` -- an application this function reports as having no posting
+ * may be origin 'app' (hand-typed) or 'email' (imported and never
+ * upgraded); both are equally unscoreable, and this function does not
+ * care which.
+ *
+ * USER-SCOPED IN THE SQL (`a.user_id = $1`, via the JOIN, same as
+ * listApplicationsForUser/listResumeScoresForApplications above), not
+ * filtered afterwards -- an id belonging to a different user simply
+ * cannot appear in the result.
+ *
+ * Returns an empty Set for an empty `applicationIds` without querying --
+ * same short-circuit listResumeScoresForApplications uses, and for the
+ * same reason: `= ANY($2::uuid[])` against an empty array is well-defined
+ * (matches nothing) but not worth a round trip for a page with no rows.
+ */
+export async function findApplicationIdsWithPostings(
+  userId: string,
+  applicationIds: readonly string[],
+): Promise<Set<string>> {
+  if (applicationIds.length === 0) return new Set();
+
+  const result = await getPool().query<{ application_id: string }>(
+    `SELECT p.application_id
+     FROM application_postings p
+     JOIN applications a ON a.id = p.application_id
+     WHERE a.user_id = $1 AND p.application_id = ANY($2::uuid[])`,
+    [userId, [...applicationIds]],
+  );
+  return new Set(result.rows.map((row) => row.application_id));
+}
+
 export interface UpsertSearchPreferencesInput {
   userId: string;
   titleInclude: string[];

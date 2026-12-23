@@ -38,6 +38,11 @@ function makeApplication(overrides: Partial<ApplicationResponse> = {}): Applicat
     statusHistory: [],
     resumeScores: [],
     bestMatchScore: null,
+    // Ticket 6b20ce5: this dialog doesn't read either field, but
+    // ApplicationResponse now requires them -- defaults match a normal,
+    // scoreable row (the only kind any test here constructs).
+    hasPosting: true,
+    origin: "app",
     ...overrides,
   };
 }
