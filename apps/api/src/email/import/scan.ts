@@ -193,7 +193,9 @@ export interface EmailImportCandidate {
   /** The email_import_messages row id -- what approve-one takes. */
   id: string;
   company: string;
-  role: string;
+  /** NULL when the email named no job title -- still approvable as of ticket
+   * a4a782c, and rendered as an explicit unknown rather than a blank. */
+  role: string | null;
   /** The From header verbatim, so the row names its sender to a human. */
   sender: string;
   senderDomain: string | null;
@@ -592,14 +594,20 @@ export async function buildEmailImportScanResponse(
       continue;
     }
 
-    // The CHECK constraint on email_import_messages guarantees both are
+    // The CHECK constraint on email_import_messages guarantees the COMPANY is
     // non-null on an `application` verdict; narrowed rather than asserted so
-    // a hand-edited row cannot reach createApplication with a null.
-    if (message.company === null || message.role === null) continue;
+    // a hand-edited row cannot reach createApplication with a null. The ROLE
+    // is deliberately not required as of ticket a4a782c -- a null one is
+    // offered and rendered as an explicit unknown.
+    if (message.company === null) continue;
 
     const matches = await findApplicationMatchesForEmailImport(
       message.userId,
       message.company,
+      // A null role returns no matches, so an unknown-title email is never
+      // counted as already tracked and two of them from one employer both
+      // appear. The merge that would otherwise happen is ticket a4a782c's
+      // central hazard -- see sameApplication.
       message.role,
     );
     if (matches.length > 0) {
@@ -643,7 +651,7 @@ export async function buildEmailImportScanResponse(
 function candidateFromMessage(
   message: EmailImportMessage,
   company: string,
-  role: string,
+  role: string | null,
 ): EmailImportCandidate {
   const category = message.category as EmailCategory;
   return {

@@ -421,7 +421,11 @@ export interface ApproveEmailImportCandidateInput {
   userId: string;
   messageRowId: string;
   company: string;
-  role: string;
+  /** NULL when the email named no job title (ticket a4a782c). Inserted as a
+   * SQL NULL, never as a placeholder: a placeholder is equal to itself and
+   * would make two no-role approvals at one employer dedup into one row --
+   * see sameApplication in src/validation/applicationMatchKey.ts. */
+  role: string | null;
   /** The status the created application starts at, from the verdict's
    * category -- see statusForCategory in ./scan.ts. */
   status: ApplicationStatus;
@@ -445,6 +449,16 @@ export interface ApproveEmailImportCandidateInput {
  * the click. One match or five, the answer is the same -- already tracked,
  * create nothing (see findApplicationMatchesForEmailImport's own comment on
  * why this direction never has to PICK a row).
+ *
+ * AN UNKNOWN ROLE NEVER DEDUPS (ticket a4a782c), so approving two
+ * unknown-title emails from the same employer creates TWO applications --
+ * including when the second click is a user re-approving what she believes is
+ * the same thing. Deliberate: the alternative is the one failure this rule
+ * forbids, a silent merge of two applications she actually made. The
+ * per-message guard above still holds the narrower promise it always held --
+ * approving ONE message twice creates one application -- because that is the
+ * row lock and `application_id IS NULL`, which have nothing to do with the
+ * role.
  *
  * THERE IS NO UN-APPROVE HERE, and its absence is a decision rather than an
  * omission: ticket 1957c32 is open and is Nicole's call, because
@@ -495,7 +509,7 @@ export async function approveEmailImportCandidate(
       id: string;
       user_id: string;
       company: string;
-      role: string;
+      role: string | null;
       notes: string | null;
       job_url: string | null;
       origin: ApplicationOrigin;

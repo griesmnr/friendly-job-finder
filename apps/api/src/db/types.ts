@@ -59,7 +59,26 @@ export interface Application {
   id: string;
   userId: string;
   company: string;
-  role: string;
+  /**
+   * The job title, or NULL when the application is known but its title is
+   * not (ticket a4a782c, migration 1798200000000).
+   *
+   * NULL is reachable from exactly one place: the email import, where the
+   * classifier can be certain an application was made and certain of the
+   * employer while the email never names a job title -- 42 of the 53
+   * unresolved messages on Nicole's real import, seventeen at confidence
+   * 100. Tracking those is worth more than their titles are. A searched or
+   * manually-created application always has one.
+   *
+   * It is NULL and not a placeholder deliberately: see the migration header
+   * for the full argument, but the short form is that a placeholder is equal
+   * to itself and would MERGE two no-role applications at one employer under
+   * the dedup rule, and is indistinguishable from a user who typed that
+   * exact title. Compare roles only through sameApplication in
+   * src/validation/applicationMatchKey.ts, which refuses to match a null
+   * against anything.
+   */
+  role: string | null;
   notes: string | null;
   /**
    * The posting's original URL, or null when the source had none (the

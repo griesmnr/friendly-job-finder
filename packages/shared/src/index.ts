@@ -365,7 +365,17 @@ export interface ApplicationResumeScoreResponse {
 export interface ApplicationResponse {
   id: string;
   company: string;
-  role: string;
+  /**
+   * The job title, or null when it is UNKNOWN -- ticket a4a782c.
+   *
+   * Reachable only from the email import, where the classifier can be certain
+   * an application was made and certain of the employer while the email never
+   * names a title (42 of the 53 unresolved messages on Nicole's real import).
+   * It is null and not a placeholder so the UI can say "unknown" honestly
+   * instead of rendering a blank, a dash, or a string indistinguishable from
+   * a title someone typed. See apps/api/src/db/types.ts's Application.role.
+   */
+  role: string | null;
   notes: string | null;
   /**
    * The posting's original URL, or null when there isn't one (e.g. a
@@ -1513,7 +1523,8 @@ export type EmailImportCategory =
 export interface EmailImportCandidateResponse {
   id: string;
   company: string;
-  role: string;
+  /** Null when the email named no job title -- still approvable (a4a782c). */
+  role: string | null;
   sender: string;
   senderDomain: string | null;
   /** ISO 8601. */
@@ -1566,7 +1577,8 @@ export interface EmailImportScanResponse {
 export interface EmailImportApprovedApplicationResponse {
   id: string;
   company: string;
-  role: string;
+  /** Null when the approved email named no job title (a4a782c). */
+  role: string | null;
   origin: "app" | "email";
   /** ISO 8601. */
   createdAt: string;

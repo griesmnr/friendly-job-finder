@@ -425,19 +425,21 @@ export function registerEmailImportRoutes(
             message: "No such email-import candidate for this account.",
           } satisfies ErrorBody);
         }
-        if (
-          candidate.verdict !== "application" ||
-          candidate.company === null ||
-          candidate.role === null
-        ) {
-          // Not approvable, and this is the one place that has to say so:
-          // an `uncertain` row is counted, never offered, and c7015f7's rule
-          // is that an import which cannot confidently identify a company
-          // and a role is not created.
+        if (candidate.verdict !== "application" || candidate.company === null) {
+          // Not approvable, and this is the one place that has to say so: an
+          // `uncertain` row is counted, never offered.
+          //
+          // A MISSING ROLE IS NO LONGER A REASON (ticket a4a782c). c7015f7's
+          // rule was "an import that cannot confidently identify a company
+          // and a role is not created"; the company half stands -- without an
+          // employer there is nothing to create -- and the role half is what
+          // turned 42 of the 53 unresolved messages on Nicole's real import
+          // into tally marks. An unknown title is approved as NULL and shown
+          // as an explicit unknown.
           return reply.code(409).send({
             error: "not_approvable",
             message:
-              "This email was not confidently identified as an application with a company and a role, so no application can be created from it.",
+              "This email was not confidently identified as an application with a known company, so no application can be created from it.",
           } satisfies ErrorBody);
         }
 

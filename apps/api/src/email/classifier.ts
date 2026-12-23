@@ -407,9 +407,22 @@ export type UncertainReason =
    * confident. See decideFromReading on why that band is reported in both
    * directions rather than only when the model leans "application". */
   | "low_confidence"
-  /** Confidently an application, but the email never names the employer. */
+  /** Confidently an application, but the email never names the employer.
+   * Still uncertain after a4a782c: without an employer there is nothing to
+   * create. 2 of Nicole's 53. */
   | "no_company"
-  /** Confidently an application, but the email never names the role. */
+  /**
+   * NO LONGER PRODUCED (ticket a4a782c). decideFromReading returns an
+   * `application` verdict with a null role now; this was the refusal that
+   * turned 42 of Nicole's 53 unresolved messages into tally marks.
+   *
+   * KEPT IN THE UNION ON PURPOSE, and this is not dead code. The column's
+   * CHECK still admits the value (migration 1798200000000 left the
+   * uncertain-reason biconditional alone) and that migration's own `down`
+   * writes it back, so `mapMessageRow` can be handed this string by a
+   * database that is one rollback old. Narrowing the type while the column
+   * still holds the value would be the type lying about the data.
+   */
   | "no_role";
 
 /**
@@ -436,11 +449,32 @@ export type EmailApplicationVerdict =
        * the N" view) can see how the belief was actually spread rather than
        * only the number it collapsed to. */
       categoryConfidence: Readonly<Record<EmailCategory, number>>;
-      /** Non-null by construction: an application verdict without both of
-       * these is `uncertain` instead (c7015f7: "an import that cannot
-       * confidently identify a company or role is not created"). */
+      /** Non-null by construction: an application verdict without a company
+       * is `uncertain` with reason `no_company` instead. Without an employer
+       * there is nothing to create -- an application to nobody is not a
+       * tracker entry. */
       company: string;
-      role: string;
+      /**
+       * NULL WHEN THE EMAIL NAMES NO JOB TITLE, and that is still an
+       * `application` verdict as of ticket a4a782c.
+       *
+       * c7015f7's rule was "an import that cannot confidently identify a
+       * company OR role is not created", and the role half of it is now
+       * overturned, measured rather than argued: of 53 messages Nicole's
+       * real import reported as unresolved, 42 were refused for this and
+       * this alone -- confidence 80-100, seventeen at exactly 100, employer
+       * known, no title. Only 9 of the 53 were actually below the
+       * confidence threshold. Her words: not a confidence problem, a
+       * stubbornness problem. A tracked application with an unknown title is
+       * worth incomparably more than a tally mark, because the title is the
+       * one fact in a row she can supply from memory and "which 42 were
+       * they" is not.
+       *
+       * Extracting the title BETTER is a separate ticket, deliberately
+       * measured after this one so its metric is clean: of the rows now
+       * showing an unknown title, how many later gain a real one.
+       */
+      role: string | null;
       evidence: string;
     }
   | {
@@ -603,16 +637,20 @@ export function decideFromReading(
   const shared = { category, applicationConfidence: confidence, categoryConfidence, evidence };
 
   if (confidence >= threshold) {
-    // Confidently an application -- but a row needs a company and a role to
-    // exist at all. c7015f7: "an import that cannot confidently identify a
-    // company or role is not created". So a nameless one falls into the
-    // count, with a reason that says it was the EXTRACTION that failed and
-    // not the reading, because the two want completely different fixes.
+    // Confidently an application -- but a row needs an EMPLOYER to exist at
+    // all. c7015f7's rule was "an import that cannot confidently identify a
+    // company or role is not created"; ticket a4a782c keeps the company half
+    // and overturns the role half, measured on Nicole's real import: 42 of 53
+    // unresolved messages were confident (80-100, seventeen at exactly 100),
+    // named the employer, and were refused for the title alone. An
+    // application with an unknown title is a row she can see and correct; a
+    // tally mark is not. See EmailApplicationVerdict's `role` field.
+    //
+    // A company-less reading still falls into the count, with a reason that
+    // says it was the EXTRACTION that failed and not the reading, because the
+    // two want completely different fixes.
     if (company === null) {
       return { verdict: "uncertain", ...shared, company, role, reason: "no_company" };
-    }
-    if (role === null) {
-      return { verdict: "uncertain", ...shared, company, role, reason: "no_role" };
     }
     return { verdict: "application", ...shared, company, role };
   }
