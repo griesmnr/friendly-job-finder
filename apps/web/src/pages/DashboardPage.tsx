@@ -226,6 +226,17 @@ const APPLICATIONS_REFETCH_EVERY_N_POLLS = 2;
 function outstandingScoreKeys(apps: readonly ApplicationResponse[]): Set<string> {
   const keys = new Set<string>();
   for (const application of apps) {
+    // Ticket 6b20ce5: an application with no posting snapshot
+    // (`hasPosting: false`) can never be scored at all -- sweepMissingScores'
+    // own query INNER JOINs application_postings (see
+    // findUnscoredScorePairsForUser in apps/api/src/db/queries.ts) -- so
+    // every entry its `resumeScores` holds is PERMANENTLY null, never
+    // merely pending. Counting it as "outstanding" here would arm (and
+    // eventually stall) a polling episode that was never going to
+    // resolve, which is the same never-finishing shape this ticket
+    // closes on the card itself (see ResumeScoreBars' own doc comment) --
+    // just reached through the polling loop instead of the render.
+    if (!application.hasPosting) continue;
     for (const score of application.resumeScores ?? []) {
       if (score.matchScore === null) {
         keys.add(`${application.id}\0${score.resumeId}`);
@@ -2794,7 +2805,17 @@ export function ApplicationRow({
   // `status === null` ("no status events yet") is NOT terminal -- it's
   // offered there, same as every other non-terminal status -- so this
   // only excludes a CONFIRMED terminal status, not an unknown one.
-  const showTailorResume = status === null || !TAILORING_INELIGIBLE_STATUSES.includes(status);
+  //
+  // Ticket 6b20ce5: ALSO requires `application.hasPosting`. Tailoring
+  // reads the same application_postings snapshot scoring does (see
+  // apps/api/src/resumes/tailored-routes.ts's "no_posting" 409), so a row
+  // with none can only ever fail -- the exact dead-button shape this
+  // ticket exists to close. Hidden, not disabled, same posture as the
+  // terminal-status case just above and `showApplyManually`'s missing-
+  // jobUrl case: a missing posting is permanent for this row, not a
+  // "resolves soon" state.
+  const showTailorResume =
+    application.hasPosting && (status === null || !TAILORING_INELIGIBLE_STATUSES.includes(status));
 
   /**
    * Whether the forced line break below should exist at all (ticket
@@ -3165,15 +3186,35 @@ export function ApplicationRow({
         </div>
       </div>
       {/*
+        Ticket 6b20ce5, per Nicole's own 2026-12-21 direction: show WHERE
+        a row came from, not WHY scoring/tailoring are unavailable for it
+        -- "I don't think you need to tell them that there was no job
+        posting or that the score couldn't do the thing... as long as it's
+        obvious that it came from email". `origin` is PROVENANCE, kept
+        deliberately separate from `hasPosting` (the CAPABILITY check
+        ResumeScoreBars and showTailorResume below actually use) -- see
+        both fields' own doc comments in packages/shared.
+        A search-origin row ("app") renders nothing here, same footprint
+        as before this ticket.
+      */}
+      {application.origin === "email" ? (
+        <p data-testid="application-provenance" className="mt-1 text-[11px] text-muted-foreground">
+          Added from email
+        </p>
+      ) : null}
+      {/*
         Ticket 5326e01 (epic 2876bb5, child F): one bar per checked resume
         replaces the single match-score badge/rationale pill that used to
         sit in the button row above. ResumeScoreBars renders nothing at
         all for an application with no checked resumes, so a row with none
-        keeps exactly the single-child footprint it always had.
+        keeps exactly the single-child footprint it always had. Ticket
+        6b20ce5: it ALSO renders nothing for an application with no
+        posting snapshot -- see that component's own doc comment.
       */}
       <ResumeScoreBars
         resumeScores={application.resumeScores}
         bestMatchScore={application.bestMatchScore}
+        hasPosting={application.hasPosting}
       />
       {/*
         Ticket 900a49f: the only piece of this ticket still unbuilt. Today

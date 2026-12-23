@@ -420,6 +420,40 @@ export interface ApplicationResponse {
    * gone, this is the one place that value lives.
    */
   bestMatchScore: number | null;
+  /**
+   * CAPABILITY, never provenance (ticket 6b20ce5, which this ticket
+   * reaffirms per ed55128). True iff this application has a saved
+   * `application_postings` snapshot -- the only thing that actually
+   * determines whether it can be scored or tailored, because
+   * findUnscoredScorePairsForUser's sweep and the tailoring read path
+   * both INNER/LEFT JOIN that table and nothing else.
+   *
+   * NOT derived from `origin` below, and the two can disagree in BOTH
+   * directions: a hand-typed application (`origin: "app"`) also has no
+   * posting, so this is false for it too; an imported application
+   * (`origin: "email"`) that a later live search upgrades in place
+   * (ed55128) gets a posting and this flips true, while `origin` stays
+   * "email" forever. Reading `origin` to answer "can this be scored?" is
+   * wrong either way you'd try it.
+   *
+   * The dashboard reads this to stop drawing a per-resume "Scoring..."
+   * bar that would otherwise never resolve (ResumeScoreBars) and to not
+   * offer "Tailor resume" on a row that endpoint can only ever 409 on.
+   */
+  hasPosting: boolean;
+  /**
+   * PROVENANCE, never capability -- see `hasPosting` above. Where this
+   * application came from: "app" is the app or its user (live search,
+   * POST /applications, the tracker import); "email" is the inbox
+   * importer (epic c7015f7). Mirrors ApplicationOrigin in
+   * apps/api/src/db/types.ts.
+   *
+   * Ticket 6b20ce5, per Nicole's 2026-12-21 direction: the dashboard uses
+   * this ONLY to render a short "Added from email" label, never to
+   * explain why a row can't be scored or tailored -- that explanation is
+   * exactly what she asked NOT to show.
+   */
+  origin: "app" | "email";
 }
 
 export interface ApplicationsPagination {
