@@ -129,16 +129,25 @@ export const APPLICATION_MAIL_FILTER = {
    * indeedemail.com) need their own entry, since subdomain matching cannot
    * reach those.
    *
-   * KNOWN COST, recorded here because this is the line to cut first if a
-   * real run comes back expensive: linkedin.com, indeed.com and
-   * ziprecruiter.com send far more non-application mail (job alerts,
-   * digests, connection noise) than application mail, and their genuine
-   * confirmations are already caught by the phrase half ("your application
-   * was sent to", "you applied to"). They are kept because the ticket's
-   * instruction is to err toward including and roughly a dollar of extra
-   * classification is not the $20 failure this filter exists to prevent --
-   * but they are the highest-volume, lowest-yield entries in this list and
-   * nothing else here comes close.
+   * MEASURED AND CUT (ticket d5a1ecd, 2026-12-22): linkedin.com used to be
+   * listed here alongside indeed.com and ziprecruiter.com as a "known cost
+   * to revisit if a real run comes back expensive." A real run did: of 427
+   * messages in Nicole's first scan, 79 were linkedin.com senders, and ZERO
+   * of those 79 were an application -- 59 were the job-alert digests she has
+   * tried and failed to disable ("I tried to turn off the notifications...
+   * and I can't get it to turn off"), 14 were other noise, 6 were recruiter
+   * outreach that produced nothing. At ~$0.0024/message classified that is
+   * roughly a quarter of a one-dollar scan, every scan, for no recall this
+   * filter would otherwise have missed -- her own LinkedIn applications
+   * (summer, pre-dating any 90-day window) never got a reply anyway, so
+   * removing the domain costs nothing in the window this filter actually
+   * scans. It is gone from the list below, not just this comment.
+   *
+   * indeed.com and ziprecruiter.com are DELIBERATELY LEFT IN despite also
+   * measuring zero applications in the same scan: unlike LinkedIn's 79, they
+   * produced almost no traffic at all, so there is no measurement to act on.
+   * Removing them on that basis would be acting on absence of evidence, not
+   * evidence of absence -- re-measure before cutting either.
    */
   senderDomains: [
     // Applicant tracking systems.
@@ -172,8 +181,8 @@ export const APPLICATION_MAIL_FILTER = {
     // Public-sector hiring (NEOGOV runs governmentjobs.com).
     "governmentjobs.com",
     "neogov.com",
-    // Job platforms and marketplaces. See the KNOWN COST note above.
-    "linkedin.com",
+    // Job platforms and marketplaces. See the MEASURED AND CUT note above
+    // -- linkedin.com was here and is deliberately removed, not forgotten.
     "indeed.com",
     "indeedemail.com",
     "ziprecruiter.com",
@@ -238,6 +247,45 @@ export interface ApplicationMailQueryInput {
  * epoch are what Gmail's own search operators document for an exact bound
  * and are timezone-free.
  *
+ * HER OWN SENT MAIL is excluded with `-from:me` (ticket d5a1ecd): the query
+ * previously had no `in:inbox`, no `labelIds` and no `-from:me`, so
+ * `users.messages.list` returned every reply she wrote and paid to classify
+ * it -- 28 of the 427 messages in her first real scan. This excludes by the
+ * From header only, so mail merely addressed to her or CC'ing her is
+ * untouched; `me` rather than her literal address is what keeps this
+ * correct in a codebase other people will use. One real, non-blocking loss
+ * worth knowing: an apply-by-email flow would make her own sent message the
+ * only record of that application, and this filter hides it from the scan.
+ * Measured zero in her window (28 sent messages, 0 applications), but that
+ * could change.
+ *
+ * WHAT ACTUALLY MAKES `-from:me` SAFE HERE, and what does not. It is
+ * tempting to think `-from:me`'s POSITION relative to the union's outer
+ * group is what matters -- it is not. `after:X -from:me ((phrases) OR
+ * (senders))` has no top-level `OR`: at the top level there are exactly
+ * three terms (`after:X`, `-from:me`, and the one parenthesised union), so
+ * implicit AND joins all three regardless of which order they sit in. The
+ * real hazard, the SAME one the union's own parens exist to prevent, is a
+ * top-level `OR` -- which reappears the moment the union's wrapping paren
+ * is lost, e.g.
+ *
+ *     after:X (-from:me (phrases) OR (senders))
+ *
+ * Despite `-from:me` still sitting "inside the outer group" here, this now
+ * reads as `(-from:me AND (phrases)) OR (senders)`: the exclusion silently
+ * applies to the phrase branch only, and every sender-matched message from
+ * her own address is let back in. So the thing to preserve is not where
+ * `-from:me` sits among the top-level terms, but that the union stays
+ * wrapped as ONE group no matter what else is added beside it.
+ *
+ * The existing "wraps the whole union in parentheses" test below does NOT
+ * catch this mutation: there is still exactly one top-level paren spanning
+ * from right after `after:X` to the end of the string (it just encloses one
+ * fewer level of nesting than it should), so that test's depth-returns-to-
+ * zero-only-at-the-end check still passes. A second test closes that gap by
+ * checking the group that opens immediately after `-from:me ` specifically
+ * -- that it, not some other paren, is the one that closes at the very end.
+ *
  * Spam and trash are excluded, but not here: users.messages.list omits them
  * unless `includeSpamTrash` is set, which the client leaves off by default
  * and exposes as an option (see client.ts).
@@ -258,8 +306,13 @@ export function buildApplicationMailQuery(input: ApplicationMailQueryInput): str
   // entries are quoted too; it is harmless and keeps one code path.
   const phraseTerms = APPLICATION_MAIL_FILTER.phrases.map((phrase) => `"${phrase}"`);
   const senderTerms = APPLICATION_MAIL_FILTER.senderDomains.map((domain) => `from:${domain}`);
+  const unionGroup = `(${phraseTerms.join(" OR ")}) OR (${senderTerms.join(" OR ")})`;
 
-  const query = `after:${afterSeconds} ((${phraseTerms.join(" OR ")}) OR (${senderTerms.join(" OR ")}))`;
+  // `unionGroup` is wrapped in its OWN paren here, on top of the one it
+  // already carries internally -- that double wrap, not -from:me's
+  // position, is what keeps -from:me ANDed with the union as a whole rather
+  // than with one branch of it. See the function's doc comment for why.
+  const query = `after:${afterSeconds} (-from:me (${unionGroup}))`;
 
   if (query.length > GMAIL_QUERY_MAX_CHARS) {
     throw new RangeError(
