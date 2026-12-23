@@ -45,6 +45,16 @@ export interface EmailImportMessage {
   userId: string;
   scanId: string;
   gmailMessageId: string;
+  /**
+   * Gmail's opaque thread id, or NULL when this message was examined before
+   * migration 1798400000000 existed and the backfill has not yet asked Gmail
+   * for it (ticket 7e57bb7).
+   *
+   * NULL IS NOT A GROUPING KEY. It means "not asked yet", never "no thread"
+   * -- every Gmail message has one. Two NULLs are not the same thread, for
+   * exactly the reason two missing roles are not the same role (a4a782c).
+   */
+  threadId: string | null;
   verdict: StoredVerdict;
   uncertainReason: UncertainReason | null;
   category: string;
@@ -138,6 +148,7 @@ interface MessageRow {
   user_id: string;
   scan_id: string;
   gmail_message_id: string;
+  thread_id: string | null;
   verdict: StoredVerdict;
   uncertain_reason: UncertainReason | null;
   category: string;
@@ -152,7 +163,7 @@ interface MessageRow {
 }
 
 const MESSAGE_SELECT = `id::text AS id, user_id::text AS user_id, scan_id::text AS scan_id,
-                        gmail_message_id, verdict, uncertain_reason, category,
+                        gmail_message_id, thread_id, verdict, uncertain_reason, category,
                         application_confidence, company, role, sender, sender_domain,
                         received_at, application_id::text AS application_id,
                         application_deleted_at`;
@@ -163,6 +174,7 @@ function mapMessageRow(row: MessageRow): EmailImportMessage {
     userId: row.user_id,
     scanId: row.scan_id,
     gmailMessageId: row.gmail_message_id,
+    threadId: row.thread_id,
     verdict: row.verdict,
     uncertainReason: row.uncertain_reason,
     category: row.category,
@@ -296,6 +308,14 @@ export interface RecordEmailImportVerdictInput {
   userId: string;
   scanId: string;
   gmailMessageId: string;
+  /**
+   * Gmail's thread id for this message. REQUIRED and NON-nullable on the way
+   * in, even though the column is nullable: every freshly examined message
+   * came from a GmailMessage, and parseGmailMessage refuses one whose
+   * threadId is absent or empty. The column's NULLs are historical rows and
+   * nothing else -- see migration 1798400000000 (ticket 7e57bb7).
+   */
+  threadId: string;
   verdict: StoredVerdict;
   uncertainReason: UncertainReason | null;
   category: EmailCategory;
@@ -325,16 +345,30 @@ export async function recordEmailImportVerdict(
 ): Promise<EmailImportMessage> {
   const result = await getPool().query<MessageRow>(
     `INSERT INTO email_import_messages
-       (user_id, scan_id, gmail_message_id, verdict, uncertain_reason, category,
+       (user_id, scan_id, gmail_message_id, thread_id, verdict, uncertain_reason, category,
         application_confidence, company, role, sender, sender_domain, received_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
      ON CONFLICT (user_id, gmail_message_id)
-       DO UPDATE SET scan_id = EXCLUDED.scan_id, updated_at = now()
+       DO UPDATE SET scan_id = EXCLUDED.scan_id,
+                     -- FILLS A NULL, NEVER OVERWRITES A KNOWN THREAD (ticket
+                     -- 7e57bb7). The branch above keeps the verdict it already
+                     -- had, deliberately, because a verdict that has been paid
+                     -- for must not be revised by a later scan. A thread id is
+                     -- not a verdict: it is an identity Gmail restates
+                     -- identically every time it is asked, so the only thing
+                     -- this can change is "unknown" to "known". COALESCE and
+                     -- not a plain assignment so that even a disagreeing value
+                     -- -- which Gmail cannot produce -- could never silently
+                     -- REGROUP a message that some later rule had already
+                     -- grouped.
+                     thread_id = COALESCE(email_import_messages.thread_id, EXCLUDED.thread_id),
+                     updated_at = now()
      RETURNING ${MESSAGE_SELECT}`,
     [
       input.userId,
       input.scanId,
       input.gmailMessageId,
+      input.threadId,
       input.verdict,
       input.uncertainReason,
       input.category,
@@ -397,6 +431,171 @@ export async function filterUnexaminedMessageIds(
   );
   const examined = new Set(result.rows.map((row) => row.gmail_message_id));
   return gmailMessageIds.filter((id) => !examined.has(id));
+}
+
+/** One examined message that has no stored Gmail thread id yet. */
+export interface EmailImportMessageWithoutThreadId {
+  /** The email_import_messages row id. */
+  id: string;
+  gmailMessageId: string;
+}
+
+/**
+ * THE BACKFILL'S WORK LIST (ticket 7e57bb7): this user's examined messages
+ * with no stored thread id, OLDEST FIRST.
+ *
+ * Oldest first so a bounded run (`limit`) makes progress through the window
+ * in a stable, resumable order rather than re-reading a moving front, and so
+ * two runs of the same limit do the same work in the same sequence.
+ *
+ * Returns only the two Gmail handles the backfill needs. It deliberately does
+ * NOT return the verdict, company or role: the backfill's only job is to put
+ * an identity on a row it is otherwise forbidden to touch, and a function
+ * that handed it the verdict would invite a caller to revise one.
+ */
+export async function listEmailImportMessagesWithoutThreadId(
+  userId: string,
+  limit: number,
+): Promise<EmailImportMessageWithoutThreadId[]> {
+  const result = await getPool().query<{ id: string; gmail_message_id: string }>(
+    `SELECT id::text AS id, gmail_message_id
+     FROM email_import_messages
+     WHERE user_id = $1 AND thread_id IS NULL
+     ORDER BY received_at ASC, id ASC
+     LIMIT $2`,
+    [userId, limit],
+  );
+  return result.rows.map((row) => ({ id: row.id, gmailMessageId: row.gmail_message_id }));
+}
+
+/**
+ * Writes ONE message's thread id, and reports whether it landed.
+ *
+ * THE ONLY COLUMN IT CAN WRITE IS `thread_id`. Every reason this is safe to
+ * run against a user's real, already-approved import rests on that: no
+ * verdict, no company, no role, no application link is reachable from this
+ * statement, so the worst a wrong thread id can do is make a FUTURE grouping
+ * rule group wrongly -- it cannot alter a row the user has already acted on.
+ *
+ * `AND thread_id IS NULL` makes it strictly fill-only and idempotent: a
+ * second run cannot move a thread id that is already stored, so a backfill
+ * interrupted halfway and restarted does the remaining work and nothing else.
+ * It also means a concurrent scan that recorded this message's thread id in
+ * between wins, which is the right winner -- that value came from the message
+ * the scan actually fetched.
+ *
+ * Scoped by user_id as well as by row id, for the reason getEmailImportScan
+ * gives: the row id comes from a query this caller made, but a statement that
+ * can only ever touch one account's rows cannot be the one that gets a future
+ * caller's scoping wrong.
+ */
+export async function setEmailImportMessageThreadId(
+  userId: string,
+  messageRowId: string,
+  threadId: string,
+): Promise<boolean> {
+  const result = await getPool().query(
+    `UPDATE email_import_messages
+     SET thread_id = $3, updated_at = now()
+     WHERE id = $1 AND user_id = $2 AND thread_id IS NULL`,
+    [messageRowId, userId, threadId],
+  );
+  return (result.rowCount ?? 0) > 0;
+}
+
+/**
+ * ONE EMPLOYER'S THREAD ARITHMETIC, as stored.
+ *
+ * This is the instrument ticket 7e57bb7's step 2 exists to read, and the
+ * shape of the numbers IS the answer to its question. For the seven untitled
+ * Google messages:
+ *
+ *  - `untitledMessages: 7, untitledThreads: 1` -- one conversation, seen
+ *    seven times. Thread grouping collapses them and is the right fix.
+ *  - `untitledMessages: 7, untitledThreads: 7` -- seven separate
+ *    conversations about the same role. Thread grouping changes NOTHING and
+ *    must not be built; the duplication has another cause.
+ *  - anything in between is the real answer and says how much of the problem
+ *    threads actually account for.
+ */
+export interface EmailImportThreadSummary {
+  company: string;
+  /** Messages with an `application` verdict for this employer. */
+  messages: number;
+  /** Of those, the ones with no job title (ticket a4a782c's rows). */
+  untitledMessages: number;
+  /**
+   * DISTINCT KNOWN threads among the untitled ones.
+   *
+   * SQL `count(DISTINCT thread_id)` ignores NULLs, and that is exactly the
+   * behaviour this needs rather than a quirk to work around: a NULL thread id
+   * means "not asked yet" and must never be counted as a thread, nor as
+   * "the same thread" as another NULL. The consequence to read carefully is
+   * that a company whose rows are ALL un-backfilled reports
+   * `untitledThreads: 0`, which must not be misread as "they share a thread"
+   * -- `untitledWithoutThreadId` is what says so, and is why it is reported
+   * beside this number rather than left to be inferred.
+   */
+  untitledThreads: number;
+  /** Untitled messages the backfill has not reached. While this is non-zero
+   * for a company, that company's thread counts are a floor, not an answer. */
+  untitledWithoutThreadId: number;
+  /** Distinct known threads across ALL of this employer's candidate messages,
+   * titled ones included. */
+  threads: number;
+  /** Candidate messages of any kind with no stored thread id. */
+  withoutThreadId: number;
+}
+
+/**
+ * PER-EMPLOYER THREAD COUNTS over this user's `application` verdicts --
+ * READ ONLY, one statement, no Gmail and no Anthropic.
+ *
+ * Grouped on the stored `company` string VERBATIM, not on ed55128's match
+ * key. Deliberate, and the trade is worth naming: two spellings of one
+ * employer ("Metropolis" / "Metropolis Technologies", measured on 1c6551f)
+ * appear as two rows here. For a diagnostic that is the honest direction to
+ * be wrong in -- it OVER-reports distinct employers and so can only
+ * understate how much one conversation is duplicating, never overstate it --
+ * and importing the match key here would put a dedup decision inside a
+ * measurement whose entire job is to inform one.
+ */
+export async function summariseEmailImportThreadsByCompany(
+  userId: string,
+): Promise<EmailImportThreadSummary[]> {
+  const result = await getPool().query<{
+    company: string;
+    messages: string;
+    untitled_messages: string;
+    untitled_threads: string;
+    untitled_without_thread_id: string;
+    threads: string;
+    without_thread_id: string;
+  }>(
+    `SELECT company,
+            count(*) AS messages,
+            count(*) FILTER (WHERE role IS NULL) AS untitled_messages,
+            count(DISTINCT thread_id) FILTER (WHERE role IS NULL) AS untitled_threads,
+            count(*) FILTER (WHERE role IS NULL AND thread_id IS NULL)
+              AS untitled_without_thread_id,
+            count(DISTINCT thread_id) AS threads,
+            count(*) FILTER (WHERE thread_id IS NULL) AS without_thread_id
+     FROM email_import_messages
+     WHERE user_id = $1 AND verdict = 'application' AND company IS NOT NULL
+     GROUP BY company
+     ORDER BY count(*) FILTER (WHERE role IS NULL) DESC, count(*) DESC, company ASC`,
+    [userId],
+  );
+  // pg returns bigint as a string; these are counts of a few hundred rows.
+  return result.rows.map((row) => ({
+    company: row.company,
+    messages: Number(row.messages),
+    untitledMessages: Number(row.untitled_messages),
+    untitledThreads: Number(row.untitled_threads),
+    untitledWithoutThreadId: Number(row.untitled_without_thread_id),
+    threads: Number(row.threads),
+    withoutThreadId: Number(row.without_thread_id),
+  }));
 }
 
 /** Every message row this scan currently holds, oldest mail first. */
