@@ -8439,10 +8439,17 @@ describe("DashboardPage", () => {
       "email-tools-section",
       // ONE button as of ticket 904e7bc (Nicole's decision, 2026-12-22):
       // "Update from email" replaced both "Import applications from email"
-      // and "Update job statuses from email". Its helper text is listed too,
-      // because the copy is as much the deliverable as the button is.
+      // and "Update job statuses from email".
       "gmail-email-update-button",
-      "gmail-email-update-helper",
+      // NOT "gmail-email-update-helper" (removed here, review fix,
+      // ticket 9f87110): since that ticket moved the helper text into a
+      // closed-by-default tooltip, its absence is already implied by the
+      // whole section being absent (the two gate tests below only ever
+      // assert absence over this list) -- keeping it here asserted nothing
+      // this array's own entries didn't already cover, and the old comment
+      // ("the copy is as much the deliverable as the button is") no longer
+      // matches what this list is for. The copy's own verbatim-text
+      // assertion lives in "the helper tooltip (ticket 9f87110)" below.
     ] as const;
 
     /**
@@ -8812,7 +8819,7 @@ describe("DashboardPage", () => {
       expect(screen.getByTestId("status-filter-pills")).toBeInTheDocument();
     });
 
-    it("renders ONE button, with Nicole's label and helper text, in the right place, once a completed search run exists -- and no banner/scaffold/mock/fake/preview text anywhere", async () => {
+    it("renders ONE button, with Nicole's label, in the right place, once a completed search run exists -- and no banner/scaffold/mock/fake/preview text anywhere, and no permanent helper paragraph", async () => {
       featureFlags.gmailEmailToolsUiEnabled = true;
       vi.stubGlobal("fetch", mockFetchForGmailSection(makeGmailSectionSearchRun()));
 
@@ -8844,13 +8851,15 @@ describe("DashboardPage", () => {
       expect(screen.queryByTestId("gmail-manual-check-button")).not.toBeInTheDocument();
       expect(screen.queryByTestId("gmail-import-scan-button")).not.toBeInTheDocument();
 
-      // THE HELPER TEXT, VERBATIM. Nicole approved this sentence word for
-      // word; `toHaveTextContent` normalises whitespace, so JSX line-wrapping
-      // inside the paragraph is not what this is sensitive to -- a changed
-      // word is.
-      expect(screen.getByTestId("gmail-email-update-helper")).toHaveTextContent(
-        "We'll look through your recent email for job applications you've made and any updates on ones you're already tracking.",
-      );
+      // THE HELPER TEXT moved from a permanent paragraph into a hover/focus
+      // tooltip (ticket 9f87110 -- Nicole: "i envisioned it being a hover
+      // helper, instead of in the dashboard. just for declutter"). It is
+      // genuinely ABSENT from the default render, not merely hidden by CSS
+      // -- that is what makes this a real declutter rather than a cosmetic
+      // one. The verbatim-copy assertion that used to live here moved into
+      // the dedicated tooltip tests below (not deleted -- see "the helper
+      // tooltip (ticket 9f87110)").
+      expect(screen.queryByTestId("gmail-email-update-helper")).not.toBeInTheDocument();
 
       // TICKET 8ccf4ac ("the buttons are still too bright... black with
       // white text"): `secondary` is the dark-surface/light-token pair she
@@ -8881,6 +8890,130 @@ describe("DashboardPage", () => {
       // whole scaffolding warning"): none of this narration is on screen
       // anywhere, inside the section or out.
       expectNoBannedNarration("initial");
+    });
+
+    /**
+     * THE HELPER TOOLTIP (ticket 9f87110). Nicole: "i envisioned it being a
+     * hover helper, instead of in the dashboard. just for declutter can we
+     * do it that way." The permanent paragraph is gone (asserted above);
+     * these tests are where its old assertions moved to, plus the two new
+     * accessibility criteria the ticket added because a hover-only
+     * affordance is invisible to keyboard and touch users.
+     *
+     * jsdom has no layout engine, so nothing here can assert the tooltip's
+     * on-screen position or that it looks right -- that is a real gap and
+     * needs Nicole's own eye on the running app, not a test substitute.
+     */
+    describe("the helper tooltip (ticket 9f87110)", () => {
+      beforeEach(() => {
+        featureFlags.gmailEmailToolsUiEnabled = true;
+        vi.stubGlobal("fetch", mockFetchForGmailSection(makeGmailSectionSearchRun()));
+      });
+
+      it("reveals Nicole's approved helper text, verbatim, on keyboard focus of the button -- reachable with no pointer at all", async () => {
+        render(<DashboardPage />);
+        const button = await screen.findByTestId("gmail-email-update-button");
+
+        // Closed by default -- the paragraph really is gone, not just
+        // visually collapsed.
+        expect(screen.queryByTestId("gmail-email-update-helper")).not.toBeInTheDocument();
+
+        fireEvent.focus(button);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-email-update-helper")).toBeInTheDocument();
+        });
+        // THE TEXT, VERBATIM -- this is the assertion that used to sit on
+        // the permanent paragraph. `toHaveTextContent` normalises
+        // whitespace, so JSX line-wrapping is not what this is sensitive
+        // to; a changed word is.
+        expect(screen.getByTestId("gmail-email-update-helper")).toHaveTextContent(
+          "We'll look through your recent email for job applications you've made and any updates on ones you're already tracking.",
+        );
+        // Review fix (9f87110 adversarial review): c8c57e9 hoisted this
+        // check specifically so every REACHABLE state asserts it, not just
+        // the ones already written when it was hoisted. The tooltip being
+        // open is a newly reachable state and was skipped here originally.
+        expectNoBannedNarration("tooltip-open/focus");
+
+        fireEvent.blur(button);
+        await waitFor(() => {
+          expect(screen.queryByTestId("gmail-email-update-helper")).not.toBeInTheDocument();
+        });
+      });
+
+      /**
+       * THE ACTUAL ASK, NOT JUST THE ACCESSIBLE FALLBACK (review fix,
+       * 9f87110 adversarial review). The keyboard-focus test above proves
+       * the text is reachable with no pointer at all, but Nicole asked for
+       * a HOVER helper by name, and nothing was exercising that path --
+       * hover-open could regress to nothing and every other test here would
+       * stay green.
+       *
+       * jsdom's synthetic PointerEvent carries no `pointerType` (it reads
+       * as `""`, not `"mouse"`), and Radix only special-cases
+       * `pointerType === "touch"` to skip the hover-open handler -- so a
+       * plain `pointerMove` takes the same code path a real mouse does.
+       * Radix's `TooltipProvider` default `delayDuration` is 700ms; fake
+       * timers make that deterministic instead of a real 700ms+ sleep in
+       * the suite.
+       */
+      it("reveals the same helper text on pointer hover, after Radix's open delay -- the behaviour Nicole actually asked for", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          render(<DashboardPage />);
+          const button = await screen.findByTestId("gmail-email-update-button");
+
+          expect(screen.queryByTestId("gmail-email-update-helper")).not.toBeInTheDocument();
+
+          fireEvent.pointerMove(button);
+
+          // Not yet -- still inside the delay.
+          expect(screen.queryByTestId("gmail-email-update-helper")).not.toBeInTheDocument();
+
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(800);
+          });
+
+          expect(screen.getByTestId("gmail-email-update-helper")).toBeInTheDocument();
+          expect(screen.getByTestId("gmail-email-update-helper")).toHaveTextContent(
+            "We'll look through your recent email for job applications you've made and any updates on ones you're already tracking.",
+          );
+          // Radix's own open-by-hover state attribute, and the same
+          // aria-describedby wiring the focus path gets -- hover is not a
+          // second, lesser implementation of this.
+          expect(button).toHaveAttribute("data-state", "delayed-open");
+          expect(button.getAttribute("aria-describedby")).toBe(
+            screen.getByTestId("gmail-email-update-helper").id,
+          );
+          expectNoBannedNarration("tooltip-open/hover");
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("wires the tooltip to the button via aria-describedby while it is open, so a screen reader announces it unprompted", async () => {
+        render(<DashboardPage />);
+        const button = await screen.findByTestId("gmail-email-update-button");
+
+        // Not wired at all before anything has opened it.
+        expect(button).not.toHaveAttribute("aria-describedby");
+
+        fireEvent.focus(button);
+
+        let describedById: string | null = null;
+        await waitFor(() => {
+          describedById = button.getAttribute("aria-describedby");
+          expect(describedById).toBeTruthy();
+        });
+
+        const helper = screen.getByTestId("gmail-email-update-helper");
+        // The id the button points at IS the tooltip content's own id --
+        // this is the actual wiring a screen reader follows, not just two
+        // attributes that happen to both be present.
+        expect(helper.id).toBe(describedById);
+        expectNoBannedNarration("tooltip-open/aria-describedby-check");
+      });
     });
 
     it("still renders the button when the completed run found zero new applications -- 'has searched' is not 'search found something'", async () => {
@@ -10353,8 +10486,16 @@ describe("DashboardPage", () => {
         expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
         expect(button).toBeEnabled();
         expect(button).toHaveTextContent("Update from email");
-        // The helper text stays -- it labels the button, it is not a result.
-        expect(screen.getByTestId("gmail-email-update-helper")).toBeInTheDocument();
+        // The helper tooltip still labels the button after collapsing a
+        // result -- it is not a result itself, so collapsing one must not
+        // tear down the other. Ticket 9f87110 moved this out of a permanent
+        // paragraph into a tooltip, so "stays" now means "still reachable",
+        // checked by actually opening it via focus rather than by finding it
+        // already on screen.
+        fireEvent.focus(button);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-email-update-helper")).toBeInTheDocument();
+        });
         expectNoBannedNarration("collapsed");
       });
 
