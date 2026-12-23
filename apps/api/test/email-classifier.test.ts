@@ -1032,7 +1032,7 @@ describe("every fixture's email survives the trip, and its reading produces the 
     expect(gradDomain).toBe(jobDomain);
     // And each names what it is FOR: a program for one, a staff position
     // and requisition for the other.
-    expect(gradSchool.email.bodyText).toContain("Master of Science in Data Science");
+    expect(gradSchool.email.bodyText).toContain("applying for admission to Graystone College");
     expect(universityJob.email.bodyText).toContain("Research Data Analyst position");
     expect(universityJob.email.bodyText).toContain("Requisition:");
   });

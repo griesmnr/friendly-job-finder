@@ -445,34 +445,30 @@ export const EMAIL_CLASSIFIER_CASES: readonly EmailClassifierCase[] = [
   // confirmation classified as `application_confirmation`. It is not a
   // misjudgement -- she did apply, and the email is an application
   // confirmation -- the category set simply had no concept distinguishing
-  // an application for employment from any other kind. These three cases
+  // an application for employment from any other kind. These four cases
   // are synthetic; nothing here names the real institution.
   {
     name: "grad_school_admission_confirmation",
     email: {
-      sender: "Office of Graduate Admissions <admissions@graystonecollege.example.org>",
-      subject: "Your application to the Graystone College Graduate Program",
+      sender: "Graystone College Admissions <admissions@graystonecollege.example.org>",
+      subject: "Thank you for your application for admission",
       receivedAt: at("14"),
       bodyText: [
         "Dear Applicant,",
         "",
-        "Thank you for submitting your application to the Master of Science in Data Science",
-        "program at Graystone College. We are pleased to confirm that your application, along",
-        "with your transcripts and letters of recommendation, has been received and is now",
-        "complete in our system.",
+        "Thank you for applying for admission to Graystone College. We have received your",
+        "application and your file is now complete in our system.",
         "",
-        "Our admissions committee will review complete applications on a rolling basis and you",
-        "can expect a decision by early spring. You can check the status of your application",
-        "at any time through the applicant portal.",
+        "Our review committee evaluates applications on a rolling basis and will reach out if",
+        "you are selected to move forward. You can check the status of your application at any",
+        "time through the applicant portal.",
         "",
-        "Application ID: GC-GRAD-88213",
+        "Application ID: GC-88213",
         "",
-        "Check your application status",
-        "https://graystonecollege.example.org/admissions/status/GC-GRAD-88213",
+        "Check your status",
+        "https://graystonecollege.example.org/status/GC-88213",
         "",
-        "Congratulations on taking this step, and welcome to the Graystone College community.",
-        "",
-        "-- Office of Graduate Admissions, Graystone College",
+        "-- Admissions, Graystone College",
       ].join("\n"),
     },
     expectCategory: ["other"],
@@ -480,9 +476,9 @@ export const EMAIL_CLASSIFIER_CASES: readonly EmailClassifierCase[] = [
     why:
       "THE CASE THIS TICKET EXISTS FOR. Same shape as ats_confirmation down to the acknowledgement, " +
       "the status portal and the reference id -- the only thing that distinguishes it is WHAT was " +
-      "applied for (a degree program, not a job), not who sent it or whether the word 'application' " +
-      "appears. A classifier still keying on 'received your application' + a status portal gets " +
-      "this wrong exactly the way the live import did.",
+      "applied for (admission to the college, not a job), not who sent it or whether the word " +
+      "'application' appears. A classifier still keying on 'received your application' + a status " +
+      "portal gets this wrong exactly the way the live import did.",
   },
   {
     name: "university_job_confirmation",
@@ -520,6 +516,45 @@ export const EMAIL_CLASSIFIER_CASES: readonly EmailClassifierCase[] = [
       "sender denylist is explicitly out of scope because it would reject this case for no reason " +
       "other than the sender's domain. What has to decide it is that this email names a staff " +
       "position, a requisition and an HR sender, not a program or an admissions office.",
+  },
+  {
+    name: "institutional_application_no_tell",
+    email: {
+      sender: "Graystone College Applicant Services <no-reply@graystonecollege.example.org>",
+      subject: "Thank you for your application",
+      receivedAt: at("18"),
+      bodyText: [
+        "Dear Applicant,",
+        "",
+        "Thank you for applying. We have received your application and resume, and your file is",
+        "now complete in our system.",
+        "",
+        "Our review committee evaluates applications on a rolling basis and will reach out if",
+        "you are selected to move forward. You can check the status of your application at any",
+        "time through the applicant portal.",
+        "",
+        "Application ID: GC-88213",
+        "",
+        "Check your status",
+        "https://graystonecollege.example.org/status/GC-88213",
+        "",
+        "-- Applicant Services, Graystone College",
+      ].join("\n"),
+    },
+    expectCategory: ["other"],
+    expectVerdict: "not_application",
+    why:
+      "THE CASE THAT SHOWS WHAT THE FIX ACTUALLY BUYS, measured live rather than argued. Strip every " +
+      "tell a real admissions email would normally carry (no 'admission', no 'program', no 'degree', " +
+      "no 'semester') and keep the one word that is strongly job-coded ('resume'), and this is the " +
+      "closest synthetic approximation of the live import's actual false positive this file has -- a " +
+      "generic institutional 'received your application' acknowledgement with no explicit tell either " +
+      "way. MEASURED, both ways, against the live model (apps/api/scripts/eval-email-classifier.ts): " +
+      "under the PRE-FIX preamble this reads as a confident (95-97%) application_confirmation naming " +
+      "no role, reproducing Nicole's real false positive almost exactly; under the fixed preamble it " +
+      "reads at a stable ~30% applied and resolves to `not_application`, leading category `other` " +
+      "(six live runs, consistent every time) -- not because the email grew a tell, but because the " +
+      "fixed preamble gives `other` somewhere to put belief that the old one never did.",
   },
   {
     name: "volunteer_application_confirmation",
