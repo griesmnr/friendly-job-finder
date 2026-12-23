@@ -410,6 +410,17 @@ confirm it is found, before you trust a zero for the string you care about.
 This is cheap and it is the only thing that distinguishes "not there" from
 "the instrument is blind".
 
+**The control must be present in the thing you are actually scanning.** Added
+2026-12-23 after the adversarial reviewer of `f11969e` found the audit written
+to satisfy this very rule had used a repo-wide string (`friendly-job-finder`)
+as its control while scanning a *single commit object*. That string is not in
+that commit message, so the control returned 0 -- sitting next to needle counts
+of 0. **A zero needle count beside a zero control proves nothing**, and it
+looks exactly like a clean result. Scope the control to the scope of the scan:
+scanning one object, pick a string you have confirmed is in that object;
+scanning a branch tree, remember that `/workspace` is the MAIN checkout and a
+search there does not see an unmerged branch's files at all.
+
 The first is stronger: it walks every object in the object database whether
 reachable from a ref or not, so it also catches dangling blobs an amended
 commit left behind. Pair it with `grep -rn` over the working tree, since a
