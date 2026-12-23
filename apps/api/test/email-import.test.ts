@@ -4,7 +4,13 @@ import { buildApp } from "../src/app.js";
 import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
 import { generateToken, hashToken } from "../src/auth/tokens.js";
 import { closePool, getPool } from "../src/db/client.js";
-import { createApplication, createSession, createUser } from "../src/db/queries.js";
+import {
+  createAnonymousResumeUpload,
+  createApplication,
+  createSession,
+  createUser,
+  linkResumeToUser,
+} from "../src/db/queries.js";
 import {
   type ClassifiableEmail,
   EMAIL_CATEGORIES,
@@ -73,6 +79,9 @@ beforeEach(async () => {
     "email_import_scans",
     "email_import_messages",
     "google_oauth_tokens",
+    // Ticket 945e806's delete tests sign in against DELETE /applications/:id,
+    // which is gated on requireResume like the rest of the dashboard surface.
+    "resumes",
   ]);
 });
 
@@ -464,6 +473,43 @@ function approve(h: Harness, candidateId: string) {
     headers: { cookie: h.cookie },
     payload: {},
   });
+}
+
+/**
+ * DELETE /applications/:id for this harness's user (ticket 945e806).
+ *
+ * The one route these tests reach outside the email-import feature, and it
+ * has to be the real route rather than a direct call to deleteApplication:
+ * the claim under test is about what the NEXT SCAN does after a delete, and
+ * a delete that bypassed the route would prove it about a code path no user
+ * can reach. requireResume gates it, hence linkResumeFor below.
+ */
+function deleteApplicationRequest(h: Harness, applicationId: string) {
+  return h.app.inject({
+    method: "DELETE",
+    url: `/applications/${applicationId}`,
+    headers: { cookie: h.cookie },
+  });
+}
+
+/** The linked resume requireResume insists on. The email-import routes
+ * themselves need only a session, so the harness does not create one. */
+async function linkResumeFor(userId: string): Promise<void> {
+  await createAnonymousResumeUpload({
+    correlationTokenHash: `import-resume-for-${userId}`,
+    fileName: "resume.pdf",
+    contentType: "application/pdf",
+    fileBytes: Buffer.from("test resume bytes"),
+  });
+  await linkResumeToUser(`import-resume-for-${userId}`, userId);
+}
+
+async function applicationCount(userId: string): Promise<number> {
+  const result = await pool.query<{ n: string }>(
+    "SELECT count(*)::text AS n FROM applications WHERE user_id = $1",
+    [userId],
+  );
+  return Number(result.rows[0].n);
 }
 
 /**
@@ -1074,6 +1120,168 @@ describe("re-scanning", () => {
     expect(second.rows).toEqual([]);
     expect(h.classifier.classified.length).toBe(before);
     expect(second.approvedCount).toBe(4);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Deleting an approved application (ticket 945e806)
+// ---------------------------------------------------------------------------
+
+/**
+ * THE LOOP THIS WHOLE TICKET TURNS ON.
+ *
+ * `email_import_messages` holds a verdict and an application_id per examined
+ * message. Delete the application without handling that link and the next
+ * scan sees a classified message with no application and offers it again --
+ * Nicole deletes five wrong Google rows, re-scans, and they come straight
+ * back. Worse, until migration 1798300000000 that foreign key was ON DELETE
+ * CASCADE, so the message ROW went too: the Gmail id then looked unexamined
+ * and the re-scan paid Anthropic to classify the same email a second time
+ * before re-offering it.
+ *
+ * Both halves are asserted below, through the real routes: the candidate does
+ * not return, AND neither the classifier nor Gmail is touched again for that
+ * message.
+ */
+describe("deleting an approved application", () => {
+  const ONE_CONFIRMATION: readonly FakeMessage[] = [
+    {
+      id: "m-dropbox",
+      sender: "Dropbox Recruiting <careers@dropbox.example>",
+      subject: "Thanks for applying to Dropbox",
+      receivedAt: daysBefore(4),
+      reading: confirmationReading("Dropbox", "Staff Engineer"),
+    },
+  ];
+
+  it("does not offer the candidate again on the next scan, and pays nothing to find that out", async () => {
+    const h = await harness(ONE_CONFIRMATION);
+    await linkResumeFor(h.userId);
+
+    const first = (await scan(h)).json();
+    expect(first.rows).toHaveLength(1);
+    const approved = await approve(h, first.rows[0].id);
+    expect(approved.statusCode).toBe(201);
+    const applicationId = approved.json().application.id as string;
+    expect(await applicationCount(h.userId)).toBe(1);
+
+    expect((await deleteApplicationRequest(h, applicationId)).statusCode).toBe(204);
+    expect(await applicationCount(h.userId)).toBe(0);
+
+    const classifiedBefore = [...h.classifier.classified];
+    const fetchedBefore = [...h.mailbox.fetched];
+    expect(classifiedBefore).toHaveLength(1);
+
+    const second = (await scan(h)).json();
+
+    // IT DOES NOT COME BACK.
+    expect(second.rows).toEqual([]);
+    // Counted, not hidden -- and in its own bucket, so the response still adds
+    // up: one message examined, one accounted for.
+    expect(second.applicationDeletedCount).toBe(1);
+    expect(second.examinedCount).toBe(1);
+    // Not reported as approved (the application is gone) and not as already
+    // tracked (nothing tracks it) -- those would both be lies.
+    expect(second.approvedCount).toBe(0);
+    expect(second.alreadyTrackedCount).toBe(0);
+    expect(second.uncertainCount).toBe(0);
+    expect(second.complete).toBe(true);
+
+    // NOT ONE EXTRA ANTHROPIC CALL AND NOT ONE EXTRA GMAIL FETCH. This is the
+    // half the CASCADE destroyed: the message row survives the delete, so the
+    // claim step still recognises the Gmail id for free.
+    expect(h.classifier.classified).toEqual(classifiedBefore);
+    expect(h.mailbox.fetched).toEqual(fetchedBefore);
+
+    // And the application really is gone -- no soft delete, nothing filtered
+    // out of a list it is still in.
+    expect(await applicationCount(h.userId)).toBe(0);
+  });
+
+  it("refuses to approve that candidate a second time rather than recreating the row", async () => {
+    const h = await harness(ONE_CONFIRMATION);
+    await linkResumeFor(h.userId);
+
+    const first = (await scan(h)).json();
+    const candidateId = first.rows[0].id as string;
+    const applicationId = (await approve(h, candidateId)).json().application.id as string;
+    expect((await deleteApplicationRequest(h, applicationId)).statusCode).toBe(204);
+
+    // The same click a client holding a stale candidate list would send. 409
+    // and no new application: the OTHER door into the same loop, which the
+    // scan response's exclusion alone would not have closed.
+    const again = await approve(h, candidateId);
+    expect(again.statusCode).toBe(409);
+    expect(again.json()).toEqual({
+      error: "application_deleted",
+      message:
+        "The application created from this email was deleted, so it will not be created again.",
+    });
+    expect(await applicationCount(h.userId)).toBe(0);
+  });
+
+  it("removes only the rows she deleted -- Nicole's eight-Google-rows-for-three shape", async () => {
+    // Four untitled messages from one employer, which is exactly what ticket
+    // 7e57bb7 measured on her real mailbox: an unknown role never dedups
+    // (a4a782c), so each one becomes its own application.
+    const h = await harness([
+      {
+        id: "m-g1",
+        sender: "Google Recruiting <jobs@google.example>",
+        subject: "Following up on your application",
+        receivedAt: daysBefore(9),
+        reading: noRoleReading("Google"),
+      },
+      {
+        id: "m-g2",
+        sender: "Google Recruiting <jobs@google.example>",
+        subject: "Scheduling a chat",
+        receivedAt: daysBefore(8),
+        reading: noRoleReading("Google"),
+      },
+      {
+        id: "m-g3",
+        sender: "Google Recruiting <jobs@google.example>",
+        subject: "One more question",
+        receivedAt: daysBefore(7),
+        reading: noRoleReading("Google"),
+      },
+      {
+        id: "m-g4",
+        sender: "Google Recruiting <jobs@google.example>",
+        subject: "Interview confirmed",
+        receivedAt: daysBefore(6),
+        reading: noRoleReading("Google"),
+      },
+    ]);
+    await linkResumeFor(h.userId);
+
+    const first = (await scan(h)).json();
+    expect(first.rows).toHaveLength(4);
+    const applicationIds: string[] = [];
+    for (const row of first.rows as Array<{ id: string }>) {
+      const response = await approve(h, row.id);
+      expect(response.statusCode).toBe(201);
+      applicationIds.push(response.json().application.id);
+    }
+    expect(await applicationCount(h.userId)).toBe(4);
+
+    // Three too many: she applied once.
+    for (const id of applicationIds.slice(1)) {
+      expect((await deleteApplicationRequest(h, id)).statusCode).toBe(204);
+    }
+    expect(await applicationCount(h.userId)).toBe(1);
+
+    const classifiedBefore = [...h.classifier.classified];
+    const second = (await scan(h)).json();
+
+    expect(second.rows).toEqual([]);
+    expect(second.applicationDeletedCount).toBe(3);
+    expect(second.approvedCount).toBe(1);
+    expect(second.examinedCount).toBe(4);
+    expect(h.classifier.classified).toEqual(classifiedBefore);
+    // The one she kept is still there.
+    expect(await applicationCount(h.userId)).toBe(1);
   });
 });
 

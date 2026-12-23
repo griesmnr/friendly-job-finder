@@ -6,7 +6,6 @@ import type {
 } from "@friendly-job-finder/shared";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { requireSession } from "../auth/session.js";
-import { deleteApplication } from "./delete.js";
 import {
   APPLICATION_SORT_ORDERS,
   type ApplicationSortOrder,
@@ -18,6 +17,7 @@ import {
 } from "../db/queries.js";
 import type { ApplicationResumeScore } from "../db/types.js";
 import { requireResume } from "../resumes/routes.js";
+import { deleteApplication } from "./delete.js";
 
 // The response types (ApplicationResponse, ApplicationResumeScoreResponse,
 // ApplicationStatusEventResponse, ListApplicationsResponse,

@@ -54,7 +54,12 @@ const APPLICATION_DELETED_CHECK = `${MESSAGES}_application_deleted_check`;
  *    Written by the delete itself (src/applications/delete.ts), in the same
  *    transaction as the DELETE, and read by buildEmailImportScanResponse,
  *    which counts such rows as `applicationDeletedCount` and never puts them
- *    in `rows`.
+ *    in `rows`. That write clears `application_id` in the same statement
+ *    rather than waiting for the FK action a statement later, because the
+ *    CHECK below is enforced per statement -- see
+ *    markEmailImportMessagesApplicationDeleted. So in practice the FK action
+ *    is the net under every OTHER path that may ever delete an application;
+ *    the one path the app actually has detaches deliberately.
  *
  * -----------------------------------------------------------------------
  * WHY A COLUMN AND NOT A FOURTH `verdict`

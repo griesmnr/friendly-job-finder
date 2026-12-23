@@ -79,12 +79,16 @@ export type DeleteApplicationResult =
  *     id can never reach the DELETE at all -- and locked, so a concurrent
  *     approve of the import message that created this application serialises
  *     against the mark below instead of interleaving with it.
- *  2. Mark the imported message(s). This still matches on `application_id`,
- *     which is only true BEFORE the delete nulls it.
- *  3. Delete the application. Every cascade fires here.
+ *  2. Mark the imported message(s) -- which also detaches them, in the same
+ *     statement, because the check constraint on that marker requires a null
+ *     `application_id` and a CHECK is enforced per statement, not per
+ *     transaction. This matches on `application_id`, so it is only possible
+ *     BEFORE the delete.
+ *  3. Delete the application. Every cascade fires here, and by now there is
+ *     no import message left pointing at it for the FK to touch.
  *
- * Swapping 2 and 3 would leave the UPDATE matching nothing (the FK having
- * already set `application_id` to NULL), the message looking like an
+ * Swapping 2 and 3 would leave the UPDATE matching nothing (the FK's SET NULL
+ * having already cleared `application_id`), the message looking like an
  * ordinary unapproved candidate, and the next scan offering it again.
  */
 export async function deleteApplication(

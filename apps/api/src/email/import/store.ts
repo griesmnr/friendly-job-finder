@@ -421,13 +421,21 @@ export async function listEmailImportMessagesForScan(
  * no instant in which the application is gone and the message still looks
  * approvable. src/applications/delete.ts is its only caller.
  *
- * `application_id` is deliberately NOT cleared here -- the FK's ON DELETE SET
- * NULL does that when the DELETE lands a statement later, and leaving it to
- * the schema is what makes the row's survival a property of the database
- * rather than of this function's statement order (migration 1798300000000).
- * The two therefore have to happen in this order within the transaction:
- * this UPDATE still matches `application_id = $1`, and by COMMIT the check
- * constraint's `application_id IS NULL` half is satisfied.
+ * IT CLEARS `application_id` ITSELF rather than leaving that to the FK's ON
+ * DELETE SET NULL, and it has to: a Postgres CHECK is evaluated at the end of
+ * the STATEMENT, not of the transaction, and `application_deleted_check`
+ * requires `application_id IS NULL` on any marked row. Setting only the
+ * timestamp and letting the DELETE's cascade null the column a statement
+ * later fails that check immediately -- measured, not reasoned: the first
+ * run of test/delete-application.test.ts against this function raised
+ * `violates check constraint "email_import_messages_application_deleted_check"`.
+ *
+ * The FK action is still the load-bearing half of the schema change, and it
+ * is still doing a job this statement cannot: it is what keeps the ROW alive
+ * (with its paid-for verdict) for any OTHER path that deletes an application
+ * -- a raw `DELETE FROM applications`, a future bulk delete, a script. This
+ * function is what additionally makes such a row un-offerable, and only the
+ * paths that call it get that.
  *
  * `AND application_deleted_at IS NULL` makes it idempotent: a second delete
  * of the same id (impossible today -- the application is gone -- but free to
@@ -449,7 +457,7 @@ export async function markEmailImportMessagesApplicationDeleted(
 ): Promise<number> {
   const result = await client.query(
     `UPDATE email_import_messages
-     SET application_deleted_at = now(), updated_at = now()
+     SET application_deleted_at = now(), application_id = NULL, updated_at = now()
      WHERE application_id = $1 AND application_deleted_at IS NULL`,
     [applicationId],
   );

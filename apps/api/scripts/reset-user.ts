@@ -354,9 +354,7 @@ async function assertExpectedForeignKeys(client: PoolClient): Promise<void> {
         "Refusing to run: the database's foreign keys into user data are not the ones this script was written for, so its counts (or the delete itself) would not be trustworthy. Nothing was changed.",
         unexpected.length > 0 ? `  Unexpected: ${unexpected.join("; ")}` : "",
         missing.length > 0 ? `  Missing: ${missing.join("; ")}` : "",
-        wrongAction.length > 0
-          ? `  Wrong ON DELETE action: ${wrongAction.join("; ")}`
-          : "",
+        wrongAction.length > 0 ? `  Wrong ON DELETE action: ${wrongAction.join("; ")}` : "",
         "Update EXPECTED_CASCADE_FOREIGN_KEYS / EXPECTED_SET_NULL_FOREIGN_KEYS and the counts in scripts/reset-user.ts to match the migrations, then re-run.",
       ]
         .filter((line) => line !== "")
