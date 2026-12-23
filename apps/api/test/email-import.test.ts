@@ -123,6 +123,32 @@ function rejectionReading(company: string, role: string): EmailReading {
   };
 }
 
+/**
+ * CONFIDENTLY AN APPLICATION, EMPLOYER KNOWN, NO JOB TITLE -- the shape
+ * ticket a4a782c exists for, and 42 of the 53 unresolved messages on Nicole's
+ * real import. Confidence 100 on the applied side, because seventeen of hers
+ * were at exactly 100: this is not a near miss.
+ */
+function noRoleReading(company: string): EmailReading {
+  return {
+    categoryConfidence: distribution({ application_confirmation: 100 }),
+    company,
+    role: null,
+    evidence: EVIDENCE_SENTINEL,
+  };
+}
+
+/** Confidently an application, title known, EMPLOYER unknown -- 2 of Nicole's
+ * 53, and still uncertain after a4a782c: there is nothing to create. */
+function noCompanyReading(role: string): EmailReading {
+  return {
+    categoryConfidence: distribution({ application_confirmation: 100 }),
+    company: null,
+    role,
+    evidence: EVIDENCE_SENTINEL,
+  };
+}
+
 /** Split across the line: 50 applied / 50 not. decideFromReading calls this
  * `uncertain` with reason low_confidence -- counted, never offered. */
 function uncertainReading(): EmailReading {
@@ -454,7 +480,9 @@ interface ScanJson {
   rows: Array<{
     id: string;
     company: string;
-    role: string;
+    /** Nullable as of ticket a4a782c -- a confident application whose email
+     * named no job title is still offered, with the absence on the wire. */
+    role: string | null;
     sender: string;
     senderDomain: string | null;
     receivedAt: string;
@@ -1598,5 +1626,221 @@ describe("the per-request work budget", () => {
     expect(body.examinedCount).toBe(MESSAGE_BUDGET_PER_REQUEST);
     expect(body.remaining).toBe(5);
     expect(body.complete).toBe(false);
+  });
+});
+
+// --------------------------------------------------------------------------
+// TICKET a4a782c: AN APPLICATION WHOSE JOB TITLE IS UNKNOWN
+//
+// Measured on Nicole's real import (1c6551f): 42 of the 53 messages reported
+// as "couldn't be matched confidently" were refused for a missing job title
+// ALONE -- confidence 80-100, seventeen at exactly 100, employer known every
+// time. Only 9 of the 53 were below the confidence threshold.
+//
+// These run through the real routes, the real store and the real
+// decideFromReading, because the thing being claimed is that one of those
+// emails now reaches her dashboard, not that a pure function changed its
+// mind. test/email-classifier.test.ts covers the policy on its own.
+// --------------------------------------------------------------------------
+
+/** Two emails from ONE employer, neither naming a title. The eleven-of-42
+ * collision, as a fixture: these are what a merge would destroy. */
+const SAME_COMPANY_NO_ROLE: readonly FakeMessage[] = [
+  {
+    id: "m-affirm-1",
+    sender: "Affirm Careers <no-reply@affirm.example>",
+    subject: "Thanks for applying",
+    receivedAt: daysBefore(9),
+    reading: noRoleReading("Affirm"),
+  },
+  {
+    id: "m-affirm-2",
+    sender: "Affirm Careers <no-reply@affirm.example>",
+    subject: "We received your application",
+    receivedAt: daysBefore(4),
+    reading: noRoleReading("Affirm"),
+  },
+];
+
+describe("an application whose title is unknown (ticket a4a782c)", () => {
+  it("offers a confident application that names no role, with the role NULL on the wire", async () => {
+    const h = await harness([
+      {
+        id: "m-untitled",
+        sender: "Databricks Recruiting <no-reply@databricks.example>",
+        subject: "Your application",
+        receivedAt: daysBefore(12),
+        reading: noRoleReading("Databricks"),
+      },
+    ]);
+
+    const body = await runToCompletion(h);
+
+    // THE WHOLE TICKET, IN ONE ASSERTION: it is a row, not a tally mark.
+    expect(body.rows).toHaveLength(1);
+    expect(body.rows[0].company).toBe("Databricks");
+    expect(body.rows[0].role).toBeNull();
+    expect(body.uncertainCount).toBe(0);
+    expect(body.examinedCount).toBe(1);
+
+    // And it approves into a real application with a real status event.
+    const approved = await approve(h, body.rows[0].id);
+    expect(approved.statusCode).toBe(201);
+    expect(approved.json().created).toBe(true);
+    expect(approved.json().application.role).toBeNull();
+
+    const applications = await pool.query(
+      "SELECT company, role, origin FROM applications WHERE user_id = $1",
+      [h.userId],
+    );
+    expect(applications.rows).toEqual([{ company: "Databricks", role: null, origin: "email" }]);
+  });
+
+  // ------------------------------------------------------------------
+  // THE MERGE TRAP. This is the regression test the ticket named as the one
+  // most likely to be missing, and the mutation report records that letting
+  // a missing role match another missing role fails exactly this.
+  //
+  // The 42 no-role messages span only 31 distinct companies, so eleven share
+  // an employer with another. Under a placeholder title -- or any rule where
+  // an absent role equals an absent role -- those eleven pairs key
+  // identically, the second is counted as "already tracked", and ONE row
+  // stands for TWO applications she actually made. That is the silent merge
+  // ed55128 forbids; a visible duplicate is the error to prefer.
+  // ------------------------------------------------------------------
+  it("TWO no-role messages from the SAME company produce TWO applications, not one", async () => {
+    const h = await harness(SAME_COMPANY_NO_ROLE);
+
+    const body = await runToCompletion(h);
+
+    // BOTH are offered. A merge would show one row here and count the other
+    // as already tracked, which is the failure mode that reads like success.
+    expect(body.rows).toHaveLength(2);
+    expect(body.rows.map((row) => row.company)).toEqual(["Affirm", "Affirm"]);
+    expect(body.rows.map((row) => row.role)).toEqual([null, null]);
+    expect(body.alreadyTrackedCount).toBe(0);
+
+    // And both CREATE. The second approval is the one that would come back
+    // `duplicate` under a self-matching key -- it must be a 201.
+    const first = await approve(h, body.rows[0].id);
+    const second = await approve(h, body.rows[1].id);
+    expect(first.statusCode).toBe(201);
+    expect(second.statusCode).toBe(201);
+    expect(first.json().created).toBe(true);
+    expect(second.json().created).toBe(true);
+    expect(second.json().application.id).not.toBe(first.json().application.id);
+
+    const applications = await pool.query(
+      "SELECT company, role FROM applications WHERE user_id = $1",
+      [h.userId],
+    );
+    expect(applications.rows).toEqual([
+      { company: "Affirm", role: null },
+      { company: "Affirm", role: null },
+    ]);
+
+    // Two status events, one per application -- neither row is statusless.
+    const events = await pool.query(
+      `SELECT count(*)::int AS n FROM status_events se
+         JOIN applications a ON a.id = se.application_id WHERE a.user_id = $1`,
+      [h.userId],
+    );
+    expect(events.rows[0].n).toBe(2);
+  });
+
+  it("a re-scan does not offer an approved no-role row again, and does not create a third", async () => {
+    // The flip side of the rule, and the reason it is not simply "never
+    // dedup": approving is tracked per MESSAGE (application_id on the message
+    // row), so the permanence of the import entry point does not turn one
+    // email into a new application every scan. Only two DISTINCT emails make
+    // two rows.
+    const h = await harness(SAME_COMPANY_NO_ROLE);
+    const body = await runToCompletion(h);
+    await approve(h, body.rows[0].id);
+
+    const rescan = await runToCompletion(h);
+
+    expect(rescan.approvedCount).toBe(1);
+    expect(rescan.rows).toHaveLength(1);
+    expect(rescan.rows[0].id).toBe(body.rows[1].id);
+    const applications = await pool.query("SELECT count(*)::int AS n FROM applications WHERE user_id = $1", [
+      h.userId,
+    ]);
+    expect(applications.rows[0].n).toBe(1);
+  });
+
+  it("a no-role message and a REAL-role message from the same company are both offered, and neither absorbs the other", async () => {
+    const h = await harness([
+      {
+        id: "m-affirm-untitled",
+        sender: "Affirm Careers <no-reply@affirm.example>",
+        subject: "Thanks for applying",
+        receivedAt: daysBefore(9),
+        reading: noRoleReading("Affirm"),
+      },
+      {
+        id: "m-affirm-titled",
+        sender: "Affirm Careers <no-reply@affirm.example>",
+        subject: "Your application for Staff Engineer",
+        receivedAt: daysBefore(3),
+        reading: confirmationReading("Affirm", "Staff Engineer"),
+      },
+    ]);
+
+    const body = await runToCompletion(h);
+
+    expect(body.rows).toHaveLength(2);
+    expect([...body.rows.map((row) => row.role)].sort()).toEqual([null, "Staff Engineer"].sort());
+    await approve(h, body.rows[0].id);
+    await approve(h, body.rows[1].id);
+
+    const applications = await pool.query(
+      "SELECT role FROM applications WHERE user_id = $1 ORDER BY role NULLS FIRST",
+      [h.userId],
+    );
+    expect(applications.rows).toEqual([{ role: null }, { role: "Staff Engineer" }]);
+  });
+
+  it("no_company STILL produces no row -- that half of c7015f7's rule stands", async () => {
+    const h = await harness([
+      {
+        id: "m-nameless",
+        sender: "Recruiting <no-reply@unknown.example>",
+        subject: "Application received",
+        receivedAt: daysBefore(6),
+        reading: noCompanyReading("Senior Backend Engineer"),
+      },
+    ]);
+
+    const body = await runToCompletion(h);
+
+    expect(body.rows).toEqual([]);
+    expect(body.uncertainCount).toBe(1);
+    const stored = await pool.query<{ verdict: string; uncertain_reason: string }>(
+      "SELECT verdict, uncertain_reason FROM email_import_messages WHERE user_id = $1",
+      [h.userId],
+    );
+    expect(stored.rows).toEqual([{ verdict: "uncertain", uncertain_reason: "no_company" }]);
+
+    const applications = await pool.query("SELECT 1 FROM applications WHERE user_id = $1", [
+      h.userId,
+    ]);
+    expect(applications.rows).toEqual([]);
+  });
+
+  it("rows that DO have a role are unchanged: the mixed mailbox reads exactly as before", async () => {
+    // The ticket's "re-running the existing import tests shows no change to
+    // rows that DO have a role", asserted directly rather than inferred from
+    // the rest of this file staying green.
+    const h = await harness(MIXED_MAILBOX);
+
+    const body = await runToCompletion(h);
+
+    expect(body.rows.every((row) => row.role !== null)).toBe(true);
+    expect([...body.rows].map((row) => `${row.company}/${row.role}`).sort()).toEqual([
+      "Linear/Full-stack Engineer",
+      "Notion/Senior Software Engineer",
+      "Stripe/Backend Engineer",
+    ]);
   });
 });

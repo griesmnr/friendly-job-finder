@@ -408,7 +408,7 @@ describe("the confidence threshold", () => {
   });
 });
 
-describe("an application with nothing to name is not a row", () => {
+describe("an application with no EMPLOYER is not a row -- but one with no TITLE is", () => {
   const confident = spread({ application_confirmation: 95, other: 5 });
 
   it("counts a confident confirmation that never names the employer (reason no_company)", () => {
@@ -416,9 +416,46 @@ describe("an application with nothing to name is not a row", () => {
     expect(verdict).toMatchObject({ verdict: "uncertain", reason: "no_company" });
   });
 
-  it("counts a confident confirmation that never names the role (reason no_role)", () => {
+  // ------------------------------------------------------------------
+  // TICKET a4a782c, AND THE REGRESSION THAT MATTERS MOST IN THIS FILE.
+  //
+  // This test used to assert the OPPOSITE -- that a confident confirmation
+  // naming no title was counted with reason no_role. That refusal is what
+  // turned 42 of the 53 unresolved messages on Nicole's real import into
+  // tally marks (confidence 80-100, seventeen at exactly 100, employer known
+  // every time). It is inverted on purpose, not relaxed: the company half of
+  // c7015f7's rule is still asserted directly above.
+  // ------------------------------------------------------------------
+  it("CREATES an application from a confident confirmation that never names the role", () => {
     const verdict = decideFromReading(reading({ categoryConfidence: confident, role: null }));
-    expect(verdict).toMatchObject({ verdict: "uncertain", reason: "no_role" });
+    expect(verdict.verdict).toBe("application");
+    if (verdict.verdict !== "application") throw new Error("unreachable");
+    // The absence survives as an absence. A placeholder here would be the
+    // merge hazard sameApplication exists to prevent.
+    expect(verdict.role).toBeNull();
+    expect(verdict.company).toBe("Northwind Logistics");
+  });
+
+  it("still refuses a reading with NEITHER, naming the company as the reason", () => {
+    // Both missing is a no_company case, because without an employer there
+    // is nothing to create whatever the title says.
+    const verdict = decideFromReading(
+      reading({ categoryConfidence: confident, company: null, role: null }),
+    );
+    expect(verdict).toMatchObject({ verdict: "uncertain", reason: "no_company" });
+  });
+
+  it("does not create one from a LOW-CONFIDENCE reading that names no role", () => {
+    // The 9 genuinely low-confidence messages are explicitly out of
+    // a4a782c's scope: dropping the role refusal must not drop the
+    // confidence one with it.
+    const verdict = decideFromReading(
+      reading({
+        categoryConfidence: spread({ application_confirmation: 45, recruiter_outreach: 55 }),
+        role: null,
+      }),
+    );
+    expect(verdict).toMatchObject({ verdict: "uncertain", reason: "low_confidence" });
   });
 
   it("reports low confidence ahead of a missing field, because the fixes differ", () => {
@@ -434,11 +471,13 @@ describe("an application with nothing to name is not a row", () => {
     expect(verdict).toMatchObject({ verdict: "uncertain", reason: "low_confidence" });
   });
 
-  it("an application verdict always carries both fields", () => {
+  it("an application verdict always carries a company, and carries the role when there is one", () => {
     const verdict = decideFromReading(reading());
     expect(verdict.verdict).toBe("application");
     if (verdict.verdict === "application") {
       expect(verdict.company).toBe("Northwind Logistics");
+      // Unchanged by a4a782c: a reading that DID name a title still carries
+      // it verbatim. Nothing about the nullable path touches this one.
       expect(verdict.role).toBe("Senior Backend Engineer");
     }
   });
