@@ -1058,7 +1058,7 @@ export async function applyEmailImportStatusUpdate(
 
     // 3. The candidate set and the transition, re-derived on this client.
     const applications = await listApplicationsWithCurrentStatus(input.userId, client);
-    const candidates = statusCandidatesFor(message, applications);
+    const { candidates } = statusCandidatesFor(message, applications);
     const picked = candidates.find((row) => row.application.id === input.applicationId);
     if (picked === undefined) {
       await client.query("ROLLBACK");

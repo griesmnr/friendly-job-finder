@@ -739,6 +739,175 @@ describe("a status email matching no application", () => {
   });
 });
 
+/**
+ * THE REVIEW'S THREE CASES (ticket 904e7bc, adversarial review). All three had
+ * one root cause -- the widened candidate set included rows whose KNOWN role
+ * contradicted the email's KNOWN role -- and one of them was permanent data
+ * damage. They are grouped here, rather than scattered, because the fix is one
+ * condition and a reader asking "why is that condition there" should find all
+ * three answers in one place.
+ */
+describe("widening never crosses two known, differing roles (review fix)", () => {
+  /**
+   * CASE 1, taken from ed55128's own measured data. Her Counterpart Health
+   * "Senior Software Engineer, Agentic AI" row sits at `applied`. A rejection
+   * arrives naming "Senior Software Engineer" -- her OTHER real application
+   * there, which was never imported.
+   *
+   * The unrestricted rule found exactly one candidate at that employer,
+   * auto-applied `rejected` to the Agentic AI row, consumed the message, and
+   * the application the mail was actually about was never created. ed55128's
+   * header forbids precisely that reading: "'Backend Engineer' and 'Software
+   * Engineer, Backend' are TWO applications."
+   */
+  it("does not mark a differently-titled application rejected, and offers the real one instead", async () => {
+    const h = await harness([
+      rejection("m-counterpart", "Counterpart Health", "Senior Software Engineer"),
+    ]);
+    const agenticAi = await trackedApplication(
+      h.userId,
+      "Counterpart Health",
+      "Senior Software Engineer, Agentic AI",
+      "applied",
+    );
+
+    const body = await runScan(h);
+
+    // NOTHING was applied, and nothing was asked either -- two known,
+    // differing roles are simply not the same application.
+    expect(body.statusUpdates).toEqual([]);
+    expect(body.statusChoices).toEqual([]);
+    expect(body.statusUnchangedCount).toBe(0);
+    expect(await statusesOf(agenticAi)).toEqual(["applied"]);
+    // The create half owns it, which is the ed55128 direction: a visible
+    // duplicate rather than a silently wrong status.
+    expect(body.rows).toHaveLength(1);
+    expect(body.rows[0]).toMatchObject({
+      company: "Counterpart Health",
+      role: "Senior Software Engineer",
+      suggestedStatus: "rejected",
+    });
+  });
+
+  /**
+   * CASE 2. A live search created an Affirm row she never applied to, so it
+   * sits at `backlog`. An Affirm rejection for a DIFFERENT role arrives.
+   * Nothing in the unrestricted rule asked whether the candidate had ever been
+   * applied to, so it moved a posting she had not applied to into `rejected`.
+   */
+  it("does not reject a posting she never applied to just because the employer matches", async () => {
+    const h = await harness([rejection("m-affirm", "Affirm", "Staff Engineer")]);
+    const neverApplied = await trackedApplication(
+      h.userId,
+      "Affirm",
+      "Backend Engineer",
+      "backlog",
+    );
+
+    const body = await runScan(h);
+
+    expect(body.statusUpdates).toEqual([]);
+    expect(await statusesOf(neverApplied)).toEqual(["backlog"]);
+    expect(body.rows).toHaveLength(1);
+    expect(body.rows[0]).toMatchObject({ company: "Affirm", role: "Staff Engineer" });
+  });
+
+  /**
+   * CASE 3, and the subtlest: the create path SILENTLY LOST. Her only Affirm
+   * row is already `rejected`; an UNTITLED Affirm rejection arrives, which is
+   * about some other Affirm application. The widened set found that one row,
+   * the transition was illegal (terminal), and `no_legal_change` consumed the
+   * message -- turning it into a tally in `statusUnchangedCount`, which the web
+   * renders nowhere. Before this ticket the same email produced an approvable
+   * untitled rejected candidate.
+   *
+   * This is the same silent loss that section 1 of status-updates.ts refuses
+   * for confirmations, reached through the one category that does widen.
+   */
+  it("still offers an untitled rejection as a new application when the employer's one row cannot move", async () => {
+    const h = await harness([rejection("m-affirm", "Affirm", null)]);
+    const alreadyRejected = await trackedApplication(
+      h.userId,
+      "Affirm",
+      "Staff Engineer",
+      "rejected",
+    );
+
+    const body = await runScan(h);
+
+    expect(body.statusUpdates).toEqual([]);
+    expect(await statusesOf(alreadyRejected)).toEqual(["rejected"]);
+    // NOT a tally the user never sees...
+    expect(body.statusUnchangedCount).toBe(0);
+    // ...an approvable row, exactly as before this ticket.
+    expect(body.rows).toHaveLength(1);
+    expect(body.rows[0]).toMatchObject({
+      company: "Affirm",
+      role: null,
+      suggestedStatus: "rejected",
+    });
+
+    // And approving it creates the row rather than being refused.
+    const created = await approve(h, body.rows[0].id);
+    expect(created.statusCode).toBe(201);
+    expect(created.json()).toMatchObject({ created: true, status: "rejected" });
+    expect(await statusesOf(alreadyRejected)).toEqual(["rejected"]);
+  });
+
+  /**
+   * THE POSITIVE CONTROL for the condition, from the other side: widening is
+   * allowed across an unknown role on EITHER side, so a TITLED rejection still
+   * reaches an UNTITLED row at the same employer. Without this, "exclude a
+   * contradicting role" could be satisfied by excluding everything, and the
+   * three tests above would pass against a rule that had stopped widening
+   * altogether.
+   */
+  it("still widens to an application whose own title is unknown", async () => {
+    const h = await harness([rejection("m-affirm", "Affirm", "Staff Engineer")]);
+    const untitled = await trackedApplication(h.userId, "Affirm", null, "applied");
+
+    const body = await runScan(h);
+
+    expect(body.statusUpdates).toHaveLength(1);
+    expect(body.statusUpdates[0]).toMatchObject({ applicationId: untitled, status: "rejected" });
+    expect(await statusesOf(untitled)).toEqual(["applied", "rejected"]);
+    expect(body.rows).toEqual([]);
+  });
+
+  it("asks rather than acting when a titled rejection reaches two untitled rows at one employer", async () => {
+    const h = await harness([rejection("m-affirm", "Affirm", "Staff Engineer")]);
+    const first = await trackedApplication(h.userId, "Affirm", null, "applied");
+    const second = await trackedApplication(h.userId, "Affirm", null, "applied");
+
+    const body = await runScan(h);
+
+    expect(body.statusUpdates).toEqual([]);
+    expect(body.statusChoices).toHaveLength(1);
+    expect(
+      body.statusChoices[0].candidates.map((candidate) => candidate.applicationId).sort(),
+    ).toEqual([first, second].sort());
+    expect(await statusesOf(first)).toEqual(["applied"]);
+    expect(await statusesOf(second)).toEqual(["applied"]);
+  });
+
+  /**
+   * THE DIVIDING LINE between fix 3's two halves of `no_legal_change`, asserted
+   * side by side so the `via` distinction cannot be flattened back into one
+   * branch: the EXACT path still consumes the message and still counts it.
+   */
+  it("still consumes and counts a no-op reached by an exact match", async () => {
+    const h = await harness([confirmation("m-affirm", "Affirm", "Staff Engineer")]);
+    const exact = await trackedApplication(h.userId, "Affirm", "Staff Engineer", "interviewing");
+
+    const body = await runScan(h);
+
+    expect(body.statusUpdates).toEqual([]);
+    expect(body.statusUnchangedCount).toBe(1);
+    expect(body.rows).toEqual([]);
+    expect(await statusesOf(exact)).toEqual(["interviewing"]);
+  });
+});
+
 describe("an illegal transition", () => {
   it("is refused on the automatic path: a rejected application is not re-opened by a later confirmation", async () => {
     const h = await harness([confirmation("m-dropbox", "Dropbox", "Product Manager")]);

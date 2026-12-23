@@ -85,42 +85,90 @@ import type { EmailImportMessage } from "./store.js";
  * reported on her live data (a Dropbox rejection created a new `rejected` row
  * while the Dropbox row she already had stayed `applied`).
  *
- * So the candidate set for a rejection is COMPANY-LEVEL, narrowed by role
- * when the role narrows it to something:
+ * So the candidate set for a rejection is matched in two steps:
  *
- *   1. candidates = applications whose companyKey() equals the email's.
- *   2. if the email named a role, and some candidate satisfies
- *      sameApplication(), those are the candidates -- role equality, when it
- *      hits, names the row.
- *   3. otherwise the whole company-level set stands.
+ *   1. EXACT: every application satisfying sameApplication() -- the create
+ *      direction's own rule, unchanged. If any match, those are the
+ *      candidates and the widening below never runs.
+ *   2. WIDENED: otherwise, every application at the same companyKey() WHOSE
+ *      ROLE IS UNKNOWN, OR ALL OF THEM IF THE EMAIL'S ROLE IS UNKNOWN.
  *
- * Step 1 uses `companyKey` and step 2 uses `sameApplication`, both from
+ * Both steps use `companyKey` and `sameApplication` from
  * applicationMatchKey.ts. There is no new normalisation, no edit distance, no
  * threshold -- the fuzziness is still entirely inside those two functions and
  * past them the comparison is still `===`.
  *
- * NICOLE'S MEASUREMENT IS THE EVIDENCE FOR COMPANY-LEVEL, and it is worth
+ * NICOLE'S MEASUREMENT IS THE EVIDENCE FOR WIDENING AT ALL, and it is worth
  * spelling out because it is easy to read her numbers as being about
  * something else. She measured "152 applications, 72 companies holding
  * exactly one, 22 holding several (covering 80), 42 rows with no title. So
  * roughly half of matches are unambiguous today, and that share GROWS as
  * title extraction reduces the untitled rows." Both halves of that only parse
- * under company-level grouping: 72/152 is "roughly half", and an untitled row
- * can only make a match AMBIGUOUS (rather than absent) if it is in the
- * candidate set at all. Under exact matching every untitled row would be
- * invisible, and giving it a title would move it from absent to present, not
- * from ambiguous to resolved.
+ * if untitled rows are in the candidate set: 72/152 is "roughly half", and an
+ * untitled row can only make a match AMBIGUOUS (rather than absent) if it is a
+ * candidate. Under exact matching alone every untitled row would be invisible,
+ * and giving it a title would move it from absent to present, not from
+ * ambiguous to resolved.
  *
- * STEP 2'S FALLBACK IS DELIBERATE AND IS THE ONE PLACE THIS ERRS TOWARD
- * ACTING. An email naming "Staff Engineer" at an employer whose single row
- * says "Backend Engineer" falls through to the company-level set, finds one
- * candidate, and auto-applies. That is Nicole's rule applied literally
- * (exactly one match => apply), and the risk is bounded and visible: she has
- * one application at that employer, a rejection arrived from them, and if the
- * rejection was really for an application she never tracked, the wrong row is
- * marked rejected ON HER DASHBOARD, where she can see it and change it. The
- * alternative -- refusing because two humans spelled a title differently --
- * is the failure she is escaping (statuses that never move).
+ * ------------------------------------------------------------------
+ * WIDEN ONLY ACROSS AN UNKNOWN ROLE. TWO KNOWN, DIFFERING ROLES ARE
+ * NEVER THE SAME APPLICATION.
+ * ------------------------------------------------------------------
+ *
+ * Step 2's role condition is the whole of why widening is safe, and it was
+ * ADDED BY THIS TICKET'S ADVERSARIAL REVIEW after the first version of this
+ * file widened across every row at the employer. That version marked the
+ * wrong application rejected, permanently, in cases taken straight from
+ * ed55128's own measured data:
+ *
+ *  - Counterpart Health "Senior Software Engineer, Agentic AI" at `applied`,
+ *    and a rejection naming "Senior Software Engineer" -- her other real
+ *    application there, never imported. The unrestricted rule found exactly
+ *    one candidate, applied to it, consumed the message, and the application
+ *    the mail was actually about was never created. That is a MERGE by a rule
+ *    looser than `startsWith`, and ed55128's header forbids exactly it:
+ *    "'Backend Engineer' and 'Software Engineer, Backend' are TWO
+ *    applications."
+ *  - An Affirm row at `backlog` that a live search created and she never
+ *    applied to, and an Affirm rejection for a different role. Same outcome.
+ *    Nothing in the unrestricted rule asked whether the candidate had ever
+ *    been applied to.
+ *
+ * With the condition, both fall to "not a status email" and take the CREATE
+ * path: a visible duplicate row instead of a silently wrong status, which is
+ * the direction applicationMatchKey.ts's header says this rule must always
+ * err in. What survives is the case the widening exists for, and the only one
+ * where there is no contradicting evidence: an unknown role on at least one
+ * side.
+ *
+ * ------------------------------------------------------------------
+ * AND THE ERROR WOULD BE PERMANENT, WHICH IS WHY THE BAR IS HERE
+ * ------------------------------------------------------------------
+ *
+ * This file used to say a wrong rejection was "visible on her dashboard, where
+ * she can see it and change it." THE SECOND HALF WAS FALSE, and it was
+ * load-bearing for the design. The only hand-set status path in this codebase
+ * is mark-not-interested (ticket f1c6cc0), which is reachable only from
+ * `backlog` or `needs_action`; and this file's own transition rule forbids
+ * email from moving a row out of a terminal status. So a wrongly-applied
+ * `rejected` cannot be undone by her, and cannot be corrected by any later
+ * email either. It can only be deleted and re-created from scratch.
+ *
+ * An unrecoverable error does not get to be weighed against friction. That is
+ * why the role condition above is a hard exclusion rather than a confidence
+ * adjustment, and why the remaining widened case (an unknown role) is the only
+ * one admitted: there, no evidence CONTRADICTS the match, which is a different
+ * thing from evidence supporting it, and the one-versus-several count then
+ * decides whether to act or ask.
+ *
+ * STILL ERRS TOWARD ACTING IN ONE PLACE, stated so it is not discovered as a
+ * bug: an email naming no title at an employer where she has exactly one
+ * application auto-applies to it, even if the rejection was really for an
+ * application she never tracked. That is Nicole's rule applied literally
+ * (exactly one match => apply) and is the case her 72-companies measurement is
+ * about. The evidence is as good as it gets without a title on either side,
+ * and refusing it would return this feature to its starting condition --
+ * statuses that never move.
  *
  * ------------------------------------------------------------------
  * 3. WHICH TRANSITIONS ARE LEGAL -- forward, or out, never back
@@ -212,6 +260,16 @@ export function isTerminalApplicationStatus(status: ApplicationStatus): boolean 
  *    the app and the ATS receipt arrives. Reachable only through an EXACT
  *    (company, role) match -- see section 1 of this file's header.
  *
+ * ONE KNOWN, ACCEPTED COST (recorded by this ticket's adversarial review as a
+ * note rather than a blocker): `offer -> rejected` is allowed, so an ATS mass
+ * "position filled" mail arriving after she has DECLINED an offer would
+ * overwrite `offer` with `rejected`. It is allowed because the far more common
+ * reading of a rejection after an offer is a withdrawn offer, which is true and
+ * worth recording; the declined-offer case is rare, and the alternative --
+ * treating `offer` as terminal -- would also block the genuine withdrawal. If
+ * it ever bites, the fix is a `declined` status rather than a looser rule here,
+ * since what the funnel actually lacks is a way to say she said no.
+ *
  * A null `currentStatus` (an application with no status_events row at all,
  * which no creator in this codebase can produce) is treated as BELOW the
  * funnel: any change is forward from nothing. Stated rather than asserted,
@@ -245,8 +303,8 @@ export function isLegalEmailStatusTransition(
 export function statusCandidatesFor(
   message: Pick<EmailImportMessage, "company" | "role" | "category">,
   applications: readonly ApplicationWithCurrentStatus[],
-): ApplicationWithCurrentStatus[] {
-  if (message.company === null) return [];
+): StatusCandidates {
+  if (message.company === null) return { via: "exact", candidates: [] };
 
   const exact = applications.filter((candidate) =>
     sameApplication(
@@ -256,13 +314,22 @@ export function statusCandidatesFor(
       candidate.application.role,
     ),
   );
-  if (exact.length > 0) return exact;
+  if (exact.length > 0) return { via: "exact", candidates: exact };
 
   // Only a rejection widens past exact equality -- section 1 of the header.
-  if (!COMPANY_LEVEL_STATUS_CATEGORIES.includes(message.category as EmailCategory)) return [];
+  if (!COMPANY_LEVEL_STATUS_CATEGORIES.includes(message.category as EmailCategory)) {
+    return { via: "exact", candidates: [] };
+  }
 
   const wanted = companyKey(message.company);
-  return applications.filter((candidate) => companyKey(candidate.application.company) === wanted);
+  const candidates = applications.filter(
+    (candidate) =>
+      companyKey(candidate.application.company) === wanted &&
+      // THE RESTRICTION THE REVIEW ADDED, and the whole of why the widened set
+      // is safe. See "WIDEN ONLY ACROSS AN UNKNOWN ROLE" in this file's header.
+      (candidate.application.role === null || message.role === null),
+  );
+  return { via: "widened", candidates };
 }
 
 /** One application this scan's mail actually moved. */
@@ -312,6 +379,26 @@ export interface EmailStatusChoice {
 }
 
 /** What a message's status decision came to. */
+/**
+ * WHICH OF THE TWO MATCHING STEPS PRODUCED A CANDIDATE SET.
+ *
+ * Carried out of the matcher rather than inferred, because one caller has to
+ * behave DIFFERENTLY for the two (see `no_legal_change` below), and inferring
+ * it at the call site would mean a second, divergent copy of the rule that
+ * decided it.
+ *
+ *  - "exact": `sameApplication` named these rows, or named none. A claim about
+ *    THIS application.
+ *  - "widened": only the company matched, with an unknown role on at least one
+ *    side. A claim about this EMPLOYER, and a weaker one.
+ */
+export type StatusMatchPath = "exact" | "widened";
+
+export interface StatusCandidates {
+  via: StatusMatchPath;
+  candidates: ApplicationWithCurrentStatus[];
+}
+
 export type EmailStatusDecision =
   /** Exactly one candidate and a legal transition: apply it, with no asking. */
   | { kind: "apply"; applicationId: string; status: ApplicationStatus }
@@ -319,11 +406,30 @@ export type EmailStatusDecision =
   | { kind: "choose"; candidates: ApplicationWithCurrentStatus[]; status: ApplicationStatus }
   /**
    * Exactly one candidate, but the change the email implies is not a legal
-   * move from where that application already is. Nothing changes, and it is
-   * counted rather than silently dropped -- the arithmetic of this feature's
-   * response has to add up (see EmailImportScanResponse's own comments).
+   * move from where that application already is. Nothing changes.
+   *
+   * `via` IS LOAD-BEARING HERE AND NOWHERE ELSE (review fix, case 3). On the
+   * EXACT path this consumes the message and is counted: the email names this
+   * application, the application cannot move, and there is nothing else to do
+   * with it. On the WIDENED path it must NOT consume it -- all that was
+   * established is that the employer matches, so "this employer's one row
+   * cannot move" is no reason to throw away an email that may be about a
+   * different application entirely. The caller falls through to the create
+   * branch instead.
+   *
+   * Before this distinction existed, an untitled Affirm rejection arriving
+   * when her only Affirm row was already `rejected` became a tally in
+   * `statusUnchangedCount` -- a number the web renders nowhere -- where before
+   * this ticket it produced an approvable untitled rejected candidate. That is
+   * the same silent loss this file's section 1 refuses for confirmations,
+   * reached through the category that does widen.
    */
-  | { kind: "no_legal_change"; applicationId: string; currentStatus: ApplicationStatus | null }
+  | {
+      kind: "no_legal_change";
+      via: StatusMatchPath;
+      applicationId: string;
+      currentStatus: ApplicationStatus | null;
+    }
   /**
    * No candidate at all: this email is not about an application the tracker
    * has, so the CREATE half owns it. The one outcome that is not a status
@@ -343,7 +449,7 @@ export function decideEmailStatus(
   message: Pick<EmailImportMessage, "company" | "role" | "category">,
   applications: readonly ApplicationWithCurrentStatus[],
 ): EmailStatusDecision {
-  const candidates = statusCandidatesFor(message, applications);
+  const { via, candidates } = statusCandidatesFor(message, applications);
   if (candidates.length === 0) return { kind: "not_a_status_email" };
 
   const status = statusForStoredCategory(message.category);
@@ -353,6 +459,7 @@ export function decideEmailStatus(
   if (!isLegalEmailStatusTransition(only.currentStatus, status)) {
     return {
       kind: "no_legal_change",
+      via,
       applicationId: only.application.id,
       currentStatus: only.currentStatus,
     };

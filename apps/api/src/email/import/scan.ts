@@ -858,10 +858,31 @@ export async function buildEmailImportScanResponse(
       });
       continue;
     }
-    if (decision.kind === "no_legal_change") {
+    if (decision.kind === "no_legal_change" && decision.via === "exact") {
+      // THE EXACT PATH CONSUMES THE MESSAGE. sameApplication named THIS
+      // application, it cannot legally move, and there is nothing else the
+      // email could be about -- the common, correct no-op (a confirmation for
+      // a row already at `applied` or beyond). Counted rather than dropped so
+      // the response's arithmetic still adds up.
       statusUnchangedCount += 1;
       continue;
     }
+    // A `no_legal_change` reached through the WIDENED path deliberately falls
+    // THROUGH to the create branch below (review fix, case 3). All that was
+    // established there is that the employer matches with an unknown role on
+    // one side; "this employer's one row cannot move" is no reason to discard
+    // an email that may be about a different application entirely. Before this
+    // fix, an untitled Affirm rejection arriving while her only Affirm row was
+    // already `rejected` became a tally in `statusUnchangedCount` -- which the
+    // web renders nowhere -- where before this ticket it produced an
+    // approvable untitled rejected candidate. Not counted either, because it
+    // is about to be offered as a row, and a message in both buckets would
+    // read as two findings.
+    //
+    // It cannot reach the create branch holding an exact match: an exact match
+    // is always an exact-path candidate, so `matches.length > 0` and
+    // `via === "widened"` cannot both hold. The guard after the switch is
+    // still there, and still states why.
     if (decision.kind === "apply") {
       // NOT REACHABLE THROUGH ANY ROUTE: both callers run
       // applyEmailImportStatusUpdates immediately before this, so a message
