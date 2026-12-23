@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { applicationMatchKey, companyKey, roleKey } from "../src/validation/applicationMatchKey.js";
+import {
+  applicationMatchKey,
+  companyKey,
+  roleKey,
+  sameApplication,
+} from "../src/validation/applicationMatchKey.js";
 import { jobTitleKey } from "../src/validation/jobTitleKey.js";
 
 // --------------------------------------------------------------------------
@@ -237,5 +242,70 @@ describe("applicationMatchKey (ticket ed55128)", () => {
     expect(applicationMatchKey("Stripe Backend", "Engineer")).not.toBe(
       applicationMatchKey("Stripe", "Backend Engineer"),
     );
+  });
+});
+
+// --------------------------------------------------------------------------
+// TICKET a4a782c: sameApplication, and the one rule that cannot be expressed
+// as a key.
+//
+// The unit-level half of the merge trap. test/application-dedup.test.ts
+// proves the two CALL SITES honour it against a real Postgres and
+// test/email-import.test.ts proves two such emails reach the dashboard as two
+// rows; this file pins the predicate itself, because every one of those
+// depends on the first line of its body.
+// --------------------------------------------------------------------------
+describe("sameApplication: an unknown role matches nothing (ticket a4a782c)", () => {
+  it("is false for two UNKNOWN roles at the SAME company -- the merge trap", () => {
+    // THE ASSERTION THE WHOLE TICKET TURNS ON. The 42 no-role messages on
+    // Nicole's real import span 31 companies, so eleven share an employer
+    // with another. If this were true, those eleven pairs would collapse into
+    // single rows and the applications they stand for would never be created
+    // -- silently, with the count reading as a success.
+    expect(sameApplication("Affirm", null, "Affirm", null)).toBe(false);
+    // Including when the two spellings of the company agree under the fold,
+    // which is the form the collision would actually take in her data.
+    expect(sameApplication("Affirm, Inc.", null, "affirm", null)).toBe(false);
+    // And when the two strings are character-for-character identical, since
+    // "they are the same text" is the intuition that produces the bug.
+    expect(sameApplication("Affirm", null, "Affirm", null)).toBe(false);
+  });
+
+  it("is false in BOTH directions between an unknown role and a real one", () => {
+    expect(sameApplication("Affirm", null, "Affirm", "Staff Engineer")).toBe(false);
+    expect(sameApplication("Affirm", "Staff Engineer", "Affirm", null)).toBe(false);
+  });
+
+  it("is false even against the literal string a placeholder would have used", () => {
+    // The reason the column is NULL and not "Unknown role": a placeholder is
+    // ordinary text, equal to itself, and would match both another
+    // placeholder and a user who typed that exact title.
+    expect(sameApplication("Affirm", null, "Affirm", "Unknown role")).toBe(false);
+    // Two rows that genuinely CARRY that title as text do match each other --
+    // which is exactly why it must not be used as a stand-in for absence.
+    expect(sameApplication("Affirm", "Unknown role", "Affirm", "unknown role")).toBe(true);
+  });
+
+  it("agrees with applicationMatchKey whenever both roles are present", () => {
+    // The predicate must not be a second, divergent copy of the rule: with
+    // two real roles it IS the key comparison, fold for fold.
+    const pairs: Array<[string, string, string, string]> = [
+      ["Stripe, Inc.", "Backend Engineer", "stripe", "backend engineer"],
+      ["Stripe", "Backend Engineer", "Stripe", "Frontend Engineer"],
+      ["Stripe", "Backend Engineer", "Square", "Backend Engineer"],
+      ["Healthie", "Staff Engineer", "Healthie", "Staff Engineer, Automation"],
+      ["Acme", "C++ Developer", "Acme", "C Developer"],
+      ["Stripe Backend", "Engineer", "Stripe", "Backend Engineer"],
+    ];
+    for (const [aCompany, aRole, bCompany, bRole] of pairs) {
+      expect(sameApplication(aCompany, aRole, bCompany, bRole)).toBe(
+        applicationMatchKey(aCompany, aRole) === applicationMatchKey(bCompany, bRole),
+      );
+    }
+  });
+
+  it("is reflexive for a real role and never for an absent one", () => {
+    expect(sameApplication("Affirm", "Staff Engineer", "Affirm", "Staff Engineer")).toBe(true);
+    expect(sameApplication("Affirm", null, "Affirm", null)).toBe(false);
   });
 });
