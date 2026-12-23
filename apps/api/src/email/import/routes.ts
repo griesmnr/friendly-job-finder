@@ -9,6 +9,7 @@ import {
   type EmailImportScanDeps,
   type EmailImportScanResponse,
   type LookFurtherBackEstimate,
+  applyEmailImportStatusUpdates,
   buildEmailImportScanResponse,
   emailImportWindowStart,
   estimateLookFurtherBack,
@@ -18,6 +19,7 @@ import {
 } from "./scan.js";
 import {
   type EmailImportScan,
+  applyEmailImportStatusUpdate,
   approveEmailImportCandidate,
   createEmailImportScan,
   getEmailImportMessage,
@@ -33,6 +35,15 @@ import {
  *   POST /email-import/scan/resume             do one more step
  *   POST /email-import/scan/look-further-back  widen the window
  *   POST /email-import/candidates/:id/approve  create one application
+ *   POST /email-import/candidates/:id/status   move one EXISTING application
+ *                                              (ticket 904e7bc)
+ *
+ * The last two are the two halves of Nicole's one button, and they are the
+ * only two places a scan's findings turn into a change. Which of them an
+ * email is eligible for is decided by the scan, never by the client: a
+ * message with status candidates is never offered as a create candidate, and
+ * `/status` refuses any application the message could not be about. Pressing
+ * the wrong one is a 409, not a mis-filed application.
  *
  * Every one requires a session, like every other authenticated route here.
  *
@@ -99,6 +110,10 @@ interface LookFurtherBackBody {
   confirm?: unknown;
 }
 
+interface StatusBody {
+  applicationId?: unknown;
+}
+
 /** 400 payloads, and the shape every error in this file uses. */
 interface ErrorBody {
   error: string;
@@ -121,6 +136,29 @@ function parseLookbackDays(raw: unknown, fallback: number): Parsed<number> {
   return { ok: true, value: raw };
 }
 
+/**
+ * The application the user picked. REQUIRED and non-empty -- unlike
+ * `scanId`, there is no sensible default: "apply this email to whichever
+ * application you like" is precisely the guess this whole feature refuses to
+ * make.
+ *
+ * Shape only. Whether the id is one this message could be about is not a
+ * parsing question and is answered under the locks, in
+ * applyEmailImportStatusUpdate.
+ */
+function parseApplicationId(raw: unknown): Parsed<string> {
+  if (typeof raw !== "string" || raw.trim() === "") {
+    return {
+      ok: false,
+      error: {
+        error: "invalid_application_id",
+        message: "applicationId must be a non-empty string: say which application to update.",
+      },
+    };
+  }
+  return { ok: true, value: raw };
+}
+
 function parseScanId(raw: unknown): Parsed<string | null> {
   if (raw === undefined || raw === null) return { ok: true, value: null };
   if (typeof raw !== "string" || raw.trim() === "") {
@@ -135,6 +173,14 @@ function parseScanId(raw: unknown): Parsed<string | null> {
 const ALREADY_RUNNING: ErrorBody = {
   error: "scan_already_running",
   message: "An email import is already running for this account. Wait for it to answer.",
+};
+
+/** Shared by both candidate routes -- one spelling of "no such candidate",
+ * used for a row that was never there and for one that vanished between the
+ * read and the lock. */
+const CANDIDATE_NOT_FOUND: ErrorBody = {
+  error: "candidate_not_found",
+  message: "No such email-import candidate for this account.",
 };
 
 const NO_SCAN: ErrorBody = {
@@ -306,6 +352,15 @@ export function registerEmailImportRoutes(
         // change to the step's listing condition -- but through the SAME
         // derivation the response reports, never a second spelling of it.
         if (isEmailImportScanComplete(scan)) {
+          // THE STATUS PHASE STILL RUNS (ticket 904e7bc), even though no
+          // mailbox work does. It is not part of "walking the mailbox" -- it
+          // reads only what is already stored -- and the picture it decides
+          // against can have changed since the last step: approving a
+          // candidate creates an application, and the next press of this
+          // endpoint is where a status email for THAT application becomes
+          // unambiguous. Skipping it here would make a completed scan's
+          // response claim "nothing to do" about work it declined to look at.
+          await applyEmailImportStatusUpdates(scan);
           return reply.code(200).send(await buildEmailImportScanResponse(scan));
         }
 
@@ -420,10 +475,7 @@ export function registerEmailImportRoutes(
       try {
         const candidate = await getEmailImportMessage(user.id, request.params.id);
         if (candidate === null) {
-          return reply.code(404).send({
-            error: "candidate_not_found",
-            message: "No such email-import candidate for this account.",
-          } satisfies ErrorBody);
+          return reply.code(404).send(CANDIDATE_NOT_FOUND);
         }
         if (candidate.verdict !== "application" || candidate.company === null) {
           // Not approvable, and this is the one place that has to say so: an
@@ -499,16 +551,120 @@ export function registerEmailImportRoutes(
 
         if (result.outcome === "not_found") {
           // The row was deleted between the read above and the lock.
-          return reply.code(404).send({
-            error: "candidate_not_found",
-            message: "No such email-import candidate for this account.",
-          } satisfies ErrorBody);
+          return reply.code(404).send(CANDIDATE_NOT_FOUND);
         }
         return reply.code(200).send({
           created: false,
           reason: "already_approved",
           applicationId: result.applicationId,
         });
+      } catch (err) {
+        return failure(request, reply, err);
+      }
+    },
+  );
+
+  /**
+   * APPLY ONE STATUS CHANGE TO ONE EXISTING APPLICATION (ticket 904e7bc) --
+   * the "she picks" half of Nicole's auto-versus-ask rule.
+   *
+   * Reached only for an AMBIGUOUS status email: one that matched more than one
+   * of her applications, which the scan response reported in `statusChoices`
+   * having changed nothing. The unambiguous ones never come here -- the scan
+   * applied them itself, because "approving a change she was always going to
+   * approve is pure friction" (Nicole, 2026-12-22).
+   *
+   * THE BODY'S `applicationId` IS A CHOICE, NOT AN INSTRUCTION. The store's
+   * applyEmailImportStatusUpdate re-derives this message's candidate set
+   * under its own locks and refuses anything outside it, and re-checks the
+   * transition rule -- so this endpoint cannot be used to set an arbitrary
+   * application to an arbitrary status, and cannot be used to make a move the
+   * scan itself would have refused. The client chooses WHICH; it does not get
+   * to choose WHETHER.
+   *
+   * No `inFlight` guard, for the same reason approve-one has none: there is no
+   * read-modify-write over the scan row here, and two clicks on one choice
+   * serialise on the message row's lock and answer `already_applied`.
+   */
+  app.post<{ Params: { id: string }; Body: StatusBody }>(
+    "/email-import/candidates/:id/status",
+    { preHandler: requireSession },
+    async (request, reply) => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+      const body = (request.body ?? {}) as StatusBody;
+
+      const applicationId = parseApplicationId(body.applicationId);
+      if (!applicationId.ok) return reply.code(400).send(applicationId.error);
+
+      try {
+        const candidate = await getEmailImportMessage(user.id, request.params.id);
+        if (candidate === null) {
+          return reply.code(404).send(CANDIDATE_NOT_FOUND);
+        }
+
+        const result = await applyEmailImportStatusUpdate({
+          userId: user.id,
+          messageRowId: candidate.id,
+          applicationId: applicationId.value,
+          // A FIXED CODE PLUS THE CATEGORY -- never the subject, the body, or
+          // the model's evidence sentence. Identical to the string the scan's
+          // automatic path writes, deliberately: the status timeline must not
+          // record WHO decided in a field whose whole contract is that it
+          // carries no email content, and from the application's point of view
+          // both are "this status came from email".
+          rawNote: `Status from email (${candidate.category})`,
+        });
+
+        if (result.outcome === "applied") {
+          return reply.code(200).send({
+            updated: true,
+            applicationId: result.applicationId,
+            company: result.company,
+            role: result.role,
+            status: result.status,
+          });
+        }
+
+        if (result.outcome === "already_applied") {
+          // 200, not an error: from her side "it's already done" is the thing
+          // she wanted to be true. Same posture as approve-one's
+          // `already_approved`.
+          return reply.code(200).send({
+            updated: false,
+            reason: "already_applied",
+            applicationId: result.applicationId,
+          });
+        }
+
+        if (result.outcome === "illegal_transition") {
+          return reply.code(409).send({
+            error: "status_change_refused",
+            message:
+              "That application's status can't be changed by this email, so nothing was changed.",
+          } satisfies ErrorBody);
+        }
+
+        if (result.outcome === "not_a_candidate") {
+          // 409, not 404: both the email and the application exist and this
+          // account owns both. What does not exist is any reason to think the
+          // one is about the other.
+          return reply.code(409).send({
+            error: "not_a_status_candidate",
+            message: "This email isn't about that application, so nothing was changed.",
+          } satisfies ErrorBody);
+        }
+
+        if (result.outcome === "not_eligible") {
+          return reply.code(409).send({
+            error: "not_a_status_update",
+            message:
+              "This email can't change an application's status -- it was either never confidently identified, or it created an application of its own.",
+          } satisfies ErrorBody);
+        }
+
+        // `not_found`: the message row or the application went away between
+        // the read above and the locks.
+        return reply.code(404).send(CANDIDATE_NOT_FOUND);
       } catch (err) {
         return failure(request, reply, err);
       }

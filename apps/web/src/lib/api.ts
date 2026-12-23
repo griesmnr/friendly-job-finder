@@ -8,6 +8,8 @@ import type {
   EmailImportApproveCreatedResponse,
   EmailImportApprovedApplicationResponse,
   EmailImportScanResponse,
+  EmailStatusUpdateAlreadyAppliedResponse,
+  EmailStatusUpdateAppliedResponse,
   ListApplicationsResponse,
   ListResumesResponse,
   MatchScoreComponents,
@@ -1550,9 +1552,9 @@ export async function getTailoredResume(applicationId: string): Promise<GetTailo
 }
 
 // --------------------------------------------------------------------------
-// Email import (ticket 0022243, epic c7015f7) -- the client for
-// apps/api/src/email/import/routes.ts's four endpoints. See that file's
-// own module comment for the full shape; the short version:
+// Email import (ticket 0022243, epic c7015f7; status updates 904e7bc) -- the
+// client for apps/api/src/email/import/routes.ts. See that file's own module
+// comment for the full shape; the short version:
 //
 //   - POST /email-import/scan runs ONE bounded step of a brand-new scan.
 //   - POST /email-import/scan/resume runs one more step of the most recent
@@ -1560,12 +1562,15 @@ export async function getTailoredResume(applicationId: string): Promise<GetTailo
 //     calls this in a loop until the response's `complete` is true.
 //   - POST /email-import/candidates/:id/approve creates exactly one
 //     application from one candidate row, immediately.
+//   - POST /email-import/candidates/:id/status moves ONE EXISTING
+//     application, for the ambiguous status emails only -- the unambiguous
+//     ones the scan already applied itself (ticket 904e7bc).
 //
 // `/email-import/scan/look-further-back` has no client here: 0022243's
 // scope is the two settled buttons only, and that endpoint has no UI yet
 // (ticket's own explicit OUT-of-scope list).
 //
-// All three functions below share one failure shape, `EmailImportFailureCode`,
+// Every function below shares one failure shape, `EmailImportFailureCode`,
 // because EmailImportSection.tsx has to tell ONE specific code --
 // `google_reauth_required` -- apart from every other failure: that one
 // means "reconnect your mailbox" (GoogleReauthRequiredError at the route),
@@ -1578,7 +1583,7 @@ export async function getTailoredResume(applicationId: string): Promise<GetTailo
 
 /**
  * Every `error` code apps/api's email-import routes can send, across all
- * three endpoints this module calls, plus `network_error` for the three
+ * four endpoints this module calls, plus `network_error` for the three
  * client-side failure modes (fetch threw, non-JSON body, JSON that didn't
  * parse) that never carry a server-issued code at all. A string outside
  * this union is still accepted at the type level (see the result types
@@ -1598,6 +1603,11 @@ export type EmailImportFailureCode =
   | "invalid_scan_id"
   | "candidate_not_found"
   | "not_approvable"
+  // Ticket 904e7bc, POST /email-import/candidates/:id/status.
+  | "invalid_application_id"
+  | "status_change_refused"
+  | "not_a_status_candidate"
+  | "not_a_status_update"
   | "network_error";
 
 /** Reads `{error, message}` off a non-2xx email-import response. Unlike
@@ -1735,6 +1745,74 @@ export async function approveEmailImportCandidate(
       return { ok: true, created: true, application: data.application, status: data.status };
     }
     return { ok: true, created: false, reason: data.reason, applicationId: data.applicationId };
+  } catch {
+    return { ok: false, status: 0, code: "network_error" };
+  }
+}
+
+export type EmailStatusPickResult =
+  | {
+      ok: true;
+      updated: true;
+      applicationId: string;
+      company: string;
+      role: string | null;
+      status: ApplicationStatus;
+    }
+  | { ok: true; updated: false; reason: "already_applied"; applicationId: string | null }
+  | { ok: false; status: number; code: EmailImportFailureCode | string };
+
+/**
+ * POST /email-import/candidates/:id/status (ticket 904e7bc) -- applies ONE
+ * ambiguous status email to the application the user picked.
+ *
+ * Only ambiguous ones reach here. A status email that matched exactly one
+ * application was already applied by the scan itself (Nicole's rule: apply
+ * automatically when exactly one matches, ask when more than one), so there
+ * is nothing for this client to do about those.
+ *
+ * `already_applied` is `ok: true` with `updated: false`, matching the route
+ * and matching approveEmailImportCandidate's treatment of `already_approved`:
+ * "it's already done" is the thing she wanted to be true, not a failure.
+ */
+export async function pickEmailStatusUpdate(
+  candidateId: string,
+  applicationId: string,
+): Promise<EmailStatusPickResult> {
+  let response: Response;
+  try {
+    response = await fetch(
+      `${API_BASE_URL}/email-import/candidates/${encodeURIComponent(candidateId)}/status`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ applicationId }),
+      },
+    );
+  } catch {
+    return { ok: false, status: 0, code: "network_error" };
+  }
+
+  if (!response.ok) {
+    const failure = await readEmailImportFailure(response);
+    return { ok: false, ...failure };
+  }
+
+  try {
+    const data = (await response.json()) as
+      | EmailStatusUpdateAppliedResponse
+      | EmailStatusUpdateAlreadyAppliedResponse;
+    if (data.updated) {
+      return {
+        ok: true,
+        updated: true,
+        applicationId: data.applicationId,
+        company: data.company,
+        role: data.role,
+        status: data.status,
+      };
+    }
+    return { ok: true, updated: false, reason: data.reason, applicationId: data.applicationId };
   } catch {
     return { ok: false, status: 0, code: "network_error" };
   }
