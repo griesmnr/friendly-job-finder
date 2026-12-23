@@ -128,6 +128,14 @@
 // rows -- the app's own sites order by id, so these do too. See
 // lockUserData's doc comment; the row ordering looks like decoration from
 // inside either call site alone, which is why it is spelled out at both.
+//
+// TABLE order is a property of a PAIR of sites in exactly the same way, and
+// ticket 0539b7f is the measured proof: both halves of that deadlock ordered
+// their rows correctly, and the cycle was between TABLES -- approve held
+// email_import_messages and wanted `users` (its INSERT INTO applications
+// checks that FK), while this script held `users` and was walking down to
+// email_import_messages. See the comment at findExactlyOneUser's call in
+// resetUser for which half was changed and why it was not this one.
 // --------------------------------------------------------------------------
 
 import { realpathSync } from "node:fs";
@@ -470,6 +478,14 @@ async function lockUserData(client: PoolClient, userId: string): Promise<void> {
     // email_import_messages is locked by the app too -- src/email/import/
     // store.ts's approveEmailImportCandidate takes the whole thread
     // `ORDER BY id ASC` for exactly this reason. Same key, same direction.
+    //
+    // THE ROW ORDER WAS NEVER THE PROBLEM WITH THAT PAIR (ticket 0539b7f):
+    // approve also wanted the `users` row, through the FK check on its
+    // INSERT INTO applications, and wanted it while already holding these
+    // rows -- so it deadlocked against this script's users lock with both
+    // sites ordering their rows identically. Approve now takes
+    // `users FOR KEY SHARE` first, which is why this entry is safe as well as
+    // ordered. See the comment at findExactlyOneUser's call below.
     ["email_import_messages", "id"],
     ["sessions", "id"],
     // PRIMARY KEY (user_id) -- one row per user, as above.
@@ -669,6 +685,24 @@ export async function resetUser(
      * write in that window. The CLI never sets it.
      */
     afterCountForTest?: () => Promise<void>;
+    /**
+     * TESTS ONLY, and it exists for ONE test (ticket 0539b7f). With
+     * --confirm, called after the `users` row is locked FOR UPDATE and
+     * BEFORE lockUserData takes anything else, which is the only window in
+     * which this script is half way through its lock sequence. The CLI never
+     * sets it.
+     *
+     * Why a second hook rather than reusing afterCountForTest: by the time
+     * that one runs, every row this script will touch is already locked, so
+     * a concurrent transaction can only block on it -- it can never be the
+     * other half of a wait-for CYCLE. Reproducing 0539b7f's deadlock against
+     * the REAL approve path needs this script holding the users row and not
+     * yet holding email_import_messages, and this is the only way to stop it
+     * there. Without it the test would have to hand-copy the two statements
+     * that form this end of the cycle, which would make the test a copy of
+     * the premise rather than a check on this file.
+     */
+    afterUserRowLockForTest?: () => Promise<void>;
   },
 ): Promise<ResetUserResult> {
   const client = await pool.connect();
@@ -689,7 +723,43 @@ export async function resetUser(
     await client.query("BEGIN");
     try {
       await assertExpectedForeignKeys(client);
+      // THE USERS ROW IS LOCKED FIRST, HERE (the `true` is `lockForDelete`),
+      // AND THAT IS HALF OF A PAIR (ticket 0539b7f).
+      //
+      // A lock order is a property of a PAIR of sites, not of one -- the same
+      // thing lockUserData's doc comment says about row order, said about
+      // TABLE order, and it is why this comment exists at a line that looks
+      // like nothing. Taking `users FOR UPDATE` before anything else is what
+      // makes every FK-checking insert for this user block on a row this
+      // transaction already holds instead of racing the counts (see the
+      // header's LOCKING section), and it is correct on its own terms.
+      //
+      // It was still half of a measured deadlock. approveEmailImportCandidate
+      // (src/email/import/store.ts) locked the thread's
+      // email_import_messages rows and then INSERTed into `applications`,
+      // whose FK check wants FOR KEY SHARE on this very row -- so approve
+      // held messages and wanted users while this script held users and was
+      // on its way down to messages in lockUserData's table loop. Reproduced
+      // as 40P01.
+      //
+      // THE FIX LANDED AT THE OTHER SITE, NOT THIS ONE, and the reasoning is
+      // recorded here so that nobody "simplifies" this half later: approve
+      // now takes `users FOR KEY SHARE` before its thread lock, so it waits
+      // here, holding nothing. Moving THIS lock later instead would have
+      // fixed that one pair and broken three -- the counts would no longer be
+      // what the delete removes (an insert could land between locking
+      // `applications` and locking `users`), and users-then-X is the order
+      // linkPendingResumeToUser and setSelectedResumesForScoring also take
+      // (ticket f4cfe8d), so inverting it here would put this script on the
+      // wrong side of every one of them.
+      //
+      // So: the users row stays first in this file, and any NEW site that
+      // locks one of this user's rows and may touch another of their tables
+      // takes the users row before it. That rule is the thing that stops this
+      // recurring; the test is test/reset-user.test.ts's
+      // "approve + reset-user" case.
       const user = await findExactlyOneUser(client, email, true);
+      await options.afterUserRowLockForTest?.();
       await lockUserData(client, user.id);
       const counts = await countUserData(client, user.id);
       await options.afterCountForTest?.();
