@@ -8439,10 +8439,17 @@ describe("DashboardPage", () => {
       "email-tools-section",
       // ONE button as of ticket 904e7bc (Nicole's decision, 2026-12-22):
       // "Update from email" replaced both "Import applications from email"
-      // and "Update job statuses from email". Its helper text is listed too,
-      // because the copy is as much the deliverable as the button is.
+      // and "Update job statuses from email".
       "gmail-email-update-button",
-      "gmail-email-update-helper",
+      // NOT "gmail-email-update-helper" (removed here, review fix,
+      // ticket 9f87110): since that ticket moved the helper text into a
+      // closed-by-default tooltip, its absence is already implied by the
+      // whole section being absent (the two gate tests below only ever
+      // assert absence over this list) -- keeping it here asserted nothing
+      // this array's own entries didn't already cover, and the old comment
+      // ("the copy is as much the deliverable as the button is") no longer
+      // matches what this list is for. The copy's own verbatim-text
+      // assertion lives in "the helper tooltip (ticket 9f87110)" below.
     ] as const;
 
     /**
@@ -8812,7 +8819,7 @@ describe("DashboardPage", () => {
       expect(screen.getByTestId("status-filter-pills")).toBeInTheDocument();
     });
 
-    it("renders ONE button, with Nicole's label and helper text, in the right place, once a completed search run exists -- and no banner/scaffold/mock/fake/preview text anywhere", async () => {
+    it("renders ONE button, with Nicole's label, in the right place, once a completed search run exists -- and no banner/scaffold/mock/fake/preview text anywhere, and no permanent helper paragraph", async () => {
       featureFlags.gmailEmailToolsUiEnabled = true;
       vi.stubGlobal("fetch", mockFetchForGmailSection(makeGmailSectionSearchRun()));
 
@@ -8923,11 +8930,66 @@ describe("DashboardPage", () => {
         expect(screen.getByTestId("gmail-email-update-helper")).toHaveTextContent(
           "We'll look through your recent email for job applications you've made and any updates on ones you're already tracking.",
         );
+        // Review fix (9f87110 adversarial review): c8c57e9 hoisted this
+        // check specifically so every REACHABLE state asserts it, not just
+        // the ones already written when it was hoisted. The tooltip being
+        // open is a newly reachable state and was skipped here originally.
+        expectNoBannedNarration("tooltip-open/focus");
 
         fireEvent.blur(button);
         await waitFor(() => {
           expect(screen.queryByTestId("gmail-email-update-helper")).not.toBeInTheDocument();
         });
+      });
+
+      /**
+       * THE ACTUAL ASK, NOT JUST THE ACCESSIBLE FALLBACK (review fix,
+       * 9f87110 adversarial review). The keyboard-focus test above proves
+       * the text is reachable with no pointer at all, but Nicole asked for
+       * a HOVER helper by name, and nothing was exercising that path --
+       * hover-open could regress to nothing and every other test here would
+       * stay green.
+       *
+       * jsdom's synthetic PointerEvent carries no `pointerType` (it reads
+       * as `""`, not `"mouse"`), and Radix only special-cases
+       * `pointerType === "touch"` to skip the hover-open handler -- so a
+       * plain `pointerMove` takes the same code path a real mouse does.
+       * Radix's `TooltipProvider` default `delayDuration` is 700ms; fake
+       * timers make that deterministic instead of a real 700ms+ sleep in
+       * the suite.
+       */
+      it("reveals the same helper text on pointer hover, after Radix's open delay -- the behaviour Nicole actually asked for", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          render(<DashboardPage />);
+          const button = await screen.findByTestId("gmail-email-update-button");
+
+          expect(screen.queryByTestId("gmail-email-update-helper")).not.toBeInTheDocument();
+
+          fireEvent.pointerMove(button);
+
+          // Not yet -- still inside the delay.
+          expect(screen.queryByTestId("gmail-email-update-helper")).not.toBeInTheDocument();
+
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(800);
+          });
+
+          expect(screen.getByTestId("gmail-email-update-helper")).toBeInTheDocument();
+          expect(screen.getByTestId("gmail-email-update-helper")).toHaveTextContent(
+            "We'll look through your recent email for job applications you've made and any updates on ones you're already tracking.",
+          );
+          // Radix's own open-by-hover state attribute, and the same
+          // aria-describedby wiring the focus path gets -- hover is not a
+          // second, lesser implementation of this.
+          expect(button).toHaveAttribute("data-state", "delayed-open");
+          expect(button.getAttribute("aria-describedby")).toBe(
+            screen.getByTestId("gmail-email-update-helper").id,
+          );
+          expectNoBannedNarration("tooltip-open/hover");
+        } finally {
+          vi.useRealTimers();
+        }
       });
 
       it("wires the tooltip to the button via aria-describedby while it is open, so a screen reader announces it unprompted", async () => {
@@ -8950,6 +9012,7 @@ describe("DashboardPage", () => {
         // this is the actual wiring a screen reader follows, not just two
         // attributes that happen to both be present.
         expect(helper.id).toBe(describedById);
+        expectNoBannedNarration("tooltip-open/aria-describedby-check");
       });
     });
 
