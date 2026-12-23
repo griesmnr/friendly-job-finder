@@ -124,22 +124,18 @@ import { cn } from "@/lib/utils";
  * why handleRejectRow touches it in neither direction.
  *
  * ==========================================================================
- * WHY THE GATE (GMAIL_EMAIL_TOOLS_UI_ENABLED, lib/features.ts) STILL STANDS
+ * THE GMAIL EMAIL-TOOLS UI FLAG IS GONE (TICKET 2DD48A2)
  * ==========================================================================
  *
+ * This section used to be gated by a flag of that purpose in lib/features.ts.
  * Its documented retirement condition ("retire this flag for real once
- * 904e7bc ships the status-check button's real backend") is now MET: there is
- * no fixture left behind this gate. It is kept anyway, and that is a
- * deliberate decision rather than an oversight -- flipping it does not merely
- * tidy a flag, it SHIPS this whole section to every real user, and that is
- * Nicole's call to make and not this ticket's. The flag's justification has
- * changed from "this hides an unfinished feature" to "this is the switch that
- * launches a finished one", and it should be retired by whoever decides to
- * launch it.
+ * 904e7bc ships the status-check button's real backend") was met -- no
+ * fixture was left behind the gate -- and ticket 2dd48a2 removed it: the
+ * feature is fully integrated and ships to every real user now.
  *
- * The second gate, `lastSearchRun !== null`, is unchanged and is not this
- * component's concern -- see DashboardPage.tsx's own comment at the call
- * site.
+ * The remaining gate, `lastSearchRun !== null`, is unchanged by that removal
+ * and is not this component's concern -- see DashboardPage.tsx's own comment
+ * at the call site.
  */
 
 /**
