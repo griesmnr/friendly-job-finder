@@ -1577,6 +1577,15 @@ export interface EmailImportScanResponse {
    * (ticket 945e806) -- examined, paid for, and never offered again. */
   applicationDeletedCount: number;
   alreadyTrackedCount: number;
+  /**
+   * Candidates another message in the same Gmail thread already stands for --
+   * either the row this scan is offering for that thread, or an application an
+   * earlier scan already created from it (ticket 7e57bb7, step 3).
+   *
+   * Not a claim that duplication is solved: measured on real data, seven
+   * untitled messages from one employer were four distinct threads.
+   */
+  threadGroupedCount: number;
   skippedCount: number;
   outOfWindowCount: number;
   examinedCount: number;

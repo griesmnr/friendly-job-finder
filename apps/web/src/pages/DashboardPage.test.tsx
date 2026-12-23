@@ -8508,6 +8508,7 @@ describe("DashboardPage", () => {
         approvedCount: 0,
         applicationDeletedCount: 0,
         alreadyTrackedCount: 0,
+        threadGroupedCount: 0,
         skippedCount: 0,
         outOfWindowCount: 0,
         examinedCount: 0,
