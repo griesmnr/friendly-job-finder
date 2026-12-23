@@ -8423,8 +8423,8 @@ describe("DashboardPage", () => {
    * underneath, removing the banner/preamble entirely, and (c) added a
    * second, independent gate: neither button renders until
    * `lastSearchRun !== null`. This describe proves all three: the WIRING
-   * (present in the right place only once both gates are satisfied,
-   * completely absent when either is not), the new gate itself, the
+   * (present in the right place only once the gate is satisfied,
+   * completely absent when it is not), the gate itself, the
    * absence of any scaffold/mock/fake/preview/banner text, and the
    * component's own state machine (the honest "no changes first" /
    * "unsure" rotation, and the import approve/reject/create flow).
@@ -8440,8 +8440,8 @@ describe("DashboardPage", () => {
       // NOT "gmail-email-update-helper" (removed here, review fix,
       // ticket 9f87110): since that ticket moved the helper text into a
       // closed-by-default tooltip, its absence is already implied by the
-      // whole section being absent (the two gate tests below only ever
-      // assert absence over this list) -- keeping it here asserted nothing
+      // whole section being absent (the gate test below only ever
+      // asserts absence over this list) -- keeping it here asserted nothing
       // this array's own entries didn't already cover, and the old comment
       // ("the copy is as much the deliverable as the button is") no longer
       // matches what this list is for. The copy's own verbatim-text
