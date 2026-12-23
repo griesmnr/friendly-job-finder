@@ -8844,13 +8844,15 @@ describe("DashboardPage", () => {
       expect(screen.queryByTestId("gmail-manual-check-button")).not.toBeInTheDocument();
       expect(screen.queryByTestId("gmail-import-scan-button")).not.toBeInTheDocument();
 
-      // THE HELPER TEXT, VERBATIM. Nicole approved this sentence word for
-      // word; `toHaveTextContent` normalises whitespace, so JSX line-wrapping
-      // inside the paragraph is not what this is sensitive to -- a changed
-      // word is.
-      expect(screen.getByTestId("gmail-email-update-helper")).toHaveTextContent(
-        "We'll look through your recent email for job applications you've made and any updates on ones you're already tracking.",
-      );
+      // THE HELPER TEXT moved from a permanent paragraph into a hover/focus
+      // tooltip (ticket 9f87110 -- Nicole: "i envisioned it being a hover
+      // helper, instead of in the dashboard. just for declutter"). It is
+      // genuinely ABSENT from the default render, not merely hidden by CSS
+      // -- that is what makes this a real declutter rather than a cosmetic
+      // one. The verbatim-copy assertion that used to live here moved into
+      // the dedicated tooltip tests below (not deleted -- see "the helper
+      // tooltip (ticket 9f87110)").
+      expect(screen.queryByTestId("gmail-email-update-helper")).not.toBeInTheDocument();
 
       // TICKET 8ccf4ac ("the buttons are still too bright... black with
       // white text"): `secondary` is the dark-surface/light-token pair she
@@ -8881,6 +8883,74 @@ describe("DashboardPage", () => {
       // whole scaffolding warning"): none of this narration is on screen
       // anywhere, inside the section or out.
       expectNoBannedNarration("initial");
+    });
+
+    /**
+     * THE HELPER TOOLTIP (ticket 9f87110). Nicole: "i envisioned it being a
+     * hover helper, instead of in the dashboard. just for declutter can we
+     * do it that way." The permanent paragraph is gone (asserted above);
+     * these tests are where its old assertions moved to, plus the two new
+     * accessibility criteria the ticket added because a hover-only
+     * affordance is invisible to keyboard and touch users.
+     *
+     * jsdom has no layout engine, so nothing here can assert the tooltip's
+     * on-screen position or that it looks right -- that is a real gap and
+     * needs Nicole's own eye on the running app, not a test substitute.
+     */
+    describe("the helper tooltip (ticket 9f87110)", () => {
+      beforeEach(() => {
+        featureFlags.gmailEmailToolsUiEnabled = true;
+        vi.stubGlobal("fetch", mockFetchForGmailSection(makeGmailSectionSearchRun()));
+      });
+
+      it("reveals Nicole's approved helper text, verbatim, on keyboard focus of the button -- reachable with no pointer at all", async () => {
+        render(<DashboardPage />);
+        const button = await screen.findByTestId("gmail-email-update-button");
+
+        // Closed by default -- the paragraph really is gone, not just
+        // visually collapsed.
+        expect(screen.queryByTestId("gmail-email-update-helper")).not.toBeInTheDocument();
+
+        fireEvent.focus(button);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-email-update-helper")).toBeInTheDocument();
+        });
+        // THE TEXT, VERBATIM -- this is the assertion that used to sit on
+        // the permanent paragraph. `toHaveTextContent` normalises
+        // whitespace, so JSX line-wrapping is not what this is sensitive
+        // to; a changed word is.
+        expect(screen.getByTestId("gmail-email-update-helper")).toHaveTextContent(
+          "We'll look through your recent email for job applications you've made and any updates on ones you're already tracking.",
+        );
+
+        fireEvent.blur(button);
+        await waitFor(() => {
+          expect(screen.queryByTestId("gmail-email-update-helper")).not.toBeInTheDocument();
+        });
+      });
+
+      it("wires the tooltip to the button via aria-describedby while it is open, so a screen reader announces it unprompted", async () => {
+        render(<DashboardPage />);
+        const button = await screen.findByTestId("gmail-email-update-button");
+
+        // Not wired at all before anything has opened it.
+        expect(button).not.toHaveAttribute("aria-describedby");
+
+        fireEvent.focus(button);
+
+        let describedById: string | null = null;
+        await waitFor(() => {
+          describedById = button.getAttribute("aria-describedby");
+          expect(describedById).toBeTruthy();
+        });
+
+        const helper = screen.getByTestId("gmail-email-update-helper");
+        // The id the button points at IS the tooltip content's own id --
+        // this is the actual wiring a screen reader follows, not just two
+        // attributes that happen to both be present.
+        expect(helper.id).toBe(describedById);
+      });
     });
 
     it("still renders the button when the completed run found zero new applications -- 'has searched' is not 'search found something'", async () => {
@@ -10353,8 +10423,16 @@ describe("DashboardPage", () => {
         expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
         expect(button).toBeEnabled();
         expect(button).toHaveTextContent("Update from email");
-        // The helper text stays -- it labels the button, it is not a result.
-        expect(screen.getByTestId("gmail-email-update-helper")).toBeInTheDocument();
+        // The helper tooltip still labels the button after collapsing a
+        // result -- it is not a result itself, so collapsing one must not
+        // tear down the other. Ticket 9f87110 moved this out of a permanent
+        // paragraph into a tooltip, so "stays" now means "still reachable",
+        // checked by actually opening it via focus rather than by finding it
+        // already on screen.
+        fireEvent.focus(button);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-email-update-helper")).toBeInTheDocument();
+        });
         expectNoBannedNarration("collapsed");
       });
 

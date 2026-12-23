@@ -8,6 +8,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   type EmailImportFailureCode,
   type EmailImportScanResult,
@@ -803,32 +804,49 @@ export function EmailToolsSection() {
   return (
     <div data-testid="email-tools-section" className="flex flex-col gap-4">
       {/*
-        ONE BUTTON, and the helper text Nicole approved verbatim underneath it
-        (ticket 904e7bc). The copy is the deliverable here as much as the
-        behaviour is -- see this file's header for the full decision.
+        ONE BUTTON. The helper text Nicole approved verbatim (ticket 904e7bc)
+        used to render permanently underneath it; ticket 9f87110 moved it
+        into a hover/focus tooltip instead -- her own words: "i envisioned it
+        being a hover helper, instead of in the dashboard. just for
+        declutter". The copy itself is unchanged and still hers -- see this
+        file's header for the full decision on the button and its label.
       */}
       <div className="flex flex-col items-start gap-1">
-        <Button
-          type="button"
-          size="sm"
-          variant="secondary"
-          data-testid="gmail-email-update-button"
-          disabled={scanning}
-          onClick={handleUpdateFromEmailClick}
-        >
-          {scanning && (
-            <span
-              aria-hidden="true"
-              data-testid="gmail-import-spinner"
-              className="mr-2 h-3 w-3 animate-spin rounded-full border-2 border-current border-t-transparent"
-            />
-          )}
-          {scanning ? "Checking your email..." : `Update from email${pendingCountLabel}`}
-        </Button>
-        <p className="text-sm text-muted-foreground" data-testid="gmail-email-update-helper">
-          We'll look through your recent email for job applications you've made and any updates on
-          ones you're already tracking.
-        </p>
+        <TooltipProvider>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                data-testid="gmail-email-update-button"
+                disabled={scanning}
+                onClick={handleUpdateFromEmailClick}
+              >
+                {scanning && (
+                  <span
+                    aria-hidden="true"
+                    data-testid="gmail-import-spinner"
+                    className="mr-2 h-3 w-3 animate-spin rounded-full border-2 border-current border-t-transparent"
+                  />
+                )}
+                {scanning ? "Checking your email..." : `Update from email${pendingCountLabel}`}
+              </Button>
+            </TooltipTrigger>
+            {/*
+              Radix wires `aria-describedby` onto the trigger button itself
+              (pointing at this content's id) whenever the tooltip is open --
+              by hover OR by keyboard focus, with no extra plumbing here. The
+              paragraph only exists in the DOM while open, which is also
+              exactly what satisfies "gone from the default render" literally,
+              not just visually.
+            */}
+            <TooltipContent data-testid="gmail-email-update-helper">
+              We'll look through your recent email for job applications you've made and any updates
+              on ones you're already tracking.
+            </TooltipContent>
+          </Tooltip>
+        </TooltipProvider>
       </div>
 
       {checkOutcome !== null ? (
