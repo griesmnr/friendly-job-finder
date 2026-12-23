@@ -179,7 +179,7 @@ describe("importTrackerData", () => {
         co: "Northstar",
         role: "Senior Backend Engineer",
         status: "sent",
-        job_url: "https://job-boards.greenhouse.io/northstar/jobs/8382000002",
+        job_url: "https://job-boards.greenhouse.io/northstar/jobs/1234567890",
       }),
     ]);
 
@@ -194,7 +194,7 @@ describe("importTrackerData", () => {
       {
         company: "Northstar",
         role: "Senior Backend Engineer",
-        job_url: "https://job-boards.greenhouse.io/northstar/jobs/8382000002",
+        job_url: "https://job-boards.greenhouse.io/northstar/jobs/1234567890",
       },
     ]);
   });
@@ -207,13 +207,13 @@ describe("importTrackerData", () => {
     const existing = await createApplication({
       userId: user.id,
       company: "  meridian ",
-      role: "SENIOR APPLIED AI ENGINEER, AI PLATFORM",
+      role: "SENIOR MACHINE LEARNING ENGINEER, GROWTH TEAM",
     });
 
     const data = exportOf([
       entry({
         co: "Meridian",
-        role: "Senior Applied AI Engineer, AI Platform",
+        role: "Senior Machine Learning Engineer, Growth Team",
         status: "sent", // was never given a status event yet -> treated as changed
         job_url: "NO_URL",
       }),
@@ -225,7 +225,7 @@ describe("importTrackerData", () => {
     expect(summary.updated).toEqual([
       {
         company: "Meridian",
-        role: "Senior Applied AI Engineer, AI Platform",
+        role: "Senior Machine Learning Engineer, Growth Team",
         from: null,
         to: "applied",
       },
@@ -240,7 +240,7 @@ describe("importTrackerData", () => {
     const data = exportOf([
       entry({
         co: "Larkbridge",
-        role: "Senior Software Development Engineer - Big Data",
+        role: "Senior Software Engineer - Recommendations Team",
         status: "need",
         job_url: "NO_URL",
       }),
