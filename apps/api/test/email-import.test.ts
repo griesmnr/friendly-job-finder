@@ -1763,9 +1763,10 @@ describe("an application whose title is unknown (ticket a4a782c)", () => {
     expect(rescan.approvedCount).toBe(1);
     expect(rescan.rows).toHaveLength(1);
     expect(rescan.rows[0].id).toBe(body.rows[1].id);
-    const applications = await pool.query("SELECT count(*)::int AS n FROM applications WHERE user_id = $1", [
-      h.userId,
-    ]);
+    const applications = await pool.query(
+      "SELECT count(*)::int AS n FROM applications WHERE user_id = $1",
+      [h.userId],
+    );
     expect(applications.rows[0].n).toBe(1);
   });
 

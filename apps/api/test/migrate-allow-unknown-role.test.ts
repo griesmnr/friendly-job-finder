@@ -126,7 +126,12 @@ async function seedScan(userId: string): Promise<string> {
 async function seedMessage(
   userId: string,
   scanId: string,
-  row: { verdict: string; uncertainReason: string | null; company: string | null; role?: string | null },
+  row: {
+    verdict: string;
+    uncertainReason: string | null;
+    company: string | null;
+    role?: string | null;
+  },
 ): Promise<string> {
   seedCounter += 1;
   const result = await pool.query<{ id: string }>(

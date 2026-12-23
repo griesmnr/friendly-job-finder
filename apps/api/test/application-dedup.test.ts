@@ -648,9 +648,9 @@ describe("an unknown role matches nothing, at both call sites (ticket a4a782c)",
   it("an unknown-role row is not found by a search for a REAL role at the same company", async () => {
     const userId = await newUser();
     await importedApplicationWithUnknownRole(userId, "Affirm");
-    expect(
-      await findApplicationMatchesForEmailImport(userId, "Affirm", "Staff Engineer"),
-    ).toEqual([]);
+    expect(await findApplicationMatchesForEmailImport(userId, "Affirm", "Staff Engineer")).toEqual(
+      [],
+    );
   });
 
   // ------------------------------------------------------------------
