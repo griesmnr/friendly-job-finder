@@ -13,8 +13,12 @@ import type { AnthropicMessagesClient } from "../integrations/anthropic/client.j
 // from a careers-adjacent sender, all name a company and a role, and all
 // read like job mail -- and only one of them is an application she made.
 // So the whole job of this module is drawing that line, and the whole job
-// of its prompt is naming the four look-alikes explicitly rather than
-// hoping a general instruction covers them.
+// of its prompt is naming the look-alikes explicitly rather than hoping a
+// general instruction covers them. (Ticket 50a475c added a fifth, of a
+// different kind: an email can be an honest, confirmed application and
+// still not be a JOB application -- a graduate-school admissions
+// confirmation is the one that actually reached Nicole's tracker. See
+// EMAIL_CATEGORY_GUIDE's `other` entry and the preamble's fifth confusable.)
 //
 // THE DIVISION OF LABOUR, which is the main design decision here:
 //
@@ -215,15 +219,17 @@ export type EmailCategory = (typeof EMAIL_CATEGORIES)[number];
  */
 export const EMAIL_CATEGORY_GUIDE: Readonly<Record<EmailCategory, string>> = {
   application_confirmation:
-    "the employer or its applicant-tracking system acknowledging an application the recipient " +
-    "submitted, or a later message from that employer about that same application (interview " +
-    "invitation, assessment, status update, a role being closed or put on hold)",
+    "the employer or its applicant-tracking system acknowledging a JOB application the " +
+    "recipient submitted -- for a paid position with that employer, not admission to a school " +
+    "or training program -- or a later message from that employer about that same job " +
+    "application (interview invitation, assessment, status update, a role being closed or put " +
+    "on hold)",
   application_rejection:
-    "a decision declining an application the recipient made -- whether it comes from the " +
+    "a decision declining a JOB application the recipient made -- whether it comes from the " +
     "employer directly or is relayed by whoever submitted them",
   agency_submission:
     "a staffing agency or external recruiter stating they have SUBMITTED or PUT FORWARD the " +
-    "recipient to a specific employer",
+    "recipient to a specific employer for a job opening",
   recruiter_outreach:
     "a recruiter or sourcer proposing a role, where no submission has happened yet",
   job_board_digest:
@@ -231,7 +237,11 @@ export const EMAIL_CATEGORY_GUIDE: Readonly<Record<EmailCategory, string>> = {
     "several roles at several employers",
   forwarded_posting:
     "a person sharing or forwarding a job posting the recipient has not applied to",
-  other: "anything else, including ordinary non-job mail, and mail about someone else's candidacy",
+  other:
+    "anything else, including ordinary non-job mail, mail about someone else's candidacy, and " +
+    "an honest application for something other than employment -- admission to a school, " +
+    "degree or training program, a grant or fellowship, a volunteer position, housing, or a " +
+    "conference talk or paper submission",
 };
 
 /**
@@ -680,7 +690,7 @@ export function decideFromReading(
  * (src/integrations/anthropic/pricing.ts), which turns the ticket's
  * revised "first real scan is likely under $1" into roughly two, and
  * nothing measured says the extra capability buys accuracy HERE: the whole
- * difficulty of this task is knowing which four shapes look alike, and
+ * difficulty of this task is knowing which look-alike shapes to tell apart, and
  * that knowledge is in EMAIL_CLASSIFICATION_PREAMBLE, not in the model's
  * reasoning depth. Revisit with the deferred real-mail measurement -- which
  * can compare both models over the same answer key for a few dollars -- and
@@ -717,7 +727,7 @@ export const MAX_EMAIL_BODY_CHARS = 4000;
 
 /**
  * The reply is constrained to this. Field descriptions are the ones the
- * model actually reads, so the four confusable categories are described
+ * model actually reads, so the five confusable categories are described
  * HERE as well as in the preamble -- the schema is the part of a request a
  * model cannot skim past.
  *
@@ -825,13 +835,17 @@ export const EMAIL_CLASSIFICATION_SCHEMA = {
  * hundred emails it is written to the cache once and read back at the
  * cache-read rate thereafter.
  *
- * THE FOUR CONFUSABLES ARE NAMED HERE, with the tell that separates each
+ * THE FIVE CONFUSABLES ARE NAMED HERE, with the tell that separates each
  * from a real application, because c7015f7's whole finding is that a
  * general instruction ("decide if this is a job application") does not
- * survive contact with mail that all looks alike from outside. The two
- * boundaries that actually decide most cases are stated as rules rather
- * than left to judgment: a submission must have HAPPENED, and the
- * recipient must have been the one who made it.
+ * survive contact with mail that all looks alike from outside. The first
+ * four are c7015f7's own findings; the fifth (ticket 50a475c) is a
+ * different shape of look-alike -- not mail pretending to be about a job,
+ * but an honest application confirmation for something that genuinely is
+ * not a job. The boundaries that actually decide most cases are stated as
+ * rules rather than left to judgment: a submission must have HAPPENED, the
+ * recipient must have been the one who made it, and what they applied FOR
+ * must have been employment.
  *
  * THE EMAIL IS DATA, NOT INSTRUCTIONS, and that line is in the preamble on
  * purpose. Every byte of the suffix was written by a third party who is not
@@ -848,10 +862,11 @@ export const EMAIL_CLASSIFICATION_SCHEMA = {
 export const EMAIL_CLASSIFICATION_PREAMBLE = [
   "You are reading ONE email from a job seeker's mailbox and deciding what kind of email it is.",
   "",
-  "The question everything turns on: did THIS RECIPIENT apply for a job, and does this email show",
-  "it? Four kinds of email look almost identical to an application confirmation from the outside.",
-  "Each names a company, names a role, and comes from a careers-adjacent sender. Tell them apart",
-  "by what they say HAPPENED, not by who sent them:",
+  "The question everything turns on: did THIS RECIPIENT apply for a JOB -- paid employment with",
+  "an employer -- and does this email show it? Five kinds of email look almost identical to a job",
+  "application confirmation from the outside. Each names an organisation, several name a role or",
+  "a program, and most come from a careers-adjacent or institutional sender. Tell them apart by",
+  "what they say HAPPENED and what was actually applied FOR, not by who sent them:",
   "",
   "  1. A RECRUITER PITCH is not an application. 'Saw your profile', 'are you open to', 'I have a",
   "     role that might suit you' -- the recipient has done nothing yet. A recruiter email becomes",
@@ -873,17 +888,33 @@ export const EMAIL_CLASSIFICATION_PREAMBLE = [
   "     -- a recipient who is themselves a hiring manager or recruiter, a thread they were copied",
   "     on -- is 'other', however confirmation-shaped it reads.",
   "",
-  "Three of the categories describe something the recipient actually did, and it is worth being",
-  "explicit about what each covers:",
+  "  5. A NON-EMPLOYMENT APPLICATION is not a job application, even though the recipient genuinely",
+  "     applied for something and the email genuinely confirms it. Admission to a degree, certificate",
+  "     or training program; a grant or fellowship; a volunteer position; housing; a conference talk",
+  "     or paper submission -- an institution acknowledging any of these produces 'your application",
+  "     has been received' mail that is, word for word, the same shape as a job confirmation, because",
+  "     it IS the same shape: someone applied for something and got an acknowledgement. The tell is",
+  "     WHAT was applied for, never whether the word 'application' appears. A university, school, lab",
+  "     or nonprofit can also be an EMPLOYER in its own right, and a job opening, interview invitation",
+  "     or offer from its HR or hiring team is a job application like any other -- even from a .edu or",
+  "     .org sender, and even when the same institution separately runs an admissions or grants office.",
+  "     Read what the email says was applied FOR: a role, a position, a job with a salary, a start",
+  "     date or an offer is employment; admission to a program or course of study, a degree, a grant,",
+  "     a volunteer slot, a lease or a speaking slot is not, no matter which office or domain sent it.",
   "",
-  "  - application_confirmation: an acknowledgement from the employer or its applicant-tracking",
-  "    system that their application was received, and any later message from that employer about",
-  "    that same application -- an interview invitation, an assessment request, a status update,",
+  "Three of the categories describe something the recipient actually did, and it is worth being",
+  "explicit about what each covers -- all three are about a JOB, not about any other kind of",
+  "application:",
+  "",
+  "  - application_confirmation: an acknowledgement from the EMPLOYER or its applicant-tracking",
+  "    system that a job application was received, and any later message from that employer about",
+  "    that same job application -- an interview invitation, an assessment request, a status update,",
   "    a role being closed or put on hold.",
-  "  - application_rejection: a decision declining the application. For many applications this is",
+  "  - application_rejection: a decision declining the job application. For many applications this is",
   "    the only mail they ever produce, and it comes either from the employer or from whoever",
   "    submitted them.",
-  "  - agency_submission: an agency confirming it has submitted them to a specific employer.",
+  "  - agency_submission: an agency confirming it has submitted them to a specific employer for a",
+  "    job opening.",
   "",
   "Extract the EMPLOYER, never the intermediary. The applicant-tracking system that sent the mail",
   "(Greenhouse, Lever, Workday, Ashby, iCIMS, SmartRecruiters) is not the employer. Neither is the",
@@ -1205,12 +1236,18 @@ export function parseEmailClassificationResponse(
  * ai_usage_events, 2026-12-20, re-measured after the review's schema fix):
  * input 2,747 / output 1,948 / cache write 2,791 / cache read 30,701
  * tokens, $0.035022 for 12 emails. The prefix cached on call 1 and was read
- * back on all eleven others -- 2,791 tokens every time -- so the
- * steady-state email costs:
+ * back on all eleven others -- 2,791 tokens every time, AT THAT TIME.
  *
- *     fresh input   ~229 tok @ $2.00/MTok  = $0.00046
- *     cached prefix 2,791 tok @ $0.10/MTok = $0.00028
- *     output        ~162 tok @ $10.0/MTok  = $0.00162
+ * TICKET 50a475c'S FIFTH CONFUSABLE GREW THE CACHED PREFIX, so the 2,791
+ * figure above is a historical record of the preamble as it stood on
+ * 2026-12-20, not the shipped number. Re-measured live after that ticket's
+ * change (same method, same eval script): the prefix is 3,348 tokens,
+ * confirmed across every call in the same run. The steady-state email now
+ * costs:
+ *
+ *     fresh input   ~231 tok @ $2.00/MTok  = $0.00046
+ *     cached prefix 3,348 tok @ $0.10/MTok = $0.00033
+ *     output        ~156 tok @ $10.0/MTok  = $0.00156
  *                                           ---------
  *                                            $0.00236 per email
  *
@@ -1225,10 +1262,11 @@ export function parseEmailClassificationResponse(
  *
  * WHAT BATCHING WOULD ACTUALLY SAVE is the middle line and nothing else:
  * the prefix is the only thing N-per-call shares, and at this model's
- * cache-read rate it is already down to 12% of an email's price. Batching
+ * cache-read rate it is already down to 14% of an email's price (up from
+ * 12% before ticket 50a475c's fifth confusable grew the prefix). Batching
  * ten emails per call removes nine of every ten prefix reads, i.e.
- * $0.00025 per email -- about 11% -- which on a 300-email first scan is
- * SEVEN CENTS off $0.71.
+ * $0.00030 per email -- about 13% -- which on a 300-email first scan is
+ * NINE CENTS off $0.71.
  *
  * WHAT BATCHING WOULD NOT SAVE AT ALL is the other 88%, and the review's
  * schema fix made that MORE lopsided rather than less: the bodies are sent
@@ -1243,7 +1281,7 @@ export function parseEmailClassificationResponse(
  * and the import reports it in the count; batched, it loses the whole
  * batch, and max_tokens becomes likelier because the ceiling has to carry
  * N answers. Worse, a batch invites the model to compare emails against
- * each other -- the four confusable categories are exactly the kind of
+ * each other -- the five confusable categories are exactly the kind of
  * thing that gets resolved by contrast with a neighbour, which means a
  * verdict would depend on which other emails happened to land in the same
  * call, and an eval against fixtures would stop predicting production.
@@ -1314,9 +1352,11 @@ export function createClaudeEmailClassifier(
                 text: EMAIL_CLASSIFICATION_PREAMBLE,
                 // The cache breakpoint, and it is a MEASURED one rather
                 // than a hopeful one: the eval run's first call reported
-                // cache_creation_input_tokens 2,791 and every call after
-                // it reported cache_read_input_tokens 2,791, so this
-                // prefix does clear the API's minimum cacheable length
+                // cache_creation_input_tokens 3,348 and every call after
+                // it reported cache_read_input_tokens 3,348 (up from 2,791
+                // before ticket 50a475c's fifth confusable grew the
+                // preamble), so this prefix does clear the API's minimum
+                // cacheable length
                 // (~1,024 tokens) with room to spare. Worth checking
                 // again if the preamble is ever cut down -- a too-short
                 // prefix silently creates no cache entry and is priced as
