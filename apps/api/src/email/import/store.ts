@@ -398,6 +398,36 @@ export interface RecordEmailImportVerdictInput {
  * it checks for stored verdicts BEFORE classifying, precisely so it never
  * pays twice -- but two scans started in the same minute can both list the
  * same new message, and this is what makes the second one harmless.)
+ *
+ * THIS STATEMENT TAKES ITS LOCKS CHILD THEN PARENT, AND THAT IS HALF OF A
+ * PAIR (ticket d09a192). On the conflict branch Postgres takes a tuple lock
+ * on the EXISTING email_import_messages row, and then -- because the SET
+ * changes `scan_id`, a foreign-key column -- its RI check at end of statement
+ * wants FOR KEY SHARE on the NEW email_import_scans row. So it holds a child
+ * row while waiting for a parent row, inside one autocommit statement, and
+ * there is no way to reorder that without making this a multi-statement
+ * transaction. (It does NOT re-check `user_id -> users`: that key is
+ * unchanged, so Postgres skips it. A held `users` row therefore does not
+ * block this branch at all, which is why nothing here collides with the
+ * reset's first lock.)
+ *
+ * A lock order is a property of a PAIR of sites, not of one. scripts/
+ * reset-user.ts is the other site: it used to lock email_import_scans before
+ * email_import_messages, parents first, which is the conventional discipline
+ * and is what INVERTED it against this statement -- reset held the scan row
+ * and wanted the message row while this held the message row and wanted the
+ * scan row. Reproduced as 40P01.
+ *
+ * THE FIX LANDED AT THE OTHER SITE, in lockUserData's EMAIL_IMPORT_TABLES,
+ * which now locks email_import_messages BEFORE email_import_scans. The
+ * reasoning is recorded there and the short version is: child-then-parent is
+ * also what claimExaminedMessages below does, on a far hotter path, so one
+ * change at the reset covers both -- and neither of them can take a parent
+ * lock first without growing a transaction it does not otherwise need. So:
+ * if a future writer here ever needs the scan row before the message row, or
+ * a new statement re-points `scan_id` from the other direction, that is the
+ * moment to re-read reset-user.ts rather than only this function. The test
+ * is test/reset-user.test.ts's ticket-d09a192 case.
  */
 export async function recordEmailImportVerdict(
   input: RecordEmailImportVerdictInput,
@@ -451,6 +481,18 @@ export async function recordEmailImportVerdict(
  * same mechanism. The caller hands it every id it has just listed; the ids
  * that come back are the ones with a stored verdict and are dropped from the
  * work queue before a single Gmail fetch or Anthropic call happens.
+ *
+ * SAME CHILD-THEN-PARENT LOCK SHAPE AS recordEmailImportVerdict ABOVE, and
+ * on a much more travelled road (ticket d09a192). `SET scan_id = $2` is a
+ * foreign-key column, so this locks the matched email_import_messages rows
+ * and then FK-checks the new email_import_scans row -- child, then parent, in
+ * one autocommit statement -- and unlike that function's conflict branch,
+ * this runs on EVERY scan step that re-lists an already-examined message,
+ * which is the common case rather than the rare one. It is the more
+ * reachable half of the same pair, and it is the reason d09a192's fix went
+ * into scripts/reset-user.ts (which now locks email_import_messages before
+ * email_import_scans) rather than into either of these two statements. Read
+ * EMAIL_IMPORT_TABLES there before changing the order of anything here.
  */
 export async function claimExaminedMessages(
   userId: string,

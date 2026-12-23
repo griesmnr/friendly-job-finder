@@ -37,7 +37,11 @@ import {
   upsertSearchPreferences,
   upsertVoluntaryDisclosures,
 } from "../src/db/queries.js";
-import { approveEmailImportCandidate } from "../src/email/import/store.js";
+import {
+  approveEmailImportCandidate,
+  createEmailImportScan,
+  recordEmailImportVerdict,
+} from "../src/email/import/store.js";
 import { assertDisposableTestDatabase, truncateTestTables } from "./helpers/test-db-guard.js";
 
 // --------------------------------------------------------------------------
@@ -795,9 +799,10 @@ type Outcome<T> = { ok: true; value: T } | { ok: false; code: string };
  *
  * "Some backend in this database" is unambiguous here: vitest runs test
  * files one at a time (vitest.config.ts, fileParallelism: false), the
- * reset itself is idle inside afterCountForTest or afterUserRowLockForTest
- * rather than waiting, and the check below confirms nothing was already
- * waiting before `run` began.
+ * reset itself is idle inside whichever of its three test hooks opened the
+ * window (afterCountForTest, afterUserRowLockForTest or
+ * betweenEmailImportTableLocksForTest) rather than waiting, and the check
+ * below confirms nothing was already waiting before `run` began.
  */
 async function startConcurrent<T>(run: () => Promise<T>): Promise<{
   verdict: "blocked" | "not blocked";
@@ -1288,6 +1293,181 @@ describe("approve + reset-user take the users row in the same order (ticket 0539
       [targetId],
     );
     expect(created.rows).toEqual([{ company: CANDIDATE_COMPANY, role: CANDIDATE_ROLE }]);
+  });
+});
+
+// --------------------------------------------------------------------------
+// THE SECOND MEASURED DEADLOCK (ticket d09a192), and it is 0539b7f's mirror
+// image rather than a repeat of it.
+//
+// recordEmailImportVerdict's ON CONFLICT DO UPDATE SET scan_id locks the
+// EXISTING email_import_messages row and then, at end of statement, its
+// foreign-key check wants FOR KEY SHARE on the NEW email_import_scans row:
+// CHILD then PARENT, in one autocommit statement. This script used to lock
+// email_import_scans before email_import_messages -- parent then child,
+// because "parents first" is the conventional discipline and is what every
+// other pair in lockUserData follows. Following it on this pair is precisely
+// what INVERTED it against the application, so the reset held the scan row
+// and wanted the message row while the upsert held the message row and
+// wanted the scan row. Measured as 40P01.
+//
+// The fix is in lockUserData: the two email-import tables are now locked
+// CHILD FIRST. See EMAIL_IMPORT_TABLES in scripts/reset-user.ts for why that
+// end of the pair was chosen (it also fixes claimExaminedMessages, which has
+// the identical shape and is reached far more often) and for why parents-first
+// was buying nothing here in the first place.
+//
+// WHY A THIRD TEST HOOK. afterCountForTest runs when the reset already holds
+// every row, so a concurrent transaction can only block on it and can never
+// close a cycle. afterUserRowLockForTest runs when only the `users` row is
+// held -- and this upsert does not re-check the users foreign key at all
+// (user_id is unchanged, so Postgres skips that RI check), so it sails past a
+// held users row without contending. The window is strictly between the two
+// email-import locks, and betweenEmailImportTableLocksForTest is the only way
+// to stop the script inside it. Both halves of the reproduction are therefore
+// the REAL production code paths, not statements copied into the test.
+//
+// WHAT MAKES IT DETERMINISTIC. The only wait is startConcurrent's poll of
+// pg_stat_activity for an actual lock wait -- a condition, not a duration.
+// "Not blocked" is unreachable: before the fix the upsert must take FOR KEY
+// SHARE on a scan row the reset holds FOR UPDATE, and after the fix it must
+// take a tuple lock on a message row the reset holds FOR UPDATE, so on both
+// sides of the fix it cannot finish while the hook is open. Load only adds
+// poll iterations. Postgres's own 1s deadlock_timeout fires regardless of
+// load, and which side it picks as victim does not matter because both sides'
+// outcomes are asserted.
+// --------------------------------------------------------------------------
+describe("a re-scan's verdict upsert and reset-user agree on email-import table order (ticket d09a192)", () => {
+  /** seedUser's one stored message, and the scan it currently belongs to. */
+  async function storedMessage(
+    userId: string,
+  ): Promise<{ gmailMessageId: string; scanId: string }> {
+    const result = await pool.query<{ gmail_message_id: string; scan_id: string }>(
+      "SELECT gmail_message_id, scan_id::text AS scan_id FROM email_import_messages WHERE user_id = $1",
+      [userId],
+    );
+    expect(result.rows).toHaveLength(1);
+    return { gmailMessageId: result.rows[0].gmail_message_id, scanId: result.rows[0].scan_id };
+  }
+
+  /**
+   * A SECOND scan for the same user, through the real createEmailImportScan.
+   * A second scan is the whole premise: the upsert only re-points `scan_id`,
+   * and so only takes the parent's FOR KEY SHARE, when the new scan differs
+   * from the stored one -- Postgres skips an RI check whose key did not
+   * change, so a re-scan under the SAME scan id contends with nothing.
+   */
+  async function secondScan(userId: string) {
+    return createEmailImportScan({
+      userId,
+      windowStart: new Date(Date.now() - 90 * 24 * 3600 * 1000),
+      windowEnd: new Date(),
+      lookbackDays: 90,
+    });
+  }
+
+  function reScanVerdict(userId: string, scanId: string, gmailMessageId: string) {
+    return recordEmailImportVerdict({
+      userId,
+      scanId,
+      gmailMessageId,
+      threadId: `thread-d09a192-${gmailMessageId}`,
+      // Deliberately DISAGREEING with the stored verdict ('application', 90).
+      // The ON CONFLICT branch keeps what it had, so a row that still reads
+      // 'application' afterwards proves the DO UPDATE path ran rather than a
+      // plain insert -- which is what the second test below checks.
+      verdict: "not_application",
+      uncertainReason: null,
+      category: "other",
+      applicationConfidence: 3,
+      company: null,
+      role: null,
+      sender: "Careers <careers@d09a192.example.com>",
+      senderDomain: "d09a192.example.com",
+      receivedAt: new Date(),
+    });
+  }
+
+  it("a verdict upsert re-pointing a stored message at a second scan WAITS instead of deadlocking", async () => {
+    const targetId = await seedUser(TARGET, 1);
+    const bystanderId = await seedUser(BYSTANDER, 1);
+    const bystanderBefore = await snapshotUser(bystanderId);
+    const { gmailMessageId, scanId: firstScanId } = await storedMessage(targetId);
+    const second = await secondScan(targetId);
+    expect(second.id).not.toBe(firstScanId);
+
+    let pendingUpsert: Awaited<ReturnType<typeof startConcurrent>> | undefined;
+    const result = await resetUser(pool, TARGET, {
+      confirm: true,
+      betweenEmailImportTableLocksForTest: async () => {
+        // Before the fix the reset holds email_import_scans and NOT
+        // email_import_messages here, so the upsert got its tuple lock on the
+        // message row and then stalled on the second scan's row -- and the
+        // reset's own email_import_messages lock, taken moments later, closed
+        // the cycle. After the fix the two are the other way round and the
+        // upsert stalls on the message row while the reset needs nothing it
+        // holds.
+        pendingUpsert = await startConcurrent(() =>
+          reScanVerdict(targetId, second.id, gmailMessageId),
+        );
+        // True on BOTH sides of the fix, so this is NOT the discriminator --
+        // only which row the upsert waits on changes. It is asserted because
+        // it is the precondition for everything below: an upsert that
+        // returned instead of waiting would not be measuring a lock
+        // interaction at all.
+        expect(pendingUpsert.verdict).toBe("blocked");
+      },
+    });
+
+    // THE DISCRIMINATOR, and it is two assertions because either side can be
+    // the deadlock's victim. Before the fix one of them carries 40P01: the
+    // reset rolling back (resetUser rejects, failing this await) or the
+    // upsert rolling back (code '40P01' instead of '23503' below).
+    expect(result.mode).toBe("deleted");
+    // 23503, not success and not 40P01. The reset committed while the upsert
+    // waited, so by the time it retries, the message row, the scan row and
+    // the users row are all gone and its insert violates a foreign key. THAT
+    // IS THE HONEST OUTCOME, not a consolation prize: the account was deleted
+    // mid-scan, so there is nowhere for the verdict to go. What the fix buys
+    // is that the failure is a deterministic foreign-key violation naming the
+    // real cause, on the side that genuinely lost its data -- instead of a
+    // deadlock abort that could equally well have been the reset Nicole
+    // asked for.
+    expect(await pendingUpsert?.outcome).toEqual({ ok: false, code: "23503" });
+
+    // Nothing of the upsert leaked past the reset, and no other account was
+    // touched.
+    const targetAfter = await snapshotUser(targetId);
+    for (const table of TABLES) {
+      expect(targetAfter[table], `target ${table} after`).toEqual([]);
+    }
+    expect(await snapshotUser(bystanderId)).toEqual(bystanderBefore);
+  });
+
+  it("the same upsert really does take the ON CONFLICT path when no reset is in flight", async () => {
+    // KEEPS THE TEST ABOVE HONEST. Its `blocked` verdict is satisfied by the
+    // upsert waiting anywhere, and a fixture that stopped hitting ON CONFLICT
+    // -- a mistyped gmail_message_id, say -- would become a plain INSERT,
+    // which blocks on the users row the reset has held since its first
+    // statement and then fails 23503 just the same. That test would stay
+    // green while reproducing nothing. This one pins the fixture: the same
+    // call, uncontended, re-points the EXISTING row and keeps its verdict.
+    const targetId = await seedUser(TARGET, 1);
+    const { gmailMessageId, scanId: firstScanId } = await storedMessage(targetId);
+    const second = await secondScan(targetId);
+
+    const row = await reScanVerdict(targetId, second.id, gmailMessageId);
+    expect(row.scanId).toBe(second.id);
+    // The verdict handed in was 'not_application'; the stored one wins. Only
+    // the DO UPDATE branch can produce that, so this is proof the statement
+    // took the conflict path and not the insert path.
+    expect(row.verdict).toBe("application");
+    const rows = await pool.query<{ scan_id: string }>(
+      "SELECT scan_id::text AS scan_id FROM email_import_messages WHERE user_id = $1",
+      [targetId],
+    );
+    expect(rows.rows).toEqual([{ scan_id: second.id }]);
+    expect(second.id).not.toBe(firstScanId);
   });
 });
 

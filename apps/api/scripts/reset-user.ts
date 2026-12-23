@@ -100,8 +100,9 @@
 //
 // LOCKING, so the counts printed are exactly what the delete removed.
 // Before counting, lockUserData takes FOR UPDATE on EVERY row the delete
-// will remove, parents first, so no other transaction can add or remove
-// one of them between the count and the delete:
+// will remove -- parents first, with one deliberate exception noted below
+// -- so no other transaction can add or remove one of them between the
+// count and the delete:
 //
 //  - Inserting a child row (or re-pointing one at this user's data) makes
 //    Postgres's foreign-key check take FOR KEY SHARE on the referenced
@@ -136,6 +137,18 @@
 // checks that FK), while this script held `users` and was walking down to
 // email_import_messages. See the comment at findExactlyOneUser's call in
 // resetUser for which half was changed and why it was not this one.
+//
+// WHICH IS WHY "PARENTS FIRST" IS A CONVENTION AND NOT A GUARANTEE (ticket
+// d09a192, measured as 40P01 too). Parents-first is correct for THIS site
+// considered alone, and it is still what every pair here follows but one.
+// But if the application reaches the same two tables CHILD THEN PARENT,
+// following the convention here is exactly what inverts the pair -- and that
+// is what happened to email_import_messages / email_import_scans, because
+// re-pointing a message's `scan_id` locks the message row and then FK-checks
+// the scan row. Those two are now locked CHILD FIRST, deliberately; see
+// EMAIL_IMPORT_TABLES for the full argument. Before adding a table here,
+// look at what the APP does with it, not only at where it sits in the
+// cascade.
 // --------------------------------------------------------------------------
 
 import { realpathSync } from "node:fs";
@@ -394,6 +407,14 @@ async function assertExpectedForeignKeys(client: PoolClient): Promise<void> {
  * row must already be locked). See the header's LOCKING section for why
  * each one is needed and why it must be FOR UPDATE.
  *
+ * THE TABLE ORDER BELOW IS "PARENTS FIRST" WITH ONE DELIBERATE EXCEPTION,
+ * and the exception is the point (ticket d09a192): parents-first is a
+ * convention about this site alone, and it is only SAFE when the app does
+ * not reach the same two tables child-then-parent. Where it does -- a
+ * statement that locks a child row and then FK-checks the parent it is being
+ * re-pointed at -- obeying the convention here is precisely what creates the
+ * inversion. See EMAIL_IMPORT_TABLES.
+ *
  * EVERY MULTI-ROW LOCK HERE CARRIES AN EXPLICIT ORDER BY (ticket f4cfe8d),
  * and that is the point of them rather than tidiness. A lock order is only
  * a property of a PAIR of transactions: it protects nothing unless the
@@ -418,7 +439,87 @@ async function assertExpectedForeignKeys(client: PoolClient): Promise<void> {
  * present at both; `id` is used everywhere a table has one, matching
  * src/db/queries.ts.
  */
-async function lockUserData(client: PoolClient, userId: string): Promise<void> {
+/**
+ * THE TWO EMAIL-IMPORT TABLES, AS AN ORDERED PAIR, spliced into
+ * `userOwnedTables` below. They are lifted out of that list for one reason:
+ * their relative order is load-bearing (ticket d09a192, see the comment on
+ * the entries) and `betweenEmailImportTableLocksForTest` has to fire between
+ * them. Deriving the hook's position from `[0]` of this constant is what
+ * stops the two from drifting apart -- a hook pinned to a table NAME would
+ * still compile if someone reordered the list, and would then silently fire
+ * at a point where there is nothing to reproduce.
+ */
+const EMAIL_IMPORT_TABLES: [table: string, orderBy: string | null][] = [
+  // email_import_messages BEFORE email_import_scans -- CHILD BEFORE PARENT,
+  // and it is the ONE pair in this function that is deliberately not
+  // "parents first" (ticket d09a192). Do not "fix" it back.
+  //
+  // PARENTS FIRST IS NOT AUTOMATICALLY SAFE. It is the conventional
+  // discipline and every other pair here follows it, but it is a convention
+  // about ONE site, and a lock order is a property of a PAIR of sites -- the
+  // same thing this function's doc comment says about ROW order, said about
+  // TABLE order. The application re-points `email_import_messages.scan_id`
+  // CHILD THEN PARENT in a single autocommit statement: it takes a tuple
+  // lock on the existing message row, and then its foreign-key check wants
+  // FOR KEY SHARE on the NEW email_import_scans row. Two writers do that --
+  // recordEmailImportVerdict's `ON CONFLICT DO UPDATE SET scan_id` and
+  // claimExaminedMessages's `UPDATE ... SET scan_id` (both in
+  // src/email/import/store.ts) -- so following the convention HERE was what
+  // guaranteed the inversion, and it was measured as 40P01.
+  //
+  // WHY THE FIX IS THIS END OF THE PAIR AND NOT THE APPLICATION'S (0539b7f
+  // went the other way, on purpose; this is the difference):
+  //
+  //  - It fixes BOTH writers at once, and the one that matters most.
+  //    claimExaminedMessages has the identical shape and runs on every scan
+  //    step that re-lists an already-examined message -- the "re-scanning is
+  //    free" path, i.e. the common case -- where recordEmailImportVerdict's
+  //    conflict branch is the rare one. Fixing the application end means
+  //    taking the parent's lock first in TWO places, each of which is a
+  //    single autocommit statement today and would have to become a
+  //    multi-statement transaction to hold a lock at all; one of them is the
+  //    per-message hot path.
+  //  - Nothing else in the repo locks these two in the other order. Every
+  //    other site that touches a message row (approveEmailImportCandidate,
+  //    applyEmailImportStatusUpdate, deleteApplication) touches no scan row
+  //    at all, so child-first here inverts against nothing.
+  //  - Parents-first was buying nothing on THIS pair. What it buys elsewhere
+  //    is a concurrent FK-checking INSERT blocking on a parent this
+  //    transaction already holds (see the header's LOCKING section) -- but
+  //    BOTH of these tables carry `user_id -> users`, and the users row is
+  //    locked FOR UPDATE before anything else, so every insert into either
+  //    one already blocks there regardless of this pair's order. Contrast
+  //    status_events, which has no user_id of its own and genuinely needs its
+  //    `applications` parent locked first.
+  //  - Unlike 0539b7f's option, this does NOT move the `users` lock. All
+  //    three of that ticket's reasons for leaving this file alone (the
+  //    printed counts matching what the delete removed, and the pairing with
+  //    linkPendingResumeToUser and setSelectedResumesForScoring) attach to
+  //    the users row being first, which is untouched here. See the comment
+  //    at findExactlyOneUser's call below.
+  //
+  // The ROW order (`id`) is unchanged and is matched by the app:
+  // approveEmailImportCandidate takes the whole thread `ORDER BY id ASC` for
+  // exactly that reason. Same key, same direction.
+  //
+  // THE ROW ORDER WAS NEVER THE PROBLEM WITH THAT PAIR EITHER (ticket
+  // 0539b7f): approve also wanted the `users` row, through the FK check on
+  // its INSERT INTO applications, and wanted it while already holding these
+  // rows -- so it deadlocked against this script's users lock with both
+  // sites ordering their rows identically. Approve now takes
+  // `users FOR KEY SHARE` first.
+  ["email_import_messages", "id"],
+  // Both tables carry their own user_id, so neither needs the
+  // join-through-a-parent treatment status_events and
+  // application_resume_scores get.
+  ["email_import_scans", "id"],
+];
+
+async function lockUserData(
+  client: PoolClient,
+  userId: string,
+  betweenEmailImportTableLocksForTest?: () => Promise<void>,
+): Promise<void> {
   // Applications before status_events: parents first, matching the order
   // the cascade itself works through.
   await client.query("SELECT 1 FROM applications WHERE user_id = $1 ORDER BY id FOR UPDATE", [
@@ -469,24 +570,10 @@ async function lockUserData(client: PoolClient, userId: string): Promise<void> {
     ["application_preferences", null],
     ["voluntary_disclosures", null],
     ["applybot_jobs", "id"],
-    // email_import_scans BEFORE email_import_messages: parents first,
-    // matching the order the cascade itself works through, and the same
-    // rule applications/status_events follow above. Both carry their own
-    // user_id, so neither needs the join-through-a-parent treatment
-    // status_events and application_resume_scores get.
-    ["email_import_scans", "id"],
-    // email_import_messages is locked by the app too -- src/email/import/
-    // store.ts's approveEmailImportCandidate takes the whole thread
-    // `ORDER BY id ASC` for exactly this reason. Same key, same direction.
-    //
-    // THE ROW ORDER WAS NEVER THE PROBLEM WITH THAT PAIR (ticket 0539b7f):
-    // approve also wanted the `users` row, through the FK check on its
-    // INSERT INTO applications, and wanted it while already holding these
-    // rows -- so it deadlocked against this script's users lock with both
-    // sites ordering their rows identically. Approve now takes
-    // `users FOR KEY SHARE` first, which is why this entry is safe as well as
-    // ordered. See the comment at findExactlyOneUser's call below.
-    ["email_import_messages", "id"],
+    // Ticket d558d48's two email-import tables, as an ordered pair. See
+    // EMAIL_IMPORT_TABLES above -- their relative order is load-bearing and
+    // is spelled out there rather than here.
+    ...EMAIL_IMPORT_TABLES,
     ["sessions", "id"],
     // PRIMARY KEY (user_id) -- one row per user, as above.
     ["google_oauth_tokens", null],
@@ -496,6 +583,12 @@ async function lockUserData(client: PoolClient, userId: string): Promise<void> {
       `SELECT 1 FROM ${table} WHERE user_id = $1${orderBy === null ? "" : ` ORDER BY ${orderBy}`} FOR UPDATE`,
       [userId],
     );
+    // TESTS ONLY (ticket d09a192). Fires with the FIRST of the two
+    // email-import tables held and the second not yet taken, whichever way
+    // round the pair is -- the one window in which this script is half way
+    // through that pair. A no-op whenever the option is unset, which is
+    // always in production. See resetUser's option doc.
+    if (table === EMAIL_IMPORT_TABLES[0][0]) await betweenEmailImportTableLocksForTest?.();
   }
 
   // application_resume_scores (ticket 2b94cb8) has no user_id of its own --
@@ -703,6 +796,25 @@ export async function resetUser(
      * the premise rather than a check on this file.
      */
     afterUserRowLockForTest?: () => Promise<void>;
+    /**
+     * TESTS ONLY, and it exists for ONE test (ticket d09a192). With
+     * --confirm, called from inside lockUserData with the FIRST of the two
+     * email-import tables locked and the SECOND not yet taken. The CLI never
+     * sets it.
+     *
+     * Why a THIRD hook rather than either of the two above:
+     * afterCountForTest runs when every row is already locked, so a
+     * concurrent transaction can only block on this one and can never close
+     * a cycle; afterUserRowLockForTest runs when only the `users` row is
+     * held, and the statement this test races
+     * (recordEmailImportVerdict's ON CONFLICT DO UPDATE SET scan_id) does
+     * NOT re-check the users foreign key -- user_id is unchanged, so
+     * Postgres skips that RI check -- which means it sails straight past a
+     * held users row and never contends at all. The cycle d09a192 is about
+     * lives strictly between the two email-import table locks, and this is
+     * the only way to stop the script there.
+     */
+    betweenEmailImportTableLocksForTest?: () => Promise<void>;
   },
 ): Promise<ResetUserResult> {
   const client = await pool.connect();
@@ -758,9 +870,16 @@ export async function resetUser(
       // takes the users row before it. That rule is the thing that stops this
       // recurring; the test is test/reset-user.test.ts's
       // "approve + reset-user" case.
+      //
+      // THE RULE IS NOT THE WHOLE STORY, though, and ticket d09a192 is the
+      // proof: a second measured 40P01 needed no `users` lock at all. An
+      // `ON CONFLICT DO UPDATE` that re-points a foreign key does not
+      // re-check the keys it left alone, so it walks straight past this row
+      // and cycles against lockUserData's TABLE order instead. That one was
+      // fixed inside lockUserData (see EMAIL_IMPORT_TABLES), not here.
       const user = await findExactlyOneUser(client, email, true);
       await options.afterUserRowLockForTest?.();
-      await lockUserData(client, user.id);
+      await lockUserData(client, user.id, options.betweenEmailImportTableLocksForTest);
       const counts = await countUserData(client, user.id);
       await options.afterCountForTest?.();
 
