@@ -1552,12 +1552,28 @@ export interface EmailImportSenderDomainCountResponse {
  *
  * Mirrors apps/api's local `EmailImportPendingCountBody` in routes.ts; see
  * countPendingEmailImportDecisions in apps/api/src/email/import/scan.ts for
- * the full definition of "pending" (an approvable row OR an unpicked status
- * choice; a SKIPPED row counts too, because skipping is deferral, not a
- * decision, and writes nothing server-side to say otherwise).
+ * the full definition of "pending": an approvable row, an unpicked status
+ * choice, OR a row she has set aside. A skip counts because skipping is
+ * deferral, not a decision -- which was true by accident until ticket
+ * c62e5f7 made a skip durable (`dismissed_at`), and is a stated decision
+ * now that the count could just as easily have dropped it.
  */
 export interface EmailImportPendingCountResponse {
   pendingCount: number;
+}
+
+/**
+ * POST and DELETE /email-import/candidates/:id/dismiss's body (ticket
+ * c62e5f7): the row's resulting STATE, not a report of what changed.
+ *
+ * `true` from the POST and `false` from the DELETE, in both the "it changed"
+ * and the "it was already like that" cases -- both directions are idempotent,
+ * so a repeated click reports the state it asked for rather than a conflict.
+ *
+ * Mirrors apps/api's local `EmailImportDismissBody` in routes.ts.
+ */
+export interface EmailImportDismissResponse {
+  dismissed: boolean;
 }
 
 /** Mirrors EmailImportScanResponse in scan.ts -- the body every one of
@@ -1576,6 +1592,15 @@ export interface EmailImportScanResponse {
   /** Candidates whose approved application the user has since deleted
    * (ticket 945e806) -- examined, paid for, and never offered again. */
   applicationDeletedCount: number;
+  /**
+   * Rows the user set aside without deciding (ticket c62e5f7) -- skipped, so
+   * not offered again, but NOT settled: skipping is deferral ("they can be
+   * left until the user wants to decide"), so these still count as pending.
+   *
+   * One per ROW she skipped, not per message: a skipped conversation counts
+   * once however many of its emails stand behind it.
+   */
+  dismissedCount: number;
   alreadyTrackedCount: number;
   /**
    * Candidates another message in the same Gmail thread already stands for --

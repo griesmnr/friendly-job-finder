@@ -7,6 +7,7 @@ import type {
   DataSourceId,
   EmailImportApproveCreatedResponse,
   EmailImportApprovedApplicationResponse,
+  EmailImportDismissResponse,
   EmailImportPendingCountResponse,
   EmailImportScanResponse,
   EmailStatusUpdateAlreadyAppliedResponse,
@@ -1604,6 +1605,8 @@ export type EmailImportFailureCode =
   | "invalid_scan_id"
   | "candidate_not_found"
   | "not_approvable"
+  // Ticket c62e5f7, POST /email-import/candidates/:id/dismiss.
+  | "not_dismissable"
   // Ticket 904e7bc, POST /email-import/candidates/:id/status.
   | "invalid_application_id"
   | "status_change_refused"
@@ -1814,6 +1817,63 @@ export async function pickEmailStatusUpdate(
       };
     }
     return { ok: true, updated: false, reason: data.reason, applicationId: data.applicationId };
+  } catch {
+    return { ok: false, status: 0, code: "network_error" };
+  }
+}
+
+export type EmailImportDismissResult =
+  | { ok: true; dismissed: boolean }
+  | { ok: false; status: number; code: EmailImportFailureCode | string };
+
+/**
+ * POST and DELETE /email-import/candidates/:id/dismiss (ticket c62e5f7) --
+ * sets one row aside without deciding it, and puts it back.
+ *
+ * ONE FUNCTION FOR BOTH DIRECTIONS because they differ only in the method and
+ * in the state they leave behind: the path, the failure shape and the
+ * response body are identical, and the Reject button that calls them is a
+ * single toggle. Two near-identical functions would be two places to keep the
+ * URL in step.
+ *
+ * WHY THE SKIP NEEDS THE NETWORK AT ALL. Until this ticket a skip was purely
+ * local state, so it survived exactly as long as the component did: pressing
+ * Done forgot every one of them and the next scan re-offered all of them as
+ * fresh unmarked candidates. Nicole's words were "they can be left until the
+ * user wants to decide"; nothing short of a server write makes that true.
+ *
+ * Both directions are idempotent server-side, so a double click is harmless
+ * and reports the state it asked for rather than a conflict.
+ */
+export async function setEmailImportCandidateDismissed(
+  candidateId: string,
+  dismissed: boolean,
+): Promise<EmailImportDismissResult> {
+  let response: Response;
+  try {
+    response = await fetch(
+      `${API_BASE_URL}/email-import/candidates/${encodeURIComponent(candidateId)}/dismiss`,
+      { method: dismissed ? "POST" : "DELETE" },
+    );
+  } catch {
+    return { ok: false, status: 0, code: "network_error" };
+  }
+
+  if (!response.ok) {
+    const failure = await readEmailImportFailure(response);
+    return { ok: false, ...failure };
+  }
+
+  try {
+    const data = (await response.json()) as Partial<EmailImportDismissResponse> | null;
+    // A 200 with no recognizable shape is a failure, not a silent success --
+    // the same posture getEmailImportPendingCount takes below, and for the
+    // same reason: a test's catch-all body would otherwise read as a
+    // confirmed write that never happened.
+    if (typeof data?.dismissed !== "boolean") {
+      return { ok: false, status: 0, code: "network_error" };
+    }
+    return { ok: true, dismissed: data.dismissed };
   } catch {
     return { ok: false, status: 0, code: "network_error" };
   }

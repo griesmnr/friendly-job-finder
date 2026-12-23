@@ -288,6 +288,27 @@ export interface EmailImportScanResponse {
    * is "it did and you removed it".
    */
   applicationDeletedCount: number;
+  /**
+   * ROWS THE USER SET ASIDE WITHOUT DECIDING (ticket c62e5f7) -- skipped, and
+   * therefore not offered again, but NOT settled.
+   *
+   * One per ROW she skipped, not per message: a skipped conversation counts
+   * once however many of its emails stand behind it, which is the same unit
+   * `rows` itself is in (see ThreadCandidateGroup.dismissed).
+   *
+   * THE ONE COUNT HERE THAT IS STILL PENDING WORK. Every other non-`rows`
+   * bucket on this response is finished with -- approved, already tracked,
+   * deleted on purpose, not an application at all. These are the opposite:
+   * Nicole's framing is that skipping is DEFERRAL ("they can be left until
+   * the user wants to decide"), so these are decisions she still owes, which
+   * is why countPendingEmailImportDecisions adds them in rather than
+   * excluding them. A count that dropped them would tell her she was finished
+   * when she was not, which is the one failure that count exists to prevent.
+   *
+   * Its own count rather than silence, for the reason `applicationDeletedCount`
+   * has one: the arithmetic of this response has to add up.
+   */
+  dismissedCount: number;
   /** Confident candidates the tracker already holds -- ed55128's rule said
    * so. This is the number that makes a steady-state re-scan read as
    * "nothing new" rather than as "found nothing". */
@@ -721,6 +742,7 @@ interface ClassifiedEmailImportMessages {
   notApplicationCount: number;
   approvedCount: number;
   applicationDeletedCount: number;
+  dismissedCount: number;
   alreadyTrackedCount: number;
   threadGroupedCount: number;
   statusUpdates: EmailStatusUpdate[];
@@ -838,6 +860,31 @@ function matchingApplications(
  */
 interface ThreadCandidateGroup {
   representative: CandidateMessage;
+  /**
+   * TRUE WHEN ANY MESSAGE OF THIS GROUP HAS BEEN SET ASIDE (ticket c62e5f7).
+   *
+   * A GROUP, NOT A MESSAGE, IS WHAT SHE ACTUALLY SKIPPED, and that is the
+   * whole reason this lives here instead of as a `continue` up in the
+   * per-message loop. One group is one ROW on screen; `rows[].id` is only the
+   * representative's id because something has to be approvable. So a
+   * dismissal taken on that id is a statement about the conversation the row
+   * stood for.
+   *
+   * Checking it per MESSAGE instead reopens the bug this ticket exists to
+   * close, in a narrower shape: drop the dismissed message from the
+   * candidates and its untitled sibling simply becomes the thread's new
+   * representative and is offered as a fresh unmarked row. She skips the same
+   * Google conversation again, every scan -- which is measurably her data,
+   * not a hypothetical (ticket 7e57bb7, step 2: her seven untitled Google
+   * messages are four threads, so some of those threads hold several).
+   *
+   * And it does NOT over-reach to the whole thread id, which would be the
+   * other way to get this wrong. The veto in canShareThreadGroup can open two
+   * groups inside one thread for two genuinely distinct applications
+   * (ed55128's measured Healthie prefix pair); dismissing one row must leave
+   * the other offered, and it does, because this flag is per GROUP.
+   */
+  dismissed: boolean;
 }
 
 /**
@@ -902,7 +949,7 @@ function canShareThreadGroup(a: CandidateMessage, b: CandidateMessage): boolean 
 function groupCandidatesByThread(
   candidates: readonly CandidateMessage[],
   threadApplications: ReadonlyMap<string, readonly EmailImportThreadApplication[]>,
-): { rows: EmailImportCandidate[]; threadGroupedCount: number } {
+): { rows: EmailImportCandidate[]; threadGroupedCount: number; dismissedCount: number } {
   const groups: ThreadCandidateGroup[] = [];
   /** Groups opened for each thread id. A list, not one group, because the
    * veto in canShareThreadGroup can legitimately open a second. */
@@ -912,7 +959,7 @@ function groupCandidatesByThread(
   for (const message of candidates) {
     const threadId = message.threadId;
     if (threadId === null) {
-      groups.push({ representative: message });
+      groups.push({ representative: message, dismissed: message.dismissedAt !== null });
       continue;
     }
     const existing = threadApplications.get(threadId);
@@ -935,7 +982,10 @@ function groupCandidatesByThread(
 
     const opened = byThread.get(threadId);
     if (opened === undefined) {
-      const group: ThreadCandidateGroup = { representative: message };
+      const group: ThreadCandidateGroup = {
+        representative: message,
+        dismissed: message.dismissedAt !== null,
+      };
       groups.push(group);
       byThread.set(threadId, [group]);
       continue;
@@ -943,13 +993,23 @@ function groupCandidatesByThread(
     const compatible = opened.find((group) => canShareThreadGroup(group.representative, message));
     if (compatible === undefined) {
       // Two known, differing titles (or employers) in one thread: the veto.
-      const group: ThreadCandidateGroup = { representative: message };
+      const group: ThreadCandidateGroup = {
+        representative: message,
+        dismissed: message.dismissedAt !== null,
+      };
       groups.push(group);
       opened.push(group);
       continue;
     }
 
     threadGroupedCount += 1;
+    // A SKIP ANYWHERE IN THE GROUP SETS THE WHOLE GROUP ASIDE, and never the
+    // reverse: nothing here can clear the flag. Order-independent, exactly as
+    // the titled-wins rule below is -- whichever message of the conversation
+    // Gmail hands back first, the group's offered/not-offered state is the
+    // same. See ThreadCandidateGroup.dismissed for why the group rather than
+    // the message is the unit.
+    if (message.dismissedAt !== null) compatible.dismissed = true;
     // THE TITLED ONE WINS -- and only ever by replacing which UNCREATED
     // candidate is offered. Order-independent on purpose: a titled message
     // arriving after an untitled one takes the group, and an untitled one
@@ -961,8 +1021,16 @@ function groupCandidatesByThread(
     }
   }
 
+  // SET ASIDE ROWS ARE COUNTED, NEVER OFFERED (ticket c62e5f7) -- the same
+  // posture, and for the same reason, as `applicationDeletedCount`: an
+  // examined, paid-for, confidently-classified candidate that appears in no
+  // bucket a reader can see is the exact "the numbers don't add up" confusion
+  // every count on this response exists to prevent. The arithmetic stays
+  // whole: every candidate handed in is now either a row, a dismissed group,
+  // or a thread-grouped sibling.
+  const offered = groups.filter((group) => !group.dismissed);
   return {
-    rows: groups.map((group) =>
+    rows: offered.map((group) =>
       candidateFromMessage(
         group.representative,
         group.representative.company,
@@ -970,6 +1038,7 @@ function groupCandidatesByThread(
       ),
     ),
     threadGroupedCount,
+    dismissedCount: groups.length - offered.length,
   };
 }
 
@@ -1213,7 +1282,10 @@ function classifyEmailImportMessages(
     candidates.push({ ...message, company: message.company });
   }
 
-  const { rows, threadGroupedCount } = groupCandidatesByThread(candidates, threadApplications);
+  const { rows, threadGroupedCount, dismissedCount } = groupCandidatesByThread(
+    candidates,
+    threadApplications,
+  );
 
   const senderDomains = [...byDomain.values()].sort(
     (a, b) =>
@@ -1228,6 +1300,7 @@ function classifyEmailImportMessages(
     notApplicationCount,
     approvedCount,
     applicationDeletedCount,
+    dismissedCount,
     alreadyTrackedCount,
     threadGroupedCount,
     statusUpdates,
@@ -1291,6 +1364,7 @@ export async function buildEmailImportScanResponse(
     notApplicationCount: classified.notApplicationCount,
     approvedCount: classified.approvedCount,
     applicationDeletedCount: classified.applicationDeletedCount,
+    dismissedCount: classified.dismissedCount,
     alreadyTrackedCount: classified.alreadyTrackedCount,
     threadGroupedCount: classified.threadGroupedCount,
     skippedCount: scan.skippedCount,
@@ -1324,12 +1398,40 @@ export async function buildEmailImportScanResponse(
  * window that does not overlap today's, is invisible to it. "Pending" here
  * means the same thing it means on screen: an `application`-verdict message
  * that would still render as an approvable row, OR as an ambiguous status
- * choice she has not picked yet -- a SKIPPED row counts too, because
- * skipping writes nothing server-side (RowDecision's "rejected" is
- * client-only, by design: see EmailToolsSection.tsx) and Nicole's own
- * decision on this ticket is explicit that a skip is deferral, not a
- * decision -- "they can be left until the user wants to decide" -- so it
- * must keep counting as work left to do.
+ * choice she has not picked yet, OR as a row she has SET ASIDE.
+ *
+ * -----------------------------------------------------------------------
+ * WHY A DISMISSED ROW IS ADDED BACK IN (ticket c62e5f7)
+ * -----------------------------------------------------------------------
+ *
+ * Until c62e5f7 a skip wrote nothing, so a skipped row counted here by
+ * accident: it was indistinguishable from one she had never looked at, and
+ * the right answer and the accidental answer coincided. Now that a skip is
+ * stored, excluding it from `rows` would silently drop it from this count
+ * too, and that coincidence has to become a decision.
+ *
+ * IT IS ADDED BACK. Nicole's framing settles it: "they can be left until the
+ * user wants to decide" makes skipping DEFERRAL, not a decision, and a
+ * deferred row is work she still has. This count's whole job is to tell her
+ * how much is left; a count that excluded skips would tell her she was
+ * finished when she was not, which is the failure it exists to prevent.
+ *
+ * The obvious objection is real: a row she sets aside permanently then counts
+ * forever, and eventually the number means nothing. The answer is NOT to
+ * quietly exclude skips -- it is a separate, explicit "not mine" state
+ * distinct from "not now", added when the number actually becomes useless
+ * rather than guessed at now. Two states for two different intentions beats
+ * one state that silently means both.
+ *
+ * THE COST OF THAT DECISION, STATED PLAINLY because it is the thing a future
+ * reader will hit: a dismissed row is counted here and is absent from every
+ * scan's `rows`, so once she presses Done there is no screen that will show
+ * it to her again. The button can therefore read "(3)" while a fresh scan
+ * offers nothing -- honest about how much is undecided, and with no
+ * affordance to go and decide it. Un-dismissing exists as an endpoint (the
+ * Reject button has always been a toggle, so the toggle needed both halves)
+ * but there is nothing that surfaces an older session's skips to toggle. That
+ * is the "not mine" state's job and it is deliberately not built here.
  *
  * Reuses classifyEmailImportMessages -- the exact per-message classification
  * buildEmailImportScanResponse runs -- over every `application`-verdict
@@ -1362,7 +1464,15 @@ export async function countPendingEmailImportDecisions(userId: string): Promise<
     listEmailImportThreadApplications(userId),
   ]);
   const classified = classifyEmailImportMessages(messages, applications, threadApplications);
-  return classified.rows.length + classified.statusChoices.length;
+  // THE QUERY COUNT IS UNCHANGED BY THIS TICKET, and that is load-bearing:
+  // 8cbe57b's review measured this endpoint at 162 queries for 160 unsettled
+  // messages and collapsed it to a CONSTANT (the Promise.all above and
+  // nothing else), and `dismissedCount` must not quietly undo that.
+  // It cannot: it is read off the same single classification pass as `rows`,
+  // from a column already in MESSAGE_SELECT. No statement anywhere in this
+  // function scales with the number of messages -- see matchingApplications
+  // for what the N+1 was and why it is gone.
+  return classified.rows.length + classified.statusChoices.length + classified.dismissedCount;
 }
 
 function candidateFromMessage(

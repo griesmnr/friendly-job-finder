@@ -92,6 +92,25 @@ export interface EmailImportMessage {
    */
   applicationDeletedAt: Date | null;
   /**
+   * When the user set this candidate aside without deciding (ticket c62e5f7)
+   * -- NULL for every other row.
+   *
+   * THE FLAG THAT MAKES A SKIP OUTLIVE THE DONE BUTTON. Before it, a skip was
+   * React state and nothing else, so pressing Done forgot which rows she had
+   * set aside and the next scan offered all of them again as fresh unmarked
+   * candidates. Read by classifyEmailImportMessages, which counts such a row
+   * as `dismissedCount` and never puts it in `rows`.
+   *
+   * DEFERRAL, NOT A DECISION, which is Nicole's own framing ("they can be
+   * left until the user wants to decide") and is why this flag suppresses the
+   * OFFER while the row keeps counting as pending -- see
+   * countPendingEmailImportDecisions. Cleared by an un-dismiss and by an
+   * approval of the same row; the CHECK constraint added in migration
+   * 1798600000000 makes "dismissed AND approved" unstorable rather than
+   * merely avoided.
+   */
+  dismissedAt: Date | null;
+  /**
    * The application whose STATUS this email moved (ticket 904e7bc), or NULL.
    *
    * NULL MEANS TWO DIFFERENT THINGS and must never be read alone: either this
@@ -192,6 +211,7 @@ interface MessageRow {
   received_at: Date;
   application_id: string | null;
   application_deleted_at: Date | null;
+  dismissed_at: Date | null;
   status_application_id: string | null;
   status_applied_at: Date | null;
 }
@@ -200,7 +220,7 @@ const MESSAGE_SELECT = `id::text AS id, user_id::text AS user_id, scan_id::text 
                         gmail_message_id, thread_id, verdict, uncertain_reason, category,
                         application_confidence, company, role, sender, sender_domain,
                         received_at, application_id::text AS application_id,
-                        application_deleted_at,
+                        application_deleted_at, dismissed_at,
                         status_application_id::text AS status_application_id,
                         status_applied_at`;
 
@@ -222,6 +242,7 @@ function mapMessageRow(row: MessageRow): EmailImportMessage {
     receivedAt: row.received_at,
     applicationId: row.application_id,
     applicationDeletedAt: row.application_deleted_at,
+    dismissedAt: row.dismissed_at,
     statusApplicationId: row.status_application_id,
     statusAppliedAt: row.status_applied_at,
   };
@@ -838,6 +859,123 @@ export async function markEmailImportMessagesApplicationDeleted(
   return result.rowCount ?? 0;
 }
 
+export type DismissEmailImportCandidateResult =
+  /** Set aside. Also the answer to dismissing an already-dismissed row: the
+   * timestamp does not move, and "it is already set aside" is the thing the
+   * caller wanted to be true. */
+  | { outcome: "dismissed" }
+  /**
+   * The row exists and this account owns it, but it is not an undecided
+   * candidate: a non-`application` verdict (never offered, so there is
+   * nothing to defer), one already approved, or one whose application the
+   * user has since deleted (already retired forever by 945e806).
+   *
+   * Its own variant rather than `not_found`, because the two mean opposite
+   * things to a client -- "no such candidate, reload" versus "this candidate
+   * is already settled, there is nothing to set aside".
+   */
+  | { outcome: "not_dismissable" }
+  | { outcome: "not_found" };
+
+/**
+ * SETS ONE CANDIDATE ASIDE WITHOUT DECIDING IT (ticket c62e5f7) -- the whole
+ * server side of Nicole's "they can be left until the user wants to decide".
+ *
+ * ONE STATEMENT FOR THE HAPPY PATH, and the eligibility rules are IN that
+ * statement rather than checked by the caller first. A read-then-write would
+ * have the usual window (a concurrent approve landing between them), and
+ * every rule below is cheap enough to express in a WHERE clause:
+ *
+ *  - `verdict = 'application'`: only a row that can be OFFERED can be set
+ *    aside. An `uncertain` row is counted, never shown with an Approve
+ *    button; there is nothing about it to defer.
+ *  - `application_id IS NULL`: an approved row is decided, not deferred.
+ *  - `application_deleted_at IS NULL`: a row whose application she deleted is
+ *    already never-offered-again (945e806). Marking it a second way would be
+ *    two spellings of one fact, exactly as 1798500000000's header refuses for
+ *    status updates.
+ *
+ * The CHECK constraint in migration 1798600000000 pins the same three facts,
+ * so this WHERE clause is the gate and the constraint is the net -- a future
+ * path that bypassed this function would fail at the write rather than
+ * storing a state no reader can interpret.
+ *
+ * `COALESCE(dismissed_at, now())` RATHER THAN `AND dismissed_at IS NULL`,
+ * which is the one place this deliberately differs in shape from
+ * markEmailImportMessagesApplicationDeleted: both are idempotent (a second
+ * call cannot move the timestamp forward), but this one still matches the
+ * row, so a repeated click reports success instead of an indistinguishable
+ * "no such candidate".
+ *
+ * Scoped by user_id in the WHERE clause for the reason getEmailImportScan
+ * gives: a message row id is a uuid in a URL, and "someone else's candidate"
+ * must be indistinguishable from "no such candidate".
+ */
+export async function dismissEmailImportCandidate(
+  userId: string,
+  messageRowId: string,
+): Promise<DismissEmailImportCandidateResult> {
+  const updated = await getPool().query(
+    `UPDATE email_import_messages
+     SET dismissed_at = COALESCE(dismissed_at, now()), updated_at = now()
+     WHERE id = $1 AND user_id = $2
+       AND verdict = 'application'
+       AND application_id IS NULL
+       AND application_deleted_at IS NULL`,
+    [messageRowId, userId],
+  );
+  if ((updated.rowCount ?? 0) > 0) return { outcome: "dismissed" };
+
+  // Only on the refusal path, and only to say WHICH refusal it is.
+  const exists = await getPool().query(
+    "SELECT 1 FROM email_import_messages WHERE id = $1 AND user_id = $2",
+    [messageRowId, userId],
+  );
+  return exists.rows.length > 0 ? { outcome: "not_dismissable" } : { outcome: "not_found" };
+}
+
+export type RestoreEmailImportCandidateResult =
+  /** No longer set aside. Also the answer for a row that was not set aside to
+   * begin with -- the end state is what was asked for either way. */
+  | { outcome: "restored" }
+  | { outcome: "not_found" };
+
+/**
+ * UN-SETS-ASIDE ONE CANDIDATE (ticket c62e5f7).
+ *
+ * THIS EXISTS BECAUSE THE REJECT BUTTON HAS ALWAYS BEEN A TOGGLE, not because
+ * un-dismissing was asked for as a feature. `handleRejectRow` in
+ * EmailToolsSection.tsx flips a row between "Skipped." and pending on
+ * successive clicks, and that behaviour has its own passing test from ticket
+ * 8cbe57b. Persisting the skip without persisting the un-skip would leave the
+ * screen saying "pending" while the server said "set aside" -- the row would
+ * then vanish from the next scan with the UI having shown her it was back in
+ * play. So the toggle keeps both halves, and this is the second one.
+ *
+ * NO ELIGIBILITY CLAUSES, unlike dismiss above, and the asymmetry is
+ * deliberate: clearing a flag can never produce a state the CHECK constraint
+ * forbids, and a row that was not dismissed is already in the state this asks
+ * for. The only thing that can fail is the row not existing.
+ *
+ * WHAT IT IS NOT: a way back to a skip she made in an earlier SESSION. A
+ * dismissed row is absent from the next scan's `rows` entirely, so there is
+ * no affordance anywhere that surfaces one again -- see
+ * countPendingEmailImportDecisions for what that costs and the ticket for why
+ * it is deliberately not solved here.
+ */
+export async function restoreEmailImportCandidate(
+  userId: string,
+  messageRowId: string,
+): Promise<RestoreEmailImportCandidateResult> {
+  const result = await getPool().query(
+    `UPDATE email_import_messages
+     SET dismissed_at = NULL, updated_at = now()
+     WHERE id = $1 AND user_id = $2`,
+    [messageRowId, userId],
+  );
+  return (result.rowCount ?? 0) > 0 ? { outcome: "restored" } : { outcome: "not_found" };
+}
+
 /** One candidate by id, scoped to its owner -- same reasoning as
  * getEmailImportScan on why user_id is in the WHERE clause. */
 export async function getEmailImportMessage(
@@ -1108,9 +1246,25 @@ export async function approveEmailImportCandidate(
       [application.id, input.status, source, input.rawNote],
     );
 
+    // `dismissed_at = NULL` IN THIS SAME STATEMENT (ticket c62e5f7), not in a
+    // second one, and not left alone.
+    //
+    // A skipped row keeps its Approve button -- skipping is deferral, so
+    // changing her mind is the behaviour, not an edge case -- so "approve a
+    // dismissed candidate" is an ordinary path and it has to end with exactly
+    // one true statement about the row. Her approval IS the decision the
+    // dismissal was deferring, so the dismissal goes.
+    //
+    // ONE STATEMENT because `dismissed_check` is evaluated at the end of each
+    // STATEMENT, not of the transaction, and it forbids a row that both
+    // records a dismissal and points at an application. Setting the id here
+    // and clearing the flag a statement later would fail the check in
+    // between -- the identical trap migration 1798300000000's
+    // markEmailImportMessagesApplicationDeleted documents from the other
+    // side, where the measurement was a real constraint violation.
     await client.query(
       `UPDATE email_import_messages
-       SET application_id = $2, updated_at = now()
+       SET application_id = $2, dismissed_at = NULL, updated_at = now()
        WHERE id = $1 AND application_id IS NULL`,
       [input.messageRowId, application.id],
     );

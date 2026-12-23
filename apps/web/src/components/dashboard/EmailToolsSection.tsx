@@ -17,6 +17,7 @@ import {
   googleSignInUrl,
   pickEmailStatusUpdate,
   resumeEmailImportScan,
+  setEmailImportCandidateDismissed,
   startEmailImportScan,
 } from "@/lib/api";
 import { roleLabel } from "@/lib/unknownRole";
@@ -92,9 +93,18 @@ import { cn } from "@/lib/utils";
  * make the skipped ones disappear. they can be left until the user wants to
  * decide." In her model, skipping is not a decision -- it is deferral, "not
  * now" rather than "no" -- so a skipped row keeps its place in the list,
- * marked, so she can come back to it. (It was already the one state here
- * with no server write to lose by reversing a decision about it: there is
- * no reject/skip endpoint, see RowDecision below.)
+ * marked, so she can come back to it.
+ *
+ * AND SINCE TICKET C62E5F7 IT IS WRITTEN DOWN. It was not, and that made the
+ * paragraph above false in practice: a skip was React state and nothing more,
+ * `resetImportState()` cleared it from three call sites INCLUDING the Done
+ * button, and the next scan therefore offered every skipped row again as a
+ * fresh unmarked candidate. "They can be left until the user wants to decide"
+ * shipped as "until she presses Done". So Reject now calls
+ * POST .../candidates/:id/dismiss, and un-rejecting calls DELETE on the same
+ * path -- both halves, because this control has always been a toggle and a
+ * one-way write would leave the screen saying "pending" about a row the
+ * server had set aside.
  *
  * THE PENDING COUNT ON THE BUTTON is her own answer to what e0eaaf8's
  * stay-visible behaviour protected: once an approved row is gone, the count
@@ -106,10 +116,12 @@ import { cn } from "@/lib/utils";
  * no existing scan response carries a count scoped any wider than one
  * scan's own messages. See getEmailImportPendingCount (lib/api.ts) and
  * countPendingEmailImportDecisions (apps/api/src/email/import/scan.ts) for
- * the full reasoning, including why it counts a skipped row too: skipping
- * writes nothing server-side, so the server's "pending" and Nicole's
- * "undecided" are already the same set without this file doing anything
- * special to keep them that way.
+ * the full reasoning, including why it counts a skipped row too -- which
+ * used to be true by accident (a skip wrote nothing, so the server could not
+ * tell "set aside" from "never looked at") and is now a stated decision:
+ * skipping is deferral, so a dismissed row is work she still owes and keeps
+ * counting. THE COUNT THEREFORE DOES NOT MOVE WHEN SHE SKIPS, and that is
+ * why handleRejectRow touches it in neither direction.
  *
  * ==========================================================================
  * WHY THE GATE (GMAIL_EMAIL_TOOLS_UI_ENABLED, lib/features.ts) STILL STANDS
@@ -247,14 +259,23 @@ function readableCheckOutcome(
  * ONE ROW'S LOCAL DECISION STATE.
  *
  * "approved" and "rejected" are NOT symmetric, and that asymmetry is
- * deliberate, not an oversight: rejecting never calls the network (there is
- * no reject/skip endpoint -- a reject is purely "don't show me this as
- * pending anymore," client-side only), so it can be freely toggled back to
- * "pending". Approving calls POST .../approve, which creates a real
- * application server-side with no corresponding delete -- un-approve is
- * ticket 1957c32, explicitly deferred by Nicole and out of THIS ticket's
- * scope. So once a row reaches "approving" or "approved", clicking Approve
- * again must do nothing: there is no undo to wire up, not even a fake one.
+ * deliberate, not an oversight. BOTH now call the network (ticket c62e5f7
+ * gave the skip a server write; it used to be local state, which is exactly
+ * why a skip did not survive the Done button) -- what differs is
+ * REVERSIBILITY. Rejecting is deferral and has an endpoint that undoes it, so
+ * it can be freely toggled back to "pending". Approving creates a real
+ * application with no corresponding delete on this screen -- un-approve is
+ * ticket 1957c32, explicitly deferred by Nicole. So once a row reaches
+ * "approving" or "approved", clicking Approve again must do nothing: there is
+ * no undo to wire up, not even a fake one.
+ *
+ * THE OPTIMISM IS ALSO ASYMMETRIC, for the same reason. An approval shows
+ * "Adding..." and waits, because it is about to create something and may
+ * fail in ways she has to know about. A skip renders "Skipped." IMMEDIATELY
+ * and reconciles afterwards: it creates nothing, it is undoable, and a
+ * deferral that took a round trip to appear would make the cheapest action on
+ * the screen feel like the most expensive one. A failed write reverts the row
+ * and says so.
  * (The old scaffold's toggle-approve-off behaviour does not survive this
  * ticket for exactly that reason -- it was explicitly flagged in the
  * scaffold's own comment as "not a settled claim the real feature can
@@ -276,6 +297,24 @@ function approveFailureMessage(code: string): string {
       return "This email isn't available to import anymore.";
     default:
       return "Couldn't add this one just now. Try again.";
+  }
+}
+
+/**
+ * The skip's own failure copy (ticket c62e5f7). `not_dismissable` is the one
+ * code worth its own sentence: it means the row was decided elsewhere (an
+ * approval from another tab, or the application it created being deleted)
+ * while this screen still showed it as undecided, so "try again" would be
+ * wrong advice -- a reload is what shows her the truth.
+ */
+function dismissFailureMessage(code: string): string {
+  switch (code as EmailImportFailureCode) {
+    case "not_dismissable":
+      return "This one has already been decided somewhere else -- reload to see where it ended up.";
+    case "candidate_not_found":
+      return "This email isn't available to skip anymore.";
+    default:
+      return "Couldn't save that skip just now. Try again.";
   }
 }
 
@@ -430,6 +469,43 @@ export function EmailToolsSection() {
    */
   const pendingCountGenerationRef = useRef(0);
 
+  /**
+   * ONE SKIP WRITE IN FLIGHT PER ROW, IN CLICK ORDER (ticket c62e5f7).
+   *
+   * The Reject button is a toggle and the toggle now writes, so two fast
+   * clicks on one row are two opposite writes to the same `dismissed_at`.
+   * Both endpoints are idempotent, which makes each write SAFE -- but
+   * idempotence says nothing about ORDER, and nothing stops a POST and a
+   * DELETE issued in that sequence from reaching the server in the other one.
+   * The result would be the quiet divergence this whole ticket exists to
+   * remove: the screen saying "pending" about a row the server has set aside,
+   * so it never appears again, or saying "Skipped." about one the server
+   * still offers.
+   *
+   * So each row's writes are chained: the next one is not SENT until the
+   * previous one has answered. Per row rather than globally, so skipping ten
+   * rows quickly still issues ten concurrent requests -- it is only the same
+   * row's own history that has to be sequential.
+   *
+   * Rejections are swallowed into the chain (`.catch`) because the chain's
+   * only job is ordering; the failure itself is handled by the handler that
+   * owns the request, which is also the only thing that touches state.
+   */
+  const dismissChainRef = useRef<Map<string, Promise<void>>>(new Map());
+
+  /**
+   * GUARDS ONE ROW'S DECISION STATE against a resolved skip-write landing
+   * after it has stopped being relevant -- the same idiom as
+   * `pendingCountGenerationRef`, keyed by row.
+   *
+   * Bumped before each write is queued, so only the LATEST click for a row
+   * may write state. `resetImportState` CLEARS the map rather than bumping
+   * it, which supersedes everything in flight at once: a missing entry can
+   * never match a captured generation, so a write answering after Done
+   * cannot re-add an error for a row nobody is looking at.
+   */
+  const dismissGenerationsRef = useRef<Map<string, number>>(new Map());
+
   function clearRowDepartures() {
     for (const timer of departureTimersRef.current.values()) clearTimeout(timer);
     departureTimersRef.current.clear();
@@ -446,6 +522,12 @@ export function EmailToolsSection() {
     setDecisions({});
     setChoiceDecisions({});
     clearRowDepartures();
+    // Supersedes every skip write still in flight -- see the ref's comment.
+    // The WRITES THEMSELVES ARE NOT CANCELLED, and must not be: the whole
+    // point of this ticket is that a skip outlives this screen's state, so a
+    // dismissal already on its way to the server is exactly what Done is
+    // supposed to leave behind.
+    dismissGenerationsRef.current.clear();
   }
 
   /**
@@ -770,15 +852,51 @@ export function EmailToolsSection() {
     setPendingCount((previous) => (previous === null ? previous : Math.max(0, previous - 1)));
   }
 
+  /**
+   * SKIP ONE ROW, OR PUT IT BACK (ticket c62e5f7).
+   *
+   * OPTIMISTIC, DELIBERATELY. "Skipped." appears on the click, before the
+   * write is answered, because the alternative -- an "Adding..."-style
+   * in-flight state on the cheapest, fully undoable action on the screen --
+   * would make deferring feel more expensive than deciding. A failed write
+   * reverts to an error on the row, so she is never left believing a skip was
+   * saved when it was not.
+   *
+   * THE COUNT IS NOT TOUCHED, in either direction, and that is this ticket's
+   * answered design question rather than an omission: a dismissed row STILL
+   * COUNTS as pending, because skipping is deferral and the work is still
+   * hers. See countPendingEmailImportDecisions in apps/api.
+   */
   function handleRejectRow(id: string) {
-    setDecisions((previous) => {
-      const decision = previous[id];
-      if (decision?.kind === "approving" || decision?.kind === "approved") return previous; // no un-approve.
-      return {
-        ...previous,
-        [id]: decision?.kind === "rejected" ? { kind: "pending" } : { kind: "rejected" },
-      };
+    const current = decisions[id]?.kind ?? "pending";
+    if (current === "approving" || current === "approved") return; // no un-approve.
+    const dismissed = current !== "rejected";
+
+    setDecisions((previous) => ({
+      ...previous,
+      [id]: dismissed ? { kind: "rejected" } : { kind: "pending" },
+    }));
+
+    const generation = (dismissGenerationsRef.current.get(id) ?? 0) + 1;
+    dismissGenerationsRef.current.set(id, generation);
+
+    const queued = (dismissChainRef.current.get(id) ?? Promise.resolve()).then(async () => {
+      const result = await setEmailImportCandidateDismissed(id, dismissed);
+      // A later click on this row (or Done) has superseded this write. Its
+      // effect on the server still stands -- the chain made sure the newer
+      // write goes out after it -- but it has no business touching state.
+      if (dismissGenerationsRef.current.get(id) !== generation) return;
+      if (!result.ok) {
+        setDecisions((previous) => ({
+          ...previous,
+          [id]: { kind: "error", message: dismissFailureMessage(result.code) },
+        }));
+      }
     });
+    dismissChainRef.current.set(
+      id,
+      queued.catch(() => {}),
+    );
   }
 
   const scanning = importPhase === "scanning";
@@ -1129,7 +1247,10 @@ export function EmailToolsSection() {
               // only ever called from the approve success path) -- a
               // rejected/skipped row never gets here because Nicole's own
               // decision on this ticket is that skipping is deferral, not a
-              // decision, and keeps its place in the list.
+              // decision, and keeps its place in the list. It leaves the list
+              // only by not being OFFERED by the next scan (ticket c62e5f7),
+              // which is the server's doing and happens between sessions, not
+              // under her cursor.
               const isLeaving = leavingRowIds.has(id);
 
               return (
