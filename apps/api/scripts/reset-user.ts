@@ -72,14 +72,19 @@
 // a tailored attempt belongs to an (application, source resume) pair, both
 // of which are the user's, and it has no user_id of its own either.
 //
-// email_import_messages (ticket d558d48) is the first table here with
-// THREE cascading parents, and unlike the two above it DOES carry its own
-// user_id -- so the user path is direct and the other two (its scan, and
-// the application an approved row created) are additional routes to the
-// same deletion rather than the only ones. Nothing is reached twice that
-// would not have been reached once; what the extra FKs mean for the counts
-// is nothing, and what they mean for this list is that all three have to
-// be declared or assertExpectedForeignKeys refuses to run.
+// email_import_messages (ticket d558d48) is the first table here with THREE
+// parents, and unlike the two above it DOES carry its own user_id -- so the
+// user path is direct and the other two (its scan, and the application an
+// approved row created) are additional routes to the same deletion rather
+// than the only ones. Nothing is reached twice that would not have been
+// reached once; what the extra FKs mean for the counts is nothing, and what
+// they mean for the lists below is that all three have to be declared or
+// assertExpectedForeignKeys refuses to run.
+//
+// Its application_id key is the one foreign key here that does NOT cascade
+// (ON DELETE SET NULL since migration 1798300000000, ticket 945e806) -- see
+// EXPECTED_SET_NULL_FOREIGN_KEYS for why, and why it changes nothing about
+// what this script deletes or counts.
 //
 // (magic_link_tokens also cascaded but was dropped by
 // 1796316189146_drop-magic-link-tokens.ts.) Anonymous resume uploads that
@@ -235,9 +240,9 @@ export const EXPECTED_CASCADE_FOREIGN_KEYS: readonly string[] = [
   "applications.user_id -> users",
   // Ticket d558d48's two email-import tables. `email_import_messages` has
   // THREE parents (its user, its scan, and -- once approved -- the
-  // application it created), and all three cascade; see that migration's
-  // header on the sharp edge of the scan_id one.
-  "email_import_messages.application_id -> applications",
+  // application it created); see that migration's header on the sharp edge
+  // of the scan_id one. Two of the three cascade -- the third is in
+  // EXPECTED_SET_NULL_FOREIGN_KEYS below.
   "email_import_messages.scan_id -> email_import_scans",
   "email_import_messages.user_id -> users",
   "email_import_scans.user_id -> users",
@@ -251,6 +256,30 @@ export const EXPECTED_CASCADE_FOREIGN_KEYS: readonly string[] = [
   "tailored_resumes.application_id -> applications",
   "tailored_resumes.resume_id -> resumes",
   "voluntary_disclosures.user_id -> users",
+];
+
+/**
+ * The foreign keys into user data that are deliberately NOT ON DELETE
+ * CASCADE. Exactly one, and it is a decision with a ticket behind it.
+ *
+ * `email_import_messages.application_id` became ON DELETE SET NULL in
+ * migration 1798300000000 (ticket 945e806), because cascading destroyed the
+ * classifier verdict that was paid for to find the application -- so
+ * deleting an application made the next scan re-fetch that email, pay to
+ * classify it a second time, and offer the same row straight back. See that
+ * migration's header for the full argument.
+ *
+ * IT CHANGES NOTHING FOR THIS SCRIPT. `email_import_messages` carries its own
+ * `user_id` with a direct CASCADE to `users`, so every one of this user's
+ * message rows is still removed by deleting the user; this FK was only ever
+ * an additional route to the same deletion. The counts below are unaffected
+ * for the same reason.
+ *
+ * Kept as its own list rather than by softening the check: anything else that
+ * stops cascading is still drift, and this script still refuses to run on it.
+ */
+export const EXPECTED_SET_NULL_FOREIGN_KEYS: readonly string[] = [
+  "email_import_messages.application_id -> applications",
 ];
 
 const USER_DATA_TABLES = [
@@ -282,8 +311,12 @@ const USER_DATA_TABLES = [
 
 /**
  * Refuses to go on unless the foreign keys into the user's data are exactly
- * EXPECTED_CASCADE_FOREIGN_KEYS, each ON DELETE CASCADE. Without this, the
- * printed counts could silently leave out a table added later.
+ * EXPECTED_CASCADE_FOREIGN_KEYS plus EXPECTED_SET_NULL_FOREIGN_KEYS, with
+ * each one's ON DELETE action being the one its list names. Without this, the
+ * printed counts could silently leave out a table added later -- and a key
+ * that quietly stopped cascading would leave rows behind that the recount at
+ * the end would then (correctly) refuse the whole delete over, with no
+ * explanation of which key changed.
  */
 async function assertExpectedForeignKeys(client: PoolClient): Promise<void> {
   const result = await client.query<{ fk: string; on_delete: string }>(
@@ -300,18 +333,29 @@ async function assertExpectedForeignKeys(client: PoolClient): Promise<void> {
     [USER_DATA_TABLES],
   );
   const found = result.rows.map((row) => row.fk);
-  const notCascading = result.rows.filter((row) => row.on_delete !== "c").map((row) => row.fk);
-  const expected = [...EXPECTED_CASCADE_FOREIGN_KEYS].sort();
+  // 'c' is CASCADE and 'n' is SET NULL, per pg_constraint.confdeltype. Each
+  // key is checked against the action ITS OWN list promises, so a cascading
+  // key that silently became SET NULL is caught just as loudly as the
+  // reverse -- which is the point of keeping two lists rather than one list
+  // and a relaxed check.
+  const wrongAction = result.rows
+    .filter((row) =>
+      EXPECTED_SET_NULL_FOREIGN_KEYS.includes(row.fk)
+        ? row.on_delete !== "n"
+        : row.on_delete !== "c",
+    )
+    .map((row) => row.fk);
+  const expected = [...EXPECTED_CASCADE_FOREIGN_KEYS, ...EXPECTED_SET_NULL_FOREIGN_KEYS].sort();
   const unexpected = found.filter((fk) => !expected.includes(fk));
   const missing = expected.filter((fk) => !found.includes(fk));
-  if (unexpected.length > 0 || missing.length > 0 || notCascading.length > 0) {
+  if (unexpected.length > 0 || missing.length > 0 || wrongAction.length > 0) {
     throw new ResetUserError(
       [
         "Refusing to run: the database's foreign keys into user data are not the ones this script was written for, so its counts (or the delete itself) would not be trustworthy. Nothing was changed.",
         unexpected.length > 0 ? `  Unexpected: ${unexpected.join("; ")}` : "",
         missing.length > 0 ? `  Missing: ${missing.join("; ")}` : "",
-        notCascading.length > 0 ? `  Not ON DELETE CASCADE: ${notCascading.join("; ")}` : "",
-        "Update EXPECTED_CASCADE_FOREIGN_KEYS and the counts in scripts/reset-user.ts to match the migrations, then re-run.",
+        wrongAction.length > 0 ? `  Wrong ON DELETE action: ${wrongAction.join("; ")}` : "",
+        "Update EXPECTED_CASCADE_FOREIGN_KEYS / EXPECTED_SET_NULL_FOREIGN_KEYS and the counts in scripts/reset-user.ts to match the migrations, then re-run.",
       ]
         .filter((line) => line !== "")
         .join("\n"),

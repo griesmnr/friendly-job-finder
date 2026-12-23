@@ -1,4 +1,5 @@
 import type { ApplicationStatus, StatusEventSource } from "@friendly-job-finder/shared";
+import type { PoolClient } from "pg";
 import { getPool } from "../../db/client.js";
 import { findApplicationMatchesForEmailImport } from "../../db/queries.js";
 import type { Application, ApplicationOrigin } from "../../db/types.js";
@@ -54,6 +55,19 @@ export interface EmailImportMessage {
   senderDomain: string | null;
   receivedAt: Date;
   applicationId: string | null;
+  /**
+   * When the user deleted the application this message was approved into
+   * (ticket 945e806) -- NULL for every other row.
+   *
+   * THE FLAG THAT KEEPS DELETE FROM BEING A LOOP. The row survives the
+   * delete (the FK is ON DELETE SET NULL as of migration 1798300000000), so
+   * the message stays examined and is never re-fetched or re-classified;
+   * this says it must not be OFFERED again either, which the row's shape
+   * alone cannot say -- `verdict = 'application'` with a null
+   * `application_id` is otherwise exactly an unapproved candidate. Read by
+   * buildEmailImportScanResponse and by approve-one.
+   */
+  applicationDeletedAt: Date | null;
 }
 
 /**
@@ -134,12 +148,14 @@ interface MessageRow {
   sender_domain: string | null;
   received_at: Date;
   application_id: string | null;
+  application_deleted_at: Date | null;
 }
 
 const MESSAGE_SELECT = `id::text AS id, user_id::text AS user_id, scan_id::text AS scan_id,
                         gmail_message_id, verdict, uncertain_reason, category,
                         application_confidence, company, role, sender, sender_domain,
-                        received_at, application_id::text AS application_id`;
+                        received_at, application_id::text AS application_id,
+                        application_deleted_at`;
 
 function mapMessageRow(row: MessageRow): EmailImportMessage {
   return {
@@ -157,6 +173,7 @@ function mapMessageRow(row: MessageRow): EmailImportMessage {
     senderDomain: row.sender_domain,
     receivedAt: row.received_at,
     applicationId: row.application_id,
+    applicationDeletedAt: row.application_deleted_at,
   };
 }
 
@@ -395,6 +412,78 @@ export async function listEmailImportMessagesForScan(
   return result.rows.map(mapMessageRow);
 }
 
+/**
+ * MARKS EVERY IMPORTED MESSAGE THAT CREATED THIS APPLICATION AS ONE WHOSE
+ * APPLICATION THE USER DELETED (ticket 945e806), and reports how many.
+ *
+ * Takes the deleting transaction's own client, not the pool, and that is the
+ * whole point: it must run in the SAME transaction as the DELETE, so there is
+ * no instant in which the application is gone and the message still looks
+ * approvable. src/applications/delete.ts is its only caller.
+ *
+ * -----------------------------------------------------------------------
+ * IT IS NOT SCOPED BY USER, AND THAT IS ONLY SAFE BECAUSE OF ITS CALLER
+ * -----------------------------------------------------------------------
+ *
+ * Every other per-user query in this module puts `user_id` in the WHERE
+ * clause, deliberately and for a stated reason. This one does not, and it is
+ * the exception rather than an oversight: `applications.id` is a uuid with
+ * exactly one owner, and deleteApplication has ALREADY established in this
+ * same transaction -- with `SELECT id FROM applications WHERE id = $1 AND
+ * user_id = $2 FOR UPDATE` -- that this id belongs to the caller. Adding
+ * `user_id` here would re-check a fact the gate has already proven, and would
+ * read as though the gate were optional.
+ *
+ * SO DO NOT CALL IT FROM ANYWHERE THAT GATE DOES NOT PRECEDE IT, and do not
+ * copy the statement to a context with no such gate -- an unscoped
+ * `WHERE application_id = $1` reached with an id the caller has not been
+ * shown to own would mark another account's imported message. If a second
+ * caller ever needs this, give it the `user_id` parameter rather than
+ * trusting it to have run the same check.
+ *
+ * IT CLEARS `application_id` ITSELF rather than leaving that to the FK's ON
+ * DELETE SET NULL, and it has to: a Postgres CHECK is evaluated at the end of
+ * the STATEMENT, not of the transaction, and `application_deleted_check`
+ * requires `application_id IS NULL` on any marked row. Setting only the
+ * timestamp and letting the DELETE's cascade null the column a statement
+ * later fails that check immediately -- measured, not reasoned: the first
+ * run of test/delete-application.test.ts against this function raised
+ * `violates check constraint "email_import_messages_application_deleted_check"`.
+ *
+ * The FK action is still the load-bearing half of the schema change, and it
+ * is still doing a job this statement cannot: it is what keeps the ROW alive
+ * (with its paid-for verdict) for any OTHER path that deletes an application
+ * -- a raw `DELETE FROM applications`, a future bulk delete, a script. This
+ * function is what additionally makes such a row un-offerable, and only the
+ * paths that call it get that.
+ *
+ * `AND application_deleted_at IS NULL` makes it idempotent: a second delete
+ * of the same id (impossible today -- the application is gone -- but free to
+ * guarantee) cannot move the timestamp forward.
+ *
+ * WHAT IT DOES NOT TOUCH, deliberately: messages that were never approved
+ * because dedup said this application already tracked them (approve-one's
+ * `duplicate` outcome leaves `application_id` NULL). They are a different
+ * message about an application that genuinely no longer exists, and marking
+ * them would be dismissing mail the user never acted on. The consequence is
+ * worth naming: a titled candidate suppressed as "already tracked" by the
+ * application being deleted here becomes offerable again on the next scan.
+ * Nicole's actual duplicate rows are untitled, and an unknown role never
+ * dedups (ticket a4a782c), so none of her cases take that path.
+ */
+export async function markEmailImportMessagesApplicationDeleted(
+  client: Pick<PoolClient, "query">,
+  applicationId: string,
+): Promise<number> {
+  const result = await client.query(
+    `UPDATE email_import_messages
+     SET application_deleted_at = now(), application_id = NULL, updated_at = now()
+     WHERE application_id = $1 AND application_deleted_at IS NULL`,
+    [applicationId],
+  );
+  return result.rowCount ?? 0;
+}
+
 /** One candidate by id, scoped to its owner -- same reasoning as
  * getEmailImportScan on why user_id is in the WHERE clause. */
 export async function getEmailImportMessage(
@@ -412,6 +501,16 @@ export type ApproveEmailImportCandidateResult =
   | { outcome: "created"; application: Application; status: ApplicationStatus }
   | { outcome: "already_approved"; applicationId: string }
   | { outcome: "duplicate"; applicationId: string }
+  /**
+   * This message WAS approved and the user then deleted the application it
+   * created (ticket 945e806), so it must not create a second one.
+   *
+   * Its own variant, not folded into `already_approved`: there is no
+   * application id to report any more, and the two mean opposite things to
+   * a client -- "here is the row you already have" versus "this is gone on
+   * purpose and is not coming back".
+   */
+  | { outcome: "application_deleted" }
   /** The row was gone by the time the lock was taken. Its own variant rather
    * than a sentinel id, so the route cannot accidentally treat "vanished" as
    * "already approved by application ''". */
@@ -472,8 +571,11 @@ export async function approveEmailImportCandidate(
   try {
     await client.query("BEGIN");
 
-    const locked = await client.query<{ application_id: string | null }>(
-      `SELECT application_id::text AS application_id
+    const locked = await client.query<{
+      application_id: string | null;
+      application_deleted_at: Date | null;
+    }>(
+      `SELECT application_id::text AS application_id, application_deleted_at
        FROM email_import_messages
        WHERE id = $1 AND user_id = $2
        FOR UPDATE`,
@@ -490,6 +592,17 @@ export async function approveEmailImportCandidate(
     if (existingApplicationId !== null) {
       await client.query("ROLLBACK");
       return { outcome: "already_approved", applicationId: existingApplicationId };
+    }
+    // THE OTHER HALF OF "DELETE IS FINAL" (ticket 945e806), and it is
+    // checked HERE rather than only in the route because this is the only
+    // place that holds the row lock. A client holding a candidate list from
+    // before the delete -- or a click that raced the delete itself -- would
+    // otherwise create a second application from the very message whose
+    // application the user just removed, which is the same loop the scan
+    // response's exclusion closes, reached through a different door.
+    if (locked.rows[0].application_deleted_at !== null) {
+      await client.query("ROLLBACK");
+      return { outcome: "application_deleted" };
     }
 
     // ed55128's rule, not a second one -- and run on THIS client so it reads

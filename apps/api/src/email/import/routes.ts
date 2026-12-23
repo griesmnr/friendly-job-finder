@@ -480,6 +480,23 @@ export function registerEmailImportRoutes(
           });
         }
 
+        if (result.outcome === "application_deleted") {
+          // Ticket 945e806: this message WAS approved and the user then
+          // deleted the application it created. Approving again would
+          // recreate exactly the row she removed, which is the loop delete
+          // exists to avoid -- reached here rather than through a re-scan,
+          // by a client holding a candidate list from before the delete.
+          //
+          // 409, not 404: the candidate exists and this account owns it.
+          // Saying "no such candidate" would be a lie that invites a reload
+          // and another attempt.
+          return reply.code(409).send({
+            error: "application_deleted",
+            message:
+              "The application created from this email was deleted, so it will not be created again.",
+          } satisfies ErrorBody);
+        }
+
         if (result.outcome === "not_found") {
           // The row was deleted between the read above and the lock.
           return reply.code(404).send({

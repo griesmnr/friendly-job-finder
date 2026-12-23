@@ -1558,6 +1558,9 @@ export interface EmailImportScanResponse {
   uncertainCount: number;
   notApplicationCount: number;
   approvedCount: number;
+  /** Candidates whose approved application the user has since deleted
+   * (ticket 945e806) -- examined, paid for, and never offered again. */
+  applicationDeletedCount: number;
   alreadyTrackedCount: number;
   skippedCount: number;
   outOfWindowCount: number;

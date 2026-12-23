@@ -7,6 +7,7 @@ import pg from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   EXPECTED_CASCADE_FOREIGN_KEYS,
+  EXPECTED_SET_NULL_FOREIGN_KEYS,
   ResetUserError,
   type UserDataCounts,
   isEntryPoint,
@@ -646,7 +647,25 @@ describe("resetUser safety checks", () => {
     await seedUser(TARGET, 1);
     const result = await resetUser(pool, TARGET, { confirm: false });
     expect(result.mode).toBe("dry-run");
-    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(21);
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(20);
+    // Ticket 945e806: email_import_messages.application_id is the one foreign
+    // key into user data that deliberately does NOT cascade (migration
+    // 1798300000000 made it ON DELETE SET NULL, so deleting an application
+    // keeps the classifier verdict that was paid for to find it). It is still
+    // DECLARED -- the guard refuses to run on any key it does not know about,
+    // whatever that key's action -- and it is declared in the list that says
+    // which action to expect, so a key that silently stopped cascading is
+    // still caught.
+    expect(EXPECTED_SET_NULL_FOREIGN_KEYS).toEqual([
+      "email_import_messages.application_id -> applications",
+    ]);
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).not.toContain(
+      "email_import_messages.application_id -> applications",
+    );
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain(
+      "email_import_messages.scan_id -> email_import_scans",
+    );
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain("email_import_messages.user_id -> users");
     // search_runs (ticket 615f83c) is known, so the guard does not refuse
     // with "Unexpected: search_runs.user_id -> users", and its rows are
     // counted.

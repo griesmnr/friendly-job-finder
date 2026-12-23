@@ -3746,6 +3746,12 @@ describe("DashboardPage", () => {
         // this same cluster -- included here so this guard covers it too,
         // not just the three buttons that predate it.
         "tailor-resume-button",
+        // Ticket 945e806 added a fifth (delete-application-button) -- the
+        // destructive one, and the only one shown on every row regardless of
+        // status. Included for the same reason: this guard has to cover every
+        // button in the cluster, not the ones that happened to exist when it
+        // was written.
+        "delete-application-button",
         "status-badge",
       ]) {
         expect(screen.getByTestId(testId).parentElement).toBe(actionsDiv);
@@ -3753,12 +3759,13 @@ describe("DashboardPage", () => {
       // Belt-and-suspenders against a variant that nests through MULTIPLE
       // nested wrapper divs rather than just one: no element strictly
       // between an action element and the actions cluster div.
-      // 6, not 5: ticket e270207 added one more direct child -- the
-      // forced-line-break span right before the badge (see the next
-      // test). It is not an action element itself, which is why it isn't
-      // in the testId list looped above, but it IS a sibling of
-      // everything else in this cluster, not a wrapper around any of it.
-      expect(actionsDiv.children.length).toBe(6);
+      // 7, not 5: ticket e270207 added one direct child that is not an
+      // action element -- the forced-line-break span right before the badge
+      // (see the next test), which is why it isn't in the testId list looped
+      // above but IS a sibling of everything else in this cluster rather than
+      // a wrapper around any of it -- and ticket 945e806 added the Delete
+      // button, which is.
+      expect(actionsDiv.children.length).toBe(7);
     });
 
     it("forces the status badge onto its own trailing line with a flex-basis:100% break, so the badge can never share the buttons' first line and therefore can never push a BUTTON onto a second line either (ticket e270207)", () => {
@@ -8484,6 +8491,7 @@ describe("DashboardPage", () => {
         uncertainCount: 0,
         notApplicationCount: 0,
         approvedCount: 0,
+        applicationDeletedCount: 0,
         alreadyTrackedCount: 0,
         skippedCount: 0,
         outOfWindowCount: 0,
@@ -10194,6 +10202,291 @@ describe("DashboardPage", () => {
         expect(screen.getAllByTestId("application-row")).toHaveLength(1);
       });
       expect(screen.getByTestId("application-row")).toHaveTextContent("Stripe");
+    });
+  });
+  // -------------------------------------------------------------------
+  // Deleting an application (ticket 945e806)
+  // -------------------------------------------------------------------
+  //
+  // Nothing in this app could remove an application before this ticket, and
+  // Nicole holds roughly six rows she has positively identified as wrong
+  // (ticket 7e57bb7: eight Google rows against three real applications, plus
+  // a duplicated Dropbox pair). "Collapse them into one record" IS delete --
+  // the row to keep already holds everything worth keeping.
+  //
+  // The acceptance criterion these tests exist for is the CONFIRMATION COPY:
+  // it must name the company AND the role, including when the role is
+  // unknown. Her tracker has one company appearing eleven times with eleven
+  // different roles, so "Delete this application?" alone identifies nothing.
+  describe("deleting an application", () => {
+    /** 204 No Content -- what DELETE /applications/:id actually answers. */
+    function noContent(): Response {
+      return new Response(null, { status: 204 });
+    }
+
+    /**
+     * Answers every GET with the applications body (the coarse pattern the
+     * rest of this file uses) and the DELETE with whatever this test wants.
+     * Returns the mock so a test can assert that no DELETE was sent at all,
+     * which is the only way to prove "cancel deletes nothing".
+     */
+    function mockFetchForDelete(
+      body: ListApplicationsResponse,
+      deleteResponse: () => Response = noContent,
+    ): ReturnType<typeof vi.fn> {
+      const fetchMock = vi
+        .fn()
+        .mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+          if (init?.method === "DELETE") return Promise.resolve(deleteResponse());
+          return Promise.resolve(jsonResponse(body));
+        });
+      vi.stubGlobal("fetch", fetchMock);
+      return fetchMock;
+    }
+
+    function deleteCalls(fetchMock: ReturnType<typeof vi.fn>): unknown[][] {
+      return fetchMock.mock.calls.filter(
+        (call) => (call[1] as RequestInit | undefined)?.method === "DELETE",
+      );
+    }
+
+    /** Mounts the dashboard and opens the confirmation for its first row.
+     * Only for single-row fixtures: `getByTestId("application-list")` is
+     * deliberately the singular form, so a second mounted dashboard fails
+     * loudly here rather than silently asserting against the wrong one. */
+    async function openDialogFor(body: ListApplicationsResponse): Promise<void> {
+      render(<DashboardPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("application-list")).toBeInTheDocument();
+      });
+      fireEvent.click(screen.getByTestId("delete-application-button"));
+      await waitFor(() => {
+        expect(screen.getByTestId("delete-application-dialog")).toBeInTheDocument();
+      });
+    }
+
+    it.each(APPLICATION_STATUSES)(
+      "offers Delete on a row whose status is %s -- a wrong row is wrong whatever stage it is at",
+      (status) => {
+        render(
+          <ApplicationRow
+            application={makeApplication({ currentStatus: status })}
+            applicationPreferencesConfigured={true}
+            onMarkedNotInterested={() => {}}
+            onStatusConflict={async () => {}}
+          />,
+        );
+
+        // Unlike "Not interested", which apps/api restricts to the two
+        // pre-apply stages, this is offered everywhere: Nicole's own
+        // duplicate pair is one `rejected` row and one `applied` row, and a
+        // status gate would leave exactly those unremovable.
+        expect(screen.getByTestId("delete-application-button")).toBeInTheDocument();
+      },
+    );
+
+    it("does nothing at all until the confirmation is confirmed", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [makeApplication({ id: "1", company: "Acme Co" })],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      const fetchMock = mockFetchForDelete(body);
+
+      render(<DashboardPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("application-list")).toBeInTheDocument();
+      });
+
+      // The button alone sends nothing.
+      expect(screen.queryByTestId("delete-application-dialog")).not.toBeInTheDocument();
+      fireEvent.click(screen.getByTestId("delete-application-button"));
+      await waitFor(() => {
+        expect(screen.getByTestId("delete-application-dialog")).toBeInTheDocument();
+      });
+      expect(deleteCalls(fetchMock)).toHaveLength(0);
+      expect(screen.getByTestId("application-row")).toBeInTheDocument();
+    });
+
+    it("names the company AND the role in the confirmation, and says what else goes with it", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Acme Co", role: "Senior Widget Engineer" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      mockFetchForDelete(body);
+      await openDialogFor(body);
+
+      // THE ACCEPTANCE CRITERION. Both, on one line, the way the import list
+      // names a candidate.
+      const subject = screen.getByTestId("delete-application-subject");
+      expect(subject).toHaveTextContent("Acme Co");
+      expect(subject).toHaveTextContent("Senior Widget Engineer");
+
+      // And the cascade, stated BEFORE the click rather than discovered
+      // after it: a user removing a duplicate loses its score history too.
+      const dialog = screen.getByTestId("delete-application-dialog");
+      expect(dialog).toHaveTextContent("status history");
+      expect(dialog).toHaveTextContent("match scores");
+      expect(dialog).toHaveTextContent("tailored resumes");
+      expect(dialog).toHaveTextContent("can't be undone");
+    });
+
+    it("names the role as an explicit unknown rather than trailing off after the company", async () => {
+      // 32 of Nicole's 136 applications have no title, and those are exactly
+      // the ones she needs to remove (ticket 7e57bb7). A confirmation that
+      // read "Google -- " would be worse than useless here.
+      const body: ListApplicationsResponse = {
+        applications: [makeApplication({ id: "1", company: "Google", role: null })],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      mockFetchForDelete(body);
+      await openDialogFor(body);
+
+      const subject = screen.getByTestId("delete-application-subject");
+      expect(subject).toHaveTextContent("Google");
+      expect(subject).toHaveTextContent(UNKNOWN_ROLE_LABEL);
+    });
+
+    it("tells an imported row that the email it came from will not be offered again", async () => {
+      // The one question an imported row actually raises -- "will it come
+      // back on the next scan?" -- answered where she is deciding, not in a
+      // migration header. (It will not: the message row survives the delete
+      // marked as examined and dismissed.)
+      const body: ListApplicationsResponse = {
+        applications: [makeApplication({ id: "1", company: "Dropbox", origin: "email" })],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      mockFetchForDelete(body);
+      await openDialogFor(body);
+
+      expect(screen.getByTestId("delete-application-email-note")).toHaveTextContent(
+        "won't offer it again",
+      );
+    });
+
+    it("says nothing about email for a row she typed herself", async () => {
+      // There is no email behind an `origin: "app"` row, so a sentence about
+      // future scans would be noise on the one screen that has to be read.
+      const body: ListApplicationsResponse = {
+        applications: [makeApplication({ id: "1", company: "Dropbox", origin: "app" })],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      mockFetchForDelete(body);
+      await openDialogFor(body);
+
+      expect(screen.queryByTestId("delete-application-email-note")).not.toBeInTheDocument();
+    });
+
+    it.each([
+      ["Cancel", () => fireEvent.click(screen.getByTestId("cancel-delete-application"))],
+      ["the backdrop", () => fireEvent.click(screen.getByTestId("delete-application-backdrop"))],
+      [
+        "Escape",
+        () => fireEvent.keyDown(screen.getByTestId("delete-application-dialog"), { key: "Escape" }),
+      ],
+    ])("closes without deleting anything when dismissed via %s", async (_name, dismiss) => {
+      const body: ListApplicationsResponse = {
+        applications: [makeApplication({ id: "1", company: "Acme Co" })],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      const fetchMock = mockFetchForDelete(body);
+      await openDialogFor(body);
+
+      dismiss();
+
+      await waitFor(() => {
+        expect(screen.queryByTestId("delete-application-dialog")).not.toBeInTheDocument();
+      });
+      expect(deleteCalls(fetchMock)).toHaveLength(0);
+      // The row is still on screen -- cancel is the safe default in every
+      // direction.
+      expect(screen.getByTestId("application-row")).toBeInTheDocument();
+    });
+
+    it("deletes the row on confirm and takes it off the list without a refetch", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "doomed", company: "Google", role: null }),
+          makeApplication({ id: "keep", company: "Toast", role: "Engineer" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+      const fetchMock = mockFetchForDelete(body);
+
+      render(<DashboardPage />);
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+      fireEvent.click(screen.getAllByTestId("delete-application-button")[0]);
+      await waitFor(() => {
+        expect(screen.getByTestId("delete-application-dialog")).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByTestId("confirm-delete-application"));
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+      expect(screen.queryByTestId("delete-application-dialog")).not.toBeInTheDocument();
+      expect(screen.getByTestId("application-row")).toHaveTextContent("Toast");
+
+      // One DELETE, aimed at the row she picked -- the mocked GET still
+      // returns BOTH applications, so a row that came back would mean this
+      // page had refetched over its own local update.
+      const calls = deleteCalls(fetchMock);
+      expect(calls).toHaveLength(1);
+      expect(String(calls[0][0])).toContain("/applications/doomed");
+    });
+
+    it("keeps the row and says so when the delete fails", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [makeApplication({ id: "1", company: "Acme Co" })],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      mockFetchForDelete(body, () =>
+        jsonResponse({ error: "internal_error", message: "nope" }, 500),
+      );
+      await openDialogFor(body);
+
+      fireEvent.click(screen.getByTestId("confirm-delete-application"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("delete-application-error")).toBeInTheDocument();
+      });
+      // Still open, still offering the same decision, and the row is still
+      // there -- nothing was removed on a failure.
+      expect(screen.getByTestId("delete-application-dialog")).toBeInTheDocument();
+      expect(screen.getByTestId("application-row")).toBeInTheDocument();
+    });
+
+    it("treats a 404 as already deleted rather than as an error", async () => {
+      // Another tab got there first, or a double submit raced itself. The
+      // end state she asked for is the end state she has, so complaining
+      // about an application that no longer exists either way would be
+      // noise.
+      const body: ListApplicationsResponse = {
+        applications: [makeApplication({ id: "1", company: "Acme Co" })],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      mockFetchForDelete(body, () =>
+        jsonResponse(
+          {
+            error: "application_not_found",
+            message: "No application with that id exists for this account.",
+          },
+          404,
+        ),
+      );
+      await openDialogFor(body);
+
+      fireEvent.click(screen.getByTestId("confirm-delete-application"));
+
+      await waitFor(() => {
+        expect(screen.queryByTestId("application-row")).not.toBeInTheDocument();
+      });
+      expect(screen.queryByTestId("delete-application-dialog")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("delete-application-error")).not.toBeInTheDocument();
     });
   });
 });

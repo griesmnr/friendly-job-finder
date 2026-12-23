@@ -11,6 +11,7 @@ import { motion } from "framer-motion";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { ErrorBoundary } from "@/components/ErrorBoundary";
+import { DeleteApplicationDialog } from "@/components/dashboard/DeleteApplicationDialog";
 import { EmailToolsSection } from "@/components/dashboard/EmailToolsSection";
 import { ResumeScoreBars } from "@/components/dashboard/ResumeScoreBars";
 import {
@@ -601,6 +602,13 @@ export default function DashboardPage() {
   const [tailoringApplication, setTailoringApplication] = useState<ApplicationResponse | null>(
     null,
   );
+
+  // Ticket 945e806: which application (if any) the delete confirmation is
+  // open for. Same shape and same reasoning as `tailoringApplication` above
+  // -- one dialog for the whole page (only one can ever be open), holding the
+  // application object so the dialog can name the company and the role
+  // without looking the row back up.
+  const [deletingApplication, setDeletingApplication] = useState<ApplicationResponse | null>(null);
 
   // Ticket 900a49f: bumped every time the tailoring dialog closes, and
   // handed to every ApplicationRow as a dependency of its own
@@ -1787,6 +1795,37 @@ export default function DashboardPage() {
   }
 
   /**
+   * Drops one deleted application from local state (ticket 945e806), so the
+   * row -- and the counts, funnel, summary and pills derived from
+   * `applications` below -- reflect the delete immediately without a full
+   * refetch.
+   *
+   * REMOVES rather than rewrites, which is the one way this differs from
+   * handleMarkedNotInterested above: "not interested" appends a status event
+   * to a row that is still there, while this row is gone from the server
+   * entirely. A refetch would also work and would cost a round trip for an
+   * answer this page already knows.
+   *
+   * It bumps BOTH refetch sequence refs for exactly the reason that function
+   * documents: this is a direct local write to `applications`, so a
+   * `refetchApplications` (or a slow initial `loadApplications`) issued
+   * BEFORE this moment but resolving after it would otherwise look "latest"
+   * and put the deleted row back on screen. See `refetchSequenceRef`'s and
+   * `lastAppliedSequenceRef`'s own doc comments above.
+   */
+  function handleApplicationDeleted(applicationId: string) {
+    refetchSequenceRef.current += 1;
+    lastAppliedSequenceRef.current = refetchSequenceRef.current;
+    // A plain, single assignment outside any `setApplications` updater, for
+    // the StrictMode reason handleMarkedNotInterested's comment spells out:
+    // an updater function may be invoked more than once per commit, so
+    // `applicationsRef` must not be written inside one.
+    const next = applications.filter((application) => application.id !== applicationId);
+    applicationsRef.current = next;
+    setApplications(next);
+  }
+
+  /**
    * Re-fetches the full applications list and replaces local state with
    * whatever the server currently reports. Used when a dismiss attempt
    * 409s (ineligible_status): that means this row's assumed eligibility
@@ -2583,6 +2622,7 @@ export default function DashboardPage() {
                       // "never mistake null for a real answer" posture as
                       // the nudge's own render condition above.
                       applicationPreferencesConfigured={applicationPreferencesConfigured === true}
+                      onDeleteApplication={setDeletingApplication}
                       onMarkedNotInterested={handleMarkedNotInterested}
                       onStatusConflict={refetchApplications}
                       onTailorResume={setTailoringApplication}
@@ -2604,6 +2644,20 @@ export default function DashboardPage() {
         own `fixed inset-0` always covers the real viewport, regardless of
         where either animation is mid-flight.
       */}
+      {/*
+        Ticket 945e806. A sibling of the page content for the same reason the
+        tailoring dialog below is one: both animate under `motion.div`
+        ancestors, and a `fixed` descendant of a transformed ancestor is
+        positioned against THAT ancestor rather than the viewport.
+      */}
+      {deletingApplication ? (
+        <DeleteApplicationDialog
+          key={deletingApplication.id}
+          application={deletingApplication}
+          onClose={() => setDeletingApplication(null)}
+          onDeleted={handleApplicationDeleted}
+        />
+      ) : null}
       {tailoringApplication ? (
         <TailoredResumeDialog
           key={tailoringApplication.id}
@@ -2651,6 +2705,7 @@ export function ApplicationRow({
   application,
   applicationPreferencesConfigured,
   isApplyBotBusy = false,
+  onDeleteApplication = () => {},
   onMarkedNotInterested,
   onStatusConflict,
   onTailorResume = () => {},
@@ -2675,6 +2730,15 @@ export function ApplicationRow({
    * its value in at the one call site where ApplicationRow is rendered.
    */
   isApplyBotBusy?: boolean;
+  /**
+   * Ticket 945e806: opens the delete confirmation for THIS application.
+   * Owned by DashboardPage (one dialog for the whole page, not one per row),
+   * exactly like `onTailorResume` below -- and, like it, defaulted to a no-op
+   * so the many existing tests that mount this row directly rather than
+   * through DashboardPage do not all need updating for a button they are not
+   * exercising.
+   */
+  onDeleteApplication?: (application: ApplicationResponse) => void;
   onMarkedNotInterested: (applicationId: string, event: ApplicationStatusEventResponse) => void;
   /** Called on a 409 (ineligible_status) response -- see its definition in DashboardPage for why. */
   onStatusConflict: () => Promise<void>;
@@ -3161,6 +3225,34 @@ export function ApplicationRow({
               Tailor resume
             </Button>
           ) : null}
+          {/*
+            Ticket 945e806: the only way to remove an application, and the
+            last button in the cluster on purpose -- it is the destructive
+            one, so it does not sit where a mis-aimed click lands on the way
+            to "Tailor resume".
+
+            ON EVERY ROW, with no status gate at all, unlike "Not interested"
+            above. A wrong row is wrong whatever status it carries: Nicole's
+            actual cases include one correctly `rejected` and one `applied`
+            (ticket 7e57bb7's Dropbox pair), and gating this on status would
+            leave exactly the rows she asked to remove unremovable. The
+            protection against a mis-click is the confirmation dialog, which
+            names the company and the role -- not a hidden button.
+
+            `ghost`, like its neighbours, rather than a red button on all 136
+            rows: the destructive styling belongs on the confirm step, where
+            it is the one thing being decided.
+          */}
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-11 text-muted-foreground hover:text-destructive sm:h-9"
+            data-testid="delete-application-button"
+            onClick={() => onDeleteApplication(application)}
+          >
+            Delete
+          </Button>
           {/*
             Ticket e270207: Nicole's own priority, verbatim -- "i really
             want the buttons to be in the same place vertically with

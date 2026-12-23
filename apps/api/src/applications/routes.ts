@@ -17,6 +17,7 @@ import {
 } from "../db/queries.js";
 import type { ApplicationResumeScore } from "../db/types.js";
 import { requireResume } from "../resumes/routes.js";
+import { deleteApplication } from "./delete.js";
 
 // The response types (ApplicationResponse, ApplicationResumeScoreResponse,
 // ApplicationStatusEventResponse, ListApplicationsResponse,
@@ -384,6 +385,70 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
         source: result.event.source,
         rawNote: result.event.rawNote,
       } satisfies ApplicationStatusEventResponse;
+    },
+  );
+
+  /**
+   * Deletes one of the signed-in user's applications, FINALLY (ticket
+   * 945e806). The dashboard's "Delete" button, behind a confirmation that
+   * names the company and the role, is its only caller.
+   *
+   * Nothing in this app could remove an application before this route
+   * existed, which made a standing justification across three merged tickets
+   * only half true: ed55128 errs toward creating a duplicate rather than
+   * merging because "a wrong duplicate is visible and deletable while a
+   * wrong merge silently loses a real application". The first half was true;
+   * the second is what this route makes true.
+   *
+   * DELETE, not POST: unlike "not interested" just above -- which APPENDS an
+   * immutable status event and so is honestly a creation -- this removes a
+   * resource and nothing else. 204 with no body for the same reason; there
+   * is no post-delete state of this application to report, and a `{deleted:
+   * true}` body would only invite a client to believe there might be one.
+   *
+   * Same preHandler chain as the two routes above (requireSession then
+   * requireResume): this is dashboard surface, gated exactly the way the
+   * rest of it is.
+   *
+   * WHAT GOES WITH IT, and this is a decision rather than an accident of the
+   * schema -- see src/applications/delete.ts's header and
+   * test/delete-application.test.ts, which pins the list.
+   */
+  app.delete<{ Params: { id: string } }>(
+    "/applications/:id",
+    { preHandler: [requireSession, requireResume] },
+    async (request, reply) => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+
+      if (!UUID_PATTERN.test(request.params.id)) {
+        return badRequest(reply, "invalid_id", "id must be a valid application id.");
+      }
+
+      const result = await deleteApplication(user.id, request.params.id);
+
+      if (!result.ok) {
+        // Deliberately the same response whether the id simply doesn't exist
+        // or belongs to a different user -- never a signal this endpoint
+        // exists under someone else's account. Identical posture, and
+        // identical wording, to the not-interested route above.
+        return reply.code(404).send({
+          error: "application_not_found",
+          message: "No application with that id exists for this account.",
+        });
+      }
+
+      // The id and a count, never the company or the role: an application's
+      // employer and job title are the user's own data and this log line is
+      // not the place for them. `importMessagesMarked` is the one thing
+      // worth having here -- it says whether the delete also closed an
+      // email-import candidate off, which is the part most likely to be
+      // asked about if a deleted row ever appears to come back.
+      request.log.info(
+        { applicationId: request.params.id, importMessagesMarked: result.importMessagesMarked },
+        "application deleted",
+      );
+
+      return reply.code(204).send();
     },
   );
 }
