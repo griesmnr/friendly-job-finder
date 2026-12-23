@@ -6,6 +6,7 @@ import {
   createApplicationFromSearch,
   createUser,
   findApplicationMatchesForEmailImport,
+  findApplicationsWithoutJobUrlByCompanyAndRole,
   getApplicationStatusHistory,
   listApplicationsForUser,
 } from "../src/db/queries.js";
@@ -578,5 +579,204 @@ describe("Nicole's measured shapes, synthetic (ticket ed55128 comment #1)", () =
     );
     expect(matches.map((match) => match.id)).toEqual([imported.id]);
     expect(await applicationsOf(userId)).toHaveLength(1);
+  });
+});
+
+// --------------------------------------------------------------------------
+// TICKET a4a782c: an application whose ROLE IS UNKNOWN, at the two call
+// sites, against a real Postgres.
+//
+// test/application-match-key.test.ts pins the predicate and
+// test/email-import.test.ts proves two such emails reach the dashboard as two
+// rows through the real routes. This file is the middle layer ed55128's own
+// review found missing for the prefix pairs: proof that the CALL SITES
+// honour the rule, which a pure-function test cannot show.
+// --------------------------------------------------------------------------
+
+/**
+ * An imported application with NO job title, inserted the way
+ * approveEmailImportCandidate inserts one.
+ *
+ * Raw SQL rather than createApplication, and that is deliberate on both
+ * counts: createApplication's `role` is still `string`, because POST
+ * /applications is a user typing a row she knows the title of and widening it
+ * would be a product change this ticket does not make -- so the ONLY writer
+ * of a null role is the approve path, and this mirrors its statement. The
+ * approve path itself is exercised end to end in test/email-import.test.ts.
+ */
+async function importedApplicationWithUnknownRole(
+  userId: string,
+  company: string,
+): Promise<Application> {
+  const inserted = await pool.query<{ id: string }>(
+    `INSERT INTO applications (user_id, company, role, notes, job_url, origin)
+     VALUES ($1, $2, NULL, NULL, NULL, 'email')
+     RETURNING id::text AS id`,
+    [userId, company],
+  );
+  await addStatusEvent({
+    applicationId: inserted.rows[0].id,
+    status: "applied",
+    source: "email",
+    rawNote: "Imported from email (application_confirmation)",
+  });
+  const found = (await applicationsOf(userId)).find((a) => a.id === inserted.rows[0].id);
+  if (found === undefined) throw new Error("unknown-role fixture did not round-trip");
+  return found;
+}
+
+describe("an unknown role matches nothing, at both call sites (ticket a4a782c)", () => {
+  it("the import side asked about a NULL role finds nothing, even when an unknown-role row for that company exists", async () => {
+    const userId = await newUser();
+    const existing = await importedApplicationWithUnknownRole(userId, "Affirm");
+    expect(existing.role).toBeNull();
+
+    // THE MERGE TRAP at the call site: this returning the existing row is
+    // what would make the importer count the second email as already tracked
+    // and create nothing for it.
+    expect(await findApplicationMatchesForEmailImport(userId, "Affirm", null)).toEqual([]);
+    // Including under a company spelling that folds to the same key -- the
+    // form the collision would actually take.
+    expect(await findApplicationMatchesForEmailImport(userId, "Affirm, Inc.", null)).toEqual([]);
+  });
+
+  it("the import side asked about a NULL role finds nothing even when a REAL-role row exists for that company", async () => {
+    const userId = await newUser();
+    await importedApplication(userId, "Affirm", "Staff Engineer");
+    expect(await findApplicationMatchesForEmailImport(userId, "Affirm", null)).toEqual([]);
+  });
+
+  it("an unknown-role row is not found by a search for a REAL role at the same company", async () => {
+    const userId = await newUser();
+    await importedApplicationWithUnknownRole(userId, "Affirm");
+    expect(await findApplicationMatchesForEmailImport(userId, "Affirm", "Staff Engineer")).toEqual(
+      [],
+    );
+  });
+
+  // ------------------------------------------------------------------
+  // THE TICKET'S "a real role arrives later" CASE, STATED AND TESTED.
+  //
+  // THE ANSWER: it does NOT upgrade the unknown-role row. The search inserts
+  // its own application and the two sit side by side as a visible duplicate.
+  //
+  // WHY, rather than merely what: nothing here knows the found posting is the
+  // job the untitled email was about. The employer may well have several
+  // openings -- Affirm appears eleven times in Nicole's real export, every
+  // one a different role -- so upgrading would write this posting's URL and
+  // scoring snapshot onto an application it may not describe, irreversibly
+  // and with no sign anything happened. A second row she can see is the
+  // recoverable error; see applicationMatchKey.ts's header on which way the
+  // rule errs, and 945e806 for the delete endpoint that does not exist yet.
+  // ------------------------------------------------------------------
+  it("a search that finds a REAL role for a company with an unknown-role row creates a SECOND application and upgrades nothing", async () => {
+    const userId = await newUser();
+    const unknown = await importedApplicationWithUnknownRole(userId, "Affirm");
+
+    const created = await fromSearch(
+      userId,
+      "Affirm",
+      "Staff Engineer",
+      "https://jobs.affirm.example/staff-1",
+    );
+
+    // A NEW row, not null -- null here would mean the upgrade path claimed it.
+    expect(created).not.toBeNull();
+    expect(created?.role).toBe("Staff Engineer");
+    expect(created?.origin).toBe("app");
+    expect(await applicationsOf(userId)).toHaveLength(2);
+
+    // The unknown-role row is untouched in every respect that matters: still
+    // URL-less, still titleless, still carrying its own history, and with no
+    // posting snapshot stolen from the searched row.
+    const after = (await applicationsOf(userId)).find((a) => a.id === unknown.id);
+    expect(after?.jobUrl).toBeNull();
+    expect(after?.role).toBeNull();
+    expect(after?.origin).toBe("email");
+    expect(await postingDescriptions(unknown.id)).toEqual([]);
+    expect((await getApplicationStatusHistory(unknown.id)).map((e) => e.status)).toEqual([
+      "applied",
+    ]);
+    // And the searched row got its own snapshot, so it is scoreable.
+    expect(await postingDescriptions(created?.id ?? "")).toEqual([POSTING.description]);
+  });
+
+  it("an unknown-role row does not become an AMBIGUOUS candidate either -- a real match beside it still upgrades", async () => {
+    // The distinction between "matches nothing" and "matches everything". If
+    // a null role matched loosely instead of not at all, this search would
+    // see two candidates, call it ambiguous, and insert a third row rather
+    // than upgrading the one application it genuinely belongs to.
+    const userId = await newUser();
+    await importedApplicationWithUnknownRole(userId, "Affirm");
+    const titled = await importedApplication(userId, "Affirm", "Staff Engineer");
+
+    const result = await fromSearch(
+      userId,
+      "Affirm",
+      "Staff Engineer",
+      "https://jobs.affirm.example/staff-1",
+    );
+
+    // null => it upgraded in place rather than inserting.
+    expect(result).toBeNull();
+    expect(await applicationsOf(userId)).toHaveLength(2);
+    const upgraded = (await applicationsOf(userId)).find((a) => a.id === titled.id);
+    expect(upgraded?.jobUrl).toBe("https://jobs.affirm.example/staff-1");
+    expect(await postingDescriptions(titled.id)).toEqual([POSTING.description]);
+  });
+
+  it("two unknown-role rows for one company are two applications, and a later search upgrades neither", async () => {
+    const userId = await newUser();
+    const first = await importedApplicationWithUnknownRole(userId, "Affirm");
+    const second = await importedApplicationWithUnknownRole(userId, "Affirm");
+    expect(first.id).not.toBe(second.id);
+
+    const created = await fromSearch(
+      userId,
+      "Affirm",
+      "Staff Engineer",
+      "https://jobs.affirm.example/staff-1",
+    );
+
+    expect(created).not.toBeNull();
+    const applications = await applicationsOf(userId);
+    expect(applications).toHaveLength(3);
+    expect(applications.filter((a) => a.role === null).map((a) => a.jobUrl)).toEqual([null, null]);
+  });
+
+  it("the tracker import's matcher cannot claim an unknown-role row either", async () => {
+    // findApplicationsWithoutJobUrlByCompanyAndRole compares in SQL, and
+    // `lower(btrim(NULL)) = ...` is NULL rather than true -- so a tracker
+    // entry carrying a real title cannot absorb an untitled row. Already
+    // correct without a change, and asserted here so it stays that way: a
+    // COALESCE or IS NOT DISTINCT FROM "fix" would break it silently.
+    const userId = await newUser();
+    const unknown = await importedApplicationWithUnknownRole(userId, "Affirm");
+    expect(
+      await findApplicationsWithoutJobUrlByCompanyAndRole(userId, "Affirm", "Staff Engineer"),
+    ).toEqual([]);
+    // And the row is still there and still untitled.
+    expect((await applicationsOf(userId)).map((a) => a.id)).toEqual([unknown.id]);
+  });
+
+  it("rows that DO have a role are unaffected: the Stripe case still behaves exactly as ed55128 left it", async () => {
+    const userId = await newUser();
+    const imported = await importedApplication(userId, "Stripe", "Backend Engineer");
+    // An unknown-role row at the SAME company, present throughout, to show it
+    // neither blocks nor is chosen by the upgrade.
+    await importedApplicationWithUnknownRole(userId, "Stripe");
+
+    const result = await fromSearch(
+      userId,
+      "Stripe, Inc.",
+      "Backend Engineer",
+      "https://jobs.stripe.com/backend-1",
+    );
+
+    expect(result).toBeNull();
+    const upgraded = (await applicationsOf(userId)).find((a) => a.id === imported.id);
+    expect(upgraded?.jobUrl).toBe("https://jobs.stripe.com/backend-1");
+    expect(await postingDescriptions(imported.id)).toEqual([POSTING.description]);
+    expect(await applicationsOf(userId)).toHaveLength(2);
   });
 });

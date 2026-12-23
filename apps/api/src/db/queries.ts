@@ -15,7 +15,7 @@ import { openSecret, sealSecret } from "../crypto/secrets.js";
 import type { AiUsageEvent } from "../integrations/anthropic/usage.js";
 import type { ScoredJobFields } from "../matching/scoring.js";
 import { MAX_SELECTED_RESUMES_FOR_SCORING } from "../resumes/config.js";
-import { applicationMatchKey } from "../validation/applicationMatchKey.js";
+import { sameApplication } from "../validation/applicationMatchKey.js";
 import { jobTitleKey } from "../validation/jobTitleKey.js";
 import { getPool } from "./client.js";
 import type {
@@ -53,7 +53,9 @@ interface ApplicationRow {
   id: string;
   user_id: string;
   company: string;
-  role: string;
+  /** NULL when the title is unknown -- ticket a4a782c. See Application.role
+   * in ./types.js for why it is NULL rather than a placeholder. */
+  role: string | null;
   notes: string | null;
   job_url: string | null;
   /** Ticket ed55128. Provenance, not capability -- see ApplicationOrigin. */
@@ -860,6 +862,20 @@ export async function createApplication(input: CreateApplicationInput): Promise<
  * is the "unsure" case epic c7015f7 rules out: it creates nothing, so it
  * has no reason to ask this question at all.
  *
+ * AN UNKNOWN ROLE MATCHES NOTHING, SO IT ALWAYS CREATES (ticket a4a782c).
+ * `role` is nullable now, because the classifier can be sure an application
+ * was made and sure of the employer while naming no title. Passing null
+ * returns EMPTY without a query -- which, given the policy above (create
+ * only when this is empty), means every no-role email creates a row, and two
+ * no-role emails from the SAME employer create TWO rows. That is the
+ * deliberate answer, not an oversight: the 42 such messages on Nicole's real
+ * import span 31 companies, so eleven share an employer with another, and
+ * letting one absent title match another would collapse those pairs into
+ * single rows -- a silent merge, the one direction this rule may never err
+ * in. See sameApplication in src/validation/applicationMatchKey.ts, which
+ * holds the refusal, and this file's companion call site in
+ * createApplicationFromSearch, which honours it from the other side.
+ *
  * `executor` (ticket d558d48, the first caller) runs the read on a caller's
  * own transaction client instead of a fresh pooled connection. The approve
  * path needs that: it decides whether to INSERT inside a transaction that
@@ -872,10 +888,14 @@ export async function createApplication(input: CreateApplicationInput): Promise<
 export async function findApplicationMatchesForEmailImport(
   userId: string,
   company: string,
-  role: string,
+  role: string | null,
   executor: Pick<PoolClient, "query"> = getPool(),
 ): Promise<Application[]> {
-  const wanted = applicationMatchKey(company, role);
+  // An unknown role matches nothing -- not even another unknown role. Short
+  // of the query entirely rather than relying on sameApplication to reject
+  // every candidate one at a time, so the refusal is visible here and not
+  // only in the predicate. See this function's doc comment.
+  if (role === null) return [];
   const result = await executor.query<ApplicationRow>(
     `SELECT ${APPLICATION_SELECT}
      FROM applications
@@ -884,7 +904,7 @@ export async function findApplicationMatchesForEmailImport(
     [userId],
   );
   return result.rows
-    .filter((row) => applicationMatchKey(row.company, row.role) === wanted)
+    .filter((row) => sameApplication(company, role, row.company, row.role))
     .map(mapApplicationRow);
 }
 
@@ -1157,9 +1177,20 @@ export async function createApplicationFromSearch(
          ORDER BY created_at ASC, id ASC`,
         [input.userId, "email" satisfies ApplicationOrigin],
       );
-      const wantedKey = applicationMatchKey(input.company, input.role);
-      const matches = candidates.rows.filter(
-        (row) => applicationMatchKey(row.company, row.role) === wantedKey,
+      // sameApplication, not a key comparison, because a candidate's role can
+      // be NULL as of ticket a4a782c and an unknown role matches nothing.
+      // THE CONSEQUENCE, WHICH IS THIS TICKET'S "a real role arrives later"
+      // CASE: a search that finds a genuine title for an employer that
+      // already has an unknown-role imported row does NOT upgrade that row.
+      // It inserts its own, and the two sit side by side. That is right and
+      // not merely safe -- nothing here knows the found posting is the job
+      // the untitled email was about, the employer may well have several
+      // openings (Affirm appears eleven times in Nicole's real export), and
+      // upgrading would write this posting's URL and snapshot onto an
+      // application it may not describe, silently and unrecoverably. A
+      // visible second row is the recoverable error.
+      const matches = candidates.rows.filter((row) =>
+        sameApplication(input.company, input.role, row.company, row.role),
       );
       if (matches.length === 1) {
         // The predicate, not the read above, is what makes this safe
@@ -1519,6 +1550,16 @@ export async function listResumeScoresForApplications(
  * itself prevent two URL-less entries in the SAME incoming batch from
  * colliding with each other, since neither exists in the database yet
  * when both are being matched.
+ *
+ * AN UNKNOWN-ROLE ROW IS NEVER MATCHED HERE, and that is already correct
+ * without a change (ticket a4a782c, verified rather than assumed): `role` is
+ * nullable now, and `lower(btrim(NULL)) = lower(btrim($3))` evaluates to NULL
+ * rather than true, so a tracker entry carrying a real title cannot absorb an
+ * application whose title is unknown. That is the same direction
+ * sameApplication errs in -- a near-match is a miss -- so do NOT "fix" this
+ * with COALESCE or an IS NOT DISTINCT FROM: either would let one tracker
+ * entry claim an untitled row it may have nothing to do with. The
+ * accompanying assertion is in test/application-dedup.test.ts.
  */
 export async function findApplicationsWithoutJobUrlByCompanyAndRole(
   userId: string,

@@ -14,6 +14,7 @@ import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { STATUS_ROW_ACCENT_CLASS } from "@/components/dashboard/statusVisuals";
+import { UNKNOWN_ROLE_LABEL } from "@/lib/unknownRole";
 import { FIRST_SEARCH_PREFS_SAVE_FLAG } from "@/pages/PreferencesPage";
 import DashboardPage, {
   ApplicationRow,
@@ -9130,6 +9131,43 @@ describe("DashboardPage", () => {
         expect(items[0]).toHaveTextContent("Stripe");
       });
 
+      // ------------------------------------------------------------------
+      // TICKET a4a782c: a candidate whose job title is UNKNOWN is still
+      // offered, and the row she is about to approve must not read as
+      // "Affirm -- " with a value that failed to load.
+      // ------------------------------------------------------------------
+      it("names an unknown job title in words on a candidate row, and offers two from one company as two rows", async () => {
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: {
+                complete: true,
+                examinedCount: 2,
+                uncertainCount: 0,
+                rows: [
+                  makeImportCandidate({ id: "cand-a", company: "Affirm", role: null }),
+                  makeImportCandidate({ id: "cand-b", company: "Affirm", role: null }),
+                ],
+              },
+            },
+          ]),
+        });
+
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
+        });
+
+        // Two rows, not one -- the merge trap, as the user would see it.
+        const items = screen.getAllByTestId("gmail-import-found-item");
+        expect(items).toHaveLength(2);
+        for (const item of items) {
+          expect(item).toHaveTextContent("Affirm");
+          expect(item).toHaveTextContent(UNKNOWN_ROLE_LABEL);
+        }
+      });
+
       /**
        * THE ACCEPTANCE CRITERION: "a multi-step scan completes through
        * repeated calls and shows progress." Three queued steps, the first
@@ -10049,6 +10087,113 @@ describe("DashboardPage", () => {
       const indicator = await screen.findByTestId("tailored-resume-indicator");
       expect(indicator).toHaveTextContent("Tailored, 70%");
       expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+  });
+  // ------------------------------------------------------------------
+  // TICKET a4a782c: AN APPLICATION WHOSE JOB TITLE IS UNKNOWN.
+  //
+  // `role` is nullable now, because the email import can be certain an
+  // application was made and certain of the employer while the email never
+  // names a title -- 42 of the 53 messages Nicole's real import could not
+  // resolve. Those rows reach this page, so the page has to say so in words
+  // rather than render a gap that reads as a layout bug.
+  // ------------------------------------------------------------------
+  describe("an unknown job title (ticket a4a782c)", () => {
+    it("names the unknown title in words instead of rendering an empty space", () => {
+      render(
+        <ApplicationRow
+          application={makeApplication({ id: "1", company: "Affirm", role: null })}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+
+      const role = screen.getByTestId("application-role");
+      // THE ASSERTION: words, not emptiness. A blank span, an em dash or a
+      // "--" would each pass a "does not crash" test and fail this one.
+      expect(role).toHaveTextContent(UNKNOWN_ROLE_LABEL);
+      expect(role.textContent?.trim()).not.toBe("");
+      // Marked for anything that needs to find these rows, and so the
+      // difference between "unknown" and "a user typed that title" survives
+      // into the DOM rather than only in the database.
+      expect(role).toHaveAttribute("data-role-unknown", "true");
+      // The company is still rendered normally -- the row is identifiable.
+      expect(screen.getByTestId("application-row")).toHaveTextContent("Affirm");
+    });
+
+    it("leaves a row that HAS a title exactly as it was, with no unknown marker", () => {
+      render(
+        <ApplicationRow
+          application={makeApplication({ id: "1", company: "Affirm", role: "Staff Engineer" })}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+
+      const role = screen.getByTestId("application-role");
+      expect(role).toHaveTextContent("Staff Engineer");
+      expect(role).not.toHaveTextContent(UNKNOWN_ROLE_LABEL);
+      expect(role).not.toHaveAttribute("data-role-unknown");
+    });
+
+    it("renders TWO unknown-title rows for one company as two rows, not one", async () => {
+      // The UI half of the merge trap. The api is what prevents the merge
+      // (see apps/api/test/email-import.test.ts), but if the list collapsed
+      // them -- a key collision, a dedupe-on-render -- the effect on Nicole
+      // would be identical, so it is asserted here too.
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Affirm", role: null }),
+          makeApplication({ id: "2", company: "Affirm", role: null }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-list")).toBeInTheDocument();
+      });
+      expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      expect(screen.getAllByTestId("application-role")).toHaveLength(2);
+      for (const role of screen.getAllByTestId("application-role")) {
+        expect(role).toHaveTextContent(UNKNOWN_ROLE_LABEL);
+      }
+    });
+
+    it("finds unknown-title rows through the search box, which is how she finds the ones to fill in", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Affirm", role: null }),
+          makeApplication({ id: "2", company: "Stripe", role: "Backend Engineer" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("application-list")).toBeInTheDocument();
+      });
+
+      const box = screen.getByLabelText("Search applications by company or role");
+      fireEvent.change(box, { target: { value: "unknown" } });
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+      expect(screen.getByTestId("application-row")).toHaveTextContent("Affirm");
+
+      // And a search that matches the real title does NOT pull in the
+      // unknown-title row with it -- the label is matchable, not a wildcard.
+      fireEvent.change(box, { target: { value: "backend" } });
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+      });
+      expect(screen.getByTestId("application-row")).toHaveTextContent("Stripe");
     });
   });
 });

@@ -10,6 +10,7 @@ import {
   resumeEmailImportScan,
   startEmailImportScan,
 } from "@/lib/api";
+import { roleLabel } from "@/lib/unknownRole";
 import { cn } from "@/lib/utils";
 
 /**
@@ -576,8 +577,18 @@ export function EmailToolsSection() {
                   )}
                 >
                   <div className="flex items-center gap-2">
-                    <p className="font-medium">
-                      {item.company} -- {item.role}
+                    {/*
+                      Ticket a4a782c: a candidate's role can be UNKNOWN -- the
+                      classifier was sure of the application and the employer
+                      and the email named no title. Shown in words, so the row
+                      she is about to approve does not read as "Acme -- " with
+                      a value that failed to load.
+                    */}
+                    <p
+                      className="font-medium"
+                      data-role-unknown={item.role === null ? "true" : undefined}
+                    >
+                      {item.company} -- {roleLabel(item.role)}
                     </p>
                     {isApproved && decision.outcome === "created" ? (
                       // THE VISIBLE DISTINCTION c7015f7/ed55128 require: an

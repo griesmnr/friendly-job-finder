@@ -41,6 +41,7 @@ import { deriveDisplayName } from "@/lib/displayName";
 import { APPLYBOT_UI_ENABLED, GMAIL_EMAIL_TOOLS_UI_ENABLED } from "@/lib/features";
 import { getTimeOfDayGreeting } from "@/lib/greeting";
 import { Link, navigate } from "@/lib/router";
+import { roleLabel } from "@/lib/unknownRole";
 import { cn } from "@/lib/utils";
 import { DATA_SOURCE_LABELS, FIRST_SEARCH_PREFS_SAVE_FLAG } from "@/pages/PreferencesPage";
 
@@ -1939,7 +1940,14 @@ export default function DashboardPage() {
         if (query.length === 0) return true;
         return (
           application.company.toLowerCase().includes(query) ||
-          application.role.toLowerCase().includes(query)
+          // roleLabel, not `role`, so a row whose title is unknown is found
+          // by searching the words the row actually shows (ticket a4a782c).
+          // Without it those rows are reachable by company only -- and "which
+          // ones am I missing a title for" is exactly the question the 42
+          // recovered rows create.
+          roleLabel(application.role)
+            .toLowerCase()
+            .includes(query)
         );
       })
       .sort((a, b) => {
@@ -3031,8 +3039,20 @@ export function ApplicationRow({
       <div className="flex items-start justify-between gap-x-3 gap-y-2">
         <div className="flex min-w-0 flex-wrap items-baseline gap-2">
           <span className="min-w-0 break-words font-medium">{application.company}</span>
-          <span className="min-w-0 break-words text-sm text-muted-foreground">
-            {application.role}
+          {/*
+            Ticket a4a782c: the title can be UNKNOWN, and this says so in
+            words rather than rendering an empty span -- a gap here reads as a
+            layout bug, and the row would then be identified by company alone
+            with no sign the app knows a title is missing. See
+            UNKNOWN_ROLE_LABEL for why the copy is two words and why it adds
+            no new worst case to d2449cf's overflow geometry.
+          */}
+          <span
+            className="min-w-0 break-words text-sm text-muted-foreground"
+            data-testid="application-role"
+            data-role-unknown={application.role === null ? "true" : undefined}
+          >
+            {roleLabel(application.role)}
           </span>
         </div>
         {/*
