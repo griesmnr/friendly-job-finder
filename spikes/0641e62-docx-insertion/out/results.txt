@@ -14,7 +14,7 @@ FIXTURE 1-plain-colour.docx
       why: THE BASE CASE: append a bullet to the end of a role's bullet list (numId 1, ilvl 0, ListParagraph).
       new text: "Partnered with the carrier-sourcing team on a rate-benchmarking review"...
       sites written: 1
-      note: donor: modal of 1 interior sibling(s)
+      note: donor: modal of 1 interior sibling(s) at ilvl=0
       note: anchor's dominant text run has no w:rPr of its own; the new run carries none either (correct -- both then inherit from the paragraph style)
   [applied] after p11 (body, style=ListParagraph, numId=1, ilvl=1)
       why: SECOND-LEVEL BULLET: anchor is ilvl 1. A clone must carry ilvl, not just numId, or the new bullet jumps a level.
@@ -26,7 +26,7 @@ FIXTURE 1-plain-colour.docx
       why: MID-LIST INSERTION INTO A DECIMAL LIST (numId 2). The items after it must renumber, not restart.
       new text: "Reduced depot-to-depot variance in load acceptance from nineteen point"...
       sites written: 1
-      note: donor: modal of 1 interior sibling(s)
+      note: donor: modal of 1 interior sibling(s) at ilvl=0
       note: anchor's dominant text run has no w:rPr of its own; the new run carries none either (correct -- both then inherit from the paragraph style)
   [applied] after p17 (body, style=-, numId=-, ilvl=-)
       why: AN EXTRA SKILL LINE, not a bullet. The anchor is a label run plus a content run with DIFFERENT formatting -- the case where 'inherit the first run's rPr' is wrong.
@@ -199,7 +199,7 @@ FIXTURE 6-exact-height-row.docx
       why: INTO THE SHORTER CELL of an EXACT-height row. The row's height is set by the other cell, so this one has room: the safe half of the contrast.
       new text: "CDISC SDTM, 2024"
       sites written: 1
-      note: donor: modal of 1 interior sibling(s)
+      note: donor: modal of 1 interior sibling(s) at ilvl=0
   [applied] after p10 (tbl, style=ListParagraph, numId=1, ilvl=0)
       why: INTO THE TALLEST CELL of the same EXACT-height row -- the cell that sets the height. This is a fixed-height container that is NOT a text box, and it clips the same way.
       new text: "Standardised the data-transfer agreements with three CROs and cut reco"...
@@ -234,13 +234,13 @@ FIXTURE 7-page-boundary.docx
       why: PAGE BOUNDARY, bullet 1 of 3. The document already ends within about three lines of the bottom of page one.
       new text: "Standardised the chart of accounts across four acquisitions, which is "...
       sites written: 1
-      note: donor: modal of 2 interior sibling(s)
+      note: donor: modal of 2 interior sibling(s) at ilvl=0
       note: anchor's dominant text run has no w:rPr of its own; the new run carries none either (correct -- both then inherit from the paragraph style)
   [applied] after p14 (body, style=ListParagraph, numId=1, ilvl=0)
       why: PAGE BOUNDARY, bullet 2 of 3.
       new text: "Replaced the manual depot allocation with a driver-based model the con"...
       sites written: 1
-      note: donor: modal of 2 interior sibling(s)
+      note: donor: modal of 2 interior sibling(s) at ilvl=0
       note: anchor's dominant text run has no w:rPr of its own; the new run carries none either (correct -- both then inherit from the paragraph style)
   [applied] after p23 (body, style=ListParagraph, numId=1, ilvl=0)
       why: PAGE BOUNDARY, bullet 3 of 3. Three bullets is an ordinary tailoring pass, not a stress test.
