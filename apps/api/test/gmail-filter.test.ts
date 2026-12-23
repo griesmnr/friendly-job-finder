@@ -113,6 +113,27 @@ describe("buildApplicationMailQuery", () => {
     expect(query.length).toBeLessThanOrEqual(GMAIL_QUERY_MAX_CHARS);
   });
 
+  it("excludes her own sent mail (ticket d5a1ecd)", () => {
+    // The query used to have no in:inbox, no labelIds and no -from:me, so
+    // users.messages.list returned every reply she wrote and paid to
+    // classify it -- 28 of 427 messages in her first real scan.
+    const query = buildApplicationMailQuery({ now: NOW });
+    expect(query).toContain("-from:me");
+  });
+
+  it("ANDs -from:me with the whole union, not with one branch of it", () => {
+    // The same trap as the window-bound test above, in a new shape: if
+    // -from:me sat outside the union's enclosing group (e.g. as a bare term
+    // next to after:X, or after the union's closing paren) it would only
+    // exclude sent mail from whichever branch happens to be adjacent to it
+    // textually, not from the union as a whole. Pin the exact placement:
+    // immediately inside the single group that starts right after the
+    // window bound, and preceding the union.
+    const query = buildApplicationMailQuery({ now: NOW });
+    const rest = query.slice(query.indexOf(" ") + 1);
+    expect(rest.startsWith("(-from:me (")).toBe(true);
+  });
+
   it("rejects a non-positive window rather than querying all of history", () => {
     expect(() => buildApplicationMailQuery({ now: NOW, lookbackDays: 0 })).toThrow(RangeError);
     expect(() => buildApplicationMailQuery({ now: NOW, lookbackDays: -1 })).toThrow(RangeError);
@@ -167,6 +188,22 @@ describe("APPLICATION_MAIL_FILTER", () => {
     // everything" in a software engineer's inbox. The phrase forms cover the
     // application sense of the word; see the constant's comment.
     expect(APPLICATION_MAIL_FILTER.phrases).not.toContain("application");
+  });
+
+  it("does not contain linkedin.com (ticket d5a1ecd: 79 messages, 0 applications)", () => {
+    // Pinned so a future "tidy-up" cannot silently restore it. Measured on
+    // Nicole's first real scan: 79 of 427 messages were linkedin.com
+    // senders and none of them were an application -- 59 were job-alert
+    // digests she cannot turn off. indeed.com and ziprecruiter.com also
+    // measured zero applications in that scan but are deliberately left in
+    // -- see the constant's comment -- because, unlike LinkedIn, they
+    // produced almost no traffic to measure in the first place.
+    expect(APPLICATION_MAIL_FILTER.senderDomains).not.toContain("linkedin.com");
+    expect(APPLICATION_MAIL_FILTER.senderDomains).toContain("indeed.com");
+    expect(APPLICATION_MAIL_FILTER.senderDomains).toContain("ziprecruiter.com");
+
+    const query = buildApplicationMailQuery({ now: NOW });
+    expect(query).not.toContain("linkedin.com");
   });
 
   it("keeps the phrase set load-bearing: it alone covers the common wordings", () => {
