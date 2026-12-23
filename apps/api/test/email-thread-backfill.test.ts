@@ -7,6 +7,7 @@ import type {
   EmailApplicationClassifier,
   EmailClassifierOutcome,
 } from "../src/email/classifier.js";
+import { setEmailImportMessageThreadId } from "../src/email/import/store.js";
 import {
   type ThreadIdBackfillDeps,
   backfillThreadIds,
@@ -316,6 +317,82 @@ describe("what the backfill is and is not allowed to touch", () => {
     expect(again.considered).toBe(0);
     expect(again.fetched).toBe(0);
     expect(mailbox.fetched).toEqual(["g-2"]);
+  });
+
+  /**
+   * THE RACE THE FILL-ONLY GUARD IS ACTUALLY FOR, and the only thing that
+   * distinguishes `AND thread_id IS NULL` on the UPDATE from the
+   * `WHERE thread_id IS NULL` on the SELECT that found the row.
+   *
+   * A scan running at the same time can record this message's thread id in
+   * the window between the two, and the value it writes is the better one --
+   * it came from the message that scan actually fetched. Without the guard
+   * the backfill would overwrite it, which is the one way this function could
+   * REGROUP a message rather than merely fill one in.
+   *
+   * Driven by having the mailbox double write the row as a side effect of the
+   * fetch, which puts the concurrent write in exactly the window that matters.
+   */
+  it("does not overwrite a thread id a concurrent scan wrote during the fetch", async () => {
+    const userId = await seedUser();
+    const scanId = await seedScan(userId);
+    const rowId = await seedMessage(userId, scanId, { gmailMessageId: "g-1" });
+
+    const racing: GmailClient = {
+      async listMessageIds(): Promise<GmailMessageIdPage> {
+        throw new Error("the backfill must not list");
+      },
+      async getMessage(messageId: string): Promise<GmailMessage> {
+        // The concurrent scan lands here, between the SELECT and the UPDATE.
+        await pool.query("UPDATE email_import_messages SET thread_id = $2 WHERE id = $1", [
+          rowId,
+          "thread-FROM-SCAN",
+        ]);
+        return {
+          id: messageId,
+          threadId: "thread-FROM-BACKFILL",
+          sender: "careers@acme.example",
+          subject: "s",
+          receivedAt: daysBefore(3),
+          bodyText: "b",
+        };
+      },
+    };
+
+    const result = await backfillThreadIds(
+      { gmailClientForUser: () => racing, classifier: forbiddenClassifier().classifier },
+      { userId, limit: 100, dryRun: false },
+    );
+
+    expect(result.fetched).toBe(1);
+    expect(result.updated).toBe(0);
+    expect(result.wouldUpdate).toBe(1);
+    expect(await storedThreadIds(userId)).toEqual({ "g-1": "thread-FROM-SCAN" });
+  });
+
+  /** The same guarantee at the statement level, so the store function cannot
+   * lose it independently of the loop above. */
+  it("setEmailImportMessageThreadId refuses a row that already has one", async () => {
+    const userId = await seedUser();
+    const scanId = await seedScan(userId);
+    const filled = await seedMessage(userId, scanId, {
+      gmailMessageId: "g-1",
+      threadId: "thread-ALREADY",
+    });
+    const empty = await seedMessage(userId, scanId, { gmailMessageId: "g-2" });
+
+    expect(await setEmailImportMessageThreadId(userId, filled, "thread-NEW")).toBe(false);
+    expect(await setEmailImportMessageThreadId(userId, empty, "thread-NEW")).toBe(true);
+    // And a row belonging to someone else is not reachable at all.
+    const other = await seedUser();
+    const theirs = await seedMessage(other, await seedScan(other), { gmailMessageId: "g-3" });
+    expect(await setEmailImportMessageThreadId(userId, theirs, "thread-NEW")).toBe(false);
+
+    expect(await storedThreadIds(userId)).toEqual({
+      "g-1": "thread-ALREADY",
+      "g-2": "thread-NEW",
+    });
+    expect(await storedThreadIds(other)).toEqual({ "g-3": null });
   });
 
   it("touches only the named user's rows", async () => {
