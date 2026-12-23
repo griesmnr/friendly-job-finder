@@ -295,6 +295,45 @@ export async function markNotInterested(applicationId: string): Promise<MarkNotI
   }
 }
 
+export type DeleteApplicationResult = { ok: true } | { ok: false; status: number };
+
+/**
+ * Deletes one application via DELETE /applications/:id (ticket 945e806).
+ * FINAL -- there is no undo, on either side of the wire.
+ *
+ * NO BODY IS READ, not even on success: the route answers 204 with nothing,
+ * which is the honest answer for a resource that no longer exists. So unlike
+ * every other call in this module there is no `data`, and `ok: true` is the
+ * whole of the good news -- the caller removes the row from its own list
+ * rather than reconciling against a response.
+ *
+ * apps/api answers 404 (application_not_found) for an id that does not exist
+ * OR belongs to another account -- deliberately indistinguishable -- and 400
+ * (invalid_id) for an id that is not a uuid. DashboardPage only ever calls
+ * this for a row it is currently rendering, so both are defense-in-depth
+ * here, not the expected path; they surface as `{ ok: false, status }` like
+ * every other failure this module reports.
+ *
+ * Same never-rejects, discriminated-result contract as the rest of the module
+ * -- see listApplications's comment for why a rejected fetch becomes
+ * `{ ok: false, status: 0 }`.
+ */
+export async function deleteApplication(applicationId: string): Promise<DeleteApplicationResult> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}/applications/${encodeURIComponent(applicationId)}`, {
+      method: "DELETE",
+    });
+  } catch {
+    return { ok: false, status: 0 };
+  }
+
+  if (!response.ok) {
+    return { ok: false, status: response.status };
+  }
+  return { ok: true };
+}
+
 export interface SessionUser {
   id: string;
   email: string;
