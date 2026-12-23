@@ -840,6 +840,117 @@ describe("PUT /resumes/selected-for-scoring", () => {
       }
     }
   }, 30_000);
+
+  // ------------------------------------------------------------------------
+  // The users-row lock (ticket f4cfe8d), and what this test does and does
+  // not prove -- stated here because the honest answer is narrower than the
+  // ticket's scope.
+  //
+  // The ORDER BY the test above pins fixed the order resumes rows are
+  // LOCKED in. It did not close the gap between that lock and the UPDATE,
+  // whose `WHERE user_id = $2` row set is not limited to what was locked.
+  // The fable review of ticket 2d37e3f measured two consequences of that
+  // gap: two concurrent calls for ONE user deadlock in 11 of 120 rounds
+  // when a user-owned resumes row lands mid-transaction, and a PUT
+  // selecting 3 resumes concurrent with a sign-in linking a 4th ends with
+  // FOUR checked in 146 of 150 rounds. Both close because
+  // setSelectedResumesForScoring now takes the users row first, which is
+  // the one row every such pair has in common.
+  //
+  // WHAT IS ASSERTED HERE: that the call genuinely WAITS on that row --
+  // the `expect(settled).toBeUndefined()` below is the discriminator, and
+  // it fails immediately if the lock is removed from
+  // src/db/queries.ts (verified by doing exactly that). Same shape, same
+  // reason, as test/onboarding-resume.test.ts's own lock test for
+  // linkPendingResumeToUser, whose lock this one has to match.
+  //
+  // WHAT IS NOT ASSERTED, and deliberately not faked: neither measured
+  // race is reproduced. The deadlock needs a row inserted BETWEEN this
+  // function's SELECT and its UPDATE, which cannot be orchestrated from
+  // outside the function; and in this test's sequence the blocker's
+  // auto-select statement takes its snapshot after the PUT has committed,
+  // so under READ COMMITTED it correctly declines to check a fourth
+  // whether the lock is there or not -- the final count below documents
+  // the right outcome but does NOT discriminate. The probabilistic
+  // versions (11/120, 146/150) would need hundreds of rounds to be
+  // dependable and would flake under gate-run load, which
+  // test/resume-upload.test.ts (ticket db21f9b) already demonstrates the
+  // cost of. The wait is the mechanism; both races follow from it.
+  // ------------------------------------------------------------------------
+  it("WAITS on the user's row before locking any resume, so it serialises against sign-in's auto-select (ticket f4cfe8d)", async () => {
+    const user = await createUser("users-row-lock@example.com");
+    const existing = await Promise.all(
+      [1, 2, 3].map((n) => createLinkedResume(user.id, { name: `R${n}` })),
+    );
+    // A fourth upload, still anonymous -- exactly what a concurrent sign-in
+    // callback is about to link and auto-check.
+    const pendingHash = `f4cfe8d-pending-${randomUUID()}`;
+    await createAnonymousResumeUpload({
+      correlationTokenHash: pendingHash,
+      fileName: "resume.pdf",
+      contentType: "application/pdf",
+      fileBytes: Buffer.from("test resume bytes"),
+      name: "R4",
+    });
+
+    const blocker = await pool.connect();
+    try {
+      await blocker.query("BEGIN");
+      // Stands in for linkPendingResumeToUser's transaction, holding
+      // exactly the lock it takes -- and exactly the one this function now
+      // takes too.
+      await blocker.query("SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE", [user.id]);
+
+      let settled: unknown;
+      let failure: unknown;
+      const pending = setSelectedResumesForScoring(
+        user.id,
+        existing.map((r) => r.id),
+      );
+      pending.then(
+        (value) => {
+          settled = value;
+        },
+        (err) => {
+          failure = err;
+        },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(failure).toBeUndefined();
+      // THE DISCRIMINATOR -- see the note above.
+      expect(settled).toBeUndefined();
+
+      // The sign-in callback links the 4th upload and auto-checks it if
+      // nothing is checked yet (linkPendingResumeToUser's own statement),
+      // then commits and releases the row.
+      await blocker.query(
+        `UPDATE resumes
+            SET user_id = $1,
+                selected_for_scoring = NOT EXISTS (
+                  SELECT 1 FROM resumes already
+                  WHERE already.user_id = $1 AND already.selected_for_scoring
+                )
+          WHERE correlation_token_hash = $2 AND user_id IS NULL`,
+        [user.id, pendingHash],
+      );
+      await blocker.query("COMMIT");
+
+      const result = await pending;
+      expect(result.ok).toBe(true);
+    } finally {
+      await blocker.query("ROLLBACK").catch(() => {});
+      blocker.release();
+    }
+
+    // The cap holds: the PUT's own UPDATE covers every row the user owns,
+    // so the linked fourth ends up unchecked rather than making four.
+    const checked = await pool.query<{ name: string }>(
+      "SELECT name FROM resumes WHERE user_id = $1 AND selected_for_scoring ORDER BY name",
+      [user.id],
+    );
+    expect(checked.rows.map((row) => row.name)).toEqual(["R1", "R2", "R3"]);
+    expect(checked.rows.length).toBeLessThanOrEqual(MAX_SELECTED_RESUMES_FOR_SCORING);
+  });
 });
 
 describe("schema drift guards (ticket 63b9edb, following 9758507's pattern)", () => {

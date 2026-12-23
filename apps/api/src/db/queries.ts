@@ -2688,20 +2688,21 @@ export async function linkResumeToUser(
  * generously: this condition respects the cap SERIALLY -- with nothing
  * else writing at the same time it can only ever take a user's checked
  * count from 0 to 1, never add a fourth. It does NOT guarantee the cap
- * under concurrency, and that was measured, not assumed. This transaction
- * is serialised only against other calls to THIS function (they contend
- * on the users row); setSelectedResumesForScoring below locks resumes
- * rows only, so the two are not serialised against each other. A user who
- * has 3 resumes with none checked, saves a PUT checking all three, and at
- * the same moment completes a sign-in that links a 4th upload can end up
- * with four checked -- this UPDATE's `NOT EXISTS` snapshot predates the
- * PUT's commit. The adversarial review's stress test hit it in 146 of 150
- * rounds once arranged for. It takes the same user in two browsers and a
- * millisecond coincidence, starting from zero checked, and the user's next
- * save puts it right -- so it is recorded here rather than fixed here:
- * ticket f4cfe8d gives setSelectedResumesForScoring the same users-row
- * lock, which makes users-then-resumes the universal lock order in this
- * file and closes this window.
+ * under concurrency BY ITSELF, and that was measured, not assumed: this
+ * transaction's serialisation comes entirely from the users row, so it
+ * holds only against callers that ALSO take it. A user who has 3 resumes
+ * with none checked, saves a PUT checking all three, and at the same
+ * moment completes a sign-in that links a 4th upload could end up with
+ * four checked -- this UPDATE's `NOT EXISTS` snapshot predates the PUT's
+ * commit. The adversarial review's stress test hit it in 146 of 150
+ * rounds once arranged for.
+ *
+ * CLOSED by ticket f4cfe8d, which gave setSelectedResumesForScoring the
+ * same users-row lock -- so the PUT path now contends on this very row and
+ * the two ARE serialised against each other. That is the whole of the fix,
+ * and it only works while both functions keep taking it: users-then-
+ * resumes is the universal lock order in this file, and dropping it from
+ * either side brings this window back.
  *
  * WHY IT INHERITS THE AUTH PATH'S TWO EXISTING PROTECTIONS instead of
  * re-checking anything itself:
@@ -2745,11 +2746,15 @@ export async function linkResumeToUser(
  * always a still-unlinked one (`user_id IS NULL`), which is the one kind
  * of row setSelectedResumesForScoring's `WHERE user_id = $1` lock set can
  * never contain. So there is no pair of transactions holding what the
- * other wants: nothing else in this file locks a users row at all.
+ * other wants. Since ticket f4cfe8d, setSelectedResumesForScoring takes
+ * the users row first too, and scripts/reset-user.ts's lockUserData
+ * already did -- users-then-resumes is the order all three agree on, and
+ * each of them depends on the other two keeping it.
  * (Separately, and NOT involving this transaction: the adversarial review
  * of ticket 2d37e3f found a pre-existing same-user deadlock between two
  * concurrent setSelectedResumesForScoring calls, reproducible on main
- * with this function absent from the cycle. Also ticket f4cfe8d.)
+ * with this function absent from the cycle -- fixed by that same f4cfe8d
+ * lock, see that function's own comment.)
  * ----------------------------------------------------------------------
  */
 export async function linkPendingResumeToUser(
@@ -2984,11 +2989,14 @@ export async function findResumeTitleSuggestionsForUser(
  * duplicate of a validation rule. The cap is already enforced twice on the
  * write path (PUT /resumes/selected-for-scoring and
  * setSelectedResumesForScoring below), but linkPendingResumeToUser's own
- * doc comment documents a measured, still-open race (ticket f4cfe8d) that
- * can leave a user with FOUR checked resumes: auto-select's `NOT EXISTS`
- * snapshot predates a concurrent PUT's commit. Without this LIMIT that
- * state would quietly buy a 4x Anthropic bill per search run; with it the
- * worst case stays the predictable 3x decision 1 promised.
+ * doc comment documents a race -- measured at 146 of 150 rounds, and since
+ * ticket f4cfe8d closed by the users-row lock both write paths now take --
+ * that could leave a user with FOUR checked resumes: auto-select's `NOT
+ * EXISTS` snapshot predated a concurrent PUT's commit. This LIMIT stays
+ * regardless, and is not made redundant by that fix: it is the one place
+ * the money is actually spent, so it is where a cap breached by ANY future
+ * path (not just that one) has to stop costing 4x. The worst case stays
+ * the predictable 3x decision 1 promised whatever the checked set says.
  *
  * THE VISIBLE CONSEQUENCE, stated rather than hidden -- and note WHICH
  * resume loses out, because it is not the obvious one. The LIMIT keeps the
@@ -3448,6 +3456,51 @@ export type SetSelectedResumesForScoringResult =
  * See test/resume-management.test.ts's concurrency regression test,
  * which reproduces the exact scenario above and fails under the old
  * locking.
+ *
+ * AND THEN TAKES THE USERS ROW FIRST, BEFORE ANY OF THAT (ticket f4cfe8d).
+ * The ORDER BY above fixed the order rows are LOCKED in; it did not close
+ * the gap between the lock and the UPDATE, whose `WHERE user_id = $2` row
+ * set is NOT limited to what was locked. The fable review of ticket
+ * 2d37e3f measured what is left: a resumes row for this user appearing
+ * mid-transaction (between the SELECT and the UPDATE) that sorts before
+ * the already-locked ones deadlocks two concurrent calls for ONE user in
+ * 11 of 120 rounds -- the second call locks the new row first, waits on an
+ * old one, while the first call's UPDATE wants the new row. Same review
+ * measured a second consequence of the same gap: a PUT selecting 3
+ * resumes concurrent with a sign-in linking a 4th ends with 4 selected in
+ * 146 of 150 rounds, because the link's `NOT EXISTS` snapshot predates
+ * this transaction's commit -- i.e. epic 2876bb5 decision 1's 3-resume
+ * cap, a real Anthropic cost control, is not absolutely enforced under
+ * concurrency without this.
+ *
+ * Both close because the users row is the ONE row every such pair has in
+ * common, so taking it first serialises them. The 11/120 deadlock HAS BEEN
+ * reachable in production since 2026-12-10: `createResumeForUser`
+ * (queries.ts:3341, wired to `POST /resumes` at routes.ts:916) inserts a
+ * resumes row with a non-null user_id, and it landed in `0c78aaf` at
+ * 13:02 that day. Two concurrent selection PUTs racing that commit is all
+ * it takes. When the claim above was first written (ticket f4cfe8d
+ * comment #1), `createAnonymousResumeUpload` was genuinely the only
+ * INSERT INTO resumes and always wrote `user_id NULL`, which made the race
+ * unreachable at the time -- that stopped being true two days later and
+ * the claim was carried forward into this comment without being
+ * re-checked (see comment #4 on that ticket). Both races were real and
+ * measured against a real Postgres regardless.
+ *
+ * THE INVARIANT THIS ESTABLISHES, which is why neither this line nor the
+ * ORDER BY above is removable noise: users-then-resumes is now the
+ * universal lock order for this user's data -- here, in
+ * linkPendingResumeToUser above, and in scripts/reset-user.ts's
+ * lockUserData. Three call sites have to AGREE on an order for any of
+ * them to be safe; one of them dropping it reintroduces the deadlock for
+ * all of them.
+ *
+ * FOR NO KEY UPDATE, not FOR UPDATE, verified empirically by that review:
+ * it self-conflicts (so two concurrent calls here serialise, which is the
+ * whole point) while NOT blocking the FOR KEY SHARE lock an
+ * FK-referencing insert for this user takes. FOR UPDATE would block those
+ * inserts for the length of this transaction for no benefit; FOR KEY
+ * SHARE would not serialise and both races return.
  */
 export async function setSelectedResumesForScoring(
   userId: string,
@@ -3461,7 +3514,18 @@ export async function setSelectedResumesForScoring(
   try {
     await client.query("BEGIN");
 
+    // The users row FIRST, then resumes -- the order linkPendingResumeToUser
+    // and scripts/reset-user.ts's lockUserData also take them in. Three call
+    // sites must agree on this for any of them to be deadlock-free; see the
+    // "AND THEN TAKES THE USERS ROW FIRST" note above for the two races this
+    // closes and the measurements behind them. Not conditional on anything:
+    // a missing users row simply locks nothing (the UPDATE below could not
+    // have matched any of that user's resumes either).
+    await client.query("SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE", [userId]);
+
     const owned = await client.query<{ id: string }>(
+      // ORDER BY id: every caller locks this user's rows in the same
+      // sequence. See the deadlock note above -- this is not decoration.
       "SELECT id FROM resumes WHERE user_id = $1 ORDER BY id FOR UPDATE",
       [userId],
     );
