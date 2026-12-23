@@ -1021,45 +1021,60 @@ describe("probe E: a cross-scan prefix pair", () => {
 });
 
 describe("two tabs approving two messages of one thread", () => {
-  it("serialises: the second client BLOCKS on the first client's thread lock", async () => {
-    // THE DETERMINISTIC INTERLEAVE, in the style of step 2's race tests: the
-    // claim is about a lock, so it is tested as a lock rather than inferred
-    // from an outcome. Client 1 holds the thread's rows; client 2 asks for the
-    // same set with a short `lock_timeout` and must be REFUSED (55P03). Before
-    // the fix the two statements named disjoint rows and both returned at once.
+  it("pins the lock semantics: per-row does NOT serialise, thread-wide DOES", async () => {
+    // THE DETERMINISTIC INTERLEAVE, in the style of step 2's race tests, and
+    // it states the defect and the fix as one measurement rather than
+    // inferring either from an outcome. It runs the two lock statements
+    // DIRECTLY, so it is documentation of the premise rather than a detector
+    // of the production code -- the 15-trial test below is the detector, and
+    // reverting the fix fails that one, not this one.
     const user = await createUser(`lock-${Math.random().toString(36).slice(2)}@example.com`);
     const scanId = await seedScan(user.id);
     const a = await seedCandidate(user.id, scanId, "g-a", "thread-ats", "Toast", null);
     const b = await seedCandidate(user.id, scanId, "g-b", "thread-ats", "Toast", null);
     expect(a).not.toBe(b);
 
+    const lockOneRow = "SELECT id FROM email_import_messages WHERE id = $1 FOR UPDATE";
     const lockThread = `SELECT id FROM email_import_messages
        WHERE user_id = $1 AND thread_id = $2 ORDER BY id ASC FOR UPDATE`;
 
-    const one = await pool.connect();
-    const two = await pool.connect();
-    try {
-      await one.query("BEGIN");
-      const held = await one.query(lockThread, [user.id, "thread-ats"]);
-      // Client 1's lock covers BOTH messages, not just its own.
-      expect(held.rows).toHaveLength(2);
-
-      await two.query("BEGIN");
-      await two.query("SET LOCAL lock_timeout = '250ms'");
-      let code: string | undefined;
+    /** Runs `sql` on a second connection with a short lock_timeout, and
+     * reports the SQLSTATE if it could not take the lock. 55P03 is
+     * lock_not_available. */
+    async function contend(sql: string, params: unknown[]): Promise<string | null> {
+      const other = await pool.connect();
       try {
-        await two.query(lockThread, [user.id, "thread-ats"]);
-      } catch (err) {
-        code = (err as { code?: string }).code;
+        await other.query("BEGIN");
+        await other.query("SET LOCAL lock_timeout = '250ms'");
+        try {
+          await other.query(sql, params);
+          return null;
+        } catch (err) {
+          return (err as { code?: string }).code ?? "unknown";
+        } finally {
+          await other.query("ROLLBACK");
+        }
+      } finally {
+        other.release();
       }
-      // 55P03 lock_not_available: client 2 could not take the set client 1
-      // holds, which is exactly the serialisation the guard needs.
-      expect(code).toBe("55P03");
-      await two.query("ROLLBACK");
-      await one.query("ROLLBACK");
+    }
+
+    const held = await pool.connect();
+    try {
+      // ---- THE DEFECT: two per-row locks on one thread do not contend ----
+      await held.query("BEGIN");
+      await held.query(lockOneRow, [a]);
+      expect(await contend(lockOneRow, [b])).toBeNull();
+      await held.query("ROLLBACK");
+
+      // ---- THE FIX: the thread-wide lock covers both rows, so it does ----
+      await held.query("BEGIN");
+      const rows = await held.query(lockThread, [user.id, "thread-ats"]);
+      expect(rows.rows).toHaveLength(2);
+      expect(await contend(lockThread, [user.id, "thread-ats"])).toBe("55P03");
+      await held.query("ROLLBACK");
     } finally {
-      one.release();
-      two.release();
+      held.release();
     }
   });
 
