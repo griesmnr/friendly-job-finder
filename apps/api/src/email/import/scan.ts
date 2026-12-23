@@ -16,7 +16,6 @@ import type {
   EmailCategory,
 } from "../classifier.js";
 import { statusForCategory } from "./status-category.js";
-import { sameThreadApplication } from "./thread-grouping.js";
 import {
   type EmailStatusChoice,
   type EmailStatusUpdate,
@@ -38,6 +37,7 @@ import {
   recordEmailImportVerdict,
   saveEmailImportScanWalk,
 } from "./store.js";
+import { sameThreadApplication } from "./thread-grouping.js";
 
 /**
  * THE SCAN ENGINE (ticket d558d48, epic c7015f7): the part of the email
@@ -917,10 +917,9 @@ function groupCandidatesByThread(
     }
     const existing = threadApplications.get(threadId);
     if (
-      existing !== undefined &&
-      existing.some((application) =>
+      existing?.some((application) =>
         sameThreadApplication(application.company, application.role, message.company, message.role),
-      )
+      ) === true
     ) {
       // This thread already has a row on her dashboard that this message
       // could be about. Counted, never offered -- and NOT counted as

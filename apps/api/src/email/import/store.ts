@@ -8,7 +8,6 @@ import {
 import type { Application, ApplicationOrigin } from "../../db/types.js";
 import type { EmailCategory, UncertainReason } from "../classifier.js";
 import { statusForStoredCategory } from "./status-category.js";
-import { sameThreadApplication } from "./thread-grouping.js";
 // Value imports from ./status-updates.ts, which imports only TYPES back from
 // this module -- so there is no runtime cycle, the same arrangement
 // src/db/queries.ts documents for its AiUsageEvent import.
@@ -17,6 +16,7 @@ import {
   isStatusEligibleMessage,
   statusCandidatesFor,
 } from "./status-updates.js";
+import { sameThreadApplication } from "./thread-grouping.js";
 
 /**
  * THE EMAIL IMPORT'S STORAGE LAYER (ticket d558d48, epic c7015f7) -- every
@@ -952,7 +952,7 @@ export async function approveEmailImportCandidate(
     // skips the guard -- which is exactly what a not-yet-backfilled row has
     // always done, and the next approval of that thread sees the filled value.
     const peeked = await client.query<{ thread_id: string | null }>(
-      `SELECT thread_id FROM email_import_messages WHERE id = $1 AND user_id = $2`,
+      "SELECT thread_id FROM email_import_messages WHERE id = $1 AND user_id = $2",
       [input.messageRowId, input.userId],
     );
     if (peeked.rows.length === 0) {
