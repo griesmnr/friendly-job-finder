@@ -1,0 +1,334 @@
+================================================================
+SPIKE 0641e62 -- INSERTING CONTENT INTO A .docx
+policy: clone (clone the anchor's w:pPr; inherit the dominant run's w:rPr)
+================================================================
+
+---------------------------------------------------------------
+FIXTURE 1-plain-colour.docx
+---------------------------------------------------------------
+  preflight ............. safe-to-edit
+  BEFORE body flow ....... 517pt of 684pt usable, 1 page(s), 167pt left on the last page
+  handle check .......... all anchors point where the review approved
+
+  [applied] after p8 (body, style=ListParagraph, numId=1, ilvl=0)
+      why: THE BASE CASE: append a bullet to the end of a role's bullet list (numId 1, ilvl 0, ListParagraph).
+      new text: "Partnered with the carrier-sourcing team on a rate-benchmarking review"...
+      sites written: 1
+      note: donor: modal of 1 interior sibling(s) at ilvl=0
+      note: anchor's dominant text run has no w:rPr of its own; the new run carries none either (correct -- both then inherit from the paragraph style)
+  [applied] after p11 (body, style=ListParagraph, numId=1, ilvl=1)
+      why: SECOND-LEVEL BULLET: anchor is ilvl 1. A clone must carry ilvl, not just numId, or the new bullet jumps a level.
+      new text: "Documented the scorecard definitions so the depots stopped reporting t"...
+      sites written: 1
+      note: donor: two-item list, no interior sibling to prefer
+      note: anchor's dominant text run has no w:rPr of its own; the new run carries none either (correct -- both then inherit from the paragraph style)
+  [applied] after p14 (body, style=ListParagraph, numId=2, ilvl=0)
+      why: MID-LIST INSERTION INTO A DECIMAL LIST (numId 2). The items after it must renumber, not restart.
+      new text: "Reduced depot-to-depot variance in load acceptance from nineteen point"...
+      sites written: 1
+      note: donor: modal of 1 interior sibling(s) at ilvl=0
+      note: anchor's dominant text run has no w:rPr of its own; the new run carries none either (correct -- both then inherit from the paragraph style)
+  [applied] after p17 (body, style=-, numId=-, ilvl=-)
+      why: AN EXTRA SKILL LINE, not a bullet. The anchor is a label run plus a content run with DIFFERENT formatting -- the case where 'inherit the first run's rPr' is wrong.
+      new text: "Certifications:  APICS CSCP (2023), Lean Six Sigma Green Belt"
+      sites written: 1
+      note: anchor has NO w:pPr of its own, so there is nothing to clone: the new paragraph inherits the document default style. Correct if the anchor was a plain body paragraph; wrong if the anchor got its look from a style applied to a RANGE.
+      note: donor: non-list anchor
+      note: anchor is 2 runs with DIFFERENT formatting; inherited the dominant run's w:rPr. Inheriting the FIRST run's instead would have produced different-looking text (this anchor starts with a differently formatted label/lead-in)
+
+  zip integrity ......... ok 10
+  XML well formed ....... ok
+  pPr/rPr child order ... ok
+  independent reader .... no warnings
+  inserted text present . all 4
+  parts changed ......... ["word/document.xml"]
+  paragraph count ....... 21 -> 25 (+4, expected +4)
+  AFTER  body flow ....... 586.9pt of 684pt usable, 1 page(s), 97.1pt left on the last page
+  numbering groups ...... before style=Titlex1 style=Heading1x5 style=Heading2x2 numId=1x5 numId=2x3
+                          after  style=Titlex1 style=Heading1x5 style=Heading2x2 numId=1x7 numId=2x4
+  numbering overrides ... startOverride 0 / lvlOverride 0 (a non-zero value here is how a list restarts at 1)
+      note: numId=1 paragraphs are not contiguous (a heading or another list sits between them) -- normal for a resume with several roles
+  -> wrote out/1-plain-colour.INSERTED.docx
+
+---------------------------------------------------------------
+FIXTURE 2-two-column-colour.docx
+---------------------------------------------------------------
+  preflight ............. edit-with-warning
+     warn:     multi-column section: longer text reflows across the column break and can add a page
+  BEFORE body flow ....... 339.3pt of 684pt usable, 1 page(s), 344.7pt left on the last page
+  handle check .......... all anchors point where the review approved
+
+  [applied] after p7 (body, style=ListParagraph, numId=1, ilvl=0)
+      why: A BULLET INSIDE A FLOWING TWO-COLUMN SECTION. Nothing in the file says which column it lands in.
+      new text: "Built the accessibility checklist the design team now runs before ever"...
+      sites written: 1
+      note: donor: two-item list, no interior sibling to prefer
+      note: anchor's dominant text run has no w:rPr of its own; the new run carries none either (correct -- both then inherit from the paragraph style)
+  [refused] after p2 (body, style=-, numId=-, ilvl=-)
+      why: HAZARD PROBE: the anchor's w:pPr carries the w:sectPr. Must be REFUSED -- anything inserted after it belongs to the next section.
+      REFUSED: anchor paragraph's w:pPr carries a w:sectPr: it is the last paragraph of a section, so the new paragraph would land in the NEXT section (different column count / page setup)
+
+  zip integrity ......... ok 10
+  XML well formed ....... ok
+  pPr/rPr child order ... ok
+  independent reader .... no warnings
+  inserted text present . all 1
+  parts changed ......... ["word/document.xml"]
+  paragraph count ....... 12 -> 13 (+1, expected +1)
+  AFTER  body flow ....... 365.4pt of 684pt usable, 1 page(s), 318.6pt left on the last page
+  numbering groups ...... before style=Titlex1 style=Heading1x4 numId=1x2
+                          after  style=Titlex1 style=Heading1x4 numId=1x3
+  numbering overrides ... startOverride 0 / lvlOverride 0 (a non-zero value here is how a list restarts at 1)
+  -> wrote out/2-two-column-colour.INSERTED.docx
+
+---------------------------------------------------------------
+FIXTURE 3-table-colour.docx
+---------------------------------------------------------------
+  preflight ............. safe-to-edit
+  BEFORE body flow ....... 19pt of 684pt usable, 1 page(s), 665pt left on the last page  (document contains tables; paragraph flow only)
+  handle check .......... all anchors point where the review approved
+
+  [applied] after p8 (tbl, style=ResumeBullet, numId=-, ilvl=-)
+      why: SIDEBAR LIST WHOSE BULLET COMES FROM THE STYLE (ResumeBullet carries numId 4), not from a w:numPr on the paragraph. The only shape where copying w:pStyle alone is sufficient.
+      new text: "Prometheus / Grafana"
+      sites written: 1
+      note: donor: non-list anchor
+  [applied] after p14 (tbl, style=ListParagraph, numId=1, ilvl=0)
+      why: A BULLET INSIDE A FIXED-WIDTH TABLE CELL. The cell cannot get wider, so the growth goes downward.
+      new text: "Introduced error-budget policy across six service teams and tied relea"...
+      sites written: 1
+      note: donor: two-item list, no interior sibling to prefer
+      note: anchor's dominant text run has no w:rPr of its own; the new run carries none either (correct -- both then inherit from the paragraph style)
+
+  zip integrity ......... ok 10
+  XML well formed ....... ok
+  pPr/rPr child order ... ok
+  independent reader .... no warnings
+  inserted text present . all 2
+  parts changed ......... ["word/document.xml"]
+  paragraph count ....... 20 -> 22 (+2, expected +2)
+  AFTER  body flow ....... 19pt of 684pt usable, 1 page(s), 665pt left on the last page  (document contains tables; paragraph flow only)
+  numbering groups ...... before style=ResumeBulletx4 style=Titlex1 style=Heading1x2 style=Heading2x2 numId=1x3
+                          after  style=ResumeBulletx5 style=Titlex1 style=Heading1x2 style=Heading2x2 numId=1x4
+  numbering overrides ... startOverride 0 / lvlOverride 0 (a non-zero value here is how a list restarts at 1)
+      note: numId=1 paragraphs are not contiguous (a heading or another list sits between them) -- normal for a resume with several roles
+  -> wrote out/3-table-colour.INSERTED.docx
+
+---------------------------------------------------------------
+FIXTURE 4-text-box-colour.docx
+---------------------------------------------------------------
+  preflight ............. edit-with-warning
+     warn:     1 fixed-height text box(es): longer text is clipped with no error
+  BEFORE body flow ....... 251.6pt of 684pt usable, 1 page(s), 432.4pt left on the last page
+  BEFORE text box ........ inner 79.2pt, est. content 69pt (4 lines), autoFit=false -> fits with 10.2pt to spare
+  BEFORE text box ........ inner 100.8pt, est. content 43.7pt (4 lines), autoFit=true -> grows
+  handle check .......... all anchors point where the review approved
+
+  [applied] after p4 (txbx, style=-, numId=-, ilvl=-)
+      why: THE WORST CASE NICOLE NAMED: a new line inside the FIXED-HEIGHT header text box. Must also be mirrored into the mc:Fallback copy.
+      new text: "Hardware program delivery  |  multi-site launch  |  vendor management"
+      sites written: 2
+      note: donor: non-list anchor
+      note: mirrored into the mc:Fallback (VML) copy of the same text box, so both copies agree
+  [applied] after p18 (txbx, style=ListParagraph, numId=1, ilvl=0)
+      why: The same thing in the AUTOFIT box next to it, as the control: same mechanism, different container, different outcome.
+      new text: "Supplier qualification, NPI readiness reviews, and build-to-ship sched"...
+      sites written: 2
+      note: donor: sole list member, no sibling to prefer
+      note: anchor's dominant text run has no w:rPr of its own; the new run carries none either (correct -- both then inherit from the paragraph style)
+      note: mirrored into the mc:Fallback (VML) copy of the same text box, so both copies agree
+
+  zip integrity ......... ok 10
+  XML well formed ....... ok
+  pPr/rPr child order ... ok
+  independent reader .... no warnings
+  inserted text present . all 2
+  parts changed ......... ["word/document.xml"]
+  paragraph count ....... 23 -> 27 (+4, expected +4)
+  AFTER  body flow ....... 251.6pt of 684pt usable, 1 page(s), 432.4pt left on the last page
+  AFTER  text box ........ inner 79.2pt, est. content 103.5pt (6 lines), autoFit=false -> CLIPPED by ~24.3pt
+  AFTER  text box ........ inner 100.8pt, est. content 65.6pt (6 lines), autoFit=true -> grows
+  numbering groups ...... before style=Heading1x2 style=Heading2x1 numId=1x3
+                          after  style=Heading1x2 style=Heading2x1 numId=1x4
+  numbering overrides ... startOverride 0 / lvlOverride 0 (a non-zero value here is how a list restarts at 1)
+      note: numId=1 paragraphs are not contiguous (a heading or another list sits between them) -- normal for a resume with several roles
+  -> wrote out/4-text-box-colour.INSERTED.docx
+
+---------------------------------------------------------------
+FIXTURE 5-google-docs-export.docx
+---------------------------------------------------------------
+  preflight ............. safe-to-edit
+  BEFORE body flow ....... 312.1pt of 684pt usable, 1 page(s), 371.9pt left on the last page
+  handle check .......... all anchors point where the review approved
+
+  [applied] after p7 (body, style=-, numId=1, ilvl=0)
+      why: GOOGLE EXPORT: every run carries a full explicit w:rPr, so a new run that carries none is visibly a different font size and colour. The no-rpr policy makes that visible.
+      new text: "Introduced contract tests between the ingestion service and six downst"...
+      sites written: 1
+      note: donor: two-item list, no interior sibling to prefer
+  [applied] after p6 (body, style=-, numId=1, ilvl=0)
+      why: ANCHORED ON A BULLET THAT CONTAINS A HYPERLINK. Spike 1's substitution absorbed the hyperlink here; an insertion should not, because a new w:p is a new scope.
+      new text: "Added Airflow sensors so the warehouse load no longer started before i"...
+      sites written: 1
+      note: donor: two-item list, no interior sibling to prefer
+
+  zip integrity ......... ok 10
+  XML well formed ....... ok
+  pPr/rPr child order ... ok
+  independent reader .... no warnings
+  inserted text present . all 2
+  parts changed ......... ["word/document.xml"]
+  paragraph count ....... 14 -> 16 (+2, expected +2)
+  AFTER  body flow ....... 370.3pt of 684pt usable, 1 page(s), 313.7pt left on the last page
+  numbering groups ...... before numId=1x3
+                          after  numId=1x5
+  numbering overrides ... startOverride 0 / lvlOverride 0 (a non-zero value here is how a list restarts at 1)
+      note: numId=1 paragraphs are not contiguous (a heading or another list sits between them) -- normal for a resume with several roles
+  -> wrote out/5-google-docs-export.INSERTED.docx
+
+---------------------------------------------------------------
+FIXTURE 6-exact-height-row.docx
+---------------------------------------------------------------
+  preflight ............. safe-to-edit
+  BEFORE body flow ....... 32pt of 684pt usable, 1 page(s), 652pt left on the last page  (document contains tables; paragraph flow only)
+  BEFORE exact-height row  49pt tall, est. content 39.6pt -> marginal (within one line of the limit -- estimator cannot call it)
+  BEFORE exact-height row  192pt tall, est. content 183.3pt -> marginal (within one line of the limit -- estimator cannot call it)
+  handle check .......... all anchors point where the review approved
+
+  [applied] after p6 (tbl, style=ListParagraph, numId=1, ilvl=0)
+      why: INTO THE SHORTER CELL of an EXACT-height row. The row's height is set by the other cell, so this one has room: the safe half of the contrast.
+      new text: "CDISC SDTM, 2024"
+      sites written: 1
+      note: donor: modal of 1 interior sibling(s) at ilvl=0
+  [applied] after p10 (tbl, style=ListParagraph, numId=1, ilvl=0)
+      why: INTO THE TALLEST CELL of the same EXACT-height row -- the cell that sets the height. This is a fixed-height container that is NOT a text box, and it clips the same way.
+      new text: "Standardised the data-transfer agreements with three CROs and cut reco"...
+      sites written: 1
+      note: donor: two-item list, no interior sibling to prefer
+      note: anchor's dominant text run has no w:rPr of its own; the new run carries none either (correct -- both then inherit from the paragraph style)
+
+  zip integrity ......... ok 10
+  XML well formed ....... ok
+  pPr/rPr child order ... ok
+  independent reader .... no warnings
+  inserted text present . all 2
+  parts changed ......... ["word/document.xml"]
+  paragraph count ....... 14 -> 16 (+2, expected +2)
+  AFTER  body flow ....... 32pt of 684pt usable, 1 page(s), 652pt left on the last page  (document contains tables; paragraph flow only)
+  AFTER  exact-height row  49pt tall, est. content 39.6pt -> marginal (within one line of the limit -- estimator cannot call it)
+  AFTER  exact-height row  192pt tall, est. content 209.4pt -> CLIPPED (content taller than the exact row height)
+  numbering groups ...... before numId=1x5 style=Heading1x2 style=Heading2x1
+                          after  numId=1x7 style=Heading1x2 style=Heading2x1
+  numbering overrides ... startOverride 0 / lvlOverride 0 (a non-zero value here is how a list restarts at 1)
+      note: numId=1 paragraphs are not contiguous (a heading or another list sits between them) -- normal for a resume with several roles
+  -> wrote out/6-exact-height-row.INSERTED.docx
+
+---------------------------------------------------------------
+FIXTURE 7-page-boundary.docx
+---------------------------------------------------------------
+  preflight ............. safe-to-edit
+  BEFORE body flow ....... 643.4pt of 684pt usable, 1 page(s), 40.6pt left on the last page
+  handle check .......... all anchors point where the review approved
+
+  [applied] after p9 (body, style=ListParagraph, numId=1, ilvl=0)
+      why: PAGE BOUNDARY, bullet 1 of 3. The document already ends within about three lines of the bottom of page one.
+      new text: "Standardised the chart of accounts across four acquisitions, which is "...
+      sites written: 1
+      note: donor: modal of 2 interior sibling(s) at ilvl=0
+      note: anchor's dominant text run has no w:rPr of its own; the new run carries none either (correct -- both then inherit from the paragraph style)
+  [applied] after p14 (body, style=ListParagraph, numId=1, ilvl=0)
+      why: PAGE BOUNDARY, bullet 2 of 3.
+      new text: "Replaced the manual depot allocation with a driver-based model the con"...
+      sites written: 1
+      note: donor: modal of 2 interior sibling(s) at ilvl=0
+      note: anchor's dominant text run has no w:rPr of its own; the new run carries none either (correct -- both then inherit from the paragraph style)
+  [applied] after p23 (body, style=ListParagraph, numId=1, ilvl=0)
+      why: PAGE BOUNDARY, bullet 3 of 3. Three bullets is an ordinary tailoring pass, not a stress test.
+      new text: "Rebuilt the inventory reserve calculation and reconciled two years of "...
+      sites written: 1
+      note: donor: two-item list, no interior sibling to prefer
+      note: anchor's dominant text run has no w:rPr of its own; the new run carries none either (correct -- both then inherit from the paragraph style)
+
+  zip integrity ......... ok 10
+  XML well formed ....... ok
+  pPr/rPr child order ... ok
+  independent reader .... no warnings
+  inserted text present . all 3
+  parts changed ......... ["word/document.xml"]
+  paragraph count ....... 29 -> 32 (+3, expected +3)
+  AFTER  body flow ....... 695.5pt of 684pt usable, 2 page(s), 672.5pt left on the last page
+  numbering groups ...... before style=Titlex1 style=Heading1x5 style=Heading2x4 numId=1x14
+                          after  style=Titlex1 style=Heading1x5 style=Heading2x4 numId=1x17
+  numbering overrides ... startOverride 0 / lvlOverride 0 (a non-zero value here is how a list restarts at 1)
+      note: numId=1 paragraphs are not contiguous (a heading or another list sits between them) -- normal for a resume with several roles
+  -> wrote out/7-page-boundary.INSERTED.docx
+
+================================================================
+WRONG-POLICY RUNS -- what it looks like when inheritance is skipped
+================================================================
+
+NAIVE-style-only  (policy=style-only, 1-plain-colour.docx)
+  claim: Copies w:pStyle and nothing else. ListParagraph carries NO numbering of its own, so the new bullet loses its bullet glyph, its indent and its contextual spacing: it renders as a body paragraph sitting in the middle of a bulleted list.
+  example new paragraph XML:
+     <w:p w:rsidR="004A1D2A" w:rsidRDefault="004A1D47"><w:pPr><w:pStyle w:val="ListParagraph"/></w:pPr><w:r><w:t xml:space="preserve">Partnered with the carrier-sourcing team on a rate-benchmarking review that informed the ne
+  zip integrity ......... ok 10
+  XML well formed ....... ok
+  pPr/rPr child order ... ok
+  independent reader .... no warnings
+  inserted text present . all 4
+  parts changed ......... ["word/document.xml"]
+  paragraph count ....... 21 -> 25 (+4, expected +4)
+  -> wrote out/1-plain-colour.NAIVE-style-only.docx
+
+NAIVE-no-pPr  (policy=no-ppr, 1-plain-colour.docx)
+  claim: No paragraph properties at all. Every inserted line is a plain Normal paragraph.
+  example new paragraph XML:
+     <w:p w:rsidR="004A1D2A" w:rsidRDefault="004A1D47"><w:r><w:t xml:space="preserve">Partnered with the carrier-sourcing team on a rate-benchmarking review that informed the next contract cycle.</w:t></w:r></w:p>
+  zip integrity ......... ok 10
+  XML well formed ....... ok
+  pPr/rPr child order ... ok
+  independent reader .... no warnings
+  inserted text present . all 4
+  parts changed ......... ["word/document.xml"]
+  paragraph count ....... 21 -> 25 (+4, expected +4)
+  -> wrote out/1-plain-colour.NAIVE-no-pPr.docx
+
+NAIVE-no-rPr  (policy=no-rpr, 5-google-docs-export.docx)
+  claim: Clones the paragraph properties correctly but gives the new run no w:rPr. In a Google export, where every run carries a full explicit rPr, the new text falls back to docDefaults -- a different size and colour from the text above and below it.
+  example new paragraph XML:
+     <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr><w:spacing w:before="0" w:after="0" w:line="276" w:lineRule="auto"/><w:ind w:left="360" w:hanging="216"/><w:rPr><w:rFonts w:ascii="Calibri" w:eastAsia
+  zip integrity ......... ok 10
+  XML well formed ....... ok
+  pPr/rPr child order ... ok
+  independent reader .... no warnings
+  inserted text present . all 2
+  parts changed ......... ["word/document.xml"]
+  paragraph count ....... 14 -> 16 (+2, expected +2)
+  -> wrote out/5-google-docs-export.NAIVE-no-rPr.docx
+
+================================================================
+STALE-HANDLE RUN -- the insertion-specific silent wrong place
+================================================================
+  claim: Applies the SAME four approved insertions, in order, re-resolving each {part, index} handle against the document as it stands after the previous insertion -- which is what any implementation does if it treats paragraph handles as durable across an insertion. Three of the four land in the wrong place. The file is valid and opens cleanly.
+  ok           handle p8: approved to follow "Authored the depot escalation runbook now us"
+                 actually landed after "Authored the depot escalation runbook now us"
+  WRONG PLACE  handle p11: approved to follow "Standardised the carrier scorecard inputs ac"
+                 actually landed after "Built the reporting pack the planning team s"
+  WRONG PLACE  handle p14: approved to follow "Took the regional on-time rate from 91% to 9"
+                 actually landed after "Selected achievements"
+  WRONG PLACE  handle p17: approved to follow "Tools:  SQL, Python, route optimisation, car"
+                 actually landed after "Took the regional on-time rate from 91% to 9"
+  3 of 4 insertions landed somewhere the user never approved.
+  zip integrity ......... ok 10
+  XML well formed ....... ok
+  pPr/rPr child order ... ok
+  independent reader .... no warnings
+  inserted text present . all 4
+  parts changed ......... ["word/document.xml"]
+  paragraph count ....... 21 -> 25 (+4, expected +4)
+  AND IT PASSES EVERY CHECK ABOVE. That is the point.
+  -> wrote out/1-plain-colour.BUG-stale-handles.docx
+
+================================================================
+TOTALS: 16 insertions applied, 1 refused (by design)
+================================================================
