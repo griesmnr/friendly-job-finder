@@ -31,9 +31,17 @@ import { truncateTestTables } from "./helpers/test-db-guard.js";
 //     "not yours" is answered identically to "does not exist".
 //  2. THE CASCADE IS A DECISION, NOT AN ACCIDENT. The posting snapshot, the
 //     per-resume scores, the whole status history and any tailored-resume
-//     attempts go; so does a queued ApplyBot job. Written as an exact list so
-//     a table added later that quietly joins the cascade shows up here as a
-//     failing assertion rather than as silently-deleted user data.
+//     attempts go; so does a queued ApplyBot job. Written as an exact list,
+//     and -- separately -- pinned against THE CATALOG, so a table added later
+//     that quietly joins the cascade shows up here as a failing assertion
+//     rather than as silently-deleted user data.
+//
+//     BOTH HALVES ARE NEEDED, and an earlier draft of this comment claimed
+//     the first half alone did the job. It does not: a row-counting test
+//     knows only about the tables it was written to count, so a seventh child
+//     table would pass it in silence. The catalog assertion below is what
+//     makes the claim true here; scripts/reset-user.ts's own guard makes a
+//     wider version of it true for every table reachable from `users`.
 //  3. THE ONE TABLE THAT MUST NOT CASCADE. `email_import_messages` keeps its
 //     row and its verdict (the only thing here that cost real money) and gains
 //     an `application_deleted_at` instant. The end-to-end proof that the next
@@ -185,6 +193,46 @@ async function approvedImportMessage(
 }
 
 describe("DELETE /applications/:id (ticket 945e806)", () => {
+  it("pins every foreign key into `applications` and the ON DELETE action of each", async () => {
+    // THE GUARD, not a description of one. The row-count test further down
+    // proves what happens to the six child tables that exist today; this
+    // proves there are only six, so a seventh added later cannot slip into
+    // the cascade unnoticed -- which is the difference between "we tested the
+    // cascade" and "the cascade cannot change without us hearing about it".
+    //
+    // 'c' is CASCADE and 'n' is SET NULL (pg_constraint.confdeltype). Both
+    // are deliberate and the single 'n' is this ticket's whole point: see
+    // migration 1798300000000 on why destroying an imported message's
+    // classifier verdict along with its application turned delete into a
+    // paid-for loop.
+    //
+    // A new child table makes this fail with its own name in the diff, which
+    // is the moment to decide whether its rows SHOULD go with an application
+    // -- and to say so in the row-count test below -- rather than discovering
+    // the answer from a user's missing data.
+    const keys = await pool.query<{ fk: string; on_delete: string }>(
+      `SELECT format('%s.%s', child.relname, att.attname) AS fk,
+              con.confdeltype::text AS on_delete
+         FROM pg_constraint con
+         JOIN pg_class child ON child.oid = con.conrelid
+         JOIN pg_attribute att
+           ON att.attrelid = con.conrelid AND att.attnum = ANY (con.conkey)
+        WHERE con.contype = 'f'
+          AND con.confrelid = 'applications'::regclass
+        ORDER BY 1`,
+    );
+
+    expect(keys.rows).toEqual([
+      { fk: "application_postings.application_id", on_delete: "c" },
+      { fk: "application_resume_scores.application_id", on_delete: "c" },
+      { fk: "applybot_jobs.application_id", on_delete: "c" },
+      // THE ONE THAT MUST NOT CASCADE (ticket 945e806).
+      { fk: "email_import_messages.application_id", on_delete: "n" },
+      { fk: "status_events.application_id", on_delete: "c" },
+      { fk: "tailored_resumes.application_id", on_delete: "c" },
+    ]);
+  });
+
   it("401s without a session", async () => {
     const app = buildApp({ logger: false });
     const user = await createUser("no-session@example.com");
@@ -315,6 +363,10 @@ describe("DELETE /applications/:id (ticket 945e806)", () => {
     // GONE, all of it. This is ticket 945e806's recorded CASCADE decision:
     // a user deleting an application loses its score history too, and that
     // is what she is asking for.
+    //
+    // This list is exhaustive only because the catalog assertion at the top
+    // of this describe says there are no other children -- on its own, this
+    // test can only speak for the tables it names.
     expect(await count("status_events", applicationId)).toBe(0);
     expect(await count("application_resume_scores", applicationId)).toBe(0);
     expect(await count("application_postings", applicationId)).toBe(0);

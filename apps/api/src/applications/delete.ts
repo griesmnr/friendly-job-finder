@@ -33,10 +33,13 @@ import { markEmailImportMessagesApplicationDeleted } from "../email/import/store
  *    history and any tailored-resume attempts go with it. That is already
  *    the schema's behaviour (every FK into `applications` is ON DELETE
  *    CASCADE bar the one this ticket changed); what this ticket adds is that
- *    it is now a DELIBERATE, TESTED list -- test/delete-application.test.ts
- *    pins exactly which rows disappear, so a table added later that quietly
- *    joins the cascade shows up as a failing assertion rather than as
- *    silently-deleted user data.
+ *    it is now a DELIBERATE, TESTED list. test/delete-application.test.ts
+ *    pins it twice over: it counts the rows that actually disappear, AND it
+ *    reads pg_constraint for every foreign key into `applications` and the
+ *    ON DELETE action of each -- so a table added later that quietly joins
+ *    the cascade fails that assertion by name, rather than turning up as
+ *    silently-deleted user data. scripts/reset-user.ts's own guard makes the
+ *    wider version of the same check for everything reachable from `users`.
  *
  * -----------------------------------------------------------------------
  * AND THE ONE TABLE THAT MUST *NOT* CASCADE
@@ -76,9 +79,17 @@ export type DeleteApplicationResult =
  *
  *  1. `SELECT ... FOR UPDATE` scoped by `user_id`. Scoped in the WHERE
  *     clause, never checked afterwards, so a request for another account's
- *     id can never reach the DELETE at all -- and locked, so a concurrent
- *     approve of the import message that created this application serialises
- *     against the mark below instead of interleaving with it.
+ *     id can never reach the DELETE at all. The lock is on the APPLICATIONS
+ *     row, and it is worth being precise about what that does and does not
+ *     buy: it serialises two concurrent deletes of the same application, and
+ *     it is NOT what serialises a concurrent approve. Approve never touches
+ *     the `applications` row -- it locks the email_import_messages row
+ *     (`FOR UPDATE` in approveEmailImportCandidate) -- so the two paths meet
+ *     on THAT row, under step 2's UPDATE, and nowhere else. Whichever gets
+ *     there first wins cleanly: an approve that lands first leaves a non-null
+ *     `application_id` for this UPDATE to find and mark, and a mark that
+ *     lands first leaves an `application_deleted_at` for the approve to
+ *     refuse on.
  *  2. Mark the imported message(s) -- which also detaches them, in the same
  *     statement, because the check constraint on that marker requires a null
  *     `application_id` and a CHECK is enforced per statement, not per

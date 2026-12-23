@@ -421,6 +421,26 @@ export async function listEmailImportMessagesForScan(
  * no instant in which the application is gone and the message still looks
  * approvable. src/applications/delete.ts is its only caller.
  *
+ * -----------------------------------------------------------------------
+ * IT IS NOT SCOPED BY USER, AND THAT IS ONLY SAFE BECAUSE OF ITS CALLER
+ * -----------------------------------------------------------------------
+ *
+ * Every other per-user query in this module puts `user_id` in the WHERE
+ * clause, deliberately and for a stated reason. This one does not, and it is
+ * the exception rather than an oversight: `applications.id` is a uuid with
+ * exactly one owner, and deleteApplication has ALREADY established in this
+ * same transaction -- with `SELECT id FROM applications WHERE id = $1 AND
+ * user_id = $2 FOR UPDATE` -- that this id belongs to the caller. Adding
+ * `user_id` here would re-check a fact the gate has already proven, and would
+ * read as though the gate were optional.
+ *
+ * SO DO NOT CALL IT FROM ANYWHERE THAT GATE DOES NOT PRECEDE IT, and do not
+ * copy the statement to a context with no such gate -- an unscoped
+ * `WHERE application_id = $1` reached with an id the caller has not been
+ * shown to own would mark another account's imported message. If a second
+ * caller ever needs this, give it the `user_id` parameter rather than
+ * trusting it to have run the same check.
+ *
  * IT CLEARS `application_id` ITSELF rather than leaving that to the FK's ON
  * DELETE SET NULL, and it has to: a Postgres CHECK is evaluated at the end of
  * the STATEMENT, not of the transaction, and `application_deleted_check`
