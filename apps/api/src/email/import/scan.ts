@@ -772,27 +772,6 @@ export async function buildEmailImportScanResponse(
       continue;
     }
 
-    // THIS EMAIL HAS ALREADY MOVED A STATUS (ticket 904e7bc). Reported from
-    // the stored fact rather than re-derived, which is the entire reason the
-    // fact is stored: re-deriving asks the transition rule a second time and
-    // gets "no" back, because the first request already made the move -- so
-    // the user would watch a real result turn into "no changes" while her
-    // scan was still running. See migration 1798500000000's header.
-    if (message.statusAppliedAt !== null) {
-      statusUpdates.push(
-        statusUpdateForWire(
-          message,
-          // Null when she has since deleted it: the record that this email
-          // acted outlives the row it acted on, and statusUpdateForWire then
-          // names the employer from the email instead.
-          message.statusApplicationId === null
-            ? null
-            : (applicationsById.get(message.statusApplicationId) ?? null),
-        ),
-      );
-      continue;
-    }
-
     // The CHECK constraint on email_import_messages guarantees the COMPANY is
     // non-null on an `application` verdict; narrowed rather than asserted so
     // a hand-edited row cannot reach createApplication with a null. The ROLE
@@ -820,6 +799,35 @@ export async function buildEmailImportScanResponse(
       // way `senderDomains[].candidates` deliberately overlaps
       // `approvedCount` (see EmailImportSenderDomainCount).
       alreadyTrackedCount += 1;
+    }
+
+    // THIS EMAIL HAS ALREADY MOVED A STATUS (ticket 904e7bc). Reported from
+    // the stored fact rather than re-derived, which is the entire reason the
+    // fact is stored: re-deriving asks the transition rule a second time and
+    // gets "no" back, because the first request already made the move -- so
+    // the user would watch a real result turn into "no changes" while her
+    // scan was still running. See migration 1798500000000's header.
+    //
+    // CHECKED AFTER `alreadyTrackedCount`, NOT BEFORE, and the order is
+    // load-bearing. An email that moved an exactly-matching application's
+    // status is still an email that created nothing because the tracker
+    // already held it, and that is what `alreadyTrackedCount` has always
+    // meant. Checking this first short-circuited the count to zero for every
+    // such message -- which is a silent redefinition of a field the wire
+    // contract already published, not a new behaviour.
+    if (message.statusAppliedAt !== null) {
+      statusUpdates.push(
+        statusUpdateForWire(
+          message,
+          // Null when she has since deleted it: the record that this email
+          // acted outlives the row it acted on, and statusUpdateForWire then
+          // names the employer from the email instead.
+          message.statusApplicationId === null
+            ? null
+            : (applicationsById.get(message.statusApplicationId) ?? null),
+        ),
+      );
+      continue;
     }
 
     // ---- THE STATUS DECISION (ticket 904e7bc) ----
