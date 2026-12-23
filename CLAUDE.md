@@ -195,6 +195,20 @@ Every ticket gets its own worktree and branch. Agents never work in /workspace d
   inventing its own version of the seam. Serialize: the foundation lands, the
   consumer adopts it. A file-overlap check catches this only if you run it
   against what the tickets will CREATE, not just what they will edit.
+- **Before dispatching a ticket that CONTINUES earlier work, check that the
+  earlier work is on `main`.** On 2026-12-23 ticket `8d85c3d` was dispatched to
+  fix a defect in `spikes/0641e62-docx-insertion/insert-engine.mjs` — a file
+  that does not exist on `main`, because `0641e62` and `6732623` are both still
+  open and unmerged. The agent discovered this itself, merged both branches
+  into its own to obtain the file, and said so clearly, which was the right
+  call. But the result is that merging the small fix now also merges two spike
+  branches that were deliberately left unmerged — one of them explicitly gated
+  on Nicole's answers to `ccec216`. A one-line check (`git log main --oneline --
+  <path>`, or just `ls` the path on `main`) before dispatch would have turned a
+  silent three-way coupling into a deliberate sequencing decision. The file
+  overlap check in the bullet above does not catch this: the overlap is with
+  `main`'s ABSENCE of a file, not with another in-flight ticket.
+
 - **Never let an agent background a long test run and then wait for it.** Five
   agents stranded themselves this way on 2026-12-15/16: each backgrounded a
   suite, then stopped to wait for a completion notification that never came
