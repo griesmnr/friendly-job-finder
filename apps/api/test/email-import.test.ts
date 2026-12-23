@@ -25,6 +25,7 @@ import {
   MESSAGE_BUDGET_PER_REQUEST,
   senderDomain,
 } from "../src/email/import/scan.js";
+import { createEmailImportScan, recordEmailImportVerdict } from "../src/email/import/store.js";
 import {
   GmailApiError,
   type GmailClient,
@@ -687,6 +688,89 @@ describe("POST /email-import/scan", () => {
       "subject",
       "threadId",
     ]);
+  });
+
+  /**
+   * TICKET 7e57bb7, STEP 1. Gmail's thread id is the only identity GMAIL
+   * ITSELF supplies for "these messages are one conversation", and until
+   * migration 1798400000000 it was fetched on every message and thrown away.
+   *
+   * Asserted against the DATABASE and not the response, deliberately: the
+   * response carries no thread id and must not start carrying one -- nothing
+   * in the UI groups on it yet, and this ticket's step 3 is gated on a
+   * measurement that has not been taken. What has to be true now is only that
+   * the value is STORED, for every examined message, so the measurement
+   * becomes possible at all.
+   */
+  it("stores Gmail's thread id for every newly examined message", async () => {
+    const h = await harness(MIXED_MAILBOX);
+    await scan(h);
+
+    const stored = await pool.query<{ gmail_message_id: string; thread_id: string | null }>(
+      "SELECT gmail_message_id, thread_id FROM email_import_messages WHERE user_id = $1",
+      [h.userId],
+    );
+    // Every verdict-bearing row, whatever the verdict: an uncertain or
+    // not_application message is still a message of a conversation, and a
+    // column populated only for candidates would be unable to answer whether
+    // a candidate shares a thread with mail that was not one.
+    expect(stored.rows.length).toBeGreaterThan(0);
+    for (const row of stored.rows) {
+      expect(row.thread_id, `thread_id for ${row.gmail_message_id}`).toBe(
+        `thread-${row.gmail_message_id}`,
+      );
+    }
+    // And the fixture's thread ids are the ones the FAKE MAILBOX reported,
+    // not something derived from the message id by the code under test --
+    // which is what makes the assertion above a round trip rather than a
+    // tautology. gmailMessage() is the only place that mapping exists.
+    expect(gmailMessage(MIXED_MAILBOX[0]).threadId).toBe(`thread-${MIXED_MAILBOX[0].id}`);
+  });
+
+  /**
+   * THE RE-SCAN RACE, for the one column whose ON CONFLICT branch is not
+   * "keep what you had". recordEmailImportVerdict keeps a verdict that has
+   * been paid for, and fills a NULL thread id with COALESCE -- so a message
+   * examined before 1798400000000 existed and re-recorded by a second scan
+   * in the same minute gains its thread id, while a stored one is never
+   * moved. Driven through the store function rather than the route because
+   * the route reaches that branch only under a genuine two-scan race.
+   */
+  it("fills a NULL thread id on conflict and never overwrites a stored one", async () => {
+    const h = await harness([]);
+    const scanRow = await createEmailImportScan({
+      userId: h.userId,
+      windowStart: daysBefore(90),
+      windowEnd: NOW,
+      lookbackDays: 90,
+    });
+    const base = {
+      userId: h.userId,
+      scanId: scanRow.id,
+      gmailMessageId: "race-1",
+      verdict: "application" as const,
+      uncertainReason: null,
+      category: "application_confirmation" as const,
+      applicationConfidence: 100,
+      company: "Acme",
+      role: "Backend Engineer",
+      sender: "careers@acme.example",
+      senderDomain: "acme.example",
+      receivedAt: daysBefore(3),
+    };
+
+    // A pre-1798400000000 row: examined, verdict paid for, no thread id.
+    const first = await recordEmailImportVerdict({ ...base, threadId: "thread-A" });
+    expect(first.threadId).toBe("thread-A");
+    await pool.query("UPDATE email_import_messages SET thread_id = NULL WHERE id = $1", [first.id]);
+
+    const filled = await recordEmailImportVerdict({ ...base, threadId: "thread-A" });
+    expect(filled.threadId).toBe("thread-A");
+
+    // A disagreeing value -- which Gmail cannot produce -- must not REGROUP
+    // a message whose thread is already known.
+    const unchanged = await recordEmailImportVerdict({ ...base, threadId: "thread-B" });
+    expect(unchanged.threadId).toBe("thread-A");
   });
 
   it("requires a session", async () => {

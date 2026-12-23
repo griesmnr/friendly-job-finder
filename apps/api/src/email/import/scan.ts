@@ -515,6 +515,12 @@ export async function runEmailImportScanStep(
         userId: scan.userId,
         scanId: scan.id,
         gmailMessageId: message.id,
+        // Gmail's own statement about which messages are one conversation,
+        // stored for every newly examined message as of ticket 7e57bb7. It
+        // changes NOTHING about this scan's verdicts or its candidate rows;
+        // it is the handle a later grouping rule would need, and the only one
+        // that is an identity rather than a guess.
+        threadId: message.threadId,
         verdict: verdict.verdict,
         uncertainReason: verdict.verdict === "uncertain" ? verdict.reason : null,
         category: verdict.category,
