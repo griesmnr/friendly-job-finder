@@ -1550,6 +1550,16 @@ export async function listResumeScoresForApplications(
  * itself prevent two URL-less entries in the SAME incoming batch from
  * colliding with each other, since neither exists in the database yet
  * when both are being matched.
+ *
+ * AN UNKNOWN-ROLE ROW IS NEVER MATCHED HERE, and that is already correct
+ * without a change (ticket a4a782c, verified rather than assumed): `role` is
+ * nullable now, and `lower(btrim(NULL)) = lower(btrim($3))` evaluates to NULL
+ * rather than true, so a tracker entry carrying a real title cannot absorb an
+ * application whose title is unknown. That is the same direction
+ * sameApplication errs in -- a near-match is a miss -- so do NOT "fix" this
+ * with COALESCE or an IS NOT DISTINCT FROM: either would let one tracker
+ * entry claim an untitled row it may have nothing to do with. The
+ * accompanying assertion is in test/application-dedup.test.ts.
  */
 export async function findApplicationsWithoutJobUrlByCompanyAndRole(
   userId: string,

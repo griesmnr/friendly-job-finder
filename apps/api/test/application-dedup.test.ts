@@ -6,6 +6,7 @@ import {
   createApplicationFromSearch,
   createUser,
   findApplicationMatchesForEmailImport,
+  findApplicationsWithoutJobUrlByCompanyAndRole,
   getApplicationStatusHistory,
   listApplicationsForUser,
 } from "../src/db/queries.js";
@@ -741,6 +742,21 @@ describe("an unknown role matches nothing, at both call sites (ticket a4a782c)",
     const applications = await applicationsOf(userId);
     expect(applications).toHaveLength(3);
     expect(applications.filter((a) => a.role === null).map((a) => a.jobUrl)).toEqual([null, null]);
+  });
+
+  it("the tracker import's matcher cannot claim an unknown-role row either", async () => {
+    // findApplicationsWithoutJobUrlByCompanyAndRole compares in SQL, and
+    // `lower(btrim(NULL)) = ...` is NULL rather than true -- so a tracker
+    // entry carrying a real title cannot absorb an untitled row. Already
+    // correct without a change, and asserted here so it stays that way: a
+    // COALESCE or IS NOT DISTINCT FROM "fix" would break it silently.
+    const userId = await newUser();
+    const unknown = await importedApplicationWithUnknownRole(userId, "Affirm");
+    expect(
+      await findApplicationsWithoutJobUrlByCompanyAndRole(userId, "Affirm", "Staff Engineer"),
+    ).toEqual([]);
+    // And the row is still there and still untitled.
+    expect((await applicationsOf(userId)).map((a) => a.id)).toEqual([unknown.id]);
   });
 
   it("rows that DO have a role are unaffected: the Stripe case still behaves exactly as ed55128 left it", async () => {
