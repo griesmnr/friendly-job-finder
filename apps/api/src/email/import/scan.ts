@@ -1,5 +1,8 @@
 import type { ApplicationStatus } from "@friendly-job-finder/shared";
-import { findApplicationMatchesForEmailImport } from "../../db/queries.js";
+import {
+  findApplicationMatchesForEmailImport,
+  listApplicationsWithCurrentStatus,
+} from "../../db/queries.js";
 import type { GmailClient } from "../../integrations/google/gmail/client.js";
 import {
   DEFAULT_LOOKBACK_DAYS,
@@ -14,6 +17,7 @@ import type {
 import {
   type EmailImportMessage,
   type EmailImportScan,
+  applyEmailImportStatusUpdate,
   claimExaminedMessages,
   filterUnexaminedMessageIds,
   isEmailImportScanComplete,
@@ -21,6 +25,14 @@ import {
   recordEmailImportVerdict,
   saveEmailImportScanWalk,
 } from "./store.js";
+import { statusForCategory } from "./status-category.js";
+import {
+  type EmailStatusChoice,
+  type EmailStatusUpdate,
+  decideEmailStatus,
+  isStatusEligibleMessage,
+  statusUpdateForWire,
+} from "./status-updates.js";
 
 /**
  * THE SCAN ENGINE (ticket d558d48, epic c7015f7): the part of the email
@@ -162,30 +174,21 @@ export function senderDomain(sender: string): string | null {
 }
 
 /**
- * THE STATUS AN APPROVED IMPORT STARTS AT.
+ * THE STATUS AN APPROVED IMPORT STARTS AT -- and, since ticket 904e7bc, the
+ * status an email implies for an application that ALREADY EXISTS.
  *
- * NOT status tracking (ticket 904e7bc, out of scope here). This is the
- * single status_events row every application creator in this codebase
- * writes with its insert -- createApplicationFromSearch writes 'backlog'
- * with source 'search', scripts/import-tracker.ts writes the tracker's own
- * status with source 'manual' -- and leaving it out would create the first
- * statusless application in the app.
+ * MOVED to ./status-category.ts and re-exported here, unchanged in
+ * behaviour. It had to move: ./status-updates.ts needs the same mapping, and
+ * this module imports that one, so leaving the function here would have been
+ * either an import cycle or (worse) a second copy of the rule. One answer to
+ * "what does this email mean about status", used by both halves of the scan
+ * -- which is what makes Nicole's one-button decision true ("same email,
+ * same classification, same cost") rather than merely claimed.
  *
- * Only `application_rejection` moves off the floor, and it has to: 27 of
- * the 126 rows in Nicole's real tracker export are rejections (ce48a37's
- * ground-truth note), so importing them as 'applied' would misreport a
- * fifth of her history as live.
- *
- * THE DEFAULT BRANCH IS REACHABLE, which is why it is written as one.
- * `category` is the LEADING category while the verdict comes from the SUM
- * over the applied side, so a reply spread 24/23/23 across the three
- * applied categories and 30 on `other` is confidently an application whose
- * leading category is not one. 'applied' is the honest floor there: an
- * application was made, and nothing says it was rejected.
+ * Re-exported rather than relocated at every call site so ./routes.ts and
+ * the tests that import it from here are untouched.
  */
-export function statusForCategory(category: EmailCategory): ApplicationStatus {
-  return category === "application_rejection" ? "rejected" : "applied";
-}
+export { statusForCategory };
 
 /** One approvable row. No subject, no body, no model-authored evidence --
  * see the migration header on what is deliberately not stored or returned. */
@@ -317,6 +320,48 @@ export interface EmailImportScanResponse {
   capped: boolean;
   complete: boolean;
   senderDomains: EmailImportSenderDomainCount[];
+  /**
+   * APPLICATIONS THIS SCAN'S MAIL ACTUALLY MOVED (ticket 904e7bc), named.
+   *
+   * The other half of Nicole's one button: `rows` above is what the mail
+   * would CREATE, this is what it has already CHANGED. Auto-applied, because
+   * every entry in here matched exactly one application -- anything
+   * ambiguous is in `statusChoices` below and has changed nothing.
+   *
+   * NAMED RATHER THAN COUNTED, and that is her feedback item 7 verbatim
+   * ("lets be specific about which job application is updated... instead of
+   * just saying we updated 1 application"). The list is always complete; the
+   * decision about naming versus counting is the CLIENT'S, taken against
+   * NAME_UPDATED_APPLICATIONS_UP_TO, because it is a decision about how one
+   * line of text reads. Sending the names always is what lets that threshold
+   * change without a server deploy, and what keeps this response honest
+   * regardless of how it is rendered.
+   */
+  statusUpdates: EmailStatusUpdate[];
+  /**
+   * STATUS EMAILS THAT MATCHED MORE THAN ONE APPLICATION -- a question, not a
+   * result. NOTHING has happened to any of the candidates.
+   *
+   * Nicole's auto-versus-ask rule (2026-12-22): apply automatically when
+   * exactly one application matches, ask when more than one. "What is
+   * unreliable is deciding WHICH of eleven Affirm applications it belongs
+   * to... approving a CHOICE BETWEEN CANDIDATES is her supplying knowledge
+   * the system does not have."
+   */
+  statusChoices: EmailStatusChoice[];
+  /**
+   * Status emails that matched exactly one application whose status CANNOT
+   * legally change (isLegalEmailStatusTransition refused it) -- almost always
+   * an ordinary confirmation arriving for an application already at or past
+   * `applied`, which is the common, correct no-op.
+   *
+   * Its own count rather than silence, for the same reason
+   * `applicationDeletedCount` has one: the arithmetic of this response has to
+   * add up, and an examined, paid-for, confidently-classified email that
+   * appears in no bucket at all is exactly the "the numbers don't add up"
+   * confusion the other counts exist to prevent.
+   */
+  statusUnchangedCount: number;
 }
 
 /**
@@ -555,12 +600,85 @@ export async function runEmailImportScanStep(
 
   const saved = await persistWalk();
 
+  // ---- 4: the status phase (ticket 904e7bc) ----
+  //
+  // ONE PASS DOES BOTH HALVES, which is the whole of Nicole's one-button
+  // decision: "both features read the same emails. The scan already fetches
+  // and classifies every message in the window; the only difference is what
+  // happens to the verdict." So this runs on the messages phases 1-3 just
+  // dealt with, with NO second listing, NO second fetch and NO second
+  // classification -- it reads only what is already stored.
+  //
+  // OUTSIDE the try/catch above on purpose. That catch exists to persist the
+  // WALK before a Gmail or classifier failure escapes; this phase touches no
+  // external service and has nothing to rescue -- every status it applies is
+  // committed by its own transaction as it goes. A throw here is a database
+  // failure, and the walk has already been written by `persistWalk` on the
+  // line above, so a resume loses nothing.
+  //
+  // AFTER the walk is persisted, not before, so the cheap-and-certain write
+  // lands first.
+  await applyEmailImportStatusUpdates(saved);
+
   return await buildEmailImportScanResponse(saved);
 }
 
 /**
+ * THE STATUS PHASE: applies every unambiguous status change this scan's mail
+ * implies, and leaves the ambiguous ones alone.
+ *
+ * Costs ONE query for the user's applications plus one short transaction per
+ * change actually applied. In the steady state -- which is the normal case,
+ * not a backfill -- it costs exactly the one query and nothing else: every
+ * message with a status to apply already has `status_applied_at` set, so
+ * `isStatusEligibleMessage` filters the whole list out before the applications
+ * are even fetched.
+ *
+ * IT DOES NOT WRITE THE CHOICES ANYWHERE, and that is deliberate: an
+ * ambiguous email's candidate set is DERIVED, never stored, so a candidate
+ * list the user is shown is always computed against the applications that
+ * exist right now. Storing it would mean offering her a choice between rows
+ * one of which she deleted ten minutes ago.
+ *
+ * Exported for the tests, which assert it in isolation -- "nothing is applied
+ * until exactly one matches" is this ticket's central claim and deserves to be
+ * testable without driving a whole scan through a fake mailbox.
+ */
+export async function applyEmailImportStatusUpdates(scan: EmailImportScan): Promise<void> {
+  const messages = await listEmailImportMessagesForScan(scan.id);
+  const eligible = messages.filter(isStatusEligibleMessage);
+  if (eligible.length === 0) return;
+
+  // Read ONCE, before the loop, and deliberately NOT refreshed inside it.
+  // Within one step the only thing that changes the candidate set is this
+  // loop's own writes, and those change STATUSES, not membership -- and
+  // applyEmailImportStatusUpdate re-derives the set under its own locks
+  // anyway, which is where a genuinely stale read is caught. Re-reading per
+  // message would be an N+1 bought to fix a hazard that is already fixed
+  // one layer down.
+  const applications = await listApplicationsWithCurrentStatus(scan.userId);
+
+  for (const message of eligible) {
+    const decision = decideEmailStatus(message, applications);
+    if (decision.kind !== "apply") continue;
+
+    await applyEmailImportStatusUpdate({
+      userId: scan.userId,
+      messageRowId: message.id,
+      applicationId: decision.applicationId,
+      // A FIXED CODE PLUS THE CATEGORY, which is one of seven constants --
+      // never the subject, the body, or the model's evidence sentence. This
+      // string is stored and served back by GET /applications, so it is held
+      // to the same no-content rule as a log line. Same shape, same reason,
+      // as approve-one's "Imported from email (...)".
+      rawNote: `Status from email (${message.category})`,
+    });
+  }
+}
+
+/**
  * Turns a scan's stored rows into the response, RE-RUNNING DEDUP over every
- * unapproved candidate.
+ * unapproved candidate AND the status decision over every status-eligible one.
  *
  * Dedup on every scan, not just the first (this ticket's scope item 5): the
  * import entry point is permanent, so every scan after the first is
@@ -569,6 +687,17 @@ export async function runEmailImportScanStep(
  * check is here, on the way out, rather than at classification time -- an
  * application created between a scan's first request and its fifth has to
  * affect the rows the fifth one returns.
+ *
+ * THE SAME ARGUMENT NOW COVERS THE STATUS HALF (ticket 904e7bc), which is why
+ * the choices are derived here and never stored: the set of applications a
+ * status email could be about changes while a scan is open, so the only
+ * honest candidate list is the one computed against the applications that
+ * exist at the moment the response is built.
+ *
+ * IT STILL WRITES NOTHING. applyEmailImportStatusUpdates is a separate call
+ * that its two callers (the scan step, and the resume route's
+ * already-complete branch) make FIRST -- see the `apply` case below for what
+ * this function does if it is ever reached without that having happened.
  */
 export async function buildEmailImportScanResponse(
   scan: EmailImportScan,
@@ -581,7 +710,20 @@ export async function buildEmailImportScanResponse(
   let approvedCount = 0;
   let applicationDeletedCount = 0;
   let alreadyTrackedCount = 0;
+  const statusUpdates: EmailStatusUpdate[] = [];
+  const statusChoices: EmailStatusChoice[] = [];
+  let statusUnchangedCount = 0;
   const byDomain = new Map<string, EmailImportSenderDomainCount>();
+
+  // ONE READ FOR THE WHOLE LOOP, rather than per message. Needed by both the
+  // status decision and by `statusUpdates`, which names the APPLICATION's own
+  // company and role (the row on her dashboard) rather than the email's
+  // reading of them. Fetched unconditionally, including for a scan with no
+  // application verdicts in it at all: one indexed query on a few hundred
+  // rows, against the alternative of a conditional that has to be kept in
+  // step with every branch below that needs it.
+  const applications = await listApplicationsWithCurrentStatus(scan.userId);
+  const applicationsById = new Map(applications.map((row) => [row.application.id, row.application]));
 
   for (const message of messages) {
     const key = message.senderDomain ?? " null";
@@ -630,6 +772,27 @@ export async function buildEmailImportScanResponse(
       continue;
     }
 
+    // THIS EMAIL HAS ALREADY MOVED A STATUS (ticket 904e7bc). Reported from
+    // the stored fact rather than re-derived, which is the entire reason the
+    // fact is stored: re-deriving asks the transition rule a second time and
+    // gets "no" back, because the first request already made the move -- so
+    // the user would watch a real result turn into "no changes" while her
+    // scan was still running. See migration 1798500000000's header.
+    if (message.statusAppliedAt !== null) {
+      statusUpdates.push(
+        statusUpdateForWire(
+          message,
+          // Null when she has since deleted it: the record that this email
+          // acted outlives the row it acted on, and statusUpdateForWire then
+          // names the employer from the email instead.
+          message.statusApplicationId === null
+            ? null
+            : (applicationsById.get(message.statusApplicationId) ?? null),
+        ),
+      );
+      continue;
+    }
+
     // The CHECK constraint on email_import_messages guarantees the COMPANY is
     // non-null on an `application` verdict; narrowed rather than asserted so
     // a hand-edited row cannot reach createApplication with a null. The ROLE
@@ -647,7 +810,83 @@ export async function buildEmailImportScanResponse(
       message.role,
     );
     if (matches.length > 0) {
+      // UNCHANGED MEANING, and deliberately counted BEFORE the status
+      // decision below rather than instead of it. This number answers "how
+      // many confident candidates did the tracker already hold", i.e. how
+      // many rows were not created -- and that is still exactly true of such
+      // a message whatever its status outcome turns out to be. So a message
+      // can appear both here and in the status buckets; the two answer
+      // different questions and neither is a partition of the other, the same
+      // way `senderDomains[].candidates` deliberately overlaps
+      // `approvedCount` (see EmailImportSenderDomainCount).
       alreadyTrackedCount += 1;
+    }
+
+    // ---- THE STATUS DECISION (ticket 904e7bc) ----
+    //
+    // Taken BEFORE the create branch below, which is Nicole's ownership rule
+    // in execution order: "about an application we DO have -> update its
+    // status; about one we do NOT have -> create it. No email is ever
+    // eligible for both." Every outcome but `not_a_status_email` ends this
+    // message here, so an email with candidates is never also offered as a
+    // row to create.
+    const decision = decideEmailStatus(message, applications);
+    if (decision.kind === "choose") {
+      statusChoices.push({
+        messageId: message.id,
+        company: message.company,
+        role: message.role,
+        sender: message.sender,
+        receivedAt: message.receivedAt.toISOString(),
+        status: decision.status,
+        candidates: decision.candidates.map((candidate) => ({
+          applicationId: candidate.application.id,
+          company: candidate.application.company,
+          role: candidate.application.role,
+          currentStatus: candidate.currentStatus,
+        })),
+      });
+      continue;
+    }
+    if (decision.kind === "no_legal_change") {
+      statusUnchangedCount += 1;
+      continue;
+    }
+    if (decision.kind === "apply") {
+      // NOT REACHABLE THROUGH ANY ROUTE: both callers run
+      // applyEmailImportStatusUpdates immediately before this, so a message
+      // whose decision is `apply` has `status_applied_at` set and was taken
+      // by the branch above. Handled anyway, and handled by ASKING rather
+      // than by acting, because this function's contract is that it writes
+      // nothing: a future caller that forgets the apply step gets a
+      // one-candidate choice the user can confirm, not a silent no-op and not
+      // an unreviewed mutation from a read path.
+      statusChoices.push({
+        messageId: message.id,
+        company: message.company,
+        role: message.role,
+        sender: message.sender,
+        receivedAt: message.receivedAt.toISOString(),
+        status: decision.status,
+        candidates: [
+          {
+            applicationId: decision.applicationId,
+            company: applicationsById.get(decision.applicationId)?.company ?? message.company,
+            role: applicationsById.get(decision.applicationId)?.role ?? message.role,
+            currentStatus:
+              applications.find((row) => row.application.id === decision.applicationId)
+                ?.currentStatus ?? null,
+          },
+        ],
+      });
+      continue;
+    }
+    // `not_a_status_email`: the tracker has nothing this email could be
+    // about, so the CREATE half owns it from here.
+    if (matches.length > 0) {
+      // Unreachable in practice (an exact match is always a status
+      // candidate), kept so "already tracked creates nothing" cannot be
+      // broken by a future change to statusCandidatesFor.
       continue;
     }
 
@@ -682,6 +921,9 @@ export async function buildEmailImportScanResponse(
     capped: scan.capped,
     complete: isEmailImportScanComplete(scan),
     senderDomains,
+    statusUpdates,
+    statusChoices,
+    statusUnchangedCount,
   };
 }
 

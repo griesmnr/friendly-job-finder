@@ -5,6 +5,7 @@ import {
   type LevelFit,
   type MatchScoreComponents,
   type VoluntaryDisclosures,
+  isApplicationStatus,
   isMatchScoreComponents,
 } from "@friendly-job-finder/shared";
 import type { PoolClient } from "pg";
@@ -115,6 +116,20 @@ const APPLICATION_COLUMNS = {
 } as const satisfies Record<keyof ApplicationRow, string>;
 
 const APPLICATION_SELECT = Object.values(APPLICATION_COLUMNS).join(", ");
+
+/**
+ * APPLICATION_SELECT with every column qualified to the alias `a` -- for the
+ * one query here that joins another table and therefore cannot use the bare
+ * list (listApplicationsWithCurrentStatus, ticket 904e7bc).
+ *
+ * Derived from the SAME map rather than written out, so it inherits
+ * APPLICATION_COLUMNS' compile-time guarantee: a column added to
+ * ApplicationRow and forgotten here is still a type error, in both spellings
+ * at once.
+ */
+const APPLICATION_COLUMNS_PREFIXED = Object.values(APPLICATION_COLUMNS)
+  .map((column) => `a.${column}`)
+  .join(", ");
 
 /**
  * One application_resume_scores row, as Postgres returns it (ticket
@@ -906,6 +921,84 @@ export async function findApplicationMatchesForEmailImport(
   return result.rows
     .filter((row) => sameApplication(company, role, row.company, row.role))
     .map(mapApplicationRow);
+}
+
+/** One application plus the status it currently sits at (ticket 904e7bc). */
+export interface ApplicationWithCurrentStatus {
+  application: Application;
+  /** NULL only if an application somehow has no status_events row at all.
+   * Every creator in this codebase writes one with its INSERT, so this is a
+   * "cannot happen" that is nonetheless typed rather than asserted -- the
+   * status-update rule has to say what it does with such a row, and a
+   * non-null assertion here would make that decision invisible. */
+  currentStatus: ApplicationStatus | null;
+}
+
+/**
+ * EVERY APPLICATION THIS USER HAS, WITH ITS CURRENT STATUS, IN ONE QUERY
+ * (ticket 904e7bc) -- the candidate set the email status-update rule matches
+ * against.
+ *
+ * -----------------------------------------------------------------------
+ * WHY THE WHOLE SET, AND WHY IT IS NOT AN N+1
+ * -----------------------------------------------------------------------
+ *
+ * The status direction has to answer "WHICH application is this email about",
+ * not "is there one" -- so it needs the candidates themselves, and it needs
+ * each one's status in order to decide whether the change the email implies
+ * is even legal. Done per message, that is two queries per email and a scan
+ * reads dozens; done this way it is one query per scan step, matched in
+ * process against every message. Same arithmetic, and the same conclusion,
+ * as findApplicationMatchesForEmailImport's own "the candidate scan is by
+ * user_id alone": a user holds tens to low hundreds of applications, and the
+ * keys cannot be compared in SQL at all (applicationMatchKey.ts's header).
+ *
+ * THE LATERAL IS THE SAME "MOST RECENT" DERIVATION the rest of this file
+ * uses -- `detected_at DESC, id DESC`, which is exactly
+ * getApplicationStatusHistory's `detected_at ASC, id ASC` read from the other
+ * end, and exactly what markApplicationNotInterested locks and reads. Three
+ * spellings of one ordering would be three chances to disagree about which
+ * event is current; these agree by construction, and
+ * test/email-status-updates.ts pins the tie-break (two events at the same
+ * instant resolve by id) against a real database.
+ *
+ * ORDERED OLDEST FIRST, matching findApplicationMatchesForEmailImport, so a
+ * choice list the user is shown is stable across the repeat scans that are
+ * this feature's normal case rather than reshuffling between presses.
+ *
+ * `executor` for the same reason that function has one: the apply path reads
+ * this inside a transaction that already holds a row lock, and a read on a
+ * different connection would be answered from a snapshot that cannot see it.
+ */
+export async function listApplicationsWithCurrentStatus(
+  userId: string,
+  executor: Pick<PoolClient, "query"> = getPool(),
+): Promise<ApplicationWithCurrentStatus[]> {
+  const result = await executor.query<ApplicationRow & { current_status: string | null }>(
+    `SELECT ${APPLICATION_COLUMNS_PREFIXED}, latest.status AS current_status
+     FROM applications a
+     LEFT JOIN LATERAL (
+       SELECT e.status
+       FROM status_events e
+       WHERE e.application_id = a.id
+       ORDER BY e.detected_at DESC, e.id DESC
+       LIMIT 1
+     ) latest ON true
+     WHERE a.user_id = $1
+     ORDER BY a.created_at ASC, a.id ASC`,
+    [userId],
+  );
+  return result.rows.map((row) => ({
+    application: mapApplicationRow(row),
+    // Re-narrowed rather than cast: the column is plain `text` with a CHECK
+    // constraint, so a status added to the database by a migration this
+    // build does not know about must read as "no usable status" instead of
+    // silently becoming an ApplicationStatus the funnel rule then ranks.
+    currentStatus:
+      row.current_status !== null && isApplicationStatus(row.current_status)
+        ? row.current_status
+        : null,
+  }));
 }
 
 /**
