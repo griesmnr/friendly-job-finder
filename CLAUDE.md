@@ -514,6 +514,27 @@ Lint, test and build filters are unaffected; this is specifically about
 using a token-reducing filter as a search tool. A filter whose job is to
 drop output is the wrong instrument for proving an absence.
 
+### A Postgres error reaches the logs as the word "error"
+
+Found by the `fable` reviewer of `d09a192`, 2026-12-23, while tracing why
+neither of two live 500s could be diagnosed. `apps/api/src/email/import/
+routes.ts`'s `failure()` has **no branch for Postgres errors**, so any
+`DatabaseError` falls through to a generic 500 — and the log line records
+`{ errorName }`, where a pg `DatabaseError`'s `.name` is **literally the
+string `"error"`**. Verified against the live server.
+
+So the SQLSTATE is never logged: a deadlock (`40P01`), a foreign-key violation
+(`23503`), a CHECK violation and a null violation are **indistinguishable in
+the logs**, and all reach the user as the same sentence. When Nicole hit two
+500s during a live run, asking her for the server logs would not have helped —
+the logs were as blind as the PM was.
+
+**Whenever logging a caught database error, log `err.code` and, where present,
+`err.constraint`.** `errorName` alone is worthless for this error class. The
+email-import feature alone now has four CHECK constraints and five FK columns,
+and "something failed" does not distinguish them. Ticket `5369e20` carries the
+fix for that one route; the lesson generalises to every `catch` that logs.
+
 ### Related exception: do not diagnose a RED test run through `rtk`
 
 `rtk`'s test filter is built to show failures only, which is exactly what you
