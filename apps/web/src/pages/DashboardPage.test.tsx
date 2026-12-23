@@ -9110,6 +9110,43 @@ describe("DashboardPage", () => {
         );
         expect(items[0]).toHaveAttribute("data-decision", "pending");
         expect(items[0]).toHaveTextContent("Stripe");
+        // TICKET c62e5f7 (fable re-review): with nothing dismissed, the
+        // "N you skipped earlier aren't shown" sentence must not render at
+        // all -- this is the common case for every user, not an edge.
+        expect(screen.getByTestId("gmail-import-found-summary")).not.toHaveTextContent(
+          "skipped earlier",
+        );
+      });
+
+      // ------------------------------------------------------------------
+      // TICKET c62e5f7 (fable re-review): pins the exact singular wording
+      // ("1 you skipped earlier isn't shown.") so a mutation that only
+      // special-cases 0 for "isn't"/"aren't" can't survive.
+      // ------------------------------------------------------------------
+      it("uses singular wording when exactly one candidate was skipped earlier", async () => {
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: {
+                complete: true,
+                examinedCount: 5,
+                rows: [],
+                dismissedCount: 1,
+              },
+            },
+          ]),
+        });
+
+        fireEvent.click(scanButton);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
+        });
+
+        expect(screen.getByTestId("gmail-import-found-summary")).toHaveTextContent(
+          "1 you skipped earlier isn't shown.",
+        );
       });
 
       // ------------------------------------------------------------------
