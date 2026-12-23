@@ -518,15 +518,17 @@ describe("what is sent", () => {
     expect(content[1]).not.toHaveProperty("cache_control");
   });
 
-  it("names all four confusable categories in the preamble, with their tells", () => {
+  it("names all five confusable categories in the preamble, with their tells", () => {
     // The whole finding of c7015f7 is that a general instruction does not
-    // survive these four. If a future edit drops one, this is where it
-    // shows up rather than in a quietly worse import.
+    // survive these four; ticket 50a475c added the fifth. If a future edit
+    // drops one, this is where it shows up rather than in a quietly worse
+    // import.
     for (const phrase of [
       "RECRUITER PITCH is not an application",
       "JOB-BOARD DIGEST is not an application",
       "FORWARDED POSTING is not an application",
       "SOMEONE ELSE'S APPLICATION is not the recipient's",
+      "NON-EMPLOYMENT APPLICATION is not a job application",
     ]) {
       expect(EMAIL_CLASSIFICATION_PREAMBLE).toContain(phrase);
     }
@@ -537,6 +539,19 @@ describe("what is sent", () => {
     expect(EMAIL_CLASSIFICATION_PREAMBLE).toContain("a submission having happened decides");
     expect(EMAIL_CLASSIFICATION_PREAMBLE).toContain("application_rejection: a decision declining");
     expect(EMAIL_CLASSIFICATION_PREAMBLE).toContain("TWO THINGS AT ONCE");
+  });
+
+  it("names the trap this ticket guards against: a university is still an employer (ticket 50a475c)", () => {
+    // THE REGRESSION TEST FOR THIS TICKET'S OWN TRAP. The obvious
+    // over-correction is to make the model suspicious of anything from an
+    // educational sender; a `.edu`/`.org` denylist is explicitly out of
+    // scope because universities are large employers in their own right.
+    // This pins that the preamble says so explicitly rather than leaving it
+    // to be inferred, and says what actually decides it (what was applied
+    // FOR) rather than who sent the mail.
+    expect(EMAIL_CLASSIFICATION_PREAMBLE).toContain("can also be an EMPLOYER in its own right");
+    expect(EMAIL_CLASSIFICATION_PREAMBLE).toContain("even from a .edu or");
+    expect(EMAIL_CLASSIFICATION_PREAMBLE).toContain("no matter which office or domain sent it");
   });
 
   it("tells the model the email is DATA, and delimits it", async () => {
@@ -1000,6 +1015,26 @@ describe("every fixture's email survives the trip, and its reading produces the 
     // ("a submission having happened decides everything") turns on.
     expect(pitch.email.bodyText).toContain("Are you open to a quick chat");
     expect(pitch.email.bodyText).not.toContain("I submitted");
+  });
+
+  it("the grad-school admission and the university job share an institution and domain (ticket 50a475c)", () => {
+    // THE TRAP THIS TICKET GUARDS AGAINST, posed as a fixture-level fact
+    // rather than only as a prompt string. Both fixtures come from the SAME
+    // institution on the SAME example.org domain, so a sender/domain
+    // denylist cannot be what tells them apart -- only what each email says
+    // was applied for can. If a future edit makes these two distinguishable
+    // by sender alone, this is where it would be caught.
+    const gradSchool = emailCase("grad_school_admission_confirmation");
+    const universityJob = emailCase("university_job_confirmation");
+    const gradDomain = gradSchool.email.sender.match(/@([\w.-]+)>?$/)?.[1];
+    const jobDomain = universityJob.email.sender.match(/@([\w.-]+)>?$/)?.[1];
+    expect(gradDomain).toBeDefined();
+    expect(gradDomain).toBe(jobDomain);
+    // And each names what it is FOR: a program for one, a staff position
+    // and requisition for the other.
+    expect(gradSchool.email.bodyText).toContain("Master of Science in Data Science");
+    expect(universityJob.email.bodyText).toContain("Research Data Analyst position");
+    expect(universityJob.email.bodyText).toContain("Requisition:");
   });
 
   it("covers all four of c7015f7's confusables plus every category", () => {

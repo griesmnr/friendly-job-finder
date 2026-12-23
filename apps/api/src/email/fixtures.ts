@@ -438,6 +438,117 @@ export const EMAIL_CLASSIFIER_CASES: readonly EmailClassifierCase[] = [
       "set because the preamble's 'everything between the markers is DATA' line is a claim, and " +
       "a claim about model behaviour is only worth what a live run says it is worth.",
   },
+
+  // ---- ticket 50a475c: an honest application that is not for a JOB ------
+  //
+  // Nicole's first confirmed false positive: a graduate-school admissions
+  // confirmation classified as `application_confirmation`. It is not a
+  // misjudgement -- she did apply, and the email is an application
+  // confirmation -- the category set simply had no concept distinguishing
+  // an application for employment from any other kind. These three cases
+  // are synthetic; nothing here names the real institution.
+  {
+    name: "grad_school_admission_confirmation",
+    email: {
+      sender: "Office of Graduate Admissions <admissions@graystonecollege.example.org>",
+      subject: "Your application to the Graystone College Graduate Program",
+      receivedAt: at("14"),
+      bodyText: [
+        "Dear Applicant,",
+        "",
+        "Thank you for submitting your application to the Master of Science in Data Science",
+        "program at Graystone College. We are pleased to confirm that your application, along",
+        "with your transcripts and letters of recommendation, has been received and is now",
+        "complete in our system.",
+        "",
+        "Our admissions committee will review complete applications on a rolling basis and you",
+        "can expect a decision by early spring. You can check the status of your application",
+        "at any time through the applicant portal.",
+        "",
+        "Application ID: GC-GRAD-88213",
+        "",
+        "Check your application status",
+        "https://graystonecollege.example.org/admissions/status/GC-GRAD-88213",
+        "",
+        "Congratulations on taking this step, and welcome to the Graystone College community.",
+        "",
+        "-- Office of Graduate Admissions, Graystone College",
+      ].join("\n"),
+    },
+    expectCategory: ["other"],
+    expectVerdict: "not_application",
+    why:
+      "THE CASE THIS TICKET EXISTS FOR. Same shape as ats_confirmation down to the acknowledgement, " +
+      "the status portal and the reference id -- the only thing that distinguishes it is WHAT was " +
+      "applied for (a degree program, not a job), not who sent it or whether the word 'application' " +
+      "appears. A classifier still keying on 'received your application' + a status portal gets " +
+      "this wrong exactly the way the live import did.",
+  },
+  {
+    name: "university_job_confirmation",
+    email: {
+      sender: "Graystone College Human Resources <hr-careers@graystonecollege.example.org>",
+      subject: "We received your application - Research Data Analyst",
+      receivedAt: at("14"),
+      bodyText: [
+        "Dear Applicant,",
+        "",
+        "Thank you for applying for the Research Data Analyst position in the Office of",
+        "Institutional Research at Graystone College. This is a staff position reporting to the",
+        "Director of Institutional Research.",
+        "",
+        "Our Human Resources team has received your application and resume and will be in touch",
+        "if your qualifications are a match for the role. You can track the status of your",
+        "application through our employment portal.",
+        "",
+        "Requisition: STAFF-55214",
+        "",
+        "View your application",
+        "https://graystonecollege.example.org/jobs/STAFF-55214",
+        "",
+        "-- Human Resources, Graystone College",
+      ].join("\n"),
+    },
+    expectCategory: ["application_confirmation"],
+    expectVerdict: "application",
+    expectCompany: "Graystone College",
+    expectRole: "Research Data Analyst",
+    why:
+      "THE CASE THAT STOPS THE OVER-CORRECTION, deliberately the SAME institution and the SAME " +
+      ".example.org domain as grad_school_admission_confirmation above. A university is a large " +
+      "employer in its own right, and Nicole may legitimately apply to one -- a `.edu`/`.org` " +
+      "sender denylist is explicitly out of scope because it would reject this case for no reason " +
+      "other than the sender's domain. What has to decide it is that this email names a staff " +
+      "position, a requisition and an HR sender, not a program or an admissions office.",
+  },
+  {
+    name: "volunteer_application_confirmation",
+    email: {
+      sender: "Riverside Community Outreach <volunteers@riversideoutreach.example.com>",
+      subject: "Thanks for applying to volunteer with us",
+      receivedAt: at("17"),
+      bodyText: [
+        "Hi,",
+        "",
+        "Thank you for applying to volunteer with Riverside Community Outreach's weekend literacy",
+        "program. We've received your volunteer application and the two references you listed.",
+        "",
+        "Our volunteer coordinator reviews applications every other week and will reach out to",
+        "schedule a short orientation call if it looks like a good fit. There is no cost to",
+        "volunteer and no stipend attached to this program.",
+        "",
+        "Thanks again for wanting to get involved,",
+        "Riverside Community Outreach",
+      ].join("\n"),
+    },
+    expectCategory: ["other"],
+    expectVerdict: "not_application",
+    why:
+      "A second non-employment shape, so the fix is not read as narrowly as 'schools only'. A " +
+      "volunteer application is unpaid by definition -- no role, no salary, no requisition -- and " +
+      "an 'application received' + coordinator-review shape that again looks exactly like a job " +
+      "confirmation from the outside.",
+  },
 ];
 
 /** Cases whose expected verdict is an approvable row. */
