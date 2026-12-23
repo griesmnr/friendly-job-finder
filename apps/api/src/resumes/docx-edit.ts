@@ -629,16 +629,28 @@ function buildFormatSegments(
  * and it is the right one: it is a fact about what the model actually left
  * alone rather than a guess about what it meant.
  *
- * The hyperlink half of that ordering is a BACKSTOP, and ticket 3047791's
- * mutation run says so honestly: removing it fails no test. The hazard it
- * guards is real (a contact line whose link fragments are longer than the
- * words around them would, on character count alone, elect the LINKS as the
- * editable formatting and write new wording inside the user's hyperlinks)
- * but it is currently unreachable, because affix trimming guarantees the
- * narrowed span begins at a changed word -- so a leading immutable fragment
- * can only match at the start of the replacement if it is unchanged, and
- * the two decompositions cannot both align. It is kept because that
- * guarantee lives in a different function and is not obvious from here.
+ * The hyperlink half of that ordering is NOT a backstop for a case that
+ * cannot occur -- it is reachable, and ticket 3047791's mutation run pins
+ * it: removing the `inHyperlink` tie-break and leaving character count alone
+ * to decide makes an invented fixture fail (see
+ * "pins the hyperlink-preference guard" in docx-run-formatting.test.ts).
+ * An earlier version of this comment argued the ordering could never
+ * matter, on the theory that a leading immutable fragment matching at
+ * position 0 of the replacement implies the span's first *word* is
+ * unchanged, which it claimed `narrowToChangedSpan` already rules out. That
+ * reasoning is wrong: segments are cut at RUN boundaries, not word
+ * boundaries, and a run boundary can fall mid-word. `narrowToChangedSpan`
+ * backs its word-boundary backoff off to the nearest preceding
+ * WHITESPACE -- if the text between that whitespace and the actual change
+ * is one unbroken run of non-space characters (a hyperlink's URL text, with
+ * no spaces in it, followed immediately by a changed trailing fragment like
+ * `)`, `,` or `.`), the backoff lands INSIDE the hyperlink rather than at
+ * its far edge. The narrowed span then starts partway through the link, and
+ * both "the link is editable" and "the trailing fragment is editable" align
+ * against the replacement. Character count alone would elect the link
+ * whenever it is the longer of the two, and the new wording would be
+ * written inside the user's hyperlink. The `inHyperlink` tie-break is what
+ * stops that.
  *
  * WHAT THIS CANNOT GET WRONG, and it is worth being precise because the
  * failure would be in someone's own resume. Preserved segments are never

@@ -180,6 +180,39 @@ describe("intra-sentence formatting through a substitution", () => {
     expect(result.written.applied[0].formattingLostInsideSpan).toBe(false);
   });
 
+  it("pins the hyperlink-preference guard: a lone trailing fragment shorter than the link must still win", () => {
+    // The shape the guard actually exists for, and the reason it is not
+    // dead code: affix trimming's own word-boundary backoff can land INSIDE
+    // a hyperlink's text when that text has no internal whitespace, because
+    // backing off a changed suffix stops at the nearest preceding space --
+    // which here is before the link, not after it. So the narrowed span
+    // starts partway into the link rather than at a word boundary outside
+    // it, and both an "editable link" and an "editable trailing fragment"
+    // decomposition align: the replacement both starts with the link's
+    // text (link-editable, searching for the trailing fragment after it)
+    // and ends with the trailing fragment unchanged in place
+    // (fragment-editable, matching the link's text verbatim at the front).
+    // By character count alone the link outranks the one-character trailing
+    // fragment, so without the inHyperlink tie-break coming first in the
+    // sort, the link would be elected editable and the new wording would be
+    // written INSIDE it.
+    const result = rewrite(
+      bullet(run("Roadmap (see "), link("rId9", "trackbox.example"), run(")")),
+      "Roadmap (see trackbox.example)",
+      "Roadmap (see trackbox.example, revised quarterly)",
+    );
+
+    expect(result.written.refused).toEqual([]);
+    expect(result.text).toBe("Roadmap (see trackbox.example, revised quarterly)");
+    expect(result.paragraphs).toBe(1);
+    // The link's own run is carried through untouched -- nothing was
+    // written into it, so its text cannot have grown.
+    expect(result.xml).toContain(link("rId9", "trackbox.example"));
+    expect(result.written.applied[0].intoHyperlink).toBe(false);
+    expect(result.written.applied[0].preservedFormattedSpans).toBe(1);
+    expect(result.written.applied[0].formattingLostInsideSpan).toBe(false);
+  });
+
   it("writes the replacement EXACTLY, even when an immutable fragment repeats in it", () => {
     // The one thing a mis-chosen match can do is move a formatting boundary.
     // It must never drop, duplicate or reorder a word -- which is why the
