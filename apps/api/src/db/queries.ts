@@ -3474,11 +3474,18 @@ export type SetSelectedResumesForScoringResult =
  * concurrency without this.
  *
  * Both close because the users row is the ONE row every such pair has in
- * common, so taking it first serialises them. Neither is reachable in
- * production today (`createAnonymousResumeUpload` is the only INSERT INTO
- * resumes and always writes `user_id NULL`), and both were real and
- * measured against a real Postgres -- one user-owned-row-insert feature
- * away from reachable.
+ * common, so taking it first serialises them. The 11/120 deadlock HAS BEEN
+ * reachable in production since 2026-12-10: `createResumeForUser`
+ * (queries.ts:3341, wired to `POST /resumes` at routes.ts:916) inserts a
+ * resumes row with a non-null user_id, and it landed in `0c78aaf` at
+ * 13:02 that day. Two concurrent selection PUTs racing that commit is all
+ * it takes. When the claim above was first written (ticket f4cfe8d
+ * comment #1), `createAnonymousResumeUpload` was genuinely the only
+ * INSERT INTO resumes and always wrote `user_id NULL`, which made the race
+ * unreachable at the time -- that stopped being true two days later and
+ * the claim was carried forward into this comment without being
+ * re-checked (see comment #4 on that ticket). Both races were real and
+ * measured against a real Postgres regardless.
  *
  * THE INVARIANT THIS ESTABLISHES, which is why neither this line nor the
  * ORDER BY above is removable noise: users-then-resumes is now the

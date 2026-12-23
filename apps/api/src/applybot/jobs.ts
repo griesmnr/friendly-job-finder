@@ -513,7 +513,10 @@ export interface ApplyJobRecovery {
  * write to it again even if it wakes up mid-statement.
  *
  * Safe to run from any number of workers concurrently (FOR UPDATE SKIP
- * LOCKED). Returns the counts per outcome.
+ * LOCKED). No ORDER BY needed on the lock: SKIP LOCKED means this
+ * statement never waits on a row another transaction already holds, so it
+ * can never be the edge that completes a wait-for cycle, whatever order it
+ * happens to acquire rows in. Returns the counts per outcome.
  */
 export async function recoverAbandonedApplyJobs(
   abandonedAfterMs: number,
