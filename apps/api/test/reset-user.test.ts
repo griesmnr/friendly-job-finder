@@ -795,8 +795,9 @@ type Outcome<T> = { ok: true; value: T } | { ok: false; code: string };
  *
  * "Some backend in this database" is unambiguous here: vitest runs test
  * files one at a time (vitest.config.ts, fileParallelism: false), the
- * reset itself is idle inside afterCountForTest rather than waiting, and
- * the check below confirms nothing was already waiting before `run` began.
+ * reset itself is idle inside afterCountForTest or afterUserRowLockForTest
+ * rather than waiting, and the check below confirms nothing was already
+ * waiting before `run` began.
  */
 async function startConcurrent<T>(run: () => Promise<T>): Promise<{
   verdict: "blocked" | "not blocked";

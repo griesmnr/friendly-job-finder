@@ -1098,15 +1098,33 @@ export async function approveEmailImportCandidate(
     // FK check was always going to take FOR KEY SHARE on this row; acquiring
     // it here means the wait happens while this transaction holds NOTHING, so
     // the cycle loses its second edge. No new conflict class is introduced
-    // anywhere -- the set of locks this transaction ends up holding is
-    // unchanged, only the moment one of them is acquired.
+    // anywhere -- on the path that commits, the set of locks this
+    // transaction ends up holding is unchanged, only the moment one of them
+    // is acquired. The refusal paths (`already_approved`, `duplicate`,
+    // `not_found`) are the exception: this KEY SHARE now sits ahead of all
+    // three, so a refusal that used to return immediately will instead wait
+    // behind an in-flight reset. Harmless, but it is a real behavior change
+    // on those paths, not "unchanged".
     //
     // FOR KEY SHARE, NOT FOR NO KEY UPDATE, and the three differences are all
     // load-bearing:
     //
-    //  - It conflicts with FOR UPDATE, which is the only strength any other
-    //    site in this repo takes on a users row (reset-user's, the one site
-    //    this pairs with). So it does the single job it is here for.
+    //  - The only strength that CONFLICTS with KEY SHARE is FOR UPDATE.
+    //    Two sites take it on a users row: reset-user's findExactlyOneUser
+    //    (scripts/reset-user.ts), explicitly, with `FOR UPDATE` -- the one
+    //    site this pairs with -- and sign-in's findOrCreateUserByEmail
+    //    (src/db/queries.ts), implicitly: its
+    //    `INSERT ... ON CONFLICT (email) DO UPDATE` makes Postgres's
+    //    ExecOnConflictUpdate take the conflicting tuple at
+    //    LockTupleExclusive regardless of what the SET clause changes, so a
+    //    held KEY SHARE blocks it exactly as a held FOR UPDATE would.
+    //
+    //    That conflict with sign-in already existed before this fix, through
+    //    every FK insert's own FOR KEY SHARE on this row -- approve's
+    //    included. This fix only widens approve's window from
+    //    insert-time-to-commit to BEGIN-to-commit, which is milliseconds,
+    //    and it cannot form a new cycle: the upsert is a single autocommit
+    //    statement that holds nothing while it waits.
     //  - It does NOT self-conflict, so two approvals for one user still
     //    serialise on the THREAD rows and nowhere else. That granularity is
     //    ticket 7e57bb7's and widening it here would make every approval for
