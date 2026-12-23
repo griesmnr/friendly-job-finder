@@ -1,0 +1,788 @@
+import type { FastifyInstance } from "fastify";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { buildApp } from "../src/app.js";
+import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
+import { generateToken, hashToken } from "../src/auth/tokens.js";
+import { closePool, getPool } from "../src/db/client.js";
+import {
+  addStatusEvent,
+  createApplication,
+  createSession,
+  createUser,
+  getCurrentApplicationStatus,
+} from "../src/db/queries.js";
+import {
+  EMAIL_CATEGORIES,
+  type EmailApplicationClassifier,
+  type EmailCategory,
+  type EmailReading,
+  decideFromReading,
+} from "../src/email/classifier.js";
+import type { GmailClient, GmailMessageIdPage } from "../src/integrations/google/gmail/client.js";
+import type { GmailMessage } from "../src/integrations/google/gmail/message.js";
+import { truncateTestTables } from "./helpers/test-db-guard.js";
+
+// --------------------------------------------------------------------------
+// TICKET 7e57bb7, STEP 3: messages sharing a Gmail thread produce ONE
+// application, not N.
+//
+// WHY THIS FILE EXISTS AND WHAT IT HAS TO PROVE. Nicole applied to three
+// Google roles and the importer offered her eight, because several emails in
+// one ongoing recruiter conversation each looked like a separate untitled
+// application. Steps 1 and 2 stored Gmail's thread id and measured the answer
+// on her real mailbox: her seven untitled Google messages are FOUR distinct
+// threads, Toast's three are two, Smartsheet's two are one, AcuityMD's and
+// SentiLink's two are two. So grouping HELPS AND DOES NOT SOLVE, and nothing
+// in this file claims otherwise -- the tests here are about the mechanism
+// being right, not about the problem being gone.
+//
+// THE FOUR CLAIMS, and the order they matter in:
+//
+//  1. Messages sharing a thread produce one row and one application.
+//  2. TWO GENUINELY SEPARATE APPLICATIONS AT ONE EMPLOYER STILL PRODUCE TWO
+//     ROWS. This is the regression that must not happen -- her real data has
+//     one company with eleven distinct roles (ed55128), and every collision
+//     she has ever had came from matching too loosely.
+//  3. A thread holding a confirmation AND a later rejection creates ONE
+//     application and STILL APPLIES THE REJECTION'S STATUS (904e7bc, merged
+//     hours before this was built). Collapsing a thread must suppress a ROW,
+//     never a MESSAGE.
+//  4. An untitled and a titled message in one thread are the same
+//     application, the titled one is the one offered, and nothing retitles a
+//     row an earlier scan already created.
+//
+// Runs against a REAL Postgres for the same reasons test/email-import.test.ts
+// and test/email-status-updates.test.ts do: every claim above IS the
+// database -- which rows exist, which message carries which application id,
+// which status event landed. NOTHING HERE TALKS TO GMAIL OR TO ANTHROPIC;
+// both are injected through buildApp's own seams, and the classifier double
+// runs its distributions through the REAL decideFromReading so the
+// applied/not-applied policy exercised is ce48a37's rather than a copy.
+// --------------------------------------------------------------------------
+
+const pool = getPool();
+
+beforeAll(async () => {
+  try {
+    await pool.query("SELECT thread_id, status_applied_at FROM email_import_messages LIMIT 0");
+  } catch (err) {
+    const host = process.env.POSTGRES_HOST ?? "localhost";
+    const port = process.env.POSTGRES_PORT ?? "5432";
+    const db = process.env.POSTGRES_DB ?? "(POSTGRES_DB unset)";
+    throw new Error(
+      `email-thread-grouping.test.ts needs a real Postgres migrated through 1798500000000. Checked ${host}:${port}/${db} and got: ${(err as Error).message}. Fix: run "pnpm --filter @friendly-job-finder/api migrate:up" against it.`,
+    );
+  }
+});
+
+beforeEach(async () => {
+  await truncateTestTables(pool, [
+    "users",
+    "applications",
+    "status_events",
+    "sessions",
+    "email_import_scans",
+    "email_import_messages",
+    "google_oauth_tokens",
+  ]);
+});
+
+afterAll(async () => {
+  await closePool();
+});
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+const NOW = new Date("2026-12-20T12:00:00.000Z");
+
+/** Model-authored text derived from a private email. Distinctive so a leak
+ * into a response or a log is unmistakable -- same sentinel, same reason, as
+ * the other email-import suites. */
+const EVIDENCE_SENTINEL = "EVIDENCE-SENTENCE-THAT-MUST-NEVER-BE-STORED";
+
+function daysBefore(days: number): Date {
+  return new Date(NOW.getTime() - days * 86_400_000);
+}
+
+function distribution(
+  weights: Partial<Record<EmailCategory, number>>,
+): Record<EmailCategory, number> {
+  const out = {} as Record<EmailCategory, number>;
+  for (const category of EMAIL_CATEGORIES) out[category] = 0;
+  return { ...out, ...weights };
+}
+
+interface FakeMessage {
+  id: string;
+  /** GMAIL'S OWN STATEMENT about which messages are one conversation -- the
+   * whole subject of this file, so every fixture sets it explicitly rather
+   * than deriving it from the id. */
+  threadId: string | null;
+  company: string;
+  role: string | null;
+  category: "application_confirmation" | "application_rejection";
+  /** Days before NOW. Lower is LATER, because the scan orders its messages
+   * `received_at ASC` and these tests care which message of a thread came
+   * first. */
+  daysAgo: number;
+}
+
+function message(
+  id: string,
+  threadId: string | null,
+  company: string,
+  role: string | null,
+  category: FakeMessage["category"],
+  daysAgo = 5,
+): FakeMessage {
+  return { id, threadId, company, role, category, daysAgo };
+}
+
+function subjectOf(m: FakeMessage): string {
+  return `${m.category} for ${m.company} (${m.id})`;
+}
+
+function readingOf(m: FakeMessage): EmailReading {
+  return {
+    categoryConfidence: distribution({ [m.category]: 95, other: 5 }),
+    company: m.company,
+    role: m.role,
+    evidence: EVIDENCE_SENTINEL,
+  };
+}
+
+interface Harness {
+  app: FastifyInstance;
+  userId: string;
+  cookie: string;
+  /** One entry per classify() call that reached a reading. */
+  classified: string[];
+  /** THE FAKE MAILBOX, MUTABLE. Pushing to it and starting a second scan is
+   * how the "a later message arrives" tests work -- POST /email-import/scan
+   * always creates a NEW scan over a window ending now, so the new message is
+   * listed and the old ones are reclaimed (free) rather than re-classified. */
+  mailbox: FakeMessage[];
+}
+
+const activeApps: FastifyInstance[] = [];
+
+afterEach(async () => {
+  while (activeApps.length > 0) {
+    const app = activeApps.pop();
+    await app?.close();
+  }
+});
+
+async function harness(messages: FakeMessage[]): Promise<Harness> {
+  const user = await createUser(`thread-${Math.random().toString(36).slice(2)}@example.com`);
+  const token = generateToken();
+  await createSession({
+    userId: user.id,
+    tokenHash: hashToken(token),
+    expiresAt: new Date(Date.now() + 3_600_000),
+  });
+
+  const h: Harness = {
+    app: null as never,
+    userId: user.id,
+    cookie: `${SESSION_COOKIE_NAME}=${token}`,
+    classified: [],
+    mailbox: messages,
+  };
+
+  const client: GmailClient = {
+    async listMessageIds(): Promise<GmailMessageIdPage> {
+      return {
+        messageIds: messages.map((m) => m.id),
+        pagesFetched: 1,
+        capped: false,
+        nextPageToken: null,
+      };
+    },
+    async getMessage(messageId: string): Promise<GmailMessage> {
+      const found = messages.find((m) => m.id === messageId);
+      if (found === undefined) throw new Error(`fake mailbox has no message ${messageId}`);
+      if (found.threadId === null) {
+        // parseGmailMessage refuses a message with no thread id, so a NULL in
+        // these fixtures means "examined before migration 1798400000000" and
+        // is seeded into the ROW afterwards, never returned by the mailbox.
+        throw new Error(`message ${messageId} has no thread id and must be seeded, not fetched`);
+      }
+      return {
+        id: found.id,
+        threadId: found.threadId,
+        sender: `${found.company} Careers <careers@${found.company.toLowerCase().replace(/[^a-z]/g, "")}.example>`,
+        subject: subjectOf(found),
+        receivedAt: daysBefore(found.daysAgo),
+        bodyText: `body of ${subjectOf(found)}`,
+      };
+    },
+  };
+
+  const classifier: EmailApplicationClassifier = {
+    // Resolved against the LIVE mailbox array rather than a map snapshotted at
+    // harness time, so a message pushed between scans is scripted too.
+    async classify(email) {
+      const found = messages.find((m) => subjectOf(m) === email.subject);
+      if (found === undefined) throw new Error(`no reading scripted for "${email.subject}"`);
+      h.classified.push(email.subject);
+      return { status: "classified", verdict: decideFromReading(readingOf(found)) };
+    },
+  };
+
+  h.app = buildApp({
+    logger: false,
+    gmailClientForUser: () => client,
+    emailClassifier: classifier,
+  });
+  activeApps.push(h.app);
+  return h;
+}
+
+/** The scan response as the tests read it off the wire -- declared here, not
+ * imported from the implementation, so a renamed field fails instead of being
+ * followed silently. */
+interface ScanJson {
+  scanId: string;
+  rows: Array<{ id: string; company: string; role: string | null; suggestedStatus: string }>;
+  approvedCount: number;
+  alreadyTrackedCount: number;
+  threadGroupedCount: number;
+  applicationDeletedCount: number;
+  examinedCount: number;
+  complete: boolean;
+  statusUpdates: Array<{
+    messageId: string;
+    applicationId: string | null;
+    company: string;
+    role: string | null;
+    status: string;
+  }>;
+  statusChoices: Array<{ messageId: string; company: string; role: string | null }>;
+  statusUnchangedCount: number;
+}
+
+function approve(h: Harness, messageRowId: string) {
+  return h.app.inject({
+    method: "POST",
+    url: `/email-import/candidates/${messageRowId}/approve`,
+    headers: { cookie: h.cookie },
+    payload: {},
+  });
+}
+
+async function runScan(h: Harness): Promise<ScanJson> {
+  let body = (
+    await h.app.inject({
+      method: "POST",
+      url: "/email-import/scan",
+      headers: { cookie: h.cookie },
+      payload: {},
+    })
+  ).json() as ScanJson;
+  for (let i = 0; i < 20 && body.complete !== true; i += 1) {
+    body = (
+      await h.app.inject({
+        method: "POST",
+        url: "/email-import/scan/resume",
+        headers: { cookie: h.cookie },
+        payload: {},
+      })
+    ).json() as ScanJson;
+  }
+  expect(body.complete, "scan did not finish within 20 resume requests").toBe(true);
+  return body;
+}
+
+/** Re-reads a completed scan without doing any more work -- the resume route's
+ * already-complete branch. Used to see what the SAME scan offers after an
+ * approval, which is where cross-request grouping has to hold. */
+async function rereadScan(h: Harness): Promise<ScanJson> {
+  const body = (
+    await h.app.inject({
+      method: "POST",
+      url: "/email-import/scan/resume",
+      headers: { cookie: h.cookie },
+      payload: {},
+    })
+  ).json() as ScanJson;
+  expect(body.complete).toBe(true);
+  return body;
+}
+
+async function applicationRows(
+  userId: string,
+): Promise<Array<{ company: string; role: string | null }>> {
+  const result = await pool.query<{ company: string; role: string | null }>(
+    "SELECT company, role FROM applications WHERE user_id = $1 ORDER BY company ASC, role ASC NULLS FIRST",
+    [userId],
+  );
+  return result.rows;
+}
+
+async function pendingCount(h: Harness): Promise<number> {
+  const body = (
+    await h.app.inject({
+      method: "GET",
+      url: "/email-import/pending-count",
+      headers: { cookie: h.cookie },
+    })
+  ).json() as { pendingCount: number };
+  return body.pendingCount;
+}
+
+// ---------------------------------------------------------------------------
+// 1. ONE THREAD, ONE APPLICATION
+// ---------------------------------------------------------------------------
+
+describe("messages sharing a Gmail thread produce one application", () => {
+  it("collapses three untitled messages from one thread into a single row", async () => {
+    // Smartsheet's real shape, generalised: one recruiter conversation,
+    // several messages, no job title in any of them. Before this ticket each
+    // one became its own untitled row.
+    const h = await harness([
+      message("m-1", "thread-recruiter", "Smartsheet", null, "application_confirmation", 9),
+      message("m-2", "thread-recruiter", "Smartsheet", null, "application_confirmation", 6),
+      message("m-3", "thread-recruiter", "Smartsheet", null, "application_confirmation", 3),
+    ]);
+
+    const body = await runScan(h);
+
+    expect(body.examinedCount).toBe(3);
+    expect(body.rows).toHaveLength(1);
+    expect(body.rows[0].company).toBe("Smartsheet");
+    expect(body.rows[0].role).toBeNull();
+    // The two it did not offer are COUNTED, not silently dropped -- the
+    // response's arithmetic has to add up.
+    expect(body.threadGroupedCount).toBe(2);
+    // And not mislabelled as ed55128's rule having found an existing row.
+    expect(body.alreadyTrackedCount).toBe(0);
+
+    // THE OLDEST MESSAGE OF THE THREAD is the one offered -- groups are
+    // opened by the first candidate in `received_at ASC` order, so the row is
+    // stable between two requests over the same data.
+    const offered = await pool.query<{ gmail_message_id: string }>(
+      "SELECT gmail_message_id FROM email_import_messages WHERE id = $1",
+      [body.rows[0].id],
+    );
+    expect(offered.rows[0].gmail_message_id).toBe("m-1");
+
+    const created = await approve(h, body.rows[0].id);
+    expect(created.statusCode).toBe(201);
+    expect(await applicationRows(h.userId)).toEqual([{ company: "Smartsheet", role: null }]);
+  });
+
+  it("offers nothing further for a thread whose application already exists", async () => {
+    const h = await harness([
+      message("m-1", "thread-recruiter", "Smartsheet", null, "application_confirmation", 9),
+      message("m-2", "thread-recruiter", "Smartsheet", null, "application_confirmation", 6),
+    ]);
+
+    const first = await runScan(h);
+    expect(first.rows).toHaveLength(1);
+    expect((await approve(h, first.rows[0].id)).statusCode).toBe(201);
+
+    // The SAME scan, re-read: the approved message is `approvedCount`, and its
+    // sibling must not take its place at the front of the queue.
+    const second = await rereadScan(h);
+    expect(second.rows).toEqual([]);
+    expect(second.approvedCount).toBe(1);
+    expect(second.threadGroupedCount).toBe(1);
+    expect(await applicationRows(h.userId)).toEqual([{ company: "Smartsheet", role: null }]);
+  });
+
+  it("refuses to create a second application from a sibling of an approved thread", async () => {
+    // THE DURABLE HALF. `rows` is a view computed per request, so a client
+    // holding an older scan response can still name a message the current
+    // response no longer offers. The guard lives in the approve transaction.
+    const h = await harness([
+      message("m-1", "thread-recruiter", "Toast", null, "application_confirmation", 9),
+      message("m-2", "thread-recruiter", "Toast", null, "application_confirmation", 6),
+    ]);
+
+    const body = await runScan(h);
+    expect(body.rows).toHaveLength(1);
+    const offered = body.rows[0].id;
+    expect((await approve(h, offered)).statusCode).toBe(201);
+
+    // The id of the sibling the response never offered.
+    const siblingRow = await pool.query<{ id: string }>(
+      "SELECT id::text AS id FROM email_import_messages WHERE user_id = $1 AND id <> $2",
+      [h.userId, offered],
+    );
+    expect(siblingRow.rows).toHaveLength(1);
+
+    const second = await approve(h, siblingRow.rows[0].id);
+    expect(second.statusCode).toBe(200);
+    expect(second.json()).toMatchObject({ created: false, reason: "already_tracked" });
+    expect(await applicationRows(h.userId)).toEqual([{ company: "Toast", role: null }]);
+  });
+
+  it("counts a grouped thread once in the pending count the button renders", async () => {
+    const h = await harness([
+      message("m-1", "thread-recruiter", "Smartsheet", null, "application_confirmation", 9),
+      message("m-2", "thread-recruiter", "Smartsheet", null, "application_confirmation", 6),
+      message("m-3", "thread-recruiter", "Smartsheet", null, "application_confirmation", 3),
+    ]);
+    await runScan(h);
+    // Three emails, one decision left to make. A count that said three would
+    // promise more rows than the scan it opens can show.
+    expect(await pendingCount(h)).toBe(1);
+  });
+
+  it("never groups on a NULL thread id -- an un-backfilled row is still its own application", async () => {
+    // NULL means "examined before migration 1798400000000, not yet
+    // backfilled", never "no thread". Two NULLs are not one conversation, for
+    // exactly the reason two missing roles are not one role (a4a782c).
+    const h = await harness([
+      message("m-1", "thread-recruiter", "Google", null, "application_confirmation", 9),
+      message("m-2", "thread-recruiter", "Google", null, "application_confirmation", 6),
+    ]);
+    await runScan(h);
+    await pool.query("UPDATE email_import_messages SET thread_id = NULL WHERE user_id = $1", [
+      h.userId,
+    ]);
+
+    const body = await rereadScan(h);
+    expect(body.rows).toHaveLength(2);
+    expect(body.threadGroupedCount).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2. THE REGRESSION THAT MUST NOT HAPPEN
+// ---------------------------------------------------------------------------
+
+describe("two genuinely separate applications at one employer still produce two rows", () => {
+  it("keeps two rows for two different roles at one employer in different threads", async () => {
+    // Affirm is the worst real case in Nicole's export: eleven applications,
+    // every one a different role (ed55128). Two is enough to prove the rule.
+    const h = await harness([
+      message(
+        "m-1",
+        "thread-ats-1",
+        "Affirm",
+        "Senior Backend Engineer",
+        "application_confirmation",
+        9,
+      ),
+      message(
+        "m-2",
+        "thread-ats-2",
+        "Affirm",
+        "Staff Product Designer",
+        "application_confirmation",
+        6,
+      ),
+    ]);
+
+    const body = await runScan(h);
+    expect(body.rows).toHaveLength(2);
+    expect(body.threadGroupedCount).toBe(0);
+    expect(body.rows.map((row) => row.role).sort()).toEqual([
+      "Senior Backend Engineer",
+      "Staff Product Designer",
+    ]);
+
+    for (const row of body.rows) expect((await approve(h, row.id)).statusCode).toBe(201);
+    expect(await applicationRows(h.userId)).toEqual([
+      { company: "Affirm", role: "Senior Backend Engineer" },
+      { company: "Affirm", role: "Staff Product Designer" },
+    ]);
+  });
+
+  it("keeps two rows for ed55128's measured prefix collision, even inside ONE thread", async () => {
+    // THE VETO. A thread id says "one conversation"; two KNOWN AND DIFFERING
+    // titles say "two applications", and the second is the stronger evidence
+    // because every collision in her real data came from matching too
+    // loosely. "Staff Engineer" is a prefix of "Staff Engineer, Automation"
+    // and both are applications she actually made (Healthie, ed55128) -- a
+    // recruiter thread carrying two openings is the same shape.
+    const h = await harness([
+      message(
+        "m-1",
+        "thread-recruiter",
+        "Healthie",
+        "Staff Engineer",
+        "application_confirmation",
+        9,
+      ),
+      message(
+        "m-2",
+        "thread-recruiter",
+        "Healthie",
+        "Staff Engineer, Automation",
+        "application_confirmation",
+        6,
+      ),
+    ]);
+
+    const body = await runScan(h);
+    expect(body.rows).toHaveLength(2);
+    expect(body.threadGroupedCount).toBe(0);
+    expect(body.rows.map((row) => row.role)).toEqual([
+      "Staff Engineer",
+      "Staff Engineer, Automation",
+    ]);
+  });
+
+  it("keeps two rows when one thread names two different employers", async () => {
+    // A forwarded or mis-read conversation. Silently keeping whichever
+    // employer happened to be the representative would LOSE the other.
+    const h = await harness([
+      message("m-1", "thread-forward", "Stripe", null, "application_confirmation", 9),
+      message("m-2", "thread-forward", "GitLab", null, "application_confirmation", 6),
+    ]);
+
+    const body = await runScan(h);
+    expect(body.rows.map((row) => row.company)).toEqual(["Stripe", "GitLab"]);
+    expect(body.threadGroupedCount).toBe(0);
+  });
+
+  it("still treats one employer's two spellings inside a thread as one application", async () => {
+    // The other side of the same check: companyKey, not `===`, so "Stripe"
+    // and "Stripe, Inc." are one employer -- ed55128's existing rule, not a
+    // new one.
+    const h = await harness([
+      message("m-1", "thread-recruiter", "Stripe", null, "application_confirmation", 9),
+      message("m-2", "thread-recruiter", "Stripe, Inc.", null, "application_confirmation", 6),
+    ]);
+
+    const body = await runScan(h);
+    expect(body.rows).toHaveLength(1);
+    expect(body.threadGroupedCount).toBe(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3. GROUPING MUST NOT SWALLOW A STATUS (ticket 904e7bc)
+// ---------------------------------------------------------------------------
+
+describe("a thread with a confirmation and a later rejection", () => {
+  it("creates ONE application and still applies the rejection's status", async () => {
+    // THE MOST LIKELY WAY TO GET THIS WRONG, and it did not exist as a risk
+    // when this ticket was written: 904e7bc merged hours earlier. A Gmail
+    // thread very often holds the ATS confirmation and the later rejection,
+    // and collapsing the thread must suppress a ROW, never a MESSAGE.
+    const h = await harness([
+      message(
+        "m-conf",
+        "thread-ats",
+        "Dropbox",
+        "Backend Engineer",
+        "application_confirmation",
+        20,
+      ),
+      message("m-rej", "thread-ats", "Dropbox", null, "application_rejection", 2),
+    ]);
+
+    const first = await runScan(h);
+    // ONE row, not two. Before grouping this was Nicole's measured Dropbox
+    // bug: a titled row plus an untitled `rejected` one, for an application
+    // she made once.
+    expect(first.rows).toHaveLength(1);
+    expect(first.rows[0].role).toBe("Backend Engineer");
+    expect(first.rows[0].suggestedStatus).toBe("applied");
+    expect(first.threadGroupedCount).toBe(1);
+    // Nothing has moved yet -- there is no application for the rejection to
+    // be about.
+    expect(first.statusUpdates).toEqual([]);
+
+    const created = await approve(h, first.rows[0].id);
+    expect(created.statusCode).toBe(201);
+    const applicationId = (created.json() as { application: { id: string } }).application.id;
+    expect(await getCurrentApplicationStatus(applicationId)).toBe("applied");
+
+    // THE WHOLE POINT: the rejection was never offered as a row, and it is
+    // still a message. The next read of the scan applies it.
+    const second = await rereadScan(h);
+    expect(second.statusUpdates).toHaveLength(1);
+    expect(second.statusUpdates[0]).toMatchObject({
+      applicationId,
+      company: "Dropbox",
+      role: "Backend Engineer",
+      status: "rejected",
+    });
+    expect(second.rows).toEqual([]);
+
+    expect(await applicationRows(h.userId)).toEqual([
+      { company: "Dropbox", role: "Backend Engineer" },
+    ]);
+    expect(await getCurrentApplicationStatus(applicationId)).toBe("rejected");
+  });
+
+  it("reaches the same end state when the rejection is the OLDER message", async () => {
+    // Gmail hands mail back in whatever order it likes and the scan reads
+    // `received_at ASC`, so the representative must not depend on which of a
+    // thread's messages arrived first. "The titled one wins" is what makes
+    // this order-independent.
+    const h = await harness([
+      message("m-rej", "thread-ats", "Dropbox", null, "application_rejection", 20),
+      message("m-conf", "thread-ats", "Dropbox", "Backend Engineer", "application_confirmation", 2),
+    ]);
+
+    const first = await runScan(h);
+    expect(first.rows).toHaveLength(1);
+    expect(first.rows[0].role).toBe("Backend Engineer");
+    expect(first.rows[0].suggestedStatus).toBe("applied");
+
+    const created = await approve(h, first.rows[0].id);
+    expect(created.statusCode).toBe(201);
+    const applicationId = (created.json() as { application: { id: string } }).application.id;
+
+    const second = await rereadScan(h);
+    expect(second.statusUpdates.map((u) => u.status)).toEqual(["rejected"]);
+    expect(await getCurrentApplicationStatus(applicationId)).toBe("rejected");
+    expect(await applicationRows(h.userId)).toEqual([
+      { company: "Dropbox", role: "Backend Engineer" },
+    ]);
+  });
+
+  it("leaves an ambiguous rejection as a CHOICE rather than grouping it away", async () => {
+    // Grouping must not quietly answer a question 904e7bc deliberately asks.
+    // Two Affirm applications already exist, one of them untitled, so an
+    // untitled rejection in its own thread matches both and changes nothing.
+    const h = await harness([
+      message("m-rej", "thread-rej", "Affirm", null, "application_rejection", 2),
+    ]);
+    const one = await createApplication({
+      userId: h.userId,
+      company: "Affirm",
+      role: null,
+      origin: "email",
+    });
+    const two = await createApplication({
+      userId: h.userId,
+      company: "Affirm",
+      role: "Staff Engineer",
+      origin: "email",
+    });
+    for (const id of [one.id, two.id]) {
+      await addStatusEvent({ applicationId: id, status: "applied", source: "email" });
+    }
+
+    const body = await runScan(h);
+    expect(body.statusChoices).toHaveLength(1);
+    expect(body.statusChoices[0].company).toBe("Affirm");
+    expect(body.rows).toEqual([]);
+    expect(body.statusUpdates).toEqual([]);
+    expect(await getCurrentApplicationStatus(one.id)).toBe("applied");
+    expect(await getCurrentApplicationStatus(two.id)).toBe("applied");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4. THE UNTITLED / TITLED DECISION
+// ---------------------------------------------------------------------------
+
+describe("an untitled and a titled message in one thread", () => {
+  it("offers the TITLED message, so approving it creates a titled application", async () => {
+    // The decision: one thread is one conversation about one role, so the ATS
+    // mail that names the role and the recruiter reply that does not are the
+    // same application seen twice. Taking the title is strictly more
+    // information at no merge risk, because the THREAD ID -- not the title --
+    // established identity.
+    const h = await harness([
+      message("m-untitled", "thread-google", "Google", null, "application_confirmation", 9),
+      message(
+        "m-titled",
+        "thread-google",
+        "Google",
+        "Staff Software Engineer",
+        "application_confirmation",
+        6,
+      ),
+    ]);
+
+    const body = await runScan(h);
+    expect(body.rows).toHaveLength(1);
+    expect(body.rows[0].role).toBe("Staff Software Engineer");
+    expect(body.threadGroupedCount).toBe(1);
+
+    // AND THE ROW IS THE TITLED MESSAGE ITSELF, not the untitled one wearing
+    // a borrowed role. approve-one reads the company and role it creates from
+    // the message ROW, so an untitled id offered with a titled sibling's role
+    // would show her one thing and create another.
+    const stored = await pool.query<{ gmail_message_id: string }>(
+      "SELECT gmail_message_id FROM email_import_messages WHERE id = $1",
+      [body.rows[0].id],
+    );
+    expect(stored.rows[0].gmail_message_id).toBe("m-titled");
+
+    expect((await approve(h, body.rows[0].id)).statusCode).toBe(201);
+    expect(await applicationRows(h.userId)).toEqual([
+      { company: "Google", role: "Staff Software Engineer" },
+    ]);
+  });
+
+  it("offers the titled message whichever order the thread's mail arrived in", async () => {
+    const h = await harness([
+      message(
+        "m-titled",
+        "thread-google",
+        "Google",
+        "Staff Software Engineer",
+        "application_confirmation",
+        9,
+      ),
+      message("m-untitled", "thread-google", "Google", null, "application_confirmation", 6),
+    ]);
+
+    const body = await runScan(h);
+    expect(body.rows).toHaveLength(1);
+    expect(body.rows[0].role).toBe("Staff Software Engineer");
+  });
+
+  it("does NOT retitle an application an earlier scan already created", async () => {
+    // THE CAVEAT STEP 1 FLAGGED, and the line this implementation draws.
+    // "The titled one wins" is a choice between a thread's UNCREATED
+    // candidates. Once a row exists it is hers: there is no undo for a wrong
+    // title, a role is half the match key, and the ticket says grouping
+    // applies at creation and may not rewrite what she has approved. So the
+    // later titled message is suppressed as belonging to an accounted-for
+    // thread -- it does not reach in and rename her row.
+    const h = await harness([
+      message("m-untitled", "thread-google", "Google", null, "application_confirmation", 9),
+    ]);
+    const first = await runScan(h);
+    expect(first.rows).toHaveLength(1);
+    expect(first.rows[0].role).toBeNull();
+    const created = await approve(h, first.rows[0].id);
+    expect(created.statusCode).toBe(201);
+    const applicationId = (created.json() as { application: { id: string } }).application.id;
+
+    // Now the TITLED message of the same thread arrives, and a later scan
+    // reads it for the first time.
+    h.mailbox.push(
+      message(
+        "m-titled",
+        "thread-google",
+        "Google",
+        "Staff Software Engineer",
+        "application_confirmation",
+        6,
+      ),
+    );
+    const second = await runScan(h);
+    expect(h.classified).toEqual([
+      "application_confirmation for Google (m-untitled)",
+      "application_confirmation for Google (m-titled)",
+    ]);
+
+    // The titled message is read, believed, and offered NO row -- the thread
+    // already has an application.
+    expect(second.rows).toEqual([]);
+    expect(second.threadGroupedCount).toBe(1);
+    expect(second.approvedCount).toBe(1);
+
+    // And her row keeps the role it was created with.
+    const stored = await pool.query<{ role: string | null }>(
+      "SELECT role FROM applications WHERE id = $1",
+      [applicationId],
+    );
+    expect(stored.rows[0].role).toBeNull();
+    expect(await applicationRows(h.userId)).toEqual([{ company: "Google", role: null }]);
+  });
+});

@@ -989,9 +989,7 @@ function groupCandidatesByThread(
       byThread.set(threadId, [group]);
       continue;
     }
-    const compatible = opened.find((group) =>
-      canShareThreadGroup(group.representative, message),
-    );
+    const compatible = opened.find((group) => canShareThreadGroup(group.representative, message));
     if (compatible === undefined) {
       // Two known, differing titles (or employers) in one thread: the veto.
       const group: ThreadCandidateGroup = { representative: message, absorbed: 0 };
