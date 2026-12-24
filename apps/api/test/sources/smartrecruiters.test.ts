@@ -1893,18 +1893,6 @@ describe("SmartRecruitersSource — caller abort over real HTTP (ticket f62d62a)
     });
   }
 
-  /** Aborts at `ms`, recording how many requests the adapter had ISSUED at
-   * that instant (client-side, see `countingFetch`). */
-  function abortAt(ms: number, issued: string[]) {
-    const controller = new AbortController();
-    const at = { issued: -1 };
-    setTimeout(() => {
-      at.issued = issued.length;
-      controller.abort(new Error("budget spent"));
-    }, ms);
-    return { signal: controller.signal, at };
-  }
-
   /** Routes list/detail paths for the given boards; details answer after
    * `detailDelayMs`. */
   function boardsRoute(
@@ -1970,6 +1958,78 @@ describe("SmartRecruitersSource — caller abort over real HTTP (ticket f62d62a)
     };
     return { route: gated, signal: controller.signal, at };
   }
+  /** Event-driven abort for the career-site-check test, same reasoning as
+   * `abortOnceHeld` just above (fable review, f62d62a): a fixed-delay abort
+   * races the server's per-request delay under load, in TWO independent
+   * ways for this test specifically. Reproduced directly (ticket 1d5cf3e,
+   * 2/30 runs with the old `abortAt(150, ...)`): once as `at.issued` itself
+   * reading 1 instead of 2 — the list request's own round trip ate enough
+   * of the 150ms budget that the career-site fetch had not even been
+   * issued yet when the timer fired — and once as the ticket's exact
+   * symptom, `at.issued === 2` but the server recorded only `["answered"]`
+   * — the fetch call was issued but its bytes had not yet reached the
+   * server's socket before the client tore the connection down, so the
+   * server's `request` handler (and thus its record of that request) never
+   * fired at all.
+   *
+   * Gating the abort on the career-site request's ARRIVAL at the server
+   * (synchronous inside `route()`, same mechanism `abortOnceHeld` uses)
+   * removes the wall clock from both races: `at.issued` is read only after
+   * the server has already observed the request (which cannot happen
+   * before the client issued it), and the connection cannot be torn down
+   * before the server recorded it either. */
+  function abortOnceCareersCheckArrives(issued: string[]) {
+    const controller = new AbortController();
+    const at = { issued: -1 };
+    const gate =
+      (route: (path: string) => Route) =>
+      (path: string): Route => {
+        const base = route(path);
+        if (!path.startsWith("/careers/")) return base;
+        // Off the server's request-handler stack, but before any timer —
+        // same as `abortOnceHeld`.
+        queueMicrotask(() => {
+          at.issued = issued.length;
+          controller.abort(new Error("budget spent"));
+        });
+        return { ...base, delayMs: HELD_MS };
+      };
+    return { gate, signal: controller.signal, at };
+  }
+  /** Event-driven abort for the "LATER company" test: same mechanism as
+   * `abortOnceCareersCheckArrives` just above, gated on a different
+   * request — the LIST request for `company` arriving at the server,
+   * rather than the career-site check. Ticket 1d5cf3e's own fix (above)
+   * was verified clean on 20 quiet runs, but the PM's follow-up found this
+   * test was the one OTHER caller left on the old `abortAt(200, ...)`
+   * wall-clock pattern (line 1898) — and it failed 4/25 runs under the
+   * machine the `db21f9b` agent was deliberately saturating (load 24-27 on
+   * 8 cores), while this ticket's own fix held 0/25 under the same load.
+   * **Lesson for the next person touching this file**: a quiet-machine
+   * pass is necessary, not sufficient, for a real-HTTP timing race — rerun
+   * any such fix while the machine is genuinely busy (or ask whoever is
+   * already saturating it for a load-test agent, don't manufacture your
+   * own, see the ticket) before trusting it. */
+  function abortOnceListArrives(company: string, issued: string[]) {
+    const controller = new AbortController();
+    const at = { issued: -1 };
+    const gate =
+      (route: (path: string) => Route) =>
+      (path: string): Route => {
+        const base = route(path);
+        const url = new URL(path, "http://x");
+        const [, , , pathCompany, , id] = url.pathname.split("/");
+        if (pathCompany !== company || id !== undefined) return base;
+        // Off the server's request-handler stack, but before any timer —
+        // same as `abortOnceHeld`/`abortOnceCareersCheckArrives`.
+        queueMicrotask(() => {
+          at.issued = issued.length;
+          controller.abort(new Error("budget spent"));
+        });
+        return { ...base, delayMs: HELD_MS };
+      };
+    return { gate, signal: controller.signal, at };
+  }
   const detailId = (path: string) => new URL(path, "http://x").pathname.split("/").pop() ?? "";
   /** Server-side outcome per detail id, sorted by id: independent of the
    * order in which concurrent requests happened to arrive. */
@@ -2034,9 +2094,9 @@ describe("SmartRecruitersSource — caller abort over real HTTP (ticket f62d62a)
   it("aborted while listing a LATER company: keeps the earlier company's postings, cancels the list request on the wire, does not record the abort as that company's failure, and starts no further company", async () => {
     const a = board(2);
     const later = board(3);
-    const s = await serve(boardsRoute({ CoA: a, CoB: later, CoC: board(1) }, 20, { CoB: 400 }));
     const { fetchImpl, issued } = countingFetch();
-    const { signal, at } = abortAt(200, issued);
+    const { gate, signal, at } = abortOnceListArrives("CoB", issued);
+    const s = await serve(gate(boardsRoute({ CoA: a, CoB: later, CoC: board(1) }, 20)));
 
     const result = await sourceFor(s.origin, ["CoA", "CoB", "CoC"], fetchImpl).search(
       {},
@@ -2047,9 +2107,11 @@ describe("SmartRecruitersSource — caller abort over real HTTP (ticket f62d62a)
     expect(result.partialFailure).toBeInstanceOf(SearchAbortedError);
     expect(result.partialFailure?.message).toContain('while listing company "CoB"');
     expect(result.skipped).toEqual([]);
-    await sleep(300);
     expect(at.issued).toBe(4);
     expect(issued).toHaveLength(at.issued);
+    // Wait for the server to observe the cancellation rather than assume
+    // when (same reasoning as the detail-fan-out test's `until` above).
+    await until(() => s.requests.every((r) => r.outcome !== "pending"));
     expect(s.requests.map((r) => [new URL(r.path, "http://x").pathname, r.outcome])).toEqual([
       ["/v1/companies/CoA/postings", "answered"],
       ["/v1/companies/CoA/postings/sr-0", "answered"],
@@ -2059,22 +2121,29 @@ describe("SmartRecruitersSource — caller abort over real HTTP (ticket f62d62a)
   });
 
   it("aborted during the career-site validity check: cancels it on the wire and reports the abort, not a 'validity could not be confirmed' skip", async () => {
-    const s = await serve((path) =>
-      path.startsWith("/careers/")
-        ? { delayMs: 400, status: 200 }
-        : { body: { offset: 0, limit: 100, totalFound: 0, content: [] } },
-    );
     const { fetchImpl, issued } = countingFetch();
-    const { signal, at } = abortAt(150, issued);
+    const { gate, signal, at } = abortOnceCareersCheckArrives(issued);
+    const s = await serve(
+      gate((path) =>
+        path.startsWith("/careers/")
+          ? { status: 200 }
+          : { body: { offset: 0, limit: 100, totalFound: 0, content: [] } },
+      ),
+    );
 
+    // Returns at the abort, not after waiting out the held career-site
+    // request (HELD_MS): search() resolving within the test timeout is
+    // itself the promptness check, same as the detail-fan-out test above.
     const result = await sourceFor(s.origin, [COMPANY], fetchImpl).search({}, { signal });
 
     expect(result.jobs).toEqual([]);
     expect(result.skipped).toEqual([]);
     expect(result.partialFailure).toBeInstanceOf(SearchAbortedError);
-    await sleep(300);
     expect(at.issued).toBe(2);
     expect(issued).toHaveLength(at.issued);
+    // Wait for the server to observe the cancellation rather than assume
+    // when (same reasoning as the detail-fan-out test's `until` above).
+    await until(() => s.requests.every((r) => r.outcome !== "pending"));
     expect(s.requests.map((r) => r.outcome)).toEqual(["answered", "cancelled"]);
   });
 
