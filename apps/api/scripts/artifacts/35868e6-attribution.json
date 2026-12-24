@@ -1,0 +1,459 @@
+{
+  "ticket": "35868e6",
+  "measuredAt": "2026-12-24T22:00:29.139Z",
+  "measuredAgainst": {
+    "commit": "b27a2b592e87409a69af483e6ddae6064fe2524b",
+    "dirty": null,
+    "tailoringModel": "claude-opus-5-5",
+    "scoringModel": "claude-sonnet-5-5",
+    "tailoringLengthPercent": 40,
+    "note": "The prompt, scorer and length cap this run used are whatever `commit` points at; `dirty` says whether uncommitted edits were also in the tree, in which case `commit` does not fully describe the run. This script's header at that commit describes the prompt history of the runs committed with it.",
+    "provenance": "RECONSTRUCTED, NOT RECORDED. The run that produced this file read `commit` from a GIT_COMMIT environment variable nobody sets, so it wrote null; the script now derives it from `git rev-parse HEAD`. The commit above was established after the fact from this file's own measuredAt falling strictly between that commit's timestamp and the next commit on the branch, which places it unambiguously. `dirty` and the model names were likewise not recorded: the models are the constants in force at that commit, and `dirty` stays null because it cannot be reconstructed. A re-run records all of them directly and needs no note like this one."
+  },
+  "fixture": {
+    "resumeParagraphs": 32,
+    "resumeChars": 1885,
+    "jobDescriptionChars": 3417
+  },
+  "cheapHypothesis": {
+    "wrote": true,
+    "refused": 0,
+    "missingFromScoredText": [],
+    "collateralChanges": [],
+    "originalScoredChars": 1885,
+    "tailoredScoredChars": 1972
+  },
+  "positioning": "Backend owner of data ingestion and reconciliation services, with migration and on-call discipline",
+  "gaps": [
+    {
+      "requirement": "Data reconciliation",
+      "priority": "high",
+      "whyItMatters": "Proving every record arrived exactly once and matches partner extracts is the core of the role."
+    },
+    {
+      "requirement": "Data ingestion pipeline ownership",
+      "priority": "high",
+      "whyItMatters": "The hire owns the pipeline that brings all trial data in, and the rest of the company depends on it."
+    },
+    {
+      "requirement": "Idempotency and exactly-once delivery",
+      "priority": "high",
+      "whyItMatters": "A lost or duplicated lab result is a serious incident in a regulated trial."
+    },
+    {
+      "requirement": "Zero-downtime schema migration",
+      "priority": "high",
+      "whyItMatters": "Migrations run against live trial data that cannot be taken offline."
+    },
+    {
+      "requirement": "Regulated data: HIPAA, GDPR, 21 CFR Part 11 audit trails",
+      "priority": "high",
+      "whyItMatters": "A regulator can ask them to account for any record and who changed it."
+    },
+    {
+      "requirement": "Retry and dead-letter handling",
+      "priority": "medium",
+      "whyItMatters": "It keeps a dropped lab result from silently disappearing."
+    },
+    {
+      "requirement": "HL7 FHIR",
+      "priority": "medium",
+      "whyItMatters": "The ingestion pipeline is built on FHIR."
+    },
+    {
+      "requirement": "Runbooks",
+      "priority": "medium",
+      "whyItMatters": "They want on-call ownership backed by runbooks that make a 3am page survivable."
+    },
+    {
+      "requirement": "Open-source contributions in the data-interchange space",
+      "priority": "low",
+      "whyItMatters": "It is a listed nice-to-have that signals comfort with interchange formats."
+    },
+    {
+      "requirement": "Clinical research or regulated healthcare experience",
+      "priority": "low",
+      "whyItMatters": "Domain familiarity shortens ramp-up on trial data."
+    },
+    {
+      "requirement": "EDC systems or CDISC SDTM",
+      "priority": "low",
+      "whyItMatters": "These are the source systems and standards the data arrives in."
+    },
+    {
+      "requirement": "dbt and Snowflake",
+      "priority": "low",
+      "whyItMatters": "They are part of the team's stack, though the posting says exact stack matters less than depth."
+    }
+  ],
+  "suggestions": [
+    {
+      "suggestionId": "word/document.xml#4",
+      "operation": "replace",
+      "requestedAnchor": {
+        "part": "word/document.xml",
+        "paragraphIndex": 4,
+        "expectedText": "Backend engineer with nine years building the services that move freight data between carriers, warehouses and customers. Comfortable owning a system end to end, from the schema to the on-call pager."
+      },
+      "actualAnchor": {
+        "part": "word/document.xml",
+        "paragraphIndex": 4,
+        "expectedText": "Backend engineer with nine years building the services that move freight data between carriers, warehouses and customers. Comfortable owning a system end to end, from the schema to the on-call pager."
+      },
+      "placement": "as_requested",
+      "replacementText": "Backend engineer with nine years building the services that move freight data between carriers, warehouses and customers, most recently invoicing, reconciliation and rate ingestion. Comfortable owning a system end to end, from the schema to the on-call pager.",
+      "reason": "Puts the ingestion and reconciliation work this role centres on into the first lines, drawn from the Harbourline bullets. Serves the positioning: Backend owner of data ingestion and reconciliation services, with migration and on-call discipline"
+    },
+    {
+      "suggestionId": "word/document.xml#9",
+      "operation": "replace",
+      "requestedAnchor": {
+        "part": "word/document.xml",
+        "paragraphIndex": 9,
+        "expectedText": "Worked with the finance team to reconcile ledger exports each month and fixed the mismatches they found."
+      },
+      "actualAnchor": {
+        "part": "word/document.xml",
+        "paragraphIndex": 9,
+        "expectedText": "Worked with the finance team to reconcile ledger exports each month and fixed the mismatches they found."
+      },
+      "placement": "as_requested",
+      "replacementText": "Reconciled ledger exports with the finance team each month and fixed the mismatches they found.",
+      "reason": "Leads with reconciliation, the posting's own word, instead of burying it mid-sentence. Closes the gap: Data reconciliation"
+    },
+    {
+      "suggestionId": "word/document.xml#10",
+      "operation": "replace",
+      "requestedAnchor": {
+        "part": "word/document.xml",
+        "paragraphIndex": 10,
+        "expectedText": "Took the nightly carrier-rate import from a six-hour batch to a streaming job that finishes in twenty minutes."
+      },
+      "actualAnchor": {
+        "part": "word/document.xml",
+        "paragraphIndex": 10,
+        "expectedText": "Took the nightly carrier-rate import from a six-hour batch to a streaming job that finishes in twenty minutes."
+      },
+      "placement": "as_requested",
+      "replacementText": "Took the nightly carrier-rate ingestion from a six-hour batch to a streaming job that finishes in twenty minutes.",
+      "reason": "Names the same work as ingestion, which is the pipeline this role owns. Closes the gap: Data ingestion pipeline ownership"
+    },
+    {
+      "suggestionId": "word/document.xml#12",
+      "operation": "replace",
+      "requestedAnchor": {
+        "part": "word/document.xml",
+        "paragraphIndex": 12,
+        "expectedText": "Introduced schema migrations that run without downtime, after a release took the invoicing database offline for forty minutes."
+      },
+      "actualAnchor": {
+        "part": "word/document.xml",
+        "paragraphIndex": 12,
+        "expectedText": "Introduced schema migrations that run without downtime, after a release took the invoicing database offline for forty minutes."
+      },
+      "placement": "as_requested",
+      "replacementText": "Introduced zero-downtime schema migrations for the invoicing database, after a release took it offline for forty minutes.",
+      "reason": "Uses the posting's exact phrase for a requirement this bullet already evidences. Closes the gap: Zero-downtime schema migration"
+    },
+    {
+      "suggestionId": "word/document.xml#24",
+      "operation": "replace",
+      "requestedAnchor": {
+        "part": "word/document.xml",
+        "paragraphIndex": 24,
+        "expectedText": "Wrote an open-source library for parsing EDI 214 shipment-status messages, used by four other companies."
+      },
+      "actualAnchor": {
+        "part": "word/document.xml",
+        "paragraphIndex": 24,
+        "expectedText": "Wrote an open-source library for parsing EDI 214 shipment-status messages, used by four other companies."
+      },
+      "placement": "as_requested",
+      "replacementText": "Wrote an open-source data-interchange library for parsing EDI 214 shipment-status messages, used by four other companies.",
+      "reason": "Names the project as data-interchange work, matching a listed nice-to-have. Closes the gap: Open-source contributions in the data-interchange space"
+    },
+    {
+      "suggestionId": "word/document.xml#31",
+      "operation": "replace",
+      "requestedAnchor": {
+        "part": "word/document.xml",
+        "paragraphIndex": 31,
+        "expectedText": "Comfortable with: SQL performance work, queue-based pipelines, on-call ownership, code review, mentoring."
+      },
+      "actualAnchor": {
+        "part": "word/document.xml",
+        "paragraphIndex": 31,
+        "expectedText": "Comfortable with: SQL performance work, queue-based pipelines, on-call ownership, code review, mentoring."
+      },
+      "placement": "as_requested",
+      "replacementText": "Comfortable with: SQL performance work, queue-based pipelines, data reconciliation, on-call ownership, code review, mentoring.",
+      "reason": "Adds data reconciliation, backed by the Harbourline ledger-reconciliation bullet, to the skills line a screener scans."
+    }
+  ],
+  "samples": [
+    {
+      "variant": "baseline",
+      "matchScore": 57,
+      "components": {
+        "skillsMatch": 68,
+        "experienceDepth": 72,
+        "domainFit": 25,
+        "keywordCoverage": 42
+      },
+      "levelFit": "well_matched",
+      "rationale": "Dana has strong, directly transferable backend work: Python and PostgreSQL, ledger reconciliation, zero-downtime migrations, on-call ownership, mentoring, Terraform and an open-source EDI parser. Missing are any clinical, FHIR or regulated-data experience (HIPAA, GDPR, 21 CFR Part 11), explicit idempotency or exactly-once work, and the posting's data stack of dbt and Snowflake."
+    },
+    {
+      "variant": "baseline",
+      "matchScore": 56,
+      "components": {
+        "skillsMatch": 68,
+        "experienceDepth": 72,
+        "domainFit": 22,
+        "keywordCoverage": 38
+      },
+      "levelFit": "well_matched",
+      "rationale": "Dana has strong Python/PostgreSQL ownership, on-call, mentoring, zero-downtime migrations, ledger reconciliation and streaming ingestion, plus an EDI-parsing open-source library, which maps well to the core work. Missing are any clinical, FHIR/HL7, 21 CFR Part 11, HIPAA/GDPR or audit-trail experience, and the resume never uses the posting's wording on idempotency, exactly-once delivery or runbooks."
+    },
+    {
+      "variant": "baseline",
+      "matchScore": 61,
+      "components": {
+        "skillsMatch": 72,
+        "experienceDepth": 78,
+        "domainFit": 30,
+        "keywordCoverage": 42
+      },
+      "levelFit": "well_matched",
+      "rationale": "Dana has strong Python/PostgreSQL ownership of a business-critical invoicing service, ledger reconciliation, zero-downtime migrations, on-call, mentoring, Terraform and an open-source EDI library, which map well to the core duties. Missing are any healthcare or regulated-data experience (HIPAA, GDPR, 21 CFR Part 11, FHIR), and the resume never uses the posting's idempotency, exactly-once, audit-trail or dead-letter language."
+    },
+    {
+      "variant": "baseline",
+      "matchScore": 58,
+      "components": {
+        "skillsMatch": 68,
+        "experienceDepth": 72,
+        "domainFit": 30,
+        "keywordCoverage": 42
+      },
+      "levelFit": "well_matched",
+      "rationale": "Dana has the core engineering shape: owned a financial-reconciliation and invoicing service, zero-downtime migrations, streaming pipelines, on-call, mentoring, Python/PostgreSQL/FastAPI/Celery/Terraform, plus an open-source EDI parser. Missing is any clinical or regulated-healthcare exposure (FHIR/HL7, 21 CFR Part 11, HIPAA, EDC), and the resume never states idempotency, exactly-once delivery, audit trails or runbooks in the posting's words."
+    },
+    {
+      "variant": "baseline",
+      "matchScore": 57,
+      "components": {
+        "skillsMatch": 68,
+        "experienceDepth": 72,
+        "domainFit": 25,
+        "keywordCoverage": 42
+      },
+      "levelFit": "well_matched",
+      "rationale": "Dana has strong, directly relevant backend ownership: Python/PostgreSQL, a financial invoicing service with retry handling, ledger reconciliation, zero-downtime migrations, on-call and mentoring, plus an open-source EDI parsing library. Missing are any healthcare or regulated-data experience (HIPAA, GDPR, 21 CFR Part 11, FHIR, EDC), and the resume doesn't use the posting's terms like idempotency, exactly-once, runbooks or audit trail."
+    },
+    {
+      "variant": "all",
+      "matchScore": 65,
+      "components": {
+        "skillsMatch": 80,
+        "experienceDepth": 82,
+        "domainFit": 30,
+        "keywordCoverage": 42
+      },
+      "levelFit": "well_matched",
+      "rationale": "Dana has done the core work the posting describes: owning an invoicing service, reconciling ledgers, moving to streaming ingestion, running zero-downtime migrations, carrying on-call and mentoring, on a Python/FastAPI/Celery/PostgreSQL stack. What's missing is any healthcare or regulated-data background and the posting's own terms (FHIR, HL7, idempotency, HIPAA, GDPR, audit trail, 21 CFR Part 11, runbooks)."
+    },
+    {
+      "variant": "all",
+      "matchScore": 66,
+      "components": {
+        "skillsMatch": 80,
+        "experienceDepth": 82,
+        "domainFit": 30,
+        "keywordCoverage": 45
+      },
+      "levelFit": "well_matched",
+      "rationale": "Dana has done most of the core work in a different industry: owning invoicing and reconciliation services, streaming ingestion, zero-downtime migrations, on-call and mentoring, in Python, FastAPI, PostgreSQL, Celery and Terraform. What is missing is any healthcare or regulated-data background (FHIR/HL7, HIPAA, 21 CFR Part 11, EDC) and explicit idempotency or exactly-once language."
+    },
+    {
+      "variant": "all",
+      "matchScore": 66,
+      "components": {
+        "skillsMatch": 80,
+        "experienceDepth": 82,
+        "domainFit": 30,
+        "keywordCoverage": 45
+      },
+      "levelFit": "well_matched",
+      "rationale": "Dana has done most of what the role asks in logistics: owned a critical invoicing service, reconciliation, streaming ingestion, zero-downtime migrations, on-call and mentoring, on a Python/FastAPI/Celery/PostgreSQL stack. Missing are any clinical or regulated-healthcare exposure (FHIR, HIPAA, 21 CFR Part 11, EDC) and explicit idempotency or exactly-once and audit-trail wording."
+    },
+    {
+      "variant": "all",
+      "matchScore": 66,
+      "components": {
+        "skillsMatch": 80,
+        "experienceDepth": 82,
+        "domainFit": 30,
+        "keywordCoverage": 45
+      },
+      "levelFit": "well_matched",
+      "rationale": "Dana has done nearly all of the engineering work the role describes: owned invoicing and reconciliation services, ran zero-downtime migrations, carried the pager, mentored engineers, and wrote an EDI data-interchange library. The gaps are healthcare and clinical domain experience, regulated-data work (HIPAA, 21 CFR Part 11, audit trails) and FHIR, and the resume rarely uses the posting's own terms such as idempotency, exactly-once, dead-letter or runbooks."
+    },
+    {
+      "variant": "all",
+      "matchScore": 66,
+      "components": {
+        "skillsMatch": 80,
+        "experienceDepth": 82,
+        "domainFit": 30,
+        "keywordCoverage": 45
+      },
+      "levelFit": "well_matched",
+      "rationale": "Dana's core work matches closely: invoicing and ledger reconciliation, zero-downtime schema migrations, streaming ingestion, on-call ownership, mentoring, Python/PostgreSQL/FastAPI/Celery, Terraform and an open-source EDI library. Missing is any clinical or regulated-health experience (FHIR, HIPAA, 21 CFR Part 11, EDC), plus explicit idempotency or exactly-once language and Snowflake/dbt."
+    },
+    {
+      "variant": "word/document.xml#4",
+      "matchScore": 62,
+      "components": {
+        "skillsMatch": 74,
+        "experienceDepth": 78,
+        "domainFit": 30,
+        "keywordCoverage": 42
+      },
+      "levelFit": "well_matched",
+      "rationale": "Dana has strong Python/PostgreSQL backend depth and has owned invoicing, reconciliation, zero-downtime migrations, on-call and mentoring in logistics, which maps closely onto the role's core duties. What's missing is any regulated healthcare or clinical data experience (FHIR/HL7, 21 CFR Part 11, HIPAA), plus explicit idempotency/exactly-once and audit-trail evidence."
+    },
+    {
+      "variant": "word/document.xml#4",
+      "matchScore": 62,
+      "components": {
+        "skillsMatch": 74,
+        "experienceDepth": 78,
+        "domainFit": 30,
+        "keywordCoverage": 42
+      },
+      "levelFit": "well_matched",
+      "rationale": "Dana has the core backend work the posting describes: owning an invoicing service, ledger reconciliation, retry handling, zero-downtime migrations, on-call and mentoring, on Python and PostgreSQL with Celery, FastAPI and Terraform. What is missing is any clinical or regulated-data background (FHIR/HL7, HIPAA, 21 CFR Part 11, EDC systems) and any explicit wording on idempotency, exactly-once delivery, audit trails or runbooks."
+    },
+    {
+      "variant": "word/document.xml#9",
+      "matchScore": 63,
+      "components": {
+        "skillsMatch": 78,
+        "experienceDepth": 80,
+        "domainFit": 30,
+        "keywordCoverage": 35
+      },
+      "levelFit": "well_matched",
+      "rationale": "Dana has the core engineering profile: Python and PostgreSQL, ownership of a business-critical invoicing service with retry handling, ledger reconciliation, zero-downtime migrations, on-call and mentoring, plus an open-source EDI parsing library and Terraform. Missing are any healthcare or clinical-trial exposure, regulated-data and audit-trail work, and the posting's own terms (FHIR, idempotency, exactly-once, HIPAA, 21 CFR Part 11)."
+    },
+    {
+      "variant": "word/document.xml#9",
+      "matchScore": 60,
+      "components": {
+        "skillsMatch": 74,
+        "experienceDepth": 72,
+        "domainFit": 30,
+        "keywordCoverage": 38
+      },
+      "levelFit": "well_matched",
+      "rationale": "Dana has the core backend profile: Python and PostgreSQL, ownership of a business-critical invoicing service, ledger reconciliation, zero-downtime migrations, on-call ownership, mentoring, Terraform and an open-source EDI parsing library. What's missing is any clinical or regulated-health experience (FHIR, HL7, HIPAA, 21 CFR Part 11, EDC) and the resume rarely uses the posting's terms such as idempotency, exactly-once, audit trail or runbooks."
+    },
+    {
+      "variant": "word/document.xml#10",
+      "matchScore": 61,
+      "components": {
+        "skillsMatch": 72,
+        "experienceDepth": 78,
+        "domainFit": 30,
+        "keywordCoverage": 42
+      },
+      "levelFit": "well_matched",
+      "rationale": "Dana has the core backend shape: Python/Postgres, owned invoicing and ingestion services, ledger reconciliation, zero-downtime migrations, on-call and mentoring, plus an EDI-parsing open-source library. Missing are any clinical or regulated-data experience (HIPAA, GDPR, Part 11 audit trails, FHIR) and explicit idempotency/exactly-once work, which the resume never names."
+    },
+    {
+      "variant": "word/document.xml#10",
+      "matchScore": 62,
+      "components": {
+        "skillsMatch": 74,
+        "experienceDepth": 78,
+        "domainFit": 30,
+        "keywordCoverage": 42
+      },
+      "levelFit": "well_matched",
+      "rationale": "Dana has nine years of backend ownership with Python, PostgreSQL, FastAPI, Celery, Terraform, on-call, mentoring, zero-downtime migrations and ledger reconciliation, plus an open-source EDI parsing library. Missing are any regulated-data experience (HIPAA, GDPR, 21 CFR Part 11, audit trails), healthcare or clinical domain background, and explicit idempotency or exactly-once work, which the resume only hints at through retry handling."
+    },
+    {
+      "variant": "word/document.xml#12",
+      "matchScore": 61,
+      "components": {
+        "skillsMatch": 72,
+        "experienceDepth": 78,
+        "domainFit": 30,
+        "keywordCoverage": 42
+      },
+      "levelFit": "well_matched",
+      "rationale": "Dana has the core backend capabilities the role needs: Python/PostgreSQL depth, retry handling in a financial-grade service, ledger reconciliation, zero-downtime migrations, on-call ownership, mentoring, Terraform and an EDI parsing open-source library. The gaps are any clinical or regulated healthcare background, and the resume never uses the posting's own terms (idempotency, exactly-once, audit trails, runbooks, FHIR/HL7, HIPAA/GDPR)."
+    },
+    {
+      "variant": "word/document.xml#12",
+      "matchScore": 61,
+      "components": {
+        "skillsMatch": 74,
+        "experienceDepth": 78,
+        "domainFit": 30,
+        "keywordCoverage": 38
+      },
+      "levelFit": "well_matched",
+      "rationale": "Dana has strong, directly transferable backend work: owned invoicing with retry handling, ledger reconciliation, zero-downtime migrations, on-call and mentoring, plus Python, PostgreSQL, FastAPI, Celery and Terraform. Missing are any healthcare or regulated-data experience (HIPAA, 21 CFR Part 11, FHIR) and explicit idempotency or exactly-once delivery framing."
+    },
+    {
+      "variant": "word/document.xml#24",
+      "matchScore": 62,
+      "components": {
+        "skillsMatch": 74,
+        "experienceDepth": 78,
+        "domainFit": 30,
+        "keywordCoverage": 42
+      },
+      "levelFit": "well_matched",
+      "rationale": "Dana has the core engineering skills the posting asks for: Python, PostgreSQL, FastAPI, Celery, Terraform, zero-downtime migrations, on-call ownership, mentoring, ledger reconciliation and an open-source EDI parsing library. What is missing is any clinical or regulated-health experience, and the resume never names the posting's terms: FHIR, HIPAA, GDPR, 21 CFR Part 11, audit trails, idempotency or exactly-once delivery."
+    },
+    {
+      "variant": "word/document.xml#24",
+      "matchScore": 61,
+      "components": {
+        "skillsMatch": 74,
+        "experienceDepth": 78,
+        "domainFit": 30,
+        "keywordCoverage": 38
+      },
+      "levelFit": "well_matched",
+      "rationale": "Dana has the core backend capabilities the role needs: Python/PostgreSQL depth, ownership of a financial-grade invoicing service, ledger reconciliation, zero-downtime migrations, on-call ownership, mentoring, Terraform and an open-source data-interchange library. What is missing is any clinical, healthcare or regulated-data background, and the resume never uses the posting's vocabulary of idempotency, exactly-once delivery, audit trails, HIPAA, GDPR or FHIR."
+    },
+    {
+      "variant": "word/document.xml#31",
+      "matchScore": 64,
+      "components": {
+        "skillsMatch": 78,
+        "experienceDepth": 80,
+        "domainFit": 30,
+        "keywordCoverage": 42
+      },
+      "levelFit": "well_matched",
+      "rationale": "Dana has done most of the core work in different words: owning an invoicing service with retry handling, reconciling ledger exports, zero-downtime migrations, on-call ownership, mentoring, and an EDI parsing open-source library. What is missing is any healthcare or regulated-data background (FHIR, HIPAA, 21 CFR Part 11, audit trails) and the named stack pieces dbt and Snowflake."
+    },
+    {
+      "variant": "word/document.xml#31",
+      "matchScore": 64,
+      "components": {
+        "skillsMatch": 78,
+        "experienceDepth": 80,
+        "domainFit": 30,
+        "keywordCoverage": 42
+      },
+      "levelFit": "well_matched",
+      "rationale": "Dana has done nearly everything the role asks in a logistics setting: ownership of the invoicing service, retry handling, ledger reconciliation, zero-downtime migrations, on-call and mentoring, on a Python/PostgreSQL/FastAPI/Celery stack. What is missing is any healthcare or regulated-data background (FHIR, HIPAA, 21 CFR Part 11, EDC systems), and the resume rarely uses the posting's own terms such as idempotency, exactly-once, audit trail, dead-letter and runbooks."
+    }
+  ]
+}
