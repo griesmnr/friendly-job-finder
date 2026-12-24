@@ -1377,14 +1377,22 @@ export async function createApplicationFromSearch(
     await client.query("COMMIT");
     return application;
   } catch (err) {
-    // Decided from the ORIGINAL error, before the ROLLBACK attempt below --
-    // see isConnectionFailure's doc comment (ticket 32b0e78).
+    // Decided from the ORIGINAL error first; if it is already a connection
+    // failure the ROLLBACK below is skipped (it cannot succeed on a dead
+    // socket), and if ROLLBACK itself fails with one instead, THAT decides
+    // the release -- see src/applications/delete.ts's deleteApplication for
+    // the full reasoning (ticket 32b0e78) and isConnectionFailure's doc
+    // comment for the rule. A failed ROLLBACK must not mask the original
+    // error as the one THROWN, which is why it is still `err` below.
     if (isConnectionFailure(err)) {
       releaseError = err;
+    } else {
+      await client.query("ROLLBACK").catch((rollbackErr: unknown) => {
+        if (isConnectionFailure(rollbackErr)) {
+          releaseError = rollbackErr;
+        }
+      });
     }
-    // A failed ROLLBACK (connection already gone) must not mask the
-    // original error, which is the one worth reporting.
-    await client.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
     client.release(releaseError);
@@ -1887,14 +1895,21 @@ export async function markApplicationNotInterested(
     await client.query("COMMIT");
     return { ok: true, event: mapStatusEventRow(inserted.rows[0]) };
   } catch (err) {
-    // Decided from the ORIGINAL error, before the ROLLBACK attempt below --
-    // see isConnectionFailure's doc comment (ticket 32b0e78).
+    // See src/applications/delete.ts's deleteApplication for the full
+    // reasoning (ticket 32b0e78) and isConnectionFailure's doc comment for
+    // the rule: decide from the ORIGINAL error first; skip ROLLBACK when it
+    // is already a connection failure, otherwise let a ROLLBACK that fails
+    // with ONE decide instead. A failed ROLLBACK must not mask the original
+    // error as the one THROWN, which is why it is still `err` below.
     if (isConnectionFailure(err)) {
       releaseError = err;
+    } else {
+      await client.query("ROLLBACK").catch((rollbackErr: unknown) => {
+        if (isConnectionFailure(rollbackErr)) {
+          releaseError = rollbackErr;
+        }
+      });
     }
-    // A failed ROLLBACK (connection already gone) must not mask the
-    // original error, which is the one worth reporting.
-    await client.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
     client.release(releaseError);
@@ -2209,14 +2224,22 @@ export async function upsertSearchPreferences(
     await client.query("COMMIT");
     return mapSearchPreferencesRow(result.rows[0]);
   } catch (err) {
-    // Decided from the ORIGINAL error, before the ROLLBACK attempt below --
-    // see isConnectionFailure's doc comment (ticket 32b0e78).
+    // See src/applications/delete.ts's deleteApplication for the full
+    // reasoning (ticket 32b0e78) and isConnectionFailure's doc comment for
+    // the rule: decide from the ORIGINAL error first; skip ROLLBACK when it
+    // is already a connection failure, otherwise let a ROLLBACK that fails
+    // with one decide instead. Same posture as linkPendingResumeToUser
+    // below either way: a failed ROLLBACK must not mask the original error
+    // as the one THROWN.
     if (isConnectionFailure(err)) {
       releaseError = err;
+    } else {
+      await client.query("ROLLBACK").catch((rollbackErr: unknown) => {
+        if (isConnectionFailure(rollbackErr)) {
+          releaseError = rollbackErr;
+        }
+      });
     }
-    // Same posture as linkPendingResumeToUser below: a failed ROLLBACK
-    // (connection already gone) must not mask the original error.
-    await client.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
     client.release(releaseError);
@@ -2810,14 +2833,22 @@ export async function linkPendingResumeToUser(
     await client.query("COMMIT");
     return result.rows.length > 0 ? result.rows[0].id : null;
   } catch (err) {
-    // Decided from the ORIGINAL error, before the ROLLBACK attempt below --
-    // see isConnectionFailure's doc comment (ticket 32b0e78).
+    // See src/applications/delete.ts's deleteApplication for the full
+    // reasoning (ticket 32b0e78) and isConnectionFailure's doc comment for
+    // the rule: decide from the ORIGINAL error first; skip ROLLBACK when it
+    // is already a connection failure, otherwise let a ROLLBACK that fails
+    // with one decide instead. Same posture as createApplicationFromSearch
+    // above either way: a failed ROLLBACK must not mask the original error
+    // as the one THROWN.
     if (isConnectionFailure(err)) {
       releaseError = err;
+    } else {
+      await client.query("ROLLBACK").catch((rollbackErr: unknown) => {
+        if (isConnectionFailure(rollbackErr)) {
+          releaseError = rollbackErr;
+        }
+      });
     }
-    // Same posture as createApplicationFromSearch above: a failed ROLLBACK
-    // (connection already gone) must not mask the original error.
-    await client.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
     client.release(releaseError);
@@ -3582,14 +3613,23 @@ export async function setSelectedResumesForScoring(
     await client.query("COMMIT");
     return { ok: true, resumes: result.rows.map(mapResumeRow) };
   } catch (err) {
-    // Decided from the ORIGINAL error, before the ROLLBACK attempt below
-    // (which, unlike the other sites in this file, is not itself guarded
-    // against masking -- out of this ticket's scope to change) -- see
-    // isConnectionFailure's doc comment (ticket 32b0e78).
+    // See src/applications/delete.ts's deleteApplication for the full
+    // reasoning (ticket 32b0e78) and isConnectionFailure's doc comment for
+    // the rule: decide from the ORIGINAL error first; skip ROLLBACK when it
+    // is already a connection failure, otherwise let a ROLLBACK that fails
+    // with one decide instead. This site's ROLLBACK previously had no
+    // masking guard at all (unlike every other site in this file) --
+    // review fix 2026-12-24 adds one here too, for the same reason: a
+    // failed ROLLBACK must not mask the original error as the one THROWN.
     if (isConnectionFailure(err)) {
       releaseError = err;
+    } else {
+      await client.query("ROLLBACK").catch((rollbackErr: unknown) => {
+        if (isConnectionFailure(rollbackErr)) {
+          releaseError = rollbackErr;
+        }
+      });
     }
-    await client.query("ROLLBACK");
     throw err;
   } finally {
     client.release(releaseError);
@@ -4302,14 +4342,22 @@ export async function insertCurrentTailoredResume(
     await client.query("COMMIT");
     return mapTailoredResumeRow(inserted.rows[0]);
   } catch (err) {
-    // Decided from the ORIGINAL error, before the ROLLBACK attempt below --
-    // see isConnectionFailure's doc comment (ticket 32b0e78).
+    // See src/applications/delete.ts's deleteApplication for the full
+    // reasoning (ticket 32b0e78) and isConnectionFailure's doc comment for
+    // the rule: decide from the ORIGINAL error first; skip ROLLBACK when it
+    // is already a connection failure, otherwise let a ROLLBACK that fails
+    // with one decide instead. A failed ROLLBACK must not mask the
+    // original error as the one THROWN, which is why it is still `err`
+    // below.
     if (isConnectionFailure(err)) {
       releaseError = err;
+    } else {
+      await client.query("ROLLBACK").catch((rollbackErr: unknown) => {
+        if (isConnectionFailure(rollbackErr)) {
+          releaseError = rollbackErr;
+        }
+      });
     }
-    // A failed ROLLBACK (connection already gone) must not mask the
-    // original error, which is the one worth reporting.
-    await client.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
     client.release(releaseError);

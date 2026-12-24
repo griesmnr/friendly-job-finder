@@ -137,15 +137,28 @@ export async function deleteApplication(
     await client.query("COMMIT");
     return { ok: true, importMessagesMarked };
   } catch (err) {
-    // Decided from the ORIGINAL error, before the ROLLBACK attempt below --
-    // see isConnectionFailure's doc comment (ticket 32b0e78).
+    // Decided from the ORIGINAL error first (ticket 32b0e78). When it is
+    // ALREADY a connection failure, the ROLLBACK below cannot succeed on a
+    // dead socket -- skip it outright (review fix 2026-12-24: attempting it
+    // anyway would cost this caller a second, pointless query_timeout
+    // cycle). Otherwise attempt it, and if ROLLBACK ITSELF fails with a
+    // connection-level error -- reachable even when the original `err` was
+    // an ordinary DatabaseError, because the backend can die a moment after
+    // replying with one (see isConnectionFailure's doc comment on 57P0x) --
+    // that error, not the swallowed original, decides the release. A failed
+    // ROLLBACK must not mask the original error as the one THROWN, which is
+    // why it is still `err` below regardless of which branch set
+    // `releaseError` -- same discipline as markApplicationNotInterested and
+    // approveEmailImportCandidate.
     if (isConnectionFailure(err)) {
       releaseError = err;
+    } else {
+      await client.query("ROLLBACK").catch((rollbackErr: unknown) => {
+        if (isConnectionFailure(rollbackErr)) {
+          releaseError = rollbackErr;
+        }
+      });
     }
-    // A failed ROLLBACK (connection already gone) must not mask the original
-    // error, which is the one worth reporting -- same discipline as
-    // markApplicationNotInterested and approveEmailImportCandidate.
-    await client.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
     client.release(releaseError);

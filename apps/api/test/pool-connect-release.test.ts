@@ -41,7 +41,19 @@ import { readPostgresConfig } from "../src/db/config.js";
 // an observable, fast assertion rather than a second multi-second hang.
 // --------------------------------------------------------------------------
 
-type ProxiedPair = { clientSocket: Socket; upstreamSocket: Socket; frozen: boolean };
+type ProxiedPair = {
+  clientSocket: Socket;
+  upstreamSocket: Socket;
+  frozen: boolean;
+  /** When armed, the NEXT outgoing chunk containing the literal bytes
+   * "ROLLBACK" is dropped and freezes the pair from that point on, instead
+   * of being forwarded. Lets a test let everything through (BEGIN, a
+   * failing statement and its response) and go dark starting exactly at
+   * the catch block's own ROLLBACK attempt -- byte-content-based rather
+   * than a write count, because a single `client.query()` call can emit
+   * more than one TCP write. */
+  freezeOnRollback: boolean;
+};
 
 /** A TCP proxy in front of Postgres, forwarding both directions by hand so
  * individual connection pairs can be frozen independently. */
@@ -56,10 +68,22 @@ class DarkSocketProxy {
         host: String(upstream.host),
         port: Number(upstream.port),
       });
-      const pair: ProxiedPair = { clientSocket, upstreamSocket, frozen: false };
+      const pair: ProxiedPair = {
+        clientSocket,
+        upstreamSocket,
+        frozen: false,
+        freezeOnRollback: false,
+      };
       this.pairs.push(pair);
       clientSocket.on("data", (chunk) => {
-        if (!pair.frozen) upstreamSocket.write(chunk);
+        if (pair.frozen) return;
+        if (pair.freezeOnRollback && chunk.includes(Buffer.from("ROLLBACK"))) {
+          // From here on, BOTH directions go dark -- this exact chunk
+          // (the ROLLBACK itself) is dropped too, never reaching Postgres.
+          pair.frozen = true;
+          return;
+        }
+        upstreamSocket.write(chunk);
       });
       upstreamSocket.on("data", (chunk) => {
         if (!pair.frozen) clientSocket.write(chunk);
@@ -84,6 +108,16 @@ class DarkSocketProxy {
       throw new Error(`DarkSocketProxy.freeze: no pair at index ${index}`);
     }
     pair.frozen = true;
+  }
+
+  /** Arms `pairs[index]` to go fully dark the moment it next tries to send
+   * a ROLLBACK -- see `freezeOnRollback`'s doc comment on `ProxiedPair`. */
+  freezeOnNextRollback(index: number): void {
+    const pair = this.pairs[index];
+    if (pair === undefined) {
+      throw new Error(`DarkSocketProxy.freezeOnNextRollback: no pair at index ${index}`);
+    }
+    pair.freezeOnRollback = true;
   }
 
   async stop(): Promise<void> {
@@ -147,9 +181,9 @@ describe("isConnectionFailure (ticket 32b0e78)", () => {
 
   it("does NOT destroy on an ordinary application error, or a non-Error throw", async () => {
     const { isConnectionFailure } = await import("../src/db/client.js");
-    expect(isConnectionFailure(new Error("createApplicationFromSearch requires a non-empty jobUrl"))).toBe(
-      false,
-    );
+    expect(
+      isConnectionFailure(new Error("createApplicationFromSearch requires a non-empty jobUrl")),
+    ).toBe(false);
     expect(isConnectionFailure("a string throw")).toBe(false);
     expect(isConnectionFailure(undefined)).toBe(false);
   });
@@ -230,10 +264,10 @@ describe("a dark socket during pool.connect() (ticket 32b0e78)", () => {
 
       proxy.freeze(0);
 
-      // The first caller's BEGIN hangs on the frozen socket and times out;
-      // the catch's own ROLLBACK attempt is on the SAME frozen socket and
-      // times out again before the finally runs -- two query_timeout
-      // cycles, which is why this assertion alone takes ~800ms.
+      // The first caller's BEGIN hangs on the frozen socket and times out.
+      // Because that error IS already a connection failure, the catch's
+      // ROLLBACK attempt is skipped outright (review fix 2026-12-24) rather
+      // than also timing out -- one query_timeout cycle, not two.
       await expect(markApplicationNotInterested(user.id, randomUUID())).rejects.toThrow(
         "Query read timeout",
       );
@@ -256,6 +290,65 @@ describe("a dark socket during pool.connect() (ticket 32b0e78)", () => {
 
       // And it really did open a second, distinct connection (pairs[1],
       // never frozen) rather than reusing pairs[0].
+      expect(proxy.pairs.length).toBe(2);
+    } finally {
+      vi.doUnmock("../src/db/client.js");
+      vi.resetModules();
+      await endPool(testPool);
+    }
+  }, 15_000);
+
+  it("REVIEW FIX 2: a connection that dies on the ROLLBACK attempt itself is still destroyed, not recycled", async () => {
+    // What the FIX test above does NOT cover: an ORIGINAL error that is
+    // NOT a connection failure (an ordinary DatabaseError, which correctly
+    // leaves `releaseError` unset), after which the socket dies while
+    // attempting the ROLLBACK that follows. Before this fix, that
+    // ROLLBACK's own "Query read timeout" was swallowed by
+    // `.catch(() => {})` and never reached the release decision, so the
+    // client went back to idle with its connection already dead --
+    // reachable at all nine sites, demonstrated here through a real one.
+    const { host, port } = await proxy.start();
+    const base = { ...readPostgresConfig(), host, port };
+    const testPool = new Pool({ ...base, max: 1, query_timeout: 400, statement_timeout: 60_000 });
+
+    vi.resetModules();
+    vi.doMock("../src/db/client.js", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("../src/db/client.js")>();
+      return { ...actual, getPool: () => testPool };
+    });
+
+    try {
+      const { createUser } = await import("../src/db/queries.js");
+      const { deleteApplication } = await import("../src/applications/delete.js");
+
+      const user = await createUser(`pool-release-rollback-${randomUUID()}@example.com`);
+      expect(proxy.pairs.length).toBe(1);
+      expect(testPool.idleCount).toBe(1);
+
+      // Let BEGIN and the failing SELECT through untouched; go fully dark
+      // only once the catch block tries to send ROLLBACK.
+      proxy.freezeOnNextRollback(0);
+
+      // Not a UUID -- deleteApplication's first query inside BEGIN fails
+      // binding this parameter with Postgres's own 22P02, a genuine
+      // DatabaseError. isConnectionFailure correctly says this alone is
+      // NOT a connection problem (so far, so healthy).
+      await expect(deleteApplication(user.id, "not-a-uuid")).rejects.toThrow(
+        /invalid input syntax for type uuid/,
+      );
+
+      // THE ASSERTION THIS TICKET'S REVIEW ADDED: the ROLLBACK that
+      // followed hit the now-dark socket, timed out, and THAT -- not the
+      // original 22P02 -- must be what decides the release. If it isn't,
+      // this client is sitting in the idle set with a dead connection.
+      expect(testPool.idleCount).toBe(0);
+
+      // And the next caller gets a fresh connection, not the dead one.
+      const startedAt = Date.now();
+      const result = await deleteApplication(user.id, randomUUID());
+      const elapsedMs = Date.now() - startedAt;
+      expect(result).toEqual({ ok: false, reason: "not_found" });
+      expect(elapsedMs).toBeLessThan(300);
       expect(proxy.pairs.length).toBe(2);
     } finally {
       vi.doUnmock("../src/db/client.js");

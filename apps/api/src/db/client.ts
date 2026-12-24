@@ -100,48 +100,61 @@ export const POSTGRES_STATEMENT_TIMEOUT_MS = POSTGRES_QUERY_TIMEOUT_MS + 5_000;
  * do their own `client.release()` in a `finally` and have to make this call
  * themselves.
  *
- * THE RULE, AND WHY IT IS NARROWER THAN WHAT `pool.query` DOES: `release(err)`
- * destroys the connection and costs the next caller a reconnect, so it must
- * be reserved for errors that mean the SOCKET OR SESSION is suspect, not
- * errors that mean the STATEMENT was bad. `pool.query`'s blanket behavior
- * throws away a perfectly good connection on an ordinary unique-constraint
- * violation; that is tolerable there only because nothing calls
- * `pool.query` in a hot path sensitive to reconnect cost. The `connect()`
- * sites here are exactly the hot, transactional paths (every mutating
- * request handler), so this function is deliberately an ALLOWLIST of known
- * connection-level failures rather than "destroy unless proven safe":
+ * WHY THIS IS SAFE TO LEAVE NARROW (the real reason, not reconnect cost --
+ * fable review, 2026-12-24): pg-pool's `_release` destroys the client
+ * whenever `!client._queryable`, as an OR alongside the `err` this function
+ * decides -- that check fires independently of what gets passed here. And
+ * pg sets `_queryable = false` itself on any genuine socket failure
+ * (`_handleErrorEvent`, in pg/lib/client.js, triggered by the socket's own
+ * 'error' event or an unexpected 'end'/close with queries outstanding). So
+ * every connection that is ACTUALLY dead at the network layer gets
+ * destroyed regardless of what this function answers -- that machinery
+ * does not need our help. What it cannot see is a connection that is
+ * LOGICALLY unusable -- its last query's response permanently lost --
+ * while `_queryable` still reads true, because nothing socket-level ever
+ * happened. That is this function's entire job, and as far as this
+ * codebase's own `query_timeout` is concerned, it is ALSO the only case:
+ * `query_timeout`'s timer (pg/lib/client.js) is a pure client-local
+ * `setTimeout` that rejects the caller's promise and touches nothing else
+ * -- not the socket, not `_queryable`. That is the residue this allowlist
+ * exists to cover:
  *
- *  - `instanceof DatabaseError` (from "pg", re-exported from pg-protocol) is
- *    the proof the connection is FINE: it is only ever constructed from a
- *    parsed server response (pg/lib/connection.js's handling of an
- *    ErrorResponse message), so receiving one means the round trip
- *    completed -- the statement reached the server, the server replied, and
- *    this socket carried that reply. A unique violation (23505), a check
- *    constraint, a serialization failure, a syntax error, even the
- *    57014/57P0x cancellation classes: all of these PROVE the wire is
- *    healthy. Destroying the client on one of these would be pure waste.
- *  - "Query read timeout" is the literal message pg's `query_timeout` timer
- *    produces (pg/lib/client.js) -- the exact defect this ticket names. It
- *    fires locally, in this process, with no server response at all: the
- *    client's read state for that statement is left permanently
- *    unresolved, so the next query on this same client risks reading that
- *    stale response instead of its own. This is a client-local `Error`, not
- *    a `DatabaseError` -- it never reached the server round trip above.
- *  - "Connection terminated" / "Connection terminated unexpectedly" is pg's
- *    own wording (pg/lib/client.js's `_errorAllQueries`) for the socket's
- *    close/end firing with queries outstanding -- the connection is simply
- *    gone.
- *  - Node's own network error codes (ECONNRESET, EPIPE, ETIMEDOUT,
- *    ECONNREFUSED, EHOSTUNREACH, ENOTFOUND) on a thrown/rejected error mean
- *    the stream itself failed, independent of pg's own wrapping.
+ *  - "Query read timeout" is the literal message that timer produces -- the
+ *    exact defect this ticket names, and the case described above: no
+ *    server response arrives at all, this client's read state for that
+ *    statement is left permanently unresolved, and `_queryable` never
+ *    learns anything is wrong. The next query on this same client risks
+ *    reading that stale response instead of its own.
+ *  - "Connection terminated" / "Connection terminated unexpectedly" and
+ *    Node's own network error codes (ECONNRESET, EPIPE, ETIMEDOUT,
+ *    ECONNREFUSED, EHOSTUNREACH, ENOTFOUND) are included for completeness
+ *    and defense in depth, not because this function is their only
+ *    safeguard -- each already implies the `_handleErrorEvent` path above
+ *    ran, so `_queryable` is already false and pg-pool would destroy the
+ *    client even if this returned `false`.
+ *
+ * `instanceof DatabaseError` (from "pg", re-exported from pg-protocol) is
+ * NOT, by itself, proof the connection is fine -- measured 2026-12-24:
+ * `pg_terminate_backend` delivers a FATAL `57P01`, which IS a
+ * `DatabaseError`, a moment before the connection actually dies. This
+ * function correctly answers `false` for it (a parsed server response, not
+ * a client-local timeout), and the client is still destroyed correctly --
+ * but by the `!_queryable` path above, once the socket's subsequent 'end'
+ * fires, not by anything decided here. The claim that holds is narrower:
+ * a `DatabaseError` proves the round trip for THAT STATEMENT completed, not
+ * that the session remains usable afterward. Ordinary business errors
+ * (23505 unique violations, check constraints, syntax errors) are the case
+ * this still protects: a connection that keeps right on being fine.
  *
  * Anything else -- including an error this allowlist does not recognize --
  * takes the "connection is fine" default. That is the deliberately
  * conservative side to be wrong on: an unrecognized error leaves a client
  * recycled that maybe should not have been (bounded by `idleTimeoutMillis`,
- * same self-heal `e48ef3d` already relies on), where the alternative
- * (destroy-by-default) would pay a reconnect for every ordinary business
- * error this codebase throws from inside a transaction.
+ * same self-heal `e48ef3d` already relies on, modulo ticket `0f58abc` --
+ * `getPool()` attaches no pool-level `'error'` listener, so that self-heal
+ * runs through a listener this file does not yet guard), where the
+ * alternative (destroy-by-default) would pay a reconnect for every
+ * ordinary business error this codebase throws from inside a transaction.
  */
 export function isConnectionFailure(err: unknown): err is Error {
   if (err instanceof DatabaseError) {

@@ -1399,14 +1399,21 @@ export async function approveEmailImportCandidate(
     await client.query("COMMIT");
     return { outcome: "created", application, status: input.status };
   } catch (err) {
-    // Decided from the ORIGINAL error, before the ROLLBACK attempt below --
-    // see isConnectionFailure's doc comment (ticket 32b0e78).
+    // See src/applications/delete.ts's deleteApplication for the full
+    // reasoning (ticket 32b0e78) and isConnectionFailure's doc comment for
+    // the rule: decide from the ORIGINAL error first; skip ROLLBACK when it
+    // is already a connection failure, otherwise let a ROLLBACK that fails
+    // with one decide instead. A failed ROLLBACK must not mask the original
+    // error as the one THROWN, which is why it is still `err` below.
     if (isConnectionFailure(err)) {
       releaseError = err;
+    } else {
+      await client.query("ROLLBACK").catch((rollbackErr: unknown) => {
+        if (isConnectionFailure(rollbackErr)) {
+          releaseError = rollbackErr;
+        }
+      });
     }
-    // A failed ROLLBACK (connection already gone) must not mask the original
-    // error, which is the one worth reporting.
-    await client.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
     client.release(releaseError);
@@ -1601,14 +1608,22 @@ export async function applyEmailImportStatusUpdate(
       status,
     };
   } catch (err) {
-    // Decided from the ORIGINAL error, before the ROLLBACK attempt below --
-    // see isConnectionFailure's doc comment (ticket 32b0e78).
+    // See src/applications/delete.ts's deleteApplication for the full
+    // reasoning (ticket 32b0e78) and isConnectionFailure's doc comment for
+    // the rule: decide from the ORIGINAL error first; skip ROLLBACK when it
+    // is already a connection failure, otherwise let a ROLLBACK that fails
+    // with one decide instead. Same posture as approveEmailImportCandidate
+    // above either way: a failed ROLLBACK must not mask the original error
+    // as the one THROWN.
     if (isConnectionFailure(err)) {
       releaseError = err;
+    } else {
+      await client.query("ROLLBACK").catch((rollbackErr: unknown) => {
+        if (isConnectionFailure(rollbackErr)) {
+          releaseError = rollbackErr;
+        }
+      });
     }
-    // A failed ROLLBACK (connection already gone) must not mask the original
-    // error -- same discipline as approveEmailImportCandidate above.
-    await client.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
     client.release(releaseError);
