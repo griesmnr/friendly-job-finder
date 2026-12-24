@@ -471,6 +471,28 @@ confirm it is found, before you trust a zero for the string you care about.
 This is cheap and it is the only thing that distinguishes "not there" from
 "the instrument is blind".
 
+**Anchor a comparison on a string that occurs ONCE.** Added 2026-12-24 after
+this failed three times in one day, each time producing a false signal the PM
+nearly reported:
+
+- A `grep` for a prompt sentence returned **zero** because the prompt is an
+  array of string literals and the sentence spans two elements. Nothing was
+  wrong with the code.
+- A `git merge` reported **"Already up to date"** and its gate passed green,
+  because it ran inside the worktree where that branch is already HEAD. What
+  caught it was the test split: 2668/23 is a worktree's signature, 2669/22 is
+  `/workspace`'s.
+- A byte-comparison of a prompt section reported **not identical**, because
+  `s.index('TRUTHFULNESS')` matched a forward-reference ("see TRUTHFULNESS
+  below") that now appears earlier in the file than the section header. The
+  section itself was unchanged.
+
+So: anchor on the full unique line, not a word that may recur
+(`'TRUTHFULNESS -- the rule that matters most'`, not `'TRUTHFULNESS'`); search
+for the second marker **from the first one's offset**; and when a result
+surprises you, read the file before reporting the result. Two of those three
+would have been reported to Nicole as defects that did not exist.
+
 **The control must be present in the thing you are actually scanning.** Added
 2026-12-23 after the adversarial reviewer of `f11969e` found the audit written
 to satisfy this very rule had used a repo-wide string (`friendly-job-finder`)
