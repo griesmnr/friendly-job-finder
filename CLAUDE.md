@@ -231,6 +231,18 @@ Every ticket gets its own worktree and branch. Agents never work in /workspace d
   anything you have before you run them. Prevention has a 90% failure rate
   here; containment has not failed yet.
 
+  **COMMIT BEFORE MUTATING, TOO -- for a different reason.** The mutation
+  procedure this project uses says to restore with
+  `git checkout HEAD -- <file>`. That is only safe when the work you are
+  protecting is already committed. On 2026-12-24 the `3387ba3` implementer
+  ran exactly that restore while its own three fixes were still uncommitted
+  and HEAD was the pre-fix commit, so **the restore reverted the fixes, not
+  just the mutant.** It caught this immediately from `git status`, rebuilt
+  the edits and confirmed them byte-identical by sha256, so nothing was lost
+  -- but the hazard is built into the procedure, not into the agent. Commit
+  the fix, THEN mutate; `git checkout HEAD --` then restores the fix instead
+  of destroying it.
+
   **State the MECHANISM, not the prohibition.** Stranding number sixteen, on
   2026-12-24, was the `sonnet` reviewer of `0800f45` -- whose prompt said *"Run
   it in the FOREGROUND and wait (~3 min)"* in bold, which it read and then
