@@ -431,6 +431,63 @@ export interface DocxWalkParagraph {
   pieces: DocxTextPiece[];
   /** Inside a `<w:txbxContent>` -- i.e. a text box, which has a twin. */
   inTextBox: boolean;
+  /**
+   * ==========================================================================
+   * THE STRUCTURAL FIELDS BELOW EXIST FOR INSERTION (ticket 63dc09e)
+   * ==========================================================================
+   *
+   * Substitution needs only the `<w:t>` offsets above: it rewrites text
+   * inside runs that already exist. INSERTION has to write a whole new
+   * `<w:p>` element, which means it needs to know where this paragraph's
+   * element ends (the splice point) and what its paragraph properties look
+   * like (the formatting the new paragraph copies). Those are facts about
+   * the file that only this walk is in a position to record, and
+   * re-deriving them in the writer would be a second walk that can drift
+   * from this one -- exactly what the convention block above exists to
+   * prevent.
+   *
+   * The paragraph's open tag verbatim, e.g. `<w:p w:rsidR="00AB12CD">` or
+   * `<w:p/>`. Reused verbatim on an inserted sibling so the new element
+   * carries the same optional editing-session ids the rest of the document
+   * does, rather than looking like a tool wrote it.
+   */
+  openTagRaw: string;
+  /** Offset of this paragraph's `<`. */
+  elementStart: number;
+  /**
+   * Offset just past this paragraph's `</w:p>` -- or past `<w:p/>` for the
+   * self-closing form (convention (c)).
+   *
+   * THIS IS THE INSERTION SPLICE POINT, and the single most important
+   * property of splicing there rather than rebuilding: the byte right after
+   * a paragraph's close is inside whatever element the paragraph itself
+   * lived in -- the same `<w:tc>`, the same `<w:txbxContent>`, the same
+   * `<w:body>` -- so a new `<w:p>` written at this offset is structurally a
+   * SIBLING of this one, with no containment logic anywhere and no way for
+   * it to land in the wrong container.
+   */
+  elementEnd: number;
+  /**
+   * This paragraph's own `<w:pPr>...</w:pPr>` verbatim, or null when it has
+   * none. `<w:pPr>` nested inside a `<w:pPrChange>` is not this -- the scan
+   * is depth-aware, so a tracked properties change cannot be mistaken for
+   * the paragraph's live properties.
+   */
+  pPrXml: string | null;
+  /** [`pPrStart`, `pPrEnd`) brackets that element; both -1 when there is none. */
+  pPrStart: number;
+  pPrEnd: number;
+  /**
+   * Its `<w:pPr>` carries a `<w:sectPr>`: this is the LAST paragraph of a
+   * section, and the section break lives in its paragraph mark.
+   *
+   * An insertion after such a paragraph lands in the NEXT section, under
+   * that section's column count, page size and margins -- so the writer
+   * refuses it (spike 0641e62). Nicole ruled the remedy acceptable on her
+   * own resume in Word (ccec216 Q2): anchor one paragraph earlier and flag
+   * it as moved, which is what the engine does with this flag.
+   */
+  endsSection: boolean;
 }
 
 /** The result of walking one part. Only `paragraphs` is numbered. */
@@ -505,13 +562,34 @@ export function walkDocxParagraphs(xml: string): DocxWalk {
   let fallbackDepth = 0;
   let hyperlinkDepth = 0;
   let textBoxDepth = 0;
+  /**
+   * `<w:pPr>` nesting. A `<w:pPrChange>` -- a tracked change to a
+   * paragraph's properties -- contains a complete `<w:pPr>` of its own, so
+   * the FIRST `</w:pPr>` after a paragraph's properties open is not
+   * necessarily that paragraph's. Counting depth is the difference between
+   * cloning a paragraph's live properties and cloning a revision of them.
+   */
+  let pPrDepth = 0;
+  let pPrStart = -1;
+  let pPrOwner: DocxWalkParagraph | null = null;
 
-  const makeParagraph = (counted: boolean): DocxWalkParagraph => {
+  const makeParagraph = (counted: boolean, tag: ScannedTag): DocxWalkParagraph => {
     const paragraph: DocxWalkParagraph = {
       paragraphIndex: counted ? paragraphs.length : -1,
       text: "",
       pieces: [],
       inTextBox: textBoxDepth > 0,
+      openTagRaw: xml.slice(tag.start, tag.end),
+      elementStart: tag.start,
+      // The void form is its own end. For an open tag this is provisional
+      // and is overwritten when `</w:p>` arrives; a paragraph whose close
+      // never comes (malformed input) keeps it, which still names an offset
+      // inside the part rather than an invalid one.
+      elementEnd: tag.end,
+      pPrXml: null,
+      pPrStart: -1,
+      pPrEnd: -1,
+      endsSection: false,
     };
     (counted ? paragraphs : fallbackParagraphs).push(paragraph);
     return paragraph;
@@ -536,14 +614,54 @@ export function walkDocxParagraphs(xml: string): DocxWalk {
         if (tag.kind === "void") {
           // Convention (c): counted, but never becomes the enclosing
           // paragraph -- it has no body for anything to be inside of.
-          makeParagraph(fallbackDepth === 0);
+          makeParagraph(fallbackDepth === 0, tag);
         } else if (tag.kind === "open") {
           // An mc:Fallback paragraph is still OPENED and still accumulates
           // its own text -- it just goes to the unnumbered list, where the
           // writer can find it to keep the twin in step.
-          openParagraphs.push(makeParagraph(fallbackDepth === 0));
+          openParagraphs.push(makeParagraph(fallbackDepth === 0, tag));
         } else {
-          openParagraphs.pop();
+          const closed = openParagraphs.pop();
+          // Where an insertion after this paragraph splices in.
+          if (closed !== undefined) closed.elementEnd = tag.end;
+        }
+        continue;
+      case "w:pPr":
+        // The properties themselves are not swallowed: their children keep
+        // being scanned exactly as before, so nothing else in this walk
+        // changes. Only the element's own extent is recorded.
+        if (tag.kind === "open") {
+          if (pPrDepth === 0) {
+            pPrStart = tag.start;
+            pPrOwner = openParagraphs.at(-1) ?? null;
+          }
+          pPrDepth++;
+        } else if (tag.kind === "close") {
+          if (pPrDepth > 0) {
+            pPrDepth--;
+            // Only the OUTERMOST close ends the paragraph's own properties;
+            // an inner one belongs to a `<w:pPrChange>`.
+            if (pPrDepth === 0) {
+              if (pPrOwner !== null && pPrOwner.pPrXml === null) {
+                const pPrXml = xml.slice(pPrStart, tag.end);
+                pPrOwner.pPrXml = pPrXml;
+                pPrOwner.pPrStart = pPrStart;
+                pPrOwner.pPrEnd = tag.end;
+                pPrOwner.endsSection = /<w:sectPr[\s/>]/.test(pPrXml);
+              }
+              pPrOwner = null;
+            }
+          }
+        } else if (pPrDepth === 0) {
+          // `<w:pPr/>`: legal and empty. Recorded so the writer sees an
+          // existing, clonable (if pointless) properties element rather
+          // than none at all.
+          const owner = openParagraphs.at(-1) ?? null;
+          if (owner !== null && owner.pPrXml === null) {
+            owner.pPrXml = xml.slice(tag.start, tag.end);
+            owner.pPrStart = tag.start;
+            owner.pPrEnd = tag.end;
+          }
         }
         continue;
       case "w:r":
@@ -682,9 +800,31 @@ export function extractDocxParagraphs(bytes: Buffer): DocxParagraphsResult {
       part: DOCUMENT_XML_PART,
       paragraphIndex: paragraph.paragraphIndex,
       text: paragraph.text,
+      // Carried so the ENGINE can move an insertion off a section-ending
+      // anchor while the user is still looking at the review card, rather
+      // than the WRITER discovering it after approval -- see
+      // src/resumes/tailoring.ts's insertion anchoring rule.
+      endsSection: paragraph.endsSection,
     })),
     failure: null,
   };
+}
+
+/**
+ * Escape text for XML content. `&` first, so the escapes this produces are
+ * not themselves re-escaped.
+ *
+ * SHARED BY BOTH WRITERS, and that is the point of it living here rather
+ * than in either of them: substitution writes text into an existing `<w:t>`
+ * and insertion writes a whole new one, and a `replacementText` or an
+ * `insertedText` that literally contains `</w:t></w:p><w:p>` -- which a
+ * model could produce, and which is the only way either writer could
+ * actually break the document's structure -- has to become visible
+ * characters in both. Two copies of this rule are two chances for one of
+ * them to be weakened.
+ */
+export function escapeXmlText(text: string): string {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 /** The handful of entities OOXML text content can contain. Order matters:

@@ -18,21 +18,51 @@ import type { AnthropicMessagesClient } from "../integrations/anthropic/client.j
  * one of the three .docx spikes' findings (7506927, 0641e62, 6732623).
  * They are recorded here because this module is where the shape is frozen.
  *
- * 1. SUBSTITUTION ONLY, and the shape does not model insertion (Nicole,
- *    2026-12-17). `operation` is the single literal "replace" -- an
- *    operation plus an anchor, as spike 2 recommended, with exactly one
- *    operation defined. Insertion is DEFERRED, not rejected: adding
- *    "insert_after" later is a schema change plus a prompt change, which
- *    is the cost she accepted in exchange for not shipping a shape whose
- *    second half nothing can apply. NOTE FOR WHOEVER ADDS IT: insertion
- *    is the reason `operation` exists at all rather than this being a bare
- *    anchor+text pair, and spike 2's finding is that an insertion
- *    INVALIDATES every later paragraph index -- so that change also has to
- *    add an ordering rule. Substitution needs none, and that is not luck:
- *    a replace never adds or removes a paragraph, so every anchor in a set
- *    stays valid no matter which subset the user approves or in what
- *    order the engine applies them. THAT is what makes "approve them one
- *    at a time, apply any subset" safe today.
+ * 1. TWO OPERATIONS: "replace" AND "insert_after" (ticket 63dc09e). This
+ *    shape carried a single frozen literal, "replace", from
+ *    2026-12-17 until 2026-12-23, and the note left here for whoever added
+ *    the second one is worth keeping because it names the hazard that
+ *    arrived with it: an insertion INVALIDATES every later paragraph index,
+ *    while a replace never adds or removes a paragraph, so every anchor in
+ *    a replace-only set stays valid no matter which subset the user
+ *    approves or in what order the engine applies them.
+ *
+ *    WHAT MAKES "APPROVE THEM ONE AT A TIME, APPLY ANY SUBSET" STILL SAFE
+ *    is therefore no longer "nothing moves". It is that every index in a
+ *    set is an index into the SAME pristine document -- the one these
+ *    suggestions were made against, which is also the one the writer
+ *    resolves every anchor against before it applies a single splice
+ *    (src/resumes/docx-edit.ts). No suggestion is ever expressed in terms
+ *    of a document some other suggestion produced, so no suggestion depends
+ *    on another being approved. Spike 0641e62 measured the failure mode of
+ *    getting that wrong: re-parsing between insertions and reusing the
+ *    original handle numbers put three of four insertions in the wrong
+ *    place, in a file that opened perfectly.
+ *
+ *    WHY INSERTION IS IN AT ALL, since the ban was load-bearing for six
+ *    days of this file's life: it was never about truthfulness. It was the
+ *    downstream consequence of an unsolved layout problem -- Nicole's
+ *    previous tailoring tool handed users plain text to paste back
+ *    themselves, "because I didn't want to get into the business of
+ *    grappling with the UI" (epic 491aaa0) -- and the suggestions she was
+ *    proudest of in that tool were the ADDITIONS. The engine now exists
+ *    (spike 0641e62, ported to src/resumes/docx-insert.ts), it was
+ *    validated against documents it did not design (6732623), its
+ *    donor-`pPr` defect was fixed and measured (8d85c3d), and she reviewed
+ *    the real output on two differently-shaped real resumes and said "All
+ *    the bullets retained the bullets, and the bullets stayed where they
+ *    were supposed to be." Her decision: "if the tailoring is going to pull
+ *    its weight, we have to allow insertion."
+ *
+ *    AT MOST ONE CHANGE PER PARAGRAPH, WHICHEVER KIND IT IS -- see point 2.
+ *    "Rewrite this bullet AND add one after it" is therefore not
+ *    expressible, and the cost is named rather than hidden: the model must
+ *    anchor a second addition on a neighbouring bullet instead. The reason
+ *    is the suggestion id, which is `part#paragraphIndex` and nothing else,
+ *    so two changes on one paragraph could not be told apart by an approval
+ *    coming back from the UI nor by a writer-side refusal going out to it.
+ *    Lifting it means changing the id scheme AND the refusal shape
+ *    together.
  *
  * 2. EVERY SUGGESTION STANDS ALONE (Nicole: the human approves each one,
  *    GitHub style; not deferrable). So there are no bundles, no groups and
@@ -161,6 +191,20 @@ export interface ResumeParagraph {
   /** 0-based index of the `<w:p>` within that part, as the caller counts them. */
   paragraphIndex: number;
   text: string;
+  /**
+   * This paragraph's mark carries a `<w:sectPr>`: it is the LAST paragraph
+   * of a section, so a new paragraph placed after it would land in the NEXT
+   * section, under that section's column count and page setup (spike
+   * 0641e62, and the writer refuses it).
+   *
+   * OPTIONAL, AND ABSENT MEANS "NOT KNOWN TO". The only caller that can
+   * answer it is src/resumes/docx-text.ts, which reads the file; a caller
+   * that does not set it loses the ENGINE's ability to move an insertion
+   * off such an anchor, and the WRITER then refuses the change by name
+   * (`anchor_ends_section`). That is the right way round for a missing
+   * fact: the unsafe direction is a loud refusal, never a wrong edit.
+   */
+  endsSection?: boolean;
 }
 
 /**
@@ -188,28 +232,66 @@ export interface ParagraphAnchor {
  */
 export type TailoringPlacement = "as_requested" | "relocated";
 
-/** One approvable change. Nothing here depends on any other entry. */
-export interface TailoringSuggestion {
+/**
+ * What a change DOES. See the header's point 1.
+ *
+ * - `replace`: the anchor paragraph's whole text becomes `replacementText`.
+ * - `insert_after`: a NEW paragraph carrying `insertedText` goes in
+ *   immediately after the anchor, and the anchor's own text is untouched.
+ */
+export type TailoringOperation = "replace" | "insert_after";
+
+/** What both kinds of change carry. Nothing here depends on any other entry. */
+interface TailoringSuggestionBase {
   /**
    * Stable within a set, and derived from the ACTUAL anchor
    * (`part#paragraphIndex`) rather than from the list position, so an
    * approval that comes back from the UI identifies a paragraph rather
    * than an array slot. Unique by construction: a second suggestion on
-   * the same paragraph is refused as `duplicate_anchor`.
+   * the same paragraph is refused as `duplicate_anchor` -- WHICHEVER
+   * operation either of them is, since the id does not name the operation.
    */
   suggestionId: string;
-  /** Frozen single literal -- see the header's point 1. */
-  operation: "replace";
   /** What the model asked for, verbatim, including an index that was wrong. */
   requestedAnchor: ParagraphAnchor;
   /** Where it actually resolves. Always built from this app's own snapshot. */
   actualAnchor: ParagraphAnchor;
   placement: TailoringPlacement;
-  /** The proposed wording for the whole paragraph. Never empty. */
-  replacementText: string;
   /** One sentence on why, shown to the user next to the change. */
   reason: string;
 }
+
+/** A rewording of one existing paragraph. */
+export interface TailoringReplaceSuggestion extends TailoringSuggestionBase {
+  operation: "replace";
+  /** The proposed wording for the whole paragraph. Never empty. */
+  replacementText: string;
+}
+
+/**
+ * A new paragraph, placed immediately after the anchor (ticket 63dc09e).
+ *
+ * THE ANCHOR MEANS SOMETHING DIFFERENT HERE and it is worth being exact: for
+ * a replacement the anchor is the paragraph being changed, and for an
+ * insertion it is the paragraph being FOLLOWED -- which is still verified by
+ * text before anything is written, because "insert after paragraph 7" is
+ * just as capable of landing in the wrong place as "rewrite paragraph 7".
+ *
+ * A SEPARATE FIELD FROM `replacementText`, NOT A REUSE OF IT. Calling a
+ * brand-new bullet a "replacement" would be a lie in the one place a reader
+ * goes to find out what happened to their document, and the writer
+ * discriminates on which text field is present precisely so that a change
+ * stripped of its `operation` string cannot be mistaken for the destructive
+ * one (see src/resumes/docx-edit.ts's ApprovedTailoringChange).
+ */
+export interface TailoringInsertSuggestion extends TailoringSuggestionBase {
+  operation: "insert_after";
+  /** The text of the NEW paragraph. Never empty. */
+  insertedText: string;
+}
+
+/** One approvable change. Nothing here depends on any other entry. */
+export type TailoringSuggestion = TailoringReplaceSuggestion | TailoringInsertSuggestion;
 
 /**
  * A change the model proposed that CANNOT be offered for approval, with
@@ -233,13 +315,28 @@ export type TailoringRefusalReason =
   | "ambiguous_anchor"
   /** An earlier suggestion in the same set already targets this paragraph. */
   | "duplicate_anchor"
-  /** Substitution cannot delete a paragraph (see the no-paragraph-count-change
-   * invariant in the header's point 1). */
+  /** Substitution cannot delete a paragraph: a replacement with nothing in
+   * it is a deletion wearing a rewrite's clothes. */
   | "empty_replacement"
-  /** The replacement is the original text, so there is nothing to approve. */
+  /** An insertion with nothing in it, which would add a blank paragraph. */
+  | "empty_insertion"
+  /**
+   * The new text is the text already there -- a replacement identical to its
+   * paragraph, or an insertion that would duplicate the paragraph it follows.
+   * Either way there is nothing for the user to approve.
+   */
   | "no_change"
   /** Longer than the length constraint allows. */
   | "too_long"
+  /**
+   * INSERTION ONLY: the anchor ends a section (its paragraph mark carries a
+   * `<w:sectPr>`) and so does every paragraph before it that we could move
+   * to, so there is nowhere in this part the new paragraph could go without
+   * landing in the next section. Refused rather than placed anywhere -- the
+   * "nearby and flagged" rule means NEARBY, and in a document with nothing
+   * nearby there is no honest placement.
+   */
+  | "no_insertion_site"
   /** Past MAX_TAILORING_SUGGESTIONS for this set. */
   | "over_limit";
 
@@ -358,10 +455,19 @@ export const MAX_JOB_DESCRIPTION_CHARS = 20_000;
 
 /**
  * The reply is constrained to this. NOTE WHAT IS ABSENT: any score,
- * percentage or improvement estimate (scope-out), and any operation field
- * -- the model never names an operation, because the only one that exists
- * is "replace" and the code sets it. A model that cannot name an
- * operation cannot smuggle in an insertion.
+ * percentage or improvement estimate (scope-out).
+ *
+ * `operation` IS PRESENT NOW, and this comment used to say the opposite --
+ * "a model that cannot name an operation cannot smuggle in an insertion" was
+ * true, and was exactly the ban ticket 63dc09e lifted. The model names the
+ * operation because there are now two of them and only the model knows which
+ * one a given idea is. What it still cannot do is write anything the code
+ * does not then anchor, verify and bound itself: naming "insert_after" buys
+ * the model a new PLACE to put text, never a new liberty about the text.
+ *
+ * And naming it is not how the code DECIDES what to do -- see
+ * parseTailoringResponse: the text field decides, and `operation` may only
+ * agree with it.
  */
 export const TAILORING_SCHEMA = {
   type: "object",
@@ -386,35 +492,60 @@ export const TAILORING_SCHEMA = {
       items: {
         type: "object",
         properties: {
+          operation: {
+            type: "string",
+            enum: ["replace", "insert_after"],
+            description:
+              '"replace" rewrites the whole text of the anchor paragraph; "insert_after" adds ' +
+              "a NEW paragraph immediately after the anchor paragraph and leaves the anchor " +
+              "itself unchanged.",
+          },
           part: {
             type: "string",
-            description: "The paragraph's `part`, copied exactly from the resume listing.",
+            description: "The anchor paragraph's `part`, copied exactly from the resume listing.",
           },
           paragraphIndex: {
             type: "integer",
             description:
-              "The paragraph's `paragraphIndex`, copied exactly from the resume listing.",
+              "The anchor paragraph's `paragraphIndex`, copied exactly from the resume listing. " +
+              'For "insert_after" this is the paragraph the new one goes AFTER.',
           },
           originalText: {
             type: "string",
             description:
-              "The paragraph's existing text, copied EXACTLY, character for character, " +
-              "from the resume listing. Not a paraphrase and not a fragment.",
+              "The ANCHOR paragraph's existing text, copied EXACTLY, character for character, " +
+              "from the resume listing. Not a paraphrase and not a fragment. Required for both " +
+              "operations: it is how the anchor is verified before anything is written.",
           },
           replacementText: {
             type: "string",
             description:
-              "The full replacement text for that whole paragraph. Never empty, and never " +
-              "identical to originalText.",
+              'REQUIRED FOR "replace", AND ONLY FOR IT. The full replacement text for that ' +
+              "whole paragraph. Never empty, and never identical to originalText.",
+          },
+          insertedText: {
+            type: "string",
+            description:
+              'REQUIRED FOR "insert_after", AND ONLY FOR IT. The text of the new paragraph. ' +
+              "Never empty. One paragraph -- one bullet, one line -- not several.",
           },
           reason: {
             type: "string",
             description:
               "One short sentence the user will read next to this change, saying what it " +
-              "improves against this job description.",
+              'improves against this job description. For "insert_after" it must ALSO name the ' +
+              "paragraph of this resume whose content the new line re-words, so the user can " +
+              "check the source rather than take it on trust.",
           },
         },
-        required: ["part", "paragraphIndex", "originalText", "replacementText", "reason"],
+        // `replacementText` and `insertedText` cannot BOTH be required, and a
+        // JSON schema cannot make one of them conditional on `operation`, so
+        // the pairing is enforced in code instead (parseTailoringResponse).
+        // `operation` itself IS required: it is the one field whose absence
+        // could not be inferred from the others without guessing, and
+        // guessing an operation is how a request to ADD a bullet becomes a
+        // request to OVERWRITE one.
+        required: ["operation", "part", "paragraphIndex", "originalText", "reason"],
         additionalProperties: false,
       },
     },
@@ -441,26 +572,63 @@ export const TAILORING_PREAMBLE = [
   "work together, never refer to another change, and never rely on a change being approved.",
   "",
   "WHAT A CHANGE IS",
-  "A change REPLACES THE WHOLE TEXT OF ONE EXISTING PARAGRAPH with new text. That is the",
-  "only thing you can do. You cannot add a paragraph, remove one, split one, merge two, or",
-  "re-order them. Do not suggest new bullets, new sections or added lines: there is nowhere",
-  "for them to go, and a suggestion that needs one is discarded.",
+  "A change is one of exactly two things, and `operation` says which:",
+  "",
+  '  "replace"      -- REPLACE THE WHOLE TEXT OF ONE EXISTING PARAGRAPH with your new text,',
+  "                    in `replacementText`.",
+  '  "insert_after" -- ADD ONE NEW PARAGRAPH, in `insertedText`, immediately after an',
+  "                    existing paragraph. The paragraph you anchor to is NOT changed; your",
+  "                    new text goes in after it as a new line of its own.",
+  "",
+  "Those two, and nothing else. You cannot remove a paragraph, split one, merge two, or",
+  "re-order them.",
+  "",
+  "WHERE A NEW PARAGRAPH MAY GO",
+  "A new paragraph takes its formatting from the paragraph it follows, so WHAT YOU ANCHOR TO",
+  "decides what it looks like. Anchor a new bullet on an existing BULLET OF THE SAME ROLE,",
+  "section or list -- that is what makes it arrive as a bullet of that list, indented and",
+  "numbered like its neighbours. Never anchor a new paragraph on a section heading, a job",
+  "title, an employer name, a date line or contact details, and never on a paragraph",
+  "belonging to a different role: it would arrive looking like a heading, or sitting under",
+  "the wrong job.",
+  "Do not propose a new SECTION, and do not propose several lines at once: one new paragraph",
+  "per change, and it has to read correctly sitting exactly where you put it.",
+  "If a job's bullets are the wrong place for what you want to add, add nothing -- a new line",
+  "in the wrong place costs the user more than it gives them.",
   "",
   "ANCHORING -- the part that must be exact",
-  "1. Copy `part` and `paragraphIndex` exactly as given for the paragraph you are changing.",
-  "2. Copy `originalText` EXACTLY from that same paragraph, character for character,",
+  "1. Copy `part` and `paragraphIndex` exactly as given for the ANCHOR paragraph: the one you",
+  "   are replacing, or for an insertion the one your new paragraph goes after.",
+  "2. Copy `originalText` EXACTLY from that same anchor paragraph, character for character,",
   "   including punctuation and capitalisation. It is checked against the document before",
   "   anything is applied, and a change whose original text cannot be matched is discarded.",
-  "3. One change per paragraph at most. A second change to a paragraph is discarded.",
+  "   This matters just as much for an insertion as for a replacement: a new bullet anchored",
+  "   to the wrong paragraph lands under the wrong job.",
+  "3. One change per paragraph at most, whichever kind it is -- you cannot both reword a",
+  "   paragraph and add one after it. A second change on a paragraph is discarded. To add two",
+  "   bullets to one role, anchor them on two DIFFERENT existing bullets of that role.",
   "",
   "TRUTHFULNESS -- the rule that matters most",
-  "This is a real resume that a real person will send to an employer. Only ever RE-WORD",
-  "what the paragraph already says. Never introduce an employer, job title, date, duration,",
+  "This is a real resume that a real person will send to an employer. Only ever RE-WORD what",
+  "the resume already SAYS: a replacement re-words its own paragraph; a new paragraph re-words",
+  "something another paragraph of this resume says, in the posting's vocabulary, and its",
+  "`reason` names that paragraph. Never introduce an employer, job title, date, duration,",
   "team size, metric, number, tool, language, certification, degree or achievement that is",
   "not already in the resume. If the job description asks for something the resume does not",
   "evidence, the correct action is to suggest nothing for it -- not to write a sentence that",
   "implies it. Re-weighting, naming the same work in the posting's vocabulary, and leading",
   "with the most relevant part of a sentence are all fine; adding a fact is not.",
+  "AN INSERTION IS THE EASIEST PLACE TO BREAK THIS, because there is no original sentence",
+  "beside it to contradict you. Two things it must never do, and NEITHER of them is covered",
+  "by the list above:",
+  '- STATE A CONCLUSION THE RESUME SUPPORTS BUT DOES NOT MAKE. A resume saying "Senior',
+  '  Engineer" and "Mentored four engineers" does not say "Led the team\'s engineering',
+  '  practice". That is a responsibility, not a title or a metric, so nothing above forbids',
+  "  it -- this does.",
+  "- ATTACH A SKILL, TOOL OR RESPONSIBILITY TO A ROLE OR PERIOD THE RESUME NEVER ATTACHED IT",
+  "  TO. A language in a skills list says the person knows it; it does not say which job they",
+  '  used it on. "Built the ingestion services in Python" under a role whose bullets never',
+  "  mentioned Python asserts where it was used, and the resume never said.",
   "",
   "WHAT NOT TO TOUCH",
   "Never rewrite a paragraph that is a section heading, a job title, an employer name, a",
@@ -488,7 +656,9 @@ export const TAILORING_PREAMBLE = [
   "The positioning is a DIRECTION each change points in, never a plan the changes carry out",
   "between them. Re-read the rule above: the user approves each change on its own and may",
   "approve any subset, including exactly one. Each change must therefore read correctly in the",
-  "resume exactly as it is today, with none of the others applied -- so it may not refer to",
+  "resume exactly as it is today, with none of the others applied -- a new bullet included:",
+  "it has to belong in its list as that list reads right now, not as it would read once some",
+  "other suggestion rewrote one of its neighbours. So a change may not refer to",
   "another change, set one up, depend on one, or repeat a word only because another paragraph",
   "will stop using it. If a change only reads well once another is approved, it is the wrong",
   "change: rewrite it to stand by itself or leave that paragraph alone. Approving half of them",
@@ -585,8 +755,9 @@ export function buildTailoringSuffix(paragraphs: ResumeParagraph[], input: Tailo
     input.lengthConstraint.mode === "unbounded"
       ? [
           "No hard length limit, but keep each replacement close to the length of the text it",
-          "replaces: this is going back into a formatted Word document, and longer text pushes",
-          "the layout around.",
+          "replaces, and keep a new paragraph close to the length of the one it follows: this",
+          "is going back into a formatted Word document, and longer text pushes the layout",
+          "around.",
         ]
       : [
           "LENGTH IS CONSTRAINED on this run. Every paragraph below carries its own",
@@ -597,6 +768,10 @@ export function buildTailoringSuffix(paragraphs: ResumeParagraph[], input: Tailo
           "within that ceiling, LEAVE THAT PARAGRAPH ALONE rather than dropping one -- a",
           "paragraph that is already a good match is a legitimate outcome, and a replacement",
           "that fits by deleting a number, a tool or a duration costs more than it buys.",
+          "THE SAME CEILING APPLIES TO A NEW PARAGRAPH, taken from the paragraph it is anchored",
+          "after: a new bullet may be at most that paragraph's `maxReplacementChars`, and a",
+          "longer one is discarded. A new line already costs the layout a line; a long one costs",
+          "it two.",
         ];
 
   const jobDescription =
@@ -635,14 +810,19 @@ export class TailoringError extends Error {
   }
 }
 
-/** One change exactly as the model stated it, before any anchoring. */
-export interface RawTailoringChange {
+/** What both kinds of raw change carry, before any anchoring. */
+interface RawTailoringChangeBase {
   part: string;
   paragraphIndex: number;
+  /** The ANCHOR paragraph's text as the model quoted it. */
   originalText: string;
-  replacementText: string;
   reason: string;
 }
+
+/** One change exactly as the model stated it, before any anchoring. */
+export type RawTailoringChange =
+  | (RawTailoringChangeBase & { operation: "replace"; replacementText: string })
+  | (RawTailoringChangeBase & { operation: "insert_after"; insertedText: string });
 
 /**
  * One reply exactly as the model stated it: the positioning it chose and
@@ -709,12 +889,13 @@ export function parseTailoringResponse(
   const story =
     typeof positioning === "string" && positioning.trim() !== "" ? positioning.trim() : null;
 
-  const rawChanges = changes.map((entry) => {
+  const rawChanges = changes.map((entry): RawTailoringChange => {
     if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
       throw new TailoringError("invalid_shape", "change is not an object");
     }
     const record = entry as Record<string, unknown>;
-    const { part, paragraphIndex, originalText, replacementText, reason } = record;
+    const { operation, part, paragraphIndex, originalText, replacementText, insertedText, reason } =
+      record;
     if (typeof part !== "string" || part === "") {
       throw new TailoringError("invalid_shape", "part is not a string");
     }
@@ -724,18 +905,58 @@ export function parseTailoringResponse(
     if (typeof originalText !== "string") {
       throw new TailoringError("invalid_shape", "originalText is not a string");
     }
-    if (typeof replacementText !== "string") {
-      throw new TailoringError("invalid_shape", "replacementText is not a string");
+
+    // ==================================================================
+    // WHICH OPERATION THIS IS: THE TEXT FIELD DECIDES, AND `operation`
+    // MAY ONLY AGREE WITH IT
+    // ==================================================================
+    //
+    // The schema REQUIRES `operation` -- a reply should name what it is
+    // doing, and asking for it is most of what makes the model consider the
+    // choice at all. The parser is nonetheless strict about CONTRADICTION
+    // and lenient about ABSENCE, and the asymmetry is deliberate.
+    //
+    // The dangerous answer is only ever reachable through
+    // `replacementText`, because that is the field that overwrites a
+    // paragraph the user wrote. A change carrying `insertedText` cannot
+    // become a replacement however it is labelled, and a change carrying
+    // `replacementText` cannot become an insertion -- so deriving the
+    // operation from the field costs nothing and closes the case where a
+    // reply simply omitted the label. What is NOT tolerated is the two
+    // disagreeing: a change that says "insert_after" while carrying
+    // `replacementText` has not told us which it meant, and guessing
+    // between them is precisely the overwrite this module must never make.
+    const hasReplacement = typeof replacementText === "string";
+    const hasInsertion = typeof insertedText === "string";
+    if (hasReplacement && hasInsertion) {
+      throw new TailoringError(
+        "invalid_shape",
+        "a change carries both replacementText and insertedText",
+      );
     }
+    if (operation !== undefined && operation !== "replace" && operation !== "insert_after") {
+      throw new TailoringError("invalid_shape", "operation is not a known operation");
+    }
+    const impliedOperation: TailoringOperation = hasInsertion ? "insert_after" : "replace";
+    if (operation !== undefined && operation !== impliedOperation) {
+      throw new TailoringError("invalid_shape", `${operation} carries the other operation's text`);
+    }
+
     // Built field by field on purpose: whatever else the reply carried --
-    // a score, an operation, an inserted bullet -- stops here.
-    return {
+    // a score, a position, an ordering hint -- stops here.
+    const base = {
       part,
       paragraphIndex,
       originalText,
-      replacementText,
       reason: typeof reason === "string" ? reason : "",
     };
+    if (hasInsertion) {
+      return { ...base, operation: "insert_after", insertedText: insertedText as string };
+    }
+    if (!hasReplacement) {
+      throw new TailoringError("invalid_shape", "replacementText is not a string");
+    }
+    return { ...base, operation: "replace", replacementText: replacementText as string };
   });
 
   return { positioning: story, changes: rawChanges };
@@ -751,6 +972,50 @@ export function tailoringSuggestionId(anchor: {
 
 function sameText(left: string, right: string): boolean {
   return left === right || left.trim() === right.trim();
+}
+
+/**
+ * The nearest paragraph BEFORE `target`, among the ones this call sent, that
+ * a new paragraph could legally follow -- i.e. the nearest one that does not
+ * end a section.
+ *
+ * WHY THIS EXISTS: the anchor a model most naturally picks for "add a bullet
+ * to this role" is the role's LAST bullet, and in a resume built as one
+ * section per job that last bullet is exactly the one carrying the
+ * `<w:sectPr>`. Inserting after it would put the new paragraph in the next
+ * section, under that section's column count and page setup.
+ *
+ * WHY IT MOVES RATHER THAN REFUSING, and why it moves BACKWARD rather than
+ * teaching the writer to insert BEFORE the section-ender: Nicole opened the
+ * second-to-last result on her own resume in Word and accepted it (ccec216
+ * Q2) -- "it pressed down all the job things like I would hope it to ... and
+ * added bullets in the correct formatting" -- which closed off the expensive
+ * branch 6732623 had named as the alternative. And it moves HERE, in the
+ * engine, rather than in the writer, because a change that could not go
+ * exactly where asked must be surfaced to the user as moved (Nicole,
+ * 2026-12-17) and the only moment anyone is looking at a review card is
+ * before approval. The writer refuses an unmoved one by name rather than
+ * nudging it, for the same reason.
+ *
+ * It scans rather than stepping once, so two consecutive section-ending
+ * paragraphs cannot defeat it; in the documents measured for spike 0641e62 a
+ * single step is always enough. Blank paragraphs are not candidates because
+ * they were never sent -- the user thinks of them as space, there is no text
+ * to show in "placed near ...", and src/resumes/tailoring.ts never anchors
+ * anything to a paragraph the model could not see.
+ */
+function findInsertionSite(
+  paragraphs: readonly ResumeParagraph[],
+  target: ResumeParagraph,
+): ResumeParagraph | undefined {
+  const at = paragraphs.indexOf(target);
+  for (let index = at - 1; index >= 0; index -= 1) {
+    const candidate = paragraphs[index];
+    if (candidate.part !== target.part) continue;
+    if (candidate.endsSection === true) continue;
+    return candidate;
+  }
+  return undefined;
 }
 
 /**
@@ -831,22 +1096,50 @@ export function resolveTailoringSuggestions(
       }
     }
 
+    // AN INSERTION MOVES OFF A SECTION-ENDING ANCHOR HERE, before anything
+    // else is decided about it, so that everything below -- the duplicate
+    // check, the length budget, the id -- is computed against the paragraph
+    // the new text will actually follow. See findInsertionSite.
+    if (change.operation === "insert_after" && target.endsSection === true) {
+      const site = findInsertionSite(paragraphs, target);
+      if (site === undefined) {
+        refuse("no_insertion_site");
+        continue;
+      }
+      target = site;
+      placement = "relocated";
+    }
+
     const suggestionId = tailoringSuggestionId(target);
     if (taken.has(suggestionId)) {
       refuse("duplicate_anchor");
       continue;
     }
-    const replacementText = change.replacementText.trim();
-    if (replacementText === "") {
-      refuse("empty_replacement");
+    // One text, whichever field the model put it in. The OPERATION decides
+    // which field is read -- never the other way round.
+    const newText = (
+      change.operation === "insert_after" ? change.insertedText : change.replacementText
+    ).trim();
+    if (newText === "") {
+      refuse(change.operation === "insert_after" ? "empty_insertion" : "empty_replacement");
       continue;
     }
-    if (sameText(replacementText, target.text)) {
+    // For a replacement this is "you changed nothing". For an insertion it is
+    // "you proposed a second copy of the bullet it follows", which is the
+    // same non-offer wearing different clothes.
+    if (sameText(newText, target.text)) {
       refuse("no_change");
       continue;
     }
+    // THE INSERTED PARAGRAPH IS HELD TO ITS ANCHOR'S BUDGET. There is no
+    // original of its own to measure against, and the anchor is the
+    // paragraph whose layout it joins: a new bullet the length of its
+    // neighbours costs the document one line, which is what Nicole accepted
+    // when she accepted insertion. This is a layout margin, not a product
+    // rule -- loosening it is a decision for her with a measurement behind
+    // it, the same as the +/-5% itself (ticket 97f8a46).
     const budget = maxReplacementChars(target.text.length, input.lengthConstraint);
-    if (budget !== null && replacementText.length > budget) {
+    if (budget !== null && newText.length > budget) {
       refuse("too_long");
       continue;
     }
@@ -856,20 +1149,33 @@ export function resolveTailoringSuggestions(
     }
 
     taken.add(suggestionId);
-    suggestions.push({
-      suggestionId,
-      operation: "replace",
-      requestedAnchor,
-      actualAnchor: {
-        part: target.part,
-        paragraphIndex: target.paragraphIndex,
-        // OUR text, not the model's quotation. See the header above.
-        expectedText: target.text,
-      },
-      placement,
-      replacementText,
-      reason: change.reason,
-    });
+    const actualAnchor: ParagraphAnchor = {
+      part: target.part,
+      paragraphIndex: target.paragraphIndex,
+      // OUR text, not the model's quotation. See the header above.
+      expectedText: target.text,
+    };
+    suggestions.push(
+      change.operation === "insert_after"
+        ? {
+            suggestionId,
+            operation: "insert_after",
+            requestedAnchor,
+            actualAnchor,
+            placement,
+            insertedText: newText,
+            reason: change.reason,
+          }
+        : {
+            suggestionId,
+            operation: "replace",
+            requestedAnchor,
+            actualAnchor,
+            placement,
+            replacementText: newText,
+            reason: change.reason,
+          },
+    );
   }
 
   return { suggestions, refusals };
