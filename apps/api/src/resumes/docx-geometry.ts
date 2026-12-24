@@ -609,7 +609,12 @@ export function compareTextBoxFill(
     const then = before.find((candidate) => candidate.boxIndex === now.boxIndex);
     if (then === undefined) continue;
     const innerHeightPt = now.innerHeightPt;
-    const verdict = fitVerdict(now.autofit, innerHeightPt, then.contentHeightPt, now.contentHeightPt);
+    const verdict = fitVerdict(
+      now.autofit,
+      innerHeightPt,
+      then.contentHeightPt,
+      now.contentHeightPt,
+    );
     changes.push({
       boxIndex: now.boxIndex,
       branch: now.branch,
@@ -809,7 +814,9 @@ function readEmuInsets(attrs: string): {
  * -- which is where VML, and therefore every `mc:Fallback` text-box twin,
  * keeps the number that `wp:extent` keeps in EMU.
  */
-function readVmlShape(attrs: string): Pick<MutableShape, "extent" | "insets" | "autofit" | "sizePt" | "vmlFitToText"> {
+function readVmlShape(
+  attrs: string,
+): Pick<MutableShape, "extent" | "insets" | "autofit" | "sizePt" | "vmlFitToText"> {
   const style = /\bstyle="([^"]*)"/.exec(attrs)?.[1] ?? "";
   const widthPt = readVmlLength(style, "width");
   const heightPt = readVmlLength(style, "height");
@@ -832,7 +839,9 @@ function readVmlInsets(attrs: string): {
   const parts = raw.split(",").map((part) => part.trim());
   const fallback = DEFAULT_VML_INSET.split(",");
   const at = (index: number): number =>
-    parseVmlLength(parts[index] === undefined || parts[index] === "" ? fallback[index] : parts[index]) ?? 0;
+    parseVmlLength(
+      parts[index] === undefined || parts[index] === "" ? fallback[index] : parts[index],
+    ) ?? 0;
   return { leftPt: at(0), topPt: at(1), rightPt: at(2), bottomPt: at(3) };
 }
 

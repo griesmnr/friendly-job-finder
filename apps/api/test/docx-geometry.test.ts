@@ -66,25 +66,13 @@ function drawingBox(options: {
   autofit: string;
   content: string;
 }): string {
-  return (
-    "<w:drawing><wp:anchor>" +
-    (options.extent ?? EXTENT_200_BY_100) +
-    "<wps:wsp>" +
-    (options.xfrm ?? "") +
-    `<wps:txbx><w:txbxContent>${options.content}</w:txbxContent></wps:txbx>` +
-    `<wps:bodyPr ${options.insets ?? NO_INSETS}>${options.autofit}</wps:bodyPr>` +
-    "</wps:wsp></wp:anchor></w:drawing>"
-  );
+  return `<w:drawing><wp:anchor>${options.extent ?? EXTENT_200_BY_100}<wps:wsp>${options.xfrm ?? ""}<wps:txbx><w:txbxContent>${options.content}</w:txbxContent></wps:txbx><wps:bodyPr ${options.insets ?? NO_INSETS}>${options.autofit}</wps:bodyPr></wps:wsp></wp:anchor></w:drawing>`;
 }
 
 /** The VML twin Word writes under mc:Fallback, sized in its `style=`. */
 function vmlBox(options: { style: string; inset?: string; content: string }): string {
   const inset = options.inset === undefined ? "" : ` inset="${options.inset}"`;
-  return (
-    `<w:pict><v:shape id="Header Box" style="${options.style}">` +
-    `<v:textbox${inset}><w:txbxContent>${options.content}</w:txbxContent></v:textbox>` +
-    "</v:shape></w:pict>"
-  );
+  return `<w:pict><v:shape id="Header Box" style="${options.style}"><v:textbox${inset}><w:txbxContent>${options.content}</w:txbxContent></v:textbox></v:shape></w:pict>`;
 }
 
 const TEN_PT_LINE_HEIGHT_PT = 11.5; // 10pt * 1.15 line box, single spaced.
@@ -117,12 +105,7 @@ describe("findTextBoxes: geometry read out of the markup", () => {
   });
 
   it("reports a bodyPr with no autofit child as unspecified, not as none", () => {
-    const xml =
-      "<w:drawing><wp:anchor>" +
-      EXTENT_200_BY_100 +
-      "<wps:wsp><wps:txbx><w:txbxContent>" +
-      paragraph("x") +
-      `</w:txbxContent></wps:txbx><wps:bodyPr ${NO_INSETS}/></wps:wsp></wp:anchor></w:drawing>`;
+    const xml = `<w:drawing><wp:anchor>${EXTENT_200_BY_100}<wps:wsp><wps:txbx><w:txbxContent>${paragraph("x")}</w:txbxContent></wps:txbx><wps:bodyPr ${NO_INSETS}/></wps:wsp></wp:anchor></w:drawing>`;
     expect(findTextBoxes(xml)[0]?.autofit).toBe("unspecified");
   });
 
@@ -142,10 +125,11 @@ describe("findTextBoxes: geometry read out of the markup", () => {
     expect(defaulted?.innerHeightPt).toBe(92.8);
   });
 
-  it("prefers the shape's own a:ext, and ignores a nested one inside it", () => {
+  it("prefers the shape's own a:ext over the anchor's wp:extent", () => {
     // A grouped shape puts several `a:xfrm/a:ext` between the anchor's
     // `wp:extent` and the box. The spike's "nearest preceding wp:extent"
-    // pairing could not get this right; a shape stack does.
+    // pairing could not get this right; a shape stack does. 1270000 EMU is
+    // 100pt and 635000 is 50pt, against the anchor's 200x100.
     const box = findTextBoxes(
       drawingBox({
         xfrm: '<a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="635000"/></a:xfrm>',
@@ -155,6 +139,29 @@ describe("findTextBoxes: geometry read out of the markup", () => {
     )[0];
     expect(box?.innerWidthPt).toBe(100);
     expect(box?.innerHeightPt).toBe(50);
+  });
+
+  it("keeps the shape's own size when its CONTENT declares an extent too", () => {
+    // A group of shapes inside a text box carries its own
+    // `<wpg:grpSpPr><a:xfrm><a:ext/>`, and `wpg:wgp` opens no frame of its
+    // own here -- so without a first-one-wins rule the group's size would
+    // overwrite the box's and a 200x100 header would measure 20x10. Real,
+    // not contrived: this is what a logo-plus-caption group looks like.
+    const nested =
+      '<w:p><w:r><mc:AlternateContent><mc:Choice Requires="wpg"><w:drawing><wp:inline>' +
+      '<wp:extent cx="254000" cy="127000"/><a:graphic><a:graphicData><wpg:wgp>' +
+      '<wpg:grpSpPr><a:xfrm><a:ext cx="254000" cy="127000"/></a:xfrm></wpg:grpSpPr>' +
+      "</wpg:wgp></a:graphicData></a:graphic></wp:inline></w:drawing></mc:Choice>" +
+      "</mc:AlternateContent></w:r></w:p>";
+    const box = findTextBoxes(
+      drawingBox({
+        xfrm: '<a:xfrm><a:off x="0" y="0"/><a:ext cx="2540000" cy="1270000"/></a:xfrm>',
+        autofit: "<a:noAutofit/>",
+        content: paragraph("Delivery lead") + nested,
+      }),
+    )[0];
+    expect(box?.innerWidthPt).toBe(200);
+    expect(box?.innerHeightPt).toBe(100);
   });
 
   it("reads the VML twin's size out of its style attribute", () => {
@@ -191,11 +198,7 @@ describe("findTextBoxes: geometry read out of the markup", () => {
 
   it("labels which of the two physical copies each box is", () => {
     const content = paragraph("Delivery lead");
-    const both =
-      "<mc:AlternateContent>" +
-      `<mc:Choice Requires="wps">${drawingBox({ autofit: "<a:noAutofit/>", content })}</mc:Choice>` +
-      `<mc:Fallback>${vmlBox({ style: "width:200pt;height:100pt", inset: "0,0,0,0", content })}</mc:Fallback>` +
-      "</mc:AlternateContent>";
+    const both = `<mc:AlternateContent><mc:Choice Requires="wps">${drawingBox({ autofit: "<a:noAutofit/>", content })}</mc:Choice><mc:Fallback>${vmlBox({ style: "width:200pt;height:100pt", inset: "0,0,0,0", content })}</mc:Fallback></mc:AlternateContent>`;
     expect(findTextBoxes(both).map((box) => box.branch)).toEqual(["choice", "fallback"]);
 
     // A shape in no mc:AlternateContent at all is the rendered one, and
@@ -216,15 +219,19 @@ describe("findTextBoxes: geometry read out of the markup", () => {
 
 describe("readLayoutDefaults", () => {
   it("reads the document defaults and not the first style that mentions them", () => {
+    // THE DECOY STYLE COMES FIRST ON PURPOSE, which is not the order Word
+    // writes. Word puts `w:docDefaults` at the top, so a scan that ignores
+    // the scoping still happens to find the right values first and the test
+    // proves nothing. Putting a 28pt heading style ahead of an 11pt default
+    // is what makes this test able to tell the two apart.
     const styles =
       "<w:styles>" +
+      '<w:style w:styleId="Heading1"><w:pPr><w:spacing w:before="400" w:after="400"/></w:pPr>' +
+      '<w:rPr><w:sz w:val="56"/></w:rPr></w:style>' +
       "<w:docDefaults><w:rPrDefault><w:rPr>" +
       '<w:sz w:val="22"/></w:rPr></w:rPrDefault>' +
       '<w:pPrDefault><w:pPr><w:spacing w:after="120" w:line="259" w:lineRule="auto"/>' +
-      "</w:pPr></w:pPrDefault></w:docDefaults>" +
-      // A style written after the defaults, with values that must NOT win.
-      '<w:style w:styleId="Heading1"><w:pPr><w:spacing w:before="400" w:after="400"/></w:pPr>' +
-      '<w:rPr><w:sz w:val="56"/></w:rPr></w:style></w:styles>';
+      "</w:pPr></w:pPrDefault></w:docDefaults></w:styles>";
     expect(readLayoutDefaults(styles)).toEqual({
       fontHalfPoints: 22,
       spaceBeforeTwips: 0,
@@ -287,22 +294,13 @@ describe("estimateParagraphFill", () => {
     // `<w:rPr><w:spacing w:val=".."/>` inside `<w:pPr>` is CHARACTER spacing
     // and carries only `w:val`. Reading the first `<w:spacing>` in the pPr
     // would pick it up and silently lose the paragraph's real before/after.
-    const spaced =
-      "<w:p><w:pPr>" +
-      '<w:rPr><w:spacing w:val="20"/></w:rPr>' +
-      '<w:spacing w:before="40" w:after="80"/>' +
-      "</w:pPr>" +
-      run("Delivery lead") +
-      "</w:p>";
+    const spaced = `<w:p><w:pPr><w:rPr><w:spacing w:val="20"/></w:rPr><w:spacing w:before="40" w:after="80"/></w:pPr>${run("Delivery lead")}</w:p>`;
     const fill = estimateParagraphFill(only(spaced), 200, defaults);
     expect(fill.heightPt).toBeCloseTo(2 + TEN_PT_LINE_HEIGHT_PT + 4, 6);
   });
 
   it("honours an exact line rule instead of multiplying the font size", () => {
-    const exact =
-      '<w:p><w:pPr><w:spacing w:line="400" w:lineRule="exact"/></w:pPr>' +
-      run("Delivery lead") +
-      "</w:p>";
+    const exact = `<w:p><w:pPr><w:spacing w:line="400" w:lineRule="exact"/></w:pPr>${run("Delivery lead")}</w:p>`;
     expect(estimateParagraphFill(only(exact), 200, defaults).heightPt).toBeCloseTo(20, 6);
   });
 
@@ -385,9 +383,9 @@ describe("compareTextBoxFill", () => {
   });
 
   it("calls it `fits` when the content still fits", () => {
-    expect(compareTextBoxFill([fill({})], [fill({ contentHeightPt: 57.5, lines: 5 })])[0]?.verdict).toBe(
-      "fits",
-    );
+    expect(
+      compareTextBoxFill([fill({})], [fill({ contentHeightPt: 57.5, lines: 5 })])[0]?.verdict,
+    ).toBe("fits");
   });
 
   it("reports the paragraph numbers as they were BEFORE the edit", () => {
@@ -430,13 +428,7 @@ const LONG_HEADLINE =
 function buildTextBoxResume(options: { autofit: string }): Buffer {
   const content = `${paragraph(NAME)}${paragraph(ROLE)}`;
   return buildTestDocxWithBody(
-    "<w:p><w:r><mc:AlternateContent>" +
-      `<mc:Choice Requires="wps">${drawingBox({ autofit: options.autofit, content })}</mc:Choice>` +
-      "<mc:Fallback>" +
-      vmlBox({ style: "position:absolute;width:200pt;height:100pt", inset: "0,0,0,0", content }) +
-      "</mc:Fallback>" +
-      "</mc:AlternateContent></w:r></w:p>" +
-      paragraph("Experience"),
+    `<w:p><w:r><mc:AlternateContent><mc:Choice Requires="wps">${drawingBox({ autofit: options.autofit, content })}</mc:Choice><mc:Fallback>${vmlBox({ style: "position:absolute;width:200pt;height:100pt", inset: "0,0,0,0", content })}</mc:Fallback></mc:AlternateContent></w:r></w:p>${paragraph("Experience")}`,
   );
 }
 
@@ -515,7 +507,10 @@ describe("applyApprovedTailoring: the fit report on the outcome", () => {
 
   it("numbers an insertion's box by the PRE-EDIT paragraph indices", () => {
     const outcome = applyApprovedTailoring(buildTextBoxResume({ autofit: "<a:noAutofit/>" }), [
-      { actualAnchor: { ...ROLE_ANCHOR, paragraphIndex: 1, expectedText: NAME }, insertedText: ROLE },
+      {
+        actualAnchor: { ...ROLE_ANCHOR, paragraphIndex: 1, expectedText: NAME },
+        insertedText: ROLE,
+      },
     ]);
     expect(outcome.refused).toEqual([]);
     expect(outcome.textBoxFit[0]?.paragraphIndexes).toEqual([1, 2]);
@@ -538,7 +533,10 @@ describe("applyApprovedTailoring: the fit report on the outcome", () => {
 
   it("is empty when nothing applied", () => {
     const outcome = applyApprovedTailoring(buildTextBoxResume({ autofit: "<a:noAutofit/>" }), [
-      { actualAnchor: { ...ROLE_ANCHOR, expectedText: "not what paragraph 2 says" }, replacementText: LONG_HEADLINE },
+      {
+        actualAnchor: { ...ROLE_ANCHOR, expectedText: "not what paragraph 2 says" },
+        replacementText: LONG_HEADLINE,
+      },
     ]);
     expect(outcome.refused.map((refusal) => refusal.reason)).toEqual(["text_mismatch"]);
     expect(outcome.textBoxFit).toEqual([]);
@@ -548,7 +546,10 @@ describe("applyApprovedTailoring: the fit report on the outcome", () => {
     // Fixture 4 has two boxes and an edit to one says nothing about the
     // other; a warning next to an untouched box is noise.
     const content = `${paragraph(NAME)}${paragraph(ROLE)}`;
-    const untouched = drawingBox({ autofit: "<a:noAutofit/>", content: paragraph("Core strengths") });
+    const untouched = drawingBox({
+      autofit: "<a:noAutofit/>",
+      content: paragraph("Core strengths"),
+    });
     const bytes = buildTestDocxWithBody(
       `<w:p><w:r>${drawingBox({ autofit: "<a:noAutofit/>", content })}</w:r></w:p>` +
         `<w:p><w:r>${untouched}</w:r></w:p>`,

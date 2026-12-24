@@ -1,18 +1,18 @@
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import {
-  type AnchorPPrMutation,
-  type DonorAdjustment,
-  buildInsertedParagraph,
-  planInsertion,
-  stripClonedPPr,
-} from "./docx-insert.js";
-import {
   type DocxLayoutDefaults,
   type TextBoxFitChange,
   compareTextBoxFill,
   measureTextBoxFill,
   readLayoutDefaults,
 } from "./docx-geometry.js";
+import {
+  type AnchorPPrMutation,
+  type DonorAdjustment,
+  buildInsertedParagraph,
+  planInsertion,
+  stripClonedPPr,
+} from "./docx-insert.js";
 import {
   DOCUMENT_XML_PART,
   type DocxExtractionFailure,
