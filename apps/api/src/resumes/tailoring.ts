@@ -450,6 +450,21 @@ export type TailoringLengthConstraint =
  *    those two reasons for a drop distinguishable, not a provable
  *    structural fact the way the old argument was, and it depends on no
  *    fixture either way.
+ *    THIS ARGUMENT IS MONOTONIC, AND THAT LIMITS WHAT IT CAN DO: more
+ *    headroom always makes a drop less forced, so by itself it can only
+ *    argue AGAINST a tight ceiling -- it cannot select 40 over, say, 60 or
+ *    100. The upper bound comes from the LAYOUT bullet below, not from this
+ *    one: the two together bracket the figure, neither alone derives it.
+ *    THE DISTINCTION THIS ARGUMENT RESTS ON -- "dropped because this reader
+ *    does not need it" vs. "dropped only to fit" -- IS OBSERVABLE NOWHERE
+ *    IN THE SYSTEM. Nothing records that material was dropped, `too_long`
+ *    fires on length alone with no view into why a line came back short,
+ *    and the approval card shows whatever text survived but never the
+ *    reason it is shorter. That is Nicole's decision, not an oversight: she
+ *    rejected reversal machinery and any structured record of dropped
+ *    content directly, because per-change approval is the gate. Said
+ *    plainly rather than left implicit, per this file's own "DO NOT
+ *    OVERSTATE IT" precedent (TAILORING_SCHEMA's property-order note).
  *    (test/resume-tailoring.test.ts measures ONE hand-authored reply,
  *    written while NEVER DROP still held: 6 of 14 survive at +5% against
  *    12 of 14 at +40%. DO NOT QUOTE THAT AS "ABOUT HALF" or as a general
@@ -1073,10 +1088,13 @@ export function buildTailoringSuffix(paragraphs: ResumeParagraph[], input: Tailo
           "`maxReplacementChars`. Your replacement for that paragraph must be AT MOST that many",
           "characters; aim at or below the original length rather than at the ceiling. A longer",
           "replacement is discarded outright, so a tighter rewrite that survives is worth more",
-          "than a better one that does not. If you cannot keep every fact in the original",
-          "within that ceiling, LEAVE THAT PARAGRAPH ALONE rather than dropping one -- a",
-          "paragraph that is already a good match is a legitimate outcome, and a replacement",
-          "that fits by deleting a number, a tool or a duration costs more than it buys.",
+          "than a better one that does not. Decide what this reader needs before you look at the",
+          "ceiling at all. If the version that keeps everything this reader needs still runs over",
+          "that ceiling, LEAVE THAT PARAGRAPH ALONE rather than cutting a fact ONLY to make it",
+          "fit. Leaving out what this reader does not need is allowed (see WHAT A CHANGE IS",
+          "above); letting the ceiling be the reason is not. A paragraph that is already a good",
+          "match is a legitimate outcome, and a replacement that fits only by cutting something",
+          "that still matters costs more than it buys.",
           "THE SAME CEILING APPLIES TO A NEW PARAGRAPH, taken from the paragraph it is anchored",
           "after: a new bullet may be at most that paragraph's `maxReplacementChars`, and a",
           "longer one is discarded. A new line already costs the layout a line; a long one costs",
