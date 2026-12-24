@@ -181,15 +181,21 @@ import type { AnthropicMessagesClient } from "../integrations/anthropic/client.j
  * problem -- and recommends constraining to the original character count
  * +/-5% wherever preflight sees a hard-height container.
  *
- * THAT +5% IS NOW +40% (Nicole, 2026-12-24, ticket 67fb8ba), and the
- * argument for it is STRUCTURAL rather than a fixture measurement -- see
- * DEFAULT_TAILORING_LENGTH_PERCENT, which states it in full. In short:
- * under the NEVER DROP rule a replacement must still carry every fact of
- * the original, and +5% of a 100-character bullet is five characters, so
- * the only replacement that can ever fit is one that says the same things
- * in the same space. That is A REORDERING. The tight ceiling was not
- * selecting for short changes; it was selecting for the output Nicole calls
- * "kind of nothing", and against every change that names something new.
+ * THAT +5% IS NOW +40% (Nicole, 2026-12-24, ticket 67fb8ba) -- see
+ * DEFAULT_TAILORING_LENGTH_PERCENT, which states the argument in full.
+ * ITS ORIGINAL ARGUMENT WAS STRUCTURAL AND LEANED ON THE NEVER DROP RULE:
+ * under that rule a replacement had to carry every fact of the original,
+ * so +5% of a 100-character bullet (five characters) left room for nothing
+ * but A REORDERING -- the tight ceiling was selecting for the output Nicole
+ * calls "kind of nothing", against every change that names something new.
+ * NEVER DROP ITSELF IS GONE (ticket bcef653, same day): a rewritten line
+ * may now say less than the original, when this reader does not need what
+ * it drops. That removes the structural argument -- a reply free to drop
+ * content can satisfy any ceiling, however tight, by cutting something
+ * instead of reordering -- so +40% now earns its keep on a different basis:
+ * it is the headroom a bullet needs to take on a posting's vocabulary by
+ * GROWING, so that a drop stays the model's judgment that the material is
+ * not needed rather than the only way left to fit.
  * The layout risk is real and is NOT "ugly but fine": she saw a squished
  * text box in Word and called it "almost illegible at worst, but at best
  * kind of ugly" (ticket 580cff3, still open). What makes the trade
@@ -421,23 +427,35 @@ export type TailoringLengthConstraint =
  * WHY 40 AND NOT 5, which is what spike 7506927 recommended and what this
  * ran at until 2026-12-24 (ticket 67fb8ba, Nicole's decision):
  *
- *  - THE ARGUMENT IS STRUCTURAL, NOT A FIXTURE COUNT. Under the NEVER DROP
- *    rule a replacement must still carry every fact, number, tool and
+ *  - THE ARGUMENT WAS STRUCTURAL; NEVER DROP, WHICH IT LEANED ON, IS NOW
+ *    GONE (ticket bcef653, 2026-12-24, the same day as this raise). Under
+ *    NEVER DROP a replacement had to carry every fact, number, tool and
  *    duration of the original, and +5% of a 100-character bullet is FIVE
- *    CHARACTERS -- one short word. Nothing can name a requirement the
+ *    CHARACTERS -- one short word. Nothing could name a requirement the
  *    posting cares about inside five characters while keeping everything
- *    already there, so the only replacement that can clear that ceiling is
- *    one that says the same things in the same space: A REORDERING, which
- *    keeps its length by construction. The ceiling was therefore not a
- *    length filter but a reordering filter -- selecting FOR the output she
- *    called "kind of nothing" and AGAINST every change that closes a gap.
- *    This holds for any resume and depends on no fixture.
- *    (test/resume-tailoring.test.ts measures ONE hand-authored reply: 6 of
- *    14 survive at +5% against 12 of 14 at +40%. DO NOT QUOTE THAT AS
- *    "ABOUT HALF" or as a general figure -- two of its eight refusals are
- *    over budget by exactly one character, so a differently typed fixture
- *    of the same changes reads differently. The structural argument above
- *    is the justification; the fixture only illustrates it.)
+ *    already there, so the only replacement that could clear that ceiling
+ *    was one that said the same things in the same space: A REORDERING.
+ *    That made the old +5% ceiling a reordering filter rather than a length
+ *    filter -- selecting FOR the output she called "kind of nothing" and
+ *    AGAINST every change that closes a gap.
+ *    A REWRITTEN LINE MAY NOW SAY LESS (Nicole: "facts are facts, but
+ *    they're not always necessary, depending on who you're talking to"),
+ *    so that argument no longer holds as written: a reply can satisfy any
+ *    ceiling, however tight, by DROPPING something instead of reordering.
+ *    What +40% buys instead is HEADROOM TO ADD WITHOUT HAVING TO CUT: a
+ *    bullet that needs to take on a posting's vocabulary gets enough room
+ *    to do that by growing, so a drop stays the model's judgment that this
+ *    reader does not need the material, rather than the only way left to
+ *    make something fit. This is a trade-off about how much slack keeps
+ *    those two reasons for a drop distinguishable, not a provable
+ *    structural fact the way the old argument was, and it depends on no
+ *    fixture either way.
+ *    (test/resume-tailoring.test.ts measures ONE hand-authored reply,
+ *    written while NEVER DROP still held: 6 of 14 survive at +5% against
+ *    12 of 14 at +40%. DO NOT QUOTE THAT AS "ABOUT HALF" or as a general
+ *    figure -- two of its eight refusals are over budget by exactly one
+ *    character, so a differently typed fixture of the same changes reads
+ *    differently, and this one predates the drop rule besides.)
  *  - THE LAYOUT RISK IS REAL, AND IT IS NOT "UGLY BUT FINE". She opened the
  *    question in Word herself: a fixed-size text box SQUISHES its text
  *    rather than clipping it, and her verdict on what that looked like was
@@ -833,7 +851,12 @@ export const TAILORING_PREAMBLE = [
   "do not try to express one: asking for a line's text somewhere else leaves the original",
   "exactly where it was and offers the user the same content twice, and there is no way at",
   "all to ask for a line to go. If a paragraph does not serve this posting, the only move",
-  "available is to re-word the paragraph itself, in place.",
+  "available is to re-word the paragraph itself, in place -- and re-wording MAY SAY LESS than",
+  "the original: a fact can be true and still not be what THIS reader needs, and you may",
+  "leave it out. What you may never do is leave nothing: a paragraph stays a paragraph, worded",
+  "for this posting, because making one disappear is exactly the move this tool does not have.",
+  "See TRUTHFULNESS below for what wording \"for this posting\" does not permit -- saying less",
+  "is allowed, saying something untrue is not.",
   "",
   "WHERE A NEW PARAGRAPH MAY GO",
   "A new paragraph takes its formatting from the paragraph it follows, so WHAT YOU ANCHOR TO",
@@ -914,14 +937,10 @@ export const TAILORING_PREAMBLE = [
   "the vocabulary it repeats; what the resume actually evidences decides which readings are",
   "available at all. Write that choice into `positioning` as a short label the user will read.",
   "Then write each change as the version of its paragraph that this position would want: lead",
-  "with the facts this position makes relevant, and name the same work in this position's",
-  "vocabulary. REORDER AND RENAME, NEVER DROP: the position decides what comes FIRST in a",
-  "sentence, never what survives it. Every fact, number, tool and duration in the original",
-  "paragraph must still be present in your replacement, however far down it ends up. A",
-  "sentence that is sharper because it says LESS is not a tailored sentence, it is a shorter",
-  "one, and the evidence it threw away is exactly what a reader uses to judge how deep this",
-  "person's experience runs. Do not pick a different emphasis for",
-  "each paragraph -- that is the mediocre default, and it is what this instruction replaces.",
+  "with the facts this position makes relevant, name the same work in this position's",
+  "vocabulary, and leave out whatever this reader does not need -- see WHAT A CHANGE IS above",
+  "for what that does and does not allow you to do. Do not pick a different emphasis for each",
+  "paragraph -- that is the mediocre default, and it is what this instruction replaces.",
   "",
   "AND EVERY CHANGE STILL STANDS COMPLETELY ALONE",
   "The positioning is a DIRECTION each change points in, never a plan the changes carry out",
