@@ -14,6 +14,7 @@ import type {
   ClassifiableEmail,
   EmailApplicationClassifier,
   EmailCategory,
+  UncertainReason,
 } from "../classifier.js";
 import { statusForCategory } from "./status-category.js";
 import {
@@ -28,6 +29,7 @@ import {
   type EmailImportScan,
   type EmailImportThreadApplication,
   applyEmailImportStatusUpdate,
+  approveEmailImportCandidate,
   claimExaminedMessages,
   filterUnexaminedMessageIds,
   isEmailImportScanComplete,
@@ -216,8 +218,78 @@ export interface EmailImportCandidate {
   /** The share of the reply's belief on the applied side, 0-100. NOT
    * "how sure the model was" -- see EmailApplicationVerdict. */
   applicationConfidence: number;
-  /** What approving it will create the application as. */
+  /** The status the application is created at -- by the scan itself since
+   * ticket 762db9a, and by approve-one before that. Same mapping either way
+   * (statusForCategory), which is what keeps the two paths from disagreeing
+   * about what one email means. */
   suggestedStatus: ApplicationStatus;
+}
+
+/**
+ * ONE APPLICATION THE SCAN ITSELF CREATED (ticket 762db9a, epic 4ac17ee).
+ *
+ * NAMED RATHER THAN COUNTED, for the reason `statusUpdates` is named: the
+ * applications ARE the output of an inverted import, and a client that is
+ * told only "4 created" cannot show her WHICH four, nor refresh the rows it
+ * now has to display. A count is also carried (`createdCount`) because the
+ * decision about naming-versus-counting on screen is the client's, taken
+ * against its own threshold, exactly as NAME_UPDATED_APPLICATIONS_UP_TO
+ * already works for the status half.
+ *
+ * Carries no subject, no body and no model-authored evidence sentence, for
+ * exactly the reasons EmailImportCandidate carries none.
+ */
+export interface EmailImportCreatedApplication {
+  /** The email_import_messages row the application was created from -- the
+   * group's representative when thread grouping collapsed a conversation. */
+  messageId: string;
+  applicationId: string;
+  /** The APPLICATION's own company and role, as inserted. */
+  company: string;
+  role: string | null;
+  /** The status it was created at. */
+  status: ApplicationStatus;
+}
+
+/**
+ * ONE EMAIL THE CLASSIFIER COULD NOT RESOLVE CONFIDENTLY -- the population the
+ * inverted flow deliberately does NOT create (ticket 762db9a).
+ *
+ * A POPULATION AND NOT ONLY A TALLY, which is the difference between this and
+ * `uncertainCount`. The PM's standing assumption on this ticket is that
+ * confident candidates are created and uncertain ones are not, kept "as a short
+ * 'we weren't sure about these' list she can open" -- and a count is not a list.
+ * Nicole has not ruled on the assumption; see `createApplicationsFromScan` for
+ * where the flip lives and why listing these is what makes it one line rather
+ * than a fork.
+ *
+ * `company` IS NULLABLE HERE AND NOT ON EmailImportCandidate, and the
+ * difference is the whole reason this is its own type: `no_company` is one of
+ * the two ways a reading lands in this bucket (see decideFromReading), so the
+ * narrowing EmailImportCandidate relies on does not hold for these rows.
+ */
+export interface EmailImportUncertainCandidate {
+  /** The email_import_messages row id. */
+  id: string;
+  /** NULL when the extraction, rather than the reading, is what failed. */
+  company: string | null;
+  role: string | null;
+  /** The From header verbatim, so the row names its sender to a human. */
+  sender: string;
+  senderDomain: string | null;
+  /** ISO 8601. */
+  receivedAt: string;
+  category: EmailCategory;
+  applicationConfidence: number;
+  /**
+   * WHICH of the two ways this landed here -- `low_confidence` (the reading
+   * was split) or `no_company` (the reading was confident and the extraction
+   * failed). Carried because the two want completely different fixes, which is
+   * the same reason decideFromReading distinguishes them at all.
+   *
+   * NULL only for a row written before the column existed.
+   */
+  reason: UncertainReason | null;
 }
 
 /**
@@ -252,9 +324,51 @@ export interface EmailImportScanResponse {
   windowStart: string;
   windowEnd: string;
   lookbackDays: number;
-  /** Approvable rows -- confident, company and role known, not already
-   * tracked, not already approved. */
+  /**
+   * CONFIDENT CANDIDATES THAT HAVE NOT BECOME AN APPLICATION -- and, since the
+   * inversion (ticket 762db9a), NORMALLY EMPTY.
+   *
+   * Its derivation is untouched by that ticket: confident, company known, not
+   * already tracked, not already created, not set aside, one per Gmail thread.
+   * What changed is what stands behind it. The scan now CREATES from exactly
+   * this list before the response is built, so by the time a client reads it
+   * every row in it has an `application_id` and has moved to `createdCount` --
+   * which is why an empty `rows` on a scan that found plenty is the correct,
+   * expected reading rather than a scan that found nothing.
+   *
+   * DELIBERATELY NOT REDEFINED AND DELIBERATELY NOT REMOVED. It is a published
+   * wire field; giving it a new meaning in place would be a silent contract
+   * change of the kind this response's counts exist to prevent, and removing it
+   * is the web child's business, not this ticket's. Left as the honest answer to
+   * "what did this scan find that is still uncreated", which after a settled
+   * step is nothing -- and which is non-empty exactly when something refused to
+   * be created, so it keeps working as the alarm it always was.
+   */
   rows: EmailImportCandidate[];
+  /**
+   * WHAT THIS SCAN CREATED (ticket 762db9a) -- the output of the inverted
+   * flow, named.
+   *
+   * Scoped to the applications created by the request being answered, not to
+   * every application this scan's mail ever produced: the client's job is to
+   * add these to a list it is already holding, and a cumulative list would make
+   * it re-add rows on every resume. The cumulative figure is `approvedCount`,
+   * which has always meant "created out of this scan's messages" and still
+   * does.
+   */
+  createdApplications: EmailImportCreatedApplication[];
+  /** `createdApplications.length`, carried so a client can decide to count
+   * rather than name without walking the list. */
+  createdCount: number;
+  /**
+   * THE EMAILS THE SCAN READ AND DID NOT ACT ON (ticket 762db9a) -- the same
+   * population `uncertainCount` tallies, as a list.
+   *
+   * See EmailImportUncertainCandidate. The count stays, and stays first in this
+   * interface, because every existing client reads it; this is the list beside
+   * it, not a replacement for it.
+   */
+  uncertainRows: EmailImportUncertainCandidate[];
   /**
    * THE HONEST COUNT (Nicole's "show confident ones, count the rest",
    * recorded on this ticket): how many emails in this window the classifier
@@ -272,7 +386,16 @@ export interface EmailImportScanResponse {
   /** Read and confidently found not to be an application. Reported so the
    * uncertain count above can be read as the narrow thing it is. */
   notApplicationCount: number;
-  /** Already approved out of this scan's rows. */
+  /**
+   * CONFIDENT CANDIDATES OF THIS SCAN THAT NOW HAVE AN APPLICATION -- the
+   * cumulative figure, across every request of this scan.
+   *
+   * Named `approvedCount` from when approving was how a candidate became an
+   * application; since ticket 762db9a the scan creates them itself and the
+   * number means "created", which is the same fact about the same column
+   * (`application_id IS NOT NULL`). Kept under its published name rather than
+   * renamed, for the reason `rows` is kept.
+   */
   approvedCount: number;
   /**
    * Candidates whose approved application the user has since DELETED
@@ -654,7 +777,7 @@ export async function runEmailImportScanStep(
 
   const saved = await persistWalk();
 
-  // ---- 4: the status phase (ticket 904e7bc) ----
+  // ---- 4: settle -- status, then CREATE, then status again ----
   //
   // ONE PASS DOES BOTH HALVES, which is the whole of Nicole's one-button
   // decision: "both features read the same emails. The scan already fetches
@@ -672,9 +795,15 @@ export async function runEmailImportScanStep(
   //
   // AFTER the walk is persisted, not before, so the cheap-and-certain write
   // lands first.
-  await applyEmailImportStatusUpdates(saved);
+  //
+  // THE CREATE PHASE (ticket 762db9a) sits INSIDE this, between two status
+  // passes, and every sentence above still holds of all three: no listing, no
+  // fetch, no classification, nothing to rescue, each write its own
+  // transaction. See settleEmailImportScan for the ordering argument and why
+  // two status passes reach the fixed point.
+  const created = await settleEmailImportScan(saved);
 
-  return await buildEmailImportScanResponse(saved);
+  return await buildEmailImportScanResponse(saved, created);
 }
 
 /**
@@ -730,6 +859,281 @@ export async function applyEmailImportStatusUpdates(scan: EmailImportScan): Prom
   }
 }
 
+/**
+ * ==========================================================================
+ * THE CREATE PHASE (ticket 762db9a, epic 4ac17ee) -- the inversion itself
+ * ==========================================================================
+ *
+ * CREATES AN APPLICATION FOR EVERY CONFIDENT CANDIDATE THIS SCAN FOUND, with
+ * no approve call anywhere in the path.
+ *
+ * Nicole, 2026-12-23, having stood in front of the 120b610 prototype: "this is
+ * the way i want to go, and im ready for the backend to match." Before this,
+ * a scan OFFERED candidates and she approved each one; now it creates them and
+ * she removes what she does not want. There is no approval step.
+ *
+ * --------------------------------------------------------------------
+ * WHAT THE RISK INVERSION MEANS FOR THIS FUNCTION
+ * --------------------------------------------------------------------
+ *
+ * Before: a misclassification cost her a row she declined to approve. Now it
+ * WRITES INTO THE TRACKER she uses to know what is real. She accepted that
+ * trade knowingly, because removal became cheap (945e806's delete,
+ * `application_deleted_at`, ed55128's dedupe, 7e57bb7's grouping) -- but the
+ * consequence for the code is specific and it is the thing to get right:
+ * ed55128's dedupe, 7e57bb7's grouping and the status-update path WERE safety
+ * nets behind a human, and are now the only thing between a noisy mailbox and
+ * her tracker. Nothing here weakens any of them.
+ *
+ * --------------------------------------------------------------------
+ * IT CREATES THROUGH approveEmailImportCandidate, NOT ALONGSIDE IT
+ * --------------------------------------------------------------------
+ *
+ * That function is the transaction every guard in this feature already lives
+ * inside: the users-row lock order (0539b7f), the thread-wide `FOR UPDATE`,
+ * `WHERE application_id IS NULL`, ed55128's dedupe re-run on this client's own
+ * snapshot, 7e57bb7's thread guard against the SIBLING'S APPLICATION,
+ * 945e806's delete-is-final check, and the single-statement `dismissed_at`
+ * clear that migration 1798600000000's CHECK constraint requires. Writing a
+ * second creator here would be a second, divergent copy of all of it -- which
+ * is exactly how the approve route and the grouping pass once disagreed in the
+ * one direction that loses a real application (7e57bb7's review).
+ *
+ * So the inversion is a CALLER CHANGE and not a write path change. The name
+ * now reads oddly -- nothing approves any more -- and it is left alone on
+ * purpose: renaming the one transaction every guard sits in, in the same diff
+ * that changes who calls it, is how a guard gets lost.
+ *
+ * --------------------------------------------------------------------
+ * WHY A STALE `rows` LIST IS SAFE, STRUCTURALLY
+ * --------------------------------------------------------------------
+ *
+ * The loop below creates from a list computed ONCE, before the first insert,
+ * so by the third iteration the list is stale -- an application created by the
+ * first iteration is invisible to it. That cannot produce a duplicate, and the
+ * reason is not care taken here: every refusal in approveEmailImportCandidate
+ * is re-derived inside its own transaction, against the rows that exist at that
+ * moment. A stale entry can therefore only be REFUSED (`duplicate`,
+ * `already_approved`), never over-created. The list decides what to ATTEMPT;
+ * the transaction decides what happens.
+ *
+ * That is what scenario 3 of this ticket exercises -- a confirmation and a
+ * rejection for the same company and role in TWO DIFFERENT threads, which
+ * grouping cannot collapse because they are not one conversation. Both are
+ * rows; the first creates, the second is refused by ed55128's rule from inside
+ * the transaction, and the status pass that follows lets it act instead.
+ *
+ * --------------------------------------------------------------------
+ * THE UNCERTAIN POPULATION, AND WHERE THE FLIP LIVES
+ * --------------------------------------------------------------------
+ *
+ * `classified.uncertainRows` is computed in the same pass as `rows` and is
+ * simply not fed to the loop below. That is the whole of the PM's standing
+ * assumption on this ticket -- confident candidates created, uncertain ones
+ * not -- and it is deliberately not an irreversible fork: the population is
+ * already assembled and already on the wire, so nothing has to be re-derived
+ * to change the answer.
+ *
+ * IT IS NOT, HOWEVER, A ONE-LINE FLIP, and an earlier version of this comment
+ * said it was. Corrected here because the next reader would otherwise inherit
+ * the claim and cost themselves an afternoon (the adversarial review of this
+ * ticket caught it). Honestly scoped it is 20-30 lines:
+ *
+ *  - `EmailImportUncertainCandidate.company` is NULLABLE, because `no_company`
+ *    is one of the two ways a reading lands in the bucket, and there is
+ *    nothing to create without an employer. So the flip needs a null-company
+ *    filter first.
+ *  - It carries no `suggestedStatus`. `EmailImportCandidate` gets one from
+ *    `statusForCategory`; an uncertain row would need the same mapping applied
+ *    to a category the classifier was not confident about -- which is a
+ *    product decision, not a mechanical one.
+ *  - The uncertain branch in `classifyEmailImportMessages` `continue`s BEFORE
+ *    the dedupe, `applicationDeletedAt`, `dismissedAt` and status-decision
+ *    checks. Feeding these to the creator without routing them through that
+ *    same branch would bypass every guard this feature has, which is the one
+ *    thing the inversion cannot afford.
+ *
+ * It is an assumption and not Nicole's ruling. The reasoning: the inversion's
+ * bargain is that the app acts on what it BELIEVES, and an uncertain row is the
+ * app asserting something it does not believe -- the one place a human decision
+ * actually buys something.
+ *
+ * NO FEATURE FLAG, per CLAUDE.md's rule: she is the only user, she develops
+ * locally, and a flag protecting her from her own in-progress work has already
+ * cost this project three confused gate runs. A one-line flip with its
+ * reasoning written next to it is what "not an irreversible fork" asks for.
+ *
+ * --------------------------------------------------------------------
+ * A THROW HERE COSTS NOTHING ALREADY PAID FOR
+ * --------------------------------------------------------------------
+ *
+ * This runs AFTER the walk is persisted and after every verdict row is
+ * committed, so a database failure mid-loop leaves the applications created so
+ * far committed (each is its own transaction), the verdicts intact, and the
+ * route answering "nothing was lost -- the scan can be resumed". The resume
+ * re-derives `rows`, which no longer contains what was created, and finishes
+ * the rest. Zero Gmail calls and zero classifications are repeated, because
+ * nothing in this phase makes either.
+ */
+export async function createApplicationsFromScan(
+  scan: EmailImportScan,
+): Promise<EmailImportCreatedApplication[]> {
+  const [messages, applications, threadApplications] = await Promise.all([
+    listEmailImportMessagesForScan(scan.id),
+    listApplicationsWithCurrentStatus(scan.userId),
+    listEmailImportThreadApplications(scan.userId),
+  ]);
+  const classified = classifyEmailImportMessages(messages, applications, threadApplications);
+  if (classified.rows.length === 0) return [];
+
+  const created: EmailImportCreatedApplication[] = [];
+  for (const row of classified.rows) {
+    const result = await approveEmailImportCandidate({
+      userId: scan.userId,
+      messageRowId: row.id,
+      company: row.company,
+      role: row.role,
+      // statusForCategory, through the candidate the grouping pass produced --
+      // the same mapping the status half uses, which is what makes "same
+      // email, same classification" true across both halves.
+      status: row.suggestedStatus,
+      // THE IDENTICAL FIXED CODE approve-one writes, deliberately. A fixed
+      // code plus the category, which is one of seven constants -- never the
+      // subject, the body, or the model's evidence sentence; this string is
+      // served back by GET /applications and is held to the same no-content
+      // rule as a log line. Identical rather than a new "created by the scan"
+      // spelling, for the reason the status half's note is identical across
+      // its automatic and its picked path: the timeline must not record WHO
+      // decided in a field whose contract is that it carries no email content,
+      // and from the application's side both are "this came from email".
+      rawNote: `Imported from email (${row.category})`,
+    });
+    if (result.outcome !== "created") {
+      // Every other outcome is a REFUSAL by one of the guards named in this
+      // function's header, and each is already counted on the response by the
+      // next classification pass: `duplicate` lands in `alreadyTrackedCount`
+      // or `threadGroupedCount`, `already_approved` in `approvedCount`,
+      // `application_deleted` in `applicationDeletedCount`, and `not_found`
+      // means the row went away. Nothing is created and nothing is silently
+      // dropped.
+      continue;
+    }
+    created.push({
+      messageId: row.id,
+      applicationId: result.application.id,
+      company: result.application.company,
+      role: result.application.role,
+      status: result.status,
+    });
+  }
+  return created;
+}
+
+/**
+ * THE WHOLE OF WHAT A SCAN DOES ONCE THE MAILBOX WALK IS DONE: move what the
+ * tracker already has, create what it does not, then move again.
+ *
+ * Both callers that have ever run the status phase -- the scan step and the
+ * resume route's already-complete branch -- run this instead, so the two cannot
+ * drift about whether an inverted scan creates.
+ *
+ * --------------------------------------------------------------------
+ * WHY STATUS RUNS BEFORE CREATE
+ * --------------------------------------------------------------------
+ *
+ * Nicole's ownership rule, in execution order: "about an application we DO
+ * have -> update its status; about one we do NOT have -> create it. No email is
+ * ever eligible for both." Status first is that rule -- and it is also already
+ * enforced structurally one layer down, because classifyEmailImportMessages
+ * consults decideEmailStatus BEFORE its create branch, so a message with status
+ * candidates never becomes a row for the create phase to see.
+ *
+ * --------------------------------------------------------------------
+ * AND WHY IT RUNS AGAIN AFTERWARDS -- THE PART THE INVERSION ADDS
+ * --------------------------------------------------------------------
+ *
+ * Creating an application CHANGES THE PICTURE the status phase decides
+ * against. A Gmail thread very often holds a confirmation and a later
+ * rejection: grouping collapses them to one row, the confirmation creates the
+ * application, and the rejection -- suppressed as a ROW, never as a MESSAGE --
+ * only becomes status-eligible once that application exists. The same is true
+ * across threads, where it is dedupe rather than grouping that holds the
+ * second message back.
+ *
+ * Before this ticket that second pass happened by accident, one HTTP request
+ * later: the user approved, and the NEXT press of resume applied the status
+ * (the resume route's already-complete branch says so in as many words). With
+ * no approve step there is no next press to rely on, so the pass has to be
+ * here -- otherwise a scan would leave an application sitting at `applied`
+ * with its own rejection unread in the same scan, which is precisely the
+ * "misclassification writes into her tracker" failure the inversion is
+ * supposed to be careful about, in its quietest form.
+ *
+ * IT TERMINATES AFTER EXACTLY TWO STATUS PASSES, and that is a property rather
+ * than a guess: the status phase only ever writes status events, never
+ * applications, so no second create can become possible after it. One create
+ * phase, bracketed by two status passes, reaches the fixed point.
+ *
+ * THE SECOND PASS IS SKIPPED WHEN NOTHING WAS CREATED, which is the steady
+ * state -- a weekly re-scan creates nothing and pays one query, not three.
+ */
+export async function settleEmailImportScan(
+  scan: EmailImportScan,
+): Promise<EmailImportCreatedApplication[]> {
+  await applyEmailImportStatusUpdates(scan);
+  // ---- CREATE ONLY ONCE THE WALK IS FINISHED (review fix) ----
+  //
+  // THE DEFECT THIS CLOSES, AND IT WAS MEASURED, NOT REASONED ABOUT. Creating
+  // at the end of EVERY step means a Gmail thread whose messages straddle a
+  // step boundary is collapsed against a row that is already COMMITTED -- and
+  // the in-scan grouping pass is the only layer that chooses a thread's
+  // REPRESENTATIVE. The transactional guard in approveEmailImportCandidate can
+  // only refuse a duplicate; it cannot go back and pick the better message.
+  //
+  // Gmail lists newest first, so a thread's untitled rejection is read BEFORE
+  // its older titled confirmation, which is the common order and not the
+  // unlucky one. Probed on Nicole's real Dropbox shape with a message budget
+  // of 1:
+  //
+  //   one step   -> Dropbox / Staff Engineer / rejected
+  //   two steps  -> Dropbox / NULL          / rejected
+  //
+  // The title is lost permanently, because grouping never retitles a row that
+  // exists (see the THREAD GROUPING header: it applies at creation only). With
+  // equal titles on both sides the damage is to the TIMELINE instead -- the
+  // representative becomes whichever message was READ first, so the row is
+  // born `rejected` and the confirmation is then refused as an illegal
+  // transition, giving `[rejected]` where `[applied, rejected]` is the truth.
+  //
+  // So "received order selects the representative" is only true WITHIN ONE
+  // STEP, and a mailbox big enough to paginate breaks it. Deferring the create
+  // to completion makes the grouping pass see every one of this scan's
+  // messages at once, which is the condition it was written under.
+  //
+  // THE STATUS PASS STILL RUNS EVERY STEP, above, and deliberately: it moves
+  // applications the tracker ALREADY has, nothing about it depends on seeing
+  // the whole window, and the sooner a rejection lands the sooner her
+  // dashboard is right.
+  //
+  // THE ALTERNATIVE WAS RETITLING -- letting a titled sibling rename the
+  // untitled row it was grouped against -- and it is NOT taken here. That is
+  // the same principle as ticket 20429b6's role backfill, which is already
+  // ticketed and already ruled on; a correctness fix is the wrong place to
+  // introduce a new class of write. It also matches what Nicole approved: the
+  // 120b610 prototype showed a batch landing at once, not a progressive
+  // trickle, so "press, wait, everything appears" is the behaviour she said
+  // she liked.
+  //
+  // The cost is that a long scan creates nothing until its last request. That
+  // is a latency change and not a loss: every verdict is still persisted step
+  // by step, so nothing is re-fetched or re-classified, and the create phase
+  // on the final step is pure database work.
+  if (!isEmailImportScanComplete(scan)) return [];
+  const created = await createApplicationsFromScan(scan);
+  if (created.length > 0) await applyEmailImportStatusUpdates(scan);
+  return created;
+}
+
 /** Everything the per-message loop below produces. Its own interface, not
  * inlined, because two callers now need it (ticket 8cbe57b): a scan's own
  * response, scoped to that scan's messages, and the global pending count,
@@ -738,6 +1142,9 @@ export async function applyEmailImportStatusUpdates(scan: EmailImportScan): Prom
  * silently disagree between the two. */
 interface ClassifiedEmailImportMessages {
   rows: EmailImportCandidate[];
+  /** The same messages `uncertainCount` counts, as rows. Built in the same
+   * pass so the two cannot disagree about who is in the population. */
+  uncertainRows: EmailImportUncertainCandidate[];
   uncertainCount: number;
   notApplicationCount: number;
   approvedCount: number;
@@ -1069,6 +1476,7 @@ function classifyEmailImportMessages(
   /** Messages the loop below decided should CREATE an application, in
    * received_at order. Grouped into `rows` after the loop. */
   const candidates: CandidateMessage[] = [];
+  const uncertainRows: EmailImportUncertainCandidate[] = [];
   let uncertainCount = 0;
   let notApplicationCount = 0;
   let approvedCount = 0;
@@ -1101,6 +1509,17 @@ function classifyEmailImportMessages(
     if (message.verdict === "uncertain") {
       uncertainCount += 1;
       bucket.uncertain += 1;
+      uncertainRows.push({
+        id: message.id,
+        company: message.company,
+        role: message.role,
+        sender: message.sender,
+        senderDomain: message.senderDomain,
+        receivedAt: message.receivedAt.toISOString(),
+        category: message.category as EmailCategory,
+        applicationConfidence: message.applicationConfidence,
+        reason: message.uncertainReason,
+      });
       continue;
     }
     if (message.verdict === "not_application") {
@@ -1296,6 +1715,7 @@ function classifyEmailImportMessages(
 
   return {
     rows,
+    uncertainRows,
     uncertainCount,
     notApplicationCount,
     approvedCount,
@@ -1335,6 +1755,16 @@ function classifyEmailImportMessages(
  */
 export async function buildEmailImportScanResponse(
   scan: EmailImportScan,
+  /**
+   * What the CURRENT request created (ticket 762db9a), passed in rather than
+   * derived, because it is the one thing on this response that is not a
+   * function of the stored state: "created just now" and "created on some
+   * earlier request of this scan" are indistinguishable in the database, and
+   * conflating them would make a client re-add rows on every resume. Defaults
+   * to none, which is the honest answer for any caller that did not create --
+   * see settleEmailImportScan for the one that does.
+   */
+  created: readonly EmailImportCreatedApplication[] = [],
 ): Promise<EmailImportScanResponse> {
   const messages = await listEmailImportMessagesForScan(scan.id);
 
@@ -1360,6 +1790,9 @@ export async function buildEmailImportScanResponse(
     windowEnd: scan.windowEnd.toISOString(),
     lookbackDays: scan.lookbackDays,
     rows: classified.rows,
+    createdApplications: [...created],
+    createdCount: created.length,
+    uncertainRows: classified.uncertainRows,
     uncertainCount: classified.uncertainCount,
     notApplicationCount: classified.notApplicationCount,
     approvedCount: classified.approvedCount,

@@ -9,13 +9,13 @@ import {
   type EmailImportScanDeps,
   type EmailImportScanResponse,
   type LookFurtherBackEstimate,
-  applyEmailImportStatusUpdates,
   buildEmailImportScanResponse,
   countPendingEmailImportDecisions,
   emailImportWindowStart,
   estimateLookFurtherBack,
   extendEmailImportScan,
   runEmailImportScanStep,
+  settleEmailImportScan,
   statusForCategory,
 } from "./scan.js";
 import {
@@ -48,12 +48,23 @@ import {
  *                                              across every scan ever run
  *                                              (ticket 8cbe57b)
  *
- * /approve and /status are the two halves of Nicole's one button, and they
- * are the only two places a scan's findings turn into a change. Which of them an
- * email is eligible for is decided by the scan, never by the client: a
- * message with status candidates is never offered as a create candidate, and
- * `/status` refuses any application the message could not be about. Pressing
- * the wrong one is a 409, not a mis-filed application.
+ * SINCE THE INVERSION (ticket 762db9a, epic 4ac17ee) THE SCAN ROUTES CREATE.
+ * A confident candidate becomes an application during the scan, with no
+ * approve call in the path -- Nicole, 2026-12-23: "this is the way i want to
+ * go, and im ready for the backend to match." /approve therefore no longer
+ * has a candidate to act on in the ordinary flow and answers
+ * `already_approved` naming the row the scan created. It is KEPT rather than
+ * removed: it is still the durable guard against a client holding an older
+ * candidate list (7e57bb7's thread guard and ed55128's dedupe both live in its
+ * transaction, which the scan now drives), and retiring the endpoint belongs
+ * with the web child of the epic, not here.
+ *
+ * /approve and /status were the two halves of Nicole's one button, and are
+ * still the only two places a CLIENT can turn a scan's findings into a change.
+ * Which of them an email is eligible for is decided by the scan, never by the
+ * client: a message with status candidates is never offered as a create
+ * candidate, and `/status` refuses any application the message could not be
+ * about. Pressing the wrong one is a 409, not a mis-filed application.
  *
  * THE DISMISS PAIR CHANGES NOTHING ABOUT ANY APPLICATION, which is what makes
  * it a different kind of endpoint from those two: it records that the user
@@ -384,16 +395,22 @@ export function registerEmailImportRoutes(
         // change to the step's listing condition -- but through the SAME
         // derivation the response reports, never a second spelling of it.
         if (isEmailImportScanComplete(scan)) {
-          // THE STATUS PHASE STILL RUNS (ticket 904e7bc), even though no
-          // mailbox work does. It is not part of "walking the mailbox" -- it
-          // reads only what is already stored -- and the picture it decides
-          // against can have changed since the last step: approving a
-          // candidate creates an application, and the next press of this
-          // endpoint is where a status email for THAT application becomes
-          // unambiguous. Skipping it here would make a completed scan's
-          // response claim "nothing to do" about work it declined to look at.
-          await applyEmailImportStatusUpdates(scan);
-          return reply.code(200).send(await buildEmailImportScanResponse(scan));
+          // THE SETTLE PHASE STILL RUNS (ticket 904e7bc for the status half,
+          // 762db9a for the create half), even though no mailbox work does. It
+          // is not part of "walking the mailbox" -- it reads only what is
+          // already stored -- and the picture it decides against can have
+          // changed since the last step: an application deleted by hand, a row
+          // un-dismissed, an application created from a different scan's mail.
+          // Skipping it here would make a completed scan's response claim
+          // "nothing to do" about work it declined to look at.
+          //
+          // THE SAME FUNCTION THE STEP RUNS, not a status-only subset of it.
+          // Before the inversion this branch could only apply statuses, because
+          // creating was the user's click; now creating is the scan's job, and
+          // a completed scan that refused to create would leave a confident
+          // candidate sitting in `rows` with nothing left to press.
+          const created = await settleEmailImportScan(scan);
+          return reply.code(200).send(await buildEmailImportScanResponse(scan, created));
         }
 
         const response: EmailImportScanResponse = await runEmailImportScanStep(deps, scan);

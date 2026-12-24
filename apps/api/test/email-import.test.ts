@@ -535,6 +535,29 @@ async function linkResumeFor(userId: string): Promise<void> {
   await linkResumeToUser(`import-resume-for-${userId}`, userId);
 }
 
+/**
+ * PUTS EVERY CREATED CANDIDATE BACK TO "UNDECIDED", by deleting the
+ * applications directly.
+ *
+ * WHY THE SKIP TESTS NEED THIS AT ALL. The inversion (ticket 762db9a) creates a
+ * confident candidate during the scan, so by the time any client could press
+ * Reject the row is DECIDED and the dismiss endpoint correctly answers
+ * `not_dismissable`. c62e5f7's skip machinery is therefore unreachable through
+ * the ordinary flow -- which is epic 4ac17ee's open question 5 and explicitly
+ * NOT this ticket's to answer. What this ticket owes is that the machinery
+ * still WORKS, and in particular that a set-aside candidate is still never
+ * created, since `dismissed_at` now gates a WRITE rather than an offer.
+ *
+ * `DELETE FROM applications` rather than the delete ROUTE, deliberately: the
+ * route additionally stamps `application_deleted_at` (945e806), which retires
+ * the candidate forever and is a different state entirely. The FK is
+ * ON DELETE SET NULL (migration 1798300000000), so a direct delete leaves
+ * exactly the row shape an undecided candidate has.
+ */
+async function undecideCandidates(userId: string): Promise<void> {
+  await pool.query("DELETE FROM applications WHERE user_id = $1", [userId]);
+}
+
 async function applicationCount(userId: string): Promise<number> {
   const result = await pool.query<{ n: string }>(
     "SELECT count(*)::text AS n FROM applications WHERE user_id = $1",
@@ -567,6 +590,36 @@ interface ScanJson {
     applicationConfidence: number;
     suggestedStatus: string;
   }>;
+  /**
+   * WHAT THIS REQUEST CREATED (ticket 762db9a) -- the inverted flow's output,
+   * and where `rows` used to be read.
+   *
+   * `rows` keeps its exact derivation and is normally EMPTY now: the scan
+   * creates from it before answering, so a candidate appears here and not
+   * there. Declared on this wire-contract type rather than imported, like
+   * everything else here, so a rename fails instead of being followed.
+   */
+  createdApplications: Array<{
+    messageId: string;
+    applicationId: string;
+    company: string;
+    role: string | null;
+    status: string;
+  }>;
+  createdCount: number;
+  /** The emails the scan read and deliberately did not act on -- the same
+   * population `uncertainCount` tallies, as a list (ticket 762db9a). */
+  uncertainRows: Array<{
+    id: string;
+    company: string | null;
+    role: string | null;
+    sender: string;
+    senderDomain: string | null;
+    receivedAt: string;
+    category: string;
+    applicationConfidence: number;
+    reason: string | null;
+  }>;
   uncertainCount: number;
   notApplicationCount: number;
   approvedCount: number;
@@ -594,11 +647,17 @@ interface ScanJson {
  * test rather than hanging it. */
 async function resumeToCompletion(h: Harness, started: ScanJson): Promise<ScanJson> {
   let body = started;
+  // `createdApplications` is scoped to the request that created (see its own
+  // comment on the response), so a multi-request walk spreads its creations
+  // across several bodies. The union is what "this scan created" means to a
+  // test; the per-request scoping is what a client needs.
+  const created = [...started.createdApplications];
   for (let i = 0; i < 50 && body.complete !== true; i += 1) {
     body = (await resume(h)).json() as ScanJson;
+    created.push(...body.createdApplications);
   }
   expect(body.complete, "scan did not finish within 50 resume requests").toBe(true);
-  return body;
+  return { ...body, createdApplications: created, createdCount: created.length };
 }
 
 /** Starts a scan and runs it to completion. */
@@ -650,6 +709,46 @@ const MIXED_MAILBOX: readonly FakeMessage[] = [
   },
 ];
 
+/**
+ * ONE UNTITLED REJECTION, for the one population an inverted scan still leaves
+ * undecided (ticket 762db9a).
+ *
+ * With two applications tracked at the same employer and no title on either
+ * side, `statusCandidatesFor`'s widened set holds both, so the scan asks rather
+ * than acts -- nothing is created, nothing is moved, and the pending count has
+ * something real to report.
+ */
+const AMBIGUOUS_MAILBOX: readonly FakeMessage[] = [
+  {
+    id: "m-affirm",
+    sender: "Affirm Careers <careers@affirm.example>",
+    subject: "An update on your application",
+    receivedAt: daysBefore(5),
+    reading: {
+      categoryConfidence: distribution({ application_rejection: 95, other: 5 }),
+      company: "Affirm",
+      role: null,
+      evidence: EVIDENCE_SENTINEL,
+    },
+  },
+];
+
+/** An application plus its first status event -- the shape every real creator
+ * in this codebase produces, and the one the status rule is written against. */
+async function trackedApplicationFor(
+  userId: string,
+  company: string,
+  role: string | null,
+  status: string,
+): Promise<string> {
+  const application = await createApplication({ userId, company, role, origin: "email" });
+  await pool.query(
+    "INSERT INTO status_events (application_id, status, source, raw_note) VALUES ($1, $2, 'manual', 'test fixture')",
+    [application.id, status],
+  );
+  return application.id;
+}
+
 // ---------------------------------------------------------------------------
 // Scan
 // ---------------------------------------------------------------------------
@@ -663,13 +762,17 @@ describe("POST /email-import/scan", () => {
     expect(response.statusCode).toBe(201);
     const body = response.json();
 
-    // Three confident applications -- the rejection counts as one, because a
-    // rejection is proof an application existed (APPLICATION_CATEGORIES).
-    expect(body.rows.map((row: { company: string }) => row.company).sort()).toEqual([
+    // Three confident applications, CREATED (ticket 762db9a) rather than
+    // offered -- the rejection counts as one, because a rejection is proof an
+    // application existed (APPLICATION_CATEGORIES).
+    expect(body.createdApplications.map((row: { company: string }) => row.company).sort()).toEqual([
       "Linear",
       "Notion",
       "Stripe",
     ]);
+    // And nothing is left over asking to be created: `rows` is the uncreated
+    // remainder now, and after a settled scan there is none.
+    expect(body.rows).toEqual([]);
 
     // THE HONEST COUNT: exactly the one middle-band email. The newsletter is
     // NOT in it -- conflating the two is the failure this ticket names.
@@ -681,13 +784,46 @@ describe("POST /email-import/scan", () => {
     expect(body.lookbackDays).toBe(90);
   });
 
-  it("carries the verdict's own status suggestion onto each row, so a rejection is not imported as live", async () => {
+  it("creates each application at the status its own verdict implies, so a rejection is not imported as live", async () => {
     const h = await harness(MIXED_MAILBOX);
     const body = (await scan(h)).json();
 
-    const rows = body.rows as Array<{ company: string; suggestedStatus: string }>;
-    expect(rows.find((r) => r.company === "Linear")?.suggestedStatus).toBe("rejected");
-    expect(rows.find((r) => r.company === "Stripe")?.suggestedStatus).toBe("applied");
+    const created = body.createdApplications as Array<{ company: string; status: string }>;
+    expect(created.find((r) => r.company === "Linear")?.status).toBe("rejected");
+    expect(created.find((r) => r.company === "Stripe")?.status).toBe("applied");
+  });
+
+  /**
+   * THE UNCERTAIN POPULATION, REPORTED AND NOT CREATED (ticket 762db9a).
+   *
+   * The PM's standing assumption on that ticket: confident candidates are
+   * created, uncertain ones are not, and they are surfaced as their own
+   * population rather than only tallied. Not Nicole's ruling -- see
+   * createApplicationsFromScan for where the flip lives.
+   */
+  it("reports uncertain emails as their own population and creates nothing from them", async () => {
+    const h = await harness(MIXED_MAILBOX);
+    const body = (await scan(h)).json() as ScanJson;
+
+    expect(body.uncertainCount).toBe(1);
+    // The LIST beside the count, agreeing with it by construction.
+    expect(body.uncertainRows).toHaveLength(1);
+    expect(body.uncertainRows[0]).toMatchObject({
+      sender: "Dana <dana@agency.example>",
+      senderDomain: "agency.example",
+      reason: "low_confidence",
+      company: null,
+      role: null,
+    });
+
+    // AND IT IS NOT IN HER TRACKER. Three applications, none of them this one.
+    expect(body.createdApplications).toHaveLength(3);
+    expect(await applicationCount(h.userId)).toBe(3);
+    const stored = await pool.query<{ application_id: string | null }>(
+      "SELECT application_id::text AS application_id FROM email_import_messages WHERE user_id = $1 AND verdict = 'uncertain'",
+      [h.userId],
+    );
+    expect(stored.rows).toEqual([{ application_id: null }]);
   });
 
   it("returns NO model-authored evidence, subject or body anywhere in the response", async () => {
@@ -1020,25 +1156,46 @@ describe("the per-sender-domain breakdown", () => {
 // Approve-one
 // ---------------------------------------------------------------------------
 
-describe("POST /email-import/candidates/:id/approve", () => {
-  it("creates EXACTLY one application, immediately, with origin 'email' and one status event", async () => {
+/**
+ * THE CREATE PATH, WHICH IS NOW THE SCAN'S (ticket 762db9a, epic 4ac17ee).
+ *
+ * Every claim in this describe used to be made about POST /approve, because
+ * that was the only way a candidate became an application. The scan drives the
+ * SAME transaction now, so the claims are unchanged and the actor is not -- and
+ * the approve route's remaining job, as the durable guard against a client
+ * holding an older candidate list, is asserted at the bottom.
+ */
+describe("the scan creates applications for confident candidates", () => {
+  it("creates one application per candidate, immediately, with origin 'email' and one status event each", async () => {
     const h = await harness(MIXED_MAILBOX);
-    const body = (await scan(h)).json();
-    const row = (body.rows as Array<{ id: string; company: string }>).find(
-      (r) => r.company === "Stripe",
-    ) as { id: string };
+    const body = (await scan(h)).json() as ScanJson;
 
-    const response = await approve(h, row.id);
-
-    expect(response.statusCode).toBe(201);
-    expect(response.json().created).toBe(true);
-    expect(response.json().application.origin).toBe("email");
+    // NO APPROVE CALL ANYWHERE IN THIS TEST -- the acceptance criterion in one
+    // line.
+    expect(body.createdApplications).toHaveLength(3);
+    for (const created of body.createdApplications) {
+      expect(created.applicationId).toMatch(/^[0-9a-f-]{36}$/);
+    }
 
     const applications = await pool.query(
-      "SELECT company, role, origin, job_url, notes FROM applications WHERE user_id = $1",
+      "SELECT company, role, origin, job_url, notes FROM applications WHERE user_id = $1 ORDER BY company ASC",
       [h.userId],
     );
     expect(applications.rows).toEqual([
+      {
+        company: "Linear",
+        role: "Full-stack Engineer",
+        origin: "email",
+        job_url: null,
+        notes: null,
+      },
+      {
+        company: "Notion",
+        role: "Senior Software Engineer",
+        origin: "email",
+        job_url: null,
+        notes: null,
+      },
       {
         company: "Stripe",
         role: "Backend Engineer",
@@ -1048,14 +1205,29 @@ describe("POST /email-import/candidates/:id/approve", () => {
       },
     ]);
 
+    // ONE status event each, carrying the SAME fixed code approve-one wrote --
+    // a code plus the category, never the subject, body or evidence sentence.
     const events = await pool.query(
-      `SELECT se.status, se.source, se.raw_note FROM status_events se
+      `SELECT a.company, se.status, se.source, se.raw_note FROM status_events se
          JOIN applications a ON a.id = se.application_id
-         WHERE a.user_id = $1`,
+         WHERE a.user_id = $1 ORDER BY a.company ASC`,
       [h.userId],
     );
     expect(events.rows).toEqual([
       {
+        company: "Linear",
+        status: "rejected",
+        source: "email",
+        raw_note: "Imported from email (application_rejection)",
+      },
+      {
+        company: "Notion",
+        status: "applied",
+        source: "email",
+        raw_note: "Imported from email (application_confirmation)",
+      },
+      {
+        company: "Stripe",
         status: "applied",
         source: "email",
         raw_note: "Imported from email (application_confirmation)",
@@ -1065,41 +1237,40 @@ describe("POST /email-import/candidates/:id/approve", () => {
 
   it("imports a rejection as 'rejected', not as live", async () => {
     const h = await harness(MIXED_MAILBOX);
-    const body = (await scan(h)).json();
-    const row = (body.rows as Array<{ id: string; company: string }>).find(
-      (r) => r.company === "Linear",
-    ) as { id: string };
+    const body = (await scan(h)).json() as ScanJson;
 
-    expect((await approve(h, row.id)).json().status).toBe("rejected");
-    const events = await pool.query(
-      `SELECT se.status FROM status_events se
-         JOIN applications a ON a.id = se.application_id WHERE a.user_id = $1`,
-      [h.userId],
-    );
+    const linear = body.createdApplications.find((row) => row.company === "Linear") as {
+      applicationId: string;
+      status: string;
+    };
+    expect(linear.status).toBe("rejected");
+    const events = await pool.query("SELECT status FROM status_events WHERE application_id = $1", [
+      linear.applicationId,
+    ]);
     expect(events.rows).toEqual([{ status: "rejected" }]);
   });
 
-  it("approving the same row twice still leaves exactly one application", async () => {
+  it("answers already_approved, and creates nothing more, when a client approves what the scan created", async () => {
+    // THE DURABLE GUARD, from the other side. `rows` is a view computed per
+    // request and a client can still name a message it saw earlier; the row
+    // lock plus `WHERE application_id IS NULL` is what makes the second attempt
+    // a report rather than a second application.
     const h = await harness(MIXED_MAILBOX);
-    const body = (await scan(h)).json();
-    const row = (body.rows as Array<{ id: string }>)[0];
+    const body = (await scan(h)).json() as ScanJson;
+    const created = body.createdApplications[0];
 
-    const first = await approve(h, row.id);
-    const second = await approve(h, row.id);
+    const first = await approve(h, created.messageId);
+    const second = await approve(h, created.messageId);
 
-    expect(first.statusCode).toBe(201);
-    expect(second.statusCode).toBe(200);
-    expect(second.json()).toMatchObject({
+    expect(first.statusCode).toBe(200);
+    expect(first.json()).toMatchObject({
       created: false,
       reason: "already_approved",
-      applicationId: first.json().application.id,
+      applicationId: created.applicationId,
     });
+    expect(second.json()).toEqual(first.json());
 
-    const count = await pool.query(
-      "SELECT count(*)::int AS n FROM applications WHERE user_id = $1",
-      [h.userId],
-    );
-    expect(count.rows[0].n).toBe(1);
+    expect(await applicationCount(h.userId)).toBe(3);
   });
 
   it("creates nothing when the tracker already holds that company and role", async () => {
@@ -1110,9 +1281,12 @@ describe("POST /email-import/candidates/:id/approve", () => {
       role: "Backend Engineer",
     });
 
-    const body = (await scan(h)).json();
-    // Dedup already removed it from the offered rows...
-    expect(body.rows.map((r: { company: string }) => r.company)).not.toContain("Stripe");
+    const body = (await scan(h)).json() as ScanJson;
+    // ED55128'S DEDUP, NOW GATING A WRITE. It kept Stripe out of the offered
+    // rows before the inversion; it keeps it out of her tracker now, which is
+    // the same rule doing a strictly more consequential job.
+    expect(body.createdApplications.map((r) => r.company)).not.toContain("Stripe");
+    expect(body.createdApplications.map((r) => r.company).sort()).toEqual(["Linear", "Notion"]);
     expect(body.alreadyTrackedCount).toBe(1);
 
     // ...and even reaching the approve route by its row id creates nothing.
@@ -1128,11 +1302,8 @@ describe("POST /email-import/candidates/:id/approve", () => {
       applicationId: existing.id,
     });
 
-    const count = await pool.query(
-      "SELECT count(*)::int AS n FROM applications WHERE user_id = $1",
-      [h.userId],
-    );
-    expect(count.rows[0].n).toBe(1);
+    // The one she already had, plus the two the scan created.
+    expect(await applicationCount(h.userId)).toBe(3);
   });
 
   it("refuses to approve an uncertain row", async () => {
@@ -1150,18 +1321,18 @@ describe("POST /email-import/candidates/:id/approve", () => {
   it("404s on another user's candidate, and on a nonexistent one", async () => {
     const mine = await harness(MIXED_MAILBOX);
     const theirs = await harness(MIXED_MAILBOX);
-    const theirRow = ((await scan(theirs)).json().rows as Array<{ id: string }>)[0];
+    const theirRow = ((await scan(theirs)).json() as ScanJson).createdApplications[0];
 
-    expect((await approve(mine, theirRow.id)).statusCode).toBe(404);
+    expect((await approve(mine, theirRow.messageId)).statusCode).toBe(404);
     expect((await approve(mine, "00000000-0000-4000-8000-000000000000")).statusCode).toBe(404);
   });
 
   it("requires a session", async () => {
     const h = await harness(MIXED_MAILBOX);
-    const row = ((await scan(h)).json().rows as Array<{ id: string }>)[0];
+    const row = ((await scan(h)).json() as ScanJson).createdApplications[0];
     const response = await h.app.inject({
       method: "POST",
-      url: `/email-import/candidates/${row.id}/approve`,
+      url: `/email-import/candidates/${row.messageId}/approve`,
       payload: {},
     });
     expect(response.statusCode).toBe(401);
@@ -1187,13 +1358,17 @@ describe("GET /email-import/pending-count", () => {
     expect(response.json()).toEqual({ pendingCount: 0 });
   });
 
-  it("counts exactly the rows a scan would offer -- the three confident, unapproved candidates", async () => {
+  it("is zero after a scan that created everything it was confident about", async () => {
     const h = await harness(MIXED_MAILBOX);
-    const scanBody = (await scan(h)).json();
-    expect(scanBody.rows).toHaveLength(3); // Stripe, Notion, Linear -- see the scan describe above.
+    const scanBody = (await scan(h)).json() as ScanJson;
+    // Three before the inversion (ticket 762db9a): three rows she still had to
+    // approve. The count's definition is untouched -- "an application-verdict
+    // message that would still render as something she has to decide" -- and
+    // the answer changed because the deciding did.
+    expect(scanBody.createdApplications).toHaveLength(3);
 
     const response = await pendingCount(h);
-    expect(response.json()).toEqual({ pendingCount: 3 });
+    expect(response.json()).toEqual({ pendingCount: 0 });
   });
 
   /**
@@ -1205,8 +1380,18 @@ describe("GET /email-import/pending-count", () => {
    * scan ran); the NEXT test is the one that would catch that regression.
    */
   it("answers with no scanId in the request at all, and no scan has to still be the 'latest' one", async () => {
-    const h = await harness(MIXED_MAILBOX);
-    await scan(h);
+    // AN AMBIGUOUS STATUS EMAIL, which is the population an inverted scan still
+    // leaves undecided and therefore the one that makes this test's answer
+    // non-zero. Two Affirm applications, one of them untitled, so an untitled
+    // Affirm rejection matches both and the scan asks rather than acts.
+    const h = await harness(AMBIGUOUS_MAILBOX);
+    await trackedApplicationFor(h.userId, "Affirm", null, "applied");
+    await trackedApplicationFor(h.userId, "Affirm", "Staff Engineer", "applied");
+
+    const first = (await scan(h)).json() as ScanJson;
+    expect(first.statusChoices).toHaveLength(1);
+    expect(first.createdApplications).toEqual([]);
+    expect((await pendingCount(h)).json()).toEqual({ pendingCount: 1 });
 
     // A second, brand-new scan over the SAME window -- re-scanning is the
     // permanent, normal case (ticket ed55128's header). It reclaims the same
@@ -1215,18 +1400,11 @@ describe("GET /email-import/pending-count", () => {
     await scan(h);
 
     const response = await pendingCount(h);
-    expect(response.json()).toEqual({ pendingCount: 3 });
+    expect(response.json()).toEqual({ pendingCount: 1 });
   });
 
-  it("decreases by exactly one after a row is approved, and also excludes a message dedup now covers -- even though its application_id is never set", async () => {
+  it("excludes a message dedup covers -- even though its application_id is never set", async () => {
     const h = await harness(MIXED_MAILBOX);
-    const scanBody = (await scan(h)).json();
-    const rows = scanBody.rows as Array<{ id: string; company: string }>;
-
-    expect((await pendingCount(h)).json()).toEqual({ pendingCount: 3 });
-
-    await approve(h, (rows.find((r) => r.company === "Stripe") as { id: string }).id);
-    expect((await pendingCount(h)).json()).toEqual({ pendingCount: 2 });
 
     // A SEPARATE PATH NOW TRACKS NOTION (e.g. a live search finding the same
     // posting, or the user adding it by hand) -- company and role match the
@@ -1250,14 +1428,25 @@ describe("GET /email-import/pending-count", () => {
       [existing.id],
     );
 
+    // THE SCAN RUNS AFTER the hand-made Notion row exists, so the Notion
+    // message is deduped and never created; Stripe and Linear are.
+    const scanBody = (await scan(h)).json() as ScanJson;
+    expect(scanBody.createdApplications.map((r) => r.company).sort()).toEqual(["Linear", "Stripe"]);
+    expect(scanBody.alreadyTrackedCount).toBe(1);
+
     // approveEmailImportCandidate's "duplicate" outcome never sets this
     // message's application_id (see store.ts's own comment on that), so a
-    // naive `application_id IS NULL` count would still call this row
+    // naive `application_id IS NULL` count would still call the Notion row
     // pending. It must not: classifyEmailImportMessages re-runs the SAME
     // dedup and status-decision checks buildEmailImportScanResponse runs,
     // which is the entire reason countPendingEmailImportDecisions reuses it
     // instead of a second, cheaper definition of "pending".
-    expect((await pendingCount(h)).json()).toEqual({ pendingCount: 1 });
+    const notionRow = await pool.query<{ application_id: string | null }>(
+      "SELECT application_id::text AS application_id FROM email_import_messages WHERE user_id = $1 AND gmail_message_id = $2",
+      [h.userId, "m-notion"],
+    );
+    expect(notionRow.rows).toEqual([{ application_id: null }]);
+    expect((await pendingCount(h)).json()).toEqual({ pendingCount: 0 });
   });
 
   it("requires a session", async () => {
@@ -1405,10 +1594,11 @@ describe("setting a row aside without deciding it", () => {
     const h = await harness(ONE_CONFIRMATION);
 
     const first = (await scan(h)).json() as ScanJson;
-    expect(first.rows).toHaveLength(1);
+    expect(first.createdApplications).toHaveLength(1);
     expect(first.dismissedCount).toBe(0);
+    await undecideCandidates(h.userId);
 
-    const dismissed = await dismiss(h, first.rows[0].id);
+    const dismissed = await dismiss(h, first.createdApplications[0].messageId);
     expect(dismissed.statusCode).toBe(200);
     expect(dismissed.json()).toEqual({ dismissed: true });
 
@@ -1420,8 +1610,12 @@ describe("setting a row aside without deciding it", () => {
     // screen, this clears the screen AND the scan.
     const second = (await scan(h)).json() as ScanJson;
 
-    // IT DOES NOT COME BACK.
+    // IT DOES NOT COME BACK -- AND, SINCE THE INVERSION, IS NOT CREATED. That
+    // is the statement that now matters: the flag gates a write into her
+    // tracker, not an offer she could ignore.
     expect(second.rows).toEqual([]);
+    expect(second.createdApplications).toEqual([]);
+    expect(await applicationCount(h.userId)).toBe(0);
     // Counted, not hidden -- so the response's arithmetic still adds up: one
     // message examined, one accounted for.
     expect(second.dismissedCount).toBe(1);
@@ -1451,7 +1645,8 @@ describe("setting a row aside without deciding it", () => {
   it("is idempotent: a second skip of the same row answers 200 and does not move the timestamp", async () => {
     const h = await harness(ONE_CONFIRMATION);
     const first = (await scan(h)).json() as ScanJson;
-    const candidateId = first.rows[0].id;
+    const candidateId = first.createdApplications[0].messageId;
+    await undecideCandidates(h.userId);
 
     expect((await dismiss(h, candidateId)).statusCode).toBe(200);
     const firstStamp = await pool.query<{ dismissed_at: Date }>(
@@ -1474,22 +1669,26 @@ describe("setting a row aside without deciding it", () => {
   it("puts a row back in play when the skip is undone -- the other half of the Reject toggle", async () => {
     const h = await harness(ONE_CONFIRMATION);
     const first = (await scan(h)).json() as ScanJson;
-    const candidateId = first.rows[0].id;
+    const candidateId = first.createdApplications[0].messageId;
+    await undecideCandidates(h.userId);
 
     expect((await dismiss(h, candidateId)).statusCode).toBe(200);
-    expect(((await scan(h)).json() as ScanJson).rows).toEqual([]);
+    const second = (await scan(h)).json() as ScanJson;
+    expect(second.rows).toEqual([]);
+    expect(second.createdApplications).toEqual([]);
 
     const restored = await restore(h, candidateId);
     expect(restored.statusCode).toBe(200);
     expect(restored.json()).toEqual({ dismissed: false });
 
-    // Offered again, with the same message row id -- the toggle really is a
+    // Back in play, from the same message row -- and since the inversion,
+    // "back in play" means the next scan CREATES it. The toggle really is a
     // toggle and not a one-way door within a session.
     const third = (await scan(h)).json() as ScanJson;
-    expect(third.rows).toHaveLength(1);
-    expect(third.rows[0].id).toBe(candidateId);
+    expect(third.createdApplications).toHaveLength(1);
+    expect(third.createdApplications[0].messageId).toBe(candidateId);
     expect(third.dismissedCount).toBe(0);
-    expect((await pendingCount(h)).json()).toEqual({ pendingCount: 1 });
+    expect((await pendingCount(h)).json()).toEqual({ pendingCount: 0 });
 
     // Undoing a skip that was never made is the same answer: the end state is
     // what was asked for either way.
@@ -1502,7 +1701,8 @@ describe("setting a row aside without deciding it", () => {
     // transaction clear the flag for, in the same statement.
     const h = await harness(ONE_CONFIRMATION);
     const first = (await scan(h)).json() as ScanJson;
-    const candidateId = first.rows[0].id;
+    const candidateId = first.createdApplications[0].messageId;
+    await undecideCandidates(h.userId);
     expect((await dismiss(h, candidateId)).statusCode).toBe(200);
 
     const created = await approve(h, candidateId);
@@ -1516,7 +1716,7 @@ describe("setting a row aside without deciding it", () => {
     expect(row.rows[0].dismissed_at).toBeNull();
     expect(row.rows[0].application_id).not.toBeNull();
 
-    // Reported as approved, not as set aside, and no longer pending at all.
+    // Reported as created, not as set aside, and no longer pending at all.
     const second = (await scan(h)).json() as ScanJson;
     expect(second.rows).toEqual([]);
     expect(second.approvedCount).toBe(1);
@@ -1527,9 +1727,13 @@ describe("setting a row aside without deciding it", () => {
   it("refuses to set aside a row that has already been decided", async () => {
     const h = await harness(ONE_CONFIRMATION);
     const first = (await scan(h)).json() as ScanJson;
-    const candidateId = first.rows[0].id;
-    expect((await approve(h, candidateId)).statusCode).toBe(201);
+    const candidateId = first.createdApplications[0].messageId;
 
+    // NO APPROVE CALL NEEDED TO REACH THIS ANY MORE, which is epic 4ac17ee's
+    // question 5 in one assertion: the scan decides every confident candidate
+    // itself, so this is what the dismiss endpoint answers in the ordinary
+    // inverted flow.
+    //
     // 409, not 404: the candidate exists and this account owns it. What does
     // not exist is anything left to defer about it.
     const refused = await dismiss(h, candidateId);
@@ -1557,7 +1761,8 @@ describe("setting a row aside without deciding it", () => {
   it("cannot set aside another account's candidate, and says 'no such candidate' rather than 'forbidden'", async () => {
     const owner = await harness(ONE_CONFIRMATION);
     const stranger = await harness(ONE_CONFIRMATION);
-    const candidateId = ((await scan(owner)).json() as ScanJson).rows[0].id;
+    const candidateId = ((await scan(owner)).json() as ScanJson).createdApplications[0].messageId;
+    await undecideCandidates(owner.userId);
 
     // Indistinguishable from a candidate that never existed -- a message row
     // id is a uuid in a URL.
@@ -1573,7 +1778,7 @@ describe("setting a row aside without deciding it", () => {
 
   it("requires a session on both directions", async () => {
     const h = await harness(ONE_CONFIRMATION);
-    const candidateId = ((await scan(h)).json() as ScanJson).rows[0].id;
+    const candidateId = ((await scan(h)).json() as ScanJson).createdApplications[0].messageId;
     const url = `/email-import/candidates/${candidateId}/dismiss`;
 
     expect((await h.app.inject({ method: "POST", url })).statusCode).toBe(401);
@@ -1583,16 +1788,23 @@ describe("setting a row aside without deciding it", () => {
   it("leaves the rows she did not skip exactly where they were", async () => {
     const h = await harness(MIXED_MAILBOX);
     const first = (await scan(h)).json() as ScanJson;
-    expect(first.rows).toHaveLength(3); // Stripe, Notion, Linear.
+    expect(first.createdApplications).toHaveLength(3); // Stripe, Notion, Linear.
+    await undecideCandidates(h.userId);
 
-    const stripe = first.rows.find((row) => row.company === "Stripe") as { id: string };
-    expect((await dismiss(h, stripe.id)).statusCode).toBe(200);
+    const stripe = first.createdApplications.find((row) => row.company === "Stripe") as {
+      messageId: string;
+    };
+    expect((await dismiss(h, stripe.messageId)).statusCode).toBe(200);
 
     const second = (await scan(h)).json() as ScanJson;
-    expect(second.rows.map((row) => row.company).sort()).toEqual(["Linear", "Notion"]);
+    expect(second.createdApplications.map((row) => row.company).sort()).toEqual([
+      "Linear",
+      "Notion",
+    ]);
     expect(second.dismissedCount).toBe(1);
-    // Three decisions still owed: two offered, one set aside.
-    expect((await pendingCount(h)).json()).toEqual({ pendingCount: 3 });
+    // One decision still owed: the row she set aside. The other two are in her
+    // tracker.
+    expect((await pendingCount(h)).json()).toEqual({ pendingCount: 1 });
   });
 });
 
@@ -1603,10 +1815,8 @@ describe("setting a row aside without deciding it", () => {
 describe("re-scanning", () => {
   it("finds nothing new once the candidates have been approved -- and spends nothing doing it", async () => {
     const h = await harness(MIXED_MAILBOX);
-    const first = (await scan(h)).json();
-    for (const row of first.rows as Array<{ id: string }>) {
-      expect((await approve(h, row.id)).statusCode).toBe(201);
-    }
+    const first = (await scan(h)).json() as ScanJson;
+    expect(first.createdApplications).toHaveLength(3);
 
     const classifiedOnFirstScan = [...h.classifier.classified];
     const fetchedOnFirstScan = [...h.mailbox.fetched];
@@ -1702,11 +1912,9 @@ describe("deleting an approved application", () => {
     const h = await harness(ONE_CONFIRMATION);
     await linkResumeFor(h.userId);
 
-    const first = (await scan(h)).json();
-    expect(first.rows).toHaveLength(1);
-    const approved = await approve(h, first.rows[0].id);
-    expect(approved.statusCode).toBe(201);
-    const applicationId = approved.json().application.id as string;
+    const first = (await scan(h)).json() as ScanJson;
+    expect(first.createdApplications).toHaveLength(1);
+    const applicationId = first.createdApplications[0].applicationId;
     expect(await applicationCount(h.userId)).toBe(1);
 
     expect((await deleteApplicationRequest(h, applicationId)).statusCode).toBe(204);
@@ -1718,8 +1926,13 @@ describe("deleting an approved application", () => {
 
     const second = (await scan(h)).json();
 
-    // IT DOES NOT COME BACK.
+    // IT DOES NOT COME BACK, AND IT IS NOT RE-CREATED -- which is the half
+    // 945e806 could previously leave to the approve route, since nothing
+    // created without a click. Now the scan would create it, so
+    // `application_deleted_at` is the only thing standing between her delete
+    // and the row coming straight back.
     expect(second.rows).toEqual([]);
+    expect(second.createdApplications).toEqual([]);
     // Counted, not hidden -- and in its own bucket, so the response still adds
     // up: one message examined, one accounted for.
     expect(second.applicationDeletedCount).toBe(1);
@@ -1746,9 +1959,9 @@ describe("deleting an approved application", () => {
     const h = await harness(ONE_CONFIRMATION);
     await linkResumeFor(h.userId);
 
-    const first = (await scan(h)).json();
-    const candidateId = first.rows[0].id as string;
-    const applicationId = (await approve(h, candidateId)).json().application.id as string;
+    const first = (await scan(h)).json() as ScanJson;
+    const candidateId = first.createdApplications[0].messageId;
+    const applicationId = first.createdApplications[0].applicationId;
     expect((await deleteApplicationRequest(h, applicationId)).statusCode).toBe(204);
 
     // The same click a client holding a stale candidate list would send. 409
@@ -1800,14 +2013,9 @@ describe("deleting an approved application", () => {
     ]);
     await linkResumeFor(h.userId);
 
-    const first = (await scan(h)).json();
-    expect(first.rows).toHaveLength(4);
-    const applicationIds: string[] = [];
-    for (const row of first.rows as Array<{ id: string }>) {
-      const response = await approve(h, row.id);
-      expect(response.statusCode).toBe(201);
-      applicationIds.push(response.json().application.id);
-    }
+    const first = (await scan(h)).json() as ScanJson;
+    expect(first.createdApplications).toHaveLength(4);
+    const applicationIds = first.createdApplications.map((row) => row.applicationId);
     expect(await applicationCount(h.userId)).toBe(4);
 
     // Three too many: she applied once.
@@ -1820,6 +2028,7 @@ describe("deleting an approved application", () => {
     const second = (await scan(h)).json();
 
     expect(second.rows).toEqual([]);
+    expect(second.createdApplications).toEqual([]);
     expect(second.applicationDeletedCount).toBe(3);
     expect(second.approvedCount).toBe(1);
     expect(second.examinedCount).toBe(4);
@@ -1983,7 +2192,18 @@ describe("POST /email-import/scan/look-further-back", () => {
     const body = response.json();
     expect(body.lookbackDays).toBe(365);
     expect(body.examinedCount).toBe(7);
-    expect(body.rows.map((r: { company: string }) => r.company).sort()).toEqual([
+    // The widened window CREATES what it newly found, and the five names are
+    // the union across the two requests -- the first scan created Linear,
+    // Notion and Stripe, this one created the two older ones.
+    expect(body.createdApplications.map((r: { company: string }) => r.company).sort()).toEqual([
+      "Figma",
+      "Retool",
+    ]);
+    const createdCompanies = await pool.query<{ company: string }>(
+      "SELECT company FROM applications WHERE user_id = $1 ORDER BY company ASC",
+      [h.userId],
+    );
+    expect(createdCompanies.rows.map((r) => r.company)).toEqual([
       "Figma",
       "Linear",
       "Notion",
@@ -2067,7 +2287,7 @@ describe("a step that fails", () => {
     const resumed = (await resume(h)).json() as ScanJson;
     expect(resumed.complete).toBe(true);
     expect(resumed.examinedCount).toBe(5);
-    expect(resumed.rows).toHaveLength(3);
+    expect(resumed.createdApplications).toHaveLength(3);
   });
 
   it("persists what it already classified, and the resume does not pay for it again", async () => {
@@ -2156,7 +2376,7 @@ describe("a step that fails", () => {
     const resumed = (await resume(h)).json() as ScanJson;
     expect(resumed.complete).toBe(true);
     expect(resumed.examinedCount).toBe(5);
-    expect(resumed.rows).toHaveLength(3);
+    expect(resumed.createdApplications).toHaveLength(3);
     expect(resumed.uncertainCount).toBe(1);
   });
 
@@ -2428,18 +2648,14 @@ describe("an application whose title is unknown (ticket a4a782c)", () => {
 
     const body = await runToCompletion(h);
 
-    // THE WHOLE TICKET, IN ONE ASSERTION: it is a row, not a tally mark.
-    expect(body.rows).toHaveLength(1);
-    expect(body.rows[0].company).toBe("Databricks");
-    expect(body.rows[0].role).toBeNull();
+    // THE WHOLE TICKET, IN ONE ASSERTION: it is an application, not a tally
+    // mark. (A ROW, before the inversion -- the claim is the same and the
+    // thing it is asserted against is now the tracker itself.)
+    expect(body.createdApplications).toHaveLength(1);
+    expect(body.createdApplications[0].company).toBe("Databricks");
+    expect(body.createdApplications[0].role).toBeNull();
     expect(body.uncertainCount).toBe(0);
     expect(body.examinedCount).toBe(1);
-
-    // And it approves into a real application with a real status event.
-    const approved = await approve(h, body.rows[0].id);
-    expect(approved.statusCode).toBe(201);
-    expect(approved.json().created).toBe(true);
-    expect(approved.json().application.role).toBeNull();
 
     const applications = await pool.query(
       "SELECT company, role, origin FROM applications WHERE user_id = $1",
@@ -2465,22 +2681,18 @@ describe("an application whose title is unknown (ticket a4a782c)", () => {
 
     const body = await runToCompletion(h);
 
-    // BOTH are offered. A merge would show one row here and count the other
-    // as already tracked, which is the failure mode that reads like success.
-    expect(body.rows).toHaveLength(2);
-    expect(body.rows.map((row) => row.company)).toEqual(["Affirm", "Affirm"]);
-    expect(body.rows.map((row) => row.role)).toEqual([null, null]);
+    // BOTH are created. A merge would create one here and count the other as
+    // already tracked, which is the failure mode that reads like success --
+    // and which, since the inversion, happens with no human in the way at all.
+    // The second create is the one that would come back `duplicate` under a
+    // self-matching key, inside the same transaction the scan now drives.
+    expect(body.createdApplications).toHaveLength(2);
+    expect(body.createdApplications.map((row) => row.company)).toEqual(["Affirm", "Affirm"]);
+    expect(body.createdApplications.map((row) => row.role)).toEqual([null, null]);
     expect(body.alreadyTrackedCount).toBe(0);
-
-    // And both CREATE. The second approval is the one that would come back
-    // `duplicate` under a self-matching key -- it must be a 201.
-    const first = await approve(h, body.rows[0].id);
-    const second = await approve(h, body.rows[1].id);
-    expect(first.statusCode).toBe(201);
-    expect(second.statusCode).toBe(201);
-    expect(first.json().created).toBe(true);
-    expect(second.json().created).toBe(true);
-    expect(second.json().application.id).not.toBe(first.json().application.id);
+    expect(body.createdApplications[0].applicationId).not.toBe(
+      body.createdApplications[1].applicationId,
+    );
 
     const applications = await pool.query(
       "SELECT company, role FROM applications WHERE user_id = $1",
@@ -2508,18 +2720,28 @@ describe("an application whose title is unknown (ticket a4a782c)", () => {
     // two rows.
     const h = await harness(SAME_COMPANY_NO_ROLE);
     const body = await runToCompletion(h);
-    await approve(h, body.rows[0].id);
+    expect(body.createdApplications).toHaveLength(2);
+    // Delete ONE of the two, directly -- so that exactly one message is back to
+    // being an undecided candidate and the other is still approved. The
+    // question is whether the re-scan creates a THIRD, which is what a
+    // per-message approval marker exists to prevent.
+    await pool.query("DELETE FROM applications WHERE id = $1", [
+      body.createdApplications[0].applicationId,
+    ]);
 
     const rescan = await runToCompletion(h);
 
-    expect(rescan.approvedCount).toBe(1);
-    expect(rescan.rows).toHaveLength(1);
-    expect(rescan.rows[0].id).toBe(body.rows[1].id);
+    // Both messages carry an application id by the end -- one from the first
+    // scan, one re-created by this one -- and nothing anywhere becomes a THIRD
+    // application, which is the claim this test exists for.
+    expect(rescan.approvedCount).toBe(2);
+    expect(rescan.createdApplications).toHaveLength(1);
+    expect(rescan.createdApplications[0].messageId).toBe(body.createdApplications[0].messageId);
     const applications = await pool.query(
       "SELECT count(*)::int AS n FROM applications WHERE user_id = $1",
       [h.userId],
     );
-    expect(applications.rows[0].n).toBe(1);
+    expect(applications.rows[0].n).toBe(2);
   });
 
   it("a no-role message and a REAL-role message from the same company are both offered, and neither absorbs the other", async () => {
@@ -2542,10 +2764,10 @@ describe("an application whose title is unknown (ticket a4a782c)", () => {
 
     const body = await runToCompletion(h);
 
-    expect(body.rows).toHaveLength(2);
-    expect([...body.rows.map((row) => row.role)].sort()).toEqual([null, "Staff Engineer"].sort());
-    await approve(h, body.rows[0].id);
-    await approve(h, body.rows[1].id);
+    expect(body.createdApplications).toHaveLength(2);
+    expect([...body.createdApplications.map((row) => row.role)].sort()).toEqual(
+      [null, "Staff Engineer"].sort(),
+    );
 
     const applications = await pool.query(
       "SELECT role FROM applications WHERE user_id = $1 ORDER BY role NULLS FIRST",
@@ -2589,11 +2811,9 @@ describe("an application whose title is unknown (ticket a4a782c)", () => {
 
     const body = await runToCompletion(h);
 
-    expect(body.rows.every((row) => row.role !== null)).toBe(true);
-    expect([...body.rows].map((row) => `${row.company}/${row.role}`).sort()).toEqual([
-      "Linear/Full-stack Engineer",
-      "Notion/Senior Software Engineer",
-      "Stripe/Backend Engineer",
-    ]);
+    expect(body.createdApplications.every((row) => row.role !== null)).toBe(true);
+    expect([...body.createdApplications].map((row) => `${row.company}/${row.role}`).sort()).toEqual(
+      ["Linear/Full-stack Engineer", "Notion/Senior Software Engineer", "Stripe/Backend Engineer"],
+    );
   });
 });

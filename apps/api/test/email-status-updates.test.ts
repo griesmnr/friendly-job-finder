@@ -264,6 +264,17 @@ interface StatusChoiceJson {
 interface ScanJson {
   scanId: string;
   rows: Array<{ id: string; company: string; role: string | null; suggestedStatus: string }>;
+  /** What the scan CREATED (ticket 762db9a) -- since the inversion this is
+   * where the create half's output is read, and `rows` is what is left
+   * uncreated (normally nothing). */
+  createdApplications: Array<{
+    messageId: string;
+    applicationId: string;
+    company: string;
+    role: string | null;
+    status: string;
+  }>;
+  createdCount: number;
   uncertainCount: number;
   alreadyTrackedCount: number;
   examinedCount: number;
@@ -309,13 +320,18 @@ function approve(h: Harness, messageRowId: string) {
   });
 }
 
+/** Runs a whole scan, with `createdApplications` accumulated across every
+ * request of the walk -- the field is deliberately scoped to the request that
+ * created, so the union is the test's view of "what this scan created". */
 async function runScan(h: Harness): Promise<ScanJson> {
   let body = (await scan(h)).json() as ScanJson;
+  const created = [...body.createdApplications];
   for (let i = 0; i < 20 && body.complete !== true; i += 1) {
     body = (await resume(h)).json() as ScanJson;
+    created.push(...body.createdApplications);
   }
   expect(body.complete, "scan did not finish within 20 resume requests").toBe(true);
-  return body;
+  return { ...body, createdApplications: created, createdCount: created.length };
 }
 
 /** An application plus its first status event -- the shape every real creator
@@ -728,13 +744,18 @@ describe("a status email matching no application", () => {
     expect(body.statusUpdates).toEqual([]);
     expect(body.statusChoices).toEqual([]);
     expect(body.statusUnchangedCount).toBe(0);
-    // The create half owns it, with the status the email implies.
-    expect(body.rows).toHaveLength(1);
-    expect(body.rows[0]).toMatchObject({
+    // The create half owns it, with the status the email implies -- and since
+    // the inversion (ticket 762db9a) it does not merely OFFER it, it creates
+    // it. SCENARIO 1 of that ticket in its simplest form: a rejection for an
+    // application that does not exist is created ALREADY REJECTED, never
+    // created-then-moved. See the scenario suite in this file for the argument.
+    expect(body.createdApplications).toHaveLength(1);
+    expect(body.createdApplications[0]).toMatchObject({
       company: "Vercel",
       role: "Platform Engineer",
-      suggestedStatus: "rejected",
+      status: "rejected",
     });
+    expect(body.rows).toEqual([]);
     expect(await statusesOf(unrelated)).toEqual(["applied"]);
   });
 });
@@ -780,12 +801,13 @@ describe("widening never crosses two known, differing roles (review fix)", () =>
     expect(body.statusUnchangedCount).toBe(0);
     expect(await statusesOf(agenticAi)).toEqual(["applied"]);
     // The create half owns it, which is the ed55128 direction: a visible
-    // duplicate rather than a silently wrong status.
-    expect(body.rows).toHaveLength(1);
-    expect(body.rows[0]).toMatchObject({
+    // duplicate rather than a silently wrong status. Visible now means a real
+    // row in her tracker rather than an offer of one.
+    expect(body.createdApplications).toHaveLength(1);
+    expect(body.createdApplications[0]).toMatchObject({
       company: "Counterpart Health",
       role: "Senior Software Engineer",
-      suggestedStatus: "rejected",
+      status: "rejected",
     });
   });
 
@@ -808,8 +830,11 @@ describe("widening never crosses two known, differing roles (review fix)", () =>
 
     expect(body.statusUpdates).toEqual([]);
     expect(await statusesOf(neverApplied)).toEqual(["backlog"]);
-    expect(body.rows).toHaveLength(1);
-    expect(body.rows[0]).toMatchObject({ company: "Affirm", role: "Staff Engineer" });
+    expect(body.createdApplications).toHaveLength(1);
+    expect(body.createdApplications[0]).toMatchObject({
+      company: "Affirm",
+      role: "Staff Engineer",
+    });
   });
 
   /**
@@ -839,18 +864,18 @@ describe("widening never crosses two known, differing roles (review fix)", () =>
     expect(await statusesOf(alreadyRejected)).toEqual(["rejected"]);
     // NOT a tally the user never sees...
     expect(body.statusUnchangedCount).toBe(0);
-    // ...an approvable row, exactly as before this ticket.
-    expect(body.rows).toHaveLength(1);
-    expect(body.rows[0]).toMatchObject({
+    // ...a real application, where before the inversion it was an approvable
+    // row. The silent loss this case exists to prevent is now louder still:
+    // the untitled rejection lands in her tracker instead of waiting to be
+    // approved.
+    expect(body.createdApplications).toHaveLength(1);
+    expect(body.createdApplications[0]).toMatchObject({
       company: "Affirm",
       role: null,
-      suggestedStatus: "rejected",
+      status: "rejected",
     });
-
-    // And approving it creates the row rather than being refused.
-    const created = await approve(h, body.rows[0].id);
-    expect(created.statusCode).toBe(201);
-    expect(created.json()).toMatchObject({ created: true, status: "rejected" });
+    expect(body.rows).toEqual([]);
+    expect(await statusesOf(body.createdApplications[0].applicationId)).toEqual(["rejected"]);
     expect(await statusesOf(alreadyRejected)).toEqual(["rejected"]);
   });
 
@@ -1013,11 +1038,11 @@ describe("which half of the scan owns an email (Nicole's ownership rule)", () =>
 
     expect(body.statusUpdates).toEqual([]);
     expect(body.statusChoices).toEqual([]);
-    expect(body.rows).toHaveLength(1);
-    expect(body.rows[0]).toMatchObject({
+    expect(body.createdApplications).toHaveLength(1);
+    expect(body.createdApplications[0]).toMatchObject({
       company: "Google",
       role: null,
-      suggestedStatus: "applied",
+      status: "applied",
     });
     expect(await statusesOf(existing)).toEqual(["applied"]);
   });
@@ -1053,8 +1078,8 @@ describe("which half of the scan owns an email (Nicole's ownership rule)", () =>
 
     expect(body.statusUpdates).toHaveLength(1);
     expect(body.statusUpdates[0].applicationId).toBe(dropbox);
-    expect(body.rows).toHaveLength(1);
-    expect(body.rows[0].company).toBe("Vercel");
+    expect(body.createdApplications).toHaveLength(1);
+    expect(body.createdApplications[0].company).toBe("Vercel");
     expect(body.examinedCount).toBe(2);
     // ONE classification each, and one fetch each -- no second pass over the
     // same mailbox, which is the whole cost argument for one button.
@@ -1066,12 +1091,10 @@ describe("which half of the scan owns an email (Nicole's ownership rule)", () =>
   it("does not let a message that created an application later move a status too", async () => {
     const h = await harness([rejection("m-vercel", "Vercel", "Platform Engineer")]);
     const body = await runScan(h);
-    expect(body.rows).toHaveLength(1);
+    expect(body.createdApplications).toHaveLength(1);
 
-    // Approving creates the row, born `rejected`.
-    const created = await approve(h, body.rows[0].id);
-    expect(created.statusCode).toBe(201);
-    const createdId = (created.json() as { application: { id: string } }).application.id;
+    // The scan creates the row, born `rejected`.
+    const createdId = body.createdApplications[0].applicationId;
     expect(await statusesOf(createdId)).toEqual(["rejected"]);
 
     // A later scan must not then treat the same email as a status email for
@@ -1094,7 +1117,7 @@ describe("ownership of a status update", () => {
     // Nothing matched: the candidate set is scoped to the scanning user, so
     // the stranger's identically-named application is invisible to it.
     expect(body.statusUpdates).toEqual([]);
-    expect(body.rows).toHaveLength(1);
+    expect(body.createdApplications).toHaveLength(1);
     expect(await statusesOf(theirs)).toEqual(["applied"]);
 
     // And the pick endpoint cannot reach it either, even by id.
