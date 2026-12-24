@@ -85,7 +85,7 @@ import {
   createClaudeTailoringSuggester,
 } from "../src/resumes/tailoring.js";
 
-const ARTIFACT_PATH = resolve(
+const DEFAULT_ARTIFACT_PATH = resolve(
   import.meta.dirname,
   "artifacts",
   "35868e6-attribution.json",
@@ -286,6 +286,8 @@ async function main(): Promise<void> {
   const allRuns = numberArg(args, "--all-runs", 5);
   const eachRuns = numberArg(args, "--each-runs", 2);
   const reuse = stringArg(args, "--suggestions");
+  const outArg = stringArg(args, "--out");
+  const artifactPath = outArg === null ? DEFAULT_ARTIFACT_PATH : resolve(outArg);
 
   const original = buildAttributionResumeDocx();
   const read = extractDocxParagraphs(original);
@@ -418,6 +420,20 @@ async function main(): Promise<void> {
     `baseline: mean total ${baselineTotal.toFixed(2)}, samples [${spread.join(", ")}], spread ${Math.max(...spread) - Math.min(...spread)}`,
   );
   console.log(`baseline mean components: ${MATCH_SCORE_COMPONENT_KEYS.map((k) => `${k}=${baseline[k].toFixed(1)}`).join(" ")}`);
+  // THE NOISE FLOOR, PRINTED NEXT TO THE SIGNAL. Every delta below has to
+  // be read against the spread of the SAME bytes scored repeatedly: a move
+  // inside this band is not evidence of anything the suggestions did.
+  const baselineComponentSamples = byVariant("baseline")
+    .map((sample) => sample.components)
+    .filter((components): components is MatchScoreComponents => components !== null);
+  console.log(
+    `baseline component spread (same bytes, ${baselineComponentSamples.length} samples): ${MATCH_SCORE_COMPONENT_KEYS.map(
+      (key) => {
+        const values = baselineComponentSamples.map((components) => components[key]);
+        return `${key}=${Math.min(...values)}-${Math.max(...values)}`;
+      },
+    ).join(" ")}`,
+  );
 
   const row = (label: string, variant: string): number | null => {
     const components = meanComponents(byVariant(variant));
@@ -446,14 +462,26 @@ async function main(): Promise<void> {
     const sum = individual.reduce((total, entry) => total + entry.delta, 0);
     const negative = individual.filter((entry) => entry.delta < 0);
     const worst = [...individual].sort((a, b) => a.delta - b.delta)[0];
+    const biggest = [...individual].sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta))[0];
     console.log("\n=== SHAPE OF THE DISTRIBUTION ===");
     console.log(`  ${negative.length} of ${individual.length} single changes scored BELOW baseline`);
     console.log(`  sum of single-change deltas: ${sum.toFixed(2)}`);
     console.log(`  all-changes-at-once delta:   ${allDelta.toFixed(2)}`);
+    console.log(`  most negative single change: ${worst.id} at ${worst.delta.toFixed(2)}`);
     console.log(
-      `  largest single drop: ${worst.id} at ${worst.delta.toFixed(2)} (${
-        allDelta === 0 ? "n/a" : `${((worst.delta / allDelta) * 100).toFixed(0)}% of the combined drop`
+      `  largest single change by magnitude: ${biggest.id} at ${biggest.delta.toFixed(2)} (${
+        allDelta === 0
+          ? "n/a"
+          : `${((biggest.delta / allDelta) * 100).toFixed(0)}% of the combined move`
       })`,
+    );
+    // SUB-ADDITIVITY IS ITSELF A FINDING. If the six changes each moved the
+    // score independently, the sum of their single deltas and the
+    // all-at-once delta would agree. They do not have to, and the ratio is
+    // what says whether the scorer is reading the document as a whole or
+    // tallying its lines.
+    console.log(
+      `  additivity: sum/all = ${allDelta === 0 ? "n/a" : (sum / allDelta).toFixed(2)}x`,
     );
   }
 
@@ -479,9 +507,9 @@ async function main(): Promise<void> {
     suggestions,
     samples,
   };
-  mkdirSync(dirname(ARTIFACT_PATH), { recursive: true });
-  writeFileSync(ARTIFACT_PATH, `${JSON.stringify(artifact, null, 2)}\n`);
-  console.log(`\nArtifact written: ${ARTIFACT_PATH}`);
+  mkdirSync(dirname(artifactPath), { recursive: true });
+  writeFileSync(artifactPath, `${JSON.stringify(artifact, null, 2)}\n`);
+  console.log(`\nArtifact written: ${artifactPath}`);
 }
 
 await main();
