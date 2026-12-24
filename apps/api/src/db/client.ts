@@ -72,11 +72,20 @@ export const POSTGRES_QUERY_TIMEOUT_MS = 30_000;
  * different error shapes.
  *
  * It earns its place in exactly the case the client-side timer cannot
- * handle: when `query_timeout` fires, pg-pool tears the client down, but the
- * `Terminate` it sends travels over the same half-open socket and may never
- * arrive. Without this the backend would go on holding that statement's
- * locks until TCP keepalive eventually reaped the connection -- hours, on OS
- * defaults. With it, the server gives up 5s after the client already did.
+ * handle, and the mechanism is NOT what an earlier draft of this comment
+ * said (corrected by e48ef3d's fable review against pg 8.23.1's source):
+ * `Client.end()` with an active query calls `stream.destroy()` and sends no
+ * `Terminate` at all. The real case is a REACHABLE server -- a backend
+ * blocked on a lock wait does not notice the client's FIN until it next
+ * writes, so without this bound it would go on holding that wait, and inside
+ * a transaction its locks, until TCP keepalive eventually reaped the
+ * connection -- hours, on OS defaults. With it, the server gives up 5s after
+ * the client already did.
+ *
+ * Note which half does which job: on a DARK socket only `query_timeout` can
+ * help, because `statement_timeout` is a GUC in the startup packet with no
+ * client-side component and its 57014 would have to cross the dead socket to
+ * reach us. Neither bound subsumes the other.
  */
 export const POSTGRES_STATEMENT_TIMEOUT_MS = POSTGRES_QUERY_TIMEOUT_MS + 5_000;
 
