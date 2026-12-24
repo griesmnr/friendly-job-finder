@@ -1148,6 +1148,50 @@ export function EmailToolsSection({
    * not an argument for the action line that tells her she can remove. */
   const visibleCreatedCount = createdOrder.length;
 
+  /**
+   * TICKET 085ff79: WHICH NEWS LEADS.
+   *
+   * "If anything was created, creations lead. Otherwise statuses lead."
+   * Crude on purpose -- her own reasoning, not a scoring function: after the
+   * first import, creations are rare (her own run: zero against 144 existing
+   * applications) while status changes keep arriving for months, so leading
+   * with "No applications added." ahead of a real status change puts the
+   * least informative line first. `createdTotal` is the same non-decrementing
+   * count the headline itself reads (ruled correct, untouched here) -- this
+   * is an ORDER decision, not a new count.
+   *
+   * Does not apply to the partial-scan headline (`reportIsPartial`): that
+   * case never says "No applications added." in the first place, so there is
+   * no ordering question for this ticket to answer.
+   */
+  const statusesLine =
+    settled !== null && settled.statusUpdates.length > 0 ? (
+      <li data-testid="gmail-import-report-line" data-population="statuses">
+        {settled.statusUpdates.length > NAME_UPDATED_APPLICATIONS_UP_TO ? (
+          <details data-testid="gmail-import-status-updates">
+            <summary className="cursor-pointer">
+              {settled.statusUpdates.length} statuses changed.
+            </summary>
+            <ul className="mt-1 flex flex-col gap-0.5 pl-4">
+              {settled.statusUpdates.map((update) => (
+                <li
+                  key={update.messageId}
+                  data-testid="gmail-import-status-update-item"
+                  data-application-id={update.applicationId}
+                >
+                  {applicationLabel(update.company, update.role)} is now{" "}
+                  {importStatusLabel(update.status)}.
+                </li>
+              ))}
+            </ul>
+          </details>
+        ) : (
+          `${namedStatusChangeFragment(settled.statusUpdates)}.`
+        )}
+      </li>
+    ) : null;
+  const leadWithStatuses = !reportIsPartial && createdTotal === 0 && statusesLine !== null;
+
   return (
     <div data-testid="email-tools-section" className="flex flex-col gap-4">
       {/*
@@ -1311,6 +1355,16 @@ export function EmailToolsSection({
           className="flex flex-col gap-2"
         >
           {/*
+            LEADING WITH THE STATUS LINE (ticket 085ff79): rendered here,
+            ABOVE the headline, only when nothing was created this run and
+            there is a status change to lead with -- otherwise this is empty
+            and the headline below leads as it always has.
+          */}
+          {leadWithStatuses ? (
+            <ul className="flex flex-col gap-1 text-sm text-muted-foreground">{statusesLine}</ul>
+          ) : null}
+
+          {/*
             THE COUNT LINE ENDS AT THE COUNT. Nicole: "Don't want to make the
             app too apologetic." No hedge, no "we think", no apology for
             whatever it got wrong -- the removal below is the answer to that,
@@ -1356,31 +1410,9 @@ export function EmailToolsSection({
               -- her own "idk what to do if many are updated, that might make
               a mess", answered without losing the names entirely.
             */}
-            {settled.statusUpdates.length > 0 ? (
-              <li data-testid="gmail-import-report-line" data-population="statuses">
-                {settled.statusUpdates.length > NAME_UPDATED_APPLICATIONS_UP_TO ? (
-                  <details data-testid="gmail-import-status-updates">
-                    <summary className="cursor-pointer">
-                      {settled.statusUpdates.length} statuses changed.
-                    </summary>
-                    <ul className="mt-1 flex flex-col gap-0.5 pl-4">
-                      {settled.statusUpdates.map((update) => (
-                        <li
-                          key={update.messageId}
-                          data-testid="gmail-import-status-update-item"
-                          data-application-id={update.applicationId}
-                        >
-                          {applicationLabel(update.company, update.role)} is now{" "}
-                          {importStatusLabel(update.status)}.
-                        </li>
-                      ))}
-                    </ul>
-                  </details>
-                ) : (
-                  `${namedStatusChangeFragment(settled.statusUpdates)}.`
-                )}
-              </li>
-            ) : null}
+            {/* Already rendered above the headline when `leadWithStatuses` --
+                see that block's comment. Same element, one position. */}
+            {leadWithStatuses ? null : statusesLine}
 
             {/* Still waiting on her, and the only thing here that is. Named
                 in the report so a question does not sit unnoticed below a
