@@ -941,55 +941,80 @@ describe("POST /resumes -- .docx only, enforced server-side (ticket 87295d9)", (
 // availability property that matters in production: an abandoned stream
 // that poisons the connection shows up here as a failed second request.
 //
-// TIMING BUDGETS, ticket db21f9b. These tests cannot avoid a real-time
-// bound: they write real bytes to a real socket with a genuine pause
-// between chunks, so SOME amount of wall-clock waiting for the server to
-// actually respond is unavoidable -- there is no "observable condition"
-// to await instead, only the socket itself. What is NOT acceptable is a
-// bound so tight that normal CPU contention trips it.
+// TIMING, ticket db21f9b (corrected after an earlier version of this
+// comment -- and this file's fix -- was rejected at review for
+// misdiagnosing the cause; see that ticket for the full measurement).
+// An initial attempt blamed "real socket I/O needs real wall-clock time"
+// and raised both the socket-wait guard and vitest's per-test timeout to
+// 20s/45s. That was wrong. Instrumented phase-by-phase, quiet, a single
+// case of this block breaks down as:
 //
-// Measured 2026-12-23: this file passes 44/44 in isolation (each
-// real-socket case lands around 1.5-2s). Reproduced under synthetic load
-// (multiple concurrent `vitest run` full-suite invocations, several
-// CPU-saturating `yes` processes, and -- unprompted -- other agents'
-// own concurrent suites on the same machine; load average ranged ~11 to
-// ~30 on 8 cores across the campaign below): the very first attempt at
-// load average ~24 failed on this exact case with vitest's own default
-// 5000ms PER-TEST timeout ("Test timed out in 5000ms"), and two more
-// attempts at similar load failed the same way, each taking down the
-// other real-socket cases in the same file with it (they share the
-// 5000ms default). NOT ONE of these fired SOCKET_RESPONSE_TIMEOUT_MS's
-// OWN wait (which raises a distinct "timed out waiting for an HTTP
-// response" error) -- every one of these requests was still being
-// correctly answered, just slower than vitest's default budget allows.
-// So the defect was an outer budget too tight for the CPU contention the
-// gate's own concurrent suites create, not a drain that hangs.
+//   buildBody (PADDED_TEST_DOCX_64KB, see below)   ~1,420ms
+//   connect + write chunk 1                            ~1ms
+//   INTER_CHUNK_DELAY_MS sleep                        ~152ms
+//   write chunk 2 + first response + second response  ~10ms
 //
-// After raising both budgets below, the file was run 20 more times with
-// load present for 18 of them (ranging from the ~24-30 load average
-// that reproduced the original failure down to ~11-14 as other
-// processes finished) -- 20/20 green. Across that whole campaign
-// (reproduction attempts included) the single slowest real-socket case
-// observed was 29.3s, and SOCKET_RESPONSE_TIMEOUT_MS's own 20s socket
-// wait never fired once.
+// The ENTIRE socket interaction is ~162ms. 1,420ms -- 80-87% of the
+// test -- was one synchronous, deterministic .docx zip build, rebuilt
+// from scratch inside the test every time despite producing a
+// byte-identical buffer on every call. That is CPU burn competing for
+// the event loop under contention, not socket I/O that "needs" real
+// time, and it is why the four tests that call splitBodyWithNameFirst
+// (which calls paddedTestDocx) were exactly the ones that flaked under
+// load while the other two real-socket tests in this block -- same
+// socket code, cheap bodies (no file part; a 64KB Buffer.alloc) --
+// never failed once across the same load.
 //
-// SOCKET_RESPONSE_TIMEOUT_MS is the "has this genuinely hung" backstop
-// for ONE socket wait. It is sized above the worst wait observed above
-// (29.3s only happens across TWO waits in one test -- see below) with
-// headroom for load heavier than what was reproduced.
-// REAL_SOCKET_TEST_TIMEOUT_MS covers a whole test, which can contain up
-// to two such waits (the first response, then the reused connection's
-// second response) plus INTER_CHUNK_DELAY_MS and the writes between
-// them, so it is set comfortably above 2 * SOCKET_RESPONSE_TIMEOUT_MS
-// rather than a round number chosen to "just" clear what was measured --
-// the worst run measured (29.3s) still used only ~65% of it. Neither
-// change touches what is asserted: every assertion in this block is
-// about ORDER (did the response arrive before the body finished?) and
-// final status codes, not about how long anything took.
+// THE FIX: paddedTestDocx(64 * 1024) is now built ONCE, at module load
+// (PADDED_TEST_DOCX_64KB below), during vitest's `collect` phase, which
+// `testTimeout` does not bound -- rather than inside every test that
+// needs it. That removes the burn from the timed portion of each test
+// entirely, rather than widening the budget to tolerate it. The
+// reviewer who caught the original misdiagnosis demonstrated this at
+// 4/4 green under synthetic CPU load (load average ~12-18 on 8 cores)
+// WITH THE ORIGINAL 5,000ms socket-wait guard and no per-test timeout
+// override, against 0/3 on unmodified `main` under the same load.
+// (Memoizing instead of hoisting -- still paying the build once,
+// lazily, inside whichever test ran first -- only reached 1/3, because
+// the one test that paid for the build on that run still flaked.)
+// Reproduced independently with this file's own load (concurrent
+// `vitest run` instances plus CPU-saturating `yes` processes, load
+// average climbing from ~11 to ~25 across 5 runs as more load was added
+// mid-campaign): 5/5 GREEN, worst individual real-socket case 883ms
+// (5.9% of the 15s budget below), no socket-wait or per-test timeout
+// fired once. Side effect, also verified directly: this file's total
+// test time drops from ~9.44s to ~4-7s depending on load -- four fewer
+// redundant 1.4s zip builds per run, not just per flake.
+//
+// readOneResponse's own socket-wait guard (below) stays at its original
+// 5,000ms: nothing about the actual socket exchange (~162ms uncontended)
+// justified raising it, and the measurement above is direct evidence it
+// was never the bottleneck.
+//
+// REAL_SOCKET_TEST_TIMEOUT_MS is NEW, at a modest 15,000ms (3x the
+// vitest default) -- defence in depth only, since every run so far
+// (both the reviewer's and this verification) used well under it even
+// at load heavier than db21f9b's original reproduction. 15s is "cheap
+// test plus modest headroom," not "leave the burn and raise the
+// ceiling": the burn it would have been hiding is gone, so there is
+// nothing left for a larger number to paper over. (Precedent for a
+// budget this size already exists in this repo --
+// applybot-egress.test.ts and applybot-crash-retry.test.ts use
+// 30s-180s per-test budgets -- so 15s is not reaching for an unusual
+// tool, just a modest one.)
 // --------------------------------------------------------------------------
 
-const SOCKET_RESPONSE_TIMEOUT_MS = 20_000;
-const REAL_SOCKET_TEST_TIMEOUT_MS = 45_000;
+/**
+ * Built ONCE, at module load, not inside any test -- see the TIMING
+ * comment above. `paddedTestDocx` is a pure function of its argument (it
+ * always produces the same 65,593-byte buffer for 64 * 1024), so calling
+ * it repeatedly bought this file nothing except ~1.4s of synchronous,
+ * uninterruptible zip-building per call, repeated at every one of
+ * `splitBodyWithNameFirst`'s four call sites.
+ */
+const PADDED_TEST_DOCX_64KB = paddedTestDocx(64 * 1024);
+
+const REAL_SOCKET_TEST_TIMEOUT_MS = 15_000;
 
 interface RawHttpResponse {
   statusCode: number;
@@ -1053,7 +1078,7 @@ function readOneResponse(socket: net.Socket, buffered: { data: Buffer }): Promis
     const timer = setTimeout(() => {
       cleanup();
       reject(new Error("timed out waiting for an HTTP response"));
-    }, SOCKET_RESPONSE_TIMEOUT_MS);
+    }, 5_000);
 
     socket.on("data", onData);
     socket.on("close", onClose);
@@ -1184,8 +1209,9 @@ describe("POST /resumes -- the multipart stream is drained on every rejection pa
         // A REAL .docx padded out to ~64KB, so this body is still big
         // enough to span two chunks AND still passes the .docx gate
         // (ticket 87295d9) -- the control case in this block has to reach
-        // a 200, and 64KB of "z" no longer can.
-        content: paddedTestDocx(64 * 1024),
+        // a 200, and 64KB of "z" no longer can. Built once at module load
+        // (see the TIMING comment above this block) -- NOT re-built here.
+        content: PADDED_TEST_DOCX_64KB,
       },
     ]);
     // Split inside the file part's bytes: the name part, the file part's
