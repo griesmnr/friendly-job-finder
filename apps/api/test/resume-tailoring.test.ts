@@ -14,7 +14,9 @@ import {
   TAILORING_MODEL,
   TAILORING_PREAMBLE,
   TAILORING_SCHEMA,
+  type TailoringAnalysis,
   TailoringError,
+  type TailoringGap,
   type TailoringInput,
   type TailoringLengthConstraint,
   buildTailoringPayload,
@@ -719,6 +721,22 @@ describe("usage recording", () => {
 // scorer, on a real posting.
 // --------------------------------------------------------------------------
 describe("the gap step", () => {
+  /** A listed gap, as the model would report it. */
+  const gap = (requirement: string): TailoringGap => ({
+    requirement,
+    priority: "high",
+    whyItMatters: "This posting names it first.",
+  });
+
+  /**
+   * THE REPLY'S OWN ANALYSIS. A label on a card is only ever written when it
+   * matches something in here -- see composeTailoringReason.
+   */
+  const ANALYSIS: TailoringAnalysis = {
+    gaps: [gap("idempotent payment APIs"), gap("settlement reconciliation")],
+    positioning: "Payments owner",
+  };
+
   it("asks what the resume LACKS, in sequence, before it asks for one change", () => {
     // Nicole's prompt-2 sequence as a schema: role intent -> how the resume
     // reads today -> what is missing -> the chosen position -> the minimum
@@ -867,6 +885,7 @@ describe("the gap step", () => {
         },
       ],
       input(),
+      ANALYSIS,
     );
     expect(suggestions.map((suggestion) => suggestion.reason)).toEqual([
       "Leads with the payments work. Closes the gap: idempotent payment APIs",
@@ -885,27 +904,139 @@ describe("the gap step", () => {
     // with its reason untouched, not with an empty label stuck on it.
     const [plain] = resolveTailoringSuggestions([billingChange()], input()).suggestions;
     expect(plain.reason).toBe(billingChange().reason);
-    expect(composeTailoringReason("Names payments.", undefined)).toBe("Names payments.");
-    expect(composeTailoringReason("Names payments.", "   ")).toBe("Names payments.");
+    expect(composeTailoringReason("Names payments.", undefined, ANALYSIS)).toBe("Names payments.");
+    expect(composeTailoringReason("Names payments.", "   ", ANALYSIS)).toBe("Names payments.");
     // Nor said twice. The prompt asks for the gap in its own field AND tends
     // to name it in the sentence, so the verbatim repeat is the common case.
     expect(
-      composeTailoringReason("Names idempotency, which this posting asks for.", "idempotency"),
+      composeTailoringReason("Names idempotency, which this posting asks for.", "idempotency", {
+        gaps: [gap("idempotency")],
+        positioning: null,
+      }),
     ).toBe("Names idempotency, which this posting asks for.");
-    expect(composeTailoringReason("Names IDEMPOTENCY first.", "idempotency")).toBe(
-      "Names IDEMPOTENCY first.",
-    );
+    expect(
+      composeTailoringReason("Names IDEMPOTENCY first.", "idempotency", {
+        gaps: [gap("idempotency")],
+        positioning: null,
+      }),
+    ).toBe("Names IDEMPOTENCY first.");
     // A reason that does not end in punctuation gets a full stop rather than
     // running into the label; an empty one gets the label alone.
-    expect(composeTailoringReason("Leads with payments", "settlement")).toBe(
-      "Leads with payments. Closes the gap: settlement",
+    expect(
+      composeTailoringReason("Leads with payments", "settlement reconciliation", ANALYSIS),
+    ).toBe("Leads with payments. Closes the gap: settlement reconciliation");
+    expect(composeTailoringReason("", "settlement reconciliation", ANALYSIS)).toBe(
+      "Closes the gap: settlement reconciliation",
     );
-    expect(composeTailoringReason("", "settlement")).toBe("Closes the gap: settlement");
     // And a paraphrase is said twice rather than guessed at: there is no
     // fuzzy matching in this module and this is not where the first one goes.
-    expect(composeTailoringReason("Names idempotent APIs.", "idempotency")).toBe(
-      "Names idempotent APIs. Closes the gap: idempotency",
+    expect(
+      composeTailoringReason("Names idempotent APIs.", "idempotency", {
+        gaps: [gap("idempotency")],
+        positioning: null,
+      }),
+    ).toBe("Names idempotent APIs. Closes the gap: idempotency");
+  });
+
+  it("never labels a change with a gap this reply did not list", () => {
+    // THE DEFECT THIS CLOSES, reproduced by the fable review of this ticket:
+    // `addressesGap`'s own schema description tells the model to write the
+    // POSITIONING there when a change serves the position rather than a
+    // named gap -- and the resolver then prefixed "Closes the gap: " to it
+    // regardless, so a card read, in full:
+    //
+    //     Leads with payments. Closes the gap: Payments owner
+    //
+    // A positioning is not a gap. Nicole reads that and is told something
+    // false about what the change does, on a feature whose whole safety
+    // model is that she adjudicates each change.
+    expect(composeTailoringReason("Leads with payments.", "Payments owner", ANALYSIS)).toBe(
+      "Leads with payments. Serves the positioning: Payments owner",
     );
+    // A gap the reply never listed is not claimed at all -- the review
+    // probed exactly this: `addressesGap: "kubernetes"` against `gaps: []`.
+    expect(composeTailoringReason("Leads with payments.", "kubernetes", ANALYSIS)).toBe(
+      "Leads with payments.",
+    );
+    expect(
+      composeTailoringReason("Leads with payments.", "idempotent payment APIs", {
+        gaps: [],
+        positioning: null,
+      }),
+    ).toBe("Leads with payments.");
+    // EQUALITY, TRIMMED AND CASE-FOLDED -- NOT CONTAINMENT, NOT SIMILARITY.
+    // "settlement" is a prefix of a listed requirement and still earns no
+    // label: a near-match is exactly the kind of small convenience that
+    // would smuggle the first fuzzy comparison into this module.
+    expect(composeTailoringReason("Leads with payments.", "settlement", ANALYSIS)).toBe(
+      "Leads with payments.",
+    );
+    expect(
+      composeTailoringReason("Leads with payments.", "  IDEMPOTENT Payment APIs ", ANALYSIS),
+    ).toBe("Leads with payments. Closes the gap: IDEMPOTENT Payment APIs");
+    // A caller with no analysis to offer labels NOTHING, which is the safe
+    // direction: a card cannot claim a gap nobody can check.
+    expect(composeTailoringReason("Leads with payments.", "idempotent payment APIs")).toBe(
+      "Leads with payments.",
+    );
+    // And the suggestion itself is never refused over a label it could not
+    // earn: the model's own reason is what says what the change does.
+    const { suggestions, refusals } = resolveTailoringSuggestions(
+      [billingChange({ reason: "Leads with payments.", addressesGap: "kubernetes" })],
+      input(),
+      ANALYSIS,
+    );
+    expect(refusals).toEqual([]);
+    expect(suggestions[0].reason).toBe("Leads with payments.");
+  });
+
+  it("keeps the gap label on a suggestion that had to be RELOCATED", () => {
+    // Nicole's rule is that a change which cannot go exactly where it was
+    // asked goes nearby and is FLAGGED, never dropped -- and a flagged card
+    // is the one she scrutinises hardest, so it is the last place a label
+    // should quietly vanish. Pinned because a mutant that composes the
+    // reason only for `as_requested` placements killed no test: the single
+    // relocated test above carries no `addressesGap`.
+    const { suggestions } = resolveTailoringSuggestions(
+      [
+        billingChange({
+          paragraphIndex: 7,
+          reason: "Leads with the payments work.",
+          addressesGap: "idempotent payment APIs",
+        }),
+      ],
+      input(),
+      ANALYSIS,
+    );
+    expect(suggestions).toHaveLength(1);
+    expect(suggestions[0].placement).toBe("relocated");
+    expect(suggestions[0].reason).toBe(
+      "Leads with the payments work. Closes the gap: idempotent payment APIs",
+    );
+  });
+
+  it("drops an empty addressesGap at the parser, rather than carrying an empty key", () => {
+    // Documented behaviour, now asserted where it happens: a change that
+    // named no gap must leave the parser WITHOUT the key, so that no code
+    // downstream has to tell "no gap" from "an empty gap", and so a reply
+    // from before this ticket parses to the identical object.
+    for (const addressesGap of [undefined, "", "   ", 7, null]) {
+      const [change] = parseTailoringResponse(
+        textReply({ changes: [{ ...billingChange(), addressesGap }] }),
+      ).changes;
+      expect(Object.keys(change).sort()).toEqual([
+        "operation",
+        "originalText",
+        "paragraphIndex",
+        "part",
+        "reason",
+        "replacementText",
+      ]);
+    }
+    const [named] = parseTailoringResponse(
+      textReply({ changes: [{ ...billingChange(), addressesGap: "  mentoring  " }] }),
+    ).changes;
+    expect(named.addressesGap).toBe("mentoring");
   });
 
   it("raises the approval cap to 20, in the prompt and in the code together", async () => {
@@ -921,10 +1052,14 @@ describe("the gap step", () => {
   });
 
   it("raises the length ceiling to 40%, which is what lets a reworded line name anything new", async () => {
-    // MEASURED on ticket 977af13: +5% refuses about half the rewordings and
-    // not one reordering, because a reordering keeps its length by
-    // construction while naming a missing requirement costs characters. The
-    // ceiling was therefore selecting FOR word-shuffling.
+    // THE ARGUMENT IS STRUCTURAL, not a fixture count: under NEVER DROP a
+    // replacement keeps every fact of the original, and +5% of a 100-char
+    // bullet is one short word, so the only replacement that can ever fit is
+    // one that says the same things in the same space -- a reordering, which
+    // keeps its length by construction. The ceiling was a reordering filter.
+    // (The block below measures one hand-authored reply; it illustrates
+    // that, and must not be quoted as "about half" -- two of its refusals
+    // are over budget by a single character.)
     expect(DEFAULT_TAILORING_LENGTH_PERCENT).toBe(40);
     expect(maxReplacementChars(100, { mode: "within_percent", percent: 40 })).toBe(140);
     // The route runs bounded, at this figure -- the prompt the model reads
@@ -1174,10 +1309,36 @@ describe("count and mix, measured on a synthetic reply", () => {
 
   const REPLY = [...REORDERINGS, ...GAP_CLOSING, ...ADDITIONS];
 
+  /**
+   * The gap list this reply would have carried: every `addressesGap` above,
+   * listed. Passed to the resolver because a label is only written when it
+   * matches a gap the same reply listed -- see composeTailoringReason. The
+   * four reorderings name no gap, which is why eight of the twelve surviving
+   * cards carry a label and four do not.
+   */
+  const ANALYSIS: TailoringAnalysis = {
+    gaps: [
+      "payments domain ownership",
+      "idempotent payment APIs",
+      "operational ownership",
+      "financial systems experience",
+      "processor integration",
+      "mentoring",
+      "settlement reconciliation",
+      "dead-letter handling",
+    ].map((requirement) => ({
+      requirement,
+      priority: "high" as const,
+      whyItMatters: "Named in the posting.",
+    })),
+    positioning: "Payments platform engineer",
+  };
+
   function measure(percent: number) {
     const { suggestions, refusals } = resolveTailoringSuggestions(
       REPLY,
       input({ paragraphs: RESUME, lengthConstraint: { mode: "within_percent", percent } }),
+      ANALYSIS,
     );
     const added = suggestions.filter(
       (suggestion) => suggestion.operation === "insert_after",
@@ -1225,6 +1386,7 @@ describe("count and mix, measured on a synthetic reply", () => {
         paragraphs: RESUME,
         lengthConstraint: { mode: "within_percent", percent: DEFAULT_TAILORING_LENGTH_PERCENT },
       }),
+      ANALYSIS,
     );
     for (const suggestion of suggestions) {
       const text =
@@ -1247,6 +1409,7 @@ describe("count and mix, measured on a synthetic reply", () => {
         paragraphs: RESUME,
         lengthConstraint: { mode: "within_percent", percent: DEFAULT_TAILORING_LENGTH_PERCENT },
       }),
+      ANALYSIS,
     );
     // The four reorderings in this fixture deliberately name no gap -- a
     // change that closes nothing is what the prompt now argues against, and
