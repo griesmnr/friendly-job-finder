@@ -10298,8 +10298,24 @@ describe("DashboardPage", () => {
         expect(sentScanIds).toEqual([undefined, "scan-9", "scan-9"]);
       });
 
-      /** `capped: true` must say "there is more", not look finished. */
-      it("shows a 'there's more mail' note once a capped scan settles, and not while it is still stepping", async () => {
+      /**
+       * `capped: true` must say "there is more" WHILE THERE STILL IS, and
+       * that is the only state it can honestly say it in (216a3b6's
+       * adversarial review, fix 3).
+       *
+       * THE PREVIOUS VERSION OF THIS TEST PINNED A STATE THE SERVER CANNOT
+       * PRODUCE. It asserted the note on a `{complete: true, capped: true}`
+       * response; `capped` means Gmail handed back a listing page with a
+       * continuation token, and `isEmailImportScanComplete` requires that
+       * token to be NULL, so the two are mutually exclusive on the real wire.
+       * A fixture can assert anything; the server cannot send that.
+       *
+       * So the note belongs to the in-flight state, where "keep this open and
+       * it'll keep going" is simply true -- and must be GONE once the walk
+       * stops, which is the half that makes this a test rather than a
+       * rendering.
+       */
+      it("shows a 'there's more mail' note while a capped walk is still running, and drops it once the walk stops", async () => {
         const gated = gatedScanSteps();
         const scanButton = await renderWithImportMocks({ onScanStep: gated.onScanStep });
 
@@ -10310,24 +10326,133 @@ describe("DashboardPage", () => {
           overrides: { complete: false, capped: true, examinedCount: 25 },
         });
 
-        // Still visibly in progress, and the report (capped note included) is
-        // withheld until the walk stops.
-        await waitFor(() => {
-          expect(screen.getByTestId("gmail-import-progress")).toBeInTheDocument();
-        });
-        expect(screen.queryByTestId("gmail-import-capped-note")).not.toBeInTheDocument();
-
-        gated.resolveNext({
-          ok: true,
-          overrides: { complete: true, capped: true, examinedCount: 30 },
-        });
-
         await waitFor(() => {
           expect(screen.getByTestId("gmail-import-capped-note")).toBeInTheDocument();
         });
         expect(screen.getByTestId("gmail-import-capped-note")).toHaveTextContent(
           "more mail in this window than one pass could check",
         );
+        // Still visibly in progress -- capped must not look finished.
+        expect(screen.getByTestId("gmail-import-progress")).toBeInTheDocument();
+        // ...and the report is still withheld: a half-walked count must not
+        // read as the answer.
+        expect(screen.queryByTestId("gmail-import-report")).not.toBeInTheDocument();
+
+        gated.resolveNext({
+          ok: true,
+          overrides: { complete: true, capped: false, examinedCount: 30 },
+        });
+
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-report")).toBeInTheDocument();
+        });
+        expect(screen.queryByTestId("gmail-import-capped-note")).not.toBeInTheDocument();
+      });
+
+      /**
+       * THE MID-WALK FAILURE SHAPE, probed by 216a3b6's adversarial review and
+       * pinned here. It found three lies on one screen at once:
+       *
+       *   Couldn't check your inbox just now. Nothing was lost -- try again.
+       *   No applications added.                      <- reads as a CONCLUSION
+       *   Status changed on Dropbox -- Product Manager.
+       *   25 emails read.
+       *   There's more mail ... it'll keep going.     <- it will not
+       *   Done
+       *
+       * with `data-outcome="updated"` and NO list refetch -- so "Status
+       * changed on Dropbox" sat above a dashboard row still showing the old
+       * status, which is `f2cee54`'s own bug class reappearing in the failure
+       * path.
+       *
+       * The populations themselves are TRUE and stay: verdicts are persisted
+       * step by step and the status pass runs every step, so hiding the report
+       * would throw away the oversight it exists to provide. What changes is
+       * the claim it makes.
+       */
+      it("labels the report partial when the walk dies mid-way, stops concluding, and still refreshes the list for statuses it already applied", async () => {
+        const gated = gatedScanSteps();
+        let listCalls = 0;
+        const scanButton = await renderWithImportMocks({
+          onScanStep: gated.onScanStep,
+          onListApplications: async () => {
+            listCalls += 1;
+            return jsonResponse({
+              applications: [
+                makeApplication({
+                  id: "app-1",
+                  currentStatus: listCalls === 1 ? "applied" : "rejected",
+                }),
+              ],
+              pagination: { limit: 20, offset: 0, total: 1 },
+            } satisfies ListApplicationsResponse);
+          },
+        });
+
+        await waitFor(() => {
+          expect(screen.getByTestId("application-list")).toHaveTextContent("Applied");
+        });
+
+        fireEvent.click(scanButton);
+
+        // One good step: it reads 25 emails, applies a status, and reports
+        // that it is NOT finished.
+        gated.resolveNext({
+          ok: true,
+          overrides: {
+            complete: false,
+            capped: true,
+            examinedCount: 25,
+            statusUpdates: [makeStatusUpdate({ applicationId: "app-1" })],
+          },
+        });
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-progress")).toBeInTheDocument();
+        });
+
+        // ...and then the next one dies.
+        gated.resolveNext({ ok: false, status: 502, error: "gmail_unavailable" });
+
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-error")).toBeInTheDocument();
+        });
+
+        // 1. NOT A SETTLED ACCOUNT. Neither the attribute nor the headline
+        //    claims the scan reached a conclusion.
+        const report = screen.getByTestId("gmail-import-report");
+        expect(report).toHaveAttribute("data-partial", "true");
+        expect(report).toHaveAttribute("data-outcome", "partial");
+        expect(screen.getByTestId("gmail-import-report-headline")).toHaveTextContent(
+          "The scan stopped partway. This is only what it got to.",
+        );
+        expect(report).not.toHaveTextContent("No applications added.");
+
+        // 2. THE CAPPED PROMISE IS GONE. Nothing will keep going; the walk
+        //    stopped.
+        expect(screen.queryByTestId("gmail-import-capped-note")).not.toBeInTheDocument();
+
+        // 3. What it DID do is still on screen, because all of it is true --
+        //    this is the oversight the report exists for.
+        expect(
+          document.querySelector(
+            '[data-testid="gmail-import-report-line"][data-population="statuses"]',
+          ),
+        ).toHaveTextContent("Status changed on Dropbox -- Product Manager.");
+        expect(
+          document.querySelector(
+            '[data-testid="gmail-import-report-line"][data-population="examined"]',
+          ),
+        ).toHaveTextContent("25 emails read.");
+
+        // 4. AND THE LIST BELOW LEARNED ABOUT IT. The completion branch never
+        //    ran, so the failure branch has to do the notification -- without
+        //    it the row keeps its old status under a report naming the new
+        //    one.
+        await waitFor(() => {
+          expect(screen.getByTestId("application-list")).toHaveTextContent("Rejected");
+        });
+        expect(listCalls).toBeGreaterThan(1);
+        expectNoBannedNarration("report/partial");
       });
 
       /**
@@ -10987,9 +11112,11 @@ describe("DashboardPage", () => {
           ),
         );
         let listCalls = 0;
-        await renderAndScan(
+        const button = await renderAndScan(
           {
             onApprove,
+            onPendingCount: async () =>
+              jsonResponse({ pendingCount: 5 } satisfies EmailImportPendingCountResponse),
             onListApplications: async () => {
               listCalls += 1;
               const applications =
@@ -11007,6 +11134,10 @@ describe("DashboardPage", () => {
           },
           { examinedCount: 3, statusChoices: [makeStatusChoice()] },
         );
+
+        await waitFor(() => {
+          expect(button).toHaveTextContent("Update from email (5)");
+        });
 
         const choice = screen.getByTestId("gmail-status-choice");
         fireEvent.click(within(choice).getByTestId("gmail-status-choice-new-button"));
@@ -11027,7 +11158,181 @@ describe("DashboardPage", () => {
         await waitFor(() => {
           expect(screen.getAllByTestId("application-row")).toHaveLength(2);
         });
+        // The pending count drops too (review item 1.3 -- the pick path's
+        // decrement was tested and this one was not): this message is decided,
+        // which is exactly what removes it from the server's own pending set.
+        expect(button).toHaveTextContent("Update from email (4)");
         expectNoBannedNarration("choice/added-new");
+      });
+
+      /**
+       * THE FALSE SUCCESS 216a3b6's ADVERSARIAL REVIEW CAUGHT, pinned.
+       *
+       * `approveEmailImportCandidate` answers `ok: true` with
+       * `created: FALSE` for `already_tracked`/`already_approved` -- the
+       * route's own ruling that "it's already there" is the thing the user
+       * wanted to be true rather than an error. The inverted UI's first
+       * version branched on `result.ok` alone, so a dedupe hit or a stale
+       * double-press rendered **"Added as a new application."** for a create
+       * that did not happen -- a success claim on the one create path the
+       * inversion left standing.
+       *
+       * The per-row flow HAD a test for exactly this assertion ("renders an
+       * already-tracked duplicate without the Imported badge or any no-posting
+       * claim") and it was removed with the gate, which is how the behaviour
+       * moved out from under its only pin.
+       */
+      it("never claims 'added' when the server says the application was already there", async () => {
+        const onApprove = vi
+          .fn()
+          .mockImplementation(async () =>
+            jsonResponse(
+              { created: false, reason: "already_tracked", applicationId: "app-b" },
+              200,
+            ),
+          );
+        let listCalls = 0;
+        const button = await renderAndScan(
+          {
+            onApprove,
+            onPendingCount: async () =>
+              jsonResponse({ pendingCount: 5 } satisfies EmailImportPendingCountResponse),
+            onListApplications: async () => {
+              listCalls += 1;
+              return jsonResponse({
+                applications: [makeApplication({ id: "1", company: "Acme Co" })],
+                pagination: { limit: 20, offset: 0, total: 1 },
+              } satisfies ListApplicationsResponse);
+            },
+          },
+          { examinedCount: 3, statusChoices: [makeStatusChoice()] },
+        );
+
+        await waitFor(() => {
+          expect(button).toHaveTextContent("Update from email (5)");
+        });
+        const listCallsBefore = listCalls;
+
+        const choice = screen.getByTestId("gmail-status-choice");
+        fireEvent.click(within(choice).getByTestId("gmail-status-choice-new-button"));
+
+        await waitFor(() => {
+          expect(within(choice).getByTestId("gmail-status-choice-added")).toHaveAttribute(
+            "data-status",
+            "already",
+          );
+        });
+        expect(within(choice).getByTestId("gmail-status-choice-added")).toHaveTextContent(
+          "Already tracked -- this one's already on your list.",
+        );
+        // THE WHOLE CLAIM: never the create label for a create that did not
+        // happen.
+        expect(choice).not.toHaveTextContent("Added as a new application");
+
+        // Settled either way -- the choice IS decided, so the candidate
+        // buttons go and the server's pending count drops with them.
+        expect(
+          within(choice).queryByTestId("gmail-status-choice-candidate-button"),
+        ).not.toBeInTheDocument();
+        expect(button).toHaveTextContent("Update from email (4)");
+
+        // NO REFRESH: nothing changed, so there is nothing for the list below
+        // to learn. (Asserted after the count, which is the only event this
+        // path produces -- by then any refetch would have been issued.)
+        expect(listCalls).toBe(listCallsBefore);
+        expect(onApprove).toHaveBeenCalledTimes(1);
+        expectNoBannedNarration("choice/already-tracked");
+      });
+
+      /**
+       * The other outcome of the same shape: `already_approved` rather than
+       * `already_tracked`. One word apart on the wire and one sentence apart
+       * on screen, and both are "not a create".
+       */
+      it("says 'Already added.' when the server reports the candidate was already approved", async () => {
+        await renderAndScan(
+          {
+            onApprove: async () =>
+              jsonResponse(
+                { created: false, reason: "already_approved", applicationId: "app-b" },
+                200,
+              ),
+          },
+          { examinedCount: 3, statusChoices: [makeStatusChoice()] },
+        );
+
+        const choice = screen.getByTestId("gmail-status-choice");
+        fireEvent.click(within(choice).getByTestId("gmail-status-choice-new-button"));
+
+        await waitFor(() => {
+          expect(within(choice).getByTestId("gmail-status-choice-added")).toHaveAttribute(
+            "data-status",
+            "already",
+          );
+        });
+        expect(within(choice).getByTestId("gmail-status-choice-added")).toHaveTextContent(
+          "Already added.",
+        );
+        expect(choice).not.toHaveTextContent("Added as a new application");
+      });
+
+      /**
+       * THE 409 SWALLOW ON THE ADD PATH (review item 1.2 -- it lost its only
+       * pin with the removed per-row tests). `scan_already_running` is a race,
+       * not a server complaint: the button simply becomes clickable again, and
+       * no error is shown for something there is nothing to tell her about.
+       */
+      it("swallows a 409 scan_already_running on 'none of these', leaving the button clickable again", async () => {
+        let attempts = 0;
+        await renderAndScan(
+          {
+            onApprove: async () => {
+              attempts += 1;
+              if (attempts === 1) {
+                return jsonResponse({ error: "scan_already_running", message: "running" }, 409);
+              }
+              return jsonResponse(
+                {
+                  created: true,
+                  application: {
+                    id: "app-new",
+                    company: "Affirm",
+                    role: null,
+                    origin: "email",
+                    createdAt: "2026-12-22T00:00:00.000Z",
+                  },
+                  status: "rejected",
+                },
+                201,
+              );
+            },
+          },
+          { examinedCount: 3, statusChoices: [makeStatusChoice()] },
+        );
+
+        const choice = screen.getByTestId("gmail-status-choice");
+        const addButton = within(choice).getByTestId("gmail-status-choice-new-button");
+        fireEvent.click(addButton);
+
+        await waitFor(() => {
+          expect(attempts).toBe(1);
+        });
+        // Nothing said, nothing claimed, and the control is live again.
+        expect(within(choice).queryByTestId("gmail-status-choice-added")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("gmail-import-error")).not.toBeInTheDocument();
+        await waitFor(() => {
+          expect(within(choice).getByTestId("gmail-status-choice-new-button")).toBeEnabled();
+        });
+
+        // The retry is a normal click, not special-cased recovery.
+        fireEvent.click(within(choice).getByTestId("gmail-status-choice-new-button"));
+        await waitFor(() => {
+          expect(within(choice).getByTestId("gmail-status-choice-added")).toHaveAttribute(
+            "data-status",
+            "added",
+          );
+        });
+        expect(attempts).toBe(2);
       });
 
       it("shows an 'add it as a new application' failure on the choice, and leaves it retryable", async () => {
