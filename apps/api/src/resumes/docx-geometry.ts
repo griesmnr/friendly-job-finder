@@ -59,20 +59,33 @@ import {
  *      we wrote. Option 1's predictor, by contrast, is exercised by any
  *      document that HAS a box and is inert on one that does not.
  *
- *   b. THE AMOUNT IS KNOWN, NOT GUESSED, BUT ONLY AS A DIFFERENCE. The
+ *   b. A DIFFERENCE IS A BETTER CLAIM THAN AN ABSOLUTE ONE -- BUT ONLY
+ *      PARTLY, AND THE PART THAT FAILS IS THE PART THAT FIRES. The
  *      estimator below is crude on purpose (see "HOW ACCURATE", lower
  *      down) and on fixture 4's header box it puts the untouched content
  *      at 78.6pt in 79.2pt of inner height -- 0.6pt of slack, which is
- *      noise, not clearance. Absolutely it cannot tell you whether a box
- *      is full. What it CAN do is compare the same box before and after
- *      the same edit with the same estimator, where the systematic error
- *      largely cancels: "this edit added about two lines to a box with
- *      about none to spare" is a far stronger claim than "this box
- *      overflows by 24.3pt". So the warning is keyed on the DELTA --
+ *      noise, not clearance. So the warning is keyed on the DELTA:
  *      `overflows` means the content fit before this edit and does not
- *      after -- and a box that was already over-full before anyone
- *      touched it gets its own verdict rather than a warning the user can
- *      do nothing about.
+ *      after, and a box that was already over-full before anyone touched
+ *      it gets its own verdict rather than a warning the user can do
+ *      nothing about.
+ *
+ *      WHY THAT HELPS LESS THAN IT LOOKS. Systematic error cancels for
+ *      the paragraphs the edit did not touch -- they are measured
+ *      identically on both sides. It does NOT cancel for the CHANGED
+ *      paragraph, and the changed paragraph is the whole of the delta.
+ *      Measured on this module's own flagship case (the 300-character
+ *      headline in apps/api/test/docx-geometry.test.ts): moving
+ *      `AVERAGE_ADVANCE_EM` from 0.5 to 0.45 -- a realistic Calibri
+ *      lowercase average, not a stress value -- takes that paragraph from
+ *      8 wrapped lines to 7, `contentHeightAfterPt` from 103.5 to 92, and
+ *      FLIPS THE VERDICT from `overflows` to `fits`. Error in
+ *      `addedLines` scales with how much text was added, and `ceil`
+ *      quantises it a whole line at a time, so anything within about one
+ *      line of the boundary can go either way. That is what `borderline`
+ *      on TextBoxFitChange exists to say, and a consumer that renders
+ *      `overflows` as categorical without reading it is overstating this
+ *      module.
  *
  *   c. THE SIZE HAS THE SAME DOUBLE-COPY PROBLEM THE TEXT HAS, and it is
  *      worse. Spike 7506927 found text-box content exists twice --
@@ -87,17 +100,31 @@ import {
  *      consistent, by byte splicing, inside an attribute value -- for
  *      a shape type we have never once seen in a real user's file.
  *
- *   d. THE FILE DOES NOT RELIABLY SAY WHAT WORD WILL DO, so option 2
- *      cannot be verified by reasoning. Fixture 4's header box carries
- *      `<a:noAutofit/>`, which per ECMA-376 means the shape neither grows
- *      nor shrinks its text -- i.e. CLIP. Nicole's eyes say that same box
- *      in that same fixture CRAMMED. Whatever the mechanism (see
- *      `TextBoxAutofit` below for the one hypothesis worth testing),
- *      the autofit element is not trustworthy evidence of the rendered
- *      result, and option 2 needs exactly that kind of evidence to know
- *      whether growing a box reflows its neighbours or lands on top of
- *      them. The ticket required that be established EMPIRICALLY before
- *      choosing to grow, and nothing in this container can open a .docx.
+ *   d. WHAT THE FILE ACTUALLY SAYS IS NOT ENOUGH TO DECIDE ON, so option 2
+ *      cannot be settled by reasoning from the markup.
+ *
+ *      BE PRECISE ABOUT THE SPEC, because an earlier version of this
+ *      comment was not and the error pointed the wrong way. `a:noAutofit`
+ *      says NOTHING about clipping: it says the shape does not resize
+ *      itself and the text is not scaled. What governs clipping is
+ *      `a:bodyPr`'s **`vertOverflow`** attribute -- `overflow` (draw it
+ *      anyway), `ellipsis`, or `clip` -- and its default is `overflow`.
+ *      Fixture 4's `bodyPr` declares no `vertOverflow` at all, so READ BY
+ *      THE SPEC that file predicts the overflowing text is DRAWN PAST THE
+ *      SHAPE'S BOUNDS. That is not a contradiction of what Nicole saw; it
+ *      is consistent with it, and it is hypothesis (iii) in the notes she
+ *      was given -- the one under which growing the box would REMOVE a
+ *      collision rather than create one.
+ *
+ *      So why is empirical evidence still required? Because Word's
+ *      `wps` text boxes have historically clipped regardless of
+ *      `vertOverflow`, and because nothing in this container can render a
+ *      page. The spec tells us what the file ASKS FOR; it does not tell
+ *      us what this user's Word DOES, and option 2 turns entirely on
+ *      whether a taller shape reflows its neighbours or lands on top of
+ *      them. Comment #1 required that be established EMPIRICALLY before
+ *      choosing to grow. It still is. `vertOverflow` is now read into
+ *      `DocxTextBox` so the question can at least be asked of a file.
  *
  * WHAT WOULD CHANGE THE DECISION, stated so the next session does not
  * re-derive it. If Nicole opens the comparison files this ticket leaves
@@ -118,23 +145,44 @@ import {
  * average glyph advance of 0.5em and a single-line box of 1.15em, the
  * same constants spike 7506927's layout.mjs used, and it reads real
  * values out of the file for everything else it can: per-run `w:sz`,
- * per-paragraph `w:spacing` (before/after/line/lineRule), the document
- * defaults from word/styles.xml, and the box's own `bodyPr` insets.
+ * per-paragraph `w:spacing` and `w:ind`, the paragraph's `w:pStyle`
+ * resolved through its `w:basedOn` chain, `w:contextualSpacing`, the
+ * paragraph mark's own `w:rPr` for an empty paragraph, the document
+ * defaults from `w:docDefaults`, and the box's own `bodyPr` insets.
  *
- * It is deliberately better than the spike's version in two ways that
- * mattered on real markup. The spike took ONE font size per box -- the
- * first `w:sz` anywhere inside it -- so fixture 4's header box measured
- * its 10pt contact lines at 14pt; this reads the size off each run. And
- * the spike ignored paragraph spacing entirely, which on that same box is
- * 6pt after every paragraph from `w:docDefaults` -- 24pt across four
- * paragraphs, in a box with 79.2pt of inner height. Ignoring it is not a
- * rounding error.
+ * It is deliberately better than the spike's version in three ways that
+ * each cost a whole line on real markup.
  *
- * What it still cannot see: real glyph widths (a line of capitals and a
- * line of lowercase measure the same here), bold widening, kerning,
- * hyphenation, `w:contextualSpacing`, East Asian line breaking, and any
- * font substitution. Treat every absolute number it produces as "about",
- * and every comparison between two of its own numbers as sound.
+ *   - The spike took ONE font size per box -- the first `w:sz` anywhere
+ *     inside it -- so fixture 4's header box measured its 10pt contact
+ *     lines at 14pt. This reads the size off each run.
+ *   - The spike ignored paragraph spacing entirely, which on that same
+ *     box is 6pt after every paragraph from `w:docDefaults`: 24pt across
+ *     four paragraphs, in a box with 79.2pt of inner height.
+ *   - STYLE INHERITANCE AND INDENTS, added after review. Fixture 4's
+ *     Strengths paragraph is `<w:pStyle w:val="ListParagraph"/>`, and
+ *     `ListParagraph` carries `<w:ind w:left="720"/>` -- 36pt off a
+ *     219.6pt inner width. Ignoring it measured that paragraph at 5 lines
+ *     / 74.3pt where honouring it gives 6 lines / 87.9pt: one full line,
+ *     wrong, on a paragraph that nothing in the markup declares directly.
+ *     Two more of the same shape were found at the same time: an empty
+ *     spacer paragraph sized only by its paragraph-mark `w:rPr`, and a
+ *     `Heading1` whose 12pt comes from the style rather than from any
+ *     run. All three now resolve.
+ *
+ * WHAT IT STILL CANNOT SEE, listed so nobody has to find out twice: real
+ * glyph widths (a line of capitals and a line of lowercase measure the
+ * same here), bold widening, kerning, hyphenation, East Asian line
+ * breaking, font substitution, real tab stops (`w:tabs` and
+ * `w:defaultTabStop`; a tab is a flat 36pt here), indents that come from
+ * `w:numPr` via word/numbering.xml rather than from `w:ind`, table-cell
+ * and frame geometry, and `w:keepNext`/page breaking of any kind.
+ *
+ * SO: treat every absolute number it produces as "about". Treat a
+ * comparison between two of its own numbers as better than an absolute
+ * one but NOT as sound -- see (b) above for the measured case where a
+ * plausible change to one constant flips a verdict -- and read
+ * `borderline` before rendering a verdict as categorical.
  */
 
 /** DrawingML's unit: 914400 per inch, so 12700 per point. */
@@ -204,20 +252,30 @@ const FALLBACK_FONT_HALF_POINTS = 22;
  *    never sized on purpose is a better candidate for growing later than
  *    one they did.
  *
- * READ THE CAVEAT BEFORE TRUSTING ANY OF THAT. Fixture 4's header box is
- * `"none"` and Nicole saw it CRAM, not clip. The hypothesis worth testing
- * -- and it is only a hypothesis, nothing here has seen a rendered page --
- * is that Word draws a `noAutofit` shape's overflowing text OUTSIDE the
- * shape's bounds: the box's fill stops at 86.4pt while the text carries on
- * down over whatever is beneath it, which would read as "crammed and
- * illegible" and would also mean the collision the ticket is afraid of has
- * ALREADY happened in today's output. If that is what she is seeing, then
- * growing the box REMOVES a collision instead of causing one, and option 2
- * gets much more attractive. That is precisely why the artifacts this
- * ticket leaves for her to open exist, and precisely why this module does
- * not act on a guess about it.
+ * NONE OF THESE FOUR SAYS WHETHER OVERFLOWING TEXT IS DRAWN. That is
+ * `vertOverflow`'s job (see `TextBoxVertOverflow`), and fixture 4 declares
+ * none, i.e. asks for `"overflow"` -- text drawn past the shape's bounds,
+ * down over whatever is beneath it. Which is consistent with Nicole seeing
+ * "crammed and illegible" rather than a tidy truncation, and means the
+ * collision this ticket is afraid of may ALREADY be happening in today's
+ * output. If so, growing the box REMOVES a collision instead of causing
+ * one, and option 2 gets much more attractive.
+ *
+ * It is still only a reading of the file. Word's `wps` text boxes have
+ * historically clipped regardless of `vertOverflow`, nothing here has seen
+ * a rendered page, and that is exactly why the artifacts this ticket
+ * leaves for Nicole to open exist -- and why this module does not act on
+ * a guess about it.
  */
 export type TextBoxAutofit = "none" | "shape" | "text" | "unspecified";
+
+/**
+ * `a:bodyPr`'s `vertOverflow`. THE ATTRIBUTE THAT ACTUALLY DECIDES whether
+ * text past the bottom of a shape is drawn -- which `a:noAutofit` does
+ * not, however much it reads as though it should. Schema default
+ * `"overflow"`.
+ */
+export type TextBoxVertOverflow = "overflow" | "ellipsis" | "clip";
 
 /** Which of a text box's two physical copies a measurement came from. */
 export type TextBoxBranch =
@@ -243,6 +301,20 @@ export interface DocxTextBox {
   /** Offset of `</w:txbxContent>`. */
   contentEnd: number;
   autofit: TextBoxAutofit;
+  /**
+   * `a:bodyPr`'s `vertOverflow`, which is what ACTUALLY governs whether
+   * overflowing text is drawn: `"overflow"` draws it past the shape's
+   * bounds, `"clip"` does not draw it, `"ellipsis"` truncates with one.
+   * The schema default is `"overflow"`, and this reports `"overflow"`
+   * when the attribute is absent because that is what the file is asking
+   * for -- see the header's point (d), and the warning there that Word's
+   * `wps` boxes have historically clipped whatever the file asks.
+   *
+   * NOT used to decide a verdict. It is read so the question "what does
+   * this file actually say" has an answer in the data rather than in a
+   * comment that turned out to be wrong.
+   */
+  vertOverflow: TextBoxVertOverflow;
   /**
    * `<a:normAutofit fontScale="62500"/>` -> 62.5. Null when there is no
    * scale. NOT a prediction: Word WRITES this value when it has already
@@ -273,6 +345,61 @@ export const DEFAULT_LAYOUT_DEFAULTS: DocxLayoutDefaults = {
   lineMultiple: 1,
 };
 
+/**
+ * One paragraph style's layout-relevant properties, with its `w:basedOn`
+ * chain already collapsed into it. Every field is nullable because "this
+ * style says nothing about it" and "this style says zero" are different
+ * answers -- a `w:spacing w:after="0"` must beat the document default,
+ * where a style that is silent must not.
+ */
+export interface DocxParagraphStyle {
+  fontHalfPoints: number | null;
+  spaceBeforeTwips: number | null;
+  spaceAfterTwips: number | null;
+  lineMultiple: number | null;
+  exactLinePt: number | null;
+  indentLeftTwips: number | null;
+  indentRightTwips: number | null;
+  /** Positive for `w:firstLine`, negative for `w:hanging`. */
+  indentFirstLineTwips: number | null;
+  contextualSpacing: boolean | null;
+}
+
+/**
+ * Everything word/styles.xml contributes to a measurement: the document
+ * defaults, and the paragraph styles a `w:pStyle` can name.
+ *
+ * WHY THE STYLE TABLE EXISTS AT ALL (added after the fable review of this
+ * ticket). Fixture 4's Strengths paragraph declares nothing but
+ * `<w:pStyle w:val="ListParagraph"/>`; the 36pt left indent that decides
+ * how it wraps lives in the style. Measuring it at full width gave 5 lines
+ * / 74.3pt where the truth is 6 lines / 87.9pt -- one whole line of error
+ * on a paragraph whose own markup is a single element. The same gap sized
+ * an empty spacer paragraph and a styled heading at the document default
+ * rather than at the size their style sets.
+ */
+export interface DocxLayoutModel {
+  defaults: DocxLayoutDefaults;
+  /** styleId -> resolved style. `w:basedOn` chains are already collapsed. */
+  styles: Map<string, DocxParagraphStyle>;
+}
+
+/** What a package with no word/styles.xml contributes: Word's own values. */
+export const EMPTY_LAYOUT_MODEL: DocxLayoutModel = {
+  defaults: DEFAULT_LAYOUT_DEFAULTS,
+  styles: new Map(),
+};
+
+/**
+ * How far a `w:basedOn` chain is followed before giving up.
+ *
+ * A cycle in `w:basedOn` is invalid and Word rejects it, but this module
+ * reads files it did not write, and an unbounded walk over a cycle does
+ * not return. Ten is far past any real chain (Word's own deepest built-in
+ * chain is three) and the cap is a guard, not a policy.
+ */
+const MAX_STYLE_CHAIN = 10;
+
 /** The estimated fill of one text box at one moment. */
 export interface TextBoxFill {
   boxIndex: number;
@@ -285,6 +412,14 @@ export interface TextBoxFill {
   lines: number;
   /** Estimated total height of that content, paragraph spacing included. */
   contentHeightPt: number;
+  /**
+   * The tallest single line in the box, in points. Carried because it is
+   * the unit the estimator's error comes in: `ceil` quantises every
+   * paragraph's wrap to a whole line, so a verdict decided by less than
+   * this much is a verdict that a plausible change to one constant would
+   * reverse. See `TextBoxFitChange.borderline`. Zero for an empty box.
+   */
+  tallestLinePt: number;
   /** Counted paragraph indices in this box; empty for a fallback copy. */
   paragraphIndexes: number[];
 }
@@ -339,6 +474,25 @@ export interface TextBoxFitChange {
    */
   overflowPt: number;
   /**
+   * THE VERDICT IS WITHIN ONE LINE OF FLIPPING, so it must not be rendered
+   * as categorical. True when the content height ends up closer to the
+   * inner height than the box's tallest line, which is the granularity
+   * the estimator actually has.
+   *
+   * THIS IS NOT CAUTION, IT IS A MEASUREMENT. Moving `AVERAGE_ADVANCE_EM`
+   * from 0.5 to 0.45 -- a realistic Calibri lowercase average -- flips
+   * this module's own flagship case from `overflows` to `fits` (see the
+   * module header, point (b)). Error in the delta scales with how much
+   * text the edit added, so the cases nearest the boundary are exactly
+   * the ones most likely to be wrong. A consumer that shows the user
+   * "this will not fit" on a borderline change is overstating what was
+   * measured; "this may not fit" is what was measured.
+   *
+   * False for `fits` with room to spare, for `grows_to_fit`, and for
+   * `unknown` -- where there is no boundary to be near.
+   */
+  borderline: boolean;
+  /**
    * The counted paragraphs in this box AS THEY WERE NUMBERED BEFORE THE
    * EDIT, so a caller can map the warning back to the review cards the
    * user is looking at -- the suggestion id is `part#paragraphIndex`.
@@ -375,6 +529,105 @@ export function readLayoutDefaults(stylesXml: string | null): DocxLayoutDefaults
     spaceBeforeTwips: spacing.beforeTwips ?? 0,
     spaceAfterTwips: spacing.afterTwips ?? 0,
     lineMultiple: spacing.lineMultiple ?? 1,
+  };
+}
+
+/**
+ * Read word/styles.xml into everything a measurement needs from it.
+ *
+ * ONE LEVEL WOULD NOT HAVE BEEN ENOUGH. `ListParagraph` is
+ * `w:basedOn="Normal"`, and a template's own list style is routinely
+ * based on `ListParagraph` in turn, so a one-level lookup finds the
+ * indent on a Word-generated file and misses it on a real template. The
+ * chain is followed to `MAX_STYLE_CHAIN`, nearer wins, and the result is
+ * cached per style id so a document with fifty bullets resolves the chain
+ * once.
+ */
+export function readLayoutModel(stylesXml: string | null): DocxLayoutModel {
+  if (stylesXml === null) return EMPTY_LAYOUT_MODEL;
+  const defaults = readLayoutDefaults(stylesXml);
+
+  /** Raw `<w:style>` bodies by id, before any chain is followed. */
+  const raw = new Map<string, { body: string; basedOn: string | null }>();
+  for (const match of stylesXml.matchAll(
+    /<w:style\b([^>]*)>([\s\S]*?)<\/w:style>/g,
+  )) {
+    const attrs = match[1] ?? "";
+    const body = match[2] ?? "";
+    // `w:type="paragraph"` is the default when the attribute is absent,
+    // and a character or table style cannot be named by `w:pStyle`
+    // anyway, so an id collision between the two kinds is not possible.
+    const type = /\bw:type="(\w+)"/.exec(attrs)?.[1] ?? "paragraph";
+    if (type !== "paragraph") continue;
+    const id = /\bw:styleId="([^"]*)"/.exec(attrs)?.[1];
+    if (id === undefined) continue;
+    raw.set(id, { body, basedOn: /<w:basedOn w:val="([^"]*)"\s*\/?>/.exec(body)?.[1] ?? null });
+  }
+
+  const resolved = new Map<string, DocxParagraphStyle>();
+  for (const id of raw.keys()) {
+    resolved.set(id, resolveStyleChain(id, raw));
+  }
+  return { defaults, styles: resolved };
+}
+
+function resolveStyleChain(
+  startId: string,
+  raw: ReadonlyMap<string, { body: string; basedOn: string | null }>,
+): DocxParagraphStyle {
+  const merged: DocxParagraphStyle = {
+    fontHalfPoints: null,
+    spaceBeforeTwips: null,
+    spaceAfterTwips: null,
+    lineMultiple: null,
+    exactLinePt: null,
+    indentLeftTwips: null,
+    indentRightTwips: null,
+    indentFirstLineTwips: null,
+    contextualSpacing: null,
+  };
+  const seen = new Set<string>();
+  let id: string | null = startId;
+  for (let depth = 0; id !== null && depth < MAX_STYLE_CHAIN; depth++) {
+    if (seen.has(id)) break;
+    seen.add(id);
+    const entry: { body: string; basedOn: string | null } | undefined = raw.get(id);
+    if (entry === undefined) break;
+    // NEARER WINS: only fill a field the nearer style left unset, so the
+    // walk outward never overwrites something already decided.
+    const level = readStyleProperties(entry.body);
+    for (const key of Object.keys(merged) as (keyof DocxParagraphStyle)[]) {
+      if (merged[key] === null && level[key] !== null) {
+        // biome-ignore lint/suspicious/noExplicitAny: a key-wise merge of one homogeneous shape; the keyof above is the type safety.
+        (merged as any)[key] = level[key];
+      }
+    }
+    id = entry.basedOn;
+  }
+  return merged;
+}
+
+/** One style's own contribution, before its `w:basedOn` is consulted. */
+function readStyleProperties(body: string): DocxParagraphStyle {
+  // A style's `<w:pPr>` and its `<w:rPr>` are siblings, and the `<w:rPr>`
+  // is where a paragraph style's font size lives (Heading1's 12pt in
+  // fixture 4 is `<w:rPr><w:sz w:val="24"/></w:rPr>`).
+  const pPr = /<w:pPr>([\s\S]*?)<\/w:pPr>/.exec(body)?.[1] ?? "";
+  const rPr = /<w:rPr>([\s\S]*?)<\/w:rPr>/.exec(body)?.[1] ?? "";
+  const spacing = readSpacing(pPr);
+  const indent = readIndent(pPr);
+  return {
+    fontHalfPoints: readHalfPoints(rPr),
+    spaceBeforeTwips: spacing.beforeTwips,
+    spaceAfterTwips: spacing.afterTwips,
+    lineMultiple: spacing.lineMultiple,
+    exactLinePt: spacing.exactLinePt,
+    indentLeftTwips: indent.leftTwips,
+    indentRightTwips: indent.rightTwips,
+    indentFirstLineTwips: indent.firstLineTwips,
+    contextualSpacing: /<w:contextualSpacing(?:\s[^>]*)?\/?>/.test(pPr)
+      ? !/<w:contextualSpacing[^>]*w:val="(?:0|false)"/.test(pPr)
+      : null,
   };
 }
 
@@ -453,10 +706,19 @@ export function findTextBoxes(xml: string): DocxTextBox[] {
         }
         continue;
       case "v:textbox": {
-        // VML keeps its insets on the text box, not on the shape.
+        // VML keeps its insets on the text box, not on the shape -- AND
+        // this is where Word actually writes fit-to-text:
+        // `<v:textbox style="mso-fit-shape-to-text:t">`, not in the
+        // enclosing `v:shape`'s own `style=`. Reading only the shape (as
+        // this did until review) made a real Word fallback twin with
+        // fit-to-text report `"unspecified"`. Both places are read now,
+        // because either is expressible and neither costs anything.
         const shape = shapes[shapes.length - 1];
         if (shape !== undefined && shape.kind === "vml" && tag.kind !== "close") {
           shape.insets = readVmlInsets(tag.attrs);
+          if (hasVmlFitToText(/\bstyle="([^"]*)"/.exec(tag.attrs)?.[1] ?? "")) {
+            shape.vmlFitToText = true;
+          }
         }
         continue;
       }
@@ -485,6 +747,7 @@ export function findTextBoxes(xml: string): DocxTextBox[] {
         const shape = shapes[shapes.length - 1];
         if (shape !== undefined && shape.kind === "dml" && tag.kind !== "close") {
           shape.insets = readEmuInsets(tag.attrs);
+          shape.vertOverflow = readVertOverflow(tag.attrs);
           // The self-closing form declares no autofit at all, which is a
           // real and different state from `<a:noAutofit/>`.
           if (tag.kind === "void") shape.autofit = { autofit: "unspecified", scale: null };
@@ -509,6 +772,7 @@ export function findTextBoxes(xml: string): DocxTextBox[] {
               contentStart: tag.end,
               contentEnd: -1,
               autofit: "unspecified",
+              vertOverflow: "overflow",
               fontScalePercent: null,
               innerWidthPt: null,
               innerHeightPt: null,
@@ -557,7 +821,7 @@ export function findTextBoxes(xml: string): DocxTextBox[] {
 export function measureTextBoxFill(
   xml: string,
   walk: DocxWalk,
-  defaults: DocxLayoutDefaults,
+  model: DocxLayoutModel,
 ): TextBoxFill[] {
   const boxes = findTextBoxes(xml);
   if (boxes.length === 0) return [];
@@ -571,25 +835,54 @@ export function measureTextBoxFill(
     innerHeightPt: box.innerHeightPt,
     lines: 0,
     contentHeightPt: 0,
+    tallestLinePt: 0,
     paragraphIndexes: [],
   }));
 
-  const attach = (paragraph: DocxWalkParagraph): void => {
+  // GROUPED BY BOX FIRST, measured second, because `w:contextualSpacing`
+  // needs to know what sits either side of a paragraph and the walk hands
+  // them over in document order across the whole part. Grouping is also
+  // what makes "either side" mean "inside the same box", which is the
+  // right reading: a paragraph outside the box is not its neighbour for
+  // spacing purposes any more than it is for wrapping.
+  const members = new Map<number, DocxWalkParagraph[]>();
+  for (const paragraph of [...walk.paragraphs, ...walk.fallbackParagraphs]) {
     const index = innermostBoxFor(boxes, paragraph.elementStart);
-    if (index === null) return;
+    if (index === null) continue;
+    const list = members.get(index);
+    if (list === undefined) members.set(index, [paragraph]);
+    else list.push(paragraph);
+  }
+
+  for (const [index, paragraphs] of members) {
     const box = boxes[index];
     const fill = fills[index];
-    if (box === undefined || fill === undefined) return;
-    const estimate = estimateParagraphFill(paragraph, box.innerWidthPt, defaults);
-    fill.lines += estimate.lines;
-    fill.contentHeightPt += estimate.heightPt;
-    if (paragraph.paragraphIndex >= 0) fill.paragraphIndexes.push(paragraph.paragraphIndex);
-  };
+    if (box === undefined || fill === undefined) continue;
+    // Document order within the box, which the two source lists do not
+    // preserve between them (the fallback copies come after every counted
+    // paragraph) even though each is ordered on its own.
+    paragraphs.sort((a, b) => a.elementStart - b.elementStart);
+    const styleIds = paragraphs.map(
+      (paragraph) => /<w:pStyle w:val="([^"]*)"\s*\/?>/.exec(paragraph.pPrXml ?? "")?.[1] ?? null,
+    );
+    for (let i = 0; i < paragraphs.length; i++) {
+      const paragraph = paragraphs[i];
+      if (paragraph === undefined) continue;
+      const estimate = estimateParagraphFill(paragraph, box.innerWidthPt, model, {
+        previousStyleId: i === 0 ? null : (styleIds[i - 1] ?? null),
+        nextStyleId: i === paragraphs.length - 1 ? null : (styleIds[i + 1] ?? null),
+      });
+      fill.lines += estimate.lines;
+      fill.contentHeightPt += estimate.heightPt;
+      fill.tallestLinePt = Math.max(fill.tallestLinePt, estimate.lineHeightPt);
+      if (paragraph.paragraphIndex >= 0) fill.paragraphIndexes.push(paragraph.paragraphIndex);
+    }
+  }
 
-  for (const paragraph of walk.paragraphs) attach(paragraph);
-  for (const paragraph of walk.fallbackParagraphs) attach(paragraph);
-
-  for (const fill of fills) fill.contentHeightPt = roundTenth(fill.contentHeightPt);
+  for (const fill of fills) {
+    fill.contentHeightPt = roundTenth(fill.contentHeightPt);
+    fill.tallestLinePt = roundTenth(fill.tallestLinePt);
+  }
   return fills;
 }
 
@@ -628,6 +921,7 @@ export function compareTextBoxFill(
       linesBefore: then.lines,
       linesAfter: now.lines,
       addedLines: now.lines - then.lines,
+      borderline: isBorderline(verdict, innerHeightPt, now.contentHeightPt, now.tallestLinePt),
       // Reported only where it means something. A box that grows itself has
       // no overflow however tall its content gets, and a box with no
       // declared height has nothing to be over.
@@ -640,6 +934,28 @@ export function compareTextBoxFill(
   }
   return changes;
 }
+
+/** One paragraph's estimated contribution to the box it sits in. */
+export interface ParagraphFill {
+  lines: number;
+  /** One line of this paragraph, which is what "about one line" means. */
+  lineHeightPt: number;
+  heightPt: number;
+}
+
+/**
+ * The style ids either side of a paragraph, which is all
+ * `w:contextualSpacing` needs to know -- it suppresses space only BETWEEN
+ * paragraphs of the SAME style, so an isolated paragraph keeps its
+ * spacing whatever it declares. Null means "no sibling that side", which
+ * never matches a style id and so never suppresses.
+ */
+export interface ParagraphNeighbours {
+  previousStyleId: string | null;
+  nextStyleId: string | null;
+}
+
+const NO_NEIGHBOURS: ParagraphNeighbours = { previousStyleId: null, nextStyleId: null };
 
 /**
  * Estimate one paragraph's wrapped line count and height.
@@ -654,11 +970,34 @@ export function compareTextBoxFill(
 export function estimateParagraphFill(
   paragraph: DocxWalkParagraph,
   innerWidthPt: number | null,
-  defaults: DocxLayoutDefaults,
-): { lines: number; heightPt: number } {
-  const spacing = readSpacing(paragraph.pPrXml ?? "");
-  const beforePt = (spacing.beforeTwips ?? defaults.spaceBeforeTwips) / TWIPS_PER_POINT;
-  const afterPt = (spacing.afterTwips ?? defaults.spaceAfterTwips) / TWIPS_PER_POINT;
+  model: DocxLayoutModel,
+  neighbours: ParagraphNeighbours = NO_NEIGHBOURS,
+): ParagraphFill {
+  const defaults = model.defaults;
+  // THE PARAGRAPH'S OWN `<w:pPr>`, CUT AT `<w:pPrChange>`. A tracked
+  // properties change carries a NESTED `<w:pPr>` holding what the
+  // properties USED to be, and every regex below takes its first match --
+  // so without this cut a paragraph whose live properties are silent
+  // would be measured with the values someone deleted.
+  const pPrXml = livePPr(paragraph.pPrXml);
+  const styleId = /<w:pStyle w:val="([^"]*)"\s*\/?>/.exec(pPrXml)?.[1] ?? null;
+  const style = styleId === null ? undefined : model.styles.get(styleId);
+
+  const spacing = readSpacing(pPrXml);
+  const indent = readIndent(pPrXml);
+  const beforeTwips =
+    spacing.beforeTwips ?? style?.spaceBeforeTwips ?? defaults.spaceBeforeTwips;
+  const afterTwips = spacing.afterTwips ?? style?.spaceAfterTwips ?? defaults.spaceAfterTwips;
+
+  // `w:contextualSpacing` is "don't add space BETWEEN paragraphs of the
+  // same style", so it needs the neighbours and suppresses only the side
+  // that faces one. Word's own `ListParagraph` carries it, which is why a
+  // bulleted list in a text box is not 6pt-per-bullet taller than it looks.
+  const contextual = readContextualSpacing(pPrXml) ?? style?.contextualSpacing ?? false;
+  const beforePt =
+    (contextual && neighbours.previousStyleId === styleId ? 0 : beforeTwips) / TWIPS_PER_POINT;
+  const afterPt =
+    (contextual && neighbours.nextStyleId === styleId ? 0 : afterTwips) / TWIPS_PER_POINT;
 
   // Segments: a `<w:br/>` or `<w:cr/>` ends a line whatever the width is,
   // so each segment wraps independently and contributes at least one line.
@@ -678,8 +1017,9 @@ export function estimateParagraphFill(
    * flipped the verdict on an untouched box from "fits" to "overflows".
    */
   let maxFontPt: number | null = null;
+  const inheritedHalfPoints = style?.fontHalfPoints ?? defaults.fontHalfPoints;
   for (const piece of paragraph.pieces) {
-    const fontPt = (readHalfPoints(piece.run?.rPr ?? "") ?? defaults.fontHalfPoints) / 2;
+    const fontPt = (readHalfPoints(piece.run?.rPr ?? "") ?? inheritedHalfPoints) / 2;
     const visible = piece.textEnd - piece.textStart;
     if (piece.kind === "atom") {
       if (paragraph.text[piece.textStart] === "\n") {
@@ -693,22 +1033,107 @@ export function estimateParagraphFill(
     addAdvance(segments, visible * fontPt * AVERAGE_ADVANCE_EM);
   }
 
-  // An empty paragraph still occupies one line, at the default size.
-  const lineFontPt = maxFontPt ?? defaults.fontHalfPoints / 2;
+  // AN EMPTY PARAGRAPH STILL OCCUPIES A LINE, and its height comes from
+  // the PARAGRAPH MARK's own `w:rPr` -- `<w:pPr><w:rPr><w:sz w:val="4"/>`
+  // is how a template writes a 2pt spacer, and measuring that at the 11pt
+  // document default overstates it by more than five times.
+  const lineFontPt =
+    maxFontPt ?? (readHalfPoints(paragraphMarkRPr(pPrXml)) ?? inheritedHalfPoints) / 2;
   const lineHeightPt =
     spacing.exactLinePt ??
-    lineFontPt * SINGLE_LINE_BOX_EM * (spacing.lineMultiple ?? defaults.lineMultiple);
+    style?.exactLinePt ??
+    lineFontPt *
+      SINGLE_LINE_BOX_EM *
+      (spacing.lineMultiple ?? style?.lineMultiple ?? defaults.lineMultiple);
+
+  // INDENTS NARROW THE LINE, and `w:firstLine`/`w:hanging` narrow only the
+  // first one -- a hanging indent makes line 1 WIDER than the rest, which
+  // is why the two widths are tracked separately rather than averaged.
+  const leftPt = (indent.leftTwips ?? style?.indentLeftTwips ?? 0) / TWIPS_PER_POINT;
+  const rightPt = (indent.rightTwips ?? style?.indentRightTwips ?? 0) / TWIPS_PER_POINT;
+  const firstPt =
+    (indent.firstLineTwips ?? style?.indentFirstLineTwips ?? 0) / TWIPS_PER_POINT;
+  const bodyWidthPt = innerWidthPt === null ? null : innerWidthPt - leftPt - rightPt;
+  const firstWidthPt = bodyWidthPt === null ? null : bodyWidthPt - firstPt;
 
   let lines = 0;
   for (const advance of segments) {
-    if (innerWidthPt === null || innerWidthPt <= 0) {
-      lines += 1;
-      continue;
-    }
-    lines += Math.max(1, Math.ceil(advance / innerWidthPt));
+    lines += wrapCount(advance, firstWidthPt, bodyWidthPt);
   }
 
-  return { lines, heightPt: beforePt + lines * lineHeightPt + afterPt };
+  return { lines, lineHeightPt, heightPt: beforePt + lines * lineHeightPt + afterPt };
+}
+
+/**
+ * How many lines an advance of `advancePt` takes when the first line is
+ * `firstWidthPt` wide and every line after it is `bodyWidthPt`.
+ *
+ * A null or non-positive width means there is nothing to wrap against --
+ * a shape with no declared size, or an indent wider than the box -- and
+ * the honest answer there is one line rather than a guessed one or a
+ * division by zero.
+ */
+function wrapCount(
+  advancePt: number,
+  firstWidthPt: number | null,
+  bodyWidthPt: number | null,
+): number {
+  if (firstWidthPt === null || bodyWidthPt === null) return 1;
+  if (firstWidthPt <= 0 || bodyWidthPt <= 0) return 1;
+  if (advancePt <= firstWidthPt) return 1;
+  return 1 + Math.ceil((advancePt - firstWidthPt) / bodyWidthPt);
+}
+
+/**
+ * The paragraph's LIVE properties: everything before `<w:pPrChange>`.
+ * See estimateParagraphFill's use of it for why the cut is needed.
+ */
+function livePPr(pPrXml: string | null): string {
+  if (pPrXml === null) return "";
+  const change = pPrXml.indexOf("<w:pPrChange");
+  return change === -1 ? pPrXml : pPrXml.slice(0, change);
+}
+
+/**
+ * The PARAGRAPH MARK's run properties -- `<w:pPr><w:rPr>...</w:rPr>` --
+ * which is a different thing from any run's `<w:rPr>` and is the only
+ * thing that sizes a paragraph with no runs in it at all.
+ */
+function paragraphMarkRPr(pPrXml: string): string {
+  return /<w:rPr>([\s\S]*?)<\/w:rPr>/.exec(pPrXml)?.[1] ?? "";
+}
+
+/** `<w:ind>` in twips. `w:start`/`w:end` are the strict-namespace spellings. */
+function readIndent(xml: string): {
+  leftTwips: number | null;
+  rightTwips: number | null;
+  firstLineTwips: number | null;
+} {
+  const tag = /<w:ind\b[^>]*\/?>/.exec(xml)?.[0] ?? "";
+  const read = (...names: string[]): number | null => {
+    for (const name of names) {
+      const raw = new RegExp(`\\bw:${name}="(-?\\d+)"`).exec(tag)?.[1];
+      if (raw !== undefined) return Number(raw);
+    }
+    return null;
+  };
+  const firstLine = read("firstLine");
+  const hanging = read("hanging");
+  return {
+    leftTwips: read("left", "start"),
+    rightTwips: read("right", "end"),
+    // A hanging indent pulls the FIRST line left, i.e. gives it more
+    // width, so it is the negative of a first-line indent. Word ignores
+    // `w:firstLine` when `w:hanging` is present, and so does this.
+    firstLineTwips: hanging !== null ? -hanging : firstLine,
+  };
+}
+
+/** `<w:contextualSpacing/>`, with its `w:val="0"` off-switch honoured. */
+function readContextualSpacing(xml: string): boolean | null {
+  const tag = /<w:contextualSpacing\b[^>]*\/?>/.exec(xml)?.[0];
+  if (tag === undefined) return null;
+  return !/w:val="(?:0|false)"/.test(tag);
 }
 
 // --------------------------------------------------------------------------
@@ -721,6 +1146,7 @@ interface MutableShape {
   extentFromShape?: boolean;
   insets: { leftPt: number; rightPt: number; topPt: number; bottomPt: number } | null;
   autofit: { autofit: TextBoxAutofit; scale: number | null } | null;
+  vertOverflow?: TextBoxVertOverflow | null;
   /** VML stores its size in the `style` attribute, already in points. */
   sizePt?: { widthPt: number; heightPt: number } | null;
   /** VML's `mso-fit-shape-to-text:t`, the VML spelling of `spAutoFit`. */
@@ -744,6 +1170,8 @@ function applyShapeGeometry(box: DocxTextBox, shape: MutableShape | null): void 
   const heightPt =
     shape?.sizePt?.heightPt ?? (shape?.extent != null ? shape.extent.cyEmu / EMU_PER_POINT : null);
   box.autofit = shape?.vmlFitToText === true ? "shape" : (shape?.autofit?.autofit ?? "unspecified");
+  // Absent means the schema default, which is "overflow" -- NOT "clip".
+  box.vertOverflow = shape?.vertOverflow ?? "overflow";
   box.fontScalePercent = shape?.autofit?.scale ?? null;
   box.innerWidthPt = widthPt === null ? null : roundTenth(widthPt - insets.leftPt - insets.rightPt);
   box.innerHeightPt =
@@ -765,6 +1193,26 @@ function innermostBoxFor(boxes: readonly DocxTextBox[], offset: number): number 
   return best;
 }
 
+/**
+ * Is this verdict within one line of being the other one?
+ *
+ * ONE LINE IS THE RIGHT UNIT because that is the estimator's actual
+ * granularity: `wrapCount` rounds every paragraph UP to a whole line, so
+ * a single character of error in the advance can move a paragraph's
+ * height by a full `lineHeightPt` and nothing finer than that is
+ * meaningful. `grows_to_fit` and `unknown` have no boundary to be near.
+ */
+function isBorderline(
+  verdict: TextBoxFitVerdict,
+  innerHeightPt: number | null,
+  contentHeightPt: number,
+  tallestLinePt: number,
+): boolean {
+  if (verdict === "grows_to_fit" || verdict === "unknown") return false;
+  if (innerHeightPt === null || tallestLinePt <= 0) return false;
+  return Math.abs(contentHeightPt - innerHeightPt) < tallestLinePt;
+}
+
 function fitVerdict(
   autofit: TextBoxAutofit,
   innerHeightPt: number | null,
@@ -783,6 +1231,16 @@ function readAutofit(tag: ScannedTag): { autofit: TextBoxAutofit; scale: number 
   const scale = /\bfontScale="(\d+)"/.exec(tag.attrs)?.[1];
   // `fontScale` is in thousandths of a percent: 62500 is 62.5%.
   return { autofit: "text", scale: scale === undefined ? null : Number(scale) / 1000 };
+}
+
+function readVertOverflow(attrs: string): TextBoxVertOverflow {
+  const raw = /\bvertOverflow="(\w+)"/.exec(attrs)?.[1];
+  return raw === "clip" || raw === "ellipsis" ? raw : "overflow";
+}
+
+/** VML's spelling of `<a:spAutoFit/>`, wherever the style string came from. */
+function hasVmlFitToText(style: string): boolean {
+  return /(^|;)\s*mso-fit-shape-to-text\s*:\s*t\b/.test(style);
 }
 
 function readEmuExtent(attrs: string): { cxEmu: number; cyEmu: number } | null {
@@ -827,7 +1285,7 @@ function readVmlShape(
     insets: readVmlInsets(""),
     autofit: null,
     sizePt: widthPt === null || heightPt === null ? null : { widthPt, heightPt },
-    vmlFitToText: /(^|;)\s*mso-fit-shape-to-text\s*:\s*t\b/.test(style),
+    vmlFitToText: hasVmlFitToText(style),
   };
 }
 

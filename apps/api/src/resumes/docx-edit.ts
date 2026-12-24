@@ -1,10 +1,10 @@
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import {
-  type DocxLayoutDefaults,
+  type DocxLayoutModel,
   type TextBoxFitChange,
   compareTextBoxFill,
   measureTextBoxFill,
-  readLayoutDefaults,
+  readLayoutModel,
 } from "./docx-geometry.js";
 import {
   type AnchorPPrMutation,
@@ -652,10 +652,12 @@ export function applyApprovedTailoring(
 }
 
 /**
- * The part the document's default font size and paragraph spacing live in.
- * Optional in principle; present in every package Word writes, and absent
- * from the in-memory test fixtures, which is why its absence is handled
- * rather than asserted.
+ * The part the document's default font size and paragraph spacing live
+ * in, and the paragraph styles a `w:pStyle` names. Optional in principle;
+ * present in every package Word writes, and absent from the in-memory
+ * test fixtures, which is why its absence is handled rather than
+ * asserted -- a resume whose styles part is missing is measured against
+ * Word's own defaults rather than refused.
  */
 const STYLES_XML_PART = "word/styles.xml";
 
@@ -693,12 +695,12 @@ function reportTextBoxFit(
   if (!hasTextBox) return [];
 
   const stylesPart = files[STYLES_XML_PART];
-  const defaults: DocxLayoutDefaults = readLayoutDefaults(
+  const model: DocxLayoutModel = readLayoutModel(
     stylesPart === undefined ? null : strFromU8(stylesPart),
   );
   const changes = compareTextBoxFill(
-    measureTextBoxFill(originalXml, before, defaults),
-    measureTextBoxFill(editedXml, after, defaults),
+    measureTextBoxFill(originalXml, before, model),
+    measureTextBoxFill(editedXml, after, model),
   );
   return changes.filter(
     (change) =>
