@@ -20,14 +20,43 @@
 // with bullets, education and a skills line". See CLAUDE.md's RTK section
 // for why that distinction is enforced by hand rather than by grep.
 //
-// CALIBRATED TO HER STARTING POINT, DELIBERATELY. Her run began at skills
-// 80 / depth 85 / domain 30 / keywords 68. The pairing below aims at that
-// profile rather than at a high or a low score: a candidate who can plainly
-// do the work (high skills, deep experience) in an ADJACENT domain they have
-// never worked in (low domain fit), describing it in their own vocabulary
-// rather than the posting's (middling keyword coverage). A pairing that
-// started at 90 or at 40 could not show the same drop even if the same
-// mechanism were at work.
+// IT IS NOT CALIBRATED TO HER STARTING POINT, AND AN EARLIER VERSION OF THIS
+// COMMENT CLAIMED IT WAS. That claim was written as an intention before the
+// pairing had ever been scored, and it was left standing after the scoring
+// contradicted it -- which made the fixture's own header the strongest
+// argument for a conclusion the fixture cannot support. The measured
+// profile, pooled over the fifteen baseline samples in
+// scripts/artifacts/35868e6-attribution*.json:
+//
+//                      this fixture    Nicole's run
+//     skillsMatch              69.9              80
+//     experienceDepth          74.8              85
+//     domainFit                26.7              30
+//     keywordCoverage          41.1              68   <-- the one that matters
+//     total                    58.9              71
+//
+// (Run 1 alone, n=5, reads 68.8 / 73.2 / 26.4 / 41.2. The pooled figures are
+// the ones to quote; neither reading is near 80/85/30/68.)
+//
+// KEYWORD COVERAGE 41 AGAINST HER 68 IS NOT A ROUNDING DIFFERENCE, IT IS THE
+// EXPERIMENT. The test beside this file asserts that the resume uses none of
+// the posting's vocabulary -- no "HL7", "FHIR", "HIPAA", "21 CFR",
+// "Snowflake", "dbt", "idempotent". That was written to give keywordCoverage
+// room to move, and it does exactly that: it hands a tailorer whose whole
+// repertoire is renaming things into the posting's words the maximum possible
+// headroom, and +11 on skillsMatch is 57% of the gain the attribution
+// measured. Nicole's resume ALREADY spoke this posting's language. A
+// reordering there has far less to win, and a before/after pair taken on it
+// is correspondingly closer to pure scorer noise.
+//
+// SO: THIS FIXTURE CANNOT TELL US WHAT HER PAIRING WOULD DO, and the
+// headroom difference is on its own a sufficient explanation for why the
+// measurement over it came out positive where hers came out negative. Her
+// pairing remains untested and is not testable from here: the resume is hers
+// and is not committable. What this fixture establishes is what the shipping
+// prompt does to a resume with room to gain, and -- through the repeated
+// baseline samples it makes cheap -- what the scorer does when nothing
+// changes at all.
 // --------------------------------------------------------------------------
 
 import type { ScorableJob } from "../../src/matching/scoring.js";
@@ -166,6 +195,23 @@ export const ATTRIBUTION_JOB_DESCRIPTION: string = [
  * from an `application_postings` snapshot, so the eval scores through the
  * identical seam the route does rather than a parallel one.
  */
+/**
+ * `commitment` SAID "full_time" IN THE TWO COMMITTED RUNS, which is not a
+ * value this app's NormalizedJob has -- the union is "full-time" /
+ * "part-time" / "contract". Nothing caught it: apps/api/tsconfig.json
+ * includes `src` alone, so neither this file nor the script that reads it
+ * is ever compiled, and vitest does not typecheck. It surfaced only when
+ * the eval script was run through `tsc --noEmit` by hand.
+ *
+ * FIXED HERE, AND THE DISCREPANCY NAMED RATHER THAN QUIETLY ABSORBED: the
+ * artifacts committed beside this fixture were measured with the wrong
+ * value, so buildJobSuffix rendered "Type: salary, full_time" in their
+ * prompts where a re-run now renders "Type: salary, full-time". One token
+ * of a 3,417-character posting whose body already says "Full-time" in
+ * prose, so it does not bear on any conclusion -- but a re-run is no longer
+ * byte-identical to those runs, and that is worth knowing before anyone
+ * compares a new number against an old one.
+ */
 export const ATTRIBUTION_JOB: ScorableJob = {
   title: "Senior Backend Engineer, Clinical Data Platform",
   company: "Verrity Health",
@@ -173,7 +219,7 @@ export const ATTRIBUTION_JOB: ScorableJob = {
   location: "Remote (US or EU)",
   locationType: "remote",
   payType: "salary",
-  commitment: "full_time",
+  commitment: "full-time",
 };
 
 /**

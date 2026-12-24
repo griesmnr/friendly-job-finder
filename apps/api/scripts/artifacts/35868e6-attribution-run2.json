@@ -2,9 +2,13 @@
   "ticket": "35868e6",
   "measuredAt": "2026-12-24T22:04:41.423Z",
   "measuredAgainst": {
-    "commit": null,
-    "note": "Current main AFTER bcef653 (REORDER AND RENAME, NEVER DROP lifted) and 67fb8ba (length ceiling +5% -> +40%), and BEFORE 76375b3 (short-line floor on the length cap). Nicole's own 71->65 run predates the first two, so this is not a faithful replay of it.",
-    "tailoringLengthPercent": 40
+    "commit": "edf357673298245a800f2b4ee35f2c53b48b9114",
+    "dirty": null,
+    "tailoringModel": "claude-opus-5-5",
+    "scoringModel": "claude-sonnet-5-5",
+    "tailoringLengthPercent": 40,
+    "note": "The prompt, scorer and length cap this run used are whatever `commit` points at; `dirty` says whether uncommitted edits were also in the tree, in which case `commit` does not fully describe the run. This script's header at that commit describes the prompt history of the runs committed with it.",
+    "provenance": "RECONSTRUCTED, NOT RECORDED. The run that produced this file read `commit` from a GIT_COMMIT environment variable nobody sets, so it wrote null; the script now derives it from `git rev-parse HEAD`. The commit above was established after the fact from this file's own measuredAt falling strictly between that commit's timestamp and the next commit on the branch, which places it unambiguously. `dirty` and the model names were likewise not recorded: the models are the constants in force at that commit, and `dirty` stays null because it cannot be reconstructed. A re-run records all of them directly and needs no note like this one."
   },
   "fixture": {
     "resumeParagraphs": 32,

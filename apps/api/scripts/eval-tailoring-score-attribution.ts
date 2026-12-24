@@ -61,48 +61,97 @@
 // Measured against main at d1af340 -- AFTER bcef653 (REORDER AND RENAME,
 // NEVER DROP lifted) and 67fb8ba (length ceiling +5% -> +40%), and BEFORE
 // 76375b3 (a short-line floor on that cap). Nicole's 71->65 predates the
-// first two, so NOTHING BELOW IS A REPLAY OF HER RUN. It is the same shape
-// of run against the prompt that ships today.
+// first two, so NOTHING BELOW IS A REPLAY OF HER RUN.
+//
+// READ THE FIXTURE'S HEADER FIRST (test/fixtures/tailoring-attribution.ts).
+// This pairing's baseline is 69.9 / 74.8 / 26.7 / 41.1 against her 80 / 85 /
+// 30 / 68. Keyword coverage 41 against 68 means a tailorer whose repertoire
+// is renaming things into the posting's words had far more headroom here
+// than it had on her resume -- which is on its own a sufficient explanation
+// for why this measurement came out positive where hers came out negative.
+// Every conclusion below is bounded by that.
 //
 // 1. THE CHEAP HYPOTHESIS IS CLEAN. The scorer reads the tailored document.
 //    Both runs: every new wording present in extractDocxText of the written
 //    bytes, zero untouched paragraphs disturbed, zero refusals. Pinned in
 //    test/tailoring-score-attribution.test.ts so it stays answered.
 //
-// 2. THE DROP DOES NOT REPRODUCE. Two independent suggestion sets, both net
-//    POSITIVE and up on all four sub-scores: run 1 +7.86 (58.02 -> 65.88),
-//    run 2 +5.44 (59.28 -> 64.72). Eleven of twelve single changes scored
-//    at or above baseline; the twelfth was -0.16.
+// 2. ON THIS FIXTURE THE SUGGESTIONS RAISE THE SCORE, AS A POPULATION. All
+//    fifteen all-changes samples land at 64.1-66.0, entirely outside the
+//    baseline's 56.1-61.2; twenty of twenty-two single-change samples reach
+//    60 or above against seven of fifteen baseline samples. That population
+//    claim is solid. NO INDIVIDUAL ROW IS. At two samples per change the
+//    per-row figures carry about +/-2, and #24 duly reads +3.58 in run 1 and
+//    -0.16 in run 2 -- so "eleven of twelve changes raised the score" is not
+//    a resolvable statement and is not made here.
 //
-// 3. AND THE SCORER'S OWN NOISE IS NEARLY THE SIZE OF THE EFFECT. Fifteen
-//    scoring calls over the SAME unmodified bytes returned totals spanning
-//    56.1 to 61.2 (sd 2.25), with per-component spreads of skillsMatch 4,
-//    experienceDepth 6, domainFit 8, keywordCoverage 4 points. Pair those
-//    samples as a before and an after and 32% of pairs show a drop of a
-//    point or more and 10% a drop of five -- on a document that did not
-//    change at all. That is exactly the comparison production makes: the
-//    "before" is READ FROM THE DATABASE and the "after" is a fresh call
-//    (findScoreProjectionInputsForUser: "THE BEFORE NUMBER IS READ, NEVER
-//    RECOMPUTED"). Three of Nicole's four sub-score drops (-6, -7, -8, -6)
-//    sit inside or at the edge of the spread measured here for the same
-//    sub-score on identical bytes.
+//    WHAT THIS DOES NOT SHOW is that her drop would not reproduce on HER
+//    pairing. It was not observed on a fixture with much more vocabulary
+//    headroom than hers. Her pairing remains untested.
 //
-// 4. THE ONE REPLICATED NEGATIVE IS A REWRITE THAT SAID LESS. In both runs
-//    the only suggestion to lower keywordCoverage (#9, -4.7 and -3.0) was
-//    the only one that SHORTENED its line (104 -> 95 chars both times). A
-//    sample of one per run, so it is a lead and not a result.
+// 3. THE SCORER'S NOISE IS BIMODAL, AND ITS SIGNATURE IS ALL FOUR DOWN AT
+//    ONCE. Fifteen scoring calls over the SAME unmodified bytes: seven
+//    returned the identical vector (72, 78, 30, 42) = 61.2 and the other
+//    eight sit in a low cluster at 56.1-58.1. skillsMatch and
+//    experienceDepth take two values each and move together at r = 1.00;
+//    skills/domain r = 0.85. So a five-point swing here is not a two-sigma
+//    event, it is a mode flip with a ~47% chance per draw of landing low,
+//    and quoting "sd 2.25" alone understates it.
 //
-// 5. THE QUALITATIVE COMPLAINT REPRODUCES EXACTLY, AND IS THE REAL FINDING.
-//    Six and five suggestions over 25 tailorable paragraphs, ZERO additions
-//    in either run, after the model itself listed 12 and 10 gaps of which
-//    five and four were "high". Several changes are a single word
-//    ("import" -> "ingestion"). Nicole: "the word reordering is kind of
-//    nothing to me ... this is just not the degree of resume tailoring that
-//    I wanted", against ~15 with additions from the tool she built herself.
-//    The feature is not degrading her resume. It is barely touching it.
+//    THIS TICKET OPENED BY TREATING "not one axis -- all of them" AS
+//    EVIDENCE AGAINST NOISE. It is the opposite. Of the 210 ordered pairs
+//    of baseline samples, 80 show a total drop, and ALL 80 have all four
+//    components non-increasing together; 28 of them -- 13% of all pairs --
+//    have all four STRICTLY down, which is the exact shape Nicole reported.
+//    On a document that did not change at all.
+//
+// 4. THE NOISE FIGURES ARE A DESCRIPTION, NOT A BOUND. The 210 pairings are
+//    drawn from fifteen samples, so their uncertainty is that of n=15 and
+//    the tail has resolution about 1/15. The right statement about her
+//    6-point total is "it exceeds the largest drop seen in fifteen draws
+//    (-5.1)" -- NOT "it is outside the null band". Fifteen draws cannot
+//    bound the tail of a bimodal distribution, and an earlier version of
+//    this header said otherwise.
+//
+// 5. ONE REWRITE THAT SAID LESS COST KEYWORD COVERAGE, in both runs. Change
+//    #9 shortened its line (104 -> 95 chars both times) and is the only
+//    suggestion to lower keywordCoverage: its four samples are 35, 38, 38,
+//    38, where the baseline's fifteen are three 38s, one 40 and eleven 42s.
+//    So three of its four samples sit at or below the baseline's 20th
+//    percentile and the fourth falls below the baseline MINIMUM. Four of
+//    four, across two independent suggestion sets. Suggestive, not
+//    established -- it is one change, and bcef653 newly permits a rewrite
+//    to say less.
+//
+// 6. ON VOLUME, THE HONEST NUMBER IS NARROWER THAN IT FIRST LOOKS. Six and
+//    five changes, over 14 CONTENT paragraphs -- not the 25 that
+//    selectTailoringParagraphs returns, because the prompt forbids
+//    rewriting the other 11 (headings, the name, the contact line, three
+//    job-title lines, the education line: "Never rewrite a paragraph that
+//    is a section heading, a job title, an employer name, a date or date
+//    range, or contact details").
+//
+//    AND THE PROMPT INSTRUCTS WHAT LOOKED LIKE RETICENCE. It says "Write
+//    the MINIMUM set of changes" and "MAKE THE SMALLEST CHANGES NECESSARY",
+//    and it deliberately asks for gaps it cannot close ("A requirement the
+//    resume genuinely cannot speak to STILL BELONGS IN THE LIST"). Of the
+//    12 and 10 gaps listed, roughly half -- HIPAA, FHIR, 21 CFR, clinical
+//    experience, EDC/CDISC, dbt/Snowflake -- have no evidence anywhere in
+//    this fixture and were never closable. "Lists 12, acts on 6" is the
+//    prompt working as written, not reticence.
+//
+//    THE GENUINE SHORTFALL SURVIVES AND IS STILL REAL: ZERO insertions in
+//    either run, where one or two gaps per run had evidence to draw on,
+//    plus single-word edits ("import" -> "ingestion"). But this fixture is
+//    a sparse synthetic resume with little material to insert FROM, so it
+//    CANNOT separate "the prompt will not insert" from "there was nothing
+//    here to insert". That separation needs a denser fixture and is not
+//    this ticket's to make.
 //
 // Attribution tables, per-call samples and both suggestion sets are in
-// scripts/artifacts/35868e6-attribution*.json.
+// scripts/artifacts/35868e6-attribution*.json. Every figure above is
+// recomputable from them; scripts/audit-fixture-originality.ts is the other
+// check that was run against this fixture.
 //
 // THE RESUME AND POSTING ARE INVENTED -- see test/fixtures/
 // tailoring-attribution.ts, which also explains why they are calibrated to
@@ -110,6 +159,7 @@
 // gitignored docx-samples/.
 // --------------------------------------------------------------------------
 
+import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { MatchScoreComponents } from "@friendly-job-finder/shared";
@@ -119,11 +169,16 @@ import {
 } from "@friendly-job-finder/shared";
 import { createAnthropicClientFromEnv } from "../src/integrations/anthropic/client.js";
 import { noopUsageRecorder } from "../src/integrations/anthropic/usage.js";
-import { type ScoredJobFields, createClaudeScoreJob } from "../src/matching/scoring.js";
+import {
+  SCORING_MODEL,
+  type ScoredJobFields,
+  createClaudeScoreJob,
+} from "../src/matching/scoring.js";
 import { type ApprovedTailoringChange, applyApprovedTailoring } from "../src/resumes/docx-edit.js";
 import { extractDocxParagraphs, extractDocxText } from "../src/resumes/docx-text.js";
 import {
   DEFAULT_TAILORING_LENGTH_PERCENT,
+  TAILORING_MODEL,
   type TailoringGap,
   type TailoringSuggestion,
   createClaudeTailoringSuggester,
@@ -151,12 +206,34 @@ interface Sample {
 interface Artifact {
   ticket: string;
   measuredAt: string;
-  /** Stated in the artifact because the measurement is only readable
-   * against the prompt it was taken with -- see the report's limitations. */
+  /**
+   * WHAT THIS RUN WAS TAKEN AGAINST, DERIVED AND NOT TYPED IN. A scoring
+   * measurement is only readable against the prompt that produced it, and
+   * the prompt is whatever `commit` points at.
+   *
+   * EVERY FIELD HERE IS COMPUTED AT RUN TIME. The first version of this
+   * block read `commit` from a GIT_COMMIT environment variable nobody sets
+   * -- so it was null in both committed runs and the commit survived only
+   * in a code comment -- and carried a hand-written `note` naming three
+   * tickets, a sentence that was true the day it was typed and would
+   * silently become false on the next re-run. A field that describes the
+   * run has to be read from the run.
+   */
   measuredAgainst: {
+    /** `git rev-parse HEAD`, or null when that cannot be read. */
     commit: string | null;
-    note: string;
+    /**
+     * Whether the worktree had uncommitted changes. LOAD-BEARING, not
+     * trivia: a measurement taken over a dirty tree is NOT reproducible
+     * from `commit`, and without this field it would look as though it
+     * were.
+     */
+    dirty: boolean | null;
+    /** The models that actually produced this run, from their own constants. */
+    tailoringModel: string;
+    scoringModel: string;
     tailoringLengthPercent: number;
+    note: string;
   };
   fixture: {
     resumeParagraphs: number;
@@ -316,6 +393,32 @@ async function scoreVariant(
     console.log(
       `  ${variant} run ${run + 1}: ${result.matchScore ?? "null"}  ${formatComponents(result.components)}`,
     );
+  }
+}
+
+/** `git rev-parse HEAD` for the directory this script lives in. Null rather
+ * than throwing: an eval that cannot read git still has a measurement worth
+ * recording, and a null says plainly that the commit is unknown -- which an
+ * absent field, or a stale hardcoded one, does not. */
+function gitRevParseHead(): string | null {
+  return readGit(["rev-parse", "HEAD"]);
+}
+
+/** Whether anything is uncommitted -- see `measuredAgainst.dirty`. */
+function gitWorktreeDirty(): boolean | null {
+  const status = readGit(["status", "--porcelain"]);
+  return status === null ? null : status !== "";
+}
+
+function readGit(argv: string[]): string | null {
+  try {
+    return execFileSync("git", argv, {
+      cwd: import.meta.dirname,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    return null;
   }
 }
 
@@ -523,7 +626,7 @@ async function main(): Promise<void> {
     const biggest = [...individual].sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta))[0];
     console.log("\n=== SHAPE OF THE DISTRIBUTION ===");
     console.log(
-      `  ${negative.length} of ${individual.length} single changes scored BELOW baseline`,
+      `  ${negative.length} of ${individual.length} single changes scored below the baseline MEAN (see the resolution note below)`,
     );
     console.log(`  sum of single-change deltas: ${sum.toFixed(2)}`);
     console.log(`  all-changes-at-once delta:   ${allDelta.toFixed(2)}`);
@@ -535,24 +638,59 @@ async function main(): Promise<void> {
           : `${((biggest.delta / allDelta) * 100).toFixed(0)}% of the combined move`
       })`,
     );
-    // SUB-ADDITIVITY IS ITSELF A FINDING. If the six changes each moved the
-    // score independently, the sum of their single deltas and the
-    // all-at-once delta would agree. They do not have to, and the ratio is
-    // what says whether the scorer is reading the document as a whole or
-    // tallying its lines.
-    console.log(`  additivity: sum/all = ${allDelta === 0 ? "n/a" : (sum / allDelta).toFixed(2)}x`);
+    // NO ADDITIVITY RATIO IS REPORTED, AND THAT IS A CORRECTION. An earlier
+    // version printed sum/all and read a value above 1 as evidence that the
+    // scorer judges the document holistically rather than tallying its
+    // lines. It is not evidence of that. The baseline here is BIMODAL (see
+    // this file's header), and nearly every single-change document clears
+    // the low mode -- so each row books the SAME few points for "the
+    // document no longer flips low", once per row and N times in the sum.
+    // Saturation of one shared effect and holistic reading produce the same
+    // ratio, and nothing in this run separates them.
+    //
+    // What IS diagnostic is how many samples clear the baseline's high
+    // mode, so that is what gets printed.
+    const baselineTotals = byVariant("baseline")
+      .map((sample) => sample.components)
+      .filter((components): components is MatchScoreComponents => components !== null)
+      .map(weightedTotal);
+    const highMode = Math.max(...baselineTotals);
+    const clears = (variant: string): string => {
+      const totals = byVariant(variant)
+        .map((sample) => sample.components)
+        .filter((components): components is MatchScoreComponents => components !== null)
+        .map(weightedTotal);
+      return `${totals.filter((total) => total >= highMode).length}/${totals.length}`;
+    };
+    console.log(
+      `  samples reaching the baseline's best sample (${highMode.toFixed(1)}): baseline ${clears("baseline")}, all ${clears("all")}`,
+    );
+    // AND THE RESOLUTION, stated next to the rows it governs, because a row
+    // measured twice cannot support a claim about that one change.
+    console.log(
+      `  NOTE: ${eachRuns} sample(s) per single change -- individual rows are not resolvable; read the population, not a row.`,
+    );
   }
 
   const artifact: Artifact = {
     ticket: "35868e6",
     measuredAt: new Date().toISOString(),
     measuredAgainst: {
-      commit: process.env.GIT_COMMIT ?? null,
-      note:
-        "Current main AFTER bcef653 (REORDER AND RENAME, NEVER DROP lifted) and 67fb8ba " +
-        "(length ceiling +5% -> +40%), and BEFORE 76375b3 (short-line floor on the length cap). " +
-        "Nicole's own 71->65 run predates the first two, so this is not a faithful replay of it.",
+      commit: gitRevParseHead(),
+      dirty: gitWorktreeDirty(),
+      tailoringModel: TAILORING_MODEL,
+      scoringModel: SCORING_MODEL,
       tailoringLengthPercent: DEFAULT_TAILORING_LENGTH_PERCENT,
+      // TRUE ON EVERY RE-RUN, which is the only kind of sentence that
+      // belongs in a generated file. It says where to look rather than
+      // asserting what will be found there; the prompt history of the two
+      // runs committed on 2026-12-24 is in this script's header, versioned
+      // alongside them and readable at `commit`.
+      note:
+        "The prompt, scorer and length cap this run used are whatever `commit` points at; " +
+        "`dirty` says whether uncommitted edits were also in the tree, in which case `commit` " +
+        "does not fully describe the run. This script's header at that commit describes the " +
+        "prompt history of the runs committed with it.",
     },
     fixture: {
       resumeParagraphs: ATTRIBUTION_RESUME_PARAGRAPHS.length,
