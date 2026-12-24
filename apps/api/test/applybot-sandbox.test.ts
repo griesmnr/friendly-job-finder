@@ -649,10 +649,36 @@ describe("worker privilege drop", () => {
   });
 });
 
+// Ticket b136707: this used to slice from `dev`'s key to EOF, so a service
+// declared AFTER `dev` (reachable by ticket 6a131c5's option (b), a
+// separate compose service per app) could satisfy the security_opt
+// assertion even with it removed from `dev` itself. Fixed the same way as
+// the identical weakness in apps/api/test/docker-compose-init.test.ts
+// (ticket 98485fe): slice from just past the `dev` key up to the top-level
+// (0-indent) `volumes:` key -- the only thing after `services:` in this
+// file -- instead of to EOF, and assert `dev` is still the last service.
+// That boundary has to be the 0-indent `volumes:` key specifically, not
+// "the next 2-space-indented key": `volumes:`'s own children
+// (`postgres-data:`, `postgres-test-data:`) are THEMSELVES at 2-space
+// indent, one level under a 0-indent map key rather than siblings of `dev`
+// under `services:`'s 2-space-indented map, so a regex that didn't stop at
+// `volumes:` first would misfire on them.
 describe("deployment configuration the sandbox depends on", () => {
   it("docker-compose runs the dev container with the Chromium seccomp profile, nothing broader", () => {
     const compose = readFileSync(path.join(REPO_DIR, "docker-compose.yml"), "utf8");
-    const dev = compose.slice(compose.indexOf("\n  dev:"));
+    const devStart = compose.indexOf("\n  dev:");
+    expect(devStart, "docker-compose.yml should define a `dev` service").toBeGreaterThan(-1);
+    const afterDevKey = compose.slice(devStart + 1); // +1 so the `  dev:` line itself isn't matched below
+    const topLevelVolumesStart = afterDevKey.search(/\nvolumes:/);
+    expect(
+      topLevelVolumesStart,
+      "docker-compose.yml should define a top-level `volumes:` key after `services:`",
+    ).toBeGreaterThan(-1);
+    const dev = afterDevKey.slice(0, topLevelVolumesStart);
+    expect(
+      dev,
+      "`dev` must stay the last service, or this slice no longer scopes to it",
+    ).not.toMatch(/\n {2}[\w.-]+:/);
     expect(dev).toMatch(/security_opt:\s*\n\s*- seccomp=\.\/docker\/seccomp-chromium\.json/);
     const config = compose
       .split("\n")
