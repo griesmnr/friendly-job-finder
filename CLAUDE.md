@@ -558,6 +558,25 @@ diff never touched**: it asserts a prompt payload contains
 characters, which is precisely the break-even `FLOOR / pct`. That single
 coincidence pins the constant from above.
 
+**This happened TWICE on 2026-12-24, and the second time the PM's PREMISE was
+false.** On `3387ba3` the PM reported that the new filename scheme dropped the
+candidate's name where the old one carried it, citing
+`jordan-avery-tailored.docx` from a mutation output. **That string is a TEST
+FIXTURE** -- a name a test author invented. Production stores the user's
+upload filename verbatim, and Nicole's own quote in that ticket shows five of
+her six real files carry no name at all. The opus reviewer then established
+what the PM never checked: **there is no candidate name anywhere in this
+database.** `users` is `(id, email, created_at)`, `resumes.name` defaults to
+the literal `"Resume 1"`, and the filename-inference functions were deleted on
+purpose because Nicole said *"I don't think it should infer. I think it should
+require a name and be blank."*
+
+So: **a string in a test fixture is not evidence of production behaviour.** A
+wrong PM finding costs a reviewer real time to refute, and both refutations
+that day were earned by a reviewer running something the PM had only reasoned
+about. Measure a pre-review finding before reporting it, exactly as an
+implementer must -- or report it as a question rather than as a finding.
+
 Two lessons, and the second is the one that generalises:
 
 - **A symbolic assertion (`len + CONST`) cannot pin `CONST`; a literal can.**
