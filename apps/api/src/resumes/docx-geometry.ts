@@ -159,16 +159,23 @@ import {
  *   - The spike ignored paragraph spacing entirely, which on that same
  *     box is 6pt after every paragraph from `w:docDefaults`: 24pt across
  *     four paragraphs, in a box with 79.2pt of inner height.
- *   - STYLE INHERITANCE AND INDENTS, added after review. Fixture 4's
- *     Strengths paragraph is `<w:pStyle w:val="ListParagraph"/>`, and
- *     `ListParagraph` carries `<w:ind w:left="720"/>` -- 36pt off a
- *     219.6pt inner width. Ignoring it measured that paragraph at 5 lines
- *     / 74.3pt where honouring it gives 6 lines / 87.9pt: one full line,
- *     wrong, on a paragraph that nothing in the markup declares directly.
- *     Two more of the same shape were found at the same time: an empty
- *     spacer paragraph sized only by its paragraph-mark `w:rPr`, and a
- *     `Heading1` whose 12pt comes from the style rather than from any
- *     run. All three now resolve.
+ *   - STYLE INHERITANCE AND INDENTS, added after review, and each of
+ *     these cost a whole line or more on fixture 4 itself:
+ *       * Its Strengths paragraph declares nothing but
+ *         `<w:pStyle w:val="ListParagraph"/>`, and `ListParagraph`
+ *         carries `<w:ind w:left="720"/>` -- 36pt off a 219.6pt inner
+ *         width. Ignoring it, that box measured 6 lines / 92.7pt after a
+ *         tailoring pass; honouring it, 7 lines / 106.3pt. One full line,
+ *         from markup the paragraph never mentions.
+ *       * Its `Heading1` paragraphs take their 12pt and their 12pt/3pt
+ *         spacing from the style's `<w:rPr><w:sz w:val="24"/>` and
+ *         `<w:spacing w:before="240" w:after="60"/>`. Measured at the
+ *         document default they came to 12.65pt each; resolved, 29.9pt.
+ *       * A paragraph with no runs is sized by the PARAGRAPH MARK's own
+ *         `<w:pPr><w:rPr><w:sz/>`, which is how a template writes a 2pt
+ *         spacer. Fixture 4 has no such paragraph -- its empty ones are
+ *         bare -- so that one is covered synthetically, not measured
+ *         here; the mechanism is the same as the other two.
  *
  * WHAT IT STILL CANNOT SEE, listed so nobody has to find out twice: real
  * glyph widths (a line of capitals and a line of lowercase measure the
