@@ -49,8 +49,10 @@ import {
  *   a. NO REAL RESUME WE HOLD HAS A TEXT BOX AT ALL. Scanned
  *      word/document.xml in all three documents in docx-samples/real
  *      (Nicole's two and a friend's): `w:txbxContent` 0, `w:drawing` 0,
- *      `w:pict` 0, `wp:anchor` 0 -- in 77333, 65647 and 31561 bytes of
- *      document part respectively. Every text box this project has ever
+ *      `w:pict` 0, `wp:anchor` 0, `mc:AlternateContent` 0 -- in 77343,
+ *      65647 and 31561 bytes of document part respectively, against a
+ *      positive control of 67, 54 and 34 `<w:p` in the same three scans.
+ *      Every text box this project has ever
  *      measured is in a fixture the spike generated for itself. Option 2
  *      means shipping shape-resize code -- with its own DrawingML/VML
  *      duplication problem, see (c) -- whose only test subject is a file
