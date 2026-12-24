@@ -556,9 +556,7 @@ export function readLayoutModel(stylesXml: string | null): DocxLayoutModel {
 
   /** Raw `<w:style>` bodies by id, before any chain is followed. */
   const raw = new Map<string, { body: string; basedOn: string | null }>();
-  for (const match of stylesXml.matchAll(
-    /<w:style\b([^>]*)>([\s\S]*?)<\/w:style>/g,
-  )) {
+  for (const match of stylesXml.matchAll(/<w:style\b([^>]*)>([\s\S]*?)<\/w:style>/g)) {
     const attrs = match[1] ?? "";
     const body = match[2] ?? "";
     // `w:type="paragraph"` is the default when the attribute is absent,
@@ -992,8 +990,7 @@ export function estimateParagraphFill(
 
   const spacing = readSpacing(pPrXml);
   const indent = readIndent(pPrXml);
-  const beforeTwips =
-    spacing.beforeTwips ?? style?.spaceBeforeTwips ?? defaults.spaceBeforeTwips;
+  const beforeTwips = spacing.beforeTwips ?? style?.spaceBeforeTwips ?? defaults.spaceBeforeTwips;
   const afterTwips = spacing.afterTwips ?? style?.spaceAfterTwips ?? defaults.spaceAfterTwips;
 
   // `w:contextualSpacing` is "don't add space BETWEEN paragraphs of the
@@ -1058,8 +1055,7 @@ export function estimateParagraphFill(
   // is why the two widths are tracked separately rather than averaged.
   const leftPt = (indent.leftTwips ?? style?.indentLeftTwips ?? 0) / TWIPS_PER_POINT;
   const rightPt = (indent.rightTwips ?? style?.indentRightTwips ?? 0) / TWIPS_PER_POINT;
-  const firstPt =
-    (indent.firstLineTwips ?? style?.indentFirstLineTwips ?? 0) / TWIPS_PER_POINT;
+  const firstPt = (indent.firstLineTwips ?? style?.indentFirstLineTwips ?? 0) / TWIPS_PER_POINT;
   const bodyWidthPt = innerWidthPt === null ? null : innerWidthPt - leftPt - rightPt;
   const firstWidthPt = bodyWidthPt === null ? null : bodyWidthPt - firstPt;
 

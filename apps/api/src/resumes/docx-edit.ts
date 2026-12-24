@@ -346,6 +346,13 @@ export interface DocxEditOutcome {
    * handled it is lying to the user -- see src/resumes/docx-geometry.ts's
    * header for the decision and for what would change it.
    *
+   * AND IT IS AN ESTIMATE. Read `borderline` before putting a verdict in
+   * front of anyone: true means the call was decided by less than one
+   * line of text, which is finer than this estimator can actually see,
+   * and a plausible change to one of its constants reverses it (measured
+   * -- see docx-geometry.ts's header, point (b)). "This may not fit" is
+   * what was measured there; "this will not fit" is not.
+   *
    * EMPTY IS THE NORMAL CASE, and cheaply so: the walk already knows
    * whether any paragraph sits in a text box, so a document without one
    * (which is all three real resumes in docx-samples/real) costs no extra

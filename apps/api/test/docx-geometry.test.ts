@@ -3,8 +3,8 @@ import { describe, expect, it } from "vitest";
 import { applyApprovedTailoring } from "../src/resumes/docx-edit.js";
 import {
   DEFAULT_LAYOUT_DEFAULTS,
-  EMPTY_LAYOUT_MODEL,
   type DocxLayoutModel,
+  EMPTY_LAYOUT_MODEL,
   type TextBoxFill,
   compareTextBoxFill,
   estimateParagraphFill,
@@ -185,11 +185,7 @@ describe("findTextBoxes: geometry read out of the markup", () => {
     // `v:shape`'s own `style=`. Reading only the shape (as this did until
     // the fable review) made a real Word fallback twin with fit-to-text
     // report "unspecified" -- the opposite verdict.
-    const xml =
-      '<w:pict><v:shape id="Header Box" style="position:absolute;width:150pt;height:60pt">' +
-      '<v:textbox style="mso-fit-shape-to-text:t" inset="0,0,0,0">' +
-      `<w:txbxContent>${paragraph("x")}</w:txbxContent>` +
-      "</v:textbox></v:shape></w:pict>";
+    const xml = `<w:pict><v:shape id="Header Box" style="position:absolute;width:150pt;height:60pt"><v:textbox style="mso-fit-shape-to-text:t" inset="0,0,0,0"><w:txbxContent>${paragraph("x")}</w:txbxContent></v:textbox></v:shape></w:pict>`;
     expect(findTextBoxes(xml)[0]?.autofit).toBe("shape");
   });
 
@@ -367,9 +363,7 @@ describe("estimateParagraphFill", () => {
     // why a bulleted list is not one space-after taller per bullet. It is
     // not a blanket "no spacing": a bullet next to a heading keeps the gap
     // on that side, so both neighbours have to be consulted separately.
-    const bullet =
-      '<w:p><w:pPr><w:pStyle w:val="Bullet"/><w:spacing w:before="200" w:after="200"/>' +
-      `<w:contextualSpacing/></w:pPr>${run("Delivery lead")}</w:p>`;
+    const bullet = `<w:p><w:pPr><w:pStyle w:val="Bullet"/><w:spacing w:before="200" w:after="200"/><w:contextualSpacing/></w:pPr>${run("Delivery lead")}</w:p>`;
     const line = TEN_PT_LINE_HEIGHT_PT;
 
     // Both sides are the same style: both 10pt gaps suppressed.
@@ -389,10 +383,7 @@ describe("estimateParagraphFill", () => {
     ).toBeCloseTo(10 + line, 6);
 
     // No neighbours at all -- the default -- suppresses nothing.
-    expect(estimateParagraphFill(only(bullet), 200, model).heightPt).toBeCloseTo(
-      10 + line + 10,
-      6,
-    );
+    expect(estimateParagraphFill(only(bullet), 200, model).heightPt).toBeCloseTo(10 + line + 10, 6);
   });
 
   it("takes the tallest run in the paragraph as its line height", () => {
@@ -496,7 +487,8 @@ describe("estimateParagraphFill", () => {
 
     // A run with NO `w:sz` of its own, so its size can only come from the
     // style two links up the chain.
-    const body = '<w:r><w:t xml:space="preserve">0123456789012345678901234567890123456789</w:t></w:r>';
+    const body =
+      '<w:r><w:t xml:space="preserve">0123456789012345678901234567890123456789</w:t></w:r>';
     const styled = `<w:p><w:pPr><w:pStyle w:val="Bullet"/></w:pPr>${body}</w:p>`;
     const fill = estimateParagraphFill(only(styled), 200, resolved);
     // 40 chars at the inherited 10pt is 200pt, against 200 - 36 = 164.
@@ -540,9 +532,7 @@ describe("estimateParagraphFill", () => {
     const resolved = readLayoutModel(styles);
     // A style that says 20pt before/after, overridden to zero on the
     // paragraph. `w:after="0"` must WIN, not read as "says nothing".
-    const overridden =
-      '<w:p><w:pPr><w:pStyle w:val="Spaced"/><w:spacing w:before="0" w:after="0"/></w:pPr>' +
-      `${run("Delivery lead")}</w:p>`;
+    const overridden = `<w:p><w:pPr><w:pStyle w:val="Spaced"/><w:spacing w:before="0" w:after="0"/></w:pPr>${run("Delivery lead")}</w:p>`;
     expect(estimateParagraphFill(only(overridden), 200, resolved).heightPt).toBeCloseTo(
       TEN_PT_LINE_HEIGHT_PT,
       6,
@@ -563,11 +553,7 @@ describe("estimateParagraphFill", () => {
     // values. Every lookup here takes its first match, so without cutting
     // at `<w:pPrChange>` a paragraph whose live properties are silent is
     // measured with the values somebody deleted.
-    const tracked =
-      "<w:p><w:pPr>" +
-      '<w:pPrChange w:id="1" w:author="A"><w:pPr><w:ind w:left="2880"/>' +
-      '<w:spacing w:before="400"/></w:pPr></w:pPrChange>' +
-      `</w:pPr>${run("0123456789012345678901234567890123456789")}</w:p>`;
+    const tracked = `<w:p><w:pPr><w:pPrChange w:id="1" w:author="A"><w:pPr><w:ind w:left="2880"/><w:spacing w:before="400"/></w:pPr></w:pPrChange></w:pPr>${run("0123456789012345678901234567890123456789")}</w:p>`;
     const fill = estimateParagraphFill(only(tracked), 200, model);
     expect(fill.lines).toBe(1);
     expect(fill.heightPt).toBeCloseTo(TEN_PT_LINE_HEIGHT_PT, 6);
@@ -658,10 +644,7 @@ describe("compareTextBoxFill", () => {
     // 100pt of content in 100pt of box the honest answer is that it fits:
     // nothing has overflowed, and an estimator with a whole-line
     // granularity has no business claiming otherwise at zero.
-    const [change] = compareTextBoxFill(
-      [fill({})],
-      [fill({ contentHeightPt: 100, lines: 9 })],
-    );
+    const [change] = compareTextBoxFill([fill({})], [fill({ contentHeightPt: 100, lines: 9 })]);
     expect(change?.verdict).toBe("fits");
     expect(change?.overflowPt).toBe(0);
   });
@@ -800,11 +783,7 @@ describe("applyApprovedTailoring: the fit report on the outcome", () => {
     // `grows_to_fit` -- which is why reportTextBoxFit filters the twin out
     // rather than averaging the two.
     const content = paragraph(NAME);
-    const xml =
-      "<mc:AlternateContent>" +
-      `<mc:Choice Requires="wps">${drawingBox({ autofit: "<a:spAutoFit/>", content })}</mc:Choice>` +
-      `<mc:Fallback>${vmlBox({ style: "width:200pt;height:100pt", inset: "0,0,0,0", content })}</mc:Fallback>` +
-      "</mc:AlternateContent>";
+    const xml = `<mc:AlternateContent><mc:Choice Requires="wps">${drawingBox({ autofit: "<a:spAutoFit/>", content })}</mc:Choice><mc:Fallback>${vmlBox({ style: "width:200pt;height:100pt", inset: "0,0,0,0", content })}</mc:Fallback></mc:AlternateContent>`;
     const boxes = findTextBoxes(xml);
     expect(boxes.map((box) => [box.branch, box.autofit])).toEqual([
       ["choice", "shape"],
