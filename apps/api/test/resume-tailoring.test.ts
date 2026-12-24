@@ -211,9 +211,13 @@ describe("the request", () => {
     expect(TAILORING_PREAMBLE).toContain(
       "ATTACH A SKILL, TOOL OR RESPONSIBILITY TO A ROLE OR PERIOD",
     );
-    // And no example that recommends DUPLICATION: under "never drop" plus
-    // stands-alone, lifting a detail out of a crowded bullet onto its own
-    // line leaves it in both places.
+    // And no example that recommends DUPLICATION: under stands-alone, lifting
+    // a detail out of a crowded bullet onto its own line risks leaving it in
+    // both places whenever only the insertion is approved -- a separate
+    // replace that also removes it from the original is never guaranteed to
+    // be approved too. (This used to also rest on "never drop" keeping the
+    // original bullet unchanged either way; that half of the premise is gone,
+    // but stands-alone alone still carries the conclusion.)
     expect(TAILORING_PREAMBLE).not.toMatch(/crowded bullet/);
     // THE SCHEMA NOW MODELS AN INSERTION, and this is the line that used to
     // assert it must not (Nicole, 2026-12-17: substitution only). She
@@ -1089,14 +1093,29 @@ describe("the gap step", () => {
   });
 
   it("raises the length ceiling to 40%, which is what lets a reworded line name anything new", async () => {
-    // THE ARGUMENT IS STRUCTURAL, not a fixture count: under NEVER DROP a
-    // replacement keeps every fact of the original, and +5% of a 100-char
-    // bullet is one short word, so the only replacement that can ever fit is
-    // one that says the same things in the same space -- a reordering, which
-    // keeps its length by construction. The ceiling was a reordering filter.
-    // (The block below measures one hand-authored reply; it illustrates
-    // that, and must not be quoted as "about half" -- two of its refusals
-    // are over budget by a single character.)
+    // THE ARGUMENT WAS STRUCTURAL, not a fixture count, AS LONG AS NEVER DROP
+    // HELD: under that now-lifted rule (ticket bcef653) a replacement had to
+    // keep every fact of the original, and +5% of a 100-char bullet is one
+    // short word, so the only replacement that could ever fit was one that
+    // said the same things in the same space -- a reordering, which kept its
+    // length by construction. The old ceiling was a reordering filter.
+    // NOW THAT A LINE MAY SAY LESS, the argument is a trade-off rather than a
+    // guarantee, and it is MONOTONIC -- more headroom always makes a drop
+    // less forced -- so it can only argue AGAINST a tight ceiling, never
+    // select 40 specifically. The upper bound is the layout-risk half of
+    // DEFAULT_TAILORING_LENGTH_PERCENT's comment: together the two bracket
+    // the figure rather than deriving it.
+    // THE DISTINCTION THIS PROTECTS -- "dropped because this reader doesn't
+    // need it" vs. "dropped to fit" -- IS OBSERVABLE NOWHERE: nothing records
+    // that material was dropped, `too_long` fires on length alone, and the
+    // approval card shows the drop, never the reason for it. That is
+    // Nicole's rejected-machinery decision (no reversal, no structured record
+    // of what was dropped), not an oversight -- said plainly, per this
+    // file's own "DO NOT OVERSTATE IT" precedent.
+    // (The block below measures one hand-authored reply, written while NEVER
+    // DROP still held; it illustrates the OLD argument and must not be
+    // quoted as "about half" -- two of its refusals are over budget by a
+    // single character.)
     expect(DEFAULT_TAILORING_LENGTH_PERCENT).toBe(40);
     expect(maxReplacementChars(100, { mode: "within_percent", percent: 40 })).toBe(140);
     // The route runs bounded, at this figure -- the prompt the model reads
