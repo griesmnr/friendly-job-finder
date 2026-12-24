@@ -9440,6 +9440,7 @@ describe("DashboardPage", () => {
         expect(headlineIndex).toBeGreaterThanOrEqual(0);
         expect(statusIndex).toBeGreaterThanOrEqual(0);
         expect(headlineIndex).toBeLessThan(statusIndex);
+        expectNoBannedNarration("report-order/created-leads");
       });
 
       it("promotes the status line above 'No applications added.' when nothing was created", async () => {
@@ -9463,6 +9464,7 @@ describe("DashboardPage", () => {
         expect(headlineIndex).toBeGreaterThanOrEqual(0);
         expect(statusIndex).toBeGreaterThanOrEqual(0);
         expect(statusIndex).toBeLessThan(headlineIndex);
+        expectNoBannedNarration("report-order/statuses-lead");
       });
 
       it("leaves 'No applications added.' first when there is no status update to lead with", async () => {
@@ -9484,6 +9486,7 @@ describe("DashboardPage", () => {
         expect(examinedIndex).toBeGreaterThanOrEqual(0);
         expect(headlineIndex).toBeLessThan(examinedIndex);
         expect(reportLine("statuses")).toBeNull();
+        expectNoBannedNarration("report-order/no-status-unchanged");
       });
 
       /**
@@ -10514,6 +10517,19 @@ describe("DashboardPage", () => {
           "The scan stopped partway. This is only what it got to.",
         );
         expect(report).not.toHaveTextContent("No applications added.");
+
+        // TICKET 085ff79 PIN: the partial headline still leads even though a
+        // real status change sits in the same report. This is not the "No
+        // applications added." case that ticket's ordering swap applies to
+        // -- the scan never reached a conclusion, so promoting the status
+        // line above a not-a-conclusion headline would read as a settled
+        // account again, exactly what 216a3b6's review removed. Positional,
+        // not presence: dropping the `!reportIsPartial` guard leaves every
+        // other test here green.
+        const partialText = report.textContent ?? "";
+        expect(partialText.indexOf("The scan stopped partway.")).toBeLessThan(
+          partialText.indexOf("Status changed on Dropbox -- Product Manager."),
+        );
 
         // 2. THE CAPPED PROMISE IS GONE. Nothing will keep going; the walk
         //    stopped.
