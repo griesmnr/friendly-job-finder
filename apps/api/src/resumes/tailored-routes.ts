@@ -482,6 +482,30 @@ function parseApproved(body: unknown): ApprovedParse {
         message: "Each approved entry needs a non-empty replacementText.",
       };
     }
+    // AND AN `operation` THAT ARRIVES MUST AGREE WITH THE FIELD THAT ARRIVED.
+    //
+    // The field decides, so a request could simply omit `operation` -- the
+    // real client does, and that is fine. What is NOT fine is the two
+    // disagreeing: `operation: "insert_after"` carrying `replacementText`
+    // asks to add a bullet and supplies the bytes that OVERWRITE the
+    // paragraph it would have followed, and silently honouring the field is
+    // exactly the destructive answer this whole discrimination exists to
+    // prevent. Reproduced on the real route by 63dc09e's fable reviewer:
+    // before this check it returned 200 with paragraph 3 overwritten.
+    //
+    // The shipped web client cannot send it (ApprovedChangeDto has no such
+    // field), but a hand-rolled request is this module's own stated threat
+    // model -- it is the reason the writer still refuses a section-ending
+    // anchor -- so the boundary has to be as strict as the model-side parser
+    // already is (src/resumes/tailoring.ts, parseTailoringResponse).
+    const impliedOperation = hasInsertion ? "insert_after" : "replace";
+    if (change.operation !== undefined && change.operation !== impliedOperation) {
+      return {
+        ok: false,
+        error: "invalid_approved",
+        message: `An approved entry says operation ${JSON.stringify(change.operation)} but carries the text of a ${impliedOperation}.`,
+      };
+    }
     const expectedId = tailoringSuggestionId(change.actualAnchor);
     if (change.suggestionId !== expectedId) {
       return {

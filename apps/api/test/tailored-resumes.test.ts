@@ -1144,6 +1144,83 @@ describe("an approved insertion", () => {
     }
   });
 
+  it("is refused when its operation contradicts the text it carries, rather than overwriting the anchor", async () => {
+    // REPRODUCED BY 63dc09e's fable REVIEWER, and it returned 200 with
+    // paragraph 3 overwritten. The field decides, so omitting `operation`
+    // is fine (the shipped client omits it) -- but a request that SAYS
+    // "insert_after" while supplying `replacementText` asks to add a bullet
+    // and hands over the bytes that destroy the paragraph it would have
+    // followed. No client of ours can send it; a hand-rolled request is this
+    // module's own stated threat model.
+    const fixture = await seedUser("contradiction@example.test");
+    const app = signedInApp(neverCalled);
+    try {
+      const anchor = {
+        part: DOCUMENT_XML_PART,
+        paragraphIndex: 3,
+        expectedText: RESUME_PARAGRAPHS[3],
+      };
+      const response = await app.inject({
+        method: "POST",
+        url: `/applications/${fixture.applicationId}/tailored-resume`,
+        headers: { cookie: fixture.cookie },
+        payload: {
+          resumeId: fixture.resumeId,
+          approved: [
+            {
+              suggestionId: `${DOCUMENT_XML_PART}#3`,
+              operation: "insert_after",
+              requestedAnchor: anchor,
+              actualAnchor: anchor,
+              placement: "as_requested",
+              replacementText: "Overwritten by a contradicting request.",
+              reason: "Invented reason, for the test.",
+            },
+          ],
+        },
+      });
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error).toBe("invalid_approved");
+      expect(response.json().message).toContain("carries the text of a replace");
+
+      // Nothing stored, and the user's own resume still says what it said.
+      const rows = await pool.query("SELECT 1 FROM tailored_resumes");
+      expect(rows.rowCount).toBe(0);
+      const row = await pool.query("SELECT file_bytes FROM resumes WHERE id = $1", [
+        fixture.resumeId,
+      ]);
+      expect(
+        extractDocxParagraphs(Buffer.from(row.rows[0].file_bytes)).paragraphs?.map((p) => p.text),
+      ).toEqual(RESUME_PARAGRAPHS);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("accepts an approval that omits `operation` entirely, because the text field decides", async () => {
+    // The shipped client sends no `operation`: a second copy of a fact the
+    // server derives could only disagree with it. Strict about
+    // contradiction, lenient about absence -- the same asymmetry the
+    // model-side parser uses, for the same reason.
+    const fixture = await seedUser("nooperation@example.test");
+    const app = signedInApp(neverCalled);
+    try {
+      const { operation: _dropped, ...withoutOperation } = insertion(3, INSERTED_TEXT);
+      const response = await app.inject({
+        method: "POST",
+        url: `/applications/${fixture.applicationId}/tailored-resume`,
+        headers: { cookie: fixture.cookie },
+        payload: { resumeId: fixture.resumeId, approved: [withoutOperation] },
+      });
+      expect(response.statusCode).toBe(200);
+      const stored = (response.json() as TailoredResumeResponse).approvedChanges[0];
+      // Recorded as what it IS, derived rather than echoed.
+      expect(stored.operation).toBe("insert_after");
+    } finally {
+      await app.close();
+    }
+  });
+
   it("refuses the whole generate when its anchor went stale, storing nothing", async () => {
     const fixture = await seedUser("insertstale@example.test");
     const app = signedInApp(neverCalled);

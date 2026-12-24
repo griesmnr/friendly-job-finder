@@ -165,6 +165,11 @@ function readableRefusalReason(reason: string): string {
       return "would have added an empty line, which isn't allowed";
     case "no_insertion_site":
       return "had nowhere in your layout a new line could safely go";
+    case "anchor_ends_section":
+      // The writer's own refusal, reached only when an insertion arrives
+      // anchored on a paragraph that ends a section -- the engine normally
+      // moves it one paragraph earlier and flags it instead.
+      return "would have landed in the next section of your layout";
     case "no_change":
       return "was identical to your existing wording";
     case "too_long":

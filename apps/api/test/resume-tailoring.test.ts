@@ -181,6 +181,35 @@ describe("the request", () => {
     expect(schema).not.toMatch(/score|percent|improve[md]/i);
     expect(TAILORING_SCHEMA.properties.changes.items.additionalProperties).toBe(false);
     expect(TAILORING_PREAMBLE).toContain("DO NOT SCORE ANYTHING");
+    // THE TRUTHFULNESS RULE'S SCOPE VERB, pinned because insertion is the
+    // thing most likely to erode it and because it already eroded once:
+    // 63dc09e's first draft widened "says" to "evidences", which licensed a
+    // conclusion the resume supports but never makes ("Senior Engineer" plus
+    // "mentored four engineers" -> "led the team's engineering practice") and
+    // licensed attaching a skills-list language to a job that never
+    // mentioned it. Neither is a title, metric or tool, so the prohibition
+    // list below does not catch them -- only the verb does. Its fable
+    // reviewer caught it; Nicole could not have, because invented content
+    // reads as BETTER tailoring, not worse.
+    expect(TAILORING_PREAMBLE).toContain("Only ever RE-WORD what");
+    expect(TAILORING_PREAMBLE).toContain("the resume already SAYS");
+    expect(TAILORING_PREAMBLE).not.toMatch(/evidences elsewhere|resume already shows/);
+    // An insertion's source has to be CHECKABLE on the approval card, not
+    // asserted: the only place the model can point is `reason`.
+    expect(TAILORING_PREAMBLE).toContain("`reason` names that paragraph");
+    expect(TAILORING_SCHEMA.properties.changes.items.properties.reason.description).toContain(
+      "name the paragraph of this resume whose content the new line re-words",
+    );
+    expect(TAILORING_PREAMBLE).toContain(
+      "STATE A CONCLUSION THE RESUME SUPPORTS BUT DOES NOT MAKE",
+    );
+    expect(TAILORING_PREAMBLE).toContain(
+      "ATTACH A SKILL, TOOL OR RESPONSIBILITY TO A ROLE OR PERIOD",
+    );
+    // And no example that recommends DUPLICATION: under "never drop" plus
+    // stands-alone, lifting a detail out of a crowded bullet onto its own
+    // line leaves it in both places.
+    expect(TAILORING_PREAMBLE).not.toMatch(/crowded bullet/);
     // THE SCHEMA NOW MODELS AN INSERTION, and this is the line that used to
     // assert it must not (Nicole, 2026-12-17: substitution only). She
     // reversed that herself on 2026-12-23 -- "if the tailoring is going to
