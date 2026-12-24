@@ -10,6 +10,7 @@ import {
 import {
   type RawTailoringChange,
   type TailoringInput,
+  maxReplacementChars,
   parseTailoringResponse,
   resolveTailoringSuggestions,
 } from "../src/resumes/tailoring.js";
@@ -605,9 +606,14 @@ describe("an insertion the engine cannot anchor is discarded, never relocated by
   });
 
   it("holds a new bullet to its anchor's own length budget", () => {
-    const bounded = tailoringInput(docx, { mode: "within_percent", percent: 5 });
+    const constraint = { mode: "within_percent", percent: 5 } as const;
+    const bounded = tailoringInput(docx, constraint);
     const anchorText = "Cut nightly batch time from six hours to forty minutes.";
-    const ceiling = Math.floor(anchorText.length * 1.05);
+    // TAILORING_LENGTH_FLOOR_CHARS (ticket 76375b3) is the larger term here
+    // -- this anchor is short enough that it, not +5%, sets the ceiling --
+    // so the boundary has to come from the real function, not a bare
+    // percentage calculation, or "one over" is no longer one over.
+    const ceiling = maxReplacementChars(anchorText.length, constraint) as number;
     const resolved = resolveTailoringSuggestions(
       [
         insertAfter(3, anchorText, "x".repeat(ceiling + 1)),
