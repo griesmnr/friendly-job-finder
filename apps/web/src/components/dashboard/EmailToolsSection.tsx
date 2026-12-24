@@ -1,6 +1,7 @@
 import {
   type ApplicationStatus,
-  type EmailImportCandidateResponse,
+  type EmailImportCreatedApplicationResponse,
+  type EmailImportUncertainCandidateResponse,
   type EmailStatusChoiceResponse,
   type EmailStatusUpdateResponse,
   NAME_UPDATED_APPLICATIONS_UP_TO,
@@ -13,11 +14,11 @@ import {
   type EmailImportFailureCode,
   type EmailImportScanResult,
   approveEmailImportCandidate,
+  deleteApplication,
   getEmailImportPendingCount,
   googleSignInUrl,
   pickEmailStatusUpdate,
   resumeEmailImportScan,
-  setEmailImportCandidateDismissed,
   startEmailImportScan,
 } from "@/lib/api";
 import { roleLabel } from "@/lib/unknownRole";
@@ -27,115 +28,167 @@ import { cn } from "@/lib/utils";
  * ONE BUTTON: "Update from email" (ticket 904e7bc, Nicole's decision of
  * 2026-12-22, superseding the two-button design).
  *
- * This file used to carry two buttons -- a real email IMPORT (ticket 0022243)
- * and a fixture STATUS CHECK whose backend did not exist. 904e7bc built the
- * backend and Nicole collapsed the two into one:
+ * (Her approved copy, verbatim, and rendered verbatim below. She chose
+ * "Update from email" over "Catch up from email" and "Sync with email".)
  *
  *   > Update from email
  *   > We'll look through your recent email for job applications you've made
  *   > and any updates on ones you're already tracking.
  *
- * (Her approved copy, verbatim, and rendered verbatim below. She chose
- * "Update from email" over "Catch up from email" and "Sync with email".)
- *
  * ==========================================================================
- * WHY ONE BUTTON IS A BETTER DESIGN AND NOT JUST A TIDIER ONE
+ * THE FLOW IS INVERTED (TICKET 216a3b6, EPIC 4ac17ee) -- THERE IS NO APPROVAL
  * ==========================================================================
  *
- * She spotted the ordering dependency first -- "hopefully somebody does the
- * import work before they do the status update work", because running status
- * first means fewer applications exist and more status emails match nothing.
- * The resolution dissolves the problem instead of solving it: BOTH halves read
- * the same emails. One scan fetches and classifies each message in the window
- * exactly once; what differs is only what happens to the verdict. An email
- * about an application we do not have creates one; an email about one we DO
- * have moves its status. So one pass does both, in the right order, and two
- * buttons would have meant two sets of Gmail fetches and -- at the window
- * boundary -- the risk of paying to classify one message twice.
+ * This component used to be the approval gate: a scan OFFERED candidates and
+ * Nicole approved each one. She decided on 2026-12-23, after looking at the
+ * `120b610` prototype, that she does not want that:
+ *
+ *   > "no, i felt great about that. i mean, it showed me. this is the way i
+ *   > want to go, and im ready for the backend to match."
+ *
+ * So the scan now CREATES the applications it is confident about (ticket
+ * 762db9a, the API half of this one -- the two land together), and this
+ * screen's job changed completely:
+ *
+ *  - It no longer offers anything. There is no Approve button, no Reject
+ *    button, no per-row decision of any kind in the create path.
+ *  - `rows` on the scan response is NORMALLY EMPTY now and is deliberately
+ *    not rendered as a list. It holds confident candidates that have not
+ *    become applications yet, which -- because the create phase runs when the
+ *    walk FINISHES -- is exactly "mid-scan, not created yet" and nothing a
+ *    user can act on. Reading it as "found 0 possible applications" is the
+ *    bug that held 762db9a at the gate.
+ *  - What it renders instead is `createdApplications` (what the scan just
+ *    wrote into her tracker) and a REPORT of everything else the scan did.
  *
  * ==========================================================================
- * WHAT THIS COMPONENT RENDERS, AND WHAT IT DOES NOT DECIDE
+ * THE REPORT REPLACES THE APPROVAL GATE AS HER OVERSIGHT (TICKET 633c31a)
  * ==========================================================================
  *
- * Four things can come back from a scan, and each has exactly one shape here:
+ * This is the half of the bargain that makes the inversion acceptable. With
+ * per-row approval she saw every row before it existed; without it, the only
+ * thing standing between a noisy mailbox and her tracker is being told
+ * exactly what happened. Her own words, after a four-hour import she could not
+ * read at all:
  *
- *  1. STATUS UPDATES ALREADY APPLIED (`statusUpdates`) -- named in the result
- *     line, up to NAME_UPDATED_APPLICATIONS_UP_TO of them, counted beyond it.
- *     These were applied by the server, with no asking, because each matched
- *     exactly one application. Nothing here can approve or undo one.
- *  2. AMBIGUOUS STATUS EMAILS (`statusChoices`) -- a short list of candidate
- *     applications and NOTHING has happened to any of them. She picks; the
- *     pick endpoint applies it. "Approving a change she was always going to
- *     approve is pure friction; approving a CHOICE BETWEEN CANDIDATES is her
- *     supplying knowledge the system does not have."
- *  3. APPLICATIONS TO CREATE (`rows`) -- the import half, unchanged from
- *     ticket 0022243 down to the last data-testid.
- *  4. NOTHING (`no changes`) -- the normal outcome, said plainly.
+ *   > "oh i wasnt aware that thered be no updates, so i didnt monitor the
+ *   > statuses section, but i do also think we should get some report of what
+ *   > happened so its obvious."
  *
- * The component chooses no policy of its own. Whether a status change was
- * automatic or ambiguous, whether a transition was legal, and which
- * applications a given email could be about are all decided by apps/api and
- * arrive decided -- see apps/api/src/email/import/status-updates.ts.
+ * She could not tell an import that did a lot from one that did nothing. So
+ * the report names every population the server already computes, most of
+ * which this component has never read: applications created, statuses changed
+ * AND WHICH APPLICATIONS (she specifically did not know to watch the statuses
+ * section), status emails that changed nothing, already tracked, ambiguous
+ * choices still waiting on her, the uncertain population, candidates she
+ * skipped in the old flow, and -- the distinction she could not make at all --
+ * HOW MANY EMAILS WERE READ. "Nothing to do" and "nothing happened" look
+ * identical without that last number.
+ *
+ * A SCAN THAT CREATES NOTHING SAYS SO IN WORDS ("No applications added."),
+ * and a scan that never ran renders no report at all. Those two must not look
+ * alike, and that is the whole reason the report is a block that either exists
+ * or does not, rather than a row of counters that reads "0" in both cases.
  *
  * ==========================================================================
- * APPROVED ROWS LEAVE; SKIPPED ROWS DO NOT (TICKET 8CBE57B)
+ * NICOLE'S THREE CONSTRAINTS, IN HER OWN WORDS
  * ==========================================================================
  *
- * Nicole, after hand-approving 42 real rows in one sitting: "Maybe they
- * could disappear softly after you approve to make more room... by the end
- * of this, its a massive amount of screen real estate." This REVERSES
- * ticket e0eaaf8's deliberate "the list stays visible after approving, so
- * she can see what she did" -- right at three fake rows, wrong at her real
- * scale, where the thing it protected (seeing what she'd just done) is now
- * a wall between her and the rows she has not decided yet.
+ * 1. NO ANNOUNCEMENT. The prototype popped up "5 more just landed" and she
+ *    called it "pretty unsettling" -- the app narrating its own activity at
+ *    her. There is no banner, no toast, nothing to dismiss. The report sits
+ *    in the panel she just pressed a button in, and she reads it when she
+ *    looks. (The inversion also makes the prototype's phasing case moot:
+ *    applications are created when the walk COMPLETES, so one press produces
+ *    exactly one landing, not three waves.)
  *
- * REJECTING IS DIFFERENT, AND STAYS DIFFERENT, BY HER OWN WORD: "no dont
- * make the skipped ones disappear. they can be left until the user wants to
- * decide." In her model, skipping is not a decision -- it is deferral, "not
- * now" rather than "no" -- so a skipped row keeps its place in the list,
- * marked, so she can come back to it.
+ * 2. NOT APOLOGETIC. "Don't want to make the app too apologetic." The count
+ *    line ENDS AT THE COUNT -- "23 applications added." -- with no hedge, no
+ *    "we think", no apology for the ones it got wrong. The action line is
+ *    "Remove anything you don't want tracked", NOT "remove anything we got
+ *    wrong": a row can be perfectly correct and still unwanted, and her
+ *    reason for removing one is not this app's business.
  *
- * AND SINCE TICKET C62E5F7 IT IS WRITTEN DOWN. It was not, and that made the
- * paragraph above false in practice: a skip was React state and nothing more,
- * `resetImportState()` cleared it from three call sites INCLUDING the Done
- * button, and the next scan therefore offered every skipped row again as a
- * fresh unmarked candidate. "They can be left until the user wants to decide"
- * shipped as "until she presses Done". So Reject now calls
- * POST .../candidates/:id/dismiss, and un-rejecting calls DELETE on the same
- * path -- both halves, because this control has always been a toggle and a
- * one-way write would leave the screen saying "pending" about a row the
- * server had set aside.
+ * 3. NO FEATURE FLAG (CLAUDE.md, ticket fb3a6bb). The old approval flow is
+ *    gone, not hidden behind a switch.
  *
- * THE PENDING COUNT ON THE BUTTON is her own answer to what e0eaaf8's
- * stay-visible behaviour protected: once an approved row is gone, the count
- * is how she knows there is more to do. It has to survive pressing Done and
- * a full page reload with no scan in memory -- "if they do hit done or
- * leave before sorting" -- so it is NOT derived from `rowOrder` (which is
- * empty on a fresh mount); it is read from
- * GET /email-import/pending-count, a new endpoint this ticket added because
- * no existing scan response carries a count scoped any wider than one
- * scan's own messages. See getEmailImportPendingCount (lib/api.ts) and
- * countPendingEmailImportDecisions (apps/api/src/email/import/scan.ts) for
- * the full reasoning, including why it counts a skipped row too -- which
- * used to be true by accident (a skip wrote nothing, so the server could not
- * tell "set aside" from "never looked at") and is now a stated decision:
- * skipping is deferral, so a dismissed row is work she still owes and keeps
- * counting. THE COUNT THEREFORE DOES NOT MOVE WHEN SHE SKIPS, and that is
- * why handleRejectRow touches it in neither direction.
+ * She also liked the brief per-row highlight as rows land, so it is kept --
+ * see LANDED_HIGHLIGHT_MS.
+ *
+ * ==========================================================================
+ * THE LIST BELOW REFRESHES ITSELF (TICKET f2cee54)
+ * ==========================================================================
+ *
+ * f2cee54's root cause was that `DashboardPage.tsx` rendered
+ * `<EmailToolsSection />` WITH NO PROPS AT ALL, so there was no channel by
+ * which the dashboard could learn an application had been created; she had to
+ * reload to see her own imports. In the inverted flow the created
+ * applications ARE the output, so that stops being a papercut and becomes the
+ * feature -- an import whose results never appear does nothing visible.
+ *
+ * `onApplicationsChanged` is therefore REQUIRED, not optional. A required prop
+ * makes f2cee54's exact root cause -- rendering this component bare -- a
+ * compile error rather than a silent nothing. It fires on all three paths that
+ * ticket asked about, not just the first: a scan that CREATED applications, a
+ * scan that CHANGED a status (automatically or by her pick), and a REMOVAL.
+ *
+ * ==========================================================================
+ * REMOVAL IS THE CHEAP ACTION NOW, AND IT IS ONE CLICK
+ * ==========================================================================
+ *
+ * The epic's whole risk argument is that a misclassification now writes into
+ * her tracker, and that this is acceptable because removal became cheap
+ * (945e806's delete, ed55128's dedupe, 7e57bb7's thread grouping,
+ * `application_deleted_at`). "Cheap" has to be literally true here: ONE CLICK,
+ * NO CONFIRMATION DIALOG. DeleteApplicationDialog's confirmation is right for
+ * a row she typed herself and has lived with for weeks; it is wrong for a row
+ * this app created ten seconds ago without asking, where the dialog would be
+ * the app asking her to confirm undoing its own guess.
+ *
+ * It goes through the ordinary DELETE /applications/:id, so 945e806's
+ * `application_deleted_at` marker applies unchanged: the email it came from is
+ * not re-offered and not re-classified on the next scan (migration
+ * 1798300000000). Nothing bespoke was built for removal here.
+ *
+ * ==========================================================================
+ * WHAT SURVIVES THE INVERSION, DELIBERATELY
+ * ==========================================================================
+ *
+ *  - THE AMBIGUOUS STATUS CHOICES (`statusChoices`, ticket 904e7bc) stay
+ *    exactly as they were, and they are NOT the approval gate this ticket
+ *    removes. "Approving a change she was always going to approve is pure
+ *    friction; approving a CHOICE BETWEEN CANDIDATES is her supplying
+ *    knowledge the system does not have." Nothing has happened to those
+ *    emails and nothing can be decided for her -- which of several
+ *    applications at one employer an email is about is not a confidence
+ *    problem the classifier can solve. Their "None of these -- add it as a
+ *    new application" escape still goes through the approve endpoint, which
+ *    is why `approveEmailImportCandidate` is still imported: it is a CREATE
+ *    she asked for, not a gate on a create the scan wanted to make.
+ *
+ *  - THE PENDING COUNT on the button (ticket 8cbe57b) stays. Its meaning
+ *    narrows rather than breaking: with the scan deciding every confident
+ *    candidate, what is left to count is the ambiguous choices and the rows
+ *    she skipped under the old flow, which is still "work she owes".
+ *
+ *  - THE SKIP MACHINERY (`dismissed_at`, ticket c62e5f7) is left working on
+ *    the server and is no longer reachable from this screen, because there is
+ *    no row to skip. Whether it is vestigial is the epic's open question 5
+ *    and is explicitly not decided here; the report still names skipped rows
+ *    so the button's count stays accountable to a number on screen.
+ *
+ *  - `approvedCount` on the wire now means "created". Accepted debt, recorded
+ *    on the ticket, deliberately not renamed: the response field keeps its
+ *    published name. This component uses the per-request `createdCount`
+ *    instead, which is what "this press added N" actually means.
  *
  * ==========================================================================
  * THE GMAIL EMAIL-TOOLS UI FLAG IS GONE (TICKET 2DD48A2)
  * ==========================================================================
  *
- * This section used to be gated by a flag of that purpose in lib/features.ts.
- * Its documented retirement condition ("retire this flag for real once
- * 904e7bc ships the status-check button's real backend") was met -- no
- * fixture was left behind the gate -- and ticket 2dd48a2 removed it: the
- * feature is fully integrated and ships to every real user now.
- *
- * The remaining gate, `lastSearchRun !== null`, is unchanged by that removal
- * and is not this component's concern -- see DashboardPage.tsx's own comment
- * at the call site.
+ * This section used to be gated by a flag in lib/features.ts; ticket 2dd48a2
+ * removed it. The remaining gate, `lastSearchRun !== null`, is not this
+ * component's concern -- see DashboardPage.tsx's own comment at the call site.
  */
 
 /**
@@ -170,10 +223,31 @@ function importStatusLabel(status: ApplicationStatus): string {
 }
 
 /** "Company -- Role", with an unknown title spelled out rather than left as
- * a blank (ticket a4a782c). One helper so the result line, the choice list
- * and the create list all name an application the same way. */
+ * a blank (ticket a4a782c). One helper so the report, the choice list and the
+ * created list all name an application the same way. */
 function applicationLabel(company: string, role: string | null): string {
   return `${company} -- ${roleLabel(role)}`;
+}
+
+/**
+ * THE EMPLOYER, when even that is unknown (ticket 762db9a).
+ *
+ * `EmailImportUncertainCandidateResponse.company` is NULLABLE and
+ * `EmailImportCandidateResponse.company` is not, because `no_company` -- the
+ * extraction failed to find an employer at all -- is one of the two ways a
+ * reading lands in the uncertain bucket. So the uncertain list, alone among
+ * the lists here, has to render a missing COMPANY as well as a missing role.
+ * Same rule as a4a782c's for the role: say so in words rather than trailing
+ * off after nothing.
+ */
+const UNKNOWN_COMPANY_LABEL = "Unknown company";
+
+function uncertainLabel(company: string | null, role: string | null): string {
+  return applicationLabel(company ?? UNKNOWN_COMPANY_LABEL, role);
+}
+
+function plural(count: number, singular: string, pluralForm?: string): string {
+  return count === 1 ? singular : (pluralForm ?? `${singular}s`);
 }
 
 /**
@@ -190,100 +264,54 @@ function applicationLabel(company: string, role: string | null): string {
  * reasoning is written out) rather than as a literal here -- the number is a
  * product decision about how one line reads, not a rendering detail.
  *
- * The response always carries every name; this function is the only place
- * that decides how many of them to say.
+ * WHICH APPLICATIONS IS NOW AN ACCEPTANCE CRITERION, not just a nicety
+ * (ticket 216a3b6: "statuses changed and which applications they touched"),
+ * and a bare count of four does not answer it. So when this returns a count,
+ * the report puts the names in a list she can open underneath it -- see the
+ * `statuses` report line. The count is what she reads at a glance; the names
+ * are one click away rather than a mess she has to read past.
  */
 function updatedApplicationsFragment(updates: readonly EmailStatusUpdateResponse[]): string {
   if (updates.length > NAME_UPDATED_APPLICATIONS_UP_TO) {
-    return `updated ${updates.length} applications`;
+    return `${updates.length} statuses changed`;
   }
   const names = updates.map((update) => applicationLabel(update.company, update.role));
-  if (names.length === 1) return `updated ${names[0]}`;
+  if (names.length === 1) return `status changed on ${names[0]}`;
   // "A, B and C" -- an Oxford-comma-free list, because the names themselves
   // contain commas often enough ("Engineer, Senior") that one more would read
   // as part of a title.
-  return `updated ${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
-}
-
-/** The three shapes the one-line result can take. Kept as the SAME three
- * values the previous (fixture) status line published through
- * `data-outcome`, because they are the honest vocabulary for this feature and
- * the tests, the copy and Nicole's own reading of it are all built on them. */
-type CheckOutcomeKind = "no_changes" | "updated" | "unsure";
-
-interface CheckOutcome {
-  kind: CheckOutcomeKind;
-  text: string;
+  return `status changed on ${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
 }
 
 /**
- * WHAT THE SCAN DID, IN ONE LINE, modelled on the search's own
- * ("Manual search - Dec 16, 2:16 PM - Found 16 new") because it answers the
- * same question and should not invent a second vocabulary for it.
+ * THE REPORT'S OWN ONE-WORD VERDICT, published on `data-outcome`.
  *
- * "NO CHANGES IS NORMAL" IS THE WHOLE POSTURE HERE, and it survives from the
- * scaffold rounds unchanged: this feature will legitimately find nothing most
- * of the time, and a tracker that silently changes nothing is
- * indistinguishable from a broken one. So "no changes" is stated plainly, and
- * the honest uncertain count is stated with it rather than hidden.
+ * The same honest vocabulary the previous one-line status report used
+ * ("no_changes" / "updated" / "unsure"), with ONE value added for the thing
+ * that can now happen and could not before: the scan CREATED something.
+ * Kept rather than invented afresh because the copy, the tests and Nicole's
+ * own reading of it were all built on those three words, and "no changes is
+ * normal" is still the posture -- this feature legitimately finds nothing
+ * most of the time, and a tracker that silently changes nothing is
+ * indistinguishable from a broken one.
  *
- * ORDER MATTERS. Updates win over the uncertain count: something DID happen,
- * and leading with what could not be read would bury it. An uncertain count
- * with no updates is `unsure` -- still "no changes", with the reason.
- *
- * `statusChoices` deliberately do NOT make this line read as "updated".
- * Nothing has happened to them; the line stays honest and the choices render
- * underneath it as the question they are.
+ * ORDER MATTERS, and it is the order of how much happened. Creating wins over
+ * a status change, which wins over the uncertain count: leading with what
+ * could not be read would bury what was done. `statusChoices` deliberately do
+ * NOT make this read as "updated" -- nothing has happened to them.
  */
-function readableCheckOutcome(
-  updates: readonly EmailStatusUpdateResponse[],
+type ReportOutcome = "created" | "updated" | "unsure" | "no_changes";
+
+function reportOutcome(
+  createdCount: number,
+  statusUpdateCount: number,
   uncertainCount: number,
-): CheckOutcome {
-  if (updates.length > 0) {
-    return { kind: "updated", text: updatedApplicationsFragment(updates) };
-  }
-  if (uncertainCount > 0) {
-    return {
-      kind: "unsure",
-      text: `no changes (${uncertainCount} email${uncertainCount === 1 ? "" : "s"} couldn't be matched confidently)`,
-    };
-  }
-  return { kind: "no_changes", text: "no changes" };
+): ReportOutcome {
+  if (createdCount > 0) return "created";
+  if (statusUpdateCount > 0) return "updated";
+  if (uncertainCount > 0) return "unsure";
+  return "no_changes";
 }
-
-/**
- * ONE ROW'S LOCAL DECISION STATE.
- *
- * "approved" and "rejected" are NOT symmetric, and that asymmetry is
- * deliberate, not an oversight. BOTH now call the network (ticket c62e5f7
- * gave the skip a server write; it used to be local state, which is exactly
- * why a skip did not survive the Done button) -- what differs is
- * REVERSIBILITY. Rejecting is deferral and has an endpoint that undoes it, so
- * it can be freely toggled back to "pending". Approving creates a real
- * application with no corresponding delete on this screen -- un-approve is
- * ticket 1957c32, explicitly deferred by Nicole. So once a row reaches
- * "approving" or "approved", clicking Approve again must do nothing: there is
- * no undo to wire up, not even a fake one.
- *
- * THE OPTIMISM IS ALSO ASYMMETRIC, for the same reason. An approval shows
- * "Adding..." and waits, because it is about to create something and may
- * fail in ways she has to know about. A skip renders "Skipped." IMMEDIATELY
- * and reconciles afterwards: it creates nothing, it is undoable, and a
- * deferral that took a round trip to appear would make the cheapest action on
- * the screen feel like the most expensive one. A failed write reverts the row
- * and says so.
- * (The old scaffold's toggle-approve-off behaviour does not survive this
- * ticket for exactly that reason -- it was explicitly flagged in the
- * scaffold's own comment as "not a settled claim the real feature can
- * un-add," and the real feature can't.)
- */
-type RowDecision =
-  | { kind: "pending" }
-  | { kind: "rejected" }
-  | { kind: "approving" }
-  | { kind: "approved"; outcome: "created"; status: ApplicationStatus }
-  | { kind: "approved"; outcome: "already_tracked" | "already_approved" }
-  | { kind: "error"; message: string };
 
 function approveFailureMessage(code: string): string {
   switch (code as EmailImportFailureCode) {
@@ -293,24 +321,6 @@ function approveFailureMessage(code: string): string {
       return "This email isn't available to import anymore.";
     default:
       return "Couldn't add this one just now. Try again.";
-  }
-}
-
-/**
- * The skip's own failure copy (ticket c62e5f7). `not_dismissable` is the one
- * code worth its own sentence: it means the row was decided elsewhere (an
- * approval from another tab, or the application it created being deleted)
- * while this screen still showed it as undecided, so "try again" would be
- * wrong advice -- a reload is what shows her the truth.
- */
-function dismissFailureMessage(code: string): string {
-  switch (code as EmailImportFailureCode) {
-    case "not_dismissable":
-      return "This one has already been decided somewhere else -- reload to see where it ended up.";
-    case "candidate_not_found":
-      return "This email isn't available to skip anymore.";
-    default:
-      return "Couldn't save that skip just now. Try again.";
   }
 }
 
@@ -326,31 +336,49 @@ function scanFailureMessage(_code: string): string {
   return "Couldn't check your inbox just now. Nothing was lost -- try again.";
 }
 
+/**
+ * EVERYTHING THE SERVER RECOMPUTES ON EVERY STEP, which is almost all of it.
+ *
+ * Replaced wholesale by each step's response rather than accumulated: the
+ * server rebuilds the full picture on every step from stored facts, so the
+ * latest response IS the whole answer, and merging would double-count an
+ * update that two steps both report.
+ *
+ * `createdApplications`/`createdCount` are the ONE exception and are
+ * deliberately NOT in here -- see `createdTotal` and `createdOrder` in the
+ * component, and `EmailImportScanResponse.createdApplications`' own comment
+ * on why that field is request-scoped rather than cumulative.
+ */
 interface ScanProgress {
   uncertainCount: number;
+  /** The emails the scan read and deliberately did NOT act on (ticket
+   * 762db9a) -- classified, counted, and NOT created, because the
+   * inversion's bargain is that the app acts on what it believes and an
+   * uncertain row is the app asserting something it does not believe. */
+  uncertainRows: EmailImportUncertainCandidateResponse[];
+  /** On the wire since 0022243 and unread by this component until now
+   * (ticket a3c9527): a re-scan that recognises everything used to report
+   * "Found 0 possible applications", which reads as a broken scan rather
+   * than as an up-to-date mailbox. */
+  alreadyTrackedCount: number;
+  /** On the wire since 904e7bc and unread until now -- flagged by 762db9a's
+   * review as silent: a status email whose transition was refused (out of a
+   * terminal status, say) changed nothing and said nothing. */
+  statusUnchangedCount: number;
+  dismissedCount: number;
   capped: boolean;
   complete: boolean;
   remaining: number;
   examinedCount: number;
-  /** Ticket 904e7bc. Replaced wholesale by each step's response rather than
-   * accumulated: the server rebuilds the full picture on every step from
-   * stored facts, so the latest response IS the whole answer, and merging
-   * would double-count an update that two steps both report. */
   statusUpdates: EmailStatusUpdateResponse[];
   statusChoices: EmailStatusChoiceResponse[];
-  /** Ticket c62e5f7's fable review: how many offered-but-skipped candidates
-   * this scan recognised and left out of `rows` -- already on the wire
-   * (apps/api's store never puts a dismissed row in `rows`), just never
-   * rendered. Same "replaced, not merged" reasoning as the two fields
-   * above: the server recomputes it from stored facts on every step. */
-  dismissedCount: number;
 }
 
 type ImportPhase = "idle" | "scanning" | "reconsent" | "error";
 
-/** ONE STATUS CHOICE'S LOCAL STATE (ticket 904e7bc). Mirrors RowDecision's
- * asymmetry for the same reason: picking calls the network and there is no
- * un-pick, so a picked choice is final on this screen. */
+/** ONE STATUS CHOICE'S LOCAL STATE (ticket 904e7bc). Picking calls the
+ * network and there is no un-pick, so a picked choice is final on this
+ * screen. */
 type ChoiceDecision =
   | { kind: "pending" }
   | { kind: "picking" }
@@ -373,10 +401,55 @@ function pickFailureMessage(code: string): string {
 }
 
 /**
- * HOW LONG AN APPROVED ROW STAYS, FULLY VISIBLE, BEFORE IT STARTS TO FADE
- * (ticket 8cbe57b). Long enough to actually read "Added as Applied" -- this
- * is not a cosmetic nicety, it is why this is two timers and not one; see
+ * ONE CREATED ROW'S REMOVAL STATE.
+ *
+ * NOT OPTIMISTIC, unlike the old skip was -- and the reasoning is the exact
+ * inverse of the skip's. A skip created nothing and was undoable, so showing
+ * it instantly cost nothing if the write failed. A removal DESTROYS a row in
+ * her tracker and cannot be undone on either side of the wire, so a row that
+ * looked gone and was not would be this screen lying about the one record she
+ * uses to know what is real. "Removing..." for one round trip is not a
+ * confirmation dialog and does not make removal expensive; it is the truth
+ * about what has happened so far.
+ *
+ * There is no un-remove, so `removed` is terminal: the row is on its way out
+ * of the list (see scheduleRowDeparture) and its button is gone, not disabled.
+ */
+type RemovalState =
+  | { kind: "idle" }
+  | { kind: "removing" }
+  | { kind: "removed" }
+  | { kind: "error"; message: string };
+
+/**
+ * `DELETE /applications/:id` answers 204, 404 (not found OR another
+ * account's -- deliberately indistinguishable) or 400 (not a uuid), and
+ * `deleteApplication` reports a dead fetch as status 0.
+ *
+ * A 404 IS NOT AN ERROR HERE, exactly as it is not in
+ * DeleteApplicationDialog: the end state she asked for is the end state she
+ * has, so the row leaves rather than showing her a complaint about an
+ * application that is already gone. Everything else is retryable, because the
+ * only honest thing a one-click removal can do on a transient failure is stay
+ * where it is and let her click again.
+ */
+function removalFailureMessage(status: number): string {
+  return status === 400
+    ? "Couldn't remove this one -- reload to see where it ended up."
+    : "Couldn't remove this one just now. Try again.";
+}
+
+/**
+ * HOW LONG A ROW STAYS, FULLY VISIBLE, BEFORE IT STARTS TO FADE
+ * (ticket 8cbe57b). Long enough to actually read "Removed." -- this is not a
+ * cosmetic nicety, it is why this is two timers and not one; see
  * scheduleRowDeparture's own comment.
+ *
+ * ORIGINALLY THIS WAS THE APPROVED ROW'S DEPARTURE. Nicole's phrase was
+ * "maybe they could disappear softly after you approve to make more room",
+ * and with approval gone the same behaviour now carries the same job for the
+ * action that replaced it: a removed row confirms itself, then leaves to make
+ * room. The timings are hers and are unchanged.
  */
 export const ROW_SETTLE_MS = 650;
 
@@ -390,36 +463,91 @@ export const ROW_SETTLE_MS = 650;
  */
 export const ROW_LEAVE_MS = 300;
 
-export function EmailToolsSection() {
+/**
+ * HOW LONG A JUST-LANDED ROW KEEPS ITS HIGHLIGHT before settling in as an
+ * ordinary row.
+ *
+ * Nicole explicitly liked this in the `120b610` prototype, which is the only
+ * reason it is here, and the value is the prototype's own. It is NOT an
+ * announcement -- the distinction she drew is between the app telling her
+ * something she has to dismiss ("5 more just landed", "pretty unsettling")
+ * and the rows simply being visibly new for a moment on the screen she is
+ * already looking at. Nothing pops up, nothing has to be acknowledged, and
+ * the highlight decays on its own.
+ */
+export const LANDED_HIGHLIGHT_MS = 1800;
+
+export function EmailToolsSection({
+  onApplicationsChanged,
+}: {
+  /**
+   * Fired whenever this scan changed the set of applications the dashboard is
+   * showing -- a creation, a status change, or a removal (ticket f2cee54).
+   * REQUIRED on purpose: f2cee54's root cause was this component being
+   * rendered with no props at all, and a required prop turns that exact
+   * mistake into a compile error. See this file's header.
+   */
+  onApplicationsChanged: () => void;
+}) {
   // ---- The scan: both halves, one button (ticket 904e7bc) ----
 
   const [importPhase, setImportPhase] = useState<ImportPhase>("idle");
   const [importErrorMessage, setImportErrorMessage] = useState<string | null>(null);
   const [progress, setProgress] = useState<ScanProgress | null>(null);
-  const [candidatesById, setCandidatesById] = useState<
-    Record<string, EmailImportCandidateResponse>
+  /**
+   * WHAT THIS PRESS CREATED, keyed by application id, plus an explicit
+   * insertion order (JS does not guarantee a plain object's key order is
+   * stable the way an array is).
+   *
+   * Accumulated ACROSS steps, unlike everything in `ScanProgress`, because
+   * `createdApplications` is request-scoped: each response reports only what
+   * that request wrote, so a client that replaced instead of appending would
+   * show an empty list the moment a resume created nothing. In practice the
+   * create phase runs once, when the walk completes (762db9a's review fix --
+   * creating every step lost a job title across a step boundary), so this is
+   * normally one batch; it accumulates anyway because the wire's contract,
+   * not this component's guess about scheduling, is what it has to honour.
+   */
+  const [createdById, setCreatedById] = useState<
+    Record<string, EmailImportCreatedApplicationResponse>
   >({});
-  // Insertion order, distinct from `candidatesById`'s own key order (which
-  // JS doesn't guarantee is stable the way an explicit array is). A row
-  // stopping to come back in a later step's `rows` because it's now
-  // approved/already-tracked must not make it vanish from here on its
-  // own -- removal from THIS array is this file's own decision, made in
-  // scheduleRowDeparture, not an accident of the server no longer
-  // mentioning it.
-  //
-  // UNTIL TICKET 8CBE57B, nothing ever removed an id from this array -- "the
-  // list stays visible" was the settled rule (e0eaaf8). It no longer is, for
-  // approved rows: see this file's module comment, "APPROVED ROWS LEAVE;
-  // SKIPPED ROWS DO NOT". A skipped (rejected) row is still never removed.
-  const [rowOrder, setRowOrder] = useState<string[]>([]);
-  const [decisions, setDecisions] = useState<Record<string, RowDecision>>({});
+  const [createdOrder, setCreatedOrder] = useState<string[]>([]);
+  /**
+   * HOW MANY THIS PRESS CREATED, counted separately from `createdOrder.length`
+   * and NEVER DECREMENTED when she removes one.
+   *
+   * The headline is a REPORT of what the scan did, and 633c31a exists because
+   * she could not tell an import that did a lot from one that did nothing. A
+   * count that ticks down as she tidies up destroys exactly that: having
+   * removed three of twenty-three she would read "20 applications added",
+   * which is not true of anything. So the number states what happened and the
+   * LIST states what is still there -- history above, present below. (The
+   * prototype's count did decrement, but it had one number and no report at
+   * all; the decrement was an artefact of that, not something she asked for.)
+   */
+  const [createdTotal, setCreatedTotal] = useState(0);
+  const [removals, setRemovals] = useState<Record<string, RemovalState>>({});
+  /** Rows that landed on the most recent step, highlighted for
+   * LANDED_HIGHLIGHT_MS and then not. */
+  const [justLandedIds, setJustLandedIds] = useState<Set<string>>(new Set());
+  /** Rows mid-departure after a successful removal -- a row's id is in here
+   * for exactly ROW_LEAVE_MS, between the moment it starts fading and the
+   * moment it leaves `createdOrder` for good. */
+  const [leavingRowIds, setLeavingRowIds] = useState<Set<string>>(new Set());
   /** Per-choice state (ticket 904e7bc). Keyed by the message row id the
    * server reports, the same handle the pick endpoint takes. */
   const [choiceDecisions, setChoiceDecisions] = useState<Record<string, ChoiceDecision>>({});
-  /** Approved rows mid-departure (ticket 8cbe57b) -- see scheduleRowDeparture.
-   * A row's id is in here for exactly ROW_LEAVE_MS, between the moment it
-   * starts fading and the moment it leaves `rowOrder` for good. */
-  const [leavingRowIds, setLeavingRowIds] = useState<Set<string>>(new Set());
+  /**
+   * The "None of these -- add it as a new application" escape's own outcome
+   * (ticket 904e7bc), keyed by message id. This is ALL that is left of the
+   * old per-row `decisions` map: the approval gate it existed for is gone,
+   * and what remains is a create SHE asked for from an ambiguous status
+   * email, which is the opposite of a gate on a create the scan wanted to
+   * make.
+   */
+  const [choiceAdds, setChoiceAdds] = useState<
+    Record<string, { kind: "adding" } | { kind: "added" } | { kind: "error"; message: string }>
+  >({});
   /**
    * THE PENDING COUNT (ticket 8cbe57b) -- "Update from email (39)". `null`
    * before the first successful read, which renders as no parenthetical at
@@ -444,19 +572,23 @@ export function EmailToolsSection() {
    */
   const scanGenerationRef = useRef(0);
 
-  /** Pending `setTimeout` handles for rows currently leaving (ticket
-   * 8cbe57b), keyed by row id so resetImportState and unmount can cancel
-   * them -- a timer that fires after Done (or after the whole section has
-   * unmounted) must not resurrect state nobody is looking at anymore. */
+  /** Pending `setTimeout` handles for rows currently leaving, keyed by row id
+   * so resetImportState and unmount can cancel them -- a timer that fires
+   * after Done (or after the whole section has unmounted) must not resurrect
+   * state nobody is looking at anymore. */
   const departureTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+
+  /** The same, for the landed highlight. One timer, not one per row: a batch
+   * lands together and stops being new together. */
+  const landedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   /**
    * GUARDS `pendingCount` AGAINST A STALE SERVER READ OVERWRITING A NEWER
    * LOCAL DECREMENT (adversarial review fix, ticket 8cbe57b). Same idiom as
-   * `scanGenerationRef` above, applied to the same kind of race: approving a
-   * row while a `refreshPendingCount` call is in flight decrements the
-   * count locally (she just made that decision; it is not provisional), and
-   * without this guard the in-flight read -- which asked the question
+   * `scanGenerationRef` above, applied to the same kind of race: resolving a
+   * status choice while a `refreshPendingCount` call is in flight decrements
+   * the count locally (she just made that decision; it is not provisional),
+   * and without this guard the in-flight read -- which asked the question
    * BEFORE she decided -- could land afterward and overwrite her decrement
    * with the older number, ticking the button's count back UP right after
    * she acted.
@@ -472,41 +604,18 @@ export function EmailToolsSection() {
   const pendingCountGenerationRef = useRef(0);
 
   /**
-   * ONE SKIP WRITE IN FLIGHT PER ROW, IN CLICK ORDER (ticket c62e5f7).
+   * GUARDS ONE ROW'S REMOVAL against a resolved delete landing after it has
+   * stopped being relevant -- the same idiom as `pendingCountGenerationRef`,
+   * keyed by row.
    *
-   * The Reject button is a toggle and the toggle now writes, so two fast
-   * clicks on one row are two opposite writes to the same `dismissed_at`.
-   * Both endpoints are idempotent, which makes each write SAFE -- but
-   * idempotence says nothing about ORDER, and nothing stops a POST and a
-   * DELETE issued in that sequence from reaching the server in the other one.
-   * The result would be the quiet divergence this whole ticket exists to
-   * remove: the screen saying "pending" about a row the server has set aside,
-   * so it never appears again, or saying "Skipped." about one the server
-   * still offers.
-   *
-   * So each row's writes are chained: the next one is not SENT until the
-   * previous one has answered. Per row rather than globally, so skipping ten
-   * rows quickly still issues ten concurrent requests -- it is only the same
-   * row's own history that has to be sequential.
-   *
-   * Rejections are swallowed into the chain (`.catch`) because the chain's
-   * only job is ordering; the failure itself is handled by the handler that
-   * owns the request, which is also the only thing that touches state.
+   * `resetImportState` CLEARS the map rather than bumping it, which
+   * supersedes everything in flight at once: a missing entry can never match
+   * a captured generation, so a delete answering after Done cannot re-add an
+   * error for a row nobody is looking at. THE REQUEST ITSELF IS NOT
+   * CANCELLED and must not be -- she asked for that application to be gone,
+   * and closing the panel is not a reason to keep it.
    */
-  const dismissChainRef = useRef<Map<string, Promise<void>>>(new Map());
-
-  /**
-   * GUARDS ONE ROW'S DECISION STATE against a resolved skip-write landing
-   * after it has stopped being relevant -- the same idiom as
-   * `pendingCountGenerationRef`, keyed by row.
-   *
-   * Bumped before each write is queued, so only the LATEST click for a row
-   * may write state. `resetImportState` CLEARS the map rather than bumping
-   * it, which supersedes everything in flight at once: a missing entry can
-   * never match a captured generation, so a write answering after Done
-   * cannot re-add an error for a row nobody is looking at.
-   */
-  const dismissGenerationsRef = useRef<Map<string, number>>(new Map());
+  const removalGenerationsRef = useRef<Map<string, number>>(new Map());
 
   function clearRowDepartures() {
     for (const timer of departureTimersRef.current.values()) clearTimeout(timer);
@@ -514,40 +623,45 @@ export function EmailToolsSection() {
     setLeavingRowIds(new Set());
   }
 
+  function clearLandedHighlight() {
+    if (landedTimerRef.current !== null) clearTimeout(landedTimerRef.current);
+    landedTimerRef.current = null;
+    setJustLandedIds(new Set());
+  }
+
+  function clearScanResults() {
+    setImportErrorMessage(null);
+    setProgress(null);
+    setCreatedById({});
+    setCreatedOrder([]);
+    setCreatedTotal(0);
+    setRemovals({});
+    setChoiceDecisions({});
+    setChoiceAdds({});
+    clearRowDepartures();
+    clearLandedHighlight();
+    // Supersedes every removal still in flight -- see the ref's comment.
+    removalGenerationsRef.current.clear();
+  }
+
   function resetImportState() {
     scanGenerationRef.current += 1;
     setImportPhase("idle");
-    setImportErrorMessage(null);
-    setProgress(null);
-    setCandidatesById({});
-    setRowOrder([]);
-    setDecisions({});
-    setChoiceDecisions({});
-    clearRowDepartures();
-    // Supersedes every skip write still in flight -- see the ref's comment.
-    // The WRITES THEMSELVES ARE NOT CANCELLED, and must not be: the whole
-    // point of this ticket is that a skip outlives this screen's state, so a
-    // dismissal already on its way to the server is exactly what Done is
-    // supposed to leave behind.
-    dismissGenerationsRef.current.clear();
+    clearScanResults();
   }
 
   /**
    * ONE ROW'S SOFT DEPARTURE (ticket 8cbe57b, Nicole's phrase: "disappear
    * softly"). Two timers, not one, because a row that starts fading the
-   * INSTANT it is marked approved never visibly fades at all -- there is no
+   * INSTANT it is marked removed never visibly fades at all -- there is no
    * prior frame at full opacity for a browser to transition from, so the
    * first (and only) paint would already be the end state. So: stay exactly
-   * as rendered today (full opacity, "Added as Applied", the badge) for
-   * ROW_SETTLE_MS -- long enough to actually read it -- THEN start the
-   * fade/collapse (`leavingRowIds`, which this file's CSS keys its
-   * `duration-300` transition on) for ROW_LEAVE_MS, and only then leave
-   * `rowOrder` for good.
+   * as rendered (full opacity, "Removed.") for ROW_SETTLE_MS -- long enough
+   * to actually read it -- THEN start the fade/collapse (`leavingRowIds`,
+   * which this file's CSS keys its `duration-300` transition on) for
+   * ROW_LEAVE_MS, and only then leave `createdOrder` for good.
    *
-   * Idempotent against being called twice for the same id (it is only ever
-   * called once per id in practice, from handleApproveRow's single success
-   * path, but a guard here is cheaper than relitigating that invariant
-   * every time this file changes).
+   * Idempotent against being called twice for the same id.
    */
   function scheduleRowDeparture(id: string) {
     if (departureTimersRef.current.has(id)) return;
@@ -559,7 +673,7 @@ export function EmailToolsSection() {
       });
       const leaveTimer = setTimeout(() => {
         departureTimersRef.current.delete(id);
-        setRowOrder((previous) => previous.filter((rowId) => rowId !== id));
+        setCreatedOrder((previous) => previous.filter((rowId) => rowId !== id));
         setLeavingRowIds((previous) => {
           if (!previous.has(id)) return previous;
           const next = new Set(previous);
@@ -579,10 +693,10 @@ export function EmailToolsSection() {
    * transient failure of a feature this button does not depend on.
    *
    * THE GENERATION IS CLAIMED BEFORE THE AWAIT, not after -- claiming it
-   * were the result land would make the check compare the ref to itself
+   * where the result lands would make the check compare the ref to itself
    * and never catch anything. Capturing it here is what lets a local
-   * decrement (handleApproveRow bumps the same ref) made WHILE this request
-   * is in flight mark this exact response stale by the time it resolves.
+   * decrement made WHILE this request is in flight mark this exact response
+   * stale by the time it resolves.
    */
   async function refreshPendingCount() {
     pendingCountGenerationRef.current += 1;
@@ -592,19 +706,36 @@ export function EmailToolsSection() {
     if (result.ok) setPendingCount(result.pendingCount);
   }
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: mount-only read of the pending count, and mount-only teardown of the stepping loop and any in-flight row departures.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: mount-only read of the pending count, and mount-only teardown of the stepping loop, the landed highlight and any in-flight row departures.
   useEffect(() => {
     void refreshPendingCount();
     return () => {
       // Stop any in-flight stepping loop from touching state after unmount.
       scanGenerationRef.current += 1;
-      clearRowDepartures();
+      for (const timer of departureTimersRef.current.values()) clearTimeout(timer);
+      departureTimersRef.current.clear();
+      if (landedTimerRef.current !== null) clearTimeout(landedTimerRef.current);
+      landedTimerRef.current = null;
     };
   }, []);
 
+  /**
+   * FOLD ONE STEP'S RESPONSE INTO THE SCREEN.
+   *
+   * Two different merge rules, deliberately, because the wire has two
+   * different kinds of field on it. Everything in `ScanProgress` is
+   * recomputed server-side from stored facts over the WHOLE scan on every
+   * step, so the newest response IS the complete picture and is taken
+   * wholesale. `createdApplications` is scoped to the REQUEST, so it is
+   * appended -- see `createdById`'s own comment.
+   */
   function applyStepResponse(data: {
-    rows: EmailImportCandidateResponse[];
+    createdApplications: EmailImportCreatedApplicationResponse[];
+    createdCount: number;
+    uncertainRows: EmailImportUncertainCandidateResponse[];
     uncertainCount: number;
+    alreadyTrackedCount: number;
+    statusUnchangedCount: number;
     capped: boolean;
     complete: boolean;
     remaining: number;
@@ -613,34 +744,64 @@ export function EmailToolsSection() {
     statusChoices: EmailStatusChoiceResponse[];
     dismissedCount: number;
   }) {
-    if (data.rows.length > 0) {
-      setCandidatesById((previous) => {
+    if (data.createdApplications.length > 0) {
+      setCreatedById((previous) => {
         const next = { ...previous };
-        for (const row of data.rows) next[row.id] = row;
+        for (const row of data.createdApplications) next[row.applicationId] = row;
         return next;
       });
-      setRowOrder((previous) => {
+      setCreatedOrder((previous) => {
         const seen = new Set(previous);
-        const added = data.rows.map((row) => row.id).filter((id) => !seen.has(id));
+        const added = data.createdApplications
+          .map((row) => row.applicationId)
+          .filter((id) => !seen.has(id));
         return added.length === 0 ? previous : [...previous, ...added];
       });
+      setCreatedTotal((previous) => previous + data.createdCount);
+
+      // THE BRIEF HIGHLIGHT SHE LIKED. One timer for the batch: these landed
+      // together and stop being new together. Replacing (not merging) the
+      // set is what makes a second batch's arrival highlight only itself.
+      if (landedTimerRef.current !== null) clearTimeout(landedTimerRef.current);
+      setJustLandedIds(new Set(data.createdApplications.map((row) => row.applicationId)));
+      landedTimerRef.current = setTimeout(() => {
+        landedTimerRef.current = null;
+        setJustLandedIds(new Set());
+      }, LANDED_HIGHLIGHT_MS);
     }
+
     setProgress({
       uncertainCount: data.uncertainCount,
+      uncertainRows: data.uncertainRows,
+      alreadyTrackedCount: data.alreadyTrackedCount,
+      statusUnchangedCount: data.statusUnchangedCount,
       capped: data.capped,
       complete: data.complete,
       remaining: data.remaining,
       examinedCount: data.examinedCount,
-      // REPLACED, NOT MERGED. The server recomputes both of these from stored
-      // facts on every step over the whole scan, so the newest response is
-      // already the complete picture -- accumulating would report one update
-      // twice the moment a second step re-reported it, which is exactly the
+      // REPLACED, NOT MERGED. The server recomputes these from stored facts
+      // on every step over the whole scan, so the newest response is already
+      // the complete picture -- accumulating would report one update twice
+      // the moment a second step re-reported it, which is exactly the
       // double-count `status_applied_at` exists to make impossible
       // server-side.
       statusUpdates: data.statusUpdates,
       statusChoices: data.statusChoices,
       dismissedCount: data.dismissedCount,
     });
+
+    // THE DASHBOARD'S LIST HAS TO LEARN ABOUT THIS (ticket f2cee54). Both
+    // halves of the scan change the applications below: the create phase
+    // writes new rows, and the status phase moves existing ones. The status
+    // check is gated on `complete` because `statusUpdates` is recomputed
+    // whole on every step -- an incomplete step reporting the same two
+    // updates as the last one has not changed anything since, and refetching
+    // the list per step would be one GET /applications per 25 messages for
+    // no new information. A creation is reported once, by the request that
+    // made it, so it needs no such gate.
+    if (data.createdCount > 0 || (data.complete && data.statusUpdates.length > 0)) {
+      onApplicationsChanged();
+    }
   }
 
   /**
@@ -652,14 +813,19 @@ export function EmailToolsSection() {
    * iteration is a plain `await` on a network call, so the event loop is
    * free between them exactly like any other fetch in this app.
    *
+   * NOTHING IS CREATED UNTIL THE LAST STEP (ticket 762db9a's review fix: a
+   * thread whose messages straddle a step boundary lost its job title when
+   * each step created). So the honest in-flight state is "still reading, and
+   * nothing has happened yet" -- not a trickle of rows. That is also what
+   * the prototype Nicole approved showed: one batch arriving together.
+   *
    * `scan_already_running` (409) is swallowed completely -- no error
    * banner, no state change beyond returning the button to a clickable
    * state. The two ways this fires are a user action, not a server
-   * complaint: a double-click before React's own `disabled` commits (the
-   * dispatch ticket's own example), or this loop's own next step racing a
-   * second click that slipped through. Either way there is nothing to
-   * tell the user that "couldn't check your inbox" wouldn't be a lie
-   * about.
+   * complaint: a double-click before React's own `disabled` commits, or
+   * this loop's own next step racing a second click that slipped through.
+   * Either way there is nothing to tell the user that "couldn't check your
+   * inbox" wouldn't be a lie about.
    */
   async function runScanSteps(
     generation: number,
@@ -673,9 +839,9 @@ export function EmailToolsSection() {
 
       if (!result.ok) {
         if (result.code === "scan_already_running") {
-          // `hasFoundAnything` is derived from `progress`/`rowOrder`, not
-          // from `importPhase` -- so returning to "idle" here never hides
-          // results a previous step already rendered.
+          // `hasResults` is derived from `progress`/`createdOrder`, not from
+          // `importPhase` -- so returning to "idle" here never hides results
+          // a previous step already rendered.
           setImportPhase("idle");
           return;
         }
@@ -710,12 +876,7 @@ export function EmailToolsSection() {
     scanGenerationRef.current += 1;
     const generation = scanGenerationRef.current;
     setImportPhase("scanning");
-    setImportErrorMessage(null);
-    setProgress(null);
-    setCandidatesById({});
-    setRowOrder([]);
-    setDecisions({});
-    setChoiceDecisions({});
+    clearScanResults();
     void runScanSteps(generation, () => startEmailImportScan());
   }
 
@@ -731,26 +892,18 @@ export function EmailToolsSection() {
    * THE ONE BUTTON (ticket 904e7bc).
    *
    * COLLAPSE ON A SECOND CLICK is carried over unchanged from the scaffold
-   * rounds (ticket 260d8e7) and is the reason this is not simply
-   * `handleStartImportScan`: once a settled result is on screen, the button
+   * rounds (ticket 260d8e7): once a settled result is on screen, the button
    * puts it away rather than paying for a second scan she did not ask for.
    *
    * Collapsing IS "Done" -- the same resetImportState, not a second kind of
-   * hiding. The scaffold needed `collapsed` as a phase distinct from `idle`
-   * only because it had a fixed rotation that a collapse must not advance;
-   * with a real scan there is no rotation to desync, so a click from a
-   * collapsed state is simply a fresh scan, which is what it always meant.
+   * hiding.
    *
    * A click during `reconsent` or `error` RETRIES rather than collapsing:
    * there is no result to put away, and "try again" is the only thing that
    * button can usefully mean in those states.
    */
   function handleUpdateFromEmailClick() {
-    // `hasFoundAnything` itself is derived further down, after the handlers;
-    // spelled out here rather than hoisting the whole derivation past them,
-    // and kept as one expression so there is no second definition of "there
-    // is something on screen".
-    const showingResults = rowOrder.length > 0 || progress !== null;
+    const showingResults = createdOrder.length > 0 || progress !== null;
     if (importPhase === "idle" && showingResults) {
       resetImportState();
       return;
@@ -758,10 +911,50 @@ export function EmailToolsSection() {
     handleStartImportScan();
   }
 
+  /**
+   * REMOVE ONE APPLICATION THE SCAN CREATED. ONE CLICK, NO DIALOG.
+   *
+   * This is the action the whole inversion rests on -- see this file's
+   * header. It goes through the ordinary `DELETE /applications/:id`
+   * (ticket 945e806), so the cascade, the `application_deleted_at` marker
+   * and "the email is not re-offered on the next scan" all apply unchanged
+   * and nothing bespoke exists for this path.
+   *
+   * THE DASHBOARD IS TOLD (ticket f2cee54's third case, the one its own
+   * scope note asked about and nothing had wired): a removal changes the
+   * list below just as surely as a creation does, and without this the row
+   * would vanish from this panel and stay on her dashboard until a reload.
+   */
+  async function handleRemoveCreated(applicationId: string) {
+    const current = removals[applicationId]?.kind ?? "idle";
+    if (current === "removing" || current === "removed") return; // no un-remove.
+
+    const generation = (removalGenerationsRef.current.get(applicationId) ?? 0) + 1;
+    removalGenerationsRef.current.set(applicationId, generation);
+    setRemovals((previous) => ({ ...previous, [applicationId]: { kind: "removing" } }));
+
+    const result = await deleteApplication(applicationId);
+    // Done, or a newer click, has superseded this. The delete itself still
+    // stands -- see removalGenerationsRef.
+    if (removalGenerationsRef.current.get(applicationId) !== generation) return;
+
+    if (!result.ok && result.status !== 404) {
+      setRemovals((previous) => ({
+        ...previous,
+        [applicationId]: { kind: "error", message: removalFailureMessage(result.status) },
+      }));
+      return;
+    }
+
+    setRemovals((previous) => ({ ...previous, [applicationId]: { kind: "removed" } }));
+    scheduleRowDeparture(applicationId);
+    onApplicationsChanged();
+  }
+
   async function handlePickStatusChoice(messageId: string, applicationId: string) {
     const current = choiceDecisions[messageId]?.kind ?? "pending";
-    // No un-pick, for exactly RowDecision's reason: the pick writes a status
-    // event server-side and there is no endpoint that takes one back.
+    // No un-pick: the pick writes a status event server-side and there is no
+    // endpoint that takes one back.
     if (current === "picking" || current === "picked" || current === "picked_already") return;
 
     setChoiceDecisions((previous) => ({ ...previous, [messageId]: { kind: "picking" } }));
@@ -782,129 +975,66 @@ export function EmailToolsSection() {
         : { kind: "picked_already" },
     }));
 
+    // THE LIST BELOW MOVED (ticket f2cee54's second case). A pick applies a
+    // real status change to a real application; without this the dashboard
+    // row keeps its old status until a reload, which is the same defect as
+    // the created rows never appearing.
+    if (result.updated) onApplicationsChanged();
+
     // THE PENDING COUNT MUST DROP HERE TOO (adversarial review fix, ticket
-    // 8cbe57b). The server's count is `rows.length + statusChoices.length`,
-    // and picking (`updated: true`) or being told it is already resolved
+    // 8cbe57b). The server's count includes `statusChoices`, and picking
+    // (`updated: true`) or being told it is already resolved
     // (`updated: false`/`already_applied`) both mean this message's
     // `status_applied_at` is now set, which is exactly what removes it from
     // `statusChoices` server-side. Before this fix she could resolve every
     // ambiguous choice on screen and the button would still read its
-    // original count until her next reload or scan. Same generation guard
-    // as handleApproveRow's own decrement, and for the identical reason: a
-    // `refreshPendingCount` read dispatched before this pick must not land
-    // afterward and undo it.
-    pendingCountGenerationRef.current += 1;
-    setPendingCount((previous) => (previous === null ? previous : Math.max(0, previous - 1)));
-  }
-
-  async function handleApproveRow(id: string) {
-    const current = decisions[id]?.kind ?? "pending";
-    if (current === "approving" || current === "approved") return; // no un-approve; see RowDecision's doc comment.
-
-    setDecisions((previous) => ({ ...previous, [id]: { kind: "approving" } }));
-    const result = await approveEmailImportCandidate(id);
-
-    if (!result.ok) {
-      if (result.code === "scan_already_running") {
-        // Swallowed here too, same reasoning as the scan loop: a race, not
-        // a user-facing failure. The row just goes back to pending so the
-        // click can be retried.
-        setDecisions((previous) => ({ ...previous, [id]: { kind: "pending" } }));
-        return;
-      }
-      setDecisions((previous) => ({
-        ...previous,
-        [id]: { kind: "error", message: approveFailureMessage(result.code) },
-      }));
-      return;
-    }
-
-    if (result.created) {
-      setDecisions((previous) => ({
-        ...previous,
-        [id]: { kind: "approved", outcome: "created", status: result.status },
-      }));
-    } else {
-      setDecisions((previous) => ({
-        ...previous,
-        [id]: { kind: "approved", outcome: result.reason },
-      }));
-    }
-
-    // THE ROW LEAVES (ticket 8cbe57b: "disappear softly after you
-    // approve"), whichever success outcome this was -- created, already
-    // tracked, or already approved all read the same to her: this one is
-    // handled, so it stops taking up room. Rejecting does NOT do this; see
-    // handleRejectRow and this file's module comment.
-    scheduleRowDeparture(id);
-    // Decremented locally rather than re-read from the server: the decision
-    // that removes this row from "pending" just happened on THIS request,
-    // and a round trip to confirm what this response already proved would
-    // only buy a chance to show a stale number in between. Floored at 0
-    // rather than trusting the arithmetic blindly -- `pendingCount` can be
-    // `null` (never successfully read) or, in principle, stale relative to
-    // a second device's approvals; this call is never the one that invents
-    // a negative number on screen.
-    //
-    // BUMPS pendingCountGenerationRef (adversarial review fix, ticket
-    // 8cbe57b): this decrement is a real decision that just happened and
-    // must win over anything already in flight -- a `refreshPendingCount`
-    // read that was dispatched before this moment answers a question asked
-    // before she acted, and must not land afterward and overwrite this
-    // with the older number.
+    // original count until her next reload or scan.
     pendingCountGenerationRef.current += 1;
     setPendingCount((previous) => (previous === null ? previous : Math.max(0, previous - 1)));
   }
 
   /**
-   * SKIP ONE ROW, OR PUT IT BACK (ticket c62e5f7).
+   * "NONE OF THESE -- ADD IT AS A NEW APPLICATION" (ticket 904e7bc).
    *
-   * OPTIMISTIC, DELIBERATELY. "Skipped." appears on the click, before the
-   * write is answered, because the alternative -- an "Adding..."-style
-   * in-flight state on the cheapest, fully undoable action on the screen --
-   * would make deferring feel more expensive than deciding. A failed write
-   * reverts to an error on the row, so she is never left believing a skip was
-   * saved when it was not.
-   *
-   * THE COUNT IS NOT TOUCHED, in either direction, and that is this ticket's
-   * answered design question rather than an omission: a dismissed row STILL
-   * COUNTS as pending, because skipping is deferral and the work is still
-   * hers. See countPendingEmailImportDecisions in apps/api.
+   * The one remaining call to the approve endpoint, and NOT the approval
+   * gate this ticket removes: the scan did not want to create this, she does.
+   * See this file's header, "WHAT SURVIVES THE INVERSION".
    */
-  function handleRejectRow(id: string) {
-    const current = decisions[id]?.kind ?? "pending";
-    if (current === "approving" || current === "approved") return; // no un-approve.
-    const dismissed = current !== "rejected";
+  async function handleAddFromChoice(messageId: string) {
+    const current = choiceAdds[messageId]?.kind;
+    if (current === "adding" || current === "added") return;
 
-    setDecisions((previous) => ({
-      ...previous,
-      [id]: dismissed ? { kind: "rejected" } : { kind: "pending" },
-    }));
+    setChoiceAdds((previous) => ({ ...previous, [messageId]: { kind: "adding" } }));
+    const result = await approveEmailImportCandidate(messageId);
 
-    const generation = (dismissGenerationsRef.current.get(id) ?? 0) + 1;
-    dismissGenerationsRef.current.set(id, generation);
-
-    const queued = (dismissChainRef.current.get(id) ?? Promise.resolve()).then(async () => {
-      const result = await setEmailImportCandidateDismissed(id, dismissed);
-      // A later click on this row (or Done) has superseded this write. Its
-      // effect on the server still stands -- the chain made sure the newer
-      // write goes out after it -- but it has no business touching state.
-      if (dismissGenerationsRef.current.get(id) !== generation) return;
-      if (!result.ok) {
-        setDecisions((previous) => ({
-          ...previous,
-          [id]: { kind: "error", message: dismissFailureMessage(result.code) },
-        }));
+    if (!result.ok) {
+      if (result.code === "scan_already_running") {
+        // Swallowed here too, same reasoning as the scan loop: a race, not a
+        // user-facing failure. The button simply becomes clickable again.
+        setChoiceAdds((previous) => {
+          const next = { ...previous };
+          delete next[messageId];
+          return next;
+        });
+        return;
       }
-    });
-    dismissChainRef.current.set(
-      id,
-      queued.catch(() => {}),
-    );
+      setChoiceAdds((previous) => ({
+        ...previous,
+        [messageId]: { kind: "error", message: approveFailureMessage(result.code) },
+      }));
+      return;
+    }
+
+    setChoiceAdds((previous) => ({ ...previous, [messageId]: { kind: "added" } }));
+    // Same reason as everywhere else in this file: something she can go look
+    // at now exists, so the list below has to know (ticket f2cee54).
+    onApplicationsChanged();
+    pendingCountGenerationRef.current += 1;
+    setPendingCount((previous) => (previous === null ? previous : Math.max(0, previous - 1)));
   }
 
   const scanning = importPhase === "scanning";
-  const hasFoundAnything = rowOrder.length > 0 || progress !== null;
+  const hasResults = createdOrder.length > 0 || progress !== null;
   /**
    * THE BUTTON'S PARENTHETICAL (ticket 8cbe57b), Nicole's own format:
    * "Update from email (39)". Empty string -- not "(0)" -- for both a
@@ -914,14 +1044,17 @@ export function EmailToolsSection() {
    * all, not as a different number from "unknown".
    */
   const pendingCountLabel = pendingCount !== null && pendingCount > 0 ? ` (${pendingCount})` : "";
-  /** The settled result line: only once the walk has STOPPED, so the count it
-   * names cannot be a half-walked one. A scan still stepping shows its own
-   * in-flight line further down instead. */
-  const checkOutcome =
-    !scanning && progress !== null
-      ? readableCheckOutcome(progress.statusUpdates, progress.uncertainCount)
-      : null;
+  /**
+   * THE REPORT ITSELF: only once the walk has STOPPED, so no count it names
+   * can be a half-walked one, and nothing claims "0 added" about a scan that
+   * has not reached its create phase yet. A scan still stepping shows its own
+   * in-flight line instead.
+   */
+  const settled = !scanning && progress !== null ? progress : null;
   const statusChoices = progress?.statusChoices ?? [];
+  /** The rows still on screen -- a removed row leaves, and its removal is
+   * not an argument for the action line that tells her she can remove. */
+  const visibleCreatedCount = createdOrder.length;
 
   return (
     <div data-testid="email-tools-section" className="flex flex-col gap-4">
@@ -971,23 +1104,13 @@ export function EmailToolsSection() {
         </TooltipProvider>
       </div>
 
-      {checkOutcome !== null ? (
-        <p
-          className="text-sm text-muted-foreground"
-          data-testid="gmail-check-status-line"
-          data-outcome={checkOutcome.kind}
-        >
-          Checked just now · {checkOutcome.text}
-        </p>
-      ) : null}
-
       {/* The FIRST step is still in flight and nothing has arrived yet --
           the only state with no results to show underneath it. */}
-      {scanning && !hasFoundAnything ? (
+      {scanning && !hasResults ? (
         <p
           className="flex items-center gap-2 text-sm font-medium"
           data-testid="gmail-import-scanning"
-          // biome-ignore lint/a11y/useSemanticElements: async-status live region, same posture as the check section above.
+          // biome-ignore lint/a11y/useSemanticElements: async-status live region, same posture as the other in-flight states in this file.
           role="status"
         >
           <span
@@ -995,6 +1118,25 @@ export function EmailToolsSection() {
             className="h-3 w-3 animate-spin rounded-full border-2 border-current border-t-transparent"
           />
           Scanning your inbox for applications...
+        </p>
+      ) : null}
+
+      {/* Still stepping, with a step already answered. NOTHING HAS BEEN
+          CREATED YET and this says so rather than implying a trickle: the
+          create phase runs when the walk finishes (ticket 762db9a). */}
+      {scanning && hasResults ? (
+        <p
+          className="flex items-center gap-2 text-sm text-muted-foreground"
+          data-testid="gmail-import-progress"
+          // biome-ignore lint/a11y/useSemanticElements: async-status live region, same posture as the other in-flight states in this file.
+          role="status"
+        >
+          <span
+            aria-hidden="true"
+            className="h-3 w-3 animate-spin rounded-full border-2 border-current border-t-transparent"
+          />
+          Still checking your inbox -- {progress?.examinedCount ?? 0} email
+          {progress?.examinedCount === 1 ? "" : "s"} read so far, nothing added yet.
         </p>
       ) : null}
 
@@ -1025,15 +1167,304 @@ export function EmailToolsSection() {
       ) : null}
 
       {/*
+        ==================================================================
+        THE REPORT (tickets 633c31a, a3c9527, 9eed4e5)
+        ==================================================================
+
+        What the scan actually did, readable at a glance, in the panel she
+        just pressed a button in. NOT a banner and NOT a toast -- see this
+        file's header on "no announcement".
+
+        It either EXISTS or it does not, which is the whole point: a scan
+        that created nothing says "No applications added." in words, and a
+        scan that never ran renders none of this at all. Those were
+        indistinguishable before, and that was the defect Nicole reported
+        after four hours of importing.
+      */}
+      {settled !== null ? (
+        <div
+          data-testid="gmail-import-report"
+          data-outcome={reportOutcome(
+            createdTotal,
+            settled.statusUpdates.length,
+            settled.uncertainCount,
+          )}
+          className="flex flex-col gap-2"
+        >
+          {/*
+            THE COUNT LINE ENDS AT THE COUNT. Nicole: "Don't want to make the
+            app too apologetic." No hedge, no "we think", no apology for
+            whatever it got wrong -- the removal below is the answer to that,
+            not a sentence.
+          */}
+          <p className="text-sm font-medium" data-testid="gmail-import-report-headline">
+            {createdTotal > 0
+              ? `${createdTotal} ${plural(createdTotal, "application")} added.`
+              : "No applications added."}
+          </p>
+
+          {/*
+            "REMOVE ANYTHING YOU DON'T WANT TRACKED" -- her wording, and the
+            reason it is not "remove anything we got wrong": a row can be
+            perfectly correct and still unwanted, and why she is removing one
+            is not this app's business. Shown only while there is something
+            to remove.
+          */}
+          {visibleCreatedCount > 0 ? (
+            <p className="text-sm text-muted-foreground" data-testid="gmail-import-report-action">
+              Remove anything you don't want tracked.
+            </p>
+          ) : null}
+
+          <ul
+            className="flex flex-col gap-1 text-sm text-muted-foreground"
+            data-testid="gmail-import-report-lines"
+          >
+            {/*
+              STATUSES, AND WHICH APPLICATIONS THEY TOUCHED. She said she
+              "didnt monitor the statuses section" because she did not know
+              to, so this is in the report rather than somewhere she has to
+              look. Named outright up to NAME_UPDATED_APPLICATIONS_UP_TO;
+              beyond that, counted at a glance with the names one click away
+              -- her own "idk what to do if many are updated, that might make
+              a mess", answered without losing the names entirely.
+            */}
+            {settled.statusUpdates.length > 0 ? (
+              <li data-testid="gmail-import-report-line" data-population="statuses">
+                {settled.statusUpdates.length > NAME_UPDATED_APPLICATIONS_UP_TO ? (
+                  <details>
+                    <summary className="cursor-pointer">
+                      {updatedApplicationsFragment(settled.statusUpdates)}.
+                    </summary>
+                    <ul className="mt-1 flex flex-col gap-0.5 pl-4">
+                      {settled.statusUpdates.map((update) => (
+                        <li
+                          key={update.messageId}
+                          data-testid="gmail-import-status-update-item"
+                          data-application-id={update.applicationId}
+                        >
+                          {applicationLabel(update.company, update.role)} is now{" "}
+                          {importStatusLabel(update.status)}.
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                ) : (
+                  <>
+                    {updatedApplicationsFragment(settled.statusUpdates)} &mdash;{" "}
+                    {settled.statusUpdates
+                      .map((update) => importStatusLabel(update.status).toLowerCase())
+                      .join(", ")}
+                    .
+                  </>
+                )}
+              </li>
+            ) : null}
+
+            {/* Still waiting on her, and the only thing here that is. Named
+                in the report so a question does not sit unnoticed below a
+                long list of created rows. */}
+            {statusChoices.length > 0 ? (
+              <li data-testid="gmail-import-report-line" data-population="choices">
+                {statusChoices.length} {plural(statusChoices.length, "email")} need
+                {statusChoices.length === 1 ? "s" : ""} you to pick which application{" "}
+                {statusChoices.length === 1 ? "it's" : "they're"} about.
+              </li>
+            ) : null}
+
+            {/*
+              ALREADY TRACKED (ticket a3c9527). On the wire since 0022243 and
+              read by nothing in apps/web until now, which is why a re-scan
+              that recognised every single email reported "Found 0 possible
+              applications" -- a perfect result rendered as a broken one.
+            */}
+            {settled.alreadyTrackedCount > 0 ? (
+              <li data-testid="gmail-import-report-line" data-population="already-tracked">
+                {settled.alreadyTrackedCount} already on your list.
+              </li>
+            ) : null}
+
+            {/* A status email that matched an application whose status could
+                not legally move (out of a terminal status, say). Silent
+                before this -- flagged by 762db9a's review. */}
+            {settled.statusUnchangedCount > 0 ? (
+              <li data-testid="gmail-import-report-line" data-population="status-unchanged">
+                {settled.statusUnchangedCount} status{" "}
+                {plural(settled.statusUnchangedCount, "email")} changed nothing.
+              </li>
+            ) : null}
+
+            {/*
+              THE UNCERTAIN POPULATION -- classified, counted, and
+              deliberately NOT created (ticket 762db9a). A list she can open
+              if she wants, which is exactly what the epic specified: the app
+              acts on what it believes, and these are the ones it does not.
+            */}
+            {settled.uncertainCount > 0 ? (
+              <li data-testid="gmail-import-report-line" data-population="uncertain">
+                <details data-testid="gmail-import-uncertain">
+                  <summary className="cursor-pointer">
+                    {settled.uncertainCount} {plural(settled.uncertainCount, "email")}{" "}
+                    {settled.uncertainCount === 1 ? "wasn't" : "weren't"} clear enough to add.
+                  </summary>
+                  <ul className="mt-1 flex flex-col gap-0.5 pl-4">
+                    {settled.uncertainRows.map((row) => (
+                      <li key={row.id} data-testid="gmail-import-uncertain-item">
+                        <span data-role-unknown={row.role === null ? "true" : undefined}>
+                          {uncertainLabel(row.company, row.role)}
+                        </span>{" "}
+                        &middot; {row.sender}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              </li>
+            ) : null}
+
+            {/* Ticket c62e5f7's rows, set aside under the old flow and still
+                counted by the button's parenthetical. Nothing on this screen
+                can un-skip one any more -- this keeps the count accountable
+                to a number she can see, which is the whole reason the line
+                exists. */}
+            {settled.dismissedCount > 0 ? (
+              <li data-testid="gmail-import-report-line" data-population="skipped">
+                {settled.dismissedCount} you skipped earlier{" "}
+                {settled.dismissedCount === 1 ? "isn't" : "aren't"} shown.
+              </li>
+            ) : null}
+
+            {/*
+              HOW MANY EMAILS WERE READ -- the distinction Nicole could not
+              make at all. "Nothing to do" and "nothing happened" look
+              identical without this number, and she spent four hours unable
+              to tell them apart. LAST, because it is the denominator for
+              everything above it rather than news of its own.
+            */}
+            <li data-testid="gmail-import-report-line" data-population="examined">
+              {settled.examinedCount === 0
+                ? "No emails to read in this window."
+                : `${settled.examinedCount} ${plural(settled.examinedCount, "email")} read.`}
+            </li>
+          </ul>
+
+          {/* Honest "there is more mail than one pass could reach" -- carried
+              over unchanged from ticket 0022243. */}
+          {settled.capped ? (
+            <p className="text-sm text-muted-foreground" data-testid="gmail-import-capped-note">
+              There's more mail in this window than one pass could check -- keep this open and it'll
+              keep going.
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/*
+        ==================================================================
+        WHAT THE SCAN CREATED, AND THE ONE CLICK THAT REMOVES IT
+        ==================================================================
+
+        The output of an inverted import. No Approve button, no Reject
+        button, no per-row decision -- these already exist in her tracker,
+        and the only thing left to decide is whether she wants to keep them.
+      */}
+      {createdOrder.length > 0 ? (
+        <ul className="flex flex-col gap-2" data-testid="gmail-import-created-list">
+          {createdOrder.map((applicationId) => {
+            const item = createdById[applicationId];
+            if (!item) return null;
+            const removal = removals[applicationId] ?? { kind: "idle" };
+            const justLanded = justLandedIds.has(applicationId);
+            const isLeaving = leavingRowIds.has(applicationId);
+
+            return (
+              <li
+                key={applicationId}
+                data-testid="gmail-import-created-item"
+                data-application-id={applicationId}
+                data-removal={removal.kind}
+                data-landed={justLanded ? "true" : undefined}
+                data-leaving={isLeaving ? "true" : undefined}
+                className={cn(
+                  "flex items-start justify-between gap-3 rounded-md border p-3 text-sm transition-all duration-300 ease-out",
+                  // The brief highlight Nicole liked in the prototype. Decays
+                  // on its own after LANDED_HIGHLIGHT_MS; nothing to dismiss.
+                  justLanded ? "border-emerald-600/60 bg-emerald-600/10" : "border-border/60",
+                  // The fade+collapse jsdom cannot see (no layout, no real
+                  // transitionend) but a human on a real browser can --
+                  // ROW_LEAVE_MS is this file's own promise to match
+                  // `duration-300` above.
+                  isLeaving && "m-0 max-h-0 overflow-hidden border-0 p-0 opacity-0",
+                )}
+              >
+                <div className="flex flex-col gap-0.5">
+                  {/*
+                    Ticket a4a782c: an application's role can be UNKNOWN --
+                    the classifier was sure of the application and the
+                    employer and the email named no title. Shown in words, so
+                    the row does not read as "Acme -- " with a value that
+                    failed to load. Retitling one is ticket 20429b6, not this.
+                  */}
+                  <p
+                    className="font-medium"
+                    data-role-unknown={item.role === null ? "true" : undefined}
+                  >
+                    {item.company} -- {roleLabel(item.role)}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    Added as {importStatusLabel(item.status)} &middot; no job posting found, so it
+                    can't be scored or tailored yet.
+                  </p>
+                  {removal.kind === "removed" ? (
+                    <p
+                      className="text-xs font-medium text-muted-foreground"
+                      data-testid="gmail-import-created-status"
+                      data-status="removed"
+                    >
+                      Removed.
+                    </p>
+                  ) : removal.kind === "error" ? (
+                    <p
+                      className="text-xs font-medium text-destructive"
+                      data-testid="gmail-import-created-status"
+                      data-status="error"
+                    >
+                      {removal.message}
+                    </p>
+                  ) : null}
+                </div>
+                {removal.kind === "removed" ? null : (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid="gmail-import-remove-button"
+                    disabled={removal.kind === "removing"}
+                    onClick={() => {
+                      void handleRemoveCreated(applicationId);
+                    }}
+                  >
+                    {removal.kind === "removing" ? "Removing..." : "Remove"}
+                  </Button>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
+
+      {/*
         AMBIGUOUS STATUS EMAILS (ticket 904e7bc) -- "press -> list -> decide
         -> Done", the pattern Nicole already accepted, applied to the one
         question the system genuinely cannot answer: WHICH of several
         applications at this employer is this email about.
 
         NOTHING HAS HAPPENED TO ANY OF THESE, and the copy says so in those
-        words. Rendered as its own block above the create list rather than
-        inside it, because a choice is not a candidate: there is no Approve
-        and no Reject here, only the applications themselves and an escape.
+        words. THIS IS NOT THE APPROVAL GATE TICKET 216a3b6 REMOVED: a choice
+        is not a candidate. The gate asked her to confirm a change the system
+        was always going to make; this asks her for knowledge the system does
+        not have -- which of several applications at one employer the email is
+        about. The report above names this population so a question cannot sit
+        unnoticed below a long list of created rows.
       */}
       {statusChoices.length > 0 ? (
         <div data-testid="gmail-status-choices" className="flex flex-col gap-2">
@@ -1046,18 +1477,18 @@ export function EmailToolsSection() {
             {statusChoices.map((choice) => {
               const decision = choiceDecisions[choice.messageId] ?? { kind: "pending" };
               // "Add it as a new application" goes through the ORDINARY approve
-              // path and therefore lands in `decisions`, not here -- so both
+              // path and therefore lands in `choiceAdds`, not here -- so both
               // maps have to be consulted to know whether this choice is
               // finished. Without the second half the buttons would stay live
               // after she had already added a new row, and a candidate click
               // would then get a bare "isn't available anymore" from a server
               // that is right and unhelpful.
-              const rowDecision = decisions[choice.messageId];
+              const add = choiceAdds[choice.messageId];
               const settled =
                 decision.kind === "picked" ||
                 decision.kind === "picked_already" ||
-                rowDecision?.kind === "approved";
-              const busy = decision.kind === "picking" || rowDecision?.kind === "approving";
+                add?.kind === "added";
+              const busy = decision.kind === "picking" || add?.kind === "adding";
               return (
                 <li
                   key={choice.messageId}
@@ -1139,7 +1570,9 @@ export function EmailToolsSection() {
                         to get one, which is the silent-merge direction ticket
                         a4a782c forbids. It reuses the ordinary approve
                         endpoint: the message has created nothing, so it is
-                        still an approvable candidate.
+                        still an approvable candidate -- and it is a create
+                        SHE asked for, which is why ticket 216a3b6's removal
+                        of the approval gate left it standing.
                       */}
                       <Button
                         type="button"
@@ -1148,7 +1581,7 @@ export function EmailToolsSection() {
                         data-testid="gmail-status-choice-new-button"
                         disabled={busy}
                         onClick={() => {
-                          void handleApproveRow(choice.messageId);
+                          void handleAddFromChoice(choice.messageId);
                         }}
                       >
                         None of these &mdash; add it as a new application
@@ -1160,7 +1593,7 @@ export function EmailToolsSection() {
                       success and its failure arrive in `decisions` rather
                       than in `choiceDecisions` -- and a failure with nowhere
                       to render would be a button that silently did nothing. */}
-                  {rowDecision?.kind === "approved" ? (
+                  {add?.kind === "added" ? (
                     <p
                       className="text-xs font-medium text-emerald-700 dark:text-emerald-400"
                       data-testid="gmail-status-choice-added"
@@ -1168,13 +1601,13 @@ export function EmailToolsSection() {
                     >
                       Added as a new application.
                     </p>
-                  ) : rowDecision?.kind === "error" ? (
+                  ) : add?.kind === "error" ? (
                     <p
                       className="text-xs font-medium text-destructive"
                       data-testid="gmail-status-choice-added"
                       data-status="error"
                     >
-                      {rowDecision.message}
+                      {add.message}
                     </p>
                   ) : null}
                 </li>
@@ -1184,239 +1617,20 @@ export function EmailToolsSection() {
         </div>
       ) : null}
 
-      {/* RESULTS: visible from the moment the first step answers, even if
-          more steps are still running in the background -- "do not block
-          the dashboard" means triage can start before the whole mailbox
-          has been walked, not only once it's finished. */}
-      {hasFoundAnything ? (
-        <div data-testid="gmail-import-found" className="flex flex-col gap-3">
-          <p className="text-sm text-muted-foreground" data-testid="gmail-import-found-summary">
-            Found {rowOrder.length} possible application
-            {rowOrder.length === 1 ? "" : "s"} in your inbox.{" "}
-            {progress ? (
-              <>
-                {progress.uncertainCount} other email
-                {progress.uncertainCount === 1 ? "" : "s"} looked related but couldn't be matched
-                confidently, so nothing was created for{" "}
-                {progress.uncertainCount === 1 ? "it" : "them"}.
-              </>
-            ) : null}
-            {/* Ticket c62e5f7's fable review: a skip stays counted as
-                pending (comment #1's ruling, not re-litigated here), so
-                without this sentence the "Update from email" button can
-                read a pending count this panel's own numbers don't add up
-                to -- "Found 0" with nothing on screen to say why. This
-                makes the count accountable, not actionable: there is
-                still no way to un-skip one from here, on purpose. */}
-            {progress && progress.dismissedCount > 0 ? (
-              <>
-                {" "}
-                {progress.dismissedCount} you skipped earlier{" "}
-                {progress.dismissedCount === 1 ? "isn't" : "aren't"} shown.
-              </>
-            ) : null}
-          </p>
-
-          {/* Still stepping, with results already on screen -- the honest
-              "there is more" state ticket 0022243's acceptance criteria
-              asks for, for BOTH ongoing progress and a `capped` listing
-              page. */}
-          {scanning ? (
-            <p
-              className="flex items-center gap-2 text-sm text-muted-foreground"
-              data-testid="gmail-import-progress"
-              // biome-ignore lint/a11y/useSemanticElements: async-status live region, same posture as the other in-flight states in this file.
-              role="status"
-            >
-              <span
-                aria-hidden="true"
-                className="h-3 w-3 animate-spin rounded-full border-2 border-current border-t-transparent"
-              />
-              Still checking your inbox -- {progress?.examinedCount ?? 0} email
-              {progress?.examinedCount === 1 ? "" : "s"} read so far.
-            </p>
-          ) : null}
-          {progress?.capped ? (
-            <p className="text-sm text-muted-foreground" data-testid="gmail-import-capped-note">
-              There's more mail in this window than one pass could check -- keep this open and it'll
-              keep going.
-            </p>
-          ) : null}
-
-          <ul className="flex flex-col gap-2">
-            {rowOrder.map((id) => {
-              const item = candidatesById[id];
-              if (!item) return null;
-              const decision = decisions[id] ?? { kind: "pending" };
-              const isApproved = decision.kind === "approved";
-              const isRejected = decision.kind === "rejected";
-              const isApproving = decision.kind === "approving";
-              const dataDecision = isApproved
-                ? "approved"
-                : isRejected
-                  ? "rejected"
-                  : isApproving
-                    ? "approving"
-                    : decision.kind === "error"
-                      ? "error"
-                      : "pending";
-              // THE SOFT DEPARTURE ITSELF (ticket 8cbe57b). `isLeaving` is
-              // only ever true for an APPROVED row (scheduleRowDeparture is
-              // only ever called from the approve success path) -- a
-              // rejected/skipped row never gets here because Nicole's own
-              // decision on this ticket is that skipping is deferral, not a
-              // decision, and keeps its place in the list. It leaves the list
-              // only by not being OFFERED by the next scan (ticket c62e5f7),
-              // which is the server's doing and happens between sessions, not
-              // under her cursor.
-              const isLeaving = leavingRowIds.has(id);
-
-              return (
-                <li
-                  key={id}
-                  data-testid="gmail-import-found-item"
-                  data-decision={dataDecision}
-                  data-leaving={isLeaving ? "true" : undefined}
-                  className={cn(
-                    "rounded-md border p-3 text-sm transition-all duration-300 ease-out",
-                    isApproved && "border-emerald-600/60 bg-emerald-600/10",
-                    isRejected && "border-border/50 bg-muted/40 opacity-60",
-                    // The fade+collapse jsdom cannot see (no layout, no real
-                    // transitionend) but a human on a real browser can --
-                    // ROW_LEAVE_MS is this file's own promise to match
-                    // `duration-300` above.
-                    isLeaving && "m-0 max-h-0 overflow-hidden border-0 p-0 opacity-0",
-                  )}
-                >
-                  <div className="flex items-center gap-2">
-                    {/*
-                      Ticket a4a782c: a candidate's role can be UNKNOWN -- the
-                      classifier was sure of the application and the employer
-                      and the email named no title. Shown in words, so the row
-                      she is about to approve does not read as "Acme -- " with
-                      a value that failed to load.
-                    */}
-                    <p
-                      className="font-medium"
-                      data-role-unknown={item.role === null ? "true" : undefined}
-                    >
-                      {item.company} -- {roleLabel(item.role)}
-                    </p>
-                    {isApproved && decision.outcome === "created" ? (
-                      // THE VISIBLE DISTINCTION c7015f7/ed55128 require: an
-                      // imported application has no job posting (approving
-                      // never attaches one -- see approveEmailImportCandidate
-                      // in apps/api), so it can't be scored or tailored
-                      // until one is found for it some other way. This is
-                      // a fact about what THIS endpoint just did, not a
-                      // test of `origin` -- ed55128's rule is that
-                      // capability reads come from the application_postings
-                      // join, never from origin, and that rule is honoured
-                      // here by never reading origin at all for this
-                      // decision.
-                      <span
-                        data-testid="gmail-import-badge"
-                        className="inline-flex items-center rounded-full bg-secondary px-2 py-0.5 text-xs font-semibold text-secondary-foreground"
-                      >
-                        Imported
-                      </span>
-                    ) : null}
-                  </div>
-                  <p className="text-xs text-muted-foreground">
-                    Email from {item.sender} · {new Date(item.receivedAt).toLocaleDateString()}
-                  </p>
-                  {decision.kind === "pending" || decision.kind === "rejected" ? (
-                    decision.kind === "rejected" ? (
-                      <p
-                        className="text-xs font-medium text-muted-foreground"
-                        data-testid="gmail-import-item-status"
-                        data-status="skipped"
-                      >
-                        Skipped.
-                      </p>
-                    ) : (
-                      <p className="text-xs text-muted-foreground">
-                        Would be added as: {importStatusLabel(item.suggestedStatus)}
-                      </p>
-                    )
-                  ) : isApproving ? (
-                    <p className="text-xs text-muted-foreground">Adding...</p>
-                  ) : isApproved && decision.outcome === "created" ? (
-                    <>
-                      <p
-                        className="text-xs font-medium text-emerald-700 dark:text-emerald-400"
-                        data-testid="gmail-import-item-status"
-                        data-status="added"
-                      >
-                        Added as {importStatusLabel(decision.status)}.
-                      </p>
-                      <p
-                        className="text-xs text-muted-foreground"
-                        data-testid="gmail-import-badge-caption"
-                      >
-                        No job posting found -- can't be scored or tailored yet.
-                      </p>
-                    </>
-                  ) : isApproved ? (
-                    <p
-                      className="text-xs font-medium text-muted-foreground"
-                      data-testid="gmail-import-item-status"
-                      data-status="duplicate"
-                    >
-                      {decision.outcome === "already_tracked"
-                        ? "Already tracked -- this one's already on your list."
-                        : "Already added."}
-                    </p>
-                  ) : (
-                    <p
-                      className="text-xs font-medium text-destructive"
-                      data-testid="gmail-import-item-status"
-                      data-status="error"
-                    >
-                      {decision.kind === "error" ? decision.message : null}
-                    </p>
-                  )}
-                  <div className="mt-2 flex gap-2">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant={isApproved ? "default" : "outline"}
-                      data-testid="gmail-import-approve-button"
-                      aria-pressed={isApproved}
-                      disabled={isApproving || isApproved}
-                      onClick={() => {
-                        void handleApproveRow(id);
-                      }}
-                    >
-                      Approve
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant={isRejected ? "default" : "outline"}
-                      data-testid="gmail-import-reject-button"
-                      aria-pressed={isRejected}
-                      disabled={isApproving || isApproved}
-                      onClick={() => handleRejectRow(id)}
-                    >
-                      Reject
-                    </Button>
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="self-start"
-            data-testid="gmail-import-done-button"
-            onClick={handleDoneWithImport}
-          >
-            Done
-          </Button>
-        </div>
+      {/* Done: puts the result away. Unchanged from ticket e0eaaf8 -- it
+          decides nothing and writes nothing, which is why it is safe to
+          press at any point, mid-scan included. */}
+      {hasResults ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          className="self-start"
+          data-testid="gmail-import-done-button"
+          onClick={handleDoneWithImport}
+        >
+          Done
+        </Button>
       ) : null}
     </div>
   );
