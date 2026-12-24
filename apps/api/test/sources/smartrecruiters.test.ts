@@ -1893,18 +1893,6 @@ describe("SmartRecruitersSource — caller abort over real HTTP (ticket f62d62a)
     });
   }
 
-  /** Aborts at `ms`, recording how many requests the adapter had ISSUED at
-   * that instant (client-side, see `countingFetch`). */
-  function abortAt(ms: number, issued: string[]) {
-    const controller = new AbortController();
-    const at = { issued: -1 };
-    setTimeout(() => {
-      at.issued = issued.length;
-      controller.abort(new Error("budget spent"));
-    }, ms);
-    return { signal: controller.signal, at };
-  }
-
   /** Routes list/detail paths for the given boards; details answer after
    * `detailDelayMs`. */
   function boardsRoute(
@@ -2008,6 +1996,40 @@ describe("SmartRecruitersSource — caller abort over real HTTP (ticket f62d62a)
       };
     return { gate, signal: controller.signal, at };
   }
+  /** Event-driven abort for the "LATER company" test: same mechanism as
+   * `abortOnceCareersCheckArrives` just above, gated on a different
+   * request — the LIST request for `company` arriving at the server,
+   * rather than the career-site check. Ticket 1d5cf3e's own fix (above)
+   * was verified clean on 20 quiet runs, but the PM's follow-up found this
+   * test was the one OTHER caller left on the old `abortAt(200, ...)`
+   * wall-clock pattern (line 1898) — and it failed 4/25 runs under the
+   * machine the `db21f9b` agent was deliberately saturating (load 24-27 on
+   * 8 cores), while this ticket's own fix held 0/25 under the same load.
+   * **Lesson for the next person touching this file**: a quiet-machine
+   * pass is necessary, not sufficient, for a real-HTTP timing race — rerun
+   * any such fix while the machine is genuinely busy (or ask whoever is
+   * already saturating it for a load-test agent, don't manufacture your
+   * own, see the ticket) before trusting it. */
+  function abortOnceListArrives(company: string, issued: string[]) {
+    const controller = new AbortController();
+    const at = { issued: -1 };
+    const gate =
+      (route: (path: string) => Route) =>
+      (path: string): Route => {
+        const base = route(path);
+        const url = new URL(path, "http://x");
+        const [, , , pathCompany, , id] = url.pathname.split("/");
+        if (pathCompany !== company || id !== undefined) return base;
+        // Off the server's request-handler stack, but before any timer —
+        // same as `abortOnceHeld`/`abortOnceCareersCheckArrives`.
+        queueMicrotask(() => {
+          at.issued = issued.length;
+          controller.abort(new Error("budget spent"));
+        });
+        return { ...base, delayMs: HELD_MS };
+      };
+    return { gate, signal: controller.signal, at };
+  }
   const detailId = (path: string) => new URL(path, "http://x").pathname.split("/").pop() ?? "";
   /** Server-side outcome per detail id, sorted by id: independent of the
    * order in which concurrent requests happened to arrive. */
@@ -2072,9 +2094,9 @@ describe("SmartRecruitersSource — caller abort over real HTTP (ticket f62d62a)
   it("aborted while listing a LATER company: keeps the earlier company's postings, cancels the list request on the wire, does not record the abort as that company's failure, and starts no further company", async () => {
     const a = board(2);
     const later = board(3);
-    const s = await serve(boardsRoute({ CoA: a, CoB: later, CoC: board(1) }, 20, { CoB: 400 }));
     const { fetchImpl, issued } = countingFetch();
-    const { signal, at } = abortAt(200, issued);
+    const { gate, signal, at } = abortOnceListArrives("CoB", issued);
+    const s = await serve(gate(boardsRoute({ CoA: a, CoB: later, CoC: board(1) }, 20)));
 
     const result = await sourceFor(s.origin, ["CoA", "CoB", "CoC"], fetchImpl).search(
       {},
@@ -2085,9 +2107,11 @@ describe("SmartRecruitersSource — caller abort over real HTTP (ticket f62d62a)
     expect(result.partialFailure).toBeInstanceOf(SearchAbortedError);
     expect(result.partialFailure?.message).toContain('while listing company "CoB"');
     expect(result.skipped).toEqual([]);
-    await sleep(300);
     expect(at.issued).toBe(4);
     expect(issued).toHaveLength(at.issued);
+    // Wait for the server to observe the cancellation rather than assume
+    // when (same reasoning as the detail-fan-out test's `until` above).
+    await until(() => s.requests.every((r) => r.outcome !== "pending"));
     expect(s.requests.map((r) => [new URL(r.path, "http://x").pathname, r.outcome])).toEqual([
       ["/v1/companies/CoA/postings", "answered"],
       ["/v1/companies/CoA/postings/sr-0", "answered"],
