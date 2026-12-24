@@ -18,7 +18,7 @@ import type { ScoredJobFields } from "../matching/scoring.js";
 import { MAX_SELECTED_RESUMES_FOR_SCORING } from "../resumes/config.js";
 import { sameApplication } from "../validation/applicationMatchKey.js";
 import { jobTitleKey } from "../validation/jobTitleKey.js";
-import { getPool } from "./client.js";
+import { getPool, isConnectionFailure } from "./client.js";
 import type {
   Application,
   ApplicationOrigin,
@@ -1245,6 +1245,9 @@ export async function createApplicationFromSearch(
     throw new Error("createApplicationFromSearch requires a non-empty jobUrl");
   }
   const client = await getPool().connect();
+  // See isConnectionFailure's doc comment (ticket 32b0e78): a client whose
+  // query timed out must be destroyed, not returned to the idle set.
+  let releaseError: Error | undefined;
   try {
     await client.query("BEGIN");
 
@@ -1374,12 +1377,17 @@ export async function createApplicationFromSearch(
     await client.query("COMMIT");
     return application;
   } catch (err) {
+    // Decided from the ORIGINAL error, before the ROLLBACK attempt below --
+    // see isConnectionFailure's doc comment (ticket 32b0e78).
+    if (isConnectionFailure(err)) {
+      releaseError = err;
+    }
     // A failed ROLLBACK (connection already gone) must not mask the
     // original error, which is the one worth reporting.
     await client.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
-    client.release();
+    client.release(releaseError);
   }
 }
 
@@ -1831,6 +1839,9 @@ export async function markApplicationNotInterested(
   applicationId: string,
 ): Promise<MarkApplicationNotInterestedResult> {
   const client = await getPool().connect();
+  // See isConnectionFailure's doc comment (ticket 32b0e78): a client whose
+  // query timed out must be destroyed, not returned to the idle set.
+  let releaseError: Error | undefined;
   try {
     await client.query("BEGIN");
 
@@ -1876,12 +1887,17 @@ export async function markApplicationNotInterested(
     await client.query("COMMIT");
     return { ok: true, event: mapStatusEventRow(inserted.rows[0]) };
   } catch (err) {
+    // Decided from the ORIGINAL error, before the ROLLBACK attempt below --
+    // see isConnectionFailure's doc comment (ticket 32b0e78).
+    if (isConnectionFailure(err)) {
+      releaseError = err;
+    }
     // A failed ROLLBACK (connection already gone) must not mask the
     // original error, which is the one worth reporting.
     await client.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
-    client.release();
+    client.release(releaseError);
   }
 }
 
@@ -2135,6 +2151,9 @@ export async function upsertSearchPreferences(
 ): Promise<SearchPreferences> {
   const { keys, titles } = titlesByKey(input.titleInclude);
   const client = await getPool().connect();
+  // See isConnectionFailure's doc comment (ticket 32b0e78): a client whose
+  // query timed out must be destroyed, not returned to the idle set.
+  let releaseError: Error | undefined;
   try {
     await client.query("BEGIN");
     const result = await client.query<SearchPreferencesRow>(
@@ -2190,12 +2209,17 @@ export async function upsertSearchPreferences(
     await client.query("COMMIT");
     return mapSearchPreferencesRow(result.rows[0]);
   } catch (err) {
+    // Decided from the ORIGINAL error, before the ROLLBACK attempt below --
+    // see isConnectionFailure's doc comment (ticket 32b0e78).
+    if (isConnectionFailure(err)) {
+      releaseError = err;
+    }
     // Same posture as linkPendingResumeToUser below: a failed ROLLBACK
     // (connection already gone) must not mask the original error.
     await client.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
-    client.release();
+    client.release(releaseError);
   }
 }
 
@@ -2762,6 +2786,9 @@ export async function linkPendingResumeToUser(
   userId: string,
 ): Promise<string | null> {
   const client = await getPool().connect();
+  // See isConnectionFailure's doc comment (ticket 32b0e78): a client whose
+  // query timed out must be destroyed, not returned to the idle set.
+  let releaseError: Error | undefined;
   try {
     await client.query("BEGIN");
     // Serialises concurrent callbacks for THIS user, and only this user --
@@ -2783,12 +2810,17 @@ export async function linkPendingResumeToUser(
     await client.query("COMMIT");
     return result.rows.length > 0 ? result.rows[0].id : null;
   } catch (err) {
+    // Decided from the ORIGINAL error, before the ROLLBACK attempt below --
+    // see isConnectionFailure's doc comment (ticket 32b0e78).
+    if (isConnectionFailure(err)) {
+      releaseError = err;
+    }
     // Same posture as createApplicationFromSearch above: a failed ROLLBACK
     // (connection already gone) must not mask the original error.
     await client.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
-    client.release();
+    client.release(releaseError);
   }
 }
 
@@ -3511,6 +3543,9 @@ export async function setSelectedResumesForScoring(
   }
 
   const client = await getPool().connect();
+  // See isConnectionFailure's doc comment (ticket 32b0e78): a client whose
+  // query timed out must be destroyed, not returned to the idle set.
+  let releaseError: Error | undefined;
   try {
     await client.query("BEGIN");
 
@@ -3547,10 +3582,17 @@ export async function setSelectedResumesForScoring(
     await client.query("COMMIT");
     return { ok: true, resumes: result.rows.map(mapResumeRow) };
   } catch (err) {
+    // Decided from the ORIGINAL error, before the ROLLBACK attempt below
+    // (which, unlike the other sites in this file, is not itself guarded
+    // against masking -- out of this ticket's scope to change) -- see
+    // isConnectionFailure's doc comment (ticket 32b0e78).
+    if (isConnectionFailure(err)) {
+      releaseError = err;
+    }
     await client.query("ROLLBACK");
     throw err;
   } finally {
-    client.release();
+    client.release(releaseError);
   }
 }
 
@@ -4220,6 +4262,9 @@ export async function insertCurrentTailoredResume(
   input: InsertTailoredResumeInput,
 ): Promise<TailoredResume | null> {
   const client = await getPool().connect();
+  // See isConnectionFailure's doc comment (ticket 32b0e78): a client whose
+  // query timed out must be destroyed, not returned to the idle set.
+  let releaseError: Error | undefined;
   try {
     await client.query("BEGIN");
 
@@ -4257,12 +4302,17 @@ export async function insertCurrentTailoredResume(
     await client.query("COMMIT");
     return mapTailoredResumeRow(inserted.rows[0]);
   } catch (err) {
+    // Decided from the ORIGINAL error, before the ROLLBACK attempt below --
+    // see isConnectionFailure's doc comment (ticket 32b0e78).
+    if (isConnectionFailure(err)) {
+      releaseError = err;
+    }
     // A failed ROLLBACK (connection already gone) must not mask the
     // original error, which is the one worth reporting.
     await client.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
-    client.release();
+    client.release(releaseError);
   }
 }
 

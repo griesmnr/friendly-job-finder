@@ -1,6 +1,6 @@
 import type { ApplicationStatus, StatusEventSource } from "@friendly-job-finder/shared";
 import type { PoolClient } from "pg";
-import { getPool } from "../../db/client.js";
+import { getPool, isConnectionFailure } from "../../db/client.js";
 import {
   findApplicationMatchesForEmailImport,
   listApplicationsWithCurrentStatus,
@@ -1101,6 +1101,10 @@ export async function approveEmailImportCandidate(
   input: ApproveEmailImportCandidateInput,
 ): Promise<ApproveEmailImportCandidateResult> {
   const client = await getPool().connect();
+  // Set in the catch below, read in the finally -- see isConnectionFailure's
+  // doc comment (ticket 32b0e78): a client whose query timed out must be
+  // destroyed, not returned to the idle set for the next caller to inherit.
+  let releaseError: Error | undefined;
   try {
     await client.query("BEGIN");
 
@@ -1395,12 +1399,17 @@ export async function approveEmailImportCandidate(
     await client.query("COMMIT");
     return { outcome: "created", application, status: input.status };
   } catch (err) {
+    // Decided from the ORIGINAL error, before the ROLLBACK attempt below --
+    // see isConnectionFailure's doc comment (ticket 32b0e78).
+    if (isConnectionFailure(err)) {
+      releaseError = err;
+    }
     // A failed ROLLBACK (connection already gone) must not mask the original
     // error, which is the one worth reporting.
     await client.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
-    client.release();
+    client.release(releaseError);
   }
 }
 
@@ -1494,6 +1503,9 @@ export async function applyEmailImportStatusUpdate(
   input: ApplyEmailImportStatusUpdateInput,
 ): Promise<ApplyEmailImportStatusUpdateResult> {
   const client = await getPool().connect();
+  // See isConnectionFailure's doc comment (ticket 32b0e78): a client whose
+  // query timed out must be destroyed, not returned to the idle set.
+  let releaseError: Error | undefined;
   try {
     await client.query("BEGIN");
 
@@ -1589,11 +1601,16 @@ export async function applyEmailImportStatusUpdate(
       status,
     };
   } catch (err) {
+    // Decided from the ORIGINAL error, before the ROLLBACK attempt below --
+    // see isConnectionFailure's doc comment (ticket 32b0e78).
+    if (isConnectionFailure(err)) {
+      releaseError = err;
+    }
     // A failed ROLLBACK (connection already gone) must not mask the original
     // error -- same discipline as approveEmailImportCandidate above.
     await client.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
-    client.release();
+    client.release(releaseError);
   }
 }

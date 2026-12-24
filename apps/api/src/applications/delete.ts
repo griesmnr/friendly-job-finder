@@ -1,5 +1,5 @@
 import type { PoolClient } from "pg";
-import { getPool } from "../db/client.js";
+import { getPool, isConnectionFailure } from "../db/client.js";
 import { markEmailImportMessagesApplicationDeleted } from "../email/import/store.js";
 
 /**
@@ -107,6 +107,11 @@ export async function deleteApplication(
   applicationId: string,
 ): Promise<DeleteApplicationResult> {
   const client: PoolClient = await getPool().connect();
+  // Set in the catch below, read in the finally: a client whose query timed
+  // out (or whose socket otherwise failed) must not go back to the idle set
+  // and be handed to the next caller LIFO (ticket 32b0e78). See
+  // isConnectionFailure's doc comment for the destroy/recycle rule.
+  let releaseError: Error | undefined;
   try {
     await client.query("BEGIN");
 
@@ -132,12 +137,17 @@ export async function deleteApplication(
     await client.query("COMMIT");
     return { ok: true, importMessagesMarked };
   } catch (err) {
+    // Decided from the ORIGINAL error, before the ROLLBACK attempt below --
+    // see isConnectionFailure's doc comment (ticket 32b0e78).
+    if (isConnectionFailure(err)) {
+      releaseError = err;
+    }
     // A failed ROLLBACK (connection already gone) must not mask the original
     // error, which is the one worth reporting -- same discipline as
     // markApplicationNotInterested and approveEmailImportCandidate.
     await client.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
-    client.release();
+    client.release(releaseError);
   }
 }

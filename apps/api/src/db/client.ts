@@ -1,4 +1,4 @@
-import { Pool } from "pg";
+import { DatabaseError, Pool } from "pg";
 import { readPostgresConfig } from "./config.js";
 
 // Single pool for the whole process, matching apps/api's other
@@ -88,6 +88,81 @@ export const POSTGRES_QUERY_TIMEOUT_MS = 30_000;
  * reach us. Neither bound subsumes the other.
  */
 export const POSTGRES_STATEMENT_TIMEOUT_MS = POSTGRES_QUERY_TIMEOUT_MS + 5_000;
+
+/**
+ * Whether `err` means the pooled connection itself can no longer be trusted
+ * and must be destroyed rather than returned to the idle set (ticket
+ * 32b0e78, the residual `e48ef3d` named: `pool.query` already does this for
+ * every caller that goes through it -- pg-pool's own `query()` wrapper calls
+ * `client.release(err)` unconditionally on ANY query error (pg-pool/
+ * index.js's `query()`), which is also why `getPool().query(...)` call sites
+ * elsewhere in this file needed no change. The nine `pool.connect()` sites
+ * do their own `client.release()` in a `finally` and have to make this call
+ * themselves.
+ *
+ * THE RULE, AND WHY IT IS NARROWER THAN WHAT `pool.query` DOES: `release(err)`
+ * destroys the connection and costs the next caller a reconnect, so it must
+ * be reserved for errors that mean the SOCKET OR SESSION is suspect, not
+ * errors that mean the STATEMENT was bad. `pool.query`'s blanket behavior
+ * throws away a perfectly good connection on an ordinary unique-constraint
+ * violation; that is tolerable there only because nothing calls
+ * `pool.query` in a hot path sensitive to reconnect cost. The `connect()`
+ * sites here are exactly the hot, transactional paths (every mutating
+ * request handler), so this function is deliberately an ALLOWLIST of known
+ * connection-level failures rather than "destroy unless proven safe":
+ *
+ *  - `instanceof DatabaseError` (from "pg", re-exported from pg-protocol) is
+ *    the proof the connection is FINE: it is only ever constructed from a
+ *    parsed server response (pg/lib/connection.js's handling of an
+ *    ErrorResponse message), so receiving one means the round trip
+ *    completed -- the statement reached the server, the server replied, and
+ *    this socket carried that reply. A unique violation (23505), a check
+ *    constraint, a serialization failure, a syntax error, even the
+ *    57014/57P0x cancellation classes: all of these PROVE the wire is
+ *    healthy. Destroying the client on one of these would be pure waste.
+ *  - "Query read timeout" is the literal message pg's `query_timeout` timer
+ *    produces (pg/lib/client.js) -- the exact defect this ticket names. It
+ *    fires locally, in this process, with no server response at all: the
+ *    client's read state for that statement is left permanently
+ *    unresolved, so the next query on this same client risks reading that
+ *    stale response instead of its own. This is a client-local `Error`, not
+ *    a `DatabaseError` -- it never reached the server round trip above.
+ *  - "Connection terminated" / "Connection terminated unexpectedly" is pg's
+ *    own wording (pg/lib/client.js's `_errorAllQueries`) for the socket's
+ *    close/end firing with queries outstanding -- the connection is simply
+ *    gone.
+ *  - Node's own network error codes (ECONNRESET, EPIPE, ETIMEDOUT,
+ *    ECONNREFUSED, EHOSTUNREACH, ENOTFOUND) on a thrown/rejected error mean
+ *    the stream itself failed, independent of pg's own wrapping.
+ *
+ * Anything else -- including an error this allowlist does not recognize --
+ * takes the "connection is fine" default. That is the deliberately
+ * conservative side to be wrong on: an unrecognized error leaves a client
+ * recycled that maybe should not have been (bounded by `idleTimeoutMillis`,
+ * same self-heal `e48ef3d` already relies on), where the alternative
+ * (destroy-by-default) would pay a reconnect for every ordinary business
+ * error this codebase throws from inside a transaction.
+ */
+export function isConnectionFailure(err: unknown): err is Error {
+  if (err instanceof DatabaseError) {
+    return false;
+  }
+  if (!(err instanceof Error)) {
+    return false;
+  }
+  if (err.message === "Query read timeout" || err.message.startsWith("Connection terminated")) {
+    return true;
+  }
+  const code = (err as NodeJS.ErrnoException).code;
+  return (
+    code === "ECONNRESET" ||
+    code === "EPIPE" ||
+    code === "ETIMEDOUT" ||
+    code === "ECONNREFUSED" ||
+    code === "EHOSTUNREACH" ||
+    code === "ENOTFOUND"
+  );
+}
 
 /**
  * The process-wide connection pool, created on the first call.
