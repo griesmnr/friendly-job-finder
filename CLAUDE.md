@@ -241,6 +241,19 @@ Every ticket gets its own worktree and branch. Agents never work in /workspace d
   own judgement that backgrounding is tidier; an agent told "backgrounding
   deadlocks you" has nothing to weigh. Put the mechanism in the prompt.
 
+  **CORRECTED THE SAME DAY: as a PREVENTIVE it does not work either.**
+  Strandings seventeen and eighteen followed within the hour. Eighteen was the
+  `sonnet` implementer of `3387ba3`, whose dispatch prompt carried the
+  mechanism sentence verbatim -- "nothing tracks those jobs here, so no
+  notification will ever arrive and you will wait forever" -- in bold, and it
+  backgrounded the suite anyway. So the honest claim is narrower than the one
+  first written here: **the mechanism works as a RECOVERY ping, where it has
+  unstranded every agent on the first try. It does not measurably work as
+  prevention.** Keep putting it in prompts, because it costs one sentence; do
+  not expect it to hold. Containment -- commit first, and the PM watching for
+  a completion notification that is really a stranding -- is still the only
+  thing carrying the load. Eighteen strandings, zero prevented by wording.
+
   **A REVIEWER has nothing to commit, so the commit-first containment does not
   cover it.** Its work is analysis, and that lives in its transcript, which
   survives -- so a ping recovers it at the cost of one round trip. But the
