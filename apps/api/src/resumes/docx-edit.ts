@@ -346,12 +346,28 @@ export interface DocxEditOutcome {
    * handled it is lying to the user -- see src/resumes/docx-geometry.ts's
    * header for the decision and for what would change it.
    *
-   * AND IT IS AN ESTIMATE. Read `borderline` before putting a verdict in
-   * front of anyone: true means the call was decided by less than one
-   * line of text, which is finer than this estimator can actually see,
-   * and a plausible change to one of its constants reverses it (measured
-   * -- see docx-geometry.ts's header, point (b)). "This may not fit" is
-   * what was measured there; "this will not fit" is not.
+   * AND IT IS AN ESTIMATE. READ `borderline` BEFORE PUTTING A VERDICT IN
+   * FRONT OF ANYONE. It is true when the content height lands nearer the
+   * box's inner height than
+   *
+   *     max(tallestLinePt before, tallestLinePt after)
+   *       + 0.1 * |contentHeightAfterPt - contentHeightBeforePt|
+   *
+   * -- a whole line for the `ceil` every paragraph's wrap is rounded up
+   * by, plus a tenth of however far this edit moved the content, because
+   * the width assumption (`AVERAGE_ADVANCE_EM`, 0.5, against a realistic
+   * 0.45 for the same font) carries about 10% of slop and that slop grows
+   * with the amount of text added. A `borderline: true` means "this may
+   * not fit"; it never licenses "this will not fit".
+   *
+   * `borderline: false` IS A FLOOR, NOT A BOUND, AND MUST NOT BE READ AS
+   * "RIGHT". There is no proof behind it: no font metrics, no renderer,
+   * and the 10% is one measured excursion of one constant rather than an
+   * error analysis. It means only "not near the boundary by the two kinds
+   * of error we can name". Both kinds have already been demonstrated to
+   * flip a verdict -- see src/resumes/docx-geometry.ts's header, point
+   * (b), for the 0.5 -> 0.45 case, and `TextBoxFitChange.borderline` for
+   * the longer one that defeated an earlier one-line-only threshold.
    *
    * EMPTY IS THE NORMAL CASE, and cheaply so: the walk already knows
    * whether any paragraph sits in a text box, so a document without one
