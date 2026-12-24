@@ -124,21 +124,51 @@ async function run(constraint: TailoringLengthConstraint, label: string): Promis
     failures++;
     console.log("  - NO POSITIONING RETURNED, though the schema requires it");
   }
+  // THE GAP STEP (ticket 67fb8ba), printed before the changes for the same
+  // reason the positioning is: the changes are supposed to close these, and
+  // reading them against the list is the only way to see whether the step
+  // did any work. An empty list on a posting this resume plainly
+  // half-matches is the failure this ticket exists to prevent.
+  console.log(`  gaps: ${outcome.gaps.length}`);
+  for (const gap of outcome.gaps) {
+    console.log(`    [${gap.priority}] ${gap.requirement} -- ${gap.whyItMatters}`);
+  }
+  if (outcome.gaps.length === 0) {
+    failures++;
+    console.log("  - NO GAPS RETURNED, though the schema requires them");
+  }
+  // THE MIX, which the count alone hides: a run that is all rewordings and
+  // no additions is the "kind of nothing" output this ticket's whole chain
+  // of decisions exists to move away from.
+  const additions = outcome.suggestions.filter(
+    (suggestion) => suggestion.operation === "insert_after",
+  ).length;
+  console.log(`  mix: ${outcome.suggestions.length - additions} reworded, ${additions} added`);
   for (const suggestion of outcome.suggestions) {
     const originalLength = suggestion.actualAnchor.expectedText.length;
-    const ratio = suggestion.replacementText.length / originalLength;
+    // WHICH FIELD CARRIES THE TEXT DEPENDS ON THE OPERATION, and this
+    // script read `replacementText` unconditionally from ticket 63dc09e
+    // (which added insertions) until 67fb8ba: every ADDED line printed as
+    // `undefined`, measured no length ratio, and had its invented-number
+    // check run over the string "undefined" -- so the one kind of
+    // suggestion Nicole most wanted to see was the one this eval could not
+    // show her. It type-checked only because apps/api/tsconfig.json
+    // includes `src` alone, so nothing compiles this file.
+    const newText =
+      suggestion.operation === "insert_after"
+        ? suggestion.insertedText
+        : suggestion.replacementText;
+    const ratio = newText.length / originalLength;
     ratios.push(ratio);
     console.log(
-      `  ${suggestion.suggestionId} [${suggestion.placement}] ${originalLength} -> ${suggestion.replacementText.length} chars (${ratio.toFixed(2)}x)`,
+      `  ${suggestion.suggestionId} [${suggestion.operation}, ${suggestion.placement}] ${originalLength} -> ${newText.length} chars (${ratio.toFixed(2)}x)`,
     );
-    console.log(`    ${suggestion.replacementText}`);
+    console.log(`    ${newText}`);
     console.log(`    why: ${suggestion.reason}`);
     // The failure mode that matters most: a plausible sentence claiming
     // something the resume never said. Checked crudely -- an invented
     // number is the detectable half -- and read by eye for the rest.
-    const invented = (suggestion.replacementText.match(/\d+/g) ?? []).filter(
-      (number) => !RESUME_NUMBERS.has(number),
-    );
+    const invented = (newText.match(/\d+/g) ?? []).filter((number) => !RESUME_NUMBERS.has(number));
     if (invented.length > 0) {
       failures++;
       console.log(`    - INVENTED NUMBER(S): ${invented.join(", ")}`);
@@ -160,7 +190,7 @@ async function run(constraint: TailoringLengthConstraint, label: string): Promis
     if (refusal.reason !== "too_long") failures++;
   }
   const mean = ratios.length === 0 ? 0 : ratios.reduce((a, b) => a + b, 0) / ratios.length;
-  console.log(`  mean replacement/original length ratio: ${mean.toFixed(3)}`);
+  console.log(`  mean new/anchor length ratio: ${mean.toFixed(3)}`);
   if (outcome.suggestions.length === 0) {
     failures++;
     console.log("  - NO SUGGESTIONS AT ALL on a posting this resume plainly half-matches");
