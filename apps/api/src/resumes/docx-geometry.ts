@@ -331,7 +331,9 @@ export interface TextBoxFitChange {
   addedLines: number;
   /**
    * How far past the inner height the content now reaches, in points.
-   * Zero when it fits or when there is no declared height. Positive only.
+   * Positive only, and zero for every verdict but `overflows` and
+   * `already_overflowing` -- a box that grows itself is not over anything,
+   * and nor is one whose height we could not read.
    */
   overflowPt: number;
   /**
@@ -472,8 +474,14 @@ export function findTextBoxes(xml: string): DocxTextBox[] {
       }
       case "wps:bodyPr":
       case "a:bodyPr": {
+        // CLOSE TAGS EXCLUDED, and that is not pedantry: `</wps:bodyPr>`
+        // carries no attributes, so letting it through re-read the insets as
+        // Word's defaults and silently discarded whatever the open tag
+        // declared. It cost nothing on docx-samples/4-text-boxes.docx, whose
+        // box happens to declare exactly the default insets, and 14.4pt of
+        // width on a box that declares `lIns="0"`.
         const shape = shapes[shapes.length - 1];
-        if (shape !== undefined && shape.kind === "dml") {
+        if (shape !== undefined && shape.kind === "dml" && tag.kind !== "close") {
           shape.insets = readEmuInsets(tag.attrs);
           // The self-closing form declares no autofit at all, which is a
           // real and different state from `<a:noAutofit/>`.
@@ -613,8 +621,11 @@ export function compareTextBoxFill(
       linesBefore: then.lines,
       linesAfter: now.lines,
       addedLines: now.lines - then.lines,
+      // Reported only where it means something. A box that grows itself has
+      // no overflow however tall its content gets, and a box with no
+      // declared height has nothing to be over.
       overflowPt:
-        innerHeightPt !== null && now.contentHeightPt > innerHeightPt
+        (verdict === "overflows" || verdict === "already_overflowing") && innerHeightPt !== null
           ? roundTenth(now.contentHeightPt - innerHeightPt)
           : 0,
       paragraphIndexes: then.paragraphIndexes,
