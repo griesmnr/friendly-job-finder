@@ -663,6 +663,18 @@ describe("worker privilege drop", () => {
 // indent, one level under a 0-indent map key rather than siblings of `dev`
 // under `services:`'s 2-space-indented map, so a regex that didn't stop at
 // `volumes:` first would misfire on them.
+// The last-service assertion below is NOT a belt-and-braces extra: the two
+// halves cover DISJOINT insertion points, measured (ticket b136707's opus
+// review). A sibling service inserted BETWEEN `dev` and `volumes:` is still
+// inside the narrowed slice, so only the assertion catches it; a sibling
+// APPENDED after `volumes:` -- which is the shape 98485fe actually
+// demonstrated -- falls outside the slice, so only the bound catches it and
+// the assertion never fires. And the bound is what makes the assertion
+// writable at all, since without it the regex would match `volumes:`'s own
+// 2-space children against today's file. Deleting either half reopens one of
+// the two shapes. KNOWN LIMITATION, pre-existing and identical in all three
+// sites: a QUOTED key (`  "web":`) does not trip the assertion, because YAML
+// quoting is transparent and `"` is outside `[\w.-]`.
 describe("deployment configuration the sandbox depends on", () => {
   it("docker-compose runs the dev container with the Chromium seccomp profile, nothing broader", () => {
     const compose = readFileSync(path.join(REPO_DIR, "docker-compose.yml"), "utf8");
