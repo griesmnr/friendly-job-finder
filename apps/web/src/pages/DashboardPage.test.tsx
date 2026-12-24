@@ -9852,16 +9852,21 @@ describe("DashboardPage", () => {
        */
       it("removes a created application in one click, with no confirmation dialog, and drops it from the list below", async () => {
         const deleted: string[] = [];
-        let listCalls = 0;
         const scanButton = await renderWithImportMocks({
           onDeleteApplication: async (applicationId) => {
             deleted.push(applicationId);
             return jsonResponse({}, 200);
           },
+          // KEYED ON THE DELETE, NOT ON A CALL COUNT, and that is the whole
+          // reason this test pins anything. The scan itself fires a refresh
+          // (it created a row), so a list that changed on its SECOND read
+          // would already read as removed before she clicked anything --
+          // deleting the removal's own `onApplicationsChanged()` call would
+          // then leave this test green. Answering from the server's actual
+          // state means only the removal's own refetch can produce one row.
           onListApplications: async () => {
-            listCalls += 1;
             const applications =
-              listCalls === 1
+              deleted.length === 0
                 ? [
                     makeApplication({ id: "1", company: "Acme Co" }),
                     makeApplication({ id: "app-1", company: "Stripe", origin: "email" }),
@@ -9888,6 +9893,12 @@ describe("DashboardPage", () => {
         fireEvent.click(scanButton);
         await waitFor(() => {
           expect(screen.getByTestId("gmail-import-created-item")).toBeInTheDocument();
+        });
+        // Both rows are on the dashboard before she removes one, so the
+        // single row asserted at the end is a CHANGE and not the starting
+        // state.
+        await waitFor(() => {
+          expect(screen.getAllByTestId("application-row")).toHaveLength(2);
         });
 
         fireEvent.click(screen.getByTestId("gmail-import-remove-button"));
