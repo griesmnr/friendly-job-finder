@@ -398,9 +398,7 @@ describe("estimateParagraphFill", () => {
     // same value, so a pStyle-less paragraph matched itself against nothing
     // and lost both gaps at the edges of its box: 11.5pt where Word gives
     // 12 + 11.5 + 12. The doc comment asserted the opposite of the code.
-    const bare =
-      '<w:p><w:pPr><w:spacing w:before="240" w:after="240"/><w:contextualSpacing/></w:pPr>' +
-      `${run("Delivery lead")}</w:p>`;
+    const bare = `<w:p><w:pPr><w:spacing w:before="240" w:after="240"/><w:contextualSpacing/></w:pPr>${run("Delivery lead")}</w:p>`;
     expect(estimateParagraphFill(only(bare), 200, model).heightPt).toBeCloseTo(
       12 + TEN_PT_LINE_HEIGHT_PT + 12,
       6,
@@ -412,9 +410,7 @@ describe("estimateParagraphFill", () => {
     // shape rather than a non-null check: two paragraphs with no w:pStyle
     // ARE the same style -- both the default -- so Word suppresses between
     // them. A fix that simply refused to match nulls would break this.
-    const bare =
-      '<w:p><w:pPr><w:spacing w:before="240" w:after="240"/><w:contextualSpacing/></w:pPr>' +
-      `${run("Delivery lead")}</w:p>`;
+    const bare = `<w:p><w:pPr><w:spacing w:before="240" w:after="240"/><w:contextualSpacing/></w:pPr>${run("Delivery lead")}</w:p>`;
     expect(
       estimateParagraphFill(only(bare), 200, model, {
         previous: { styleId: null },
@@ -440,9 +436,7 @@ describe("estimateParagraphFill", () => {
 
     // The paragraph overriding it back to single spacing must WIN, not
     // have its "auto" ignored in favour of the style's "exact".
-    const overridden =
-      '<w:p><w:pPr><w:pStyle w:val="Fixed"/><w:spacing w:line="240" w:lineRule="auto"/></w:pPr>' +
-      `${run("Delivery lead")}</w:p>`;
+    const overridden = `<w:p><w:pPr><w:pStyle w:val="Fixed"/><w:spacing w:line="240" w:lineRule="auto"/></w:pPr>${run("Delivery lead")}</w:p>`;
     expect(estimateParagraphFill(only(overridden), 200, resolved).heightPt).toBeCloseTo(
       TEN_PT_LINE_HEIGHT_PT,
       6,
@@ -848,14 +842,8 @@ describe("measureTextBoxFill: what it hands each paragraph", () => {
     // the comparison and suppressed spacing Word renders: 33pt where the
     // answer is 43pt. One cut, used by both, or the two disagree about
     // what a paragraph's style is.
-    const spaced =
-      '<w:p><w:pPr><w:pStyle w:val="Bullet"/>' +
-      '<w:spacing w:before="200" w:after="200"/><w:contextualSpacing/></w:pPr>' +
-      `${run("Delivery lead")}</w:p>`;
-    const neighbourWithDeletedStyle =
-      "<w:p><w:pPr>" +
-      '<w:pPrChange w:id="1" w:author="A"><w:pPr><w:pStyle w:val="Bullet"/></w:pPr></w:pPrChange>' +
-      `</w:pPr>${run("Delivery lead")}</w:p>`;
+    const spaced = `<w:p><w:pPr><w:pStyle w:val="Bullet"/><w:spacing w:before="200" w:after="200"/><w:contextualSpacing/></w:pPr>${run("Delivery lead")}</w:p>`;
+    const neighbourWithDeletedStyle = `<w:p><w:pPr><w:pPrChange w:id="1" w:author="A"><w:pPr><w:pStyle w:val="Bullet"/></w:pPr></w:pPrChange></w:pPr>${run("Delivery lead")}</w:p>`;
     const xml = drawingBox({
       autofit: "<a:noAutofit/>",
       content: spaced + neighbourWithDeletedStyle,
@@ -873,9 +861,7 @@ describe("measureTextBoxFill: what it hands each paragraph", () => {
     // contact lines is the shape of every header box we have seen.
     const xml = drawingBox({
       autofit: "<a:noAutofit/>",
-      content:
-        "<w:p><w:r><w:rPr><w:sz w:val=\"28\"/></w:rPr><w:t>Priya</w:t></w:r></w:p>" +
-        paragraph("Delivery lead"),
+      content: `<w:p><w:r><w:rPr><w:sz w:val=\"28\"/></w:rPr><w:t>Priya</w:t></w:r></w:p>${paragraph("Delivery lead")}`,
     });
     const fill = measureTextBoxFill(xml, walkDocxParagraphs(xml), model)[0];
     expect(fill?.tallestLinePt).toBeCloseTo(14 * 1.15, 1);
