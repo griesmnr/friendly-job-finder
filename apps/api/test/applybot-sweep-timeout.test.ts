@@ -1,6 +1,7 @@
 import { type AddressInfo, type Server, type Socket, connect, createServer } from "node:net";
 import { Pool } from "pg";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createApplyBotWorker } from "../src/applybot/worker.js";
 import {
   POSTGRES_QUERY_TIMEOUT_MS,
   POSTGRES_STATEMENT_TIMEOUT_MS,
@@ -8,7 +9,6 @@ import {
   getPool,
 } from "../src/db/client.js";
 import { readPostgresConfig } from "../src/db/config.js";
-import { createApplyBotWorker } from "../src/applybot/worker.js";
 
 // --------------------------------------------------------------------------
 // Ticket e48ef3d: the ApplyBot abandoned-job sweep could wedge forever.
@@ -312,6 +312,54 @@ describe("the re-entrancy guard cannot be held forever (ticket e48ef3d)", () => 
     expect((stuck[0].obj as { heldForMs: number }).heldForMs).toBeGreaterThanOrEqual(
       TIMINGS.sweepGuardStaleAfterMs,
     );
+  }, 30_000);
+
+  it("does not let a superseded sweep release the guard its replacement now holds", async () => {
+    // The force-release in the test above means two sweeps can be alive at
+    // once, which is new. If the wedged one ever DOES come back -- a socket
+    // that recovers, a lock that clears -- its `finally` must not clear a
+    // guard it no longer owns, or the worker would start a third sweep while
+    // the second is still running and go on doing that indefinitely. Hence
+    // the sequence number: the release is conditional on still being the
+    // holder, not merely on having been one.
+    let releaseFirst: (() => void) | null = null;
+    const first = new Promise<typeof NOTHING_RECOVERED>((resolve) => {
+      releaseFirst = () => resolve(NOTHING_RECOVERED);
+    });
+    const second = new Promise<typeof NOTHING_RECOVERED>(() => {});
+    recoverAbandonedApplyJobsMock.mockImplementationOnce(() => first);
+    recoverAbandonedApplyJobsMock.mockImplementationOnce(() => second);
+    recoverAbandonedApplyJobsMock.mockResolvedValue(NOTHING_RECOVERED);
+    const resolveFirstSweep = releaseFirst as unknown as () => void;
+
+    // 1s, so the margins below are hundreds of milliseconds rather than tens:
+    // the first sweep is superseded at ~1000ms and the SECOND's own staleness
+    // bound does not expire until ~2000ms, which is the window the assertion
+    // has to sit inside.
+    const worker = createApplyBotWorker({
+      ...TIMINGS,
+      sweepGuardStaleAfterMs: 1_000,
+      logger: { info: () => {}, error: () => {} },
+    });
+    worker.start();
+    try {
+      // The first sweep wedges and is eventually superseded by the second.
+      await waitFor(() => recoverAbandonedApplyJobsMock.mock.calls.length >= 2);
+      expect(recoverAbandonedApplyJobsMock.mock.calls.length).toBe(2);
+
+      // Now the wedged first sweep comes back, late.
+      resolveFirstSweep();
+      await first;
+
+      // ~20 upkeep ticks later, the second sweep must STILL hold the guard.
+      // Without the sequence check this is 3 within one tick of the line
+      // above, because the first sweep's finally cleared the second's claim.
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      expect(recoverAbandonedApplyJobsMock.mock.calls.length).toBe(2);
+    } finally {
+      resolveFirstSweep();
+      await worker.stop();
+    }
   }, 30_000);
 
   it("still skips a tick while a sweep is merely in progress, so the guard is not simply gone", async () => {
