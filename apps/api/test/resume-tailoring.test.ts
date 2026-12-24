@@ -5,6 +5,7 @@ import type { AnthropicMessagesClient } from "../src/integrations/anthropic/clie
 import type { AiUsageEvent, UsageRecorder } from "../src/integrations/anthropic/usage.js";
 import { buildTailoringAiDependencies } from "../src/integrations/anthropic/wiring.js";
 import {
+  DEFAULT_TAILORING_LENGTH_PERCENT,
   MAX_JOB_DESCRIPTION_CHARS,
   MAX_TAILORING_OUTPUT_TOKENS,
   MAX_TAILORING_SUGGESTIONS,
@@ -13,13 +14,17 @@ import {
   TAILORING_MODEL,
   TAILORING_PREAMBLE,
   TAILORING_SCHEMA,
+  type TailoringAnalysis,
   TailoringError,
+  type TailoringGap,
   type TailoringInput,
   type TailoringLengthConstraint,
   buildTailoringPayload,
+  composeTailoringReason,
   createClaudeTailoringSuggester,
   disabledTailoringSuggester,
   maxReplacementChars,
+  parseTailoringGaps,
   parseTailoringResponse,
   resolveTailoringSuggestions,
 } from "../src/resumes/tailoring.js";
@@ -583,8 +588,18 @@ describe("the positioning", () => {
     // THE CHANGE TEXT THAT FOLLOWS, rather than being a summary written
     // after twelve decisions were already made. That is real and modest.
     // Worth keeping and worth pinning; not worth calling the mechanism.
-    expect(Object.keys(TAILORING_SCHEMA.properties)).toEqual(["positioning", "changes"]);
-    expect(TAILORING_SCHEMA.required).toEqual(["positioning", "changes"]);
+    // THE ORDER NOW HAS FOUR MORE FIELDS IN FRONT OF IT (ticket 67fb8ba):
+    // the positioning is still chosen before any change is written, and is
+    // now chosen AFTER the gap analysis rather than first of everything --
+    // which is the point of that ticket, since a position chosen before
+    // anyone asked what the resume lacks is a position chosen about the
+    // paragraphs that happen to be there. The full order is pinned in the
+    // "the gap step" block below.
+    expect(Object.keys(TAILORING_SCHEMA.properties).indexOf("positioning")).toBeLessThan(
+      Object.keys(TAILORING_SCHEMA.properties).indexOf("changes"),
+    );
+    expect(TAILORING_SCHEMA.required).toContain("positioning");
+    expect(TAILORING_SCHEMA.required).toContain("changes");
     // Still no score, with a second top-level field in the schema (the
     // guard above re-runs against the new shape). The insertion half of
     // this assertion moved to the test above when ticket 63dc09e lifted
@@ -682,5 +697,777 @@ describe("usage recording", () => {
       status: "skipped",
       reason: "disabled",
     });
+  });
+});
+
+// --------------------------------------------------------------------------
+// THE GAP STEP AND THE TWO CAPS (ticket 67fb8ba).
+//
+// WHAT THESE TESTS PROVE AND WHAT THEY DO NOT, said first because the last
+// agent to report a measurement on this feature was caught comparing two
+// hand-authored fixtures and calling it a quality result.
+//
+// THEY PROVE: the shape (the schema asks what the resume LACKS, in sequence,
+// before any change), that the preamble mandates the sequence and carries
+// Nicole's own instructions across, that the gap a change names reaches the
+// user on that change's `reason`, that an unusable gap block never costs a
+// paid suggestion set, and -- arithmetically -- which of ONE hand-authored
+// reply's changes survive the resolver at the old ceiling and at the new one.
+//
+// THEY PROVE NOTHING about whether the live model finds better gaps, writes
+// better changes, or scores higher. A prompt is not testable by assertion;
+// every number below is a property of THIS FIXTURE and of the code, and the
+// only honest before/after on quality is ticket 35868e6 with the real
+// scorer, on a real posting.
+// --------------------------------------------------------------------------
+describe("the gap step", () => {
+  /** A listed gap, as the model would report it. */
+  const gap = (requirement: string): TailoringGap => ({
+    requirement,
+    priority: "high",
+    whyItMatters: "This posting names it first.",
+  });
+
+  /**
+   * THE REPLY'S OWN ANALYSIS. A label on a card is only ever written when it
+   * matches something in here -- see composeTailoringReason.
+   */
+  const ANALYSIS: TailoringAnalysis = {
+    gaps: [gap("idempotent payment APIs"), gap("settlement reconciliation")],
+    positioning: "Payments owner",
+  };
+
+  it("asks what the resume LACKS, in sequence, before it asks for one change", () => {
+    // Nicole's prompt-2 sequence as a schema: role intent -> how the resume
+    // reads today -> what is missing -> the chosen position -> the minimum
+    // plan -> only then the changes. Property order is a strong tendency
+    // rather than a contract (see the positioning block above); what it buys
+    // is that the changes are written against a gap list that already
+    // exists, rather than a gap list written to fit changes already made.
+    expect(Object.keys(TAILORING_SCHEMA.properties)).toEqual([
+      "roleIntent",
+      "currentPositioning",
+      "gaps",
+      "positioning",
+      "plan",
+      "changes",
+    ]);
+    expect(TAILORING_SCHEMA.required).toEqual([
+      "roleIntent",
+      "currentPositioning",
+      "gaps",
+      "positioning",
+      "plan",
+      "changes",
+    ]);
+    // Prompt 1's shape: ranked, with why it matters -- not a bare keyword list.
+    const gapProperties = TAILORING_SCHEMA.properties.gaps.items.properties;
+    expect(Object.keys(gapProperties)).toEqual(["requirement", "priority", "whyItMatters"]);
+    expect(gapProperties.priority.enum).toEqual(["high", "medium", "low"]);
+    // Every change must say which gap it closes, so the analysis cannot stay
+    // in the model's head.
+    expect(TAILORING_SCHEMA.properties.changes.items.required).toContain("addressesGap");
+    // STILL NO SCORE OF ANY KIND, re-run against the much larger shape. The
+    // gap step is the half of Nicole's prompt we took; the estimated match
+    // score is the half we deliberately did not.
+    const schema = JSON.stringify(TAILORING_SCHEMA);
+    expect(schema).not.toMatch(/score|percent|improve[md]/i);
+  });
+
+  it("mandates the sequence in the preamble, and says the third step is the one that matters", () => {
+    expect(TAILORING_PREAMBLE).toContain("WORK IN THIS ORDER, AND DO NOT SKIP THE THIRD STEP");
+    expect(TAILORING_PREAMBLE).toContain("FIND WHAT IS MISSING BEFORE YOU WRITE ANYTHING");
+    // The gaps worth most: the ones the resume evidences and never names in
+    // the posting's words. This is the sentence the whole ticket turns on.
+    expect(TAILORING_PREAMBLE).toContain(
+      "THE GAPS WORTH MOST ARE THE ONES THE RESUME ALREADY EVIDENCES SOMEWHERE AND NEVER NAMES IN",
+    );
+    // And the honest no: a gap the resume cannot speak to is LISTED, not
+    // written for. This is what keeps "ask the human" apart from "assert it".
+    expect(TAILORING_PREAMBLE).toContain("you write no change for it");
+    // THE TRUTHFULNESS RULE IS UNTOUCHED by all of this -- same verb, same
+    // prohibition list, same cite-your-source rule for an insertion. The gap
+    // step widens what the model LOOKS FOR, never what it may ASSERT.
+    expect(TAILORING_PREAMBLE).toContain("Only ever RE-WORD what");
+    expect(TAILORING_PREAMBLE).toContain("the resume already SAYS");
+    expect(TAILORING_PREAMBLE).toContain("`reason` names that paragraph");
+  });
+
+  it("carries across the instructions from the tool Nicole built herself", () => {
+    // Epic 491aaa0: four things her prompts did that ours did not. The gap
+    // step is the first; these are the rest that are in this ticket's scope.
+    expect(TAILORING_PREAMBLE).toContain("MAKE THE SMALLEST CHANGES NECESSARY");
+    expect(TAILORING_PREAMBLE).toContain("Prefer modifying existing lines over replacing whole");
+    expect(TAILORING_PREAMBLE).toContain("do not rewrite sections that already match well");
+    expect(TAILORING_PREAMBLE).toContain(
+      "LET'S ALSO PLEASE TRY AND NOT MAKE THIS LOOK AI GENERATED",
+    );
+    expect(TAILORING_PREAMBLE).toContain(
+      "PRESERVE THE STRUCTURE, THE SECTION ORDER AND THE FORMATTING STYLE",
+    );
+    // Formatting preserved by INSTRUCTION as well as by the .docx engine:
+    // a bullet in a Word document is drawn by Word, so typing one gives two.
+    expect(TAILORING_PREAMBLE).toContain("unless that line already has one");
+    // 977af13's preamble work on what the tool cannot do, ADAPTED: its
+    // delete/move wording was about leaving a line out of a whole-resume
+    // rewrite, which this architecture has no way to express at all.
+    expect(TAILORING_PREAMBLE).toContain("THIS TOOL CANNOT DELETE A LINE AND CANNOT MOVE ONE");
+    expect(TAILORING_PREAMBLE).toContain("offers the user the same content twice");
+  });
+
+  it("carries the gap list through the parser and into the outcome", async () => {
+    const gaps = [
+      {
+        requirement: "idempotent payment APIs",
+        priority: "high",
+        whyItMatters: "The posting names it in its first responsibility.",
+      },
+      { requirement: "settlement reconciliation", priority: "medium", whyItMatters: "  " },
+    ];
+    const { client } = fakeClient(
+      textReply({ positioning: "Payments owner", gaps, changes: [billingChange()] }),
+    );
+    const outcome = await createClaudeTailoringSuggester(client).suggest(input());
+    expect(outcome.status).toBe("suggested");
+    if (outcome.status !== "suggested") return;
+    expect(outcome.gaps).toEqual([
+      {
+        requirement: "idempotent payment APIs",
+        priority: "high",
+        whyItMatters: "The posting names it in its first responsibility.",
+      },
+      { requirement: "settlement reconciliation", priority: "medium", whyItMatters: "" },
+    ]);
+    // It changed nothing about anchoring, exactly as the positioning did not.
+    expect(outcome.suggestions).toHaveLength(1);
+    expect(outcome.suggestions[0].suggestionId).toBe("word/document.xml#4");
+  });
+
+  it("never throws away a usable suggestion set over an unusable gap list", () => {
+    // Same trade as `positioning`: an analysis block is worth less than the
+    // most expensive call in the app. A missing or broken one degrades to an
+    // empty list, never to invalid_shape.
+    for (const gaps of [undefined, null, "none", 7, {}, [1, "x", null]]) {
+      const reply = parseTailoringResponse(textReply({ gaps, changes: [billingChange()] }));
+      expect(reply.gaps).toEqual([]);
+      expect(reply.changes).toHaveLength(1);
+    }
+    // Entry by entry: a usable one survives beside a broken one rather than
+    // the broken one taking the list with it.
+    expect(
+      parseTailoringGaps([
+        { requirement: "  PCI scope  ", priority: "low", whyItMatters: "A plus, not a must." },
+        { requirement: "", priority: "high", whyItMatters: "no requirement named" },
+        { requirement: "on-call ownership", priority: "urgent", whyItMatters: "bad priority" },
+        { requirement: "mentoring", priority: "high" },
+      ]),
+    ).toEqual([
+      { requirement: "PCI scope", priority: "low", whyItMatters: "A plus, not a must." },
+      { requirement: "mentoring", priority: "high", whyItMatters: "" },
+    ]);
+  });
+
+  it("shows the gap on the suggestion's own reason, which is the string the user reads", () => {
+    const { suggestions } = resolveTailoringSuggestions(
+      [
+        billingChange({
+          reason: "Leads with the payments work.",
+          addressesGap: "  idempotent payment APIs  ",
+        }),
+        {
+          part: "word/document.xml",
+          paragraphIndex: 6,
+          originalText: "Mentored engineers and ran the on-call rotation.",
+          operation: "insert_after",
+          insertedText: "Reconciled monthly ledger exports against the finance team's figures.",
+          reason: "Re-words the reconciliation work in paragraph 4.",
+          addressesGap: "settlement reconciliation",
+        },
+      ],
+      input(),
+      ANALYSIS,
+    );
+    expect(suggestions.map((suggestion) => suggestion.reason)).toEqual([
+      "Leads with the payments work. Closes the gap: idempotent payment APIs",
+      "Re-words the reconciliation work in paragraph 4. Closes the gap: settlement reconciliation",
+    ]);
+    // AN INSERTION STILL NAMES ITS SOURCE PARAGRAPH (63dc09e's review): the
+    // gap is appended AFTER that, so the user reads where the content came
+    // from and what it is for, in one sentence.
+    expect(suggestions[1].reason).toContain("paragraph 4");
+  });
+
+  it("leaves the reason exactly as the model wrote it when there is no gap to add", () => {
+    // THE PIN THAT KEEPS EVERY PRE-EXISTING SUGGESTION BYTE-IDENTICAL. A
+    // reply that named no gap -- which is every reply in every other test in
+    // this file, and every reply from before this ticket -- must come out
+    // with its reason untouched, not with an empty label stuck on it.
+    const [plain] = resolveTailoringSuggestions([billingChange()], input()).suggestions;
+    expect(plain.reason).toBe(billingChange().reason);
+    expect(composeTailoringReason("Names payments.", undefined, ANALYSIS)).toBe("Names payments.");
+    expect(composeTailoringReason("Names payments.", "   ", ANALYSIS)).toBe("Names payments.");
+    // Nor said twice. The prompt asks for the gap in its own field AND tends
+    // to name it in the sentence, so the verbatim repeat is the common case.
+    expect(
+      composeTailoringReason("Names idempotency, which this posting asks for.", "idempotency", {
+        gaps: [gap("idempotency")],
+        positioning: null,
+      }),
+    ).toBe("Names idempotency, which this posting asks for.");
+    expect(
+      composeTailoringReason("Names IDEMPOTENCY first.", "idempotency", {
+        gaps: [gap("idempotency")],
+        positioning: null,
+      }),
+    ).toBe("Names IDEMPOTENCY first.");
+    // A reason that does not end in punctuation gets a full stop rather than
+    // running into the label; an empty one gets the label alone.
+    expect(
+      composeTailoringReason("Leads with payments", "settlement reconciliation", ANALYSIS),
+    ).toBe("Leads with payments. Closes the gap: settlement reconciliation");
+    expect(composeTailoringReason("", "settlement reconciliation", ANALYSIS)).toBe(
+      "Closes the gap: settlement reconciliation",
+    );
+    // And a paraphrase is said twice rather than guessed at: there is no
+    // fuzzy matching in this module and this is not where the first one goes.
+    expect(
+      composeTailoringReason("Names idempotent APIs.", "idempotency", {
+        gaps: [gap("idempotency")],
+        positioning: null,
+      }),
+    ).toBe("Names idempotent APIs. Closes the gap: idempotency");
+  });
+
+  it("never labels a change with a gap this reply did not list", () => {
+    // THE DEFECT THIS CLOSES, reproduced by the fable review of this ticket:
+    // `addressesGap`'s own schema description tells the model to write the
+    // POSITIONING there when a change serves the position rather than a
+    // named gap -- and the resolver then prefixed "Closes the gap: " to it
+    // regardless, so a card read, in full:
+    //
+    //     Leads with payments. Closes the gap: Payments owner
+    //
+    // A positioning is not a gap. Nicole reads that and is told something
+    // false about what the change does, on a feature whose whole safety
+    // model is that she adjudicates each change.
+    expect(composeTailoringReason("Leads with payments.", "Payments owner", ANALYSIS)).toBe(
+      "Leads with payments. Serves the positioning: Payments owner",
+    );
+    // A gap the reply never listed is not claimed at all -- the review
+    // probed exactly this: `addressesGap: "kubernetes"` against `gaps: []`.
+    expect(composeTailoringReason("Leads with payments.", "kubernetes", ANALYSIS)).toBe(
+      "Leads with payments.",
+    );
+    expect(
+      composeTailoringReason("Leads with payments.", "idempotent payment APIs", {
+        gaps: [],
+        positioning: null,
+      }),
+    ).toBe("Leads with payments.");
+    // EQUALITY, TRIMMED AND CASE-FOLDED -- NOT CONTAINMENT, NOT SIMILARITY.
+    // "settlement" is a prefix of a listed requirement and still earns no
+    // label: a near-match is exactly the kind of small convenience that
+    // would smuggle the first fuzzy comparison into this module.
+    expect(composeTailoringReason("Leads with payments.", "settlement", ANALYSIS)).toBe(
+      "Leads with payments.",
+    );
+    expect(
+      composeTailoringReason("Leads with payments.", "  IDEMPOTENT Payment APIs ", ANALYSIS),
+    ).toBe("Leads with payments. Closes the gap: IDEMPOTENT Payment APIs");
+    // A caller with no analysis to offer labels NOTHING, which is the safe
+    // direction: a card cannot claim a gap nobody can check.
+    expect(composeTailoringReason("Leads with payments.", "idempotent payment APIs")).toBe(
+      "Leads with payments.",
+    );
+    // And the suggestion itself is never refused over a label it could not
+    // earn: the model's own reason is what says what the change does.
+    const { suggestions, refusals } = resolveTailoringSuggestions(
+      [billingChange({ reason: "Leads with payments.", addressesGap: "kubernetes" })],
+      input(),
+      ANALYSIS,
+    );
+    expect(refusals).toEqual([]);
+    expect(suggestions[0].reason).toBe("Leads with payments.");
+  });
+
+  it("the gap it closes reaches the user through the production suggester", async () => {
+    // THE WIRING, pinned end to end. Everything else in this block tests
+    // resolveTailoringSuggestions directly with an analysis handed to it --
+    // which proves nothing about whether suggest() hands it one. A mutant
+    // that dropped the third argument at the one real call site killed no
+    // test at all until this existed, and the feature would then have
+    // shipped labelling nothing while every unit test stayed green.
+    const { client } = fakeClient(
+      textReply({
+        roleIntent: "Own the payment and billing services.",
+        currentPositioning: "Reads as a general backend engineer.",
+        gaps: [
+          {
+            requirement: "idempotent payment APIs",
+            priority: "high",
+            whyItMatters: "The posting names it in its first responsibility.",
+          },
+        ],
+        positioning: "Payments owner",
+        plan: ["Name the retry rewrite as idempotency work."],
+        changes: [
+          billingChange({
+            reason: "Leads with the payments work.",
+            addressesGap: "idempotent payment APIs",
+          }),
+        ],
+      }),
+    );
+    const outcome = await createClaudeTailoringSuggester(client).suggest(input());
+    expect(outcome.status).toBe("suggested");
+    if (outcome.status !== "suggested") return;
+    expect(outcome.gaps).toHaveLength(1);
+    expect(outcome.suggestions[0].reason).toBe(
+      "Leads with the payments work. Closes the gap: idempotent payment APIs",
+    );
+  });
+
+  it("keeps the gap label on a suggestion that had to be RELOCATED", () => {
+    // Nicole's rule is that a change which cannot go exactly where it was
+    // asked goes nearby and is FLAGGED, never dropped -- and a flagged card
+    // is the one she scrutinises hardest, so it is the last place a label
+    // should quietly vanish. Pinned because a mutant that composes the
+    // reason only for `as_requested` placements killed no test: the single
+    // relocated test above carries no `addressesGap`.
+    const { suggestions } = resolveTailoringSuggestions(
+      [
+        billingChange({
+          paragraphIndex: 7,
+          reason: "Leads with the payments work.",
+          addressesGap: "idempotent payment APIs",
+        }),
+      ],
+      input(),
+      ANALYSIS,
+    );
+    expect(suggestions).toHaveLength(1);
+    expect(suggestions[0].placement).toBe("relocated");
+    expect(suggestions[0].reason).toBe(
+      "Leads with the payments work. Closes the gap: idempotent payment APIs",
+    );
+  });
+
+  it("drops an empty addressesGap at the parser, rather than carrying an empty key", () => {
+    // Documented behaviour, now asserted where it happens: a change that
+    // named no gap must leave the parser WITHOUT the key, so that no code
+    // downstream has to tell "no gap" from "an empty gap", and so a reply
+    // from before this ticket parses to the identical object.
+    for (const addressesGap of [undefined, "", "   ", 7, null]) {
+      const [change] = parseTailoringResponse(
+        textReply({ changes: [{ ...billingChange(), addressesGap }] }),
+      ).changes;
+      expect(Object.keys(change).sort()).toEqual([
+        "operation",
+        "originalText",
+        "paragraphIndex",
+        "part",
+        "reason",
+        "replacementText",
+      ]);
+    }
+    const [named] = parseTailoringResponse(
+      textReply({ changes: [{ ...billingChange(), addressesGap: "  mentoring  " }] }),
+    ).changes;
+    expect(named.addressesGap).toBe("mentoring");
+  });
+
+  it("raises the approval cap to 20, in the prompt and in the code together", async () => {
+    // Her own tool produced about 15 suggestions per resume. The old cap of
+    // 12 sat below that, and the cut is in DOCUMENT ORDER -- the loop refuses
+    // everything after the Nth anchorable change -- so what fell off the end
+    // was the skills line and the keyword work at the bottom of the resume.
+    expect(MAX_TAILORING_SUGGESTIONS).toBe(20);
+    const { client, calls } = fakeClient(textReply({ changes: [] }));
+    await createClaudeTailoringSuggester(client).suggest(input());
+    const suffix = (calls[0].messages[0].content as { text: string }[])[1].text;
+    expect(suffix).toContain("Return at most 20 changes");
+  });
+
+  it("raises the length ceiling to 40%, which is what lets a reworded line name anything new", async () => {
+    // THE ARGUMENT IS STRUCTURAL, not a fixture count: under NEVER DROP a
+    // replacement keeps every fact of the original, and +5% of a 100-char
+    // bullet is one short word, so the only replacement that can ever fit is
+    // one that says the same things in the same space -- a reordering, which
+    // keeps its length by construction. The ceiling was a reordering filter.
+    // (The block below measures one hand-authored reply; it illustrates
+    // that, and must not be quoted as "about half" -- two of its refusals
+    // are over budget by a single character.)
+    expect(DEFAULT_TAILORING_LENGTH_PERCENT).toBe(40);
+    expect(maxReplacementChars(100, { mode: "within_percent", percent: 40 })).toBe(140);
+    // The route runs bounded, at this figure -- the prompt the model reads
+    // and the check the code runs are the same number.
+    const { client, calls } = fakeClient(textReply({ changes: [] }));
+    await createClaudeTailoringSuggester(client).suggest(
+      input({ lengthConstraint: { mode: "within_percent", percent: 40 } }),
+    );
+    const suffix = (calls[0].messages[0].content as { text: string }[])[1].text;
+    const original = PARAGRAPHS[1].text.length;
+    expect(suffix).toContain(`"maxReplacementChars":${Math.floor(original * 1.4)}`);
+  });
+});
+
+// --------------------------------------------------------------------------
+// COUNT AND MIX ON A SYNTHETIC FIXTURE (ticket 67fb8ba's acceptance criterion).
+//
+// WHAT THIS MEASURES, EXACTLY, because the figure is easy to misread: it is
+// ONE hand-authored reply -- 14 changes written by the implementer of this
+// ticket, not by any model -- pushed through resolveTailoringSuggestions
+// under the OLD +5% ceiling and under the NEW +40% one. The numbers are a
+// property of THIS FIXTURE and of the resolver's arithmetic. They say which
+// kinds of change each ceiling admits. They say NOTHING about what a live
+// model would write, and nothing whatsoever about quality or match score.
+//
+// The count itself is authored -- 14 changes come back because 14 were
+// written -- so the count is NOT evidence about volume. What is evidence is
+// the SHAPE of what survives: at +5% the surviving set is four fifths pure
+// reordering, which is ticket 977af13's measurement reproduced here, and the
+// output Nicole described as "kind of nothing".
+//
+// The resume and the posting are INVENTED for this test. Her real resumes
+// and a friend's live in docx-samples/, which is gitignored, and nothing
+// from them is committed or printed here.
+// --------------------------------------------------------------------------
+describe("count and mix, measured on a synthetic reply", () => {
+  /** Invented. Indices are non-contiguous, as a real document's are. */
+  const RESUME: ResumeParagraph[] = [
+    { part: "word/document.xml", paragraphIndex: 0, text: "Rowan Vesper" },
+    { part: "word/document.xml", paragraphIndex: 1, text: "rowan.vesper@example.com" },
+    { part: "word/document.xml", paragraphIndex: 3, text: "SUMMARY" },
+    {
+      part: "word/document.xml",
+      paragraphIndex: 4,
+      text: "Software engineer with eight years building and running backend services for small teams.",
+    },
+    { part: "word/document.xml", paragraphIndex: 6, text: "EXPERIENCE" },
+    {
+      part: "word/document.xml",
+      paragraphIndex: 7,
+      text: "Senior Software Engineer, Harbourline Logistics - 2021-2026",
+    },
+    {
+      part: "word/document.xml",
+      paragraphIndex: 8,
+      text: "Built and ran the invoicing service that every customer statement goes through, including a rewrite of its retry handling.",
+    },
+    {
+      part: "word/document.xml",
+      paragraphIndex: 9,
+      text: "Worked with the finance team to reconcile ledger exports each month and fixed the mismatches they found.",
+    },
+    {
+      part: "word/document.xml",
+      paragraphIndex: 10,
+      text: "Mentored three engineers and ran the on-call rotation for the team's services.",
+    },
+    {
+      part: "word/document.xml",
+      paragraphIndex: 11,
+      text: "Moved the nightly batch jobs onto a queue so a failed job could be retried on its own.",
+    },
+    {
+      part: "word/document.xml",
+      paragraphIndex: 12,
+      text: "Kept the service's runbooks current and ran the quarterly failover drills.",
+    },
+    {
+      part: "word/document.xml",
+      paragraphIndex: 13,
+      text: "Took part in the weekly reliability review for the team's services.",
+    },
+    {
+      part: "word/document.xml",
+      paragraphIndex: 15,
+      text: "Software Engineer, Greymoor Tools - 2018-2021",
+    },
+    {
+      part: "word/document.xml",
+      paragraphIndex: 16,
+      text: "Maintained a Django monolith serving the company's internal reporting.",
+    },
+    {
+      part: "word/document.xml",
+      paragraphIndex: 17,
+      text: "Moved the slowest reports onto a queue and cut their run time.",
+    },
+    {
+      part: "word/document.xml",
+      paragraphIndex: 18,
+      text: "Reviewed other engineers' changes and wrote the team's testing guide.",
+    },
+    {
+      part: "word/document.xml",
+      paragraphIndex: 19,
+      text: "Wrote the ingestion jobs that pulled order data in each night.",
+    },
+    {
+      part: "word/document.xml",
+      paragraphIndex: 21,
+      text: "Junior Developer, Tamarind Labs - 2016-2018",
+    },
+    {
+      part: "word/document.xml",
+      paragraphIndex: 22,
+      text: "Fixed bugs in the customer portal and wrote its first integration tests.",
+    },
+    {
+      part: "word/document.xml",
+      paragraphIndex: 23,
+      text: "Helped migrate the reporting database to Postgres.",
+    },
+    { part: "word/document.xml", paragraphIndex: 25, text: "SKILLS" },
+    {
+      part: "word/document.xml",
+      paragraphIndex: 26,
+      text: "Python, PostgreSQL, Django, Celery, Docker, AWS.",
+    },
+  ];
+
+  function reword(
+    paragraphIndex: number,
+    replacementText: string,
+    addressesGap?: string,
+  ): RawTailoringChange {
+    const original = RESUME.find(
+      (paragraph) => paragraph.paragraphIndex === paragraphIndex,
+    ) as ResumeParagraph;
+    return {
+      operation: "replace",
+      part: original.part,
+      paragraphIndex,
+      originalText: original.text,
+      replacementText,
+      reason: "Fixture change.",
+      ...(addressesGap === undefined ? {} : { addressesGap }),
+    };
+  }
+
+  function addAfter(
+    paragraphIndex: number,
+    insertedText: string,
+    addressesGap: string,
+  ): RawTailoringChange {
+    const anchor = RESUME.find(
+      (paragraph) => paragraph.paragraphIndex === paragraphIndex,
+    ) as ResumeParagraph;
+    return {
+      operation: "insert_after",
+      part: anchor.part,
+      paragraphIndex,
+      originalText: anchor.text,
+      insertedText,
+      reason: "Fixture addition; re-words paragraph 9.",
+      addressesGap,
+    };
+  }
+
+  /**
+   * FOUR PURE REORDERINGS. Every word of the original is still there, in a
+   * different order -- so they keep their length by construction and clear
+   * ANY ceiling. This is the class the +5% budget was selecting for.
+   */
+  const REORDERINGS = [
+    reword(
+      9,
+      "Reconciled ledger exports each month with the finance team and fixed the mismatches they found.",
+    ),
+    reword(10, "Ran the on-call rotation for the team's services and mentored three engineers."),
+    reword(17, "Cut report run time by moving the slowest reports onto a queue."),
+    reword(23, "Migrated the reporting database to Postgres."),
+  ];
+
+  /**
+   * SEVEN GAP-CLOSING REWORDINGS, each naming something this posting asks
+   * for in the posting's own vocabulary. Naming a requirement costs
+   * characters -- that is the entire reason this class is length-sensitive
+   * and the reordering class is not.
+   */
+  const GAP_CLOSING = [
+    reword(
+      4,
+      "Payments-focused backend engineer with eight years owning billing and reconciliation services.",
+      "payments domain ownership",
+    ),
+    reword(
+      8,
+      "Owned the invoicing and billing service behind every customer statement, including an idempotent rewrite of its retry handling.",
+      "idempotent payment APIs",
+    ),
+    reword(
+      12,
+      "Owned the runbooks for the billing path and ran the quarterly failover drills.",
+      "operational ownership",
+    ),
+    reword(
+      16,
+      "Maintained the Django monolith behind the company's internal financial reporting.",
+      "financial systems experience",
+    ),
+    reword(
+      22,
+      "Fixed payment-portal bugs and wrote its first integration tests against the processor sandbox.",
+      "processor integration",
+    ),
+    // Over even the new ceiling: the cap is still a cap.
+    reword(
+      18,
+      "Reviewed other engineers' changes and wrote the team's testing guide, which the whole group still follows today.",
+      "mentoring",
+    ),
+    reword(
+      26,
+      "Python, PostgreSQL (settlement reconciliation), Django, Celery, Docker, AWS.",
+      "settlement reconciliation",
+    ),
+  ];
+
+  /** THREE ADDITIONS, anchored on bullets nothing else touches. */
+  const ADDITIONS = [
+    addAfter(
+      11,
+      "Rebuilt the retry path so a failed charge is retried on its own rather than lost.",
+      "dead-letter handling",
+    ),
+    addAfter(
+      13,
+      "Produced the monthly reconciliation that the finance team signed off on.",
+      "settlement reconciliation",
+    ),
+    addAfter(
+      19,
+      "Made the nightly ingestion jobs idempotent so a re-run cannot double-count an order.",
+      "idempotent payment APIs",
+    ),
+  ];
+
+  const REPLY = [...REORDERINGS, ...GAP_CLOSING, ...ADDITIONS];
+
+  /**
+   * The gap list this reply would have carried: every `addressesGap` above,
+   * listed. Passed to the resolver because a label is only written when it
+   * matches a gap the same reply listed -- see composeTailoringReason. The
+   * four reorderings name no gap, which is why eight of the twelve surviving
+   * cards carry a label and four do not.
+   */
+  const ANALYSIS: TailoringAnalysis = {
+    gaps: [
+      "payments domain ownership",
+      "idempotent payment APIs",
+      "operational ownership",
+      "financial systems experience",
+      "processor integration",
+      "mentoring",
+      "settlement reconciliation",
+      "dead-letter handling",
+    ].map((requirement) => ({
+      requirement,
+      priority: "high" as const,
+      whyItMatters: "Named in the posting.",
+    })),
+    positioning: "Payments platform engineer",
+  };
+
+  function measure(percent: number) {
+    const { suggestions, refusals } = resolveTailoringSuggestions(
+      REPLY,
+      input({ paragraphs: RESUME, lengthConstraint: { mode: "within_percent", percent } }),
+      ANALYSIS,
+    );
+    const added = suggestions.filter(
+      (suggestion) => suggestion.operation === "insert_after",
+    ).length;
+    const reorderings = suggestions.filter((suggestion) =>
+      REORDERINGS.some(
+        (change) => change.paragraphIndex === suggestion.actualAnchor.paragraphIndex,
+      ),
+    ).length;
+    return {
+      kept: suggestions.length,
+      reworded: suggestions.length - added,
+      added,
+      reorderings,
+      tooLong: refusals.filter((refusal) => refusal.reason === "too_long").length,
+    };
+  }
+
+  it("admits the gap-closing changes at 40% that the old 5% ceiling threw away", () => {
+    expect(REPLY).toHaveLength(14);
+
+    const tight = measure(5);
+    const loose = measure(DEFAULT_TAILORING_LENGTH_PERCENT);
+
+    // THE OLD CEILING: 6 of 14 survive, and FOUR OF THE FIVE surviving
+    // rewordings are pure reorderings -- the +5% budget is not a length
+    // filter, it is a reordering filter. Exactly 977af13's finding, on a
+    // fixture written here rather than on its branch.
+    expect(tight).toEqual({ kept: 6, reworded: 5, added: 1, reorderings: 4, tooLong: 8 });
+
+    // THE NEW ONE: 12 of 14 survive -- all four reorderings, five of the
+    // seven gap-closing rewordings, and all three additions. The mix is
+    // 9 reworded / 3 added, against 5 / 1 before.
+    expect(loose).toEqual({ kept: 12, reworded: 9, added: 3, reorderings: 4, tooLong: 2 });
+
+    // AND IT IS STILL A CAP, which is the reason the ceiling was raised
+    // rather than removed: two changes that run more than half again as long
+    // as the line they replace are refused at 40% just as they were at 5%.
+    expect(loose.tooLong).toBe(2);
+    // Every kept change is still inside its own paragraph's budget -- the
+    // code check, not the prompt's request.
+    const { suggestions } = resolveTailoringSuggestions(
+      REPLY,
+      input({
+        paragraphs: RESUME,
+        lengthConstraint: { mode: "within_percent", percent: DEFAULT_TAILORING_LENGTH_PERCENT },
+      }),
+      ANALYSIS,
+    );
+    for (const suggestion of suggestions) {
+      const text =
+        suggestion.operation === "insert_after"
+          ? suggestion.insertedText
+          : suggestion.replacementText;
+      expect(text.length).toBeLessThanOrEqual(
+        maxReplacementChars(suggestion.actualAnchor.expectedText.length, {
+          mode: "within_percent",
+          percent: DEFAULT_TAILORING_LENGTH_PERCENT,
+        }) ?? 0,
+      );
+    }
+  });
+
+  it("puts the gap each change closes in front of the user, on all 12", () => {
+    const { suggestions } = resolveTailoringSuggestions(
+      REPLY,
+      input({
+        paragraphs: RESUME,
+        lengthConstraint: { mode: "within_percent", percent: DEFAULT_TAILORING_LENGTH_PERCENT },
+      }),
+      ANALYSIS,
+    );
+    // The four reorderings in this fixture deliberately name no gap -- a
+    // change that closes nothing is what the prompt now argues against, and
+    // its reason must still come through untouched.
+    const withGap = suggestions.filter((suggestion) =>
+      suggestion.reason.includes("Closes the gap: "),
+    );
+    expect(withGap).toHaveLength(8);
+    expect(suggestions).toHaveLength(12);
+    expect(
+      suggestions
+        .filter((suggestion) => !suggestion.reason.includes("Closes the gap: "))
+        .every((suggestion) => suggestion.reason === "Fixture change."),
+    ).toBe(true);
+    // Each surviving addition names BOTH its source paragraph (63dc09e) and
+    // the gap it closes (this ticket), in the one string the card renders.
+    for (const suggestion of suggestions.filter(
+      (candidate) => candidate.operation === "insert_after",
+    )) {
+      expect(suggestion.reason).toContain("re-words paragraph 9");
+      expect(suggestion.reason).toContain("Closes the gap: ");
+    }
   });
 });

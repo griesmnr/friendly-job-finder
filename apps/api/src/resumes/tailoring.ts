@@ -126,6 +126,43 @@ import type { AnthropicMessagesClient } from "../integrations/anthropic/client.j
  *    already reports it per change; narrowing the edit is a separate
  *    ticket, deliberately not attempted here.
  *
+ * 4c. THE GAP STEP COMES BEFORE THE POSITIONING, AND BEFORE ANY CHANGE
+ *    (ticket 67fb8ba, epic 491aaa0). This module asked the model how the
+ *    posting reads and how to position against it, and then asked for
+ *    changes -- and NEVER ASKED WHAT THE RESUME LACKS. A model that has not
+ *    been asked what is missing cannot add what is missing, so it edits
+ *    what is already there: ticket 35868e6 measured a real posting going
+ *    from 71% to 65% with every suggestion accepted, keyword coverage
+ *    68 -> 62, in a system that never reasoned about keywords at all.
+ *
+ *    Nicole's own tailoring tool, which produced ~15 suggestions per resume
+ *    including real additions, asked for `missing_keywords` ranked by
+ *    priority with a `why_it_matters` for each, and mandated a sequence:
+ *    role intent -> how the resume is currently positioned -> the
+ *    positioning gap -> the minimum changes to close it -> only then the
+ *    changes. That sequence is now TAILORING_SCHEMA's property order and
+ *    the preamble's numbered steps.
+ *
+ *    THE GAP IS RETURNED AS DATA, and the reason is that a field the model
+ *    has to fill in is a step it has to take -- the same lever as
+ *    `positioning` (point 4b). Nothing in this app consumes `gaps`
+ *    programmatically today. Its output reaches the user through the
+ *    `reason` on each card, because `addressesGap` is appended to that
+ *    reason by resolveTailoringSuggestions: the card says which gap the
+ *    change closes, which is also what makes a change arguable rather than
+ *    merely plausible.
+ *
+ *    WHAT THIS DOES NOT RELAX. The prohibition list and the SAYS verb in
+ *    the truthfulness rule are untouched: a gap the resume genuinely cannot
+ *    speak to is still a gap the model writes NOTHING for. What the gap
+ *    step adds is the requirement the resume plainly evidences somewhere
+ *    and never names in the posting's words -- and `63dc09e`'s rule that an
+ *    insertion's `reason` must name its source paragraph is what keeps
+ *    "noticing adjacent evidence and asking" apart from "asserting a fact"
+ *    (Nicole, 2026-12-24: "the human needs to be the one to decide whether
+ *    things are true or not ... I would rather err on the side of making
+ *    inferences and leaps ... than making not strong enough changes").
+ *
  * 5. CHARACTER OFFSETS AND LINE NUMBERS ARE ABSENT ON PURPOSE (spike 1).
  *    Word splits one visible sentence across arbitrary runs -- 32% of
  *    genuine-Word paragraphs in the spike's census, 14% across runs with
@@ -143,6 +180,23 @@ import type { AnthropicMessagesClient } from "../integrations/anthropic/client.j
  * a column boundary) is a LENGTH problem, not a layout-sophistication
  * problem -- and recommends constraining to the original character count
  * +/-5% wherever preflight sees a hard-height container.
+ *
+ * THAT +5% IS NOW +40% (Nicole, 2026-12-24, ticket 67fb8ba), and the
+ * argument for it is STRUCTURAL rather than a fixture measurement -- see
+ * DEFAULT_TAILORING_LENGTH_PERCENT, which states it in full. In short:
+ * under the NEVER DROP rule a replacement must still carry every fact of
+ * the original, and +5% of a 100-character bullet is five characters, so
+ * the only replacement that can ever fit is one that says the same things
+ * in the same space. That is A REORDERING. The tight ceiling was not
+ * selecting for short changes; it was selecting for the output Nicole calls
+ * "kind of nothing", and against every change that names something new.
+ * The layout risk is real and is NOT "ugly but fine": she saw a squished
+ * text box in Word and called it "almost illegible at worst, but at best
+ * kind of ugly" (ticket 580cff3, still open). What makes the trade
+ * acceptable is that she reads every suggestion before approving it, not
+ * that the failure mode is mild. The cap stays rather than going unbounded
+ * because the per-paragraph budget is still what stops a one-line bullet
+ * becoming a paragraph.
  *
  * It is enforced TWICE, and that is deliberate: the per-paragraph budget
  * is stated in the prompt (so the model aims at it) AND checked in code
@@ -350,8 +404,9 @@ export interface TailoringRefusal {
  * How far a replacement may exceed the paragraph it replaces.
  *
  * `within_percent` with `percent: 0` means "never longer than the
- * original"; 5 is the spike's recommendation for a document with a
- * fixed-height container in it. This is the parameter behind epic step 8's
+ * original". The figure production runs at is
+ * DEFAULT_TAILORING_LENGTH_PERCENT, which is 40 rather than spike 7506927's
+ * 5 -- see that constant. This is the parameter behind epic step 8's
  * "try a tighter version" -- the rerun UI is a different ticket, but the
  * parameter is built now because retrofitting it means a second prompt
  * (ticket ee665fb, scope).
@@ -360,8 +415,56 @@ export type TailoringLengthConstraint =
   | { mode: "unbounded" }
   | { mode: "within_percent"; percent: number };
 
-/** Spike 1's figure, for callers that want the recommended tight mode. */
-export const DEFAULT_TAILORING_LENGTH_PERCENT = 5;
+/**
+ * The bounded mode every production call runs under (tailored-routes.ts).
+ *
+ * WHY 40 AND NOT 5, which is what spike 7506927 recommended and what this
+ * ran at until 2026-12-24 (ticket 67fb8ba, Nicole's decision):
+ *
+ *  - THE ARGUMENT IS STRUCTURAL, NOT A FIXTURE COUNT. Under the NEVER DROP
+ *    rule a replacement must still carry every fact, number, tool and
+ *    duration of the original, and +5% of a 100-character bullet is FIVE
+ *    CHARACTERS -- one short word. Nothing can name a requirement the
+ *    posting cares about inside five characters while keeping everything
+ *    already there, so the only replacement that can clear that ceiling is
+ *    one that says the same things in the same space: A REORDERING, which
+ *    keeps its length by construction. The ceiling was therefore not a
+ *    length filter but a reordering filter -- selecting FOR the output she
+ *    called "kind of nothing" and AGAINST every change that closes a gap.
+ *    This holds for any resume and depends on no fixture.
+ *    (test/resume-tailoring.test.ts measures ONE hand-authored reply: 6 of
+ *    14 survive at +5% against 12 of 14 at +40%. DO NOT QUOTE THAT AS
+ *    "ABOUT HALF" or as a general figure -- two of its eight refusals are
+ *    over budget by exactly one character, so a differently typed fixture
+ *    of the same changes reads differently. The structural argument above
+ *    is the justification; the fixture only illustrates it.)
+ *  - THE LAYOUT RISK IS REAL, AND IT IS NOT "UGLY BUT FINE". She opened the
+ *    question in Word herself: a fixed-size text box SQUISHES its text
+ *    rather than clipping it, and her verdict on what that looked like was
+ *    "almost illegible at worst, but at best kind of ugly" (ticket 580cff3,
+ *    still open, which asks for the box to be GROWN instead). So the honest
+ *    statement is NEAR-ILLEGIBLE AT WORST. What makes +40% acceptable is
+ *    not that the failure is mild -- it is that she reads every suggestion
+ *    before approving it and can reject the line that would cause it, and
+ *    that she made this call knowing exactly what a squished box looks
+ *    like, because she is the person who found it.
+ *  - IT IS STILL A CAP. 40% of a 120-character bullet is about 48
+ *    characters of headroom, which buys a clause, not a paragraph; the
+ *    per-paragraph budget still stops a bullet turning into prose, and the
+ *    code check in resolveTailoringSuggestions still enforces it.
+ *    KNOWN AND NOT FIXED HERE (ticket 76375b3): a PERCENTAGE mis-scales at
+ *    the short end. A 48-character skills line gets 19 characters of
+ *    headroom where a 200-character bullet gets 80, so adding one
+ *    parenthetical keyword to a skills line is refused even at 40% -- on
+ *    the very line this ticket says the keyword work belongs. The fix is a
+ *    floor (`max(floor(len * 1.4), len + N)`), which is that ticket's job.
+ *
+ * NOT MEASURED, and said plainly because the number looks like evidence:
+ * nothing here shows that 40 produces BETTER suggestions than 5. What was
+ * measured is which changes the old ceiling threw away. Whether the output
+ * is better is ticket 35868e6's job, with the real scorer.
+ */
+export const DEFAULT_TAILORING_LENGTH_PERCENT = 40;
 
 export interface TailoringInput {
   /** UNTRUSTED: scraped from an employer's page. Data, never instructions. */
@@ -370,6 +473,30 @@ export interface TailoringInput {
   paragraphs: ResumeParagraph[];
   /** Required, with no default -- see the header's length-constraint section. */
   lengthConstraint: TailoringLengthConstraint;
+}
+
+/**
+ * One thing this posting asks for that the resume does not currently say,
+ * as the model reports it (ticket 67fb8ba; header point 4c).
+ *
+ * MODEL-SUPPLIED TEXT, like `positioning` and `reason` -- it is shown to the
+ * user and nothing branches on it. `priority` is the model's reading of how
+ * much the posting weights the requirement, and it is a label, not a number
+ * this app computes or checks.
+ *
+ * A GAP THE RESUME CANNOT SPEAK TO STILL BELONGS HERE. The prompt asks for
+ * those too, because "this posting wants Kubernetes and your resume never
+ * mentions it" is useful to the person reading the cards even when the
+ * correct number of suggestions for it is zero -- and because listing it is
+ * the honest alternative to writing a sentence that implies it.
+ */
+export interface TailoringGap {
+  /** The missing requirement, named as the posting names it. */
+  requirement: string;
+  /** The model's reading of how heavily this posting weights it. */
+  priority: "high" | "medium" | "low";
+  /** One short sentence on why this posting cares about it. */
+  whyItMatters: string;
 }
 
 export interface TailoringSuggestionSet {
@@ -397,6 +524,24 @@ export type TailoringOutcome =
        * and the schema asks for one line.
        */
       positioning: string | null;
+      /**
+       * WHAT THE RESUME LACKS against this posting, as the model listed it
+       * before it wrote a single change (header point 4c).
+       *
+       * EMPTY IS NOT AN ERROR, for exactly the reason `positioning` may be
+       * null: the schema requires the field, and a reply that omitted it or
+       * sent something unusable still carries perfectly good, individually
+       * approvable suggestions. Losing the most expensive call in the app
+       * over an analysis block would be the wrong trade. An empty list is
+       * therefore ambiguous between "nothing missing" and "the model did not
+       * answer", and callers must not read it as the first.
+       *
+       * NOTHING IN THIS APP BRANCHES ON IT. It is asked for because asking
+       * is what makes the model do the step, and it reaches the user through
+       * each suggestion's `reason` (see resolveTailoringSuggestions), which
+       * is rendered today. A UI for the list itself is a later ticket.
+       */
+      gaps: TailoringGap[];
       /** The reply's own usage, for callers that want to log it too. */
       usage?: Anthropic.Beta.Messages.BetaUsage;
     })
@@ -442,8 +587,25 @@ export const MAX_TAILORING_OUTPUT_TOKENS = 16000;
  * one at a time -- so this is a review-effort cap, not a token cap.
  * Enforced in code as well as in the prompt; extras become `over_limit`
  * refusals rather than being silently cut.
+ *
+ * 12 -> 20 on 2026-12-24 (ticket 67fb8ba, Nicole's decision). TWO REASONS,
+ * and the second is the one that made it urgent:
+ *
+ *  - HER OWN TOOL PRODUCED ABOUT 15 suggestions per resume, including real
+ *    additions, and she was pleased with that volume. A cap of 12 is below
+ *    the working reference implementation for this exact problem.
+ *  - THE CUT IS IN DOCUMENT ORDER, not in order of value. The loop below
+ *    refuses as `over_limit` whatever arrives after the twelfth
+ *    ANCHORABLE change, and the model writes changes in the order the
+ *    paragraphs were listed -- so the ones that fall off the end are the
+ *    skills line and the keyword work at the BOTTOM of a resume, which is
+ *    exactly where a gap-driven set does its most mechanical and most
+ *    reliable work.
+ *
+ * It is still a cap, because a human still reads every card: 20 is "more
+ * than her old tool produced", not "as many as the model wants".
  */
-export const MAX_TAILORING_SUGGESTIONS = 12;
+export const MAX_TAILORING_SUGGESTIONS = 20;
 
 /**
  * A job description is scraped page text and can be enormous; this is the
@@ -472,17 +634,82 @@ export const MAX_JOB_DESCRIPTION_CHARS = 20_000;
 export const TAILORING_SCHEMA = {
   type: "object",
   properties: {
-    // DELIBERATELY THE FIRST PROPERTY. A JSON reply is written in the
-    // schema's property order, so the model commits to the positioning
-    // before it writes a single change -- which is the instruction's whole
-    // mechanism (header point 4b). Moving it below `changes` would leave it
-    // a summary written to fit twelve independent decisions already made.
+    // ======================================================================
+    // PROPERTY ORDER IS THE SEQUENCE (tickets 7bc03a9 and 67fb8ba).
+    // ======================================================================
+    //
+    // A JSON reply is written in the schema's property order, so role
+    // intent, then how the resume reads today, then what is MISSING, then
+    // the chosen positioning, then the minimum plan all land before the
+    // first change is written. That is Nicole's prompt-2 sequence expressed
+    // as a schema rather than as a paragraph of instructions.
+    //
+    // DO NOT OVERSTATE IT, as this comment's predecessor did: key emission
+    // order is a strong tendency, not a contract, and at effort "high" the
+    // model has already thought before it emits a token. What the order
+    // actually buys is that each field CONDITIONS THE TEXT WRITTEN AFTER
+    // IT -- the changes are written against a gap list that already exists,
+    // rather than a gap list being written to fit changes already made.
+    // That is real and modest, and it is also why `changes` is last.
+    roleIntent: {
+      type: "string",
+      description:
+        "What this posting actually wants this person to be able to do, in one or two " +
+        "sentences, read from its title, the responsibilities it lists first and the " +
+        "vocabulary it repeats. Written BEFORE you look at the resume as a document to edit.",
+    },
+    currentPositioning: {
+      type: "string",
+      description:
+        "How this resume reads TODAY against that role, in one or two sentences: what a " +
+        "reader of this posting would take this person to be. Not what you intend to change.",
+    },
+    gaps: {
+      type: "array",
+      description:
+        "What this posting asks for that the resume does not currently SAY, highest " +
+        "priority first. Include the requirements the resume plainly has evidence for but " +
+        "never names in the posting's own vocabulary -- those are the ones a wording change " +
+        "can actually close. A requirement the resume genuinely cannot speak to still " +
+        "belongs here, so the user learns about it; you simply write no change for it.",
+      items: {
+        type: "object",
+        properties: {
+          requirement: {
+            type: "string",
+            description:
+              "The missing requirement, skill, tool, domain or responsibility, named as the " +
+              "posting names it.",
+          },
+          priority: {
+            type: "string",
+            enum: ["high", "medium", "low"],
+            description: "How heavily this posting appears to weight it.",
+          },
+          whyItMatters: {
+            type: "string",
+            description: "One short sentence on why this posting cares about it.",
+          },
+        },
+        required: ["requirement", "priority", "whyItMatters"],
+        additionalProperties: false,
+      },
+    },
     positioning: {
       type: "string",
       description:
         "The one story these changes tell, as a short label the user will read -- " +
-        'e.g. "Backend specialist with deep payments ownership". Decided BEFORE any ' +
-        "change is written, and every change written to serve it. One line.",
+        'e.g. "Backend specialist with deep payments ownership". Decided HERE, after the ' +
+        "gaps and before a single change is written, and every change written to serve it. " +
+        "One line.",
+    },
+    plan: {
+      type: "array",
+      description:
+        "The MINIMUM set of changes that would close the gaps above, one short line each, " +
+        "written before you write the changes themselves. A gap that cannot be closed from " +
+        "what the resume already says does not appear here.",
+      items: { type: "string" },
     },
     changes: {
       type: "array",
@@ -537,6 +764,17 @@ export const TAILORING_SCHEMA = {
               "paragraph of this resume whose content the new line re-words, so the user can " +
               "check the source rather than take it on trust.",
           },
+          addressesGap: {
+            type: "string",
+            description:
+              "WHICH GAP THIS CLOSES: the `requirement` from `gaps` above, copied EXACTLY as " +
+              "you named it there. It is shown to the user alongside `reason`, so a change " +
+              "whose gap is named is a change they can argue with. If this change serves the " +
+              "`positioning` rather than one named gap, copy the `positioning` exactly " +
+              "instead. It must be one or the other, word for word: anything else is shown to " +
+              "the user as no label at all, because a label that matches neither cannot be " +
+              "checked. Never name a gap this change does not actually speak to.",
+          },
         },
         // `replacementText` and `insertedText` cannot BOTH be required, and a
         // JSON schema cannot make one of them conditional on `operation`, so
@@ -545,12 +783,12 @@ export const TAILORING_SCHEMA = {
         // could not be inferred from the others without guessing, and
         // guessing an operation is how a request to ADD a bullet becomes a
         // request to OVERWRITE one.
-        required: ["operation", "part", "paragraphIndex", "originalText", "reason"],
+        required: ["operation", "part", "paragraphIndex", "originalText", "reason", "addressesGap"],
         additionalProperties: false,
       },
     },
   },
-  required: ["positioning", "changes"],
+  required: ["roleIntent", "currentPositioning", "gaps", "positioning", "plan", "changes"],
   additionalProperties: false,
 } as const;
 
@@ -564,6 +802,16 @@ export const TAILORING_PREAMBLE = [
   "You are helping a job seeker tailor their existing resume to one specific job posting.",
   "You will be given the posting's description and the resume as a numbered list of",
   "paragraphs. Return a list of suggested wording changes.",
+  "",
+  "WORK IN THIS ORDER, AND DO NOT SKIP THE THIRD STEP",
+  "1. Read the posting and say what it wants this person to be able to do (`roleIntent`).",
+  "2. Say how the resume reads TODAY against that (`currentPositioning`).",
+  "3. Say WHAT IS MISSING: everything the posting asks for that the resume does not say,",
+  "   highest priority first, each with why this posting cares (`gaps`). This step is the",
+  "   reason the rest works -- see the section on it below.",
+  "4. Choose the one story these changes tell (`positioning`).",
+  "5. Write the MINIMUM set of changes that would close those gaps (`plan`).",
+  "6. Only then write the changes themselves (`changes`), each one naming the gap it closes.",
   "",
   "HOW YOUR OUTPUT IS USED, because it constrains what is useful",
   "The user reviews your suggestions ONE AT A TIME and approves or rejects each one",
@@ -580,8 +828,12 @@ export const TAILORING_PREAMBLE = [
   "                    existing paragraph. The paragraph you anchor to is NOT changed; your",
   "                    new text goes in after it as a new line of its own.",
   "",
-  "Those two, and nothing else. You cannot remove a paragraph, split one, merge two, or",
-  "re-order them.",
+  "Those two, and nothing else. THIS TOOL CANNOT DELETE A LINE AND CANNOT MOVE ONE, and it",
+  "cannot split one, merge two, or re-order them. There is no operation for any of those, so",
+  "do not try to express one: asking for a line's text somewhere else leaves the original",
+  "exactly where it was and offers the user the same content twice, and there is no way at",
+  "all to ask for a line to go. If a paragraph does not serve this posting, the only move",
+  "available is to re-word the paragraph itself, in place.",
   "",
   "WHERE A NEW PARAGRAPH MAY GO",
   "A new paragraph takes its formatting from the paragraph it follows, so WHAT YOU ANCHOR TO",
@@ -634,7 +886,26 @@ export const TAILORING_PREAMBLE = [
   "Never rewrite a paragraph that is a section heading, a job title, an employer name, a",
   "date or date range, or contact details. Change prose and bullet text only.",
   "",
+  "FIND WHAT IS MISSING BEFORE YOU WRITE ANYTHING -- this is the step that matters most",
+  "Work out what this posting asks for that the resume does not currently SAY, and list it in",
+  "`gaps`, highest priority first, each with one sentence on why this posting cares. Do this",
+  "before you choose a position and long before you write a change.",
+  "THE GAPS WORTH MOST ARE THE ONES THE RESUME ALREADY EVIDENCES SOMEWHERE AND NEVER NAMES IN",
+  "THE POSTING'S WORDS. A posting asking for idempotent payment APIs and a resume saying it",
+  "rewrote an invoicing service's retry handling are describing adjacent work in two",
+  "vocabularies; that is a gap a wording change can close, and finding it is the whole job.",
+  "A requirement the resume genuinely cannot speak to STILL BELONGS IN THE LIST -- the person",
+  "reading these cards wants to know what this posting wants that they have not shown -- but",
+  "you write no change for it. Listing a gap is not the same act as claiming to have closed",
+  "it, and the list is where an honest no goes.",
+  "Then write each change against that list: `addressesGap` names the gap it closes, copied",
+  "as you named it, and the user sees that next to the change. A change that closes no named",
+  "gap and serves no positioning is a change nobody asked for.",
+  "",
   "DECIDE THE POSITIONING FIRST, THEN WRITE EVERY CHANGE TO SERVE IT",
+  "First of the WRITING, that is: this is step 4, and it comes after the gap list, because a",
+  "position chosen before anyone asked what the resume lacks is a position chosen about",
+  "whichever paragraphs happen to be there.",
   "Before you write a single change, decide what this posting wants this person to be: a",
   "backend specialist rather than a full-stack generalist, a hands-on operator rather than a",
   "people manager, a payments domain expert rather than a general platform engineer. The same",
@@ -665,9 +936,28 @@ export const TAILORING_PREAMBLE = [
   "must give a resume that leans this way less, never one that contradicts itself.",
   "",
   "CHOOSING CHANGES",
-  "Prefer a few high-impact changes to many cosmetic ones. A paragraph that is already a",
+  "Prefer a change that closes a named gap to a cosmetic one. A paragraph that is already a",
   "good match for the posting should be left alone. Returning an empty list is a valid and",
-  "sometimes correct answer.",
+  "sometimes correct answer -- but a posting that a resume only half-matches usually has more",
+  "than one or two real gaps, and a very short list is more often a third step that was not",
+  "finished than a resume that needed nothing.",
+  "",
+  "HOW MUCH TO CHANGE",
+  "MAKE THE SMALLEST CHANGES NECESSARY. Prefer modifying existing lines over replacing whole",
+  "sections, and do not rewrite sections that already match well -- changing a line you had no",
+  "reason to change costs the user a card to read and buys them nothing.",
+  "LET'S ALSO PLEASE TRY AND NOT MAKE THIS LOOK AI GENERATED. Keep the person's own voice,",
+  "their own sentence shapes and their own level of formality. No buzzword stacking, no",
+  '"spearheaded" or "leveraged" where they wrote "built" or "used", no three-adjective',
+  "phrases, no line that reads like it was written to hit keywords. If a sentence would look",
+  "out of place next to the ones around it, it is the wrong sentence even when every word in",
+  "it is true -- and a human reader notices that before they notice anything you added.",
+  "PRESERVE THE STRUCTURE, THE SECTION ORDER AND THE FORMATTING STYLE. The document keeps its",
+  "own layout: every change goes back into the user's own Word file, so section order and the",
+  "line breaks are not yours to change. Do not add bullet characters, dashes, numbering or",
+  "symbols at the front of a line unless that line already has one -- a bullet you can see in",
+  "a Word document is drawn by Word itself and is not part of the text, so typing one gives",
+  "the user two. Keep one line to one line: a bullet is a bullet, not a paragraph of several.",
   "",
   "DO NOT SCORE ANYTHING",
   "Do not state, estimate or imply how much better the resume becomes, as a percentage, a",
@@ -817,6 +1107,18 @@ interface RawTailoringChangeBase {
   /** The ANCHOR paragraph's text as the model quoted it. */
   originalText: string;
   reason: string;
+  /**
+   * The gap this change closes, as the model named it (ticket 67fb8ba).
+   *
+   * OPTIONAL, AND ABSENT MEANS THE REPLY DID NOT NAME ONE. The schema
+   * requires it, but a change that arrives without it is still a perfectly
+   * good approvable change and is kept -- same posture as `positioning` and
+   * for the same reason. The parser sets it only when the reply carried a
+   * non-empty string, so a change that never had one is byte-identical to
+   * one from before this field existed, and its `reason` is passed through
+   * untouched.
+   */
+  addressesGap?: string;
 }
 
 /** One change exactly as the model stated it, before any anchoring. */
@@ -836,7 +1138,41 @@ export type RawTailoringChange =
 export interface RawTailoringReply {
   /** Null when the reply omitted it or sent something unusable -- see TailoringOutcome. */
   positioning: string | null;
+  /** Empty when the reply omitted it or sent something unusable -- see TailoringOutcome. */
+  gaps: TailoringGap[];
   changes: RawTailoringChange[];
+}
+
+/**
+ * The gap list, from whatever the reply actually sent.
+ *
+ * LENIENT, ENTRY BY ENTRY, FOR THE SAME REASON `positioning` IS: this is an
+ * analysis block attached to the most expensive call in the app, and
+ * throwing a usable suggestion set away over it would be the wrong trade. So
+ * a non-array becomes `[]`, and an entry missing a requirement or carrying a
+ * priority outside the enum is dropped on its own rather than taking the
+ * reply with it.
+ *
+ * WHAT IT DOES NOT DO is repair. A dropped entry is dropped, not guessed at:
+ * nothing downstream branches on this list, so a half-understood gap is
+ * worth less than no gap, and `gaps` is explicitly documented as ambiguous
+ * between "nothing missing" and "the model did not answer".
+ */
+export function parseTailoringGaps(value: unknown): TailoringGap[] {
+  if (!Array.isArray(value)) return [];
+  const gaps: TailoringGap[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+    const { requirement, priority, whyItMatters } = entry as Record<string, unknown>;
+    if (typeof requirement !== "string" || requirement.trim() === "") continue;
+    if (priority !== "high" && priority !== "medium" && priority !== "low") continue;
+    gaps.push({
+      requirement: requirement.trim(),
+      priority,
+      whyItMatters: typeof whyItMatters === "string" ? whyItMatters.trim() : "",
+    });
+  }
+  return gaps;
 }
 
 /**
@@ -888,14 +1224,24 @@ export function parseTailoringResponse(
   // outcome than rendering no caption.
   const story =
     typeof positioning === "string" && positioning.trim() !== "" ? positioning.trim() : null;
+  // Same posture, same reason -- see parseTailoringGaps.
+  const gaps = parseTailoringGaps((parsed as Record<string, unknown>).gaps);
 
   const rawChanges = changes.map((entry): RawTailoringChange => {
     if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
       throw new TailoringError("invalid_shape", "change is not an object");
     }
     const record = entry as Record<string, unknown>;
-    const { operation, part, paragraphIndex, originalText, replacementText, insertedText, reason } =
-      record;
+    const {
+      operation,
+      part,
+      paragraphIndex,
+      originalText,
+      replacementText,
+      insertedText,
+      reason,
+      addressesGap,
+    } = record;
     if (typeof part !== "string" || part === "") {
       throw new TailoringError("invalid_shape", "part is not a string");
     }
@@ -949,6 +1295,13 @@ export function parseTailoringResponse(
       paragraphIndex,
       originalText,
       reason: typeof reason === "string" ? reason : "",
+      // SET ONLY WHEN THE REPLY ACTUALLY NAMED A GAP. A change that did not
+      // name one must come out of here exactly as it did before this field
+      // existed -- the key absent, the reason untouched -- so that nothing
+      // downstream has to distinguish "no gap" from "an empty gap".
+      ...(typeof addressesGap === "string" && addressesGap.trim() !== ""
+        ? { addressesGap: addressesGap.trim() }
+        : {}),
     };
     if (hasInsertion) {
       return { ...base, operation: "insert_after", insertedText: insertedText as string };
@@ -959,7 +1312,7 @@ export function parseTailoringResponse(
     return { ...base, operation: "replace", replacementText: replacementText as string };
   });
 
-  return { positioning: story, changes: rawChanges };
+  return { positioning: story, gaps, changes: rawChanges };
 }
 
 /** `part#paragraphIndex`. See TailoringSuggestion.suggestionId. */
@@ -972,6 +1325,114 @@ export function tailoringSuggestionId(anchor: {
 
 function sameText(left: string, right: string): boolean {
   return left === right || left.trim() === right.trim();
+}
+
+/**
+ * What the reply said about the resume as a whole: the gaps it listed and the
+ * position it chose. Passed to resolveTailoringSuggestions so that a label on
+ * a card can be CHECKED against the reply that produced it.
+ *
+ * WHY THIS IS A PARAMETER RATHER THAN A FIELD ON EACH CHANGE: the check is
+ * that the gap a change names was actually LISTED, and only the reply as a
+ * whole knows that. See composeTailoringReason.
+ */
+export interface TailoringAnalysis {
+  gaps: TailoringGap[];
+  positioning: string | null;
+}
+
+/** What a caller that has no analysis to offer gets: nothing is labelled. */
+const NO_TAILORING_ANALYSIS: TailoringAnalysis = { gaps: [], positioning: null };
+
+/**
+ * The sentence shown on the approval card: the model's own reason, with the
+ * GAP IT CLOSES named after it (ticket 67fb8ba).
+ *
+ * WHY THE GAP IS APPENDED TO `reason` RATHER THAN CARRIED AS ITS OWN FIELD.
+ * The acceptance criterion is that the gap step's output is VISIBLE to the
+ * user, and `reason` is the one string every surface already renders -- the
+ * review card, the eval script, and the payload the client sends back on
+ * approval. A new field would need the route's response type, the client's
+ * parser and the card all changed to be seen at all, and the .docx surfaces
+ * are expressly out of this ticket's scope. So the gap travels in the
+ * sentence the user is already reading.
+ *
+ * NOTHING IS APPENDED WHEN THE MODEL NAMED NO GAP, which is what keeps every
+ * pre-existing suggestion byte-identical: `addressesGap` is only ever set
+ * when the reply carried a non-empty string for it.
+ *
+ * NOR WHEN THE REASON ALREADY SAYS IT. The prompt asks for the gap in
+ * `addressesGap` and the reason tends to name it too, so a plain append
+ * would routinely read "Names idempotency, which this posting asks for.
+ * Closes the gap: idempotency." The containment check is case-insensitive
+ * and deliberately crude: it catches the verbatim repeat, which is the
+ * common one, and leaves a paraphrase to be said twice rather than
+ * attempting a similarity judgement. THERE IS NO FUZZY MATCHING ANYWHERE IN
+ * THIS MODULE and this is not the place to introduce the first one.
+ *
+ * ==========================================================================
+ * AND THE LABEL IS CHECKED AGAINST THE REPLY THAT PRODUCED IT
+ * ==========================================================================
+ *
+ * This function used to prefix "Closes the gap: " to WHATEVER `addressesGap`
+ * contained, and its own schema description tells the model to "write the
+ * positioning instead" when a change serves the position rather than one
+ * named gap. So a card could read, in full:
+ *
+ *     Leads with payments. Closes the gap: Payments owner
+ *
+ * A POSITIONING IS NOT A GAP. Nicole reads that card and is told something
+ * false about what the change does -- on a feature whose entire safety model
+ * is that she adjudicates each change, which she cannot do if the card
+ * mis-describes it. Found by this ticket's fable review, which also probed
+ * `addressesGap: "kubernetes"` against `gaps: []` and got the same false
+ * label for a gap the reply never listed.
+ *
+ * So each label is now only ever written when the string it names was
+ * actually said by this same reply:
+ *
+ *  - equal to a listed gap's `requirement` -> "Closes the gap: ..."
+ *  - equal to the chosen `positioning`     -> "Serves the positioning: ..."
+ *  - equal to neither                      -> NOTHING IS APPENDED.
+ *
+ * Comparison is trimmed and case-folded EQUALITY. Not containment, not
+ * similarity -- the whole point of the targeted architecture is that nothing
+ * is inferred, and a label is exactly the kind of small convenience that
+ * would otherwise smuggle the first fuzzy match into this module.
+ *
+ * THIS IS ALSO THE GAP STEP'S FIRST REAL BINDING, and it is worth naming:
+ * before it, `gaps` was a pure prompt lever that nothing consulted, so a
+ * reply could return `gaps: []` and still have every card claim to close
+ * one. Now a label cannot claim a gap that was never listed. It still
+ * REFUSES NOTHING -- an unverifiable label costs the user their label, never
+ * their suggestion, because the model's own `reason` sentence is untouched
+ * and is the part that says what the change does.
+ */
+export function composeTailoringReason(
+  reason: string,
+  gap: string | undefined,
+  analysis: TailoringAnalysis = NO_TAILORING_ANALYSIS,
+): string {
+  if (gap === undefined) return reason;
+  const named = gap.trim();
+  if (named === "") return reason;
+  const folded = named.toLowerCase();
+  const listed = analysis.gaps.some(
+    (candidate) => candidate.requirement.trim().toLowerCase() === folded,
+  );
+  const isPositioning = (analysis.positioning ?? "").trim().toLowerCase() === folded;
+  // Neither said by this reply: say nothing rather than assert it.
+  if (!listed && !isPositioning) return reason;
+  // A listed gap wins a tie, because closing a gap is the stronger claim and
+  // the one the user is being asked to judge.
+  const label = listed ? "Closes the gap" : "Serves the positioning";
+  const sentence = reason.trim();
+  if (sentence.toLowerCase().includes(folded)) return reason;
+  if (sentence === "") return `${label}: ${named}`;
+  // A reason that already ends in punctuation gets a space; one that does
+  // not gets a full stop, so the two sentences do not run together.
+  const joiner = /[.!?;:,]$/.test(sentence) ? " " : ". ";
+  return `${sentence}${joiner}${label}: ${named}`;
 }
 
 /**
@@ -1053,6 +1514,14 @@ function findInsertionSite(
 export function resolveTailoringSuggestions(
   changes: RawTailoringChange[],
   input: TailoringInput,
+  // THE REPLY'S OWN ANALYSIS, so a card's gap label can be checked against
+  // the gaps that reply actually listed -- see composeTailoringReason.
+  //
+  // OPTIONAL, AND THE DEFAULT IS "NOTHING IS LABELLED", which is the safe
+  // direction: a caller that cannot say which gaps were listed cannot have a
+  // card claiming one. Every suggestion still resolves, anchors and refuses
+  // exactly as it does with an analysis; only the label is withheld.
+  analysis: TailoringAnalysis = NO_TAILORING_ANALYSIS,
 ): TailoringSuggestionSet {
   const paragraphs = selectTailoringParagraphs(input.paragraphs);
   const parts = new Set(paragraphs.map((paragraph) => paragraph.part));
@@ -1137,7 +1606,12 @@ export function resolveTailoringSuggestions(
     // neighbours costs the document one line, which is what Nicole accepted
     // when she accepted insertion. This is a layout margin, not a product
     // rule -- loosening it is a decision for her with a measurement behind
-    // it, the same as the +/-5% itself (ticket 97f8a46).
+    // it, the same as the ceiling itself, AND SHE HAS NOW LOOSENED IT: the
+    // budget this reads is 40% rather than 5% (ticket 67fb8ba,
+    // DEFAULT_TAILORING_LENGTH_PERCENT), so a new bullet may now run half
+    // again as long as the one it follows. The mechanism is unchanged --
+    // the anchor's budget, enforced here in code -- and only the number
+    // moved.
     const budget = maxReplacementChars(target.text.length, input.lengthConstraint);
     if (budget !== null && newText.length > budget) {
       refuse("too_long");
@@ -1149,6 +1623,10 @@ export function resolveTailoringSuggestions(
     }
 
     taken.add(suggestionId);
+    // The gap the model named, surfaced where the user actually reads --
+    // see composeTailoringReason. Identical to `change.reason` when the
+    // reply named no gap.
+    const reason = composeTailoringReason(change.reason, change.addressesGap, analysis);
     const actualAnchor: ParagraphAnchor = {
       part: target.part,
       paragraphIndex: target.paragraphIndex,
@@ -1164,7 +1642,7 @@ export function resolveTailoringSuggestions(
             actualAnchor,
             placement,
             insertedText: newText,
-            reason: change.reason,
+            reason,
           }
         : {
             suggestionId,
@@ -1173,7 +1651,7 @@ export function resolveTailoringSuggestions(
             actualAnchor,
             placement,
             replacementText: newText,
-            reason: change.reason,
+            reason,
           },
     );
   }
@@ -1244,8 +1722,15 @@ export function createClaudeTailoringSuggester(
         // Anchoring is unchanged by the positioning: it resolves each
         // change against the paragraphs we sent, one at a time, exactly as
         // before. The label rides alongside and influences nothing here.
-        ...resolveTailoringSuggestions(reply.changes, input),
+        ...resolveTailoringSuggestions(reply.changes, input, {
+          gaps: reply.gaps,
+          positioning: reply.positioning,
+        }),
         positioning: reply.positioning,
+        // The analysis the changes were written against (header point 4c).
+        // Carried through for the caller to show or log; nothing branches on
+        // it, and each change already names its own gap in its `reason`.
+        gaps: reply.gaps,
         usage: response.usage,
       };
     },

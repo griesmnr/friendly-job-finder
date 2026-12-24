@@ -149,8 +149,14 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
  * 7506927 found that nearly every layout failure it produced was a LENGTH
  * problem (a clipped fixed-height text box, a line pushed over a column
  * boundary), and preserving the user's layout is the whole promise of
- * editing their .docx in place rather than regenerating it. 5% is that
- * spike's own recommendation.
+ * editing their .docx in place rather than regenerating it.
+ *
+ * THE FIGURE IS NO LONGER THAT SPIKE'S 5%. DEFAULT_TAILORING_LENGTH_PERCENT
+ * is 40 as of ticket 67fb8ba, because +5% was measured to refuse about half
+ * the rewordings and every one of them that was not a pure reordering --
+ * see that constant for Nicole's decision and its reasoning. This route
+ * still chooses BOUNDED over unbounded, which is the decision that lives
+ * here; the number itself lives with the engine.
  *
  * Not a request parameter: "try a tighter version" is repeat tailoring,
  * which this ticket's scope explicitly excludes. The parameter already
