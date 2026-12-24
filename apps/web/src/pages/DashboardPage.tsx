@@ -2467,7 +2467,30 @@ export default function DashboardPage() {
             */}
             {lastSearchRun !== null && (
               <div className="mb-4" data-testid="dashboard-gmail-scaffold">
-                <EmailToolsSection />
+                {/*
+                  Ticket f2cee54, fixed as part of 216a3b6's inverted import.
+                  THIS LINE WAS THE BUG: `<EmailToolsSection />` with no props
+                  at all, so when an import created an application there was no
+                  channel by which this page could learn it happened, and
+                  Nicole had to reload to see her own imports ("i have to
+                  refresh to see the new applications in the searchable app
+                  section below, which isn't ideal").
+
+                  In the inverted flow the created applications ARE the
+                  output, so that is no longer a papercut: without this the
+                  feature does nothing visible at all. `onApplicationsChanged`
+                  is a REQUIRED prop for exactly that reason -- making this
+                  mistake a second time is now a compile error.
+
+                  `refetchApplications` rather than a bespoke callback: it is
+                  the same function `pollSearchStatus` and the dismiss-conflict
+                  path already use, it is guarded against out-of-order
+                  responses (ticket 0d3604f) and bounded by REQUEST_TIMEOUT_MS,
+                  and it covers every reason the list can be stale -- a
+                  creation, a status change, or a removal -- without this page
+                  having to model which of those happened.
+                */}
+                <EmailToolsSection onApplicationsChanged={refetchApplications} />
               </div>
             )}
 

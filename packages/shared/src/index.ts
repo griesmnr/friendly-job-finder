@@ -1534,6 +1534,59 @@ export interface EmailImportCandidateResponse {
   suggestedStatus: ApplicationStatus;
 }
 
+/**
+ * One application the SCAN ITSELF created (ticket 762db9a, epic 4ac17ee) --
+ * mirrors EmailImportCreatedApplication in scan.ts.
+ *
+ * Named rather than counted for the reason EmailStatusUpdateResponse is: the
+ * applications ARE the output of an inverted import, and a client told only
+ * "4 created" cannot show which four or refresh the list it now has to
+ * display. No subject, no body, no model-authored evidence sentence.
+ */
+export interface EmailImportCreatedApplicationResponse {
+  /** The email_import_messages row it was created from -- the thread group's
+   * representative when a conversation was collapsed. */
+  messageId: string;
+  applicationId: string;
+  /** The APPLICATION's own company and role, as inserted. */
+  company: string;
+  role: string | null;
+  /** The status it was created at. */
+  status: ApplicationStatus;
+}
+
+/**
+ * One email the classifier could not resolve confidently -- the population an
+ * inverted scan deliberately does NOT create (ticket 762db9a). Mirrors
+ * EmailImportUncertainCandidate in scan.ts.
+ *
+ * `company` is nullable here and not on EmailImportCandidateResponse, because
+ * a failed EXTRACTION (`no_company`) is one of the two ways a reading lands in
+ * this bucket; `reason` says which.
+ */
+export interface EmailImportUncertainCandidateResponse {
+  id: string;
+  company: string | null;
+  role: string | null;
+  sender: string;
+  senderDomain: string | null;
+  /** ISO 8601. */
+  receivedAt: string;
+  category: EmailImportCategory;
+  applicationConfidence: number;
+  /**
+   * `low_confidence` (the reading was split) or `no_company` (the reading was
+   * confident and the extraction failed) -- the two want different fixes. Null
+   * only for a row written before the column existed.
+   *
+   * `no_role` mirrors apps/api's UncertainReason, which keeps it in the union
+   * on purpose: it is no longer produced (a4a782c), but the column's CHECK
+   * still admits it and that migration's `down` writes it back, so a database
+   * one rollback old can hand it over.
+   */
+  reason: "low_confidence" | "no_company" | "no_role" | null;
+}
+
 /** Mirrors EmailImportSenderDomainCount in scan.ts. apps/web renders
  * nothing from this yet (0022243's explicit scope) -- it exists so the
  * response type matches the wire shape in full. */
@@ -1585,7 +1638,24 @@ export interface EmailImportScanResponse {
   windowStart: string;
   windowEnd: string;
   lookbackDays: number;
+  /**
+   * Confident candidates that have not become an application -- and, since the
+   * inversion (ticket 762db9a), NORMALLY EMPTY: the scan creates from exactly
+   * this list before answering, so an empty `rows` on a scan that found plenty
+   * is the correct reading rather than a scan that found nothing. What it
+   * found is `createdApplications`.
+   */
   rows: EmailImportCandidateResponse[];
+  /** What THIS request created (ticket 762db9a) -- scoped to the request, not
+   * cumulative over the scan, so a client can add them to a list it holds
+   * without re-adding on every resume. The cumulative figure is
+   * `approvedCount`. */
+  createdApplications: EmailImportCreatedApplicationResponse[];
+  /** `createdApplications.length`. */
+  createdCount: number;
+  /** The emails the scan read and deliberately did NOT act on -- the same
+   * population `uncertainCount` tallies, as a list (ticket 762db9a). */
+  uncertainRows: EmailImportUncertainCandidateResponse[];
   uncertainCount: number;
   notApplicationCount: number;
   approvedCount: number;

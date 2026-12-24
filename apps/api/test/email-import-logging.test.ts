@@ -349,19 +349,27 @@ describe("a successful scan", () => {
   });
 });
 
-describe("an approval", () => {
+describe("the scan's own creation of an application", () => {
   it("logs no mailbox content", async () => {
+    // The scan creates its confident candidates itself since ticket 762db9a,
+    // so the create path's logging is exercised by the scan request and the
+    // approve route is reached afterwards for the refusal path -- both must be
+    // silent about mailbox content.
     const h = await harness();
-    const body = (await scan(h)).json() as { rows: Array<{ id: string }> };
+    const body = (await scan(h)).json() as {
+      createdApplications: Array<{ messageId: string; applicationId: string }>;
+    };
+    expect(body.createdApplications).toHaveLength(1);
+    expectNoSentinels(h.capture, "scan that created an application");
 
     const response = await h.app.inject({
       method: "POST",
-      url: `/email-import/candidates/${body.rows[0].id}/approve`,
+      url: `/email-import/candidates/${body.createdApplications[0].messageId}/approve`,
       headers: { cookie: h.cookie },
       payload: {},
     });
 
-    expect(response.statusCode).toBe(201);
+    expect(response.statusCode).toBe(200);
     expectNoSentinels(h.capture, "approval");
     expect(h.capture.escaped).toEqual([]);
   });

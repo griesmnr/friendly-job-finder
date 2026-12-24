@@ -248,6 +248,23 @@ async function harness(messages: FakeMessage[]): Promise<Harness> {
 interface ScanJson {
   scanId: string;
   rows: Array<{ id: string; company: string; role: string | null; suggestedStatus: string }>;
+  /**
+   * WHAT THE SCAN CREATED (ticket 762db9a) -- where `rows` used to be read.
+   *
+   * Since the inversion the scan creates its confident candidates itself, so
+   * `rows` is what is LEFT UNCREATED and is normally empty; the applications
+   * are here. Every grouping claim in this file is therefore now a claim about
+   * how many APPLICATIONS one conversation produced, which is what it was
+   * always really about -- a row was only ever the offer of one.
+   */
+  createdApplications: Array<{
+    messageId: string;
+    applicationId: string;
+    company: string;
+    role: string | null;
+    status: string;
+  }>;
+  createdCount: number;
   approvedCount: number;
   alreadyTrackedCount: number;
   threadGroupedCount: number;
@@ -287,6 +304,17 @@ function approve(h: Harness, messageRowId: string) {
   });
 }
 
+/**
+ * Runs a whole scan and returns its last response, with `createdApplications`
+ * ACCUMULATED across every request of the walk.
+ *
+ * The accumulation matters because `createdApplications` is deliberately
+ * scoped to the request that created (see its comment on the response): a scan
+ * that takes three requests creates on whichever of them found the mail, and a
+ * test asking "what did this scan create" means the union. The per-request
+ * scoping is still what a client needs; this helper is the test's view of the
+ * whole walk.
+ */
 async function runScan(h: Harness): Promise<ScanJson> {
   let body = (
     await h.app.inject({
@@ -296,6 +324,7 @@ async function runScan(h: Harness): Promise<ScanJson> {
       payload: {},
     })
   ).json() as ScanJson;
+  const created = [...body.createdApplications];
   for (let i = 0; i < 20 && body.complete !== true; i += 1) {
     body = (
       await h.app.inject({
@@ -305,9 +334,10 @@ async function runScan(h: Harness): Promise<ScanJson> {
         payload: {},
       })
     ).json() as ScanJson;
+    created.push(...body.createdApplications);
   }
   expect(body.complete, "scan did not finish within 20 resume requests").toBe(true);
-  return body;
+  return { ...body, createdApplications: created, createdCount: created.length };
 }
 
 /** Re-reads a completed scan without doing any more work -- the resume route's
@@ -334,6 +364,30 @@ async function applicationRows(
     [userId],
   );
   return result.rows;
+}
+
+/**
+ * PUTS EVERY CREATED CANDIDATE BACK TO "UNDECIDED", by deleting the
+ * applications directly.
+ *
+ * WHY THE SKIP TESTS NEED THIS AT ALL, stated here rather than discovered: the
+ * inversion (ticket 762db9a) creates a confident candidate during the scan, so
+ * by the time any client could press Reject the row is DECIDED and the dismiss
+ * endpoint correctly answers `not_dismissable`. c62e5f7's skip machinery is
+ * therefore unreachable through the ordinary flow -- which is epic 4ac17ee's
+ * open question 5, and explicitly NOT this ticket's to answer. What this
+ * ticket owes is that the machinery still WORKS, and in particular that a
+ * set-aside group is still never created, since the flag now gates a WRITE
+ * rather than an offer.
+ *
+ * `DELETE FROM applications` rather than the delete ROUTE, deliberately: the
+ * route additionally stamps `application_deleted_at` (945e806), which retires
+ * the candidate forever and is a different state entirely. The FK is
+ * ON DELETE SET NULL (migration 1798300000000), so a direct delete leaves
+ * exactly the row shape an undecided candidate has.
+ */
+async function undecideCandidates(userId: string): Promise<void> {
+  await pool.query("DELETE FROM applications WHERE user_id = $1", [userId]);
 }
 
 async function pendingCount(h: Harness): Promise<number> {
@@ -365,9 +419,15 @@ describe("messages sharing a Gmail thread produce one application", () => {
     const body = await runScan(h);
 
     expect(body.examinedCount).toBe(3);
-    expect(body.rows).toHaveLength(1);
-    expect(body.rows[0].company).toBe("Smartsheet");
-    expect(body.rows[0].role).toBeNull();
+    // ONE APPLICATION, CREATED BY THE SCAN ITSELF (ticket 762db9a). Before the
+    // inversion this was one approvable ROW and she pressed Approve; the claim
+    // the grouping rule makes is the same either way, and is now checked
+    // against what landed in her tracker rather than against what was offered.
+    expect(body.createdApplications).toHaveLength(1);
+    expect(body.createdApplications[0].company).toBe("Smartsheet");
+    expect(body.createdApplications[0].role).toBeNull();
+    // And nothing is left over asking to be created.
+    expect(body.rows).toEqual([]);
     // The two it did not offer are COUNTED, not silently dropped -- the
     // response's arithmetic has to add up.
     expect(body.threadGroupedCount).toBe(2);
@@ -379,12 +439,17 @@ describe("messages sharing a Gmail thread produce one application", () => {
     // stable between two requests over the same data.
     const offered = await pool.query<{ gmail_message_id: string }>(
       "SELECT gmail_message_id FROM email_import_messages WHERE id = $1",
-      [body.rows[0].id],
+      [body.createdApplications[0].messageId],
     );
     expect(offered.rows[0].gmail_message_id).toBe("m-1");
 
-    const created = await approve(h, body.rows[0].id);
-    expect(created.statusCode).toBe(201);
+    expect(await applicationRows(h.userId)).toEqual([{ company: "Smartsheet", role: null }]);
+
+    // APPROVE-ONE IS STILL THE DURABLE GUARD, and a client holding the old
+    // candidate list gets told the truth rather than a second application.
+    const again = await approve(h, body.createdApplications[0].messageId);
+    expect(again.statusCode).toBe(200);
+    expect(again.json()).toMatchObject({ created: false, reason: "already_approved" });
     expect(await applicationRows(h.userId)).toEqual([{ company: "Smartsheet", role: null }]);
   });
 
@@ -395,13 +460,15 @@ describe("messages sharing a Gmail thread produce one application", () => {
     ]);
 
     const first = await runScan(h);
-    expect(first.rows).toHaveLength(1);
-    expect((await approve(h, first.rows[0].id)).statusCode).toBe(201);
+    expect(first.createdApplications).toHaveLength(1);
 
-    // The SAME scan, re-read: the approved message is `approvedCount`, and its
-    // sibling must not take its place at the front of the queue.
+    // The SAME scan, re-read: the created message is `approvedCount`, and its
+    // sibling must not take its place at the front of the queue. Re-reading
+    // runs the settle phase again (routes.ts's already-complete branch), so
+    // this is also the assertion that a SECOND settle creates nothing.
     const second = await rereadScan(h);
     expect(second.rows).toEqual([]);
+    expect(second.createdApplications).toEqual([]);
     expect(second.approvedCount).toBe(1);
     expect(second.threadGroupedCount).toBe(1);
     expect(await applicationRows(h.userId)).toEqual([{ company: "Smartsheet", role: null }]);
@@ -417,11 +484,10 @@ describe("messages sharing a Gmail thread produce one application", () => {
     ]);
 
     const body = await runScan(h);
-    expect(body.rows).toHaveLength(1);
-    const offered = body.rows[0].id;
-    expect((await approve(h, offered)).statusCode).toBe(201);
+    expect(body.createdApplications).toHaveLength(1);
+    const offered = body.createdApplications[0].messageId;
 
-    // The id of the sibling the response never offered.
+    // The id of the sibling the response never created from.
     const siblingRow = await pool.query<{ id: string }>(
       "SELECT id::text AS id FROM email_import_messages WHERE user_id = $1 AND id <> $2",
       [h.userId, offered],
@@ -440,10 +506,16 @@ describe("messages sharing a Gmail thread produce one application", () => {
       message("m-2", "thread-recruiter", "Smartsheet", null, "application_confirmation", 6),
       message("m-3", "thread-recruiter", "Smartsheet", null, "application_confirmation", 3),
     ]);
-    await runScan(h);
-    // Three emails, one decision left to make. A count that said three would
-    // promise more rows than the scan it opens can show.
-    expect(await pendingCount(h)).toBe(1);
+    const body = await runScan(h);
+    // Three emails, ONE application, and nothing left to decide.
+    //
+    // It was 1 before the inversion (ticket 762db9a): one row she still had to
+    // approve. The claim the number carries is unchanged and is the reason it
+    // is still asserted -- the count must never exceed what one conversation
+    // actually produced. Three was always the wrong answer; the right one moved
+    // from "one offer outstanding" to "none, it is already in her tracker".
+    expect(body.createdApplications).toHaveLength(1);
+    expect(await pendingCount(h)).toBe(0);
   });
 
   it("never groups on a NULL thread id -- an un-backfilled row is still its own application", async () => {
@@ -459,9 +531,17 @@ describe("messages sharing a Gmail thread produce one application", () => {
       h.userId,
     ]);
 
+    // The re-read runs the settle phase, which now sees TWO ungroupable
+    // candidates where the first scan saw one conversation -- so the second
+    // application is created on this request.
     const body = await rereadScan(h);
-    expect(body.rows).toHaveLength(2);
+    expect(body.rows).toEqual([]);
+    expect(body.createdApplications).toHaveLength(1);
     expect(body.threadGroupedCount).toBe(0);
+    expect(await applicationRows(h.userId)).toEqual([
+      { company: "Google", role: null },
+      { company: "Google", role: null },
+    ]);
   });
 });
 
@@ -493,15 +573,20 @@ describe("a skipped row and the rest of its thread", () => {
     ]);
 
     const first = await runScan(h);
-    expect(first.rows).toHaveLength(1);
-    expect((await dismissRow(h, first.rows[0].id)).statusCode).toBe(200);
+    expect(first.createdApplications).toHaveLength(1);
+    await undecideCandidates(h.userId);
+    expect((await dismissRow(h, first.createdApplications[0].messageId)).statusCode).toBe(200);
 
     const classifiedBefore = [...h.classified];
     const second = await runScan(h);
 
     // NOT ONE ROW. Checked per MESSAGE instead of per group, this was m-2,
-    // offered as a brand-new candidate with Approve and Reject both live.
+    // offered as a brand-new candidate with Approve and Reject both live --
+    // and since the inversion it would be CREATED rather than offered, which is
+    // what makes the flag load-bearing instead of cosmetic.
     expect(second.rows).toEqual([]);
+    expect(second.createdApplications).toEqual([]);
+    expect(await applicationRows(h.userId)).toEqual([]);
     // ONE skipped ROW, not three skipped messages: the unit is what she saw.
     expect(second.dismissedCount).toBe(1);
     // The two she was never shown are still the siblings they always were.
@@ -542,18 +627,23 @@ describe("a skipped row and the rest of its thread", () => {
     ]);
 
     const first = await runScan(h);
-    expect(first.rows).toHaveLength(2);
-    const skipped = first.rows.find((row) => row.role === "Staff Engineer") as { id: string };
-    expect((await dismissRow(h, skipped.id)).statusCode).toBe(200);
+    expect(first.createdApplications).toHaveLength(2);
+    await undecideCandidates(h.userId);
+    const skipped = first.createdApplications.find((row) => row.role === "Staff Engineer") as {
+      messageId: string;
+    };
+    expect((await dismissRow(h, skipped.messageId)).statusCode).toBe(200);
 
     const second = await runScan(h);
-    expect(second.rows.map((row) => row.role)).toEqual(["Staff Engineer, Automation"]);
+    // The one she did not skip is created again; the one she did is not.
+    expect(second.createdApplications.map((row) => row.role)).toEqual([
+      "Staff Engineer, Automation",
+    ]);
     expect(second.dismissedCount).toBe(1);
-    // One offered plus one set aside: both still hers to decide.
-    expect(await pendingCount(h)).toBe(2);
+    // One created, one still set aside -- the set-aside one is the only thing
+    // left undecided.
+    expect(await pendingCount(h)).toBe(1);
 
-    // And the one she did not skip still creates a real application.
-    expect((await approve(h, second.rows[0].id)).statusCode).toBe(201);
     expect(await applicationRows(h.userId)).toEqual([
       { company: "Healthie", role: "Staff Engineer, Automation" },
     ]);
@@ -575,8 +665,9 @@ describe("a skipped row and the rest of its thread", () => {
     ]);
 
     const first = await runScan(h);
-    expect(first.rows).toHaveLength(1);
-    expect((await dismissRow(h, first.rows[0].id)).statusCode).toBe(200);
+    expect(first.createdApplications).toHaveLength(1);
+    await undecideCandidates(h.userId);
+    expect((await dismissRow(h, first.createdApplications[0].messageId)).statusCode).toBe(200);
 
     h.mailbox.push(
       message(
@@ -591,6 +682,11 @@ describe("a skipped row and the rest of its thread", () => {
 
     const second = await runScan(h);
     expect(second.rows).toEqual([]);
+    // AND NOTHING WAS CREATED, which is the statement that matters now: the
+    // titled message takes the group as representative and the group is still
+    // set aside, so the write never happens.
+    expect(second.createdApplications).toEqual([]);
+    expect(await applicationRows(h.userId)).toEqual([]);
     expect(second.dismissedCount).toBe(1);
     expect(second.examinedCount).toBe(2);
     // One conversation, one decision owed -- not two.
@@ -607,14 +703,15 @@ describe("a skipped row and the rest of its thread", () => {
     ]);
 
     const first = await runScan(h);
-    expect(first.rows).toHaveLength(2);
-    expect((await dismissRow(h, first.rows[0].id)).statusCode).toBe(200);
+    expect(first.createdApplications).toHaveLength(2);
+    await undecideCandidates(h.userId);
+    expect((await dismissRow(h, first.createdApplications[0].messageId)).statusCode).toBe(200);
 
     const second = await runScan(h);
-    expect(second.rows).toHaveLength(1);
-    expect(second.rows[0].id).toBe(first.rows[1].id);
+    expect(second.createdApplications).toHaveLength(1);
+    expect(second.createdApplications[0].messageId).toBe(first.createdApplications[1].messageId);
     expect(second.dismissedCount).toBe(1);
-    expect(await pendingCount(h)).toBe(2);
+    expect(await pendingCount(h)).toBe(1);
   });
 });
 
@@ -646,14 +743,13 @@ describe("two genuinely separate applications at one employer still produce two 
     ]);
 
     const body = await runScan(h);
-    expect(body.rows).toHaveLength(2);
+    expect(body.createdApplications).toHaveLength(2);
     expect(body.threadGroupedCount).toBe(0);
-    expect(body.rows.map((row) => row.role).sort()).toEqual([
+    expect(body.createdApplications.map((row) => row.role).sort()).toEqual([
       "Senior Backend Engineer",
       "Staff Product Designer",
     ]);
 
-    for (const row of body.rows) expect((await approve(h, row.id)).statusCode).toBe(201);
     expect(await applicationRows(h.userId)).toEqual([
       { company: "Affirm", role: "Senior Backend Engineer" },
       { company: "Affirm", role: "Staff Product Designer" },
@@ -687,11 +783,15 @@ describe("two genuinely separate applications at one employer still produce two 
     ]);
 
     const body = await runScan(h);
-    expect(body.rows).toHaveLength(2);
+    expect(body.createdApplications).toHaveLength(2);
     expect(body.threadGroupedCount).toBe(0);
-    expect(body.rows.map((row) => row.role)).toEqual([
+    expect(body.createdApplications.map((row) => row.role)).toEqual([
       "Staff Engineer",
       "Staff Engineer, Automation",
+    ]);
+    expect(await applicationRows(h.userId)).toEqual([
+      { company: "Healthie", role: "Staff Engineer" },
+      { company: "Healthie", role: "Staff Engineer, Automation" },
     ]);
   });
 
@@ -704,7 +804,7 @@ describe("two genuinely separate applications at one employer still produce two 
     ]);
 
     const body = await runScan(h);
-    expect(body.rows.map((row) => row.company)).toEqual(["Stripe", "GitLab"]);
+    expect(body.createdApplications.map((row) => row.company)).toEqual(["Stripe", "GitLab"]);
     expect(body.threadGroupedCount).toBe(0);
   });
 
@@ -718,8 +818,9 @@ describe("two genuinely separate applications at one employer still produce two 
     ]);
 
     const body = await runScan(h);
-    expect(body.rows).toHaveLength(1);
+    expect(body.createdApplications).toHaveLength(1);
     expect(body.threadGroupedCount).toBe(1);
+    expect(await applicationRows(h.userId)).toHaveLength(1);
   });
 });
 
@@ -746,37 +847,51 @@ describe("a thread with a confirmation and a later rejection", () => {
     ]);
 
     const first = await runScan(h);
-    // ONE row, not two. Before grouping this was Nicole's measured Dropbox
-    // bug: a titled row plus an untitled `rejected` one, for an application
-    // she made once.
-    expect(first.rows).toHaveLength(1);
-    expect(first.rows[0].role).toBe("Backend Engineer");
-    expect(first.rows[0].suggestedStatus).toBe("applied");
-    expect(first.threadGroupedCount).toBe(1);
-    // Nothing has moved yet -- there is no application for the rejection to
-    // be about.
-    expect(first.statusUpdates).toEqual([]);
+    // ONE application, not two. Before grouping this was Nicole's measured
+    // Dropbox bug: a titled row plus an untitled `rejected` one, for an
+    // application she made once.
+    expect(first.createdApplications).toHaveLength(1);
+    expect(first.createdApplications[0].role).toBe("Backend Engineer");
+    // CREATED at `applied`, from the confirmation -- the representative, since
+    // the titled message wins the group.
+    expect(first.createdApplications[0].status).toBe("applied");
+    // ZERO, WHERE IT WAS 1 BEFORE THE INVERSION, and the shift is worth
+    // stating because it reads like grouping stopped working. The response is
+    // built AFTER the settle, by which point the rejection has applied its
+    // status -- so the classification pass reports it in `statusUpdates` and
+    // returns before it can be counted as a suppressed sibling. One bucket
+    // each, which is the arithmetic rule every count on this response follows;
+    // the suppression still happened, and `statusUpdates` is where this
+    // message now shows up.
+    expect(first.threadGroupedCount).toBe(0);
+    const applicationId = first.createdApplications[0].applicationId;
 
-    const created = await approve(h, first.rows[0].id);
-    expect(created.statusCode).toBe(201);
-    const applicationId = (created.json() as { application: { id: string } }).application.id;
-    expect(await getCurrentApplicationStatus(applicationId)).toBe("applied");
-
-    // THE WHOLE POINT: the rejection was never offered as a row, and it is
-    // still a message. The next read of the scan applies it.
-    const second = await rereadScan(h);
-    expect(second.statusUpdates).toHaveLength(1);
-    expect(second.statusUpdates[0]).toMatchObject({
+    // THE WHOLE POINT, AND IT NOW HAPPENS IN ONE REQUEST (ticket 762db9a). The
+    // rejection was never offered as a row and is still a MESSAGE, so the
+    // second status pass of the same settle applies it -- where before the
+    // inversion it took an approve plus another press of resume. Her tracker
+    // therefore never shows a Dropbox application as live while its own
+    // rejection sits unread in the same scan.
+    expect(first.statusUpdates).toHaveLength(1);
+    expect(first.statusUpdates[0]).toMatchObject({
       applicationId,
       company: "Dropbox",
       role: "Backend Engineer",
       status: "rejected",
     });
-    expect(second.rows).toEqual([]);
+    expect(first.rows).toEqual([]);
 
     expect(await applicationRows(h.userId)).toEqual([
       { company: "Dropbox", role: "Backend Engineer" },
     ]);
+    expect(await getCurrentApplicationStatus(applicationId)).toBe("rejected");
+
+    // And a re-read changes nothing further and creates nothing further.
+    const second = await rereadScan(h);
+    expect(second.createdApplications).toEqual([]);
+    expect(second.rows).toEqual([]);
+    expect(second.statusUpdates).toHaveLength(1);
+    expect(await applicationRows(h.userId)).toHaveLength(1);
     expect(await getCurrentApplicationStatus(applicationId)).toBe("rejected");
   });
 
@@ -791,16 +906,12 @@ describe("a thread with a confirmation and a later rejection", () => {
     ]);
 
     const first = await runScan(h);
-    expect(first.rows).toHaveLength(1);
-    expect(first.rows[0].role).toBe("Backend Engineer");
-    expect(first.rows[0].suggestedStatus).toBe("applied");
+    expect(first.createdApplications).toHaveLength(1);
+    expect(first.createdApplications[0].role).toBe("Backend Engineer");
+    expect(first.createdApplications[0].status).toBe("applied");
+    const applicationId = first.createdApplications[0].applicationId;
 
-    const created = await approve(h, first.rows[0].id);
-    expect(created.statusCode).toBe(201);
-    const applicationId = (created.json() as { application: { id: string } }).application.id;
-
-    const second = await rereadScan(h);
-    expect(second.statusUpdates.map((u) => u.status)).toEqual(["rejected"]);
+    expect(first.statusUpdates.map((u) => u.status)).toEqual(["rejected"]);
     expect(await getCurrentApplicationStatus(applicationId)).toBe("rejected");
     expect(await applicationRows(h.userId)).toEqual([
       { company: "Dropbox", role: "Backend Engineer" },
@@ -864,21 +975,20 @@ describe("an untitled and a titled message in one thread", () => {
     ]);
 
     const body = await runScan(h);
-    expect(body.rows).toHaveLength(1);
-    expect(body.rows[0].role).toBe("Staff Software Engineer");
+    expect(body.createdApplications).toHaveLength(1);
+    expect(body.createdApplications[0].role).toBe("Staff Software Engineer");
     expect(body.threadGroupedCount).toBe(1);
 
-    // AND THE ROW IS THE TITLED MESSAGE ITSELF, not the untitled one wearing
-    // a borrowed role. approve-one reads the company and role it creates from
-    // the message ROW, so an untitled id offered with a titled sibling's role
-    // would show her one thing and create another.
+    // AND IT WAS CREATED FROM THE TITLED MESSAGE ITSELF, not from the untitled
+    // one wearing a borrowed role. The creator reads the company and role from
+    // the message ROW, so an untitled id carrying a titled sibling's role
+    // would report one thing and create another.
     const stored = await pool.query<{ gmail_message_id: string }>(
       "SELECT gmail_message_id FROM email_import_messages WHERE id = $1",
-      [body.rows[0].id],
+      [body.createdApplications[0].messageId],
     );
     expect(stored.rows[0].gmail_message_id).toBe("m-titled");
 
-    expect((await approve(h, body.rows[0].id)).statusCode).toBe(201);
     expect(await applicationRows(h.userId)).toEqual([
       { company: "Google", role: "Staff Software Engineer" },
     ]);
@@ -898,8 +1008,8 @@ describe("an untitled and a titled message in one thread", () => {
     ]);
 
     const body = await runScan(h);
-    expect(body.rows).toHaveLength(1);
-    expect(body.rows[0].role).toBe("Staff Software Engineer");
+    expect(body.createdApplications).toHaveLength(1);
+    expect(body.createdApplications[0].role).toBe("Staff Software Engineer");
   });
 
   it("does NOT retitle an application an earlier scan already created", async () => {
@@ -914,11 +1024,9 @@ describe("an untitled and a titled message in one thread", () => {
       message("m-untitled", "thread-google", "Google", null, "application_confirmation", 9),
     ]);
     const first = await runScan(h);
-    expect(first.rows).toHaveLength(1);
-    expect(first.rows[0].role).toBeNull();
-    const created = await approve(h, first.rows[0].id);
-    expect(created.statusCode).toBe(201);
-    const applicationId = (created.json() as { application: { id: string } }).application.id;
+    expect(first.createdApplications).toHaveLength(1);
+    expect(first.createdApplications[0].role).toBeNull();
+    const applicationId = first.createdApplications[0].applicationId;
 
     // Now the TITLED message of the same thread arrives, and a later scan
     // reads it for the first time.
@@ -938,9 +1046,10 @@ describe("an untitled and a titled message in one thread", () => {
       "application_confirmation for Google (m-titled)",
     ]);
 
-    // The titled message is read, believed, and offered NO row -- the thread
+    // The titled message is read, believed, and creates NOTHING -- the thread
     // already has an application.
     expect(second.rows).toEqual([]);
+    expect(second.createdApplications).toEqual([]);
     expect(second.threadGroupedCount).toBe(1);
     expect(second.approvedCount).toBe(1);
 
@@ -1024,12 +1133,14 @@ describe("probe A: an in-thread prefix pair, APPROVED", () => {
     ]);
 
     const body = await runScan(h);
-    expect(body.rows).toHaveLength(2);
-
-    const first = await approve(h, body.rows[0].id);
-    expect(first.statusCode).toBe(201);
-    const second = await approve(h, body.rows[1].id);
-    expect(second.statusCode, JSON.stringify(second.json())).toBe(201);
+    // TWO CREATED, not one plus a silent `already_tracked`. The scan drives the
+    // same transaction approve-one did, so the veto is exercised from inside it
+    // exactly as this probe always required.
+    expect(body.createdApplications).toHaveLength(2);
+    expect(body.createdApplications.map((row) => row.role)).toEqual([
+      "Staff Engineer",
+      "Staff Engineer, Automation",
+    ]);
 
     expect(await applicationRows(h.userId)).toEqual([
       { company: "Healthie", role: "Staff Engineer" },
@@ -1046,11 +1157,7 @@ describe("probe B: two employers in one thread, APPROVED", () => {
     ]);
 
     const body = await runScan(h);
-    expect(body.rows.map((row) => row.company)).toEqual(["Stripe", "GitLab"]);
-    for (const row of body.rows) {
-      const result = await approve(h, row.id);
-      expect(result.statusCode, JSON.stringify(result.json())).toBe(201);
-    }
+    expect(body.createdApplications.map((row) => row.company)).toEqual(["Stripe", "GitLab"]);
     expect(await applicationRows(h.userId)).toEqual([
       { company: "GitLab", role: null },
       { company: "Stripe", role: null },
@@ -1067,9 +1174,7 @@ describe("probe E: a cross-scan prefix pair", () => {
       message("m-1", "thread-ats", "Healthie", "Staff Engineer", "application_confirmation", 20),
     ]);
     const first = await runScan(h);
-    expect(first.rows).toHaveLength(1);
-    const created = await approve(h, first.rows[0].id);
-    expect(created.statusCode).toBe(201);
+    expect(first.createdApplications).toHaveLength(1);
 
     // The second role arrives in the SAME thread, read by a later scan.
     h.mailbox.push(
@@ -1084,13 +1189,13 @@ describe("probe E: a cross-scan prefix pair", () => {
     );
     const second = await runScan(h);
 
-    expect(second.rows).toHaveLength(1);
-    expect(second.rows[0].role).toBe("Staff Engineer, Automation");
+    expect(second.createdApplications).toHaveLength(1);
+    expect(second.createdApplications[0].role).toBe("Staff Engineer, Automation");
     expect(second.threadGroupedCount).toBe(0);
-    expect(await pendingCount(h)).toBe(1);
-
-    const alsoCreated = await approve(h, second.rows[0].id);
-    expect(alsoCreated.statusCode, JSON.stringify(alsoCreated.json())).toBe(201);
+    // Created, so nothing is left undecided -- which is the inverted shape of
+    // what this probe is about: the lost application is now lost LOUDLY or not
+    // at all.
+    expect(await pendingCount(h)).toBe(0);
     expect(await applicationRows(h.userId)).toEqual([
       { company: "Healthie", role: "Staff Engineer" },
       { company: "Healthie", role: "Staff Engineer, Automation" },
@@ -1105,11 +1210,12 @@ describe("probe E: a cross-scan prefix pair", () => {
       message("m-1", "thread-ats", "Healthie", null, "application_confirmation", 20),
     ]);
     const first = await runScan(h);
-    expect((await approve(h, first.rows[0].id)).statusCode).toBe(201);
+    expect(first.createdApplications).toHaveLength(1);
 
     h.mailbox.push(message("m-2", "thread-ats", "Healthie", null, "application_confirmation", 2));
     const second = await runScan(h);
     expect(second.rows).toEqual([]);
+    expect(second.createdApplications).toEqual([]);
     expect(second.threadGroupedCount).toBe(1);
     expect(await pendingCount(h)).toBe(0);
     expect(await applicationRows(h.userId)).toEqual([{ company: "Healthie", role: null }]);
@@ -1136,8 +1242,7 @@ describe("probe E: a cross-scan prefix pair", () => {
       ),
     ]);
     const first = await runScan(h);
-    expect(first.rows).toHaveLength(2);
-    for (const row of first.rows) expect((await approve(h, row.id)).statusCode).toBe(201);
+    expect(first.createdApplications).toHaveLength(2);
 
     // A third message naming the SECOND of the two roles.
     h.mailbox.push(
@@ -1152,6 +1257,7 @@ describe("probe E: a cross-scan prefix pair", () => {
     );
     const second = await runScan(h);
     expect(second.rows).toEqual([]);
+    expect(second.createdApplications).toEqual([]);
     expect(second.alreadyTrackedCount).toBe(1);
     expect(second.statusUnchangedCount).toBe(1);
     expect(second.threadGroupedCount).toBe(0);
@@ -1174,8 +1280,7 @@ describe("probe E: a cross-scan prefix pair", () => {
       ),
     ]);
     const first = await runScan(h);
-    expect(first.rows).toHaveLength(2);
-    for (const row of first.rows) expect((await approve(h, row.id)).statusCode).toBe(201);
+    expect(first.createdApplications).toHaveLength(2);
 
     h.mailbox.push(message("m-3", "thread-ats", "Healthie", null, "application_confirmation", 2));
     const second = await runScan(h);

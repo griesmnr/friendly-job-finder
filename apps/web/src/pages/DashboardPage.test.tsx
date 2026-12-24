@@ -4,9 +4,10 @@ import {
   type ApplicationResumeScoreResponse,
   type ApplicationStatusEventResponse,
   type EmailImportCandidateResponse,
-  type EmailImportDismissResponse,
+  type EmailImportCreatedApplicationResponse,
   type EmailImportPendingCountResponse,
   type EmailImportScanResponse,
+  type EmailImportUncertainCandidateResponse,
   type EmailStatusChoiceResponse,
   type EmailStatusUpdateResponse,
   type ListApplicationsResponse,
@@ -17,7 +18,11 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { ROW_LEAVE_MS, ROW_SETTLE_MS } from "@/components/dashboard/EmailToolsSection";
+import {
+  LANDED_HIGHLIGHT_MS,
+  ROW_LEAVE_MS,
+  ROW_SETTLE_MS,
+} from "@/components/dashboard/EmailToolsSection";
 import { STATUS_ROW_ACCENT_CLASS } from "@/components/dashboard/statusVisuals";
 import { UNKNOWN_ROLE_LABEL } from "@/lib/unknownRole";
 import { FIRST_SEARCH_PREFS_SAVE_FLAG } from "@/pages/PreferencesPage";
@@ -8499,6 +8504,9 @@ describe("DashboardPage", () => {
         windowEnd: "2026-12-07T10:00:00.000Z",
         lookbackDays: 90,
         rows: [],
+        createdApplications: [],
+        createdCount: 0,
+        uncertainRows: [],
         uncertainCount: 0,
         notApplicationCount: 0,
         approvedCount: 0,
@@ -8566,7 +8574,12 @@ describe("DashboardPage", () => {
       };
     }
 
-    /** One approvable row inside a scan response's `rows`. */
+    /**
+     * One row inside `rows` -- which, since the inversion (ticket 762db9a),
+     * is NORMALLY EMPTY and renders nowhere. Kept as a fixture precisely so
+     * the test below can prove that: a scan carrying leftover `rows` must not
+     * put a single one of them on screen.
+     */
     function makeImportCandidate(
       overrides: Partial<EmailImportCandidateResponse> = {},
     ): EmailImportCandidateResponse {
@@ -8580,6 +8593,49 @@ describe("DashboardPage", () => {
         category: "application_confirmation",
         applicationConfidence: 92,
         suggestedStatus: "applied",
+        ...overrides,
+      };
+    }
+
+    /**
+     * ONE APPLICATION THE SCAN ITSELF CREATED (ticket 762db9a) -- the output
+     * of an inverted import, and what this panel actually renders.
+     *
+     * `applicationId` is the handle removal uses (DELETE /applications/:id),
+     * which is why it, not `messageId`, is what the created list is keyed on.
+     */
+    function makeCreatedApplication(
+      overrides: Partial<EmailImportCreatedApplicationResponse> = {},
+    ): EmailImportCreatedApplicationResponse {
+      return {
+        messageId: "msg-1",
+        applicationId: "app-1",
+        company: "Stripe",
+        role: "Backend Engineer",
+        status: "applied",
+        ...overrides,
+      };
+    }
+
+    /**
+     * ONE EMAIL THE SCAN READ AND DELIBERATELY DID NOT ACT ON (ticket
+     * 762db9a). `company` is NULLABLE here and nowhere else, because
+     * `no_company` -- the extraction found no employer at all -- is one of
+     * the two ways into this bucket.
+     */
+    function makeUncertainRow(
+      overrides: Partial<EmailImportUncertainCandidateResponse> = {},
+    ): EmailImportUncertainCandidateResponse {
+      return {
+        id: "unc-1",
+        company: "Ramp",
+        role: null,
+        sender: "talent@ramp.example",
+        senderDomain: "ramp.example",
+        receivedAt: "2026-12-04T00:00:00.000Z",
+        category: "application_confirmation",
+        applicationConfidence: 55,
+        reason: "low_confidence",
         ...overrides,
       };
     }
@@ -8612,14 +8668,20 @@ describe("DashboardPage", () => {
          * nothing to say about the global pending count. */
         onPendingCount?: () => Promise<Response>;
         /**
-         * POST/DELETE /email-import/candidates/:id/dismiss (ticket c62e5f7).
-         * Defaults to a boring success echoing the direction asked for, like
-         * `onPendingCount` -- most tests here have nothing to say about the
-         * skip write, but every skip now MAKES one, so falling through to the
-         * catch-all (a 200 with an applications body) would read as a failed
-         * write and put the row into an error state.
+         * GET /applications?limit=1000 (ticket f2cee54). Defaults to the
+         * catch-all's single boring application. Pass this to vary the list
+         * ACROSS reads, which is the only way to observe that the dashboard
+         * refetched rather than merely rendered what it had on mount.
          */
-        onDismiss?: (candidateId: string, dismissed: boolean) => Promise<Response>;
+        onListApplications?: () => Promise<Response>;
+        /**
+         * DELETE /applications/:id (ticket 945e806), the one-click removal of
+         * a created row. Defaults to a boring success, like `onPendingCount`
+         * -- a test with nothing to say about the delete still needs it not to
+         * fall through to the catch-all (a 200 with an applications body would
+         * read as success anyway, but only by accident).
+         */
+        onDeleteApplication?: (applicationId: string) => Promise<Response>;
       } = {},
     ) {
       const applicationsBody: ListApplicationsResponse = {
@@ -8651,18 +8713,21 @@ describe("DashboardPage", () => {
             sent.applicationId ?? "",
           );
         }
-        if (url.includes("/email-import/candidates/") && url.includes("/dismiss")) {
-          const match = /\/email-import\/candidates\/([^/]+)\/dismiss/.exec(url);
-          // THE METHOD IS THE DIRECTION (ticket c62e5f7): POST sets a row
-          // aside, DELETE puts it back. One path, so the test double has to
-          // read `init.method` to know which was asked for -- and asserting
-          // on it is how the toggle's two halves are told apart below.
-          const dismissed = String(init?.method ?? "GET").toUpperCase() === "POST";
-          const respond =
-            handlers.onDismiss ??
-            (() =>
-              Promise.resolve(jsonResponse({ dismissed } satisfies EmailImportDismissResponse)));
-          return respond(match ? decodeURIComponent(match[1]) : "", dismissed);
+        // DELETE /applications/:id -- the method is what distinguishes this
+        // from the per-row tailored-resume GET on the same prefix.
+        if (
+          url.includes("/applications/") &&
+          String(init?.method ?? "GET").toUpperCase() === "DELETE"
+        ) {
+          const match = /\/applications\/([^/?]+)/.exec(url);
+          const respond = handlers.onDeleteApplication ?? (() => Promise.resolve(jsonResponse({})));
+          return respond(match ? decodeURIComponent(match[1]) : "");
+        }
+        // GET /applications?limit=1000 -- the dashboard's own list. The `?` is
+        // load-bearing: it is what separates the LIST read from every
+        // `/applications/<id>/...` read the catch-all also answers.
+        if (url.includes("/applications?") && handlers.onListApplications) {
+          return handlers.onListApplications();
         }
         if (url.includes("/email-import/candidates/") && url.includes("/approve")) {
           if (!handlers.onApprove) {
@@ -9021,18 +9086,40 @@ describe("DashboardPage", () => {
     });
 
     /**
-     * TICKET 0022243: the import button's fixtures are gone -- every test
-     * here drives the real apps/api/src/email/import/routes.ts contract
-     * through a mocked fetch, via queuedScanSteps/queuedApprove above.
+     * TICKET 0022243 made this real (the import button's fixtures are gone --
+     * every test here drives the real apps/api/src/email/import/routes.ts
+     * contract through a mocked fetch, via queuedScanSteps above). TICKET
+     * 216a3b6 INVERTED IT, and these tests were rewritten wholesale rather
+     * than adjusted, because the flow they described no longer exists:
+     *
+     *  - The scan CREATES applications (ticket 762db9a, the API half); it
+     *    does not offer candidates. There is no Approve button, no Reject
+     *    button, no per-row decision -- `expectNoApprovalControls` asserts
+     *    that as a property of the screen rather than as a missing test.
+     *  - `rows` is normally EMPTY and is rendered nowhere. Reading it as
+     *    "Found 0 possible applications" while the backend wrote to her
+     *    tracker is the exact defect that held 762db9a at the review gate.
+     *  - A REPORT replaces the approval gate as Nicole's oversight (ticket
+     *    633c31a, absorbing a3c9527 and 9eed4e5), and the dashboard's own
+     *    list refreshes itself (ticket f2cee54).
+     *
+     * The tests this replaced are accounted for on the ticket. Of the
+     * mechanics, everything that survived the inversion is still asserted
+     * here (the stepping walk and its scanId, cancellation on Done, the
+     * capped note, re-consent versus a generic failure, the swallowed 409,
+     * the spinner, the pending count); what went with the gate are the
+     * approve, skip and un-skip tests, which have no control left to click.
      */
-    describe("the real email-import flow (ticket 0022243)", () => {
+    describe("the inverted email import (ticket 216a3b6, epic 4ac17ee)", () => {
       async function renderWithImportMocks(handlers: {
         onScanStep?: () => Promise<Response>;
         onApprove?: (candidateId: string) => Promise<Response>;
         /** GET /email-import/pending-count (ticket 8cbe57b). */
         onPendingCount?: () => Promise<Response>;
-        /** POST/DELETE /email-import/candidates/:id/dismiss (ticket c62e5f7). */
-        onDismiss?: (candidateId: string, dismissed: boolean) => Promise<Response>;
+        /** GET /applications?limit=1000 (ticket f2cee54's refresh). */
+        onListApplications?: () => Promise<Response>;
+        /** DELETE /applications/:id (ticket 945e806, one-click removal). */
+        onDeleteApplication?: (applicationId: string) => Promise<Response>;
       }) {
         vi.stubGlobal("fetch", mockFetchForGmailSection(makeGmailSectionSearchRun(), handlers));
         render(<DashboardPage />);
@@ -9040,7 +9127,38 @@ describe("DashboardPage", () => {
         return scanButton;
       }
 
-      it("completes a single-step scan and shows the found rows, with the honest uncertain count", async () => {
+      /**
+       * One line of the report, by the population it is about. The report is
+       * a list of `data-population`-tagged lines rather than a prose
+       * paragraph precisely so each population can be asserted (and found to
+       * be ABSENT) on its own -- the old single-paragraph summary was how
+       * `alreadyTrackedCount` managed to be on the wire and unread for days
+       * (ticket a3c9527).
+       */
+      function reportLine(population: string): HTMLElement | null {
+        return document.querySelector<HTMLElement>(
+          `[data-testid="gmail-import-report-line"][data-population="${population}"]`,
+        );
+      }
+
+      /**
+       * THE HEADLINE ACCEPTANCE CRITERION: no per-row approval exists
+       * anywhere in the create path. Asserted as the ABSENCE of every
+       * control the old gate had, on a screen that has just created things
+       * -- the state where an approval control would be if one survived.
+       */
+      function expectNoApprovalControls() {
+        expect(screen.queryByTestId("gmail-import-approve-button")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("gmail-import-reject-button")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("gmail-import-found-item")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("gmail-import-create-button")).not.toBeInTheDocument();
+        // The copy, not just the ids: "Found N possible applications" was the
+        // panel's own reading of `rows`, which 762db9a makes normally empty.
+        expect(document.body.textContent ?? "").not.toContain("possible application");
+      }
+
+      it("shows what the scan created, with no approval control anywhere", async () => {
         const scanButton = await renderWithImportMocks({
           onScanStep: queuedScanSteps([
             {
@@ -9048,8 +9166,17 @@ describe("DashboardPage", () => {
               overrides: {
                 complete: true,
                 examinedCount: 5,
-                uncertainCount: 2,
-                rows: [makeImportCandidate()],
+                createdCount: 2,
+                createdApplications: [
+                  makeCreatedApplication(),
+                  makeCreatedApplication({
+                    messageId: "msg-2",
+                    applicationId: "app-2",
+                    company: "Notion",
+                    role: "Senior Engineer",
+                    status: "rejected",
+                  }),
+                ],
               },
             },
           ]),
@@ -9059,113 +9186,61 @@ describe("DashboardPage", () => {
         expect(screen.getByTestId("gmail-import-scanning")).toBeInTheDocument();
 
         await waitFor(() => {
-          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
+          expect(screen.getByTestId("gmail-import-report")).toBeInTheDocument();
         });
         expect(screen.queryByTestId("gmail-import-scanning")).not.toBeInTheDocument();
 
-        const items = screen.getAllByTestId("gmail-import-found-item");
-        expect(items).toHaveLength(1);
-        expect(screen.getByTestId("gmail-import-found-summary")).toHaveTextContent(
-          "2 other emails",
+        expect(screen.getByTestId("gmail-import-report")).toHaveAttribute(
+          "data-outcome",
+          "created",
         );
-        expect(screen.getByTestId("gmail-import-found-summary")).toHaveTextContent(
-          "couldn't be matched confidently",
+        expect(screen.getByTestId("gmail-import-report-headline")).toHaveTextContent(
+          "2 applications added.",
         );
-        expect(items[0]).toHaveAttribute("data-decision", "pending");
-        expect(items[0]).toHaveTextContent("Stripe");
-        // TICKET c62e5f7 (fable re-review): with nothing dismissed, the
-        // "N you skipped earlier aren't shown" sentence must not render at
-        // all -- this is the common case for every user, not an edge.
-        expect(screen.getByTestId("gmail-import-found-summary")).not.toHaveTextContent(
-          "skipped earlier",
+        // Her words, and the reason they are not "remove anything we got
+        // wrong": a row can be correct and still unwanted.
+        expect(screen.getByTestId("gmail-import-report-action")).toHaveTextContent(
+          "Remove anything you don't want tracked.",
         );
+
+        const items = screen.getAllByTestId("gmail-import-created-item");
+        expect(items).toHaveLength(2);
+        expect(items[0]).toHaveTextContent("Stripe -- Backend Engineer");
+        expect(items[0]).toHaveTextContent("Added as Applied");
+        expect(items[1]).toHaveTextContent("Notion -- Senior Engineer");
+        expect(items[1]).toHaveTextContent("Added as Rejected");
+        // Every row can be removed, and that is the only control on it.
+        expect(screen.getAllByTestId("gmail-import-remove-button")).toHaveLength(2);
+        expectNoApprovalControls();
       });
 
-      // ------------------------------------------------------------------
-      // TICKET c62e5f7 (fable re-review): pins the exact singular wording
-      // ("1 you skipped earlier isn't shown.") so a mutation that only
-      // special-cases 0 for "isn't"/"aren't" can't survive.
-      // ------------------------------------------------------------------
-      it("uses singular wording when exactly one candidate was skipped earlier", async () => {
+      /**
+       * THE BUG THAT HELD 762db9a AT THE GATE, pinned from the web side.
+       *
+       * `rows` keeps its old derivation and is NORMALLY EMPTY after an
+       * inverted scan; mid-scan it holds confident candidates that have not
+       * been created yet (the create phase runs when the walk completes).
+       * Either way it is not something she can act on, and the old component
+       * -- which read ONLY `data.rows` -- would have rendered a non-empty
+       * `rows` as a list of approvable candidates and an empty one as "Found
+       * 0 possible applications" while the backend wrote to her tracker.
+       *
+       * So: a complete scan carrying BOTH a non-empty `rows` and real
+       * creations must render the creations and nothing at all from `rows`.
+       */
+      it("renders nothing from `rows`, even when the server still reports some", async () => {
         const scanButton = await renderWithImportMocks({
           onScanStep: queuedScanSteps([
             {
               ok: true,
               overrides: {
                 complete: true,
-                examinedCount: 5,
-                rows: [],
-                dismissedCount: 1,
-              },
-            },
-          ]),
-        });
-
-        fireEvent.click(scanButton);
-
-        await waitFor(() => {
-          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
-        });
-
-        expect(screen.getByTestId("gmail-import-found-summary")).toHaveTextContent(
-          "1 you skipped earlier isn't shown.",
-        );
-      });
-
-      // ------------------------------------------------------------------
-      // TICKET c62e5f7 (fable review, comment #3): a durable skip stays
-      // counted as pending on purpose, but the exact flow this enables --
-      // skip the untitled pile, press Done, scan again -- used to land on
-      // "Found 0 possible applications" with nothing on screen to explain
-      // a nonzero count on the "Update from email" button. dismissedCount
-      // was already on the wire; it just rendered nowhere.
-      // ------------------------------------------------------------------
-      it("names the skipped candidates in the summary when a re-scan offers nothing new (ticket c62e5f7)", async () => {
-        const scanButton = await renderWithImportMocks({
-          onScanStep: queuedScanSteps([
-            {
-              ok: true,
-              overrides: {
-                complete: true,
-                examinedCount: 5,
-                rows: [],
-                dismissedCount: 2,
-              },
-            },
-          ]),
-        });
-
-        fireEvent.click(scanButton);
-
-        await waitFor(() => {
-          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
-        });
-
-        expect(screen.getByTestId("gmail-import-found-summary")).toHaveTextContent(
-          "Found 0 possible applications in your inbox.",
-        );
-        expect(screen.getByTestId("gmail-import-found-summary")).toHaveTextContent(
-          "2 you skipped earlier aren't shown.",
-        );
-      });
-
-      // ------------------------------------------------------------------
-      // TICKET a4a782c: a candidate whose job title is UNKNOWN is still
-      // offered, and the row she is about to approve must not read as
-      // "Affirm -- " with a value that failed to load.
-      // ------------------------------------------------------------------
-      it("names an unknown job title in words on a candidate row, and offers two from one company as two rows", async () => {
-        const scanButton = await renderWithImportMocks({
-          onScanStep: queuedScanSteps([
-            {
-              ok: true,
-              overrides: {
-                complete: true,
-                examinedCount: 2,
-                uncertainCount: 0,
+                examinedCount: 9,
+                createdCount: 1,
+                createdApplications: [makeCreatedApplication()],
                 rows: [
-                  makeImportCandidate({ id: "cand-a", company: "Affirm", role: null }),
-                  makeImportCandidate({ id: "cand-b", company: "Affirm", role: null }),
+                  makeImportCandidate({ id: "cand-left-over", company: "Linear" }),
+                  makeImportCandidate({ id: "cand-left-over-2", company: "Vercel" }),
                 ],
               },
             },
@@ -9174,26 +9249,926 @@ describe("DashboardPage", () => {
 
         fireEvent.click(scanButton);
         await waitFor(() => {
-          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
+          expect(screen.getByTestId("gmail-import-report")).toBeInTheDocument();
+        });
+
+        expect(screen.getAllByTestId("gmail-import-created-item")).toHaveLength(1);
+        expect(screen.getByTestId("gmail-import-report-headline")).toHaveTextContent(
+          "1 application added.",
+        );
+        // `rows`' own companies appear nowhere: the panel neither offers them
+        // nor counts them as "found".
+        const panel = screen.getByTestId("email-tools-section");
+        expect(panel).not.toHaveTextContent("Linear");
+        expect(panel).not.toHaveTextContent("Vercel");
+        expectNoApprovalControls();
+      });
+
+      /**
+       * "A SCAN THAT CREATES NOTHING SAYS SO IN WORDS, distinguishably from
+       * one that did not run" -- ticket 633c31a's defect, which is the one
+       * Nicole actually reported: after four hours of importing she could not
+       * tell an import that did a lot from one that did nothing at all.
+       *
+       * The distinction is structural, not a 0 in a counter: no scan means NO
+       * REPORT, and a scan that created nothing says "No applications added."
+       * plus how many emails it read.
+       */
+      it("says 'No applications added.' in words, and renders no report at all before any scan has run", async () => {
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            { ok: true, overrides: { complete: true, examinedCount: 6 } },
+          ]),
+        });
+
+        // A scan that did not run: nothing, not a report full of zeroes.
+        await waitFor(() => {
+          expect(screen.getByTestId("application-list")).toBeInTheDocument();
+        });
+        expect(screen.queryByTestId("gmail-import-report")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("gmail-import-report-headline")).not.toBeInTheDocument();
+
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-report")).toBeInTheDocument();
+        });
+
+        expect(screen.getByTestId("gmail-import-report")).toHaveAttribute(
+          "data-outcome",
+          "no_changes",
+        );
+        expect(screen.getByTestId("gmail-import-report-headline")).toHaveTextContent(
+          "No applications added.",
+        );
+        // "Nothing to do" versus "nothing happened" -- the distinction she
+        // could not make at all without this number.
+        expect(reportLine("examined")).toHaveTextContent("6 emails read.");
+        // Nothing to remove, so no instruction to remove it.
+        expect(screen.queryByTestId("gmail-import-report-action")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("gmail-import-created-list")).not.toBeInTheDocument();
+      });
+
+      it("says so when the window held no mail at all, rather than '0 emails read'", async () => {
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            { ok: true, overrides: { complete: true, examinedCount: 0 } },
+          ]),
+        });
+
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-report")).toBeInTheDocument();
+        });
+        expect(reportLine("examined")).toHaveTextContent("No emails to read in this window.");
+      });
+
+      it("uses singular wording for exactly one created application and one email read", async () => {
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: {
+                complete: true,
+                examinedCount: 1,
+                createdCount: 1,
+                createdApplications: [makeCreatedApplication()],
+              },
+            },
+          ]),
+        });
+
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-report")).toBeInTheDocument();
+        });
+        expect(screen.getByTestId("gmail-import-report-headline")).toHaveTextContent(
+          "1 application added.",
+        );
+        expect(reportLine("examined")).toHaveTextContent("1 email read.");
+      });
+
+      // ------------------------------------------------------------------
+      // TICKET a4a782c: an application whose job title is UNKNOWN is created
+      // like any other, and the row must not read as "Affirm -- " with a
+      // value that failed to load. Retitling it is ticket 20429b6, not this.
+      // ------------------------------------------------------------------
+      it("names an unknown job title in words on a created row, and keeps two from one company as two rows", async () => {
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: {
+                complete: true,
+                examinedCount: 2,
+                createdCount: 2,
+                createdApplications: [
+                  makeCreatedApplication({
+                    messageId: "m-a",
+                    applicationId: "app-a",
+                    company: "Affirm",
+                    role: null,
+                  }),
+                  makeCreatedApplication({
+                    messageId: "m-b",
+                    applicationId: "app-b",
+                    company: "Affirm",
+                    role: null,
+                  }),
+                ],
+              },
+            },
+          ]),
+        });
+
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getAllByTestId("gmail-import-created-item")).toHaveLength(2);
         });
 
         // Two rows, not one -- the merge trap, as the user would see it.
-        const items = screen.getAllByTestId("gmail-import-found-item");
-        expect(items).toHaveLength(2);
-        for (const item of items) {
+        for (const item of screen.getAllByTestId("gmail-import-created-item")) {
           expect(item).toHaveTextContent("Affirm");
           expect(item).toHaveTextContent(UNKNOWN_ROLE_LABEL);
         }
       });
 
       /**
-       * THE ACCEPTANCE CRITERION: "a multi-step scan completes through
-       * repeated calls and shows progress." Three queued steps, the first
-       * two incomplete -- the component has to call
-       * POST /email-import/scan once and then POST /email-import/scan/resume
-       * twice more, carrying the SAME scanId forward, before it stops.
+       * ======================================================================
+       * THE REPORT (ticket 633c31a, absorbing a3c9527 and 9eed4e5)
+       * ======================================================================
        */
-      it("keeps stepping through multiple calls, carrying the scanId forward, until the response says complete", async () => {
+
+      /**
+       * TICKET a3c9527, fixed. `alreadyTrackedCount` has been on the wire
+       * since 0022243 and NO production file in apps/web read it, which is
+       * why a steady-state re-scan -- one that recognised every single email
+       * correctly -- reported "Found 0 possible applications". A perfect
+       * result rendered as a broken one.
+       */
+      it("reports what was already tracked instead of reading as 'found nothing'", async () => {
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: { complete: true, examinedCount: 12, alreadyTrackedCount: 4 },
+            },
+          ]),
+        });
+
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-report")).toBeInTheDocument();
+        });
+
+        expect(reportLine("already-tracked")).toHaveTextContent("4 already on your list.");
+        expect(reportLine("examined")).toHaveTextContent("12 emails read.");
+        expectNoApprovalControls();
+      });
+
+      it("says nothing about already-tracked mail when there was none", async () => {
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            { ok: true, overrides: { complete: true, examinedCount: 3 } },
+          ]),
+        });
+
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-report")).toBeInTheDocument();
+        });
+        expect(reportLine("already-tracked")).toBeNull();
+        expect(reportLine("uncertain")).toBeNull();
+        expect(reportLine("statuses")).toBeNull();
+        expect(reportLine("status-unchanged")).toBeNull();
+        expect(reportLine("skipped")).toBeNull();
+      });
+
+      /**
+       * NICOLE'S FEEDBACK ITEM 7, carried into the report: "lets be specific
+       * about which job application is updated... Idk what to do if many are
+       * updated, that might make a mess." Named up to
+       * NAME_UPDATED_APPLICATIONS_UP_TO; counted beyond it, with the names in
+       * a list underneath rather than dropped -- "which applications they
+       * touched" is this ticket's acceptance criterion, and a bare count of
+       * four does not answer it.
+       *
+       * This is also the half she specifically missed: "i wasnt aware that
+       * thered be no updates, so i didnt monitor the statuses section."
+       */
+      it("names ONE updated application in the report rather than counting it", async () => {
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: { complete: true, examinedCount: 4, statusUpdates: [makeStatusUpdate()] },
+            },
+          ]),
+        });
+
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-report")).toBeInTheDocument();
+        });
+
+        expect(screen.getByTestId("gmail-import-report")).toHaveAttribute(
+          "data-outcome",
+          "updated",
+        );
+        expect(reportLine("statuses")).toHaveTextContent(
+          "Status changed on Dropbox -- Product Manager.",
+        );
+        // Not the thing she complained about.
+        expect(reportLine("statuses")).not.toHaveTextContent("1 application");
+        expectNoBannedNarration("report/updated-one");
+      });
+
+      /**
+       * THE THRESHOLD, FROM BOTH SIDES (NAME_UPDATED_APPLICATIONS_UP_TO = 3).
+       * Written as one test per boundary rather than a loop, because the two
+       * sides assert OPPOSITE things and a loop would hide which side broke.
+       */
+      it("names three updated applications -- the last count that still gets named inline", async () => {
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: {
+                complete: true,
+                examinedCount: 9,
+                statusUpdates: [
+                  makeStatusUpdate({ messageId: "m1", applicationId: "a1" }),
+                  makeStatusUpdate({
+                    messageId: "m2",
+                    applicationId: "a2",
+                    company: "Stripe",
+                    role: "Backend Engineer",
+                  }),
+                  makeStatusUpdate({
+                    messageId: "m3",
+                    applicationId: "a3",
+                    company: "Acme",
+                    role: null,
+                  }),
+                ],
+              },
+            },
+          ]),
+        });
+
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-report")).toBeInTheDocument();
+        });
+
+        expect(reportLine("statuses")).toHaveTextContent(
+          "Status changed on Dropbox -- Product Manager, Stripe -- Backend Engineer and Acme -- Unknown role.",
+        );
+        expect(reportLine("statuses")).not.toHaveTextContent("3 statuses changed");
+        expect(screen.queryByTestId("gmail-import-status-updates")).not.toBeInTheDocument();
+      });
+
+      it("counts four updated applications at a glance and keeps their names one click away", async () => {
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: {
+                complete: true,
+                examinedCount: 12,
+                statusUpdates: [
+                  makeStatusUpdate({ messageId: "m1", applicationId: "a1" }),
+                  makeStatusUpdate({ messageId: "m2", applicationId: "a2", company: "Stripe" }),
+                  makeStatusUpdate({ messageId: "m3", applicationId: "a3", company: "Acme" }),
+                  makeStatusUpdate({ messageId: "m4", applicationId: "a4", company: "Notion" }),
+                ],
+              },
+            },
+          ]),
+        });
+
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-report")).toBeInTheDocument();
+        });
+
+        // At a glance: the count, which is what she asked for past three.
+        const details = screen.getByTestId("gmail-import-status-updates");
+        expect(within(details).getByText("4 statuses changed.")).toBeInTheDocument();
+        // Collapsed, so it is not the "mess" she objected to...
+        expect(details).not.toHaveAttribute("open");
+        // ...but the names are there, which is this ticket's own criterion:
+        // "statuses changed and WHICH APPLICATIONS they touched".
+        const named = screen.getAllByTestId("gmail-import-status-update-item");
+        expect(named).toHaveLength(4);
+        expect(named[0]).toHaveTextContent("Dropbox -- Product Manager is now Rejected.");
+        expect(named[3]).toHaveTextContent("Notion -- Product Manager is now Rejected.");
+        expect(named.map((item) => item.getAttribute("data-application-id"))).toEqual([
+          "a1",
+          "a2",
+          "a3",
+          "a4",
+        ]);
+      });
+
+      /**
+       * `statusUnchangedCount` has been on the wire since 904e7bc, read by
+       * nothing, and 762db9a's review flagged it specifically: a rejection
+       * arriving for an application already in a terminal status is REFUSED
+       * as an illegal transition, counted here, and was reported to her
+       * nowhere at all.
+       */
+      it("reports the status emails that changed nothing", async () => {
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: { complete: true, examinedCount: 6, statusUnchangedCount: 2 },
+            },
+          ]),
+        });
+
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-report")).toBeInTheDocument();
+        });
+        expect(reportLine("status-unchanged")).toHaveTextContent(
+          "2 status emails changed nothing.",
+        );
+      });
+
+      /**
+       * THE UNCERTAIN POPULATION (ticket 762db9a's standing assumption,
+       * baked into the API): classified, counted, and deliberately NOT
+       * created. The epic's words: "keep them as a short 'N emails we
+       * weren't sure about' list she can open if she wants", because an
+       * uncertain row is the app asserting something it does not believe --
+       * the one place a human decision actually buys something.
+       *
+       * `company` is NULLABLE on this population alone, because `no_company`
+       * (the extraction failed to find an employer) is one of the two ways
+       * in, so the list has to render a missing COMPANY as well as a missing
+       * role.
+       */
+      it("surfaces the uncertain emails as their own list, creates none of them, and names a missing company in words", async () => {
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: {
+                complete: true,
+                examinedCount: 20,
+                uncertainCount: 2,
+                uncertainRows: [
+                  makeUncertainRow(),
+                  makeUncertainRow({
+                    id: "unc-2",
+                    company: null,
+                    role: null,
+                    sender: "noreply@unknown.example",
+                    reason: "no_company",
+                  }),
+                ],
+              },
+            },
+          ]),
+        });
+
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-report")).toBeInTheDocument();
+        });
+
+        expect(screen.getByTestId("gmail-import-report")).toHaveAttribute("data-outcome", "unsure");
+        const uncertain = screen.getByTestId("gmail-import-uncertain");
+        expect(
+          within(uncertain).getByText("2 emails weren't clear enough to add."),
+        ).toBeInTheDocument();
+        // A list she can OPEN -- closed by default, so it is never in the way.
+        expect(uncertain).not.toHaveAttribute("open");
+
+        const rows = screen.getAllByTestId("gmail-import-uncertain-item");
+        expect(rows).toHaveLength(2);
+        expect(rows[0]).toHaveTextContent("Ramp -- Unknown role");
+        expect(rows[1]).toHaveTextContent("Unknown company -- Unknown role");
+
+        // NOT CREATED: none of them is a created row, and none of them has
+        // anything to remove -- which is the whole assumption under test.
+        expect(screen.queryByTestId("gmail-import-created-list")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("gmail-import-remove-button")).not.toBeInTheDocument();
+        expect(screen.getByTestId("gmail-import-report-headline")).toHaveTextContent(
+          "No applications added.",
+        );
+      });
+
+      it("uses singular wording for exactly one uncertain email", async () => {
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: {
+                complete: true,
+                examinedCount: 4,
+                uncertainCount: 1,
+                uncertainRows: [makeUncertainRow()],
+              },
+            },
+          ]),
+        });
+
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-report")).toBeInTheDocument();
+        });
+        expect(screen.getByTestId("gmail-import-uncertain")).toHaveTextContent(
+          "1 email wasn't clear enough to add.",
+        );
+      });
+
+      // ------------------------------------------------------------------
+      // TICKET c62e5f7's rows, carried forward. Nothing on this screen can
+      // skip or un-skip one any more (there is no row to skip), but the
+      // button's parenthetical still counts them, so the line stays: a count
+      // this panel's own numbers cannot account for is the exact confusion
+      // the report exists to remove.
+      // ------------------------------------------------------------------
+      it("names the rows skipped under the old flow, singular and plural", async () => {
+        const scanButton = await renderWithImportMocks({
+          onScanStep: queuedScanSteps([
+            { ok: true, overrides: { complete: true, examinedCount: 5, dismissedCount: 1 } },
+            { ok: true, overrides: { complete: true, examinedCount: 5, dismissedCount: 2 } },
+          ]),
+        });
+
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-report")).toBeInTheDocument();
+        });
+        expect(reportLine("skipped")).toHaveTextContent("1 you skipped earlier isn't shown.");
+
+        // Collapse, then scan again for the plural -- one test rather than
+        // two, because the only thing that differs is the word.
+        fireEvent.click(scanButton);
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(reportLine("skipped")).toHaveTextContent("2 you skipped earlier aren't shown.");
+        });
+      });
+
+      /**
+       * ======================================================================
+       * THE LIST BELOW REFRESHES (ticket f2cee54), AND REMOVAL IS ONE CLICK
+       * ======================================================================
+       */
+
+      /**
+       * TICKET f2cee54, AND THE ACCEPTANCE CRITERION THIS TICKET PINS:
+       * "created applications appear in the list below WITHOUT A RELOAD".
+       *
+       * Nicole, live: "i have to refresh to see the new applications in the
+       * searchable app section below, which isn't ideal." The root cause was
+       * `<EmailToolsSection />` rendered with NO PROPS AT ALL, so there was
+       * no channel by which this page could learn anything had happened.
+       *
+       * MUTATION-PINNED: deleting the `onApplicationsChanged()` call from
+       * `applyStepResponse` leaves the component's own panel entirely
+       * correct -- report, created rows, remove buttons, all of it -- and
+       * fails exactly here, because the dashboard's list below never learns
+       * the row exists. Nothing else in the suite notices, which is why this
+       * test asserts on `application-row` (the dashboard's list) rather than
+       * on anything inside the import panel.
+       */
+      it("puts a created application into the list below with no reload", async () => {
+        const created = makeApplication({
+          id: "app-new",
+          company: "Stripe",
+          role: "Backend Engineer",
+          origin: "email",
+          hasPosting: false,
+          currentStatus: "applied",
+        });
+        let listCalls = 0;
+        const scanButton = await renderWithImportMocks({
+          onListApplications: async () => {
+            listCalls += 1;
+            // The scan has not run yet on the first read; everything after
+            // it is the world the scan just made.
+            const applications =
+              listCalls === 1
+                ? [makeApplication({ id: "1", company: "Acme Co" })]
+                : [makeApplication({ id: "1", company: "Acme Co" }), created];
+            return jsonResponse({
+              applications,
+              pagination: { limit: 20, offset: 0, total: applications.length },
+            } satisfies ListApplicationsResponse);
+          },
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: {
+                complete: true,
+                examinedCount: 3,
+                createdCount: 1,
+                createdApplications: [
+                  makeCreatedApplication({
+                    applicationId: "app-new",
+                    company: "Stripe",
+                    role: "Backend Engineer",
+                  }),
+                ],
+              },
+            },
+          ]),
+        });
+
+        // One row before the scan: the dashboard as she left it.
+        await waitFor(() => {
+          expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+        });
+
+        fireEvent.click(scanButton);
+
+        // THE CLAIM: the list below gains the row, with no reload and no
+        // navigation -- the same mounted component throughout.
+        await waitFor(() => {
+          expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+        });
+        expect(screen.getByTestId("application-list")).toHaveTextContent("Stripe");
+        expect(listCalls).toBeGreaterThan(1);
+      });
+
+      /**
+       * THE SECOND OF f2cee54's THREE CASES, which its own scope note asked
+       * about and nothing had wired: "a status update changing an
+       * application's status... has the same wiring gap and the same
+       * symptom." The scan applies status changes server-side with no asking,
+       * so the row below moves without her touching anything -- and used to
+       * keep its old status until a reload.
+       */
+      it("refreshes the list below when the scan changed a status, even though it created nothing", async () => {
+        let listCalls = 0;
+        const scanButton = await renderWithImportMocks({
+          onListApplications: async () => {
+            listCalls += 1;
+            const status = listCalls === 1 ? "applied" : "rejected";
+            return jsonResponse({
+              applications: [makeApplication({ id: "app-1", currentStatus: status })],
+              pagination: { limit: 20, offset: 0, total: 1 },
+            } satisfies ListApplicationsResponse);
+          },
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: {
+                complete: true,
+                examinedCount: 3,
+                statusUpdates: [makeStatusUpdate({ applicationId: "app-1" })],
+              },
+            },
+          ]),
+        });
+
+        await waitFor(() => {
+          expect(screen.getByTestId("application-list")).toHaveTextContent("Applied");
+        });
+
+        fireEvent.click(scanButton);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("application-list")).toHaveTextContent("Rejected");
+        });
+        expect(listCalls).toBeGreaterThan(1);
+      });
+
+      /**
+       * REMOVAL IS ONE CLICK AND NO DIALOG. This is the action the whole
+       * inversion rests on: the epic accepted "a misclassification writes
+       * directly into her tracker" specifically because removal had become
+       * cheap. A confirmation here would be the app asking her to confirm
+       * undoing its own guess.
+       *
+       * It goes through the ordinary DELETE /applications/:id (945e806), so
+       * `application_deleted_at` applies and the email is not re-offered --
+       * which is why nothing bespoke exists for this path.
+       */
+      it("removes a created application in one click, with no confirmation dialog, and drops it from the list below", async () => {
+        const deleted: string[] = [];
+        const scanButton = await renderWithImportMocks({
+          onDeleteApplication: async (applicationId) => {
+            deleted.push(applicationId);
+            return jsonResponse({}, 200);
+          },
+          // KEYED ON THE DELETE, NOT ON A CALL COUNT, and that is the whole
+          // reason this test pins anything. The scan itself fires a refresh
+          // (it created a row), so a list that changed on its SECOND read
+          // would already read as removed before she clicked anything --
+          // deleting the removal's own `onApplicationsChanged()` call would
+          // then leave this test green. Answering from the server's actual
+          // state means only the removal's own refetch can produce one row.
+          onListApplications: async () => {
+            const applications =
+              deleted.length === 0
+                ? [
+                    makeApplication({ id: "1", company: "Acme Co" }),
+                    makeApplication({ id: "app-1", company: "Stripe", origin: "email" }),
+                  ]
+                : [makeApplication({ id: "1", company: "Acme Co" })];
+            return jsonResponse({
+              applications,
+              pagination: { limit: 20, offset: 0, total: applications.length },
+            } satisfies ListApplicationsResponse);
+          },
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: {
+                complete: true,
+                examinedCount: 3,
+                createdCount: 1,
+                createdApplications: [makeCreatedApplication()],
+              },
+            },
+          ]),
+        });
+
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-created-item")).toBeInTheDocument();
+        });
+        // Both rows are on the dashboard before she removes one, so the
+        // single row asserted at the end is a CHANGE and not the starting
+        // state.
+        await waitFor(() => {
+          expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+        });
+
+        fireEvent.click(screen.getByTestId("gmail-import-remove-button"));
+
+        // NO DIALOG. Not "a dialog that gets dismissed" -- none is ever
+        // mounted, which is the difference between cheap and ceremonious.
+        expect(screen.queryByTestId("delete-application-dialog")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("confirm-delete-application")).not.toBeInTheDocument();
+
+        await waitFor(() => {
+          expect(deleted).toEqual(["app-1"]);
+        });
+        expect(screen.getByTestId("gmail-import-created-item")).toHaveAttribute(
+          "data-removal",
+          "removed",
+        );
+        expect(screen.getByTestId("gmail-import-created-status")).toHaveAttribute(
+          "data-status",
+          "removed",
+        );
+        // The row is gone from the dashboard list too -- f2cee54's third case.
+        await waitFor(() => {
+          expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+        });
+        // The headline is a REPORT and does not tick down as she tidies: she
+        // must still be able to tell an import that did a lot from one that
+        // did nothing, which a decrementing count would destroy.
+        expect(screen.getByTestId("gmail-import-report-headline")).toHaveTextContent(
+          "1 application added.",
+        );
+      });
+
+      /**
+       * A FAILED REMOVAL MUST NOT LOOK LIKE A DONE ONE. The inverse of the
+       * criterion above, and the more dangerous half: a row that looked gone
+       * and was not would be this screen lying about the one record she uses
+       * to know what is real.
+       */
+      it("shows a failed removal on the row and leaves it retryable", async () => {
+        let attempts = 0;
+        const scanButton = await renderWithImportMocks({
+          onDeleteApplication: async () => {
+            attempts += 1;
+            if (attempts === 1) {
+              return jsonResponse({ error: "internal_error" }, 500);
+            }
+            return jsonResponse({}, 200);
+          },
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: {
+                complete: true,
+                examinedCount: 3,
+                createdCount: 1,
+                createdApplications: [makeCreatedApplication()],
+              },
+            },
+          ]),
+        });
+
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-created-item")).toBeInTheDocument();
+        });
+
+        fireEvent.click(screen.getByTestId("gmail-import-remove-button"));
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-created-item")).toHaveAttribute(
+            "data-removal",
+            "error",
+          );
+        });
+        expect(screen.getByTestId("gmail-import-created-status")).toHaveTextContent(
+          "Couldn't remove this one just now",
+        );
+        expect(screen.getByTestId("gmail-import-created-item")).not.toHaveTextContent("Removed.");
+
+        // Still one click away from succeeding.
+        fireEvent.click(screen.getByTestId("gmail-import-remove-button"));
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-created-item")).toHaveAttribute(
+            "data-removal",
+            "removed",
+          );
+        });
+        expect(attempts).toBe(2);
+        expectNoBannedNarration("created/removal-failed");
+      });
+
+      /**
+       * A 404 IS NOT AN ERROR, exactly as it is not in
+       * DeleteApplicationDialog: the end state she asked for is the end state
+       * she has, so complaining about an application that is already gone
+       * would be noise.
+       */
+      it("treats a 404 removal as already gone rather than as a failure", async () => {
+        const scanButton = await renderWithImportMocks({
+          onDeleteApplication: async () => jsonResponse({ error: "application_not_found" }, 404),
+          onScanStep: queuedScanSteps([
+            {
+              ok: true,
+              overrides: {
+                complete: true,
+                examinedCount: 3,
+                createdCount: 1,
+                createdApplications: [makeCreatedApplication()],
+              },
+            },
+          ]),
+        });
+
+        fireEvent.click(scanButton);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-created-item")).toBeInTheDocument();
+        });
+
+        fireEvent.click(screen.getByTestId("gmail-import-remove-button"));
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-created-item")).toHaveAttribute(
+            "data-removal",
+            "removed",
+          );
+        });
+        expect(screen.getByTestId("gmail-import-created-status")).toHaveTextContent("Removed.");
+      });
+
+      /**
+       * THE SOFT DEPARTURE (ticket 8cbe57b, Nicole's phrase "disappear
+       * softly"), now carrying the action that replaced approval. jsdom has
+       * no layout and cannot see a fade or a collapsing max-height, so what
+       * this asserts is the mechanism the fade is KEYED ON (`data-leaving`,
+       * ROW_SETTLE_MS, ROW_LEAVE_MS) and the row's actual departure once both
+       * have elapsed -- the visual softness itself needs a human's eye on a
+       * real browser.
+       */
+      it("keeps a removed row visible long enough to read 'Removed.', then lets it leave", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          const scanButton = await renderWithImportMocks({
+            onDeleteApplication: async () => jsonResponse({}, 200),
+            onScanStep: queuedScanSteps([
+              {
+                ok: true,
+                overrides: {
+                  complete: true,
+                  examinedCount: 3,
+                  createdCount: 1,
+                  createdApplications: [makeCreatedApplication()],
+                },
+              },
+            ]),
+          });
+
+          await act(async () => {
+            fireEvent.click(scanButton);
+            await vi.advanceTimersByTimeAsync(0);
+          });
+          await waitFor(() => {
+            expect(screen.getByTestId("gmail-import-created-item")).toBeInTheDocument();
+          });
+
+          fireEvent.click(screen.getByTestId("gmail-import-remove-button"));
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(0);
+          });
+          // Fully visible, "Removed." and all -- not yet leaving. Settling
+          // BEFORE fading is the whole reason this is two timers: a row with
+          // no prior frame at full opacity never visibly fades.
+          expect(screen.getByTestId("gmail-import-created-item")).not.toHaveAttribute(
+            "data-leaving",
+            "true",
+          );
+          expect(screen.getByTestId("gmail-import-created-item")).toHaveTextContent("Removed.");
+
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(ROW_SETTLE_MS);
+          });
+          expect(screen.getByTestId("gmail-import-created-item")).toHaveAttribute(
+            "data-leaving",
+            "true",
+          );
+
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(ROW_LEAVE_MS);
+          });
+          expect(screen.queryByTestId("gmail-import-created-item")).not.toBeInTheDocument();
+          // The report survives the row: what the scan did is still on
+          // screen once the thing it did has been tidied away.
+          expect(screen.getByTestId("gmail-import-report-headline")).toHaveTextContent(
+            "1 application added.",
+          );
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      /**
+       * THE BRIEF HIGHLIGHT Nicole liked in the `120b610` prototype -- and
+       * the thing it is NOT. She rejected the prototype's "5 more just
+       * landed" pop-up as "pretty unsettling", the app narrating its activity
+       * at her; a row that is visibly new for a moment on the screen she is
+       * already looking at is the opposite of that. So this asserts both: the
+       * highlight exists, it decays on its own, and nothing appears that has
+       * to be dismissed.
+       */
+      it("highlights a just-landed row briefly, then lets it settle, with nothing to dismiss", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          const scanButton = await renderWithImportMocks({
+            onScanStep: queuedScanSteps([
+              {
+                ok: true,
+                overrides: {
+                  complete: true,
+                  examinedCount: 3,
+                  createdCount: 1,
+                  createdApplications: [makeCreatedApplication()],
+                },
+              },
+            ]),
+          });
+
+          await act(async () => {
+            fireEvent.click(scanButton);
+            await vi.advanceTimersByTimeAsync(0);
+          });
+          await waitFor(() => {
+            expect(screen.getByTestId("gmail-import-created-item")).toBeInTheDocument();
+          });
+          expect(screen.getByTestId("gmail-import-created-item")).toHaveAttribute(
+            "data-landed",
+            "true",
+          );
+          // NOT AN ANNOUNCEMENT: no alert, and nothing that has to be
+          // acknowledged before she can get on with it.
+          expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+          expect(document.body.textContent ?? "").not.toContain("just landed");
+
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(LANDED_HIGHLIGHT_MS);
+          });
+          expect(screen.getByTestId("gmail-import-created-item")).not.toHaveAttribute(
+            "data-landed",
+            "true",
+          );
+          // It settles in as an ordinary row; it does not leave.
+          expect(screen.getByTestId("gmail-import-created-item")).toBeInTheDocument();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      /**
+       * ======================================================================
+       * THE WALK ITSELF -- unchanged mechanics, honest about creating nothing
+       * until it finishes (ticket 762db9a's review fix).
+       * ======================================================================
+       */
+
+      /**
+       * THE ACCEPTANCE CRITERION: "a multi-step scan completes through
+       * repeated calls and shows progress", plus the inversion's own
+       * addition -- NOTHING IS CREATED UNTIL THE LAST STEP, because a thread
+       * whose messages straddle a step boundary lost its job title when each
+       * step created. So the in-flight state must say "still reading,
+       * nothing added yet" and the batch must arrive all at once, which is
+       * also what the prototype Nicole approved showed.
+       */
+      it("keeps stepping, creates nothing until the last step, and carries the scanId forward", async () => {
         // A raw mock, not mockFetchForGmailSection/gatedScanSteps, because
         // this test also has to inspect each request's own body (to prove
         // the scanId the FIRST response returned gets carried into every
@@ -9259,50 +10234,63 @@ describe("DashboardPage", () => {
           complete: false,
           examinedCount: 25,
           remaining: 10,
+          // Confident candidates the create phase has NOT reached yet. The
+          // old component rendered exactly this as approvable rows.
           rows: [makeImportCandidate({ id: "cand-1" })],
         });
 
-        // After the FIRST step: one row already visible, still stepping.
+        // After the FIRST step: honest about what has happened, which is
+        // nothing. No report yet -- a half-walked count must not read as the
+        // answer -- and no created rows.
         await waitFor(() => {
-          expect(screen.getAllByTestId("gmail-import-found-item")).toHaveLength(1);
+          expect(screen.getByTestId("gmail-import-progress")).toBeInTheDocument();
         });
-        expect(screen.getByTestId("gmail-import-progress")).toBeInTheDocument();
-        expect(screen.getByTestId("gmail-import-progress")).toHaveTextContent("25");
+        expect(screen.getByTestId("gmail-import-progress")).toHaveTextContent(
+          "25 emails read so far, nothing added yet",
+        );
+        expect(screen.queryByTestId("gmail-import-report")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("gmail-import-created-item")).not.toBeInTheDocument();
 
         resolveNextStep({
           scanId: "scan-9",
           complete: false,
           examinedCount: 50,
           remaining: 5,
-          rows: [
-            makeImportCandidate({ id: "cand-1" }),
-            makeImportCandidate({ id: "cand-2", company: "Notion", role: "Senior Engineer" }),
-          ],
+          rows: [makeImportCandidate({ id: "cand-1" })],
         });
 
-        // After the SECOND step: two rows, still stepping -- progress is
-        // honest about not being finished, not merely silent.
         await waitFor(() => {
-          expect(screen.getAllByTestId("gmail-import-found-item")).toHaveLength(2);
+          expect(screen.getByTestId("gmail-import-progress")).toHaveTextContent("50 emails");
         });
-        expect(screen.getByTestId("gmail-import-progress")).toBeInTheDocument();
+        expect(screen.queryByTestId("gmail-import-created-item")).not.toBeInTheDocument();
 
         resolveNextStep({
           scanId: "scan-9",
           complete: true,
           examinedCount: 55,
           remaining: 0,
-          rows: [
-            makeImportCandidate({ id: "cand-1" }),
-            makeImportCandidate({ id: "cand-2", company: "Notion", role: "Senior Engineer" }),
+          createdCount: 2,
+          createdApplications: [
+            makeCreatedApplication(),
+            makeCreatedApplication({
+              messageId: "msg-2",
+              applicationId: "app-2",
+              company: "Notion",
+              role: "Senior Engineer",
+            }),
           ],
         });
 
-        // After the THIRD (final) step: complete, progress line gone.
+        // After the THIRD (final) step: the whole batch lands together, the
+        // report appears, the progress line is gone.
         await waitFor(() => {
           expect(screen.queryByTestId("gmail-import-progress")).not.toBeInTheDocument();
         });
-        expect(screen.getAllByTestId("gmail-import-found-item")).toHaveLength(2);
+        expect(screen.getAllByTestId("gmail-import-created-item")).toHaveLength(2);
+        expect(screen.getByTestId("gmail-import-report-headline")).toHaveTextContent(
+          "2 applications added.",
+        );
+        expect(reportLine("examined")).toHaveTextContent("55 emails read.");
         expect(call).toBe(3);
         // The first call starts a brand-new scan (no scanId sent); every
         // call after that must carry the FIRST response's scanId forward,
@@ -9310,8 +10298,24 @@ describe("DashboardPage", () => {
         expect(sentScanIds).toEqual([undefined, "scan-9", "scan-9"]);
       });
 
-      /** `capped: true` must say "there is more", not look finished. */
-      it("shows a 'there's more mail' note while a step reports capped:true, and clears it once complete", async () => {
+      /**
+       * `capped: true` must say "there is more" WHILE THERE STILL IS, and
+       * that is the only state it can honestly say it in (216a3b6's
+       * adversarial review, fix 3).
+       *
+       * THE PREVIOUS VERSION OF THIS TEST PINNED A STATE THE SERVER CANNOT
+       * PRODUCE. It asserted the note on a `{complete: true, capped: true}`
+       * response; `capped` means Gmail handed back a listing page with a
+       * continuation token, and `isEmailImportScanComplete` requires that
+       * token to be NULL, so the two are mutually exclusive on the real wire.
+       * A fixture can assert anything; the server cannot send that.
+       *
+       * So the note belongs to the in-flight state, where "keep this open and
+       * it'll keep going" is simply true -- and must be GONE once the walk
+       * stops, which is the half that makes this a test rather than a
+       * rendering.
+       */
+      it("shows a 'there's more mail' note while a capped walk is still running, and drops it once the walk stops", async () => {
         const gated = gatedScanSteps();
         const scanButton = await renderWithImportMocks({ onScanStep: gated.onScanStep });
 
@@ -9319,19 +10323,20 @@ describe("DashboardPage", () => {
 
         gated.resolveNext({
           ok: true,
-          overrides: {
-            complete: false,
-            capped: true,
-            examinedCount: 25,
-            rows: [makeImportCandidate()],
-          },
+          overrides: { complete: false, capped: true, examinedCount: 25 },
         });
 
         await waitFor(() => {
           expect(screen.getByTestId("gmail-import-capped-note")).toBeInTheDocument();
         });
-        // Still visibly in progress -- capped:true must not look finished.
+        expect(screen.getByTestId("gmail-import-capped-note")).toHaveTextContent(
+          "more mail in this window than one pass could check",
+        );
+        // Still visibly in progress -- capped must not look finished.
         expect(screen.getByTestId("gmail-import-progress")).toBeInTheDocument();
+        // ...and the report is still withheld: a half-walked count must not
+        // read as the answer.
+        expect(screen.queryByTestId("gmail-import-report")).not.toBeInTheDocument();
 
         gated.resolveNext({
           ok: true,
@@ -9339,8 +10344,115 @@ describe("DashboardPage", () => {
         });
 
         await waitFor(() => {
-          expect(screen.queryByTestId("gmail-import-capped-note")).not.toBeInTheDocument();
+          expect(screen.getByTestId("gmail-import-report")).toBeInTheDocument();
         });
+        expect(screen.queryByTestId("gmail-import-capped-note")).not.toBeInTheDocument();
+      });
+
+      /**
+       * THE MID-WALK FAILURE SHAPE, probed by 216a3b6's adversarial review and
+       * pinned here. It found three lies on one screen at once:
+       *
+       *   Couldn't check your inbox just now. Nothing was lost -- try again.
+       *   No applications added.                      <- reads as a CONCLUSION
+       *   Status changed on Dropbox -- Product Manager.
+       *   25 emails read.
+       *   There's more mail ... it'll keep going.     <- it will not
+       *   Done
+       *
+       * with `data-outcome="updated"` and NO list refetch -- so "Status
+       * changed on Dropbox" sat above a dashboard row still showing the old
+       * status, which is `f2cee54`'s own bug class reappearing in the failure
+       * path.
+       *
+       * The populations themselves are TRUE and stay: verdicts are persisted
+       * step by step and the status pass runs every step, so hiding the report
+       * would throw away the oversight it exists to provide. What changes is
+       * the claim it makes.
+       */
+      it("labels the report partial when the walk dies mid-way, stops concluding, and still refreshes the list for statuses it already applied", async () => {
+        const gated = gatedScanSteps();
+        let listCalls = 0;
+        const scanButton = await renderWithImportMocks({
+          onScanStep: gated.onScanStep,
+          onListApplications: async () => {
+            listCalls += 1;
+            return jsonResponse({
+              applications: [
+                makeApplication({
+                  id: "app-1",
+                  currentStatus: listCalls === 1 ? "applied" : "rejected",
+                }),
+              ],
+              pagination: { limit: 20, offset: 0, total: 1 },
+            } satisfies ListApplicationsResponse);
+          },
+        });
+
+        await waitFor(() => {
+          expect(screen.getByTestId("application-list")).toHaveTextContent("Applied");
+        });
+
+        fireEvent.click(scanButton);
+
+        // One good step: it reads 25 emails, applies a status, and reports
+        // that it is NOT finished.
+        gated.resolveNext({
+          ok: true,
+          overrides: {
+            complete: false,
+            capped: true,
+            examinedCount: 25,
+            statusUpdates: [makeStatusUpdate({ applicationId: "app-1" })],
+          },
+        });
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-progress")).toBeInTheDocument();
+        });
+
+        // ...and then the next one dies.
+        gated.resolveNext({ ok: false, status: 502, error: "gmail_unavailable" });
+
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-import-error")).toBeInTheDocument();
+        });
+
+        // 1. NOT A SETTLED ACCOUNT. Neither the attribute nor the headline
+        //    claims the scan reached a conclusion.
+        const report = screen.getByTestId("gmail-import-report");
+        expect(report).toHaveAttribute("data-partial", "true");
+        expect(report).toHaveAttribute("data-outcome", "partial");
+        expect(screen.getByTestId("gmail-import-report-headline")).toHaveTextContent(
+          "The scan stopped partway. This is only what it got to.",
+        );
+        expect(report).not.toHaveTextContent("No applications added.");
+
+        // 2. THE CAPPED PROMISE IS GONE. Nothing will keep going; the walk
+        //    stopped.
+        expect(screen.queryByTestId("gmail-import-capped-note")).not.toBeInTheDocument();
+
+        // 3. What it DID do is still on screen, because all of it is true --
+        //    this is the oversight the report exists for.
+        expect(
+          document.querySelector(
+            '[data-testid="gmail-import-report-line"][data-population="statuses"]',
+          ),
+        ).toHaveTextContent("Status changed on Dropbox -- Product Manager.");
+        expect(
+          document.querySelector(
+            '[data-testid="gmail-import-report-line"][data-population="examined"]',
+          ),
+        ).toHaveTextContent("25 emails read.");
+
+        // 4. AND THE LIST BELOW LEARNED ABOUT IT. The completion branch never
+        //    ran, so the failure branch has to do the notification -- without
+        //    it the row keeps its old status under a report naming the new
+        //    one.
+        await waitFor(() => {
+          expect(screen.getByTestId("application-list")).toHaveTextContent("Rejected");
+        });
+        expect(listCalls).toBeGreaterThan(1);
+        expectNoBannedNarration("report/partial");
       });
 
       /**
@@ -9364,8 +10476,6 @@ describe("DashboardPage", () => {
         expect(screen.queryByTestId("gmail-import-error")).not.toBeInTheDocument();
         const link = screen.getByTestId("gmail-import-reconsent-link");
         expect(link).toHaveAttribute("href", expect.stringContaining("/auth/google"));
-        // Review fix: the two failure states are new in 0022243 and were
-        // the only reachable states the narration sweep below never saw.
         expectNoBannedNarration("reconsent");
       });
 
@@ -9390,11 +10500,18 @@ describe("DashboardPage", () => {
        * that slipped through), not a server complaint -- it must be
        * swallowed completely: no error banner, button clickable again.
        */
-      it("swallows a 409 scan_already_running silently on the Import button, leaving it clickable again", async () => {
+      it("swallows a 409 scan_already_running silently, leaving the button clickable again", async () => {
         const scanButton = await renderWithImportMocks({
           onScanStep: queuedScanSteps([
             { ok: false, status: 409, error: "scan_already_running" },
-            { ok: true, overrides: { complete: true, rows: [makeImportCandidate()] } },
+            {
+              ok: true,
+              overrides: {
+                complete: true,
+                createdCount: 1,
+                createdApplications: [makeCreatedApplication()],
+              },
+            },
           ]),
         });
 
@@ -9405,45 +10522,14 @@ describe("DashboardPage", () => {
         });
         expect(screen.queryByTestId("gmail-import-error")).not.toBeInTheDocument();
         expect(screen.queryByTestId("gmail-import-reconsent")).not.toBeInTheDocument();
-        expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("gmail-import-report")).not.toBeInTheDocument();
         expect(scanButton).toHaveTextContent("Update from email");
 
         // The retry is a normal click, not special-cased recovery.
         fireEvent.click(scanButton);
         await waitFor(() => {
-          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
+          expect(screen.getByTestId("gmail-import-report")).toBeInTheDocument();
         });
-      });
-
-      it("swallows a 409 scan_already_running silently when approving a row, leaving it pending and retryable", async () => {
-        const approve = vi.fn();
-        const scanButton = await renderWithImportMocks({
-          onScanStep: queuedScanSteps([
-            {
-              ok: true,
-              overrides: { complete: true, rows: [makeImportCandidate({ id: "cand-1" })] },
-            },
-          ]),
-          onApprove: async (candidateId) => {
-            approve(candidateId);
-            return jsonResponse({ error: "scan_already_running", message: "already running" }, 409);
-          },
-        });
-
-        fireEvent.click(scanButton);
-        await waitFor(() => {
-          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
-        });
-
-        const item = screen.getByTestId("gmail-import-found-item");
-        fireEvent.click(within(item).getByTestId("gmail-import-approve-button"));
-
-        await waitFor(() => {
-          expect(item).toHaveAttribute("data-decision", "pending");
-        });
-        expect(within(item).getByTestId("gmail-import-approve-button")).toBeEnabled();
-        expect(screen.queryByTestId("gmail-import-error")).not.toBeInTheDocument();
-        expect(approve).toHaveBeenCalledWith("cand-1");
       });
 
       it("disables the button and shows its spinner while the first scan step is in flight", async () => {
@@ -9470,224 +10556,16 @@ describe("DashboardPage", () => {
         expect(screen.queryByTestId("gmail-import-spinner")).not.toBeInTheDocument();
       });
 
-      it("has no batch/create button anywhere in the import flow -- approving commits a row on the spot instead", async () => {
-        const scanButton = await renderWithImportMocks({
-          onScanStep: queuedScanSteps([
-            { ok: true, overrides: { complete: true, rows: [makeImportCandidate()] } },
-          ]),
-        });
-
-        fireEvent.click(scanButton);
-        await waitFor(() => {
-          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
-        });
-
-        expect(screen.queryByTestId("gmail-import-create-button")).not.toBeInTheDocument();
-        expect(screen.getByTestId("gmail-import-done-button")).toBeEnabled();
-      });
-
       /**
-       * THE ACCEPTANCE CRITERION: "approving creates exactly one
-       * application and the row says so." Asserts the approve call fired
-       * exactly once with this candidate's id, and that a SECOND click (no
-       * un-approve, ticket 1957c32/945e806 deferred) does not call it
-       * again.
+       * ADVERSARIAL REVIEW FIX (ticket 0022243), carried forward unchanged in
+       * substance. The stepping loop's cancellation mechanism --
+       * `scanGenerationRef`, checked after every await -- had no test:
+       * deleting the check outright left the whole apps/web suite green.
+       * Without it, clicking "Done" mid-scan clears the panel and then the
+       * step already in flight puts it straight back, and the loop keeps
+       * spending steps on a scan the user has dismissed.
        */
-      it("approving a row calls the real endpoint exactly once, creates exactly one application, and the row says so", async () => {
-        const approve = vi.fn();
-        const scanButton = await renderWithImportMocks({
-          onScanStep: queuedScanSteps([
-            {
-              ok: true,
-              overrides: {
-                complete: true,
-                rows: [
-                  makeImportCandidate({
-                    id: "cand-1",
-                    company: "Stripe",
-                    role: "Backend Engineer",
-                    suggestedStatus: "applied",
-                  }),
-                ],
-              },
-            },
-          ]),
-          onApprove: async (candidateId) => {
-            approve(candidateId);
-            return jsonResponse(
-              {
-                created: true,
-                application: {
-                  id: "app-1",
-                  company: "Stripe",
-                  role: "Backend Engineer",
-                  origin: "email",
-                  createdAt: "2026-12-20T00:00:00.000Z",
-                },
-                status: "applied",
-              },
-              201,
-            );
-          },
-        });
-
-        fireEvent.click(scanButton);
-        await waitFor(() => {
-          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
-        });
-
-        const item = screen.getByTestId("gmail-import-found-item");
-        const approveButton = within(item).getByTestId("gmail-import-approve-button");
-        fireEvent.click(approveButton);
-
-        await waitFor(() => {
-          expect(item).toHaveAttribute("data-decision", "approved");
-        });
-        expect(within(item).getByTestId("gmail-import-item-status")).toHaveAttribute(
-          "data-status",
-          "added",
-        );
-        expect(item).toHaveTextContent("Added as Applied");
-        // THE VISIBLE DISTINCTION c7015f7/ed55128 require: no job posting,
-        // so no scoring/tailoring yet -- true here because approving never
-        // attaches one, not because of anything read off `origin`.
-        expect(within(item).getByTestId("gmail-import-badge")).toHaveTextContent("Imported");
-        expect(within(item).getByTestId("gmail-import-badge-caption")).toHaveTextContent(
-          "can't be scored or tailored",
-        );
-        expect(approve).toHaveBeenCalledTimes(1);
-        expect(approve).toHaveBeenCalledWith("cand-1");
-        expect(approveButton).toBeDisabled();
-
-        // No un-approve: a second click (even though the button is
-        // disabled, same as every other disabled-button assertion in this
-        // file) must not re-fire the network call or change the row.
-        fireEvent.click(approveButton);
-        expect(approve).toHaveBeenCalledTimes(1);
-        expect(item).toHaveAttribute("data-decision", "approved");
-      });
-
-      /**
-       * `already_tracked`/`already_approved` are `ok:true` successes at
-       * the API layer (route's own comment: "it's already there" is the
-       * thing the user wanted), but MUST NOT get the "Imported, no
-       * posting" badge -- that claim is only true for a row THIS call just
-       * created, never for a duplicate whose existing application might
-       * already have a posting. ed55128's rule (never read `origin` for a
-       * capability claim) is honoured here by not claiming anything at all
-       * about a duplicate's posting.
-       */
-      it("renders an already-tracked duplicate without the Imported badge or any no-posting claim", async () => {
-        const scanButton = await renderWithImportMocks({
-          onScanStep: queuedScanSteps([
-            {
-              ok: true,
-              overrides: { complete: true, rows: [makeImportCandidate({ id: "cand-1" })] },
-            },
-          ]),
-          onApprove: async () =>
-            jsonResponse(
-              { created: false, reason: "already_tracked", applicationId: "app-2" },
-              200,
-            ),
-        });
-
-        fireEvent.click(scanButton);
-        await waitFor(() => {
-          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
-        });
-
-        const item = screen.getByTestId("gmail-import-found-item");
-        fireEvent.click(within(item).getByTestId("gmail-import-approve-button"));
-
-        await waitFor(() => {
-          expect(within(item).getByTestId("gmail-import-item-status")).toHaveAttribute(
-            "data-status",
-            "duplicate",
-          );
-        });
-        expect(item).toHaveTextContent("Already tracked");
-        expect(within(item).queryByTestId("gmail-import-badge")).not.toBeInTheDocument();
-        expect(item).not.toHaveTextContent("can't be scored or tailored");
-      });
-
-      /**
-       * ADVERSARIAL REVIEW FIX (ticket 0022243). The inverse of the
-       * acceptance criterion above -- "approving creates exactly one
-       * application and the row says so" -- is the more dangerous half:
-       * the row must never say so when the server REFUSED. Before this
-       * test, replacing the whole non-409 failure branch with the
-       * `created` one (badge, "Added as Applied", and the no-posting
-       * caption, on a row no application exists for) passed all 680
-       * apps/web tests. The 409 test next door only covers the one code
-       * that is swallowed, so nothing watched the branch that actually
-       * renders a failure.
-       *
-       * `candidate_not_found` rather than `not_approvable` on purpose:
-       * 404 is the reachable one (routes.ts returns it both for an
-       * unknown id and for a row deleted between its read and the lock),
-       * whereas `not_approvable` cannot be reached from a row this UI
-       * offers -- `rows` only ever carries `application` verdicts with a
-       * company and a role, and recordEmailImportVerdict's ON CONFLICT
-       * updates only `scan_id`, so a row's verdict never changes under it.
-       */
-      it("shows an approve failure as an error on the row -- never as 'Added' -- and leaves it retryable", async () => {
-        const approve = vi.fn();
-        const scanButton = await renderWithImportMocks({
-          onScanStep: queuedScanSteps([
-            {
-              ok: true,
-              overrides: { complete: true, rows: [makeImportCandidate({ id: "cand-1" })] },
-            },
-          ]),
-          onApprove: async (candidateId) => {
-            approve(candidateId);
-            return jsonResponse(
-              { error: "candidate_not_found", message: "No such email-import candidate." },
-              404,
-            );
-          },
-        });
-
-        fireEvent.click(scanButton);
-        await waitFor(() => {
-          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
-        });
-
-        const item = screen.getByTestId("gmail-import-found-item");
-        fireEvent.click(within(item).getByTestId("gmail-import-approve-button"));
-
-        await waitFor(() => {
-          expect(item).toHaveAttribute("data-decision", "error");
-        });
-        expect(within(item).getByTestId("gmail-import-item-status")).toHaveAttribute(
-          "data-status",
-          "error",
-        );
-        expect(item).toHaveTextContent("isn't available to import anymore");
-        // None of the claims that belong only to a row this call created.
-        expect(within(item).queryByTestId("gmail-import-badge")).not.toBeInTheDocument();
-        expect(within(item).queryByTestId("gmail-import-badge-caption")).not.toBeInTheDocument();
-        expect(item).not.toHaveTextContent("Added as");
-        // Not a dead end: the row can be retried without a fresh scan.
-        expect(within(item).getByTestId("gmail-import-approve-button")).toBeEnabled();
-        expect(approve).toHaveBeenCalledTimes(1);
-        expectNoBannedNarration("found/row-approve-failed");
-      });
-
-      /**
-       * ADVERSARIAL REVIEW FIX (ticket 0022243). The stepping loop's
-       * cancellation mechanism -- `scanGenerationRef`, checked after every
-       * await -- had no test: deleting the check outright left all 680
-       * apps/web tests green. Without it, clicking "Done" mid-scan clears
-       * the list and then the step already in flight puts it straight back,
-       * and the loop keeps spending steps on a scan the user has dismissed.
-       *
-       * Same mechanism, and the same reason for testing it, as this page's
-       * existing "stops polling and fires no further requests once
-       * unmounted mid-poll (the generation-based cancellation mechanism)".
-       */
-      it("stops stepping when 'Done' is clicked mid-scan -- a step resolving afterwards must not repopulate the cleared list or start another", async () => {
+      it("stops stepping when 'Done' is clicked mid-scan -- a step resolving afterwards must not repopulate the cleared panel or start another", async () => {
         const gated = gatedScanSteps();
         let stepCalls = 0;
         const scanButton = await renderWithImportMocks({
@@ -9698,17 +10576,10 @@ describe("DashboardPage", () => {
         });
 
         fireEvent.click(scanButton);
-        gated.resolveNext({
-          ok: true,
-          overrides: {
-            complete: false,
-            examinedCount: 25,
-            rows: [makeImportCandidate({ id: "cand-1" })],
-          },
-        });
+        gated.resolveNext({ ok: true, overrides: { complete: false, examinedCount: 25 } });
 
         await waitFor(() => {
-          expect(screen.getAllByTestId("gmail-import-found-item")).toHaveLength(1);
+          expect(screen.getByTestId("gmail-import-progress")).toBeInTheDocument();
         });
         // The second step is already in flight by the time the first
         // render lands -- that in-flight step is what this test is about.
@@ -9717,25 +10588,24 @@ describe("DashboardPage", () => {
         });
 
         fireEvent.click(screen.getByTestId("gmail-import-done-button"));
-        expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("gmail-import-progress")).not.toBeInTheDocument();
 
-        // ...and now it answers, with MORE rows than the user ever saw.
+        // ...and now it answers, with creations the user never saw.
         await act(async () => {
           gated.resolveNext({
             ok: true,
             overrides: {
               complete: false,
               examinedCount: 50,
-              rows: [
-                makeImportCandidate({ id: "cand-1" }),
-                makeImportCandidate({ id: "cand-2", company: "Notion", role: "Senior Engineer" }),
-              ],
+              createdCount: 1,
+              createdApplications: [makeCreatedApplication()],
             },
           });
           await new Promise((resolve) => setTimeout(resolve, 0));
         });
 
-        expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("gmail-import-created-item")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("gmail-import-report")).not.toBeInTheDocument();
         expect(screen.queryByTestId("gmail-import-progress")).not.toBeInTheDocument();
         expect(screen.queryByTestId("gmail-import-scanning")).not.toBeInTheDocument();
         // No third step: the loop stopped, it did not merely stop rendering.
@@ -9744,368 +10614,126 @@ describe("DashboardPage", () => {
         expect(scanButton).toHaveTextContent("Update from email");
       });
 
-      /**
-       * TICKET C62E5F7 REWROTE THIS TEST, and the rewrite is the point.
-       *
-       * It used to assert "with no network call", because a skip WAS purely
-       * local state -- which is precisely the bug: `resetImportState()`
-       * cleared it from three call sites including Done, so the next scan
-       * offered every skipped row again as a fresh unmarked candidate. "They
-       * can be left until the user wants to decide" (Nicole) shipped as
-       * "until she presses Done".
-       *
-       * So the optimistic rendering is unchanged -- "Skipped." still appears
-       * on the click, before any response -- and a write now goes out behind
-       * it, in BOTH directions, because the Reject button is a toggle.
-       */
-      it("rejecting a row shows it as skipped immediately AND writes the skip, and toggling back un-writes it", async () => {
-        const dismissCalls: Array<{ candidateId: string; dismissed: boolean }> = [];
+      it("'Done' clears the import state, and a fresh click starts a brand-new scan", async () => {
         const scanButton = await renderWithImportMocks({
           onScanStep: queuedScanSteps([
             {
               ok: true,
               overrides: {
                 complete: true,
-                rows: [
-                  makeImportCandidate({ id: "cand-1" }),
-                  makeImportCandidate({ id: "cand-2", company: "Notion", role: "Senior Engineer" }),
+                createdCount: 1,
+                createdApplications: [makeCreatedApplication()],
+              },
+            },
+            {
+              ok: true,
+              overrides: {
+                complete: true,
+                createdCount: 1,
+                createdApplications: [
+                  makeCreatedApplication({
+                    messageId: "msg-2",
+                    applicationId: "app-2",
+                    company: "Linear",
+                    role: "Engineer",
+                  }),
                 ],
               },
             },
           ]),
-          onDismiss: (candidateId, dismissed) => {
-            dismissCalls.push({ candidateId, dismissed });
-            return Promise.resolve(jsonResponse({ dismissed }));
-          },
         });
 
         fireEvent.click(scanButton);
         await waitFor(() => {
-          expect(screen.getAllByTestId("gmail-import-found-item")).toHaveLength(2);
+          expect(screen.getByTestId("gmail-import-created-item")).toBeInTheDocument();
         });
-
-        const items = screen.getAllByTestId("gmail-import-found-item");
-        const rejectSecond = within(items[1]).getByTestId("gmail-import-reject-button");
-
-        fireEvent.click(rejectSecond);
-        // OPTIMISTIC: this is asserted BEFORE awaiting anything, so it holds
-        // on the click itself and not merely once the write has answered.
-        expect(items[1]).toHaveAttribute("data-decision", "rejected");
-        expect(items[1]).toHaveTextContent("Skipped");
-        expect(items[1]).not.toHaveTextContent("Imported");
-
-        await waitFor(() => {
-          expect(dismissCalls).toEqual([{ candidateId: "cand-2", dismissed: true }]);
-        });
-        // The row she did NOT skip is untouched, and nothing was written for it.
-        expect(items[0]).toHaveAttribute("data-decision", "pending");
-
-        fireEvent.click(rejectSecond);
-        expect(items[1]).toHaveAttribute("data-decision", "pending");
-        expect(items[1]).not.toHaveTextContent("Skipped");
-
-        // THE OTHER HALF OF THE TOGGLE, and the reason the endpoint is a pair:
-        // without this, the screen would say "pending" about a row the server
-        // had set aside, and it would vanish from the next scan having just
-        // been shown as back in play.
-        await waitFor(() => {
-          expect(dismissCalls).toEqual([
-            { candidateId: "cand-2", dismissed: true },
-            { candidateId: "cand-2", dismissed: false },
-          ]);
-        });
-        // Still skipped-then-restored and nothing else: no approve, and no
-        // stray third write from the two clicks.
-        expect(items[1]).toHaveAttribute("data-decision", "pending");
-      });
-
-      /**
-       * THE COUNT MUST NOT MOVE WHEN SHE SKIPS -- this ticket's design
-       * question, as the button renders it.
-       *
-       * A dismissed row STILL COUNTS as pending, because skipping is deferral
-       * and the work is still hers. The opposite behaviour is the tempting
-       * one and is the failure the count exists to prevent: a button that
-       * ticked down on every skip would read "(0)" for a pile of rows she had
-       * decided nothing about.
-       */
-      it("leaves the pending count alone when a row is skipped, and when the skip is undone", async () => {
-        const scanButton = await renderWithImportMocks({
-          onScanStep: queuedScanSteps([
-            {
-              ok: true,
-              overrides: { complete: true, rows: [makeImportCandidate({ id: "cand-1" })] },
-            },
-          ]),
-          onPendingCount: () =>
-            Promise.resolve(
-              jsonResponse({ pendingCount: 7 } satisfies EmailImportPendingCountResponse),
-            ),
-        });
-
-        await waitFor(() => {
-          expect(scanButton).toHaveTextContent("Update from email (7)");
-        });
-        fireEvent.click(scanButton);
-        await waitFor(() => {
-          expect(screen.getAllByTestId("gmail-import-found-item")).toHaveLength(1);
-        });
-
-        const item = screen.getAllByTestId("gmail-import-found-item")[0];
-        const reject = within(item).getByTestId("gmail-import-reject-button");
-
-        fireEvent.click(reject);
-        await waitFor(() => {
-          expect(item).toHaveTextContent("Skipped");
-        });
-        expect(scanButton).toHaveTextContent("Update from email (7)");
-
-        fireEvent.click(reject);
-        await waitFor(() => {
-          expect(item).not.toHaveTextContent("Skipped");
-        });
-        expect(scanButton).toHaveTextContent("Update from email (7)");
-      });
-
-      /**
-       * A FAILED SKIP MUST NOT LOOK LIKE A SAVED ONE. The optimism above is
-       * only honest if it is reconciled: leaving "Skipped." on screen after
-       * the write failed would recreate this ticket's bug one row at a time,
-       * and she would have no way to know.
-       */
-      it("reverts a skipped row to an error when the write fails, and the retry can still succeed", async () => {
-        let attempts = 0;
-        const scanButton = await renderWithImportMocks({
-          onScanStep: queuedScanSteps([
-            {
-              ok: true,
-              overrides: { complete: true, rows: [makeImportCandidate({ id: "cand-1" })] },
-            },
-          ]),
-          onDismiss: (_candidateId, dismissed) => {
-            attempts += 1;
-            if (attempts === 1) {
-              return Promise.resolve(
-                jsonResponse({ error: "email_import_failed", message: "nope" }, 500),
-              );
-            }
-            return Promise.resolve(jsonResponse({ dismissed }));
-          },
-        });
-
-        fireEvent.click(scanButton);
-        await waitFor(() => {
-          expect(screen.getAllByTestId("gmail-import-found-item")).toHaveLength(1);
-        });
-
-        const item = screen.getAllByTestId("gmail-import-found-item")[0];
-        const reject = within(item).getByTestId("gmail-import-reject-button");
-
-        fireEvent.click(reject);
-        await waitFor(() => {
-          expect(item).toHaveAttribute("data-decision", "error");
-        });
-        expect(item).toHaveTextContent("Couldn't save that skip just now");
-        // The claim that matters: she is NOT left looking at a "Skipped." row
-        // whose skip was never stored.
-        expect(item).not.toHaveTextContent("Skipped.");
-
-        // And the control is still live, so the retry is one click.
-        fireEvent.click(reject);
-        await waitFor(() => {
-          expect(item).toHaveAttribute("data-decision", "rejected");
-        });
-        expect(item).toHaveTextContent("Skipped");
-        expect(attempts).toBe(2);
-      });
-
-      /**
-       * TWO FAST CLICKS ON ONE ROW ARE TWO OPPOSITE WRITES, AND THEY MUST BE
-       * SENT IN ORDER.
-       *
-       * Both endpoints are idempotent, which makes each write safe -- but
-       * idempotence says nothing about ORDER, and a POST then a DELETE
-       * arriving the other way round leaves the server holding the opposite
-       * of what the screen shows. So the second write is not DISPATCHED until
-       * the first has answered (see `dismissChainRef`), which this proves by
-       * holding the first response open and checking no second request left.
-       */
-      it("does not send a row's second skip write until the first has answered", async () => {
-        const sent: boolean[] = [];
-        let releaseFirst: ((response: Response) => void) | null = null;
-        const scanButton = await renderWithImportMocks({
-          onScanStep: queuedScanSteps([
-            {
-              ok: true,
-              overrides: { complete: true, rows: [makeImportCandidate({ id: "cand-1" })] },
-            },
-          ]),
-          onDismiss: (_candidateId, dismissed) => {
-            sent.push(dismissed);
-            if (sent.length === 1) {
-              return new Promise<Response>((resolve) => {
-                releaseFirst = resolve;
-              });
-            }
-            return Promise.resolve(jsonResponse({ dismissed }));
-          },
-        });
-
-        fireEvent.click(scanButton);
-        await waitFor(() => {
-          expect(screen.getAllByTestId("gmail-import-found-item")).toHaveLength(1);
-        });
-
-        const item = screen.getAllByTestId("gmail-import-found-item")[0];
-        const reject = within(item).getByTestId("gmail-import-reject-button");
-
-        fireEvent.click(reject);
-        await waitFor(() => {
-          expect(sent).toEqual([true]);
-        });
-
-        // The second click, while the first write is still in flight. The
-        // SCREEN updates immediately -- that is the optimism, unchanged --
-        // but the request must wait its turn.
-        fireEvent.click(reject);
-        expect(item).toHaveAttribute("data-decision", "pending");
-        await Promise.resolve();
-        expect(sent).toEqual([true]);
-
-        (releaseFirst as unknown as (response: Response) => void)(
-          jsonResponse({ dismissed: true }),
-        );
-        await waitFor(() => {
-          expect(sent).toEqual([true, false]);
-        });
-        // The later click is the one that stands, in both places.
-        expect(item).toHaveAttribute("data-decision", "pending");
-      });
-
-      it("'Done' clears the import state, and a fresh click on Import starts a brand-new scan", async () => {
-        const scanButton = await renderWithImportMocks({
-          onScanStep: queuedScanSteps([
-            {
-              ok: true,
-              overrides: { complete: true, rows: [makeImportCandidate({ id: "cand-1" })] },
-            },
-            {
-              ok: true,
-              overrides: {
-                complete: true,
-                rows: [makeImportCandidate({ id: "cand-2", company: "Linear", role: "Engineer" })],
-              },
-            },
-          ]),
-        });
-
-        fireEvent.click(scanButton);
-        await waitFor(() => {
-          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
-        });
-        expect(screen.getByTestId("gmail-import-found-item")).toHaveTextContent("Stripe");
+        expect(screen.getByTestId("gmail-import-created-item")).toHaveTextContent("Stripe");
 
         fireEvent.click(screen.getByTestId("gmail-import-done-button"));
-        expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("gmail-import-report")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("gmail-import-created-item")).not.toBeInTheDocument();
         expect(scanButton).toBeEnabled();
         expect(scanButton).toHaveTextContent("Update from email");
 
         fireEvent.click(scanButton);
         await waitFor(() => {
-          expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
+          expect(screen.getByTestId("gmail-import-created-item")).toBeInTheDocument();
         });
-        // A brand-new scan, not a resume of whatever "Done" cleared --
-        // this is the SECOND queued step's row, not the first's.
-        expect(screen.getByTestId("gmail-import-found-item")).toHaveTextContent("Linear");
+        // A brand-new scan, not a resume of whatever "Done" cleared -- this
+        // is the SECOND queued step's row, not the first's, and the count
+        // restarted rather than accumulating across presses.
+        expect(screen.getByTestId("gmail-import-created-item")).toHaveTextContent("Linear");
+        expect(screen.getByTestId("gmail-import-report-headline")).toHaveTextContent(
+          "1 application added.",
+        );
       });
 
       it("keeps every reachable import state free of scaffold/mock/fake/preview narration", async () => {
         const gated = gatedScanSteps();
         const scanButton = await renderWithImportMocks({
           onScanStep: gated.onScanStep,
-          onApprove: async () =>
-            jsonResponse(
-              {
-                created: true,
-                application: {
-                  id: "app-1",
-                  company: "Stripe",
-                  role: "Backend Engineer",
-                  origin: "email",
-                  createdAt: "2026-12-20T00:00:00.000Z",
-                },
-                status: "applied",
-              },
-              201,
-            ),
+          onDeleteApplication: async () => jsonResponse({}, 200),
         });
 
         fireEvent.click(scanButton);
         expectNoBannedNarration("scanning");
 
-        gated.resolveNext({
-          ok: true,
-          overrides: {
-            complete: false,
-            capped: true,
-            rows: [makeImportCandidate({ id: "cand-1" })],
-          },
-        });
-
+        gated.resolveNext({ ok: true, overrides: { complete: false, examinedCount: 25 } });
         await waitFor(() => {
-          expect(screen.getByTestId("gmail-import-capped-note")).toBeInTheDocument();
+          expect(screen.getByTestId("gmail-import-progress")).toBeInTheDocument();
         });
-        expectNoBannedNarration("stepping/capped");
+        expectNoBannedNarration("stepping");
 
         gated.resolveNext({
           ok: true,
           overrides: {
             complete: true,
-            rows: [
-              makeImportCandidate({ id: "cand-1" }),
-              makeImportCandidate({ id: "cand-2", company: "Linear", role: "Engineer" }),
-            ],
+            capped: true,
+            examinedCount: 30,
+            createdCount: 1,
+            uncertainCount: 1,
+            uncertainRows: [makeUncertainRow()],
+            alreadyTrackedCount: 2,
+            statusUnchangedCount: 1,
+            dismissedCount: 1,
+            statusUpdates: [makeStatusUpdate()],
+            createdApplications: [makeCreatedApplication()],
           },
         });
 
         await waitFor(() => {
-          expect(screen.queryByTestId("gmail-import-progress")).not.toBeInTheDocument();
+          expect(screen.getByTestId("gmail-import-report")).toBeInTheDocument();
         });
-        expectNoBannedNarration("found");
+        expectNoBannedNarration("report/everything");
 
-        const items = screen.getAllByTestId("gmail-import-found-item");
-        fireEvent.click(within(items[0]).getByTestId("gmail-import-approve-button"));
+        fireEvent.click(screen.getByTestId("gmail-import-remove-button"));
         await waitFor(() => {
-          expect(items[0]).toHaveAttribute("data-decision", "approved");
+          expect(screen.getByTestId("gmail-import-created-item")).toHaveAttribute(
+            "data-removal",
+            "removed",
+          );
         });
-        expectNoBannedNarration("found/row-approved");
-
-        fireEvent.click(within(items[1]).getByTestId("gmail-import-reject-button"));
-        expectNoBannedNarration("found/row-rejected");
+        expectNoBannedNarration("created/removed");
 
         fireEvent.click(screen.getByTestId("gmail-import-done-button"));
-        expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("gmail-import-report")).not.toBeInTheDocument();
         expectNoBannedNarration("post-done/idle");
       });
 
       /**
-       * TICKET 8cbe57b, Nicole's dogfood feedback: "disappear softly after
-       * you approve" (so approved rows leave), and a pending count on the
+       * TICKET 8cbe57b, Nicole's dogfood feedback: a pending count on the
        * button that "could have the total pending in the parens" and
-       * survives pressing Done or leaving before sorting. Her own decision,
-       * answered separately when she was asked about skipped rows: "no dont
-       * make the skipped ones disappear... they can be left until the user
-       * wants to decide" -- so a rejected row is the control case proving
-       * this ticket did NOT touch e0eaaf8's stay-visible behaviour for
-       * anything but an approval.
+       * survives pressing Done or leaving before sorting. It outlives the
+       * inversion with a NARROWER meaning rather than a broken one: with the
+       * scan deciding every confident candidate, what it counts is the
+       * ambiguous choices and the rows she skipped under the old flow.
        */
-      describe("approved rows disappear softly; skipped rows do not; the pending count survives a reload (ticket 8cbe57b)", () => {
+      describe("the pending count on the button (ticket 8cbe57b)", () => {
         /**
          * THE CASE SHE NAMED: "if they do hit done or leave before sorting."
          * No scan has EVER run in this test -- the count has to come from
-         * somewhere that is not `rowOrder` (empty) or any scan response
-         * (none exists), which is the entire reason
-         * GET /email-import/pending-count exists at all.
+         * somewhere that is not any scan response (none exists), which is the
+         * entire reason GET /email-import/pending-count exists at all.
          */
         it("shows the server's pending count on the button before any scan has ever run, in her exact format", async () => {
           vi.stubGlobal(
@@ -10122,7 +10750,7 @@ describe("DashboardPage", () => {
           await waitFor(() => {
             expect(button).toHaveTextContent("Update from email (39)");
           });
-          expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
+          expect(screen.queryByTestId("gmail-import-report")).not.toBeInTheDocument();
         });
 
         it("shows no parenthetical at all for a confirmed zero -- not '(0)'", async () => {
@@ -10147,266 +10775,6 @@ describe("DashboardPage", () => {
           expect(button.textContent ?? "").not.toContain("(0)");
           expect(button.textContent ?? "").not.toContain("(");
         });
-
-        it("decrements the on-screen pending count the moment a row is approved, without waiting on a second network read", async () => {
-          const scanButton = await renderWithImportMocks({
-            onPendingCount: async () =>
-              jsonResponse({ pendingCount: 5 } satisfies EmailImportPendingCountResponse),
-            onScanStep: queuedScanSteps([
-              {
-                ok: true,
-                overrides: { complete: true, rows: [makeImportCandidate({ id: "cand-1" })] },
-              },
-            ]),
-            onApprove: async () =>
-              jsonResponse(
-                {
-                  created: true,
-                  application: {
-                    id: "app-1",
-                    company: "Stripe",
-                    role: "Backend Engineer",
-                    origin: "email",
-                    createdAt: "2026-12-20T00:00:00.000Z",
-                  },
-                  status: "applied",
-                },
-                201,
-              ),
-          });
-
-          await waitFor(() => {
-            expect(scanButton).toHaveTextContent("Update from email (5)");
-          });
-
-          fireEvent.click(scanButton);
-          await waitFor(() => {
-            expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
-          });
-
-          const item = screen.getByTestId("gmail-import-found-item");
-          fireEvent.click(within(item).getByTestId("gmail-import-approve-button"));
-
-          await waitFor(() => {
-            expect(scanButton).toHaveTextContent("Update from email (4)");
-          });
-        });
-
-        /**
-         * ADVERSARIAL REVIEW FIX, ticket 8cbe57b: a scan's completion fires
-         * its own `refreshPendingCount` (so newly-discovered candidates are
-         * reflected), with no generation guard against a decrement landing
-         * WHILE that read is still in flight. Without the fix, this
-         * sequence reads "(5) -> approve -> (4) -> the stale pre-approve
-         * read resolves -> back to (5)" -- the count ticking UP right after
-         * she made a decision, which is the one direction this number must
-         * never move on its own.
-         *
-         * Reproduced by leaving the scan-completion read deliberately
-         * unanswered until AFTER the approve has already decremented, then
-         * answering it with the number the server genuinely held before
-         * that approve -- proving the stale answer is discarded rather than
-         * merely "hasn't arrived yet".
-         */
-        it("a pending-count read still in flight when she approves does not undo that decrement once it resolves", async () => {
-          const pendingResolvers: Array<(response: Response) => void> = [];
-          const scanButton = await renderWithImportMocks({
-            onPendingCount: () =>
-              new Promise<Response>((resolve) => {
-                pendingResolvers.push(resolve);
-              }),
-            onScanStep: queuedScanSteps([
-              {
-                ok: true,
-                overrides: { complete: true, rows: [makeImportCandidate({ id: "cand-1" })] },
-              },
-            ]),
-            onApprove: async () =>
-              jsonResponse(
-                {
-                  created: true,
-                  application: {
-                    id: "app-1",
-                    company: "Stripe",
-                    role: "Backend Engineer",
-                    origin: "email",
-                    createdAt: "2026-12-20T00:00:00.000Z",
-                  },
-                  status: "applied",
-                },
-                201,
-              ),
-          });
-
-          // The mount-time read -- answered right away.
-          await waitFor(() => {
-            expect(pendingResolvers).toHaveLength(1);
-          });
-          const mountRead = pendingResolvers.shift();
-          if (!mountRead) throw new Error("mount-time pending-count read never reached fetch");
-          mountRead(jsonResponse({ pendingCount: 5 } satisfies EmailImportPendingCountResponse));
-          await waitFor(() => {
-            expect(scanButton).toHaveTextContent("Update from email (5)");
-          });
-
-          // Run the scan to completion. Its own completion fires a SECOND
-          // pending-count read -- left deliberately unanswered.
-          fireEvent.click(scanButton);
-          await waitFor(() => {
-            expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
-          });
-          await waitFor(() => {
-            expect(pendingResolvers).toHaveLength(1);
-          });
-
-          // Approve WHILE that second read is still in flight.
-          const item = screen.getByTestId("gmail-import-found-item");
-          fireEvent.click(within(item).getByTestId("gmail-import-approve-button"));
-          await waitFor(() => {
-            expect(scanButton).toHaveTextContent("Update from email (4)");
-          });
-
-          // NOW the stale read answers, with the number the server actually
-          // held at the moment it was asked -- before this approve.
-          const staleRead = pendingResolvers.shift();
-          if (!staleRead) throw new Error("the scan-completion pending-count read never fired");
-          staleRead(jsonResponse({ pendingCount: 5 } satisfies EmailImportPendingCountResponse));
-          await act(async () => {
-            await Promise.resolve();
-          });
-
-          // It must have been discarded as stale, not applied.
-          expect(scanButton).toHaveTextContent("Update from email (4)");
-        });
-
-        /**
-         * THE REMOVAL ITSELF. jsdom has no layout and cannot see a fade or a
-         * collapsing max-height, so what this asserts is the mechanism the
-         * fade is KEYED ON (`data-leaving`, ROW_SETTLE_MS, ROW_LEAVE_MS) and
-         * the row's actual departure from the DOM once both have elapsed --
-         * the visual softness itself needs a human's eye on a real browser.
-         */
-        it("marks an approved row as leaving, then removes it from the list once the departure timers elapse", async () => {
-          vi.useFakeTimers({ shouldAdvanceTime: true });
-          try {
-            const scanButton = await renderWithImportMocks({
-              onScanStep: queuedScanSteps([
-                {
-                  ok: true,
-                  overrides: { complete: true, rows: [makeImportCandidate({ id: "cand-1" })] },
-                },
-              ]),
-              onApprove: async () =>
-                jsonResponse(
-                  {
-                    created: true,
-                    application: {
-                      id: "app-1",
-                      company: "Stripe",
-                      role: "Backend Engineer",
-                      origin: "email",
-                      createdAt: "2026-12-20T00:00:00.000Z",
-                    },
-                    status: "applied",
-                  },
-                  201,
-                ),
-            });
-
-            await act(async () => {
-              fireEvent.click(scanButton);
-              await vi.advanceTimersByTimeAsync(0);
-            });
-            await waitFor(() => {
-              expect(screen.getByTestId("gmail-import-found")).toBeInTheDocument();
-            });
-
-            const item = screen.getByTestId("gmail-import-found-item");
-            fireEvent.click(within(item).getByTestId("gmail-import-approve-button"));
-            await act(async () => {
-              await vi.advanceTimersByTimeAsync(0);
-            });
-            // Fully visible, "Added as Applied" and all -- not yet leaving.
-            // Settling BEFORE fading is the whole reason this is two
-            // timers: a row with no prior frame at full opacity never
-            // visibly fades.
-            expect(item).not.toHaveAttribute("data-leaving", "true");
-            expect(item).toHaveTextContent("Added as Applied");
-
-            await act(async () => {
-              await vi.advanceTimersByTimeAsync(ROW_SETTLE_MS);
-            });
-            expect(screen.getByTestId("gmail-import-found-item")).toHaveAttribute(
-              "data-leaving",
-              "true",
-            );
-            // Still in the document mid-fade -- "animated, not instant".
-            expect(screen.getByTestId("gmail-import-found-item")).toHaveAttribute(
-              "data-decision",
-              "approved",
-            );
-
-            await act(async () => {
-              await vi.advanceTimersByTimeAsync(ROW_LEAVE_MS);
-            });
-            expect(screen.queryByTestId("gmail-import-found-item")).not.toBeInTheDocument();
-          } finally {
-            vi.useRealTimers();
-          }
-        });
-
-        /**
-         * THE CONTROL CASE for the decision above: skipping is deferral, not
-         * approval, and must never start the same departure. Carried well
-         * past ROW_SETTLE_MS + ROW_LEAVE_MS specifically to prove this is not
-         * merely "hasn't left yet" but "was never going to".
-         */
-        it("never marks a rejected row as leaving, and never removes it, even long after an approved row's own departure would have finished", async () => {
-          vi.useFakeTimers({ shouldAdvanceTime: true });
-          try {
-            const scanButton = await renderWithImportMocks({
-              onScanStep: queuedScanSteps([
-                {
-                  ok: true,
-                  overrides: {
-                    complete: true,
-                    rows: [
-                      makeImportCandidate({ id: "cand-1" }),
-                      makeImportCandidate({
-                        id: "cand-2",
-                        company: "Notion",
-                        role: "Senior Engineer",
-                      }),
-                    ],
-                  },
-                },
-              ]),
-            });
-
-            await act(async () => {
-              fireEvent.click(scanButton);
-              await vi.advanceTimersByTimeAsync(0);
-            });
-            await waitFor(() => {
-              expect(screen.getAllByTestId("gmail-import-found-item")).toHaveLength(2);
-            });
-
-            const items = screen.getAllByTestId("gmail-import-found-item");
-            fireEvent.click(within(items[1]).getByTestId("gmail-import-reject-button"));
-            expect(items[1]).toHaveAttribute("data-decision", "rejected");
-            expect(items[1]).not.toHaveAttribute("data-leaving", "true");
-
-            await act(async () => {
-              await vi.advanceTimersByTimeAsync(ROW_SETTLE_MS + ROW_LEAVE_MS + 1000);
-            });
-
-            expect(screen.getAllByTestId("gmail-import-found-item")).toHaveLength(2);
-            expect(items[1]).toHaveAttribute("data-decision", "rejected");
-            expect(items[1]).not.toHaveAttribute("data-leaving", "true");
-          } finally {
-            vi.useRealTimers();
-          }
-        });
       });
     });
 
@@ -10417,6 +10785,12 @@ describe("DashboardPage", () => {
      * transition is legal, auto versus ask) are the API's and are tested
      * against a real database in apps/api/test/email-status-updates.test.ts.
      * What is tested here is what Nicole SEES.
+     *
+     * THE AMBIGUOUS CHOICES SURVIVED THE INVERSION (ticket 216a3b6) and are
+     * not the approval gate it removed: the gate asked her to confirm a change
+     * the system was always going to make, whereas a choice asks for knowledge
+     * the system does not have -- which of several applications at one
+     * employer an email is about.
      */
     describe("status updates from email (ticket 904e7bc)", () => {
       async function renderAndScan(
@@ -10426,6 +10800,8 @@ describe("DashboardPage", () => {
           onPickStatus?: (candidateId: string, applicationId: string) => Promise<Response>;
           /** GET /email-import/pending-count (ticket 8cbe57b). */
           onPendingCount?: () => Promise<Response>;
+          /** GET /applications?limit=1000 (ticket f2cee54's refresh). */
+          onListApplications?: () => Promise<Response>;
         },
         overrides: Partial<EmailImportScanResponse>,
       ) {
@@ -10442,97 +10818,10 @@ describe("DashboardPage", () => {
         const button = await screen.findByTestId("gmail-email-update-button");
         fireEvent.click(button);
         await waitFor(() => {
-          expect(screen.getByTestId("gmail-check-status-line")).toBeInTheDocument();
+          expect(screen.getByTestId("gmail-import-report")).toBeInTheDocument();
         });
         return button;
       }
-
-      it("NAMES one updated application rather than counting it -- Nicole's feedback item 7, answered", async () => {
-        await renderAndScan({}, { examinedCount: 4, statusUpdates: [makeStatusUpdate()] });
-
-        const line = screen.getByTestId("gmail-check-status-line");
-        expect(line).toHaveAttribute("data-outcome", "updated");
-        expect(line).toHaveTextContent("updated Dropbox -- Product Manager");
-        // Not the thing she complained about.
-        expect(line).not.toHaveTextContent("updated 1 application");
-        expectNoBannedNarration("updated/one");
-      });
-
-      /**
-       * THE THRESHOLD, FROM BOTH SIDES (NAME_UPDATED_APPLICATIONS_UP_TO = 3).
-       * Written as one test per boundary rather than a loop, because the two
-       * sides assert OPPOSITE things and a loop would hide which side broke.
-       */
-      it("names three updated applications -- the last count that still gets named", async () => {
-        await renderAndScan(
-          {},
-          {
-            examinedCount: 9,
-            statusUpdates: [
-              makeStatusUpdate({ messageId: "m1", applicationId: "a1" }),
-              makeStatusUpdate({
-                messageId: "m2",
-                applicationId: "a2",
-                company: "Stripe",
-                role: "Backend Engineer",
-              }),
-              makeStatusUpdate({
-                messageId: "m3",
-                applicationId: "a3",
-                company: "Acme",
-                role: null,
-              }),
-            ],
-          },
-        );
-
-        const line = screen.getByTestId("gmail-check-status-line");
-        expect(line).toHaveAttribute("data-outcome", "updated");
-        expect(line).toHaveTextContent(
-          "updated Dropbox -- Product Manager, Stripe -- Backend Engineer and Acme -- Unknown role",
-        );
-        expect(line).not.toHaveTextContent("3 applications");
-      });
-
-      it("counts four updated applications instead of naming them -- the first count that would be a mess", async () => {
-        await renderAndScan(
-          {},
-          {
-            examinedCount: 12,
-            statusUpdates: [
-              makeStatusUpdate({ messageId: "m1", applicationId: "a1" }),
-              makeStatusUpdate({ messageId: "m2", applicationId: "a2", company: "Stripe" }),
-              makeStatusUpdate({ messageId: "m3", applicationId: "a3", company: "Acme" }),
-              makeStatusUpdate({ messageId: "m4", applicationId: "a4", company: "Notion" }),
-            ],
-          },
-        );
-
-        const line = screen.getByTestId("gmail-check-status-line");
-        expect(line).toHaveAttribute("data-outcome", "updated");
-        expect(line).toHaveTextContent("updated 4 applications");
-        // The names are deliberately NOT on the line at this size.
-        expect(line).not.toHaveTextContent("Dropbox");
-      });
-
-      it("says 'no changes' plainly when the scan moved nothing -- the normal outcome, not a failure", async () => {
-        await renderAndScan({}, { examinedCount: 6, statusUnchangedCount: 2 });
-
-        const line = screen.getByTestId("gmail-check-status-line");
-        expect(line).toHaveAttribute("data-outcome", "no_changes");
-        expect(line).toHaveTextContent("no changes");
-        expect(screen.queryByTestId("gmail-status-choices")).not.toBeInTheDocument();
-        expectNoBannedNarration("no-changes");
-      });
-
-      it("keeps the honest uncertain count on the result line when nothing changed", async () => {
-        await renderAndScan({}, { examinedCount: 6, uncertainCount: 2 });
-
-        const line = screen.getByTestId("gmail-check-status-line");
-        expect(line).toHaveAttribute("data-outcome", "unsure");
-        expect(line).toHaveTextContent("no changes");
-        expect(line).toHaveTextContent("couldn't be matched confidently");
-      });
 
       /**
        * NICOLE'S AUTO-VERSUS-ASK RULE, on the ask side: an email matching
@@ -10559,15 +10848,23 @@ describe("DashboardPage", () => {
 
         // THE WHOLE CLAIM: nothing has been applied.
         expect(onPickStatus).not.toHaveBeenCalled();
-        // And the line does not claim otherwise.
-        expect(screen.getByTestId("gmail-check-status-line")).toHaveAttribute(
+        // And the report does not claim otherwise -- a choice is a question,
+        // not a change.
+        expect(screen.getByTestId("gmail-import-report")).toHaveAttribute(
           "data-outcome",
           "no_changes",
         );
+        // It IS named in the report, though, so a question cannot sit
+        // unnoticed below a long list of created rows.
+        expect(
+          document.querySelector(
+            '[data-testid="gmail-import-report-line"][data-population="choices"]',
+          ),
+        ).toHaveTextContent("1 email needs you to pick which application it's about.");
         expectNoBannedNarration("choice/pending");
       });
 
-      it("applies the picked application -- and only that one -- when she chooses", async () => {
+      it("applies the picked application -- and only that one -- when she chooses, and refreshes the list below", async () => {
         const onPickStatus = vi
           .fn()
           .mockImplementation(async (_candidateId: string, applicationId: string) =>
@@ -10579,8 +10876,25 @@ describe("DashboardPage", () => {
               status: "rejected",
             }),
           );
+        let listCalls = 0;
         await renderAndScan(
-          { onPickStatus },
+          {
+            onPickStatus,
+            onListApplications: async () => {
+              listCalls += 1;
+              return jsonResponse({
+                applications: [
+                  makeApplication({
+                    id: "app-b",
+                    company: "Affirm",
+                    role: "Staff Engineer",
+                    currentStatus: listCalls === 1 ? "interviewing" : "rejected",
+                  }),
+                ],
+                pagination: { limit: 20, offset: 0, total: 1 },
+              } satisfies ListApplicationsResponse);
+            },
+          },
           { examinedCount: 3, statusChoices: [makeStatusChoice()] },
         );
 
@@ -10600,17 +10914,22 @@ describe("DashboardPage", () => {
         expect(
           within(choice).queryByTestId("gmail-status-choice-candidate-button"),
         ).not.toBeInTheDocument();
+        // Ticket f2cee54's second case again, reached by HER action rather
+        // than by the scan's: the row below moved, with no reload.
+        await waitFor(() => {
+          expect(screen.getByTestId("application-list")).toHaveTextContent("Rejected");
+        });
         expectNoBannedNarration("choice/picked");
       });
 
       /**
-       * ADVERSARIAL REVIEW FIX, ticket 8cbe57b: the pending count is
-       * `rows.length + statusChoices.length` server-side, and picking sets
-       * `status_applied_at`, which removes this message from
-       * `statusChoices` on the server. Before this fix, handlePickStatusChoice
-       * touched only `choiceDecisions` -- the button kept its pre-pick
-       * count until the next scan or reload even though she had just
-       * resolved the only thing left to decide about this email.
+       * ADVERSARIAL REVIEW FIX, ticket 8cbe57b: the pending count includes
+       * `statusChoices` server-side, and picking sets `status_applied_at`,
+       * which removes this message from `statusChoices` on the server. Before
+       * this fix, handlePickStatusChoice touched only `choiceDecisions` --
+       * the button kept its pre-pick count until the next scan or reload even
+       * though she had just resolved the only thing left to decide about this
+       * email.
        */
       it("decrements the pending count once she picks -- the server's count just dropped too", async () => {
         const onPickStatus = vi
@@ -10646,6 +10965,94 @@ describe("DashboardPage", () => {
         expect(button).toHaveTextContent("Update from email (4)");
       });
 
+      /**
+       * ADVERSARIAL REVIEW FIX, ticket 8cbe57b: a scan's completion fires its
+       * own `refreshPendingCount` (so newly-discovered work is reflected),
+       * with no generation guard against a decrement landing WHILE that read
+       * is still in flight. Without the fix, this sequence reads "(5) -> pick
+       * -> (4) -> the stale pre-pick read resolves -> back to (5)" -- the
+       * count ticking UP right after she made a decision, which is the one
+       * direction this number must never move on its own.
+       *
+       * Reproduced by leaving the scan-completion read deliberately
+       * unanswered until AFTER the pick has already decremented, then
+       * answering it with the number the server genuinely held before that
+       * pick -- proving the stale answer is discarded rather than merely
+       * "hasn't arrived yet".
+       */
+      it("a pending-count read still in flight when she picks does not undo that decrement once it resolves", async () => {
+        const pendingResolvers: Array<(response: Response) => void> = [];
+        vi.stubGlobal(
+          "fetch",
+          mockFetchForGmailSection(makeGmailSectionSearchRun(), {
+            onPendingCount: () =>
+              new Promise<Response>((resolve) => {
+                pendingResolvers.push(resolve);
+              }),
+            onScanStep: queuedScanSteps([
+              {
+                ok: true,
+                overrides: {
+                  complete: true,
+                  examinedCount: 3,
+                  statusChoices: [makeStatusChoice()],
+                },
+              },
+            ]),
+            onPickStatus: async (_candidateId: string, applicationId: string) =>
+              jsonResponse({
+                updated: true,
+                applicationId,
+                company: "Affirm",
+                role: "Staff Engineer",
+                status: "rejected",
+              }),
+          }),
+        );
+        render(<DashboardPage />);
+        const button = await screen.findByTestId("gmail-email-update-button");
+
+        // The mount-time read -- answered right away.
+        await waitFor(() => {
+          expect(pendingResolvers).toHaveLength(1);
+        });
+        const mountRead = pendingResolvers.shift();
+        if (!mountRead) throw new Error("mount-time pending-count read never reached fetch");
+        mountRead(jsonResponse({ pendingCount: 5 } satisfies EmailImportPendingCountResponse));
+        await waitFor(() => {
+          expect(button).toHaveTextContent("Update from email (5)");
+        });
+
+        // Run the scan to completion. Its own completion fires a SECOND
+        // pending-count read -- left deliberately unanswered.
+        fireEvent.click(button);
+        await waitFor(() => {
+          expect(screen.getByTestId("gmail-status-choice")).toBeInTheDocument();
+        });
+        await waitFor(() => {
+          expect(pendingResolvers).toHaveLength(1);
+        });
+
+        // Pick WHILE that second read is still in flight.
+        const choice = screen.getByTestId("gmail-status-choice");
+        fireEvent.click(within(choice).getAllByTestId("gmail-status-choice-candidate-button")[1]);
+        await waitFor(() => {
+          expect(button).toHaveTextContent("Update from email (4)");
+        });
+
+        // NOW the stale read answers, with the number the server actually
+        // held at the moment it was asked -- before this pick.
+        const staleRead = pendingResolvers.shift();
+        if (!staleRead) throw new Error("the scan-completion pending-count read never fired");
+        staleRead(jsonResponse({ pendingCount: 5 } satisfies EmailImportPendingCountResponse));
+        await act(async () => {
+          await Promise.resolve();
+        });
+
+        // It must have been discarded as stale, not applied.
+        expect(button).toHaveTextContent("Update from email (4)");
+      });
+
       it("reports a refused transition on the choice itself, without pretending anything changed", async () => {
         const onPickStatus = async () =>
           jsonResponse(
@@ -10677,12 +11084,16 @@ describe("DashboardPage", () => {
       });
 
       /**
-       * THE ESCAPE. Before this ticket an untitled rejection at a known
-       * employer CREATED a row; now it becomes a choice, so "none of these"
-       * has to remain reachable or the change would have removed her only way
-       * to record an application she never tracked.
+       * THE ESCAPE, and the one remaining call to the approve endpoint. An
+       * untitled rejection at a known employer becomes a choice, so "none of
+       * these" has to stay reachable or there would be no way to record an
+       * application she never tracked -- the silent-merge direction ticket
+       * a4a782c forbids.
+       *
+       * IT IS NOT THE APPROVAL GATE ticket 216a3b6 removed: the scan did not
+       * want to create this, she does.
        */
-      it("offers 'none of these' on an ambiguous choice, which adds a new application through the ordinary approve route", async () => {
+      it("offers 'none of these' on an ambiguous choice, which adds a new application and refreshes the list below", async () => {
         const onApprove = vi.fn().mockImplementation(async (candidateId: string) =>
           jsonResponse(
             {
@@ -10700,10 +11111,33 @@ describe("DashboardPage", () => {
             201,
           ),
         );
-        await renderAndScan(
-          { onApprove },
+        let listCalls = 0;
+        const button = await renderAndScan(
+          {
+            onApprove,
+            onPendingCount: async () =>
+              jsonResponse({ pendingCount: 5 } satisfies EmailImportPendingCountResponse),
+            onListApplications: async () => {
+              listCalls += 1;
+              const applications =
+                listCalls === 1
+                  ? [makeApplication({ id: "1", company: "Acme Co" })]
+                  : [
+                      makeApplication({ id: "1", company: "Acme Co" }),
+                      makeApplication({ id: "app-new", company: "Affirm", role: null }),
+                    ];
+              return jsonResponse({
+                applications,
+                pagination: { limit: 20, offset: 0, total: applications.length },
+              } satisfies ListApplicationsResponse);
+            },
+          },
           { examinedCount: 3, statusChoices: [makeStatusChoice()] },
         );
+
+        await waitFor(() => {
+          expect(button).toHaveTextContent("Update from email (5)");
+        });
 
         const choice = screen.getByTestId("gmail-status-choice");
         fireEvent.click(within(choice).getByTestId("gmail-status-choice-new-button"));
@@ -10720,7 +11154,215 @@ describe("DashboardPage", () => {
         expect(
           within(choice).queryByTestId("gmail-status-choice-candidate-button"),
         ).not.toBeInTheDocument();
+        // And the list below gained it, with no reload.
+        await waitFor(() => {
+          expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+        });
+        // The pending count drops too (review item 1.3 -- the pick path's
+        // decrement was tested and this one was not): this message is decided,
+        // which is exactly what removes it from the server's own pending set.
+        expect(button).toHaveTextContent("Update from email (4)");
         expectNoBannedNarration("choice/added-new");
+      });
+
+      /**
+       * THE FALSE SUCCESS 216a3b6's ADVERSARIAL REVIEW CAUGHT, pinned.
+       *
+       * `approveEmailImportCandidate` answers `ok: true` with
+       * `created: FALSE` for `already_tracked`/`already_approved` -- the
+       * route's own ruling that "it's already there" is the thing the user
+       * wanted to be true rather than an error. The inverted UI's first
+       * version branched on `result.ok` alone, so a dedupe hit or a stale
+       * double-press rendered **"Added as a new application."** for a create
+       * that did not happen -- a success claim on the one create path the
+       * inversion left standing.
+       *
+       * The per-row flow HAD a test for exactly this assertion ("renders an
+       * already-tracked duplicate without the Imported badge or any no-posting
+       * claim") and it was removed with the gate, which is how the behaviour
+       * moved out from under its only pin.
+       */
+      it("never claims 'added' when the server says the application was already there", async () => {
+        const onApprove = vi
+          .fn()
+          .mockImplementation(async () =>
+            jsonResponse(
+              { created: false, reason: "already_tracked", applicationId: "app-b" },
+              200,
+            ),
+          );
+        let listCalls = 0;
+        const button = await renderAndScan(
+          {
+            onApprove,
+            onPendingCount: async () =>
+              jsonResponse({ pendingCount: 5 } satisfies EmailImportPendingCountResponse),
+            onListApplications: async () => {
+              listCalls += 1;
+              return jsonResponse({
+                applications: [makeApplication({ id: "1", company: "Acme Co" })],
+                pagination: { limit: 20, offset: 0, total: 1 },
+              } satisfies ListApplicationsResponse);
+            },
+          },
+          { examinedCount: 3, statusChoices: [makeStatusChoice()] },
+        );
+
+        await waitFor(() => {
+          expect(button).toHaveTextContent("Update from email (5)");
+        });
+        const listCallsBefore = listCalls;
+
+        const choice = screen.getByTestId("gmail-status-choice");
+        fireEvent.click(within(choice).getByTestId("gmail-status-choice-new-button"));
+
+        await waitFor(() => {
+          expect(within(choice).getByTestId("gmail-status-choice-added")).toHaveAttribute(
+            "data-status",
+            "already",
+          );
+        });
+        expect(within(choice).getByTestId("gmail-status-choice-added")).toHaveTextContent(
+          "Already tracked -- this one's already on your list.",
+        );
+        // THE WHOLE CLAIM: never the create label for a create that did not
+        // happen.
+        expect(choice).not.toHaveTextContent("Added as a new application");
+
+        // Settled either way -- the choice IS decided, so the candidate
+        // buttons go and the server's pending count drops with them.
+        expect(
+          within(choice).queryByTestId("gmail-status-choice-candidate-button"),
+        ).not.toBeInTheDocument();
+        expect(button).toHaveTextContent("Update from email (4)");
+
+        // NO REFRESH: nothing changed, so there is nothing for the list below
+        // to learn. (Asserted after the count, which is the only event this
+        // path produces -- by then any refetch would have been issued.)
+        expect(listCalls).toBe(listCallsBefore);
+        expect(onApprove).toHaveBeenCalledTimes(1);
+        expectNoBannedNarration("choice/already-tracked");
+      });
+
+      /**
+       * The other outcome of the same shape: `already_approved` rather than
+       * `already_tracked`. One word apart on the wire and one sentence apart
+       * on screen, and both are "not a create".
+       */
+      it("says 'Already added.' when the server reports the candidate was already approved", async () => {
+        await renderAndScan(
+          {
+            onApprove: async () =>
+              jsonResponse(
+                { created: false, reason: "already_approved", applicationId: "app-b" },
+                200,
+              ),
+          },
+          { examinedCount: 3, statusChoices: [makeStatusChoice()] },
+        );
+
+        const choice = screen.getByTestId("gmail-status-choice");
+        fireEvent.click(within(choice).getByTestId("gmail-status-choice-new-button"));
+
+        await waitFor(() => {
+          expect(within(choice).getByTestId("gmail-status-choice-added")).toHaveAttribute(
+            "data-status",
+            "already",
+          );
+        });
+        expect(within(choice).getByTestId("gmail-status-choice-added")).toHaveTextContent(
+          "Already added.",
+        );
+        expect(choice).not.toHaveTextContent("Added as a new application");
+      });
+
+      /**
+       * THE 409 SWALLOW ON THE ADD PATH (review item 1.2 -- it lost its only
+       * pin with the removed per-row tests). `scan_already_running` is a race,
+       * not a server complaint: the button simply becomes clickable again, and
+       * no error is shown for something there is nothing to tell her about.
+       */
+      it("swallows a 409 scan_already_running on 'none of these', leaving the button clickable again", async () => {
+        let attempts = 0;
+        await renderAndScan(
+          {
+            onApprove: async () => {
+              attempts += 1;
+              if (attempts === 1) {
+                return jsonResponse({ error: "scan_already_running", message: "running" }, 409);
+              }
+              return jsonResponse(
+                {
+                  created: true,
+                  application: {
+                    id: "app-new",
+                    company: "Affirm",
+                    role: null,
+                    origin: "email",
+                    createdAt: "2026-12-22T00:00:00.000Z",
+                  },
+                  status: "rejected",
+                },
+                201,
+              );
+            },
+          },
+          { examinedCount: 3, statusChoices: [makeStatusChoice()] },
+        );
+
+        const choice = screen.getByTestId("gmail-status-choice");
+        const addButton = within(choice).getByTestId("gmail-status-choice-new-button");
+        fireEvent.click(addButton);
+
+        await waitFor(() => {
+          expect(attempts).toBe(1);
+        });
+        // Nothing said, nothing claimed, and the control is live again.
+        expect(within(choice).queryByTestId("gmail-status-choice-added")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("gmail-import-error")).not.toBeInTheDocument();
+        await waitFor(() => {
+          expect(within(choice).getByTestId("gmail-status-choice-new-button")).toBeEnabled();
+        });
+
+        // The retry is a normal click, not special-cased recovery.
+        fireEvent.click(within(choice).getByTestId("gmail-status-choice-new-button"));
+        await waitFor(() => {
+          expect(within(choice).getByTestId("gmail-status-choice-added")).toHaveAttribute(
+            "data-status",
+            "added",
+          );
+        });
+        expect(attempts).toBe(2);
+      });
+
+      it("shows an 'add it as a new application' failure on the choice, and leaves it retryable", async () => {
+        await renderAndScan(
+          {
+            onApprove: async () =>
+              jsonResponse(
+                { error: "candidate_not_found", message: "No such email-import candidate." },
+                404,
+              ),
+          },
+          { examinedCount: 3, statusChoices: [makeStatusChoice()] },
+        );
+
+        const choice = screen.getByTestId("gmail-status-choice");
+        fireEvent.click(within(choice).getByTestId("gmail-status-choice-new-button"));
+
+        await waitFor(() => {
+          expect(within(choice).getByTestId("gmail-status-choice-added")).toHaveAttribute(
+            "data-status",
+            "error",
+          );
+        });
+        expect(within(choice).getByTestId("gmail-status-choice-added")).toHaveTextContent(
+          "isn't available to import anymore",
+        );
+        // Never "Added as a new application" for a create the server refused.
+        expect(choice).not.toHaveTextContent("Added as a new application");
+        expect(within(choice).getByTestId("gmail-status-choice-new-button")).toBeEnabled();
+        expectNoBannedNarration("choice/add-failed");
       });
 
       /**
@@ -10736,12 +11378,12 @@ describe("DashboardPage", () => {
           { examinedCount: 4, statusUpdates: [makeStatusUpdate()] },
         );
 
-        expect(screen.getByTestId("gmail-check-status-line")).toBeInTheDocument();
+        expect(screen.getByTestId("gmail-import-report")).toBeInTheDocument();
 
         fireEvent.click(button);
 
-        expect(screen.queryByTestId("gmail-check-status-line")).not.toBeInTheDocument();
-        expect(screen.queryByTestId("gmail-import-found")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("gmail-import-report")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("gmail-import-created-item")).not.toBeInTheDocument();
         expect(button).toBeEnabled();
         expect(button).toHaveTextContent("Update from email");
         // The helper tooltip still labels the button after collapsing a
@@ -10757,7 +11399,7 @@ describe("DashboardPage", () => {
         expectNoBannedNarration("collapsed");
       });
 
-      it("shows no settled result line while the scan is still stepping -- a half-walked count must not read as the answer", async () => {
+      it("shows no report while the scan is still stepping -- a half-walked count must not read as the answer", async () => {
         const gated = gatedScanSteps();
         vi.stubGlobal(
           "fetch",
@@ -10775,7 +11417,7 @@ describe("DashboardPage", () => {
         await waitFor(() => {
           expect(screen.getByTestId("gmail-import-progress")).toBeInTheDocument();
         });
-        expect(screen.queryByTestId("gmail-check-status-line")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("gmail-import-report")).not.toBeInTheDocument();
 
         gated.resolveNext({
           ok: true,
@@ -10783,11 +11425,13 @@ describe("DashboardPage", () => {
         });
 
         await waitFor(() => {
-          expect(screen.getByTestId("gmail-check-status-line")).toBeInTheDocument();
+          expect(screen.getByTestId("gmail-import-report")).toBeInTheDocument();
         });
-        expect(screen.getByTestId("gmail-check-status-line")).toHaveTextContent(
-          "updated Dropbox -- Product Manager",
-        );
+        expect(
+          document.querySelector(
+            '[data-testid="gmail-import-report-line"][data-population="statuses"]',
+          ),
+        ).toHaveTextContent("Status changed on Dropbox -- Product Manager.");
       });
     });
   });
