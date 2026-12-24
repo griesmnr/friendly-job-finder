@@ -305,7 +305,7 @@ describe("readLayoutDefaults", () => {
       fontHalfPoints: 22,
       spaceBeforeTwips: 0,
       spaceAfterTwips: 120,
-      lineMultiple: 259 / 240,
+      line: { rule: "auto", multiple: 259 / 240 },
     });
   });
 
@@ -320,8 +320,14 @@ describe("readLayoutDefaults", () => {
 describe("estimateParagraphFill", () => {
   /** No styles part, no doc-default spacing: 11pt, single spaced, no gaps. */
   const model: DocxLayoutModel = {
-    defaults: { fontHalfPoints: 22, spaceBeforeTwips: 0, spaceAfterTwips: 0, lineMultiple: 1 },
+    defaults: {
+      fontHalfPoints: 22,
+      spaceBeforeTwips: 0,
+      spaceAfterTwips: 0,
+      line: { rule: "auto", multiple: 1 },
+    },
     styles: new Map(),
+    defaultStyle: undefined,
   };
 
   const only = (bodyXml: string) => {
@@ -369,21 +375,160 @@ describe("estimateParagraphFill", () => {
     // Both sides are the same style: both 10pt gaps suppressed.
     expect(
       estimateParagraphFill(only(bullet), 200, model, {
-        previousStyleId: "Bullet",
-        nextStyleId: "Bullet",
+        previous: { styleId: "Bullet" },
+        next: { styleId: "Bullet" },
       }).heightPt,
     ).toBeCloseTo(line, 6);
 
     // A different style above: that gap survives, the one below does not.
     expect(
       estimateParagraphFill(only(bullet), 200, model, {
-        previousStyleId: "Heading1",
-        nextStyleId: "Bullet",
+        previous: { styleId: "Heading1" },
+        next: { styleId: "Bullet" },
       }).heightPt,
     ).toBeCloseTo(10 + line, 6);
 
     // No neighbours at all -- the default -- suppresses nothing.
     expect(estimateParagraphFill(only(bullet), 200, model).heightPt).toBeCloseTo(10 + line + 10, 6);
+  });
+
+  it("does not suppress an UNSTYLED paragraph's spacing against NO neighbour", () => {
+    // THE `null === null` BUG. With one nullable string per side, "there is
+    // no paragraph that side" and "there is one with no w:pStyle" were the
+    // same value, so a pStyle-less paragraph matched itself against nothing
+    // and lost both gaps at the edges of its box: 11.5pt where Word gives
+    // 12 + 11.5 + 12. The doc comment asserted the opposite of the code.
+    const bare =
+      '<w:p><w:pPr><w:spacing w:before="240" w:after="240"/><w:contextualSpacing/></w:pPr>' +
+      `${run("Delivery lead")}</w:p>`;
+    expect(estimateParagraphFill(only(bare), 200, model).heightPt).toBeCloseTo(
+      12 + TEN_PT_LINE_HEIGHT_PT + 12,
+      6,
+    );
+  });
+
+  it("DOES suppress between two bare paragraphs, which share the default style", () => {
+    // The other half of the same distinction, and why the fix is a nested
+    // shape rather than a non-null check: two paragraphs with no w:pStyle
+    // ARE the same style -- both the default -- so Word suppresses between
+    // them. A fix that simply refused to match nulls would break this.
+    const bare =
+      '<w:p><w:pPr><w:spacing w:before="240" w:after="240"/><w:contextualSpacing/></w:pPr>' +
+      `${run("Delivery lead")}</w:p>`;
+    expect(
+      estimateParagraphFill(only(bare), 200, model, {
+        previous: { styleId: null },
+        next: { styleId: null },
+      }).heightPt,
+    ).toBeCloseTo(TEN_PT_LINE_HEIGHT_PT, 6);
+  });
+
+  it("takes w:line and w:lineRule from ONE source, never mixing two", () => {
+    // `w:line` and `w:lineRule` are one attribute pair on one element.
+    // Modelled as two independent fields, a paragraph's own
+    // `w:line="240" w:lineRule="auto"` filled only the multiple and FELL
+    // BACK to the style's `exact`: 40pt where Word renders 11.5.
+    const styles =
+      '<w:styles><w:style w:styleId="Fixed"><w:pPr>' +
+      '<w:spacing w:line="800" w:lineRule="exact"/></w:pPr></w:style></w:styles>';
+    const resolved = readLayoutModel(styles);
+    expect(resolved.styles.get("Fixed")?.line).toEqual({ rule: "exact", heightPt: 40 });
+
+    // The style alone: 800 twips = 40pt.
+    const styled = `<w:p><w:pPr><w:pStyle w:val="Fixed"/></w:pPr>${run("Delivery lead")}</w:p>`;
+    expect(estimateParagraphFill(only(styled), 200, resolved).heightPt).toBeCloseTo(40, 6);
+
+    // The paragraph overriding it back to single spacing must WIN, not
+    // have its "auto" ignored in favour of the style's "exact".
+    const overridden =
+      '<w:p><w:pPr><w:pStyle w:val="Fixed"/><w:spacing w:line="240" w:lineRule="auto"/></w:pPr>' +
+      `${run("Delivery lead")}</w:p>`;
+    expect(estimateParagraphFill(only(overridden), 200, resolved).heightPt).toBeCloseTo(
+      TEN_PT_LINE_HEIGHT_PT,
+      6,
+    );
+  });
+
+  it("lets a NEARER style's auto line rule beat a farther style's exact", () => {
+    // The same crossing, one link up the w:basedOn chain.
+    const styles =
+      "<w:styles>" +
+      '<w:style w:styleId="Fixed"><w:pPr><w:spacing w:line="800" w:lineRule="exact"/></w:pPr></w:style>' +
+      '<w:style w:styleId="Loose"><w:basedOn w:val="Fixed"/>' +
+      '<w:pPr><w:spacing w:line="240" w:lineRule="auto"/></w:pPr></w:style>' +
+      "</w:styles>";
+    expect(readLayoutModel(styles).styles.get("Loose")?.line).toEqual({
+      rule: "auto",
+      multiple: 1,
+    });
+  });
+
+  it("applies the w:default paragraph style to a paragraph that names none", () => {
+    // Word applies `<w:style w:default="1">` to every paragraph without a
+    // w:pStyle, so a bare paragraph and one that explicitly says Normal
+    // render identically. Measured at 20.4pt against 11.5pt before this.
+    const styles =
+      '<w:styles><w:style w:type="paragraph" w:default="1" w:styleId="Normal">' +
+      '<w:pPr><w:spacing w:before="180" w:after="180"/></w:pPr>' +
+      '<w:rPr><w:sz w:val="20"/></w:rPr></w:style></w:styles>';
+    const resolved = readLayoutModel(styles);
+    expect(resolved.defaultStyle).toMatchObject({ fontHalfPoints: 20, spaceBeforeTwips: 180 });
+
+    const bare = `<w:p>${'<w:r><w:t xml:space="preserve">Delivery lead</w:t></w:r>'}</w:p>`;
+    const explicit =
+      `<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr>` +
+      '<w:r><w:t xml:space="preserve">Delivery lead</w:t></w:r></w:p>';
+    const expected = 9 + TEN_PT_LINE_HEIGHT_PT + 9;
+    expect(estimateParagraphFill(only(bare), 200, resolved).heightPt).toBeCloseTo(expected, 6);
+    expect(estimateParagraphFill(only(explicit), 200, resolved).heightPt).toBeCloseTo(expected, 6);
+  });
+
+  it("falls back to the default style for a w:pStyle the part does not define", () => {
+    // Word does the same: an unresolvable style name lands on the default,
+    // not on nothing at all.
+    const styles =
+      '<w:styles><w:style w:type="paragraph" w:default="1" w:styleId="Normal">' +
+      '<w:rPr><w:sz w:val="20"/></w:rPr></w:style></w:styles>';
+    const resolved = readLayoutModel(styles);
+    const missing =
+      '<w:p><w:pPr><w:pStyle w:val="NoSuchStyle"/></w:pPr>' +
+      '<w:r><w:t xml:space="preserve">Delivery lead</w:t></w:r></w:p>';
+    expect(estimateParagraphFill(only(missing), 200, resolved).lineHeightPt).toBeCloseTo(
+      TEN_PT_LINE_HEIGHT_PT,
+      6,
+    );
+  });
+
+  it("carries a style's spaceBefore and spaceAfter into the measurement", () => {
+    // Fixture 4's Heading1 takes 12pt before and 3pt after from its style
+    // and nothing from the paragraph -- 12.65pt measured against 29.9pt
+    // resolved. That 17pt had no test until the re-review said so.
+    const styles =
+      '<w:styles><w:style w:styleId="Heading1"><w:pPr>' +
+      '<w:spacing w:before="240" w:after="60"/></w:pPr>' +
+      '<w:rPr><w:sz w:val="24"/></w:rPr></w:style></w:styles>';
+    const resolved = readLayoutModel(styles);
+    const heading =
+      '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>' +
+      '<w:r><w:t xml:space="preserve">Experience</w:t></w:r></w:p>';
+    const fill = estimateParagraphFill(only(heading), 504, resolved);
+    // 12pt before + one 12pt line at 1.15 + 3pt after.
+    expect(fill.lineHeightPt).toBeCloseTo(12 * 1.15, 6);
+    expect(fill.heightPt).toBeCloseTo(12 + 12 * 1.15 + 3, 6);
+  });
+
+  it("carries a style's RIGHT indent, not only its left", () => {
+    const styles =
+      '<w:styles><w:style w:styleId="Narrow"><w:pPr>' +
+      '<w:ind w:right="720"/></w:pPr></w:style></w:styles>';
+    const resolved = readLayoutModel(styles);
+    expect(resolved.styles.get("Narrow")?.indentRightTwips).toBe(720);
+    // 40 characters at 10pt is 200pt, against 200 - 36 = 164.
+    const styled =
+      '<w:p><w:pPr><w:pStyle w:val="Narrow"/></w:pPr>' +
+      '<w:r><w:rPr><w:sz w:val="20"/></w:rPr>' +
+      '<w:t xml:space="preserve">0123456789012345678901234567890123456789</w:t></w:r></w:p>';
+    expect(estimateParagraphFill(only(styled), 200, resolved).lines).toBe(2);
   });
 
   it("takes the tallest run in the paragraph as its line height", () => {
@@ -684,6 +829,59 @@ describe("compareTextBoxFill", () => {
   });
 });
 
+describe("measureTextBoxFill: what it hands each paragraph", () => {
+  const model: DocxLayoutModel = {
+    defaults: {
+      fontHalfPoints: 22,
+      spaceBeforeTwips: 0,
+      spaceAfterTwips: 0,
+      line: { rule: "auto", multiple: 1 },
+    },
+    styles: new Map(),
+    defaultStyle: undefined,
+  };
+
+  it("reads a NEIGHBOUR's style through the same w:pPrChange cut as its own", () => {
+    // The livePPr fix covered the paragraph's own properties and missed
+    // the neighbour scan beside it, so a sibling whose only w:pStyle sits
+    // inside a tracked properties change leaked that DELETED style into
+    // the comparison and suppressed spacing Word renders: 33pt where the
+    // answer is 43pt. One cut, used by both, or the two disagree about
+    // what a paragraph's style is.
+    const spaced =
+      '<w:p><w:pPr><w:pStyle w:val="Bullet"/>' +
+      '<w:spacing w:before="200" w:after="200"/><w:contextualSpacing/></w:pPr>' +
+      `${run("Delivery lead")}</w:p>`;
+    const neighbourWithDeletedStyle =
+      "<w:p><w:pPr>" +
+      '<w:pPrChange w:id="1" w:author="A"><w:pPr><w:pStyle w:val="Bullet"/></w:pPr></w:pPrChange>' +
+      `</w:pPr>${run("Delivery lead")}</w:p>`;
+    const xml = drawingBox({
+      autofit: "<a:noAutofit/>",
+      content: spaced + neighbourWithDeletedStyle,
+    });
+    const fill = measureTextBoxFill(xml, walkDocxParagraphs(xml), model)[0];
+    // 10pt before (first in the box, never suppressed) + 11.5 + 10pt after
+    // (the neighbour is NOT a Bullet) + the neighbour's own 11.5.
+    expect(fill?.contentHeightPt).toBeCloseTo(10 + 11.5 + 10 + 11.5, 6);
+  });
+
+  it("takes tallestLinePt as the MAXIMUM line in the box, not the last one", () => {
+    // It is the unit `borderline` is measured in, so reading the last
+    // paragraph's line instead of the tallest would quietly shrink the
+    // hedge on exactly the boxes that need it -- a 14pt name above 10pt
+    // contact lines is the shape of every header box we have seen.
+    const xml = drawingBox({
+      autofit: "<a:noAutofit/>",
+      content:
+        "<w:p><w:r><w:rPr><w:sz w:val=\"28\"/></w:rPr><w:t>Priya</w:t></w:r></w:p>" +
+        paragraph("Delivery lead"),
+    });
+    const fill = measureTextBoxFill(xml, walkDocxParagraphs(xml), model)[0];
+    expect(fill?.tallestLinePt).toBeCloseTo(14 * 1.15, 1);
+  });
+});
+
 // --------------------------------------------------------------------------
 // End to end, through the engine the route actually calls.
 // --------------------------------------------------------------------------
@@ -705,10 +903,30 @@ const LONG_HEADLINE =
   "across three consecutive product generations shipped on schedule and inside the approved " +
   "capital envelope, every single time.";
 
-function buildTextBoxResume(options: { autofit: string }): Buffer {
-  const content = `${paragraph(NAME)}${paragraph(ROLE)}`;
+/**
+ * 442 characters: the re-review's counterexample to a one-line hedge.
+ * Asserted below rather than trusted, like LONG_HEADLINE above.
+ */
+const MUCH_LONGER_HEADLINE =
+  "Senior delivery lead for hardware platform programmes, vendor and supplier management, " +
+  "executive risk reporting, multi-site launch readiness, and qualification gate ownership " +
+  "across three consecutive product generations shipped on schedule and inside the approved " +
+  "capital envelope, every single time, plus programme governance, supplier qualification " +
+  "audits, cross-site readiness reviews, and the quarterly executive steering committee pack.";
+
+function buildTextBoxResume(options: {
+  autofit: string;
+  /** Defaults to the 200x100pt box every other test here uses. */
+  extent?: string;
+  vmlStyle?: string;
+  content?: string;
+}): Buffer {
+  const content = options.content ?? `${paragraph(NAME)}${paragraph(ROLE)}`;
+  const vmlStyle = options.vmlStyle ?? "position:absolute;width:200pt;height:100pt";
+  const choice = drawingBox({ autofit: options.autofit, extent: options.extent, content });
+  const fallback = vmlBox({ style: vmlStyle, inset: "0,0,0,0", content });
   return buildTestDocxWithBody(
-    `<w:p><w:r><mc:AlternateContent><mc:Choice Requires="wps">${drawingBox({ autofit: options.autofit, content })}</mc:Choice><mc:Fallback>${vmlBox({ style: "position:absolute;width:200pt;height:100pt", inset: "0,0,0,0", content })}</mc:Fallback></mc:AlternateContent></w:r></w:p>${paragraph("Experience")}`,
+    `<w:p><w:r><mc:AlternateContent><mc:Choice Requires="wps">${choice}</mc:Choice><mc:Fallback>${fallback}</mc:Fallback></mc:AlternateContent></w:r></w:p>${paragraph("Experience")}`,
   );
 }
 
@@ -721,6 +939,7 @@ const ROLE_ANCHOR = {
 describe("applyApprovedTailoring: the fit report on the outcome", () => {
   it("the arithmetic these expectations rest on", () => {
     expect(LONG_HEADLINE).toHaveLength(300);
+    expect(MUCH_LONGER_HEADLINE).toHaveLength(441);
   });
 
   it("reports a fixed-height box the edit pushed over, with the numbers", () => {
@@ -815,6 +1034,41 @@ describe("applyApprovedTailoring: the fit report on the outcome", () => {
     expect(outcome.textBoxFit[0]?.paragraphIndexes).toEqual([1, 2]);
     expect(outcome.textBoxFit[0]?.linesBefore).toBe(2);
     expect(outcome.textBoxFit[0]?.linesAfter).toBe(3);
+  });
+
+  it("hedges a verdict the one-line rule would have called certain", () => {
+    // THE RE-REVIEW'S COUNTEREXAMPLE, reproduced end to end. A 300 -> 442
+    // character paragraph in a 220x136pt box overflows by 15.8pt -- more
+    // than one 12.65pt line, so the old one-line threshold called it
+    // certain -- and the same case reads `fits` at AVERAGE_ADVANCE_EM
+    // 0.45. Error grows with the amount of text added, so the threshold
+    // has to as well.
+    //
+    // 2794000 EMU = 220pt, 1727200 = 136pt. At the 11pt default each
+    // character is 5.5pt of advance: 300 chars is 8 wrapped lines of
+    // 12.65pt (101.2pt) and 442 chars is 12 (151.8pt), against 136pt.
+    const bytes = buildTextBoxResume({
+      autofit: "<a:noAutofit/>",
+      extent: '<wp:extent cx="2794000" cy="1727200"/>',
+      vmlStyle: "position:absolute;width:220pt;height:136pt",
+      content: `<w:p><w:r><w:t xml:space="preserve">${LONG_HEADLINE}</w:t></w:r></w:p>`,
+    });
+    const outcome = applyApprovedTailoring(bytes, [
+      {
+        actualAnchor: { part: "word/document.xml", paragraphIndex: 1, expectedText: LONG_HEADLINE },
+        replacementText: MUCH_LONGER_HEADLINE,
+      },
+    ]);
+    expect(outcome.refused).toEqual([]);
+    const change = outcome.textBoxFit[0];
+    expect(change?.verdict).toBe("overflows");
+    expect(change?.contentHeightBeforePt).toBeCloseTo(101.2, 1);
+    expect(change?.contentHeightAfterPt).toBeCloseTo(151.8, 1);
+    expect(change?.overflowPt).toBeCloseTo(15.8, 1);
+    // 15.8pt over is MORE than the 12.65pt line, so one line alone would
+    // have reported this as a settled answer. The content moved 50.6pt, so
+    // the tolerance is 12.65 + 5.06 = 17.7pt, and 15.8 is inside it.
+    expect(change?.borderline).toBe(true);
   });
 
   it("is empty for a document with no text box in it at all", () => {
