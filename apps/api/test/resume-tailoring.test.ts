@@ -181,9 +181,15 @@ describe("the request", () => {
     expect(schema).not.toMatch(/score|percent|improve[md]/i);
     expect(TAILORING_SCHEMA.properties.changes.items.additionalProperties).toBe(false);
     expect(TAILORING_PREAMBLE).toContain("DO NOT SCORE ANYTHING");
-    // And nothing in the schema models an insertion (Nicole, 2026-12-17:
-    // substitution only, and the shape must not model insertion at all).
-    expect(schema).not.toMatch(/insert|operation|after/i);
+    // THE SCHEMA NOW MODELS AN INSERTION, and this is the line that used to
+    // assert it must not (Nicole, 2026-12-17: substitution only). She
+    // reversed that herself on 2026-12-23 -- "if the tailoring is going to
+    // pull its weight, we have to allow insertion" -- once the engine had
+    // been validated on two real resumes (ticket 63dc09e). The SCORE ban
+    // above is untouched and is still checked on the same string: the model
+    // may now name an ACTION, and still may not assert an OUTCOME.
+    expect(schema).toMatch(/"insert_after"/);
+    expect(schema).toMatch(/"insertedText"/);
   });
 
   it("drops whitespace-only paragraphs but keeps every surviving index as its own", () => {
@@ -506,10 +512,14 @@ describe("a reply that cannot be used", () => {
   it("ignores any extra field a reply carries, including a score it was told not to send", () => {
     const [change] = parseTailoringResponse(
       textReply({
-        changes: [{ ...billingChange(), projectedScore: 91, operation: "insert_after" }],
+        // `operation` is no longer an extra field -- it is read (ticket
+        // 63dc09e) -- so the extras here are a score it was told not to
+        // send and a positional hint the shape has never had.
+        changes: [{ ...billingChange(), projectedScore: 91, insertAfterIndex: 4 }],
       }),
     ).changes;
     expect(Object.keys(change).sort()).toEqual([
+      "operation",
       "originalText",
       "paragraphIndex",
       "part",
@@ -546,11 +556,12 @@ describe("the positioning", () => {
     // Worth keeping and worth pinning; not worth calling the mechanism.
     expect(Object.keys(TAILORING_SCHEMA.properties)).toEqual(["positioning", "changes"]);
     expect(TAILORING_SCHEMA.required).toEqual(["positioning", "changes"]);
-    // Still no score and still no insertion, with a second top-level field
-    // in the schema (the guards above re-run against the new shape).
+    // Still no score, with a second top-level field in the schema (the
+    // guard above re-runs against the new shape). The insertion half of
+    // this assertion moved to the test above when ticket 63dc09e lifted
+    // that ban.
     const schema = JSON.stringify(TAILORING_SCHEMA);
     expect(schema).not.toMatch(/score|percent|improve[md]/i);
-    expect(schema).not.toMatch(/insert|operation|after/i);
   });
 
   it("tells the model to choose one position and write every change to serve it", () => {

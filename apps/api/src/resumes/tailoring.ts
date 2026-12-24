@@ -464,6 +464,10 @@ export const MAX_JOB_DESCRIPTION_CHARS = 20_000;
  * one a given idea is. What it still cannot do is write anything the code
  * does not then anchor, verify and bound itself: naming "insert_after" buys
  * the model a new PLACE to put text, never a new liberty about the text.
+ *
+ * And naming it is not how the code DECIDES what to do -- see
+ * parseTailoringResponse: the text field decides, and `operation` may only
+ * agree with it.
  */
 export const TAILORING_SCHEMA = {
   type: "object",
@@ -884,14 +888,6 @@ export function parseTailoringResponse(
     const record = entry as Record<string, unknown>;
     const { operation, part, paragraphIndex, originalText, replacementText, insertedText, reason } =
       record;
-    // THE OPERATION IS READ, NEVER INFERRED. A reply that names neither of
-    // the two is a shape error rather than a defaulted replacement: the
-    // defaulted answer would turn "add a bullet after paragraph 7" into
-    // "overwrite paragraph 7", which is the one mistake in this module that
-    // destroys something the user wrote.
-    if (operation !== "replace" && operation !== "insert_after") {
-      throw new TailoringError("invalid_shape", "operation is not a known operation");
-    }
     if (typeof part !== "string" || part === "") {
       throw new TailoringError("invalid_shape", "part is not a string");
     }
@@ -901,29 +897,58 @@ export function parseTailoringResponse(
     if (typeof originalText !== "string") {
       throw new TailoringError("invalid_shape", "originalText is not a string");
     }
-    // ONE FIELD, ONE MEANING, and the wrong one is a shape error rather
-    // than a quietly accepted synonym. Nothing is lost by being strict
-    // here: the schema names which field each operation takes, and a reply
-    // that puts a new bullet in `replacementText` has disagreed with the
-    // schema about more than a field name.
+
+    // ==================================================================
+    // WHICH OPERATION THIS IS: THE TEXT FIELD DECIDES, AND `operation`
+    // MAY ONLY AGREE WITH IT
+    // ==================================================================
+    //
+    // The schema REQUIRES `operation` -- a reply should name what it is
+    // doing, and asking for it is most of what makes the model consider the
+    // choice at all. The parser is nonetheless strict about CONTRADICTION
+    // and lenient about ABSENCE, and the asymmetry is deliberate.
+    //
+    // The dangerous answer is only ever reachable through
+    // `replacementText`, because that is the field that overwrites a
+    // paragraph the user wrote. A change carrying `insertedText` cannot
+    // become a replacement however it is labelled, and a change carrying
+    // `replacementText` cannot become an insertion -- so deriving the
+    // operation from the field costs nothing and closes the case where a
+    // reply simply omitted the label. What is NOT tolerated is the two
+    // disagreeing: a change that says "insert_after" while carrying
+    // `replacementText` has not told us which it meant, and guessing
+    // between them is precisely the overwrite this module must never make.
+    const hasReplacement = typeof replacementText === "string";
+    const hasInsertion = typeof insertedText === "string";
+    if (hasReplacement && hasInsertion) {
+      throw new TailoringError(
+        "invalid_shape",
+        "a change carries both replacementText and insertedText",
+      );
+    }
+    if (operation !== undefined && operation !== "replace" && operation !== "insert_after") {
+      throw new TailoringError("invalid_shape", "operation is not a known operation");
+    }
+    const impliedOperation: TailoringOperation = hasInsertion ? "insert_after" : "replace";
+    if (operation !== undefined && operation !== impliedOperation) {
+      throw new TailoringError("invalid_shape", `${operation} carries the other operation's text`);
+    }
+
+    // Built field by field on purpose: whatever else the reply carried --
+    // a score, a position, an ordering hint -- stops here.
     const base = {
       part,
       paragraphIndex,
       originalText,
       reason: typeof reason === "string" ? reason : "",
     };
-    if (operation === "insert_after") {
-      if (typeof insertedText !== "string") {
-        throw new TailoringError("invalid_shape", "insertedText is not a string");
-      }
-      // Built field by field on purpose: whatever else the reply carried --
-      // a score, a second text field, a position -- stops here.
-      return { ...base, operation: "insert_after", insertedText };
+    if (hasInsertion) {
+      return { ...base, operation: "insert_after", insertedText: insertedText as string };
     }
-    if (typeof replacementText !== "string") {
+    if (!hasReplacement) {
       throw new TailoringError("invalid_shape", "replacementText is not a string");
     }
-    return { ...base, operation: "replace", replacementText };
+    return { ...base, operation: "replace", replacementText: replacementText as string };
   });
 
   return { positioning: story, changes: rawChanges };

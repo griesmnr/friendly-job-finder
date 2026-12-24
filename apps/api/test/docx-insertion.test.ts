@@ -588,22 +588,44 @@ describe("parsing a reply that names an operation", () => {
     ]);
   });
 
-  it("rejects a reply with no operation, an unknown one, or the wrong text field", () => {
-    expect(() =>
-      parseTailoringResponse(reply([{ ...anchorFields, replacementText: "Reworded." }])),
-    ).toThrow(/operation is not a known operation/);
+  it("derives the operation from the text field when the reply omits the label", () => {
+    // STRICT ABOUT CONTRADICTION, LENIENT ABOUT ABSENCE. The overwrite is
+    // only ever reachable through `replacementText`, so a change carrying
+    // `insertedText` cannot become one however it is labelled -- and a reply
+    // that simply forgot the label still says unambiguously what it meant.
+    expect(
+      parseTailoringResponse(reply([{ ...anchorFields, replacementText: "Reworded." }])).changes,
+    ).toEqual([{ ...anchorFields, operation: "replace", replacementText: "Reworded." }]);
+    expect(
+      parseTailoringResponse(reply([{ ...anchorFields, insertedText: "A new bullet." }])).changes,
+    ).toEqual([{ ...anchorFields, operation: "insert_after", insertedText: "A new bullet." }]);
+  });
+
+  it("rejects an unknown operation, a label that disagrees with its text, and both texts at once", () => {
     expect(() =>
       parseTailoringResponse(
         reply([{ ...anchorFields, operation: "delete", replacementText: "Reworded." }]),
       ),
     ).toThrow(/operation is not a known operation/);
-    // Named the operation, used the other operation's field: a shape error,
-    // not a synonym this quietly accepts.
+    // Named one operation, carried the other's field: it has not said which
+    // it meant, and guessing between them is the overwrite this must never
+    // make.
     expect(() =>
       parseTailoringResponse(
         reply([{ ...anchorFields, operation: "insert_after", replacementText: "A new bullet." }]),
       ),
-    ).toThrow(/insertedText is not a string/);
+    ).toThrow(/insert_after carries the other operation's text/);
+    expect(() =>
+      parseTailoringResponse(
+        reply([
+          { ...anchorFields, operation: "replace", replacementText: "R.", insertedText: "I." },
+        ]),
+      ),
+    ).toThrow(/carries both replacementText and insertedText/);
+    // Neither field at all: the message this case has always had.
+    expect(() => parseTailoringResponse(reply([{ ...anchorFields }]))).toThrow(
+      /replacementText is not a string/,
+    );
   });
 });
 
