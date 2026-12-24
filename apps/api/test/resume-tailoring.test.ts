@@ -990,6 +990,43 @@ describe("the gap step", () => {
     expect(suggestions[0].reason).toBe("Leads with payments.");
   });
 
+  it("the gap it closes reaches the user through the production suggester", async () => {
+    // THE WIRING, pinned end to end. Everything else in this block tests
+    // resolveTailoringSuggestions directly with an analysis handed to it --
+    // which proves nothing about whether suggest() hands it one. A mutant
+    // that dropped the third argument at the one real call site killed no
+    // test at all until this existed, and the feature would then have
+    // shipped labelling nothing while every unit test stayed green.
+    const { client } = fakeClient(
+      textReply({
+        roleIntent: "Own the payment and billing services.",
+        currentPositioning: "Reads as a general backend engineer.",
+        gaps: [
+          {
+            requirement: "idempotent payment APIs",
+            priority: "high",
+            whyItMatters: "The posting names it in its first responsibility.",
+          },
+        ],
+        positioning: "Payments owner",
+        plan: ["Name the retry rewrite as idempotency work."],
+        changes: [
+          billingChange({
+            reason: "Leads with the payments work.",
+            addressesGap: "idempotent payment APIs",
+          }),
+        ],
+      }),
+    );
+    const outcome = await createClaudeTailoringSuggester(client).suggest(input());
+    expect(outcome.status).toBe("suggested");
+    if (outcome.status !== "suggested") return;
+    expect(outcome.gaps).toHaveLength(1);
+    expect(outcome.suggestions[0].reason).toBe(
+      "Leads with the payments work. Closes the gap: idempotent payment APIs",
+    );
+  });
+
   it("keeps the gap label on a suggestion that had to be RELOCATED", () => {
     // Nicole's rule is that a change which cannot go exactly where it was
     // asked goes nearby and is FLAGGED, never dropped -- and a flagged card
