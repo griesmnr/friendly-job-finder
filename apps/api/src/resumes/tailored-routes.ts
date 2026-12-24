@@ -153,10 +153,12 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
  *
  * THE FIGURE IS NO LONGER THAT SPIKE'S 5%. DEFAULT_TAILORING_LENGTH_PERCENT
  * is 40 as of ticket 67fb8ba, because under the then-current NEVER DROP rule
- * the only replacement that could fit in +5% was one saying the same things
- * in the same space: a reordering -- see that constant for Nicole's decision
- * and its reasoning. This route still chooses BOUNDED over unbounded, which is
- * the decision that lives here; the number itself lives with the engine.
+ * a replacement had to carry every fact of the original, so +5% of a
+ * 100-character bullet left room for one short word -- the only replacement
+ * that could fit was one saying the same things in the same space: a
+ * reordering -- see that constant for Nicole's decision and its reasoning.
+ * This route still chooses BOUNDED over unbounded, which is the decision that
+ * lives here; the number itself lives with the engine.
  *
  * Not a request parameter: "try a tighter version" is repeat tailoring,
  * which this ticket's scope explicitly excludes. The parameter already
