@@ -54,6 +54,56 @@
 // Re-running overwrites it; the committed copy is the run the ticket's
 // report quotes.
 //
+// ==========================================================================
+// WHAT THE TWO RUNS COMMITTED BESIDE THIS FILE ACTUALLY FOUND (2026-12-24)
+// ==========================================================================
+//
+// Measured against main at d1af340 -- AFTER bcef653 (REORDER AND RENAME,
+// NEVER DROP lifted) and 67fb8ba (length ceiling +5% -> +40%), and BEFORE
+// 76375b3 (a short-line floor on that cap). Nicole's 71->65 predates the
+// first two, so NOTHING BELOW IS A REPLAY OF HER RUN. It is the same shape
+// of run against the prompt that ships today.
+//
+// 1. THE CHEAP HYPOTHESIS IS CLEAN. The scorer reads the tailored document.
+//    Both runs: every new wording present in extractDocxText of the written
+//    bytes, zero untouched paragraphs disturbed, zero refusals. Pinned in
+//    test/tailoring-score-attribution.test.ts so it stays answered.
+//
+// 2. THE DROP DOES NOT REPRODUCE. Two independent suggestion sets, both net
+//    POSITIVE and up on all four sub-scores: run 1 +7.86 (58.02 -> 65.88),
+//    run 2 +5.44 (59.28 -> 64.72). Eleven of twelve single changes scored
+//    at or above baseline; the twelfth was -0.16.
+//
+// 3. AND THE SCORER'S OWN NOISE IS NEARLY THE SIZE OF THE EFFECT. Fifteen
+//    scoring calls over the SAME unmodified bytes returned totals spanning
+//    56.1 to 61.2 (sd 2.25), with per-component spreads of skillsMatch 4,
+//    experienceDepth 6, domainFit 8, keywordCoverage 4 points. Pair those
+//    samples as a before and an after and 32% of pairs show a drop of a
+//    point or more and 10% a drop of five -- on a document that did not
+//    change at all. That is exactly the comparison production makes: the
+//    "before" is READ FROM THE DATABASE and the "after" is a fresh call
+//    (findScoreProjectionInputsForUser: "THE BEFORE NUMBER IS READ, NEVER
+//    RECOMPUTED"). Three of Nicole's four sub-score drops (-6, -7, -8, -6)
+//    sit inside or at the edge of the spread measured here for the same
+//    sub-score on identical bytes.
+//
+// 4. THE ONE REPLICATED NEGATIVE IS A REWRITE THAT SAID LESS. In both runs
+//    the only suggestion to lower keywordCoverage (#9, -4.7 and -3.0) was
+//    the only one that SHORTENED its line (104 -> 95 chars both times). A
+//    sample of one per run, so it is a lead and not a result.
+//
+// 5. THE QUALITATIVE COMPLAINT REPRODUCES EXACTLY, AND IS THE REAL FINDING.
+//    Six and five suggestions over 25 tailorable paragraphs, ZERO additions
+//    in either run, after the model itself listed 12 and 10 gaps of which
+//    five and four were "high". Several changes are a single word
+//    ("import" -> "ingestion"). Nicole: "the word reordering is kind of
+//    nothing to me ... this is just not the degree of resume tailoring that
+//    I wanted", against ~15 with additions from the tool she built herself.
+//    The feature is not degrading her resume. It is barely touching it.
+//
+// Attribution tables, per-call samples and both suggestion sets are in
+// scripts/artifacts/35868e6-attribution*.json.
+//
 // THE RESUME AND POSTING ARE INVENTED -- see test/fixtures/
 // tailoring-attribution.ts, which also explains why they are calibrated to
 // the profile Nicole's run started from. Nothing is derived from the
