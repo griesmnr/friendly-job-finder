@@ -565,6 +565,12 @@ describe("a feature label that cannot be forgotten", () => {
       // hand-run live eval that prints its own per-call numbers and must
       // not need a database. It is not a code path any request reaches.
       join("scripts", "eval-tailoring-suggestions.ts"),
+      // Same reason again, added by ticket 35868e6: the attribution eval
+      // that measures where the tailoring score drop comes from. One
+      // hand-run invocation, printing its own per-call numbers and writing
+      // its samples to a committed artifact; no request reaches it, and it
+      // must not need a database to run from a worktree.
+      join("scripts", "eval-tailoring-score-attribution.ts"),
       // Defines it.
       join("src", "integrations", "anthropic", "usage.ts"),
     ];
