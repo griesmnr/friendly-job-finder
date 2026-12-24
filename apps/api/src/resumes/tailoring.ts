@@ -1749,8 +1749,11 @@ export function resolveTailoringSuggestions(
     contentOk: boolean;
   }
   const requestedAnchors: ParagraphAnchor[] = [];
-  const resolved = new Map<number, Resolved>();
-  const earlyRefusal = new Map<number, TailoringRefusalReason>();
+  // Plain arrays, not Maps -- every index is already known (0..changes.length)
+  // and a loop guard (`if (entry === undefined) return`) narrows the type
+  // without a non-null assertion, which this codebase's lint forbids.
+  const resolvedByIndex: (Resolved | undefined)[] = [];
+  const earlyRefusalByIndex: (TailoringRefusalReason | undefined)[] = [];
 
   changes.forEach((change, index) => {
     const requestedAnchor: ParagraphAnchor = {
@@ -1761,7 +1764,7 @@ export function resolveTailoringSuggestions(
     requestedAnchors[index] = requestedAnchor;
 
     if (!parts.has(change.part)) {
-      earlyRefusal.set(index, "unknown_part");
+      earlyRefusalByIndex[index] = "unknown_part";
       return;
     }
 
@@ -1781,7 +1784,8 @@ export function resolveTailoringSuggestions(
         target = matches[0];
         placement = "relocated";
       } else {
-        earlyRefusal.set(index, matches.length === 0 ? "unresolvable_anchor" : "ambiguous_anchor");
+        earlyRefusalByIndex[index] =
+          matches.length === 0 ? "unresolvable_anchor" : "ambiguous_anchor";
         return;
       }
     }
@@ -1793,7 +1797,7 @@ export function resolveTailoringSuggestions(
     if (change.operation === "insert_after" && target.endsSection === true) {
       const site = findInsertionSite(paragraphs, target);
       if (site === undefined) {
-        earlyRefusal.set(index, "no_insertion_site");
+        earlyRefusalByIndex[index] = "no_insertion_site";
         return;
       }
       target = site;
@@ -1807,9 +1811,11 @@ export function resolveTailoringSuggestions(
     ).trim();
     const budget = maxReplacementChars(target.text.length, input.lengthConstraint);
     const contentOk =
-      newText !== "" && !sameText(newText, target.text) && (budget === null || newText.length <= budget);
+      newText !== "" &&
+      !sameText(newText, target.text) &&
+      (budget === null || newText.length <= budget);
 
-    resolved.set(index, { requestedAnchor, target, placement, newText, contentOk });
+    resolvedByIndex[index] = { requestedAnchor, target, placement, newText, contentOk };
   });
 
   // ==========================================================================
@@ -1850,24 +1856,25 @@ export function resolveTailoringSuggestions(
   // every refusal in this module, visible to the user rather than silent.
   // ==========================================================================
   const claims = new Map<string, number[]>();
-  for (const [index, entry] of resolved) {
+  resolvedByIndex.forEach((entry, index) => {
+    if (entry === undefined) return;
     const id = tailoringSuggestionId(entry.target);
     const list = claims.get(id);
     if (list) list.push(index);
     else claims.set(id, [index]);
-  }
+  });
   const duplicates = new Set<number>();
   for (const indices of claims.values()) {
     if (indices.length <= 1) continue;
-    const viable = indices.filter((index) => resolved.get(index)!.contentOk);
+    const viable = indices.filter((index) => resolvedByIndex[index]?.contentOk === true);
     if (viable.length <= 1) continue;
     const asRequested = viable.filter(
-      (index) => resolved.get(index)!.placement === "as_requested",
+      (index) => resolvedByIndex[index]?.placement === "as_requested",
     );
     const pool = asRequested.length > 0 ? asRequested : viable;
     pool.sort((a, b) => {
-      const pa = resolved.get(a)!.requestedAnchor.paragraphIndex;
-      const pb = resolved.get(b)!.requestedAnchor.paragraphIndex;
+      const pa = resolvedByIndex[a]?.requestedAnchor.paragraphIndex ?? a;
+      const pb = resolvedByIndex[b]?.requestedAnchor.paragraphIndex ?? b;
       return pa !== pb ? pa - pb : a - b;
     });
     const winner = pool[0];
@@ -1885,7 +1892,7 @@ export function resolveTailoringSuggestions(
       refusals.push({ reason, requestedAnchor: requestedAnchors[index] });
     };
 
-    const early = earlyRefusal.get(index);
+    const early = earlyRefusalByIndex[index];
     if (early !== undefined) {
       refuse(early);
       return;
@@ -1895,7 +1902,15 @@ export function resolveTailoringSuggestions(
       return;
     }
 
-    const { requestedAnchor, target, placement, newText, contentOk } = resolved.get(index)!;
+    const entry = resolvedByIndex[index];
+    if (entry === undefined) {
+      // Unreachable: every change gets EITHER an earlyRefusal OR a resolved
+      // entry in phase 1 (see the forEach above), and the early-refusal
+      // branch just returned. Guarded rather than asserted (`!`) because
+      // this file's lint forbids non-null assertions.
+      throw new Error("resolveTailoringSuggestions: change resolved to neither outcome");
+    }
+    const { requestedAnchor, target, placement, newText, contentOk } = entry;
     if (!contentOk) {
       if (newText === "") {
         refuse(change.operation === "insert_after" ? "empty_insertion" : "empty_replacement");
