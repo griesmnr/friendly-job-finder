@@ -565,6 +565,185 @@ describe("anchoring: requested vs. actual", () => {
       ]);
     });
   });
+
+  describe("the headline rule, pinned directly (F1 of 90717d2's review)", () => {
+    // Mutating `const pool = asRequested.length > 0 ? asRequested : viable;`
+    // to `const pool = viable;` left the describe block above fully green,
+    // because section-end relocation always moves an insertion BACKWARD, so
+    // its requested index is always larger than its target's -- the
+    // paragraphIndex tie-break alone already picked the right winner there,
+    // for the wrong reason. This scenario does not go through section
+    // relocation at all: it forces a TEXT relocation FORWARD, so the only
+    // thing that can make `B` win is the as_requested-beats-relocated rule
+    // itself.
+    //
+    // A: requests paragraph 0, but quotes paragraph 5's text -- the text
+    // match is unique, so it resolves (relocated) to paragraph 5.
+    // B: requests paragraph 5 directly, quoting paragraph 5's own text --
+    // resolves as_requested, at paragraph 5.
+    // Both claim suggestionId "...#5". Under the real rule, B's direct claim
+    // wins in EITHER order. Under the mutant (no as_requested preference,
+    // smallest requested paragraphIndex wins outright), A's requested index
+    // (0) beats B's (5), so A wins instead -- in EITHER order, which is
+    // exactly backwards from what shipped.
+    const FORWARD_RELOCATION_PARAGRAPHS: ResumeParagraph[] = [
+      { part: "word/document.xml", paragraphIndex: 0, text: "Owned the support rotation." },
+      { part: "word/document.xml", paragraphIndex: 5, text: "Drove the Q3 roadmap review." },
+    ];
+    const textRelocatesForward: RawTailoringChange = {
+      operation: "replace",
+      part: "word/document.xml",
+      paragraphIndex: 0,
+      // Does not match paragraph 0's own text, but uniquely matches
+      // paragraph 5's -- a text relocation FORWARD, the opposite direction
+      // from every section-end relocation in this module.
+      originalText: "Drove the Q3 roadmap review.",
+      replacementText: "A's rewrite -- must NOT survive.",
+      reason: "r",
+    };
+    const asRequestedAtFive: RawTailoringChange = {
+      operation: "replace",
+      part: "word/document.xml",
+      paragraphIndex: 5,
+      originalText: "Drove the Q3 roadmap review.",
+      replacementText: "B's rewrite -- must survive.",
+      reason: "r",
+    };
+
+    it("keeps the direct request (B) and refuses the forward-relocated one (A), reword-first order", () => {
+      const { suggestions, refusals } = resolveTailoringSuggestions(
+        [textRelocatesForward, asRequestedAtFive],
+        input({ paragraphs: FORWARD_RELOCATION_PARAGRAPHS }),
+      );
+      expect(suggestions).toHaveLength(1);
+      expect(suggestions[0].replacementText).toBe("B's rewrite -- must survive.");
+      expect(suggestions[0].placement).toBe("as_requested");
+      expect(suggestions[0].suggestionId).toBe("word/document.xml#5");
+      expect(refusals).toEqual([
+        {
+          reason: "duplicate_anchor",
+          requestedAnchor: {
+            part: "word/document.xml",
+            paragraphIndex: 0,
+            expectedText: "Drove the Q3 roadmap review.",
+          },
+        },
+      ]);
+    });
+
+    it("keeps the SAME direct request (B) in the opposite order", () => {
+      // Same two changes, array order flipped. The mutant described above
+      // is order-independent in the wrong direction -- it keeps A in BOTH
+      // orders -- so simply checking "both orders agree" would not catch it.
+      // This test only passes when the SURVIVOR is B, not merely when the
+      // two orders agree with each other.
+      const { suggestions, refusals } = resolveTailoringSuggestions(
+        [asRequestedAtFive, textRelocatesForward],
+        input({ paragraphs: FORWARD_RELOCATION_PARAGRAPHS }),
+      );
+      expect(suggestions).toHaveLength(1);
+      expect(suggestions[0].replacementText).toBe("B's rewrite -- must survive.");
+      expect(suggestions[0].placement).toBe("as_requested");
+      expect(suggestions[0].suggestionId).toBe("word/document.xml#5");
+      expect(refusals).toEqual([
+        {
+          reason: "duplicate_anchor",
+          requestedAnchor: {
+            part: "word/document.xml",
+            paragraphIndex: 0,
+            expectedText: "Drove the Q3 roadmap review.",
+          },
+        },
+      ]);
+    });
+  });
+
+  describe("a failing contender must not cost the slot it never really claimed (F2 of 90717d2's review)", () => {
+    // Mutating `indices.filter((index) => resolvedByIndex[index]?.contentOk
+    // === true)` to `indices.slice()` also left every existing test green:
+    // without this guard, a change that is DOOMED anyway (empty, no-op, or
+    // too long) still occupies a seat in the duplicate vote, and can cost
+    // the ANCHOR to a change that would otherwise have succeeded there.
+    //
+    // Paragraph 2 ends the section. `emptyReplace` targets paragraph 1
+    // directly but with a blank replacement (refused `empty_replacement` on
+    // its own, regardless of anyone else). `insertAfterSectionEnd` targets
+    // paragraph 2, which relocates it back to paragraph 1 -- same
+    // suggestionId as `emptyReplace`, and a perfectly good insertion on its
+    // own. The real engine must keep the insertion; the mutant drops it too,
+    // because it lets `emptyReplace`'s mere PRESENCE at paragraph 1 win the
+    // duplicate vote (as_requested beats relocated) and marks the insertion
+    // `duplicate_anchor` -- even though `emptyReplace` was never going to
+    // produce a suggestion at all.
+    const SECTION_WITH_EMPTY_REWORD: ResumeParagraph[] = [
+      { part: "word/document.xml", paragraphIndex: 0, text: "Senior Infrastructure Engineer" },
+      { part: "word/document.xml", paragraphIndex: 1, text: "Reduced deploy time by half." },
+      {
+        part: "word/document.xml",
+        paragraphIndex: 2,
+        text: "Closed out the migration project.",
+        endsSection: true,
+      },
+    ];
+    const emptyReplace: RawTailoringChange = {
+      operation: "replace",
+      part: "word/document.xml",
+      paragraphIndex: 1,
+      originalText: "Reduced deploy time by half.",
+      replacementText: "   ",
+      reason: "r",
+    };
+    const insertAfterSectionEnd: RawTailoringChange = {
+      operation: "insert_after",
+      part: "word/document.xml",
+      paragraphIndex: 2,
+      originalText: "Closed out the migration project.",
+      insertedText: "Mentored two new hires through onboarding.",
+      reason: "r",
+    };
+
+    it("keeps the good relocated insertion beside the empty-replacement refusal, reword-first order", () => {
+      const { suggestions, refusals } = resolveTailoringSuggestions(
+        [emptyReplace, insertAfterSectionEnd],
+        input({ paragraphs: SECTION_WITH_EMPTY_REWORD }),
+      );
+      expect(suggestions).toHaveLength(1);
+      expect(suggestions[0].operation).toBe("insert_after");
+      expect(suggestions[0].placement).toBe("relocated");
+      expect(suggestions[0].actualAnchor.paragraphIndex).toBe(1);
+      expect(refusals).toEqual([
+        {
+          reason: "empty_replacement",
+          requestedAnchor: {
+            part: "word/document.xml",
+            paragraphIndex: 1,
+            expectedText: "Reduced deploy time by half.",
+          },
+        },
+      ]);
+    });
+
+    it("keeps the SAME good insertion in the opposite order", () => {
+      const { suggestions, refusals } = resolveTailoringSuggestions(
+        [insertAfterSectionEnd, emptyReplace],
+        input({ paragraphs: SECTION_WITH_EMPTY_REWORD }),
+      );
+      expect(suggestions).toHaveLength(1);
+      expect(suggestions[0].operation).toBe("insert_after");
+      expect(suggestions[0].placement).toBe("relocated");
+      expect(suggestions[0].actualAnchor.paragraphIndex).toBe(1);
+      expect(refusals).toEqual([
+        {
+          reason: "empty_replacement",
+          requestedAnchor: {
+            part: "word/document.xml",
+            paragraphIndex: 1,
+            expectedText: "Reduced deploy time by half.",
+          },
+        },
+      ]);
+    });
+  });
 });
 
 describe("the length constraint", () => {
