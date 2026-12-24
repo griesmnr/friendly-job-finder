@@ -18,7 +18,7 @@ import type { ScoredJobFields } from "../matching/scoring.js";
 import { MAX_SELECTED_RESUMES_FOR_SCORING } from "../resumes/config.js";
 import { sameApplication } from "../validation/applicationMatchKey.js";
 import { jobTitleKey } from "../validation/jobTitleKey.js";
-import { getPool } from "./client.js";
+import { getPool, isConnectionFailure } from "./client.js";
 import type {
   Application,
   ApplicationOrigin,
@@ -1245,6 +1245,9 @@ export async function createApplicationFromSearch(
     throw new Error("createApplicationFromSearch requires a non-empty jobUrl");
   }
   const client = await getPool().connect();
+  // See isConnectionFailure's doc comment (ticket 32b0e78): a client whose
+  // query timed out must be destroyed, not returned to the idle set.
+  let releaseError: Error | undefined;
   try {
     await client.query("BEGIN");
 
@@ -1374,12 +1377,25 @@ export async function createApplicationFromSearch(
     await client.query("COMMIT");
     return application;
   } catch (err) {
-    // A failed ROLLBACK (connection already gone) must not mask the
-    // original error, which is the one worth reporting.
-    await client.query("ROLLBACK").catch(() => {});
+    // Decided from the ORIGINAL error first; if it is already a connection
+    // failure the ROLLBACK below is skipped (it cannot succeed on a dead
+    // socket), and if ROLLBACK itself fails with one instead, THAT decides
+    // the release -- see src/applications/delete.ts's deleteApplication for
+    // the full reasoning (ticket 32b0e78) and isConnectionFailure's doc
+    // comment for the rule. A failed ROLLBACK must not mask the original
+    // error as the one THROWN, which is why it is still `err` below.
+    if (isConnectionFailure(err)) {
+      releaseError = err;
+    } else {
+      await client.query("ROLLBACK").catch((rollbackErr: unknown) => {
+        if (isConnectionFailure(rollbackErr)) {
+          releaseError = rollbackErr;
+        }
+      });
+    }
     throw err;
   } finally {
-    client.release();
+    client.release(releaseError);
   }
 }
 
@@ -1831,6 +1847,9 @@ export async function markApplicationNotInterested(
   applicationId: string,
 ): Promise<MarkApplicationNotInterestedResult> {
   const client = await getPool().connect();
+  // See isConnectionFailure's doc comment (ticket 32b0e78): a client whose
+  // query timed out must be destroyed, not returned to the idle set.
+  let releaseError: Error | undefined;
   try {
     await client.query("BEGIN");
 
@@ -1876,12 +1895,24 @@ export async function markApplicationNotInterested(
     await client.query("COMMIT");
     return { ok: true, event: mapStatusEventRow(inserted.rows[0]) };
   } catch (err) {
-    // A failed ROLLBACK (connection already gone) must not mask the
-    // original error, which is the one worth reporting.
-    await client.query("ROLLBACK").catch(() => {});
+    // See src/applications/delete.ts's deleteApplication for the full
+    // reasoning (ticket 32b0e78) and isConnectionFailure's doc comment for
+    // the rule: decide from the ORIGINAL error first; skip ROLLBACK when it
+    // is already a connection failure, otherwise let a ROLLBACK that fails
+    // with ONE decide instead. A failed ROLLBACK must not mask the original
+    // error as the one THROWN, which is why it is still `err` below.
+    if (isConnectionFailure(err)) {
+      releaseError = err;
+    } else {
+      await client.query("ROLLBACK").catch((rollbackErr: unknown) => {
+        if (isConnectionFailure(rollbackErr)) {
+          releaseError = rollbackErr;
+        }
+      });
+    }
     throw err;
   } finally {
-    client.release();
+    client.release(releaseError);
   }
 }
 
@@ -2135,6 +2166,9 @@ export async function upsertSearchPreferences(
 ): Promise<SearchPreferences> {
   const { keys, titles } = titlesByKey(input.titleInclude);
   const client = await getPool().connect();
+  // See isConnectionFailure's doc comment (ticket 32b0e78): a client whose
+  // query timed out must be destroyed, not returned to the idle set.
+  let releaseError: Error | undefined;
   try {
     await client.query("BEGIN");
     const result = await client.query<SearchPreferencesRow>(
@@ -2190,12 +2224,25 @@ export async function upsertSearchPreferences(
     await client.query("COMMIT");
     return mapSearchPreferencesRow(result.rows[0]);
   } catch (err) {
-    // Same posture as linkPendingResumeToUser below: a failed ROLLBACK
-    // (connection already gone) must not mask the original error.
-    await client.query("ROLLBACK").catch(() => {});
+    // See src/applications/delete.ts's deleteApplication for the full
+    // reasoning (ticket 32b0e78) and isConnectionFailure's doc comment for
+    // the rule: decide from the ORIGINAL error first; skip ROLLBACK when it
+    // is already a connection failure, otherwise let a ROLLBACK that fails
+    // with one decide instead. Same posture as linkPendingResumeToUser
+    // below either way: a failed ROLLBACK must not mask the original error
+    // as the one THROWN.
+    if (isConnectionFailure(err)) {
+      releaseError = err;
+    } else {
+      await client.query("ROLLBACK").catch((rollbackErr: unknown) => {
+        if (isConnectionFailure(rollbackErr)) {
+          releaseError = rollbackErr;
+        }
+      });
+    }
     throw err;
   } finally {
-    client.release();
+    client.release(releaseError);
   }
 }
 
@@ -2762,6 +2809,9 @@ export async function linkPendingResumeToUser(
   userId: string,
 ): Promise<string | null> {
   const client = await getPool().connect();
+  // See isConnectionFailure's doc comment (ticket 32b0e78): a client whose
+  // query timed out must be destroyed, not returned to the idle set.
+  let releaseError: Error | undefined;
   try {
     await client.query("BEGIN");
     // Serialises concurrent callbacks for THIS user, and only this user --
@@ -2783,12 +2833,25 @@ export async function linkPendingResumeToUser(
     await client.query("COMMIT");
     return result.rows.length > 0 ? result.rows[0].id : null;
   } catch (err) {
-    // Same posture as createApplicationFromSearch above: a failed ROLLBACK
-    // (connection already gone) must not mask the original error.
-    await client.query("ROLLBACK").catch(() => {});
+    // See src/applications/delete.ts's deleteApplication for the full
+    // reasoning (ticket 32b0e78) and isConnectionFailure's doc comment for
+    // the rule: decide from the ORIGINAL error first; skip ROLLBACK when it
+    // is already a connection failure, otherwise let a ROLLBACK that fails
+    // with one decide instead. Same posture as createApplicationFromSearch
+    // above either way: a failed ROLLBACK must not mask the original error
+    // as the one THROWN.
+    if (isConnectionFailure(err)) {
+      releaseError = err;
+    } else {
+      await client.query("ROLLBACK").catch((rollbackErr: unknown) => {
+        if (isConnectionFailure(rollbackErr)) {
+          releaseError = rollbackErr;
+        }
+      });
+    }
     throw err;
   } finally {
-    client.release();
+    client.release(releaseError);
   }
 }
 
@@ -3511,6 +3574,9 @@ export async function setSelectedResumesForScoring(
   }
 
   const client = await getPool().connect();
+  // See isConnectionFailure's doc comment (ticket 32b0e78): a client whose
+  // query timed out must be destroyed, not returned to the idle set.
+  let releaseError: Error | undefined;
   try {
     await client.query("BEGIN");
 
@@ -3547,10 +3613,26 @@ export async function setSelectedResumesForScoring(
     await client.query("COMMIT");
     return { ok: true, resumes: result.rows.map(mapResumeRow) };
   } catch (err) {
-    await client.query("ROLLBACK");
+    // See src/applications/delete.ts's deleteApplication for the full
+    // reasoning (ticket 32b0e78) and isConnectionFailure's doc comment for
+    // the rule: decide from the ORIGINAL error first; skip ROLLBACK when it
+    // is already a connection failure, otherwise let a ROLLBACK that fails
+    // with one decide instead. This site's ROLLBACK previously had no
+    // masking guard at all (unlike every other site in this file) --
+    // review fix 2026-12-24 adds one here too, for the same reason: a
+    // failed ROLLBACK must not mask the original error as the one THROWN.
+    if (isConnectionFailure(err)) {
+      releaseError = err;
+    } else {
+      await client.query("ROLLBACK").catch((rollbackErr: unknown) => {
+        if (isConnectionFailure(rollbackErr)) {
+          releaseError = rollbackErr;
+        }
+      });
+    }
     throw err;
   } finally {
-    client.release();
+    client.release(releaseError);
   }
 }
 
@@ -4220,6 +4302,9 @@ export async function insertCurrentTailoredResume(
   input: InsertTailoredResumeInput,
 ): Promise<TailoredResume | null> {
   const client = await getPool().connect();
+  // See isConnectionFailure's doc comment (ticket 32b0e78): a client whose
+  // query timed out must be destroyed, not returned to the idle set.
+  let releaseError: Error | undefined;
   try {
     await client.query("BEGIN");
 
@@ -4257,12 +4342,25 @@ export async function insertCurrentTailoredResume(
     await client.query("COMMIT");
     return mapTailoredResumeRow(inserted.rows[0]);
   } catch (err) {
-    // A failed ROLLBACK (connection already gone) must not mask the
-    // original error, which is the one worth reporting.
-    await client.query("ROLLBACK").catch(() => {});
+    // See src/applications/delete.ts's deleteApplication for the full
+    // reasoning (ticket 32b0e78) and isConnectionFailure's doc comment for
+    // the rule: decide from the ORIGINAL error first; skip ROLLBACK when it
+    // is already a connection failure, otherwise let a ROLLBACK that fails
+    // with one decide instead. A failed ROLLBACK must not mask the
+    // original error as the one THROWN, which is why it is still `err`
+    // below.
+    if (isConnectionFailure(err)) {
+      releaseError = err;
+    } else {
+      await client.query("ROLLBACK").catch((rollbackErr: unknown) => {
+        if (isConnectionFailure(rollbackErr)) {
+          releaseError = rollbackErr;
+        }
+      });
+    }
     throw err;
   } finally {
-    client.release();
+    client.release(releaseError);
   }
 }
 
