@@ -1,6 +1,7 @@
 import { strFromU8, unzipSync } from "fflate";
 import { describe, expect, it } from "vitest";
 import { applyApprovedTailoring } from "../src/resumes/docx-edit.js";
+import { stripClonedPPr } from "../src/resumes/docx-insert.js";
 import {
   DOCUMENT_XML_PART,
   extractDocxParagraphs,
@@ -312,6 +313,65 @@ describe("the inserted bullet wears middle-bullet formatting", () => {
     expect(added).toContain('w:left="1440"');
     expect(added).not.toContain('w:left="720"');
     expect(written.applied[0].donorSource).toContain("ilvl=1");
+  });
+
+  it("never clones a w:sectPr, even when the donor shape is the one carrying it", () => {
+    // Cloning a section break would DUPLICATE THE SECTION -- a different
+    // failure from inserting after one, and reachable by a different route:
+    // the refusal above protects the ANCHOR, and this protects the DONOR,
+    // which is a different paragraph by design (ticket 8d85c3d).
+    const sectPr = '<w:sectPr><w:cols w:num="2"/></w:sectPr>';
+    const withSectPr = `${bulletPPr({ numId: 13 }).replace("</w:pPr>", "")}${sectPr}</w:pPr>`;
+    const body = [
+      paragraph("Senior Platform Engineer, Northwind Systems"),
+      paragraph("Owned billing.", bulletPPr({ numId: 13, before: 240 })),
+      // The modal interior shape, and the one carrying the section break.
+      paragraph("Ledger service.", withSectPr),
+      paragraph("Reconciliation jobs.", bulletPPr({ numId: 13 })),
+      paragraph("Mentored engineers.", bulletPPr({ numId: 13, after: 240 })),
+      paragraph("Skills"),
+    ].join("");
+    const docx = buildTestDocxWithBody(body);
+    const sectionsBefore = (documentXmlOf(docx).match(/<w:sectPr/g) ?? []).length;
+
+    const written = applyApprovedTailoring(docx, [
+      { actualAnchor: anchorFor(docx, 3), insertedText: "Added beside a section break." },
+    ]);
+    expect(written.refused).toEqual([]);
+    const added = insertedParagraphXml(
+      docx,
+      written.bytes as Buffer,
+      "Added beside a section break.",
+    );
+
+    // The donor WAS the section-break-bearing bullet, and the clone kept its
+    // formatting without its section break.
+    expect(added).not.toContain("w:sectPr");
+    expect(added).toContain('<w:numId w:val="13"/>');
+    expect((documentXmlOf(written.bytes as Buffer).match(/<w:sectPr/g) ?? []).length).toBe(
+      sectionsBefore,
+    );
+  });
+
+  it("strips exactly two children from a cloned pPr, and nothing else", () => {
+    // The whole list, stated once: a section break (duplicating the section)
+    // and a tracked properties change (attributing a revision to a paragraph
+    // that did not exist when it was made). Everything else is formatting the
+    // author chose and the new paragraph should wear.
+    const kept = '<w:pPr><w:pStyle w:val="ListParagraph"/><w:ind w:left="720"/>';
+    const change =
+      '<w:pPrChange w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z">' +
+      '<w:pPr><w:ind w:left="0"/></w:pPr></w:pPrChange>';
+    const section = '<w:sectPr><w:cols w:num="2"/></w:sectPr>';
+    const stripped = stripClonedPPr(`${kept}${section}${change}</w:pPr>`);
+    expect(stripped.stripped).toEqual(["w:sectPr", "w:pPrChange"]);
+    expect(stripped.xml).toBe(`${kept}</w:pPr>`);
+
+    // Nothing to clone is null rather than an empty element.
+    expect(stripClonedPPr(null).xml).toBeNull();
+    expect(
+      stripClonedPPr('<w:pPr><w:sectPr><w:cols w:num="2"/></w:sectPr></w:pPr>').xml,
+    ).toBeNull();
   });
 
   it("clones the paragraph's live properties, not a tracked revision of them", () => {
