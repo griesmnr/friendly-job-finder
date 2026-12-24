@@ -991,17 +991,32 @@ describe("POST /resumes -- .docx only, enforced server-side (ticket 87295d9)", (
 // justified raising it, and the measurement above is direct evidence it
 // was never the bottleneck.
 //
-// REAL_SOCKET_TEST_TIMEOUT_MS is NEW, at a modest 15,000ms (3x the
-// vitest default) -- defence in depth only, since every run so far
-// (both the reviewer's and this verification) used well under it even
-// at load heavier than db21f9b's original reproduction. 15s is "cheap
-// test plus modest headroom," not "leave the burn and raise the
-// ceiling": the burn it would have been hiding is gone, so there is
-// nothing left for a larger number to paper over. (Precedent for a
-// budget this size already exists in this repo --
+// REAL_SOCKET_TEST_TIMEOUT_MS is NEW, at a modest 15,000ms -- defence
+// in depth only, since every run so far (both the reviewer's and this
+// verification) used well under it even at load heavier than db21f9b's
+// original reproduction. 15s is "cheap test plus modest headroom," not
+// "leave the burn and raise the ceiling": the burn it would have been
+// hiding is gone, so there is nothing left for a larger number to
+// paper over.
+//
+// WHY 15,000 SPECIFICALLY, and this is the real derivation rather than
+// "3x the vitest default" (db21f9b's re-review, 2026-12-24): it must
+// sit ABOVE readOneResponse's own 5,000ms socket guard. A hung socket
+// wait should fire the INNER guard first, so the failure reports its
+// specific "timed out waiting for an HTTP response" rather than being
+// pre-empted by vitest's generic "Test timed out in Nms", which says
+// nothing about where it hung. An outer budget at or below the inner
+// one makes the inner guard unreachable -- which is exactly the defect
+// ticket 340ed9b records in upload-limits.test.ts, where inner guards
+// of 6,000ms and 12,000ms sit inside a 5,000ms test budget and
+// therefore can never fire. Any change to either number has to keep
+// outer > inner.
+//
+// (Precedent for a budget this size already exists in this repo --
 // applybot-egress.test.ts and applybot-crash-retry.test.ts use
 // 30s-180s per-test budgets -- so 15s is not reaching for an unusual
-// tool, just a modest one.)
+// tool, just a modest one. But precedent is the weaker argument; the
+// ordering above is the reason.)
 // --------------------------------------------------------------------------
 
 /**
