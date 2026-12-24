@@ -67,12 +67,6 @@ import {
   MATCH_SCORE_COMPONENT_KEYS,
   MATCH_SCORE_COMPONENT_WEIGHTS,
 } from "@friendly-job-finder/shared";
-import {
-  ATTRIBUTION_JOB,
-  ATTRIBUTION_JOB_DESCRIPTION,
-  ATTRIBUTION_RESUME_PARAGRAPHS,
-  buildAttributionResumeDocx,
-} from "../test/fixtures/tailoring-attribution.js";
 import { createAnthropicClientFromEnv } from "../src/integrations/anthropic/client.js";
 import { noopUsageRecorder } from "../src/integrations/anthropic/usage.js";
 import { type ScoredJobFields, createClaudeScoreJob } from "../src/matching/scoring.js";
@@ -84,12 +78,14 @@ import {
   type TailoringSuggestion,
   createClaudeTailoringSuggester,
 } from "../src/resumes/tailoring.js";
+import {
+  ATTRIBUTION_JOB,
+  ATTRIBUTION_JOB_DESCRIPTION,
+  ATTRIBUTION_RESUME_PARAGRAPHS,
+  buildAttributionResumeDocx,
+} from "../test/fixtures/tailoring-attribution.js";
 
-const DEFAULT_ARTIFACT_PATH = resolve(
-  import.meta.dirname,
-  "artifacts",
-  "35868e6-attribution.json",
-);
+const DEFAULT_ARTIFACT_PATH = resolve(import.meta.dirname, "artifacts", "35868e6-attribution.json");
 
 /** What one scored variant records. `components` is never null in a usable
  * sample -- ScoredJobFields is all-null or all-populated -- so a null here
@@ -212,8 +208,8 @@ function mean(values: number[]): number {
 }
 
 function meanComponents(samples: Sample[]): MatchScoreComponents | null {
-  const usable = samples.filter((s): s is Sample & { components: MatchScoreComponents } =>
-    s.components !== null,
+  const usable = samples.filter(
+    (s): s is Sample & { components: MatchScoreComponents } => s.components !== null,
   );
   if (usable.length === 0) return null;
   return Object.fromEntries(
@@ -251,7 +247,13 @@ async function scoreVariant(
       result = await score(ATTRIBUTION_JOB);
     } catch (err) {
       console.log(`  ${variant} run ${run + 1}: FAILED (${(err as Error).name})`);
-      samples.push({ variant, matchScore: null, components: null, levelFit: null, rationale: null });
+      samples.push({
+        variant,
+        matchScore: null,
+        components: null,
+        levelFit: null,
+        rationale: null,
+      });
       continue;
     }
     samples.push({
@@ -271,7 +273,8 @@ function numberArg(args: string[], flag: string, fallback: number): number {
   const index = args.indexOf(flag);
   if (index === -1) return fallback;
   const value = Number(args[index + 1]);
-  if (!Number.isInteger(value) || value < 0) throw new Error(`${flag} must be a non-negative integer`);
+  if (!Number.isInteger(value) || value < 0)
+    throw new Error(`${flag} must be a non-negative integer`);
   return value;
 }
 
@@ -419,7 +422,9 @@ async function main(): Promise<void> {
   console.log(
     `baseline: mean total ${baselineTotal.toFixed(2)}, samples [${spread.join(", ")}], spread ${Math.max(...spread) - Math.min(...spread)}`,
   );
-  console.log(`baseline mean components: ${MATCH_SCORE_COMPONENT_KEYS.map((k) => `${k}=${baseline[k].toFixed(1)}`).join(" ")}`);
+  console.log(
+    `baseline mean components: ${MATCH_SCORE_COMPONENT_KEYS.map((k) => `${k}=${baseline[k].toFixed(1)}`).join(" ")}`,
+  );
   // THE NOISE FLOOR, PRINTED NEXT TO THE SIGNAL. Every delta below has to
   // be read against the spread of the SAME bytes scored repeatedly: a move
   // inside this band is not evidence of anything the suggestions did.
@@ -454,7 +459,10 @@ async function main(): Promise<void> {
   console.log("");
   const individual: Array<{ id: string; delta: number }> = [];
   for (const suggestion of suggestions) {
-    const delta = row(`${suggestion.suggestionId} [${suggestion.operation}]`, suggestion.suggestionId);
+    const delta = row(
+      `${suggestion.suggestionId} [${suggestion.operation}]`,
+      suggestion.suggestionId,
+    );
     if (delta !== null) individual.push({ id: suggestion.suggestionId, delta });
   }
 
@@ -464,7 +472,9 @@ async function main(): Promise<void> {
     const worst = [...individual].sort((a, b) => a.delta - b.delta)[0];
     const biggest = [...individual].sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta))[0];
     console.log("\n=== SHAPE OF THE DISTRIBUTION ===");
-    console.log(`  ${negative.length} of ${individual.length} single changes scored BELOW baseline`);
+    console.log(
+      `  ${negative.length} of ${individual.length} single changes scored BELOW baseline`,
+    );
     console.log(`  sum of single-change deltas: ${sum.toFixed(2)}`);
     console.log(`  all-changes-at-once delta:   ${allDelta.toFixed(2)}`);
     console.log(`  most negative single change: ${worst.id} at ${worst.delta.toFixed(2)}`);
@@ -480,9 +490,7 @@ async function main(): Promise<void> {
     // all-at-once delta would agree. They do not have to, and the ratio is
     // what says whether the scorer is reading the document as a whole or
     // tallying its lines.
-    console.log(
-      `  additivity: sum/all = ${allDelta === 0 ? "n/a" : (sum / allDelta).toFixed(2)}x`,
-    );
+    console.log(`  additivity: sum/all = ${allDelta === 0 ? "n/a" : (sum / allDelta).toFixed(2)}x`);
   }
 
   const artifact: Artifact = {
