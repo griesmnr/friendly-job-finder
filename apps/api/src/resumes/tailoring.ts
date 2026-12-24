@@ -410,12 +410,15 @@ export interface TailoringRefusal {
  * How far a replacement may exceed the paragraph it replaces.
  *
  * `within_percent` with `percent: 0` means "never longer than the
- * original". The figure production runs at is
- * DEFAULT_TAILORING_LENGTH_PERCENT, which is 40 rather than spike 7506927's
- * 5 -- see that constant. This is the parameter behind epic step 8's
- * "try a tighter version" -- the rerun UI is a different ticket, but the
- * parameter is built now because retrofitting it means a second prompt
- * (ticket ee665fb, scope).
+ * original" -- EXACTLY, including for a short paragraph: maxReplacementChars
+ * carves this value out ahead of TAILORING_LENGTH_FLOOR_CHARS (ticket
+ * 76375b3) on purpose, because this is the one case that means "give me
+ * zero growth," which a fixed-headroom floor exists to work against. The
+ * figure production runs at is DEFAULT_TAILORING_LENGTH_PERCENT, which is
+ * 40 rather than spike 7506927's 5 -- see that constant. This is the
+ * parameter behind epic step 8's "try a tighter version" -- the rerun UI is
+ * a different ticket, but the parameter is built now because retrofitting
+ * it means a second prompt (ticket ee665fb, scope).
  */
 export type TailoringLengthConstraint =
   | { mode: "unbounded" }
@@ -466,11 +469,20 @@ export type TailoringLengthConstraint =
  *    plainly rather than left implicit, per this file's own "DO NOT
  *    OVERSTATE IT" precedent (TAILORING_SCHEMA's property-order note).
  *    (test/resume-tailoring.test.ts measures ONE hand-authored reply,
- *    written while NEVER DROP still held: 6 of 14 survive at +5% against
- *    12 of 14 at +40%. DO NOT QUOTE THAT AS "ABOUT HALF" or as a general
- *    figure -- two of its eight refusals are over budget by exactly one
- *    character, so a differently typed fixture of the same changes reads
- *    differently, and this one predates the drop rule besides.)
+ *    written while NEVER DROP still held: 6 of 14 survived at +5% against
+ *    12 of 14 at +40%, AT THE TIME this was measured (67fb8ba). DO NOT
+ *    QUOTE THAT AS "ABOUT HALF" or as a general figure -- two of its eight
+ *    refusals were over budget by exactly one character, so a differently
+ *    typed fixture of the same changes reads differently, and this one
+ *    predates the drop rule besides. IT IS ALSO NO LONGER WHAT THE LIVE
+ *    TEST SHOWS AT +5%: TAILORING_LENGTH_FLOOR_CHARS (ticket 76375b3) is
+ *    large enough that it, not the percentage, sets the ceiling for every
+ *    anchor in that fixture even at +5%, so re-running the same reply
+ *    through today's code at +5% now also keeps 13 of 14 -- identical to
+ *    +40%, on this fixture. That is the floor correctly doing its job, not
+ *    a sign 5% and 40% stopped differing in general: a paragraph long
+ *    enough that `len * 0.05 > TAILORING_LENGTH_FLOOR_CHARS` (over roughly
+ *    600 characters) would still show a real gap between the two.)
  *  - THE LAYOUT RISK IS REAL, AND IT IS NOT "UGLY BUT FINE". She opened the
  *    question in Word herself: a fixed-size text box SQUISHES its text
  *    rather than clipping it, and her verdict on what that looked like was
@@ -485,12 +497,13 @@ export type TailoringLengthConstraint =
  *    characters of headroom, which buys a clause, not a paragraph; the
  *    per-paragraph budget still stops a bullet turning into prose, and the
  *    code check in resolveTailoringSuggestions still enforces it.
- *    KNOWN AND NOT FIXED HERE (ticket 76375b3): a PERCENTAGE mis-scales at
- *    the short end. A 48-character skills line gets 19 characters of
- *    headroom where a 200-character bullet gets 80, so adding one
- *    parenthetical keyword to a skills line is refused even at 40% -- on
- *    the very line this ticket says the keyword work belongs. The fix is a
- *    floor (`max(floor(len * 1.4), len + N)`), which is that ticket's job.
+ *    FIXED BY TICKET 76375b3: a PERCENTAGE mis-scales at the short end. A
+ *    48-character skills line got 19 characters of headroom where a
+ *    200-character bullet got 80, so adding one parenthetical keyword to a
+ *    skills line was refused even at 40% -- on the very line the keyword
+ *    work belongs on. `maxReplacementChars` now takes
+ *    `max(floor(len * pct), len + TAILORING_LENGTH_FLOOR_CHARS)` -- see that
+ *    constant for the measurement behind the floor.
  *
  * NOT MEASURED, and said plainly because the number looks like evidence:
  * nothing here shows that 40 produces BETTER suggestions than 5. What was
@@ -1006,6 +1019,76 @@ export const TAILORING_PREAMBLE = [
 ].join("\n");
 
 /**
+ * The fixed headroom (in characters) a replacement gets ON TOP OF
+ * `len + len*pct`, regardless of how short the original line is. Ticket
+ * 76375b3: a percentage alone mis-scales at the short end, because the
+ * thing a short line typically needs -- one keyword, one parenthetical
+ * qualifier, one short clause -- costs a roughly fixed number of
+ * characters, not a number proportional to the line it's landing on. A
+ * 48-character skills line and a 200-character bullet both want about the
+ * same amount of room for "one more named requirement"; only the bullet
+ * gets it from 40% alone.
+ *
+ * MEASURED, 2026-12-24, three sources (small samples; see limits below):
+ *
+ *  1. REQUIREMENT-PHRASE LENGTH -- the closest available proxy for "the
+ *     keyword a tailoring reply actually adds" is this file's own
+ *     GAP_CLOSING fixture in resume-tailoring.test.ts (ticket 67fb8ba): the
+ *     8 `addressesGap` labels Nicole reviewed as realistic requirement
+ *     names. Lengths: 9, 20, 21, 21, 23, 25, 25, 28 chars (median 22, mean
+ *     21.5, max 28). These are invented-but-reviewed, not private content,
+ *     so they can be quoted in full here -- the two numbers that matter are
+ *     the median (22) and the max (28).
+ *  2. PUNCTUATION OVERHEAD -- the two idioms a reply actually uses to land
+ *     one of those phrases on an existing line: a comma-list item adds
+ *     ", " + phrase (2 chars of overhead); a parenthetical qualifier adds
+ *     " (" + phrase + ")" (3 chars of overhead). The 67fb8ba SKILLS fixture
+ *     (48 chars -> 76, a 2-word parenthetical) is exactly this idiom: 28
+ *     chars of phrase + 3 of parens, landing it right at the mean+max end
+ *     of source 1 above, not the middle -- so it is a realistic upper
+ *     example, not a soft one.
+ *  3. REAL RESUMES, for the parenthetical idiom specifically -- the three
+ *     documents in docx-samples/real/ (Nicole's two resumes and one
+ *     friend's; 169 non-empty paragraphs total). Structure and counts only,
+ *     per this file's handling rules -- nothing quoted. Of their existing
+ *     parenthetical spans, the ones that are a single alphabetic word or a
+ *     short two-word qualifier (the same shape as "one keyword") run 6-14
+ *     characters including the parens; the only longer ones found (two, at
+ *     67 characters) are seven-word asides, not a single keyword, and are
+ *     excluded as a different idiom. This UNDERSHOOTS source 1 -- real
+ *     qualifiers people write for themselves skew shorter than a
+ *     posting's own vocabulary, which is exactly the vocabulary a tailored
+ *     line has to pick up -- so it is read as a lower bound, not used to
+ *     set the number.
+ *
+ * Phrase length (median 22, max 28) + overhead (2-3) puts one realistic
+ * keyword/parenthetical addition at roughly 24-31 characters, upper end
+ * around 30-31. TAILORING_LENGTH_FLOOR_CHARS = 30 sits at that upper end
+ * with a couple of characters of margin, rather than at the median, because
+ * the floor only ever matters on the short lines this ticket is about --
+ * see the monotonicity note below.
+ *
+ * LIMITS OF THIS MEASUREMENT, stated because overstating it is exactly this
+ * file's own "DO NOT OVERSTATE IT" failure mode: source 1 is 8 data points
+ * from one hand-authored fixture, not a corpus of real job postings;
+ * source 3 is 3 people's resumes, not a representative sample of resume
+ * writers; and nothing here measures whether 30 is the BEST floor, only
+ * that it is a measured one in the range real insertions actually cost.
+ *
+ * WHY THIS IS SAFE TO ADD WITHOUT RE-OPENING THE LAYOUT-RISK ARGUMENT
+ * (DEFAULT_TAILORING_LENGTH_PERCENT's comment): `max(len*pct, len+floor)`
+ * is monotonic in `len*pct`, so the floor can only ever be the larger term
+ * when `len*pct < floor`, i.e. when `len < floor / pct` -- with pct = 0.4
+ * and floor = 30, that is `len < 75`. Above 75 characters the percentage
+ * already exceeds 30 characters of headroom on its own, so a bullet in the
+ * 120-200 character range the layout argument was made about is completely
+ * unaffected: this changes behaviour only for the skills-line-and-short-
+ * bullet zone the ticket is about, not the longer lines the cap was sized
+ * against.
+ */
+export const TAILORING_LENGTH_FLOOR_CHARS = 30;
+
+/**
  * The hard character ceiling for a replacement, or null when unbounded.
  *
  * Exported because it is the whole meaning of the length constraint, and
@@ -1024,7 +1107,23 @@ export function maxReplacementChars(
   // deleting content to fit. Clamped rather than rejected so a caller
   // cannot turn a tight rerun into a refuse-everything run.
   const percent = Math.max(0, constraint.percent);
-  return Math.floor(originalLength * (1 + percent / 100));
+  // percent === 0 is this type's OWN documented exact promise -- see
+  // TailoringLengthConstraint above -- "never longer than the original".
+  // TAILORING_LENGTH_FLOOR_CHARS exists to give a short line room to GROW
+  // by one keyword; applying it here would silently break that promise for
+  // the one caller (a future "try a tighter version" rerun, per the type's
+  // doc) that deliberately asks for zero growth. Out of scope for this
+  // ticket to touch, so it is excluded rather than swept in by the general
+  // formula below.
+  if (percent === 0) return originalLength;
+  // TAILORING_LENGTH_FLOOR_CHARS (ticket 76375b3): a short line needs
+  // roughly the same fixed headroom a long one gets automatically from the
+  // percentage, so the ceiling is the larger of the two rather than the
+  // percentage alone.
+  return Math.max(
+    Math.floor(originalLength * (1 + percent / 100)),
+    originalLength + TAILORING_LENGTH_FLOOR_CHARS,
+  );
 }
 
 /** A paragraph as it is actually sent. `budget` is present only when bounded. */

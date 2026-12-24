@@ -11,6 +11,7 @@ import {
   MAX_TAILORING_SUGGESTIONS,
   type RawTailoringChange,
   type ResumeParagraph,
+  TAILORING_LENGTH_FLOOR_CHARS,
   TAILORING_MODEL,
   TAILORING_PREAMBLE,
   TAILORING_SCHEMA,
@@ -436,7 +437,14 @@ describe("the length constraint", () => {
   it("gives every paragraph its own character budget in the prompt", () => {
     const payload = buildTailoringPayload(PARAGRAPHS, tight);
     const original = PARAGRAPHS[1].text.length;
-    expect(payload[1].maxReplacementChars).toBe(Math.floor(original * 1.05));
+    // TAILORING_LENGTH_FLOOR_CHARS (ticket 76375b3) wins here: this
+    // paragraph is short enough that +5% alone (a few characters) is below
+    // the floor, so the floor is what the prompt actually states.
+    expect(payload[1].maxReplacementChars).toBe(
+      Math.max(Math.floor(original * 1.05), original + TAILORING_LENGTH_FLOOR_CHARS),
+    );
+    // percent: 0 is this type's own documented exact promise -- "never
+    // longer than the original" -- and the floor must not override it.
     expect(maxReplacementChars(100, { mode: "within_percent", percent: 0 })).toBe(100);
     expect(maxReplacementChars(100, { mode: "unbounded" })).toBeNull();
     // A negative percent is clamped, not honoured: a tight rerun must not
@@ -509,6 +517,94 @@ describe("the length constraint", () => {
     await createClaudeTailoringSuggester(loose.client).suggest(input());
     const looseSuffix = (loose.calls[0].messages[0].content as { text: string }[])[1].text;
     expect(looseSuffix).not.toContain("LENGTH IS CONSTRAINED");
+  });
+
+  // TICKET 76375b3: the percentage alone mis-scales at the short end, so a
+  // short skills-like line could not gain even one keyword at +40%. These
+  // two tests are the acceptance criterion -- a short line can now gain one
+  // keyword, and a long line's behaviour at the same +40% is unchanged.
+
+  it("lets a short skills-like line gain one keyword, which the percentage alone would have refused", () => {
+    // 41 characters -- in the same short-skills-line range as the 48-char
+    // fixture that drove this ticket. Adding one keyword this way (a new
+    // comma-list item) costs the keyword's own length plus ", " (2 chars),
+    // the same idiom measured in TAILORING_LENGTH_FLOOR_CHARS's comment.
+    const original = "Python, SQL, Tableau, Excel, PowerPoint.";
+    const withKeyword = "Python, SQL, Tableau, Excel, PowerPoint, Kubernetes orchestration.";
+
+    // Confirms this is actually the scenario the ticket is about: the
+    // percentage alone (no floor) refuses it, but the floor admits it.
+    const percentOnlyBudget = Math.floor(original.length * (1 + DEFAULT_TAILORING_LENGTH_PERCENT / 100));
+    expect(withKeyword.length).toBeGreaterThan(percentOnlyBudget);
+    expect(withKeyword.length).toBeLessThanOrEqual(original.length + TAILORING_LENGTH_FLOOR_CHARS);
+
+    const change: RawTailoringChange = {
+      part: "word/document.xml",
+      paragraphIndex: 26,
+      originalText: original,
+      replacementText: withKeyword,
+      reason: "Names Kubernetes, which this posting asks for.",
+    };
+    const { suggestions, refusals } = resolveTailoringSuggestions(
+      [change],
+      input({
+        paragraphs: [{ part: "word/document.xml", paragraphIndex: 26, text: original }],
+        lengthConstraint: { mode: "within_percent", percent: DEFAULT_TAILORING_LENGTH_PERCENT },
+      }),
+    );
+    expect(refusals).toEqual([]);
+    expect(suggestions).toHaveLength(1);
+    expect(suggestions[0].replacementText).toBe(withKeyword);
+  });
+
+  it("leaves a long bullet's budget at exactly the percentage -- the floor never raises it", () => {
+    // ~149 characters -- long enough that 40% headroom alone already
+    // exceeds TAILORING_LENGTH_FLOOR_CHARS (len > floor/0.4 = 75), so the
+    // floor is not the larger term and must not change this boundary at all.
+    const original =
+      "Owned the on-call rotation for every service in the payments pipeline and drove the quarterly failover drills that kept the team ready for an outage.";
+    expect(original.length).toBeGreaterThan(75);
+    const budget = maxReplacementChars(original.length, {
+      mode: "within_percent",
+      percent: DEFAULT_TAILORING_LENGTH_PERCENT,
+    });
+    // Unchanged from pure floor(150 * 1.4) -- the floor plays no part here.
+    expect(budget).toBe(Math.floor(original.length * 1.4));
+    expect(budget).toBeGreaterThan(original.length + TAILORING_LENGTH_FLOOR_CHARS);
+
+    const makeChange = (replacementText: string): RawTailoringChange => ({
+      part: "word/document.xml",
+      paragraphIndex: 8,
+      originalText: original,
+      replacementText,
+      reason: "Fixture change.",
+    });
+    const paragraphs: ResumeParagraph[] = [
+      { part: "word/document.xml", paragraphIndex: 8, text: original },
+    ];
+    const constraint: TailoringLengthConstraint = {
+      mode: "within_percent",
+      percent: DEFAULT_TAILORING_LENGTH_PERCENT,
+    };
+
+    // Exactly at the budget: kept.
+    const atBudget = "x".repeat(budget as number);
+    const { suggestions: keptSuggestions, refusals: keptRefusals } = resolveTailoringSuggestions(
+      [makeChange(atBudget)],
+      input({ paragraphs, lengthConstraint: constraint }),
+    );
+    expect(keptRefusals).toEqual([]);
+    expect(keptSuggestions).toHaveLength(1);
+
+    // One character over: refused, exactly as it was before this ticket.
+    const overBudget = "x".repeat((budget as number) + 1);
+    const { suggestions: refusedSuggestions, refusals: tooLongRefusals } =
+      resolveTailoringSuggestions(
+        [makeChange(overBudget)],
+        input({ paragraphs, lengthConstraint: constraint }),
+      );
+    expect(refusedSuggestions).toEqual([]);
+    expect(tooLongRefusals.map((refusal) => refusal.reason)).toEqual(["too_long"]);
   });
 });
 
@@ -1413,27 +1509,42 @@ describe("count and mix, measured on a synthetic reply", () => {
     };
   }
 
-  it("admits the gap-closing changes at 40% that the old 5% ceiling threw away", () => {
+  it("admits the gap-closing changes at 40% that the old 5% ceiling threw away, and now the floor rescues the SKILLS line too", () => {
     expect(REPLY).toHaveLength(14);
 
     const tight = measure(5);
     const loose = measure(DEFAULT_TAILORING_LENGTH_PERCENT);
 
-    // THE OLD CEILING: 6 of 14 survive, and FOUR OF THE FIVE surviving
-    // rewordings are pure reorderings -- the +5% budget is not a length
-    // filter, it is a reordering filter. Exactly 977af13's finding, on a
-    // fixture written here rather than on its branch.
-    expect(tight).toEqual({ kept: 6, reworded: 5, added: 1, reorderings: 4, tooLong: 8 });
+    // HISTORICALLY (67fb8ba, pre-floor): 6 of 14 survived at +5%, and FOUR
+    // OF THE FIVE surviving rewordings were pure reorderings -- the +5%
+    // budget was not a length filter, it was a reordering filter. Exactly
+    // 977af13's finding. See DEFAULT_TAILORING_LENGTH_PERCENT's comment for
+    // that historical figure.
+    //
+    // LIVE, TODAY (ticket 76375b3): TAILORING_LENGTH_FLOOR_CHARS now sets
+    // the ceiling for every anchor in this fixture, even at +5%, because
+    // none of them is long enough for 5% of its length to exceed the floor
+    // (that needs roughly 600 characters). So re-running the SAME reply at
+    // +5% through today's code no longer reproduces the historical result
+    // -- it keeps 13 of 14, identical to +40% on this fixture. That is the
+    // floor correctly doing its job at the short end, not a sign the two
+    // percentages stopped differing in general -- see that constant's
+    // comment for a long-enough-paragraph counterexample.
+    expect(tight).toEqual({ kept: 13, reworded: 10, added: 3, reorderings: 4, tooLong: 1 });
 
-    // THE NEW ONE: 12 of 14 survive -- all four reorderings, five of the
-    // seven gap-closing rewordings, and all three additions. The mix is
-    // 9 reworded / 3 added, against 5 / 1 before.
-    expect(loose).toEqual({ kept: 12, reworded: 9, added: 3, reorderings: 4, tooLong: 2 });
+    // THE SKILLS LINE (paragraph 26, 48 chars -> 76, a 2-word parenthetical)
+    // is the ninth gap-closing survivor and the ticket 76375b3 acceptance
+    // case: even +40% alone refused it (budget was floor(48*1.4)=67 < 76),
+    // and the floor (48+30=78 >= 76) now admits it. 13 of 14 survive -- all
+    // four reorderings, six of the seven gap-closing rewordings, and all
+    // three additions. The mix is 10 reworded / 3 added, against 9 / 3
+    // before this ticket.
+    expect(loose).toEqual({ kept: 13, reworded: 10, added: 3, reorderings: 4, tooLong: 1 });
 
     // AND IT IS STILL A CAP, which is the reason the ceiling was raised
-    // rather than removed: two changes that run more than half again as long
-    // as the line they replace are refused at 40% just as they were at 5%.
-    expect(loose.tooLong).toBe(2);
+    // (and now floored) rather than removed: one change that runs more than
+    // half again as long as the line it replaces is still refused.
+    expect(loose.tooLong).toBe(1);
     // Every kept change is still inside its own paragraph's budget -- the
     // code check, not the prompt's request.
     const { suggestions } = resolveTailoringSuggestions(
@@ -1458,7 +1569,7 @@ describe("count and mix, measured on a synthetic reply", () => {
     }
   });
 
-  it("puts the gap each change closes in front of the user, on all 12", () => {
+  it("puts the gap each change closes in front of the user, on all 13", () => {
     const { suggestions } = resolveTailoringSuggestions(
       REPLY,
       input({
@@ -1473,8 +1584,10 @@ describe("count and mix, measured on a synthetic reply", () => {
     const withGap = suggestions.filter((suggestion) =>
       suggestion.reason.includes("Closes the gap: "),
     );
-    expect(withGap).toHaveLength(8);
-    expect(suggestions).toHaveLength(12);
+    // One more than before this ticket: the SKILLS line (paragraph 26,
+    // "settlement reconciliation") now survives too, and it names a gap.
+    expect(withGap).toHaveLength(9);
+    expect(suggestions).toHaveLength(13);
     expect(
       suggestions
         .filter((suggestion) => !suggestion.reason.includes("Closes the gap: "))
