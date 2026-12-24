@@ -855,7 +855,7 @@ export const TAILORING_PREAMBLE = [
   "the original: a fact can be true and still not be what THIS reader needs, and you may",
   "leave it out. What you may never do is leave nothing: a paragraph stays a paragraph, worded",
   "for this posting, because making one disappear is exactly the move this tool does not have.",
-  "See TRUTHFULNESS below for what wording \"for this posting\" does not permit -- saying less",
+  'See TRUTHFULNESS below for what wording "for this posting" does not permit -- saying less',
   "is allowed, saying something untrue is not.",
   "",
   "WHERE A NEW PARAGRAPH MAY GO",
