@@ -755,14 +755,7 @@ export const TAILORING_SCHEMA = {
         // could not be inferred from the others without guessing, and
         // guessing an operation is how a request to ADD a bullet becomes a
         // request to OVERWRITE one.
-        required: [
-          "operation",
-          "part",
-          "paragraphIndex",
-          "originalText",
-          "reason",
-          "addressesGap",
-        ],
+        required: ["operation", "part", "paragraphIndex", "originalText", "reason", "addressesGap"],
         additionalProperties: false,
       },
     },
