@@ -72,9 +72,11 @@ import type { FastifyInstance } from "fastify";
  *     request, not how long a handler may take to answer one, so it is no
  *     bound on this step at all.
  *   - `deps.closePool()` (`pool.end()`, src/db/client.ts) waits for every
- *     checked-out connection to be released, with no statement_timeout
- *     configured -- a query that never returns blocks this step forever,
- *     AFTER all three drains have already finished.
+ *     checked-out connection to be released. Ticket e48ef3d has since put a
+ *     POSTGRES_QUERY_TIMEOUT_MS (30s) on that pool, so a query that never
+ *     returns no longer blocks this step FOREVER -- but 30s is longer than
+ *     this file's entire budget, so it is no bound on this step either, and
+ *     the deadline below is still what makes it finite in practice.
  * Both are normally fast -- no route calls Anthropic directly inline, and
  * most queries are quick -- but "normally fast" is not "bounded," and
  * safety under a real SIGKILL window is the entire point of this file.

@@ -19,6 +19,68 @@ import { readPostgresConfig } from "./config.js";
 let cachedPool: Pool | null = null;
 
 /**
+ * CLIENT-SIDE read deadline for every query on this pool (ticket e48ef3d).
+ *
+ * `pg` implements `query_timeout` as a `setTimeout` inside THIS process
+ * (pg/lib/client.js: it arms the timer when the query is dispatched and
+ * clears it in the query's own callback). That is the entire reason it is
+ * the primary bound here rather than `statement_timeout`:
+ *
+ *   - `statement_timeout` is enforced by the POSTGRES SERVER. The server
+ *     cancels the statement and sends back a 57014 error -- over the same
+ *     socket. If that socket is half-open (a silently dead peer: no FIN, no
+ *     RST, which is what e48ef3d is about), the cancellation is real and the
+ *     client never hears about it. The awaited promise still never settles.
+ *     `statement_timeout` therefore does NOT fix the reported defect.
+ *   - `query_timeout` needs nothing from the network. The timer fires, the
+ *     query's callback is invoked with `Error: Query read timeout`, and
+ *     `pool.query`'s own wrapper calls `client.release(err)` with a truthy
+ *     error -- which makes pg-pool `_remove()` the client rather than
+ *     returning it to the idle set, so the suspect connection is torn down
+ *     and replaced instead of poisoning the next caller.
+ *
+ * 30s. Nothing in this codebase has a legitimately slow STATEMENT: every
+ * query is scoped to one user over tables documented as holding "tens to low
+ * hundreds" of rows per user (see listApplicationsWithCurrentStatus in
+ * ./queries.ts). The statements whose duration is NOT set by their own work
+ * are the lock WAITS -- `SELECT ... FOR UPDATE` in src/applications/delete.ts
+ * and src/email/import/store.ts, which are deliberately written to wait
+ * behind scripts/reset-user.ts's whole-account transaction (ticket 0539b7f),
+ * and the test suite's `TRUNCATE ... CASCADE`, which waits for ACCESS
+ * EXCLUSIVE behind any worker child process a test spawned. 30s clears both
+ * by orders of magnitude at friends scale, and is looser than vitest's own
+ * 5s default per-test timeout, so it cannot be the thing that turns a slow
+ * test run into a red one.
+ *
+ * NOT set in ./config.ts's readPostgresConfig(), deliberately: that function
+ * is also what scripts/migrate.ts and every migrate-*.test.ts hand to
+ * node-pg-migrate as its `databaseUrl`. A migration is the one place a
+ * single statement legitimately CAN run long -- DDL on a real table, or a
+ * backfill inside `singleTransaction: true` -- and bounding it from here
+ * would be a timeout the migration author never asked for and cannot see.
+ * This bound belongs to the long-lived application pool, not to the shared
+ * connection-parameter reader.
+ */
+export const POSTGRES_QUERY_TIMEOUT_MS = 30_000;
+
+/**
+ * SERVER-SIDE backstop, sent in the startup packet (pg/lib/client.js's
+ * getStartupConf). Deliberately LOOSER than POSTGRES_QUERY_TIMEOUT_MS so the
+ * client-side timer is always the one that fires whenever the server is
+ * actually reachable -- which keeps the failure a single, well-understood
+ * `Query read timeout` instead of a race between two mechanisms with
+ * different error shapes.
+ *
+ * It earns its place in exactly the case the client-side timer cannot
+ * handle: when `query_timeout` fires, pg-pool tears the client down, but the
+ * `Terminate` it sends travels over the same half-open socket and may never
+ * arrive. Without this the backend would go on holding that statement's
+ * locks until TCP keepalive eventually reaped the connection -- hours, on OS
+ * defaults. With it, the server gives up 5s after the client already did.
+ */
+export const POSTGRES_STATEMENT_TIMEOUT_MS = POSTGRES_QUERY_TIMEOUT_MS + 5_000;
+
+/**
  * The process-wide connection pool, created on the first call.
  *
  * Call this at query time rather than caching the result in a module-level
@@ -29,7 +91,11 @@ let cachedPool: Pool | null = null;
  */
 export function getPool(): Pool {
   if (cachedPool === null) {
-    cachedPool = new Pool(readPostgresConfig());
+    cachedPool = new Pool({
+      ...readPostgresConfig(),
+      query_timeout: POSTGRES_QUERY_TIMEOUT_MS,
+      statement_timeout: POSTGRES_STATEMENT_TIMEOUT_MS,
+    });
   }
   return cachedPool;
 }
