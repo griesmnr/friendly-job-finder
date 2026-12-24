@@ -299,6 +299,12 @@ function namedStatusChangeFragment(updates: readonly EmailStatusUpdateResponse[]
  * a status change, which wins over the uncertain count: leading with what
  * could not be read would bury what was done. `statusChoices` deliberately do
  * NOT make this read as "updated" -- nothing has happened to them.
+ *
+ * A FIFTH VALUE, `partial`, is published by the render site rather than by
+ * this function (216a3b6's adversarial review, fix 2): a walk that DIED has
+ * no outcome, and labelling one that applied two statuses before failing as
+ * "updated" is the report presenting as a settled account of a scan that never
+ * settled. See `reportIsPartial`.
  */
 type ReportOutcome = "created" | "updated" | "unsure" | "no_changes";
 
@@ -384,6 +390,31 @@ type ChoiceDecision =
   | { kind: "picking" }
   | { kind: "picked"; company: string; role: string | null; status: ApplicationStatus }
   | { kind: "picked_already" }
+  | { kind: "error"; message: string };
+
+/**
+ * "NONE OF THESE -- ADD IT AS A NEW APPLICATION"'S OWN OUTCOME (ticket
+ * 904e7bc), and the reason it is not simply a boolean.
+ *
+ * `approveEmailImportCandidate` answers `ok: true` with `created: FALSE` for
+ * `already_tracked` and `already_approved` -- the route's own ruling that
+ * "it's already there" is the thing the user wanted to be true rather than an
+ * error. **That is not the same event as a create, and it must not wear the
+ * same label.** An earlier version of this file (ticket 216a3b6, caught by its
+ * adversarial review) branched on `result.ok` alone and rendered "Added as a
+ * new application." for a dedupe hit or a stale double-press -- a success
+ * claim for a create that did not happen, on the one create path the
+ * inversion left standing.
+ *
+ * So `added` and `already` are separate states, exactly as the removed
+ * per-row flow had them. They are both terminal and both settle the choice;
+ * what differs is only what is TRUE, which is the only thing this screen has
+ * to get right.
+ */
+type ChoiceAdd =
+  | { kind: "adding" }
+  | { kind: "added" }
+  | { kind: "already"; reason: "already_tracked" | "already_approved" }
   | { kind: "error"; message: string };
 
 function pickFailureMessage(code: string): string {
@@ -545,9 +576,7 @@ export function EmailToolsSection({
    * email, which is the opposite of a gate on a create the scan wanted to
    * make.
    */
-  const [choiceAdds, setChoiceAdds] = useState<
-    Record<string, { kind: "adding" } | { kind: "added" } | { kind: "error"; message: string }>
-  >({});
+  const [choiceAdds, setChoiceAdds] = useState<Record<string, ChoiceAdd>>({});
   /**
    * THE PENDING COUNT (ticket 8cbe57b) -- "Update from email (39)". `null`
    * before the first successful read, which renders as no parenthetical at
@@ -604,6 +633,28 @@ export function EmailToolsSection({
   const pendingCountGenerationRef = useRef(0);
 
   /**
+   * WHETHER ANY STEP OF THIS SCAN HAS REPORTED AN APPLIED STATUS CHANGE
+   * (ticket 216a3b6's adversarial review, fix 2).
+   *
+   * A ref rather than read off `progress`, because the one place that needs it
+   * is the stepping loop's FAILURE branch, which runs right after an await and
+   * would otherwise be reading a `progress` value captured before the step it
+   * is reacting to.
+   *
+   * WHY IT EXISTS AT ALL: the status pass runs on EVERY step, server-side,
+   * with no asking -- but `applyStepResponse` only tells the dashboard about
+   * status changes when the scan COMPLETES, to avoid one GET /applications per
+   * 25 messages for a figure the server recomputes whole each time. A scan that
+   * dies mid-walk therefore never reaches that notification, and the review
+   * probed exactly that: "Status changed on Dropbox -- Product Manager" in the
+   * report, sitting above a dashboard row still showing the old status. That
+   * is `f2cee54`'s own bug class, reappearing in the failure path, so the
+   * failure branch has to do the notification the completion branch never got
+   * to.
+   */
+  const statusUpdatesSeenRef = useRef(false);
+
+  /**
    * GUARDS ONE ROW'S REMOVAL against a resolved delete landing after it has
    * stopped being relevant -- the same idiom as `pendingCountGenerationRef`,
    * keyed by row.
@@ -630,6 +681,7 @@ export function EmailToolsSection({
   }
 
   function clearScanResults() {
+    statusUpdatesSeenRef.current = false;
     setImportErrorMessage(null);
     setProgress(null);
     setCreatedById({});
@@ -790,6 +842,8 @@ export function EmailToolsSection({
       dismissedCount: data.dismissedCount,
     });
 
+    if (data.statusUpdates.length > 0) statusUpdatesSeenRef.current = true;
+
     // THE DASHBOARD'S LIST HAS TO LEARN ABOUT THIS (ticket f2cee54). Both
     // halves of the scan change the applications below: the create phase
     // writes new rows, and the status phase moves existing ones. The status
@@ -838,6 +892,13 @@ export function EmailToolsSection({
       if (scanGenerationRef.current !== generation) return; // superseded
 
       if (!result.ok) {
+        // THE WALK IS OVER, HOWEVER IT ENDED, and any status change an earlier
+        // step already applied is real and unreported (review fix 2). Done
+        // before the branch below so it covers the swallowed 409 too: that
+        // path abandons the loop just as finally as an error does, so the
+        // dashboard would be left just as stale.
+        if (statusUpdatesSeenRef.current) onApplicationsChanged();
+
         if (result.code === "scan_already_running") {
           // `hasResults` is derived from `progress`/`createdOrder`, not from
           // `importPhase` -- so returning to "idle" here never hides results
@@ -1002,7 +1063,7 @@ export function EmailToolsSection({
    */
   async function handleAddFromChoice(messageId: string) {
     const current = choiceAdds[messageId]?.kind;
-    if (current === "adding" || current === "added") return;
+    if (current === "adding" || current === "added" || current === "already") return;
 
     setChoiceAdds((previous) => ({ ...previous, [messageId]: { kind: "adding" } }));
     const result = await approveEmailImportCandidate(messageId);
@@ -1022,6 +1083,22 @@ export function EmailToolsSection({
         ...previous,
         [messageId]: { kind: "error", message: approveFailureMessage(result.code) },
       }));
+      return;
+    }
+
+    if (!result.created) {
+      // `already_tracked` / `already_approved`: the server refused to create
+      // because the application is already there. Settled, and told the truth
+      // about -- see ChoiceAdd. NO refresh: nothing changed, so there is
+      // nothing for the list below to learn.
+      setChoiceAdds((previous) => ({
+        ...previous,
+        [messageId]: { kind: "already", reason: result.reason },
+      }));
+      // The count still drops: this message is decided either way, which is
+      // exactly what removes it from the server's own pending set.
+      pendingCountGenerationRef.current += 1;
+      setPendingCount((previous) => (previous === null ? previous : Math.max(0, previous - 1)));
       return;
     }
 
@@ -1051,6 +1128,21 @@ export function EmailToolsSection({
    * in-flight line instead.
    */
   const settled = !scanning && progress !== null ? progress : null;
+  /**
+   * ...AND WHETHER THE WALK STOPPED BECAUSE IT FINISHED OR BECAUSE IT BROKE
+   * (ticket 216a3b6's adversarial review, fix 2).
+   *
+   * The review probed a mid-walk failure and found the report presenting as a
+   * settled account of the scan: "No applications added." reading as "it
+   * looked and there was nothing" when the truth is "it never reached its
+   * create phase", under an error message saying the opposite. The populations
+   * the report names are all still TRUE -- the verdicts are persisted step by
+   * step and the status pass runs every step -- so hiding them would throw
+   * away the oversight this report exists to provide, including status changes
+   * that really were applied. What has to change is the CLAIM, not the data:
+   * the report says it is partial, and its headline stops concluding.
+   */
+  const reportIsPartial = importPhase === "error" || importPhase === "reconsent";
   const statusChoices = progress?.statusChoices ?? [];
   /** The rows still on screen -- a removed row leaves, and its removal is
    * not an argument for the action line that tells her she can remove. */
@@ -1140,6 +1232,32 @@ export function EmailToolsSection({
         </p>
       ) : null}
 
+      {/*
+        "THERE IS MORE MAIL THAN ONE PASS COULD CHECK" -- carried over from
+        ticket 0022243, and RE-KEYED by 216a3b6's adversarial review (fix 3)
+        from the settled report to the in-flight state, because it was only
+        ever true here.
+
+        `capped` means Gmail handed back a listing page with a continuation
+        token, and `isEmailImportScanComplete` requires that token to be NULL
+        -- so `complete && capped` CANNOT OCCUR on the real wire. Rendering
+        the note off the settled report therefore left exactly one state it
+        could appear in: after a mid-walk failure, where "keep this open and
+        it'll keep going" is the opposite of the truth. (The test that
+        exercised it pinned a `{complete: true, capped: true}` fixture the
+        server cannot produce, which is how the inversion survived review of
+        this file in the first place.)
+
+        Here it is simply true: the walk is still running and it will keep
+        going.
+      */}
+      {scanning && progress?.capped === true ? (
+        <p className="text-sm text-muted-foreground" data-testid="gmail-import-capped-note">
+          There's more mail in this window than one pass could check -- keep this open and it'll
+          keep going.
+        </p>
+      ) : null}
+
       {importPhase === "reconsent" ? (
         <div
           className="flex flex-col items-start gap-1 text-sm"
@@ -1184,11 +1302,12 @@ export function EmailToolsSection({
       {settled !== null ? (
         <div
           data-testid="gmail-import-report"
-          data-outcome={reportOutcome(
-            createdTotal,
-            settled.statusUpdates.length,
-            settled.uncertainCount,
-          )}
+          data-outcome={
+            reportIsPartial
+              ? "partial"
+              : reportOutcome(createdTotal, settled.statusUpdates.length, settled.uncertainCount)
+          }
+          data-partial={reportIsPartial ? "true" : undefined}
           className="flex flex-col gap-2"
         >
           {/*
@@ -1198,9 +1317,17 @@ export function EmailToolsSection({
             not a sentence.
           */}
           <p className="text-sm font-medium" data-testid="gmail-import-report-headline">
-            {createdTotal > 0
-              ? `${createdTotal} ${plural(createdTotal, "application")} added.`
-              : "No applications added."}
+            {reportIsPartial
+              ? // NOT a conclusion, because the scan did not reach one. "No
+                // applications added." is literally true of a walk that died
+                // before its create phase and still reads as "it looked and
+                // there was nothing" -- the one reading that is false. This
+                // says what happened and leaves the error line above it to say
+                // what to do about it.
+                "The scan stopped partway. This is only what it got to."
+              : createdTotal > 0
+                ? `${createdTotal} ${plural(createdTotal, "application")} added.`
+                : "No applications added."}
           </p>
 
           {/*
@@ -1340,15 +1467,6 @@ export function EmailToolsSection({
                 : `${settled.examinedCount} ${plural(settled.examinedCount, "email")} read.`}
             </li>
           </ul>
-
-          {/* Honest "there is more mail than one pass could reach" -- carried
-              over unchanged from ticket 0022243. */}
-          {settled.capped ? (
-            <p className="text-sm text-muted-foreground" data-testid="gmail-import-capped-note">
-              There's more mail in this window than one pass could check -- keep this open and it'll
-              keep going.
-            </p>
-          ) : null}
         </div>
       ) : null}
 
@@ -1481,7 +1599,8 @@ export function EmailToolsSection({
               const settled =
                 decision.kind === "picked" ||
                 decision.kind === "picked_already" ||
-                add?.kind === "added";
+                add?.kind === "added" ||
+                add?.kind === "already";
               const busy = decision.kind === "picking" || add?.kind === "adding";
               return (
                 <li
@@ -1584,9 +1703,12 @@ export function EmailToolsSection({
                   )}
                   {/* The escape's own outcome. Its own line because the
                       escape goes through the approve endpoint, so its
-                      success and its failure arrive in `decisions` rather
+                      success and its failure arrive in `choiceAdds` rather
                       than in `choiceDecisions` -- and a failure with nowhere
-                      to render would be a button that silently did nothing. */}
+                      to render would be a button that silently did nothing.
+                      THREE OUTCOMES, NOT TWO: `already` is the server saying
+                      the application is already there, which is `ok: true`
+                      and is NOT a create. See ChoiceAdd. */}
                   {add?.kind === "added" ? (
                     <p
                       className="text-xs font-medium text-emerald-700 dark:text-emerald-400"
@@ -1594,6 +1716,16 @@ export function EmailToolsSection({
                       data-status="added"
                     >
                       Added as a new application.
+                    </p>
+                  ) : add?.kind === "already" ? (
+                    <p
+                      className="text-xs font-medium text-muted-foreground"
+                      data-testid="gmail-status-choice-added"
+                      data-status="already"
+                    >
+                      {add.reason === "already_tracked"
+                        ? "Already tracked -- this one's already on your list."
+                        : "Already added."}
                     </p>
                   ) : add?.kind === "error" ? (
                     <p
