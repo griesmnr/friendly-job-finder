@@ -16,7 +16,11 @@ import type { AnthropicMessagesClient } from "../src/integrations/anthropic/clie
 import { SCORING_MODEL } from "../src/matching/scoring.js";
 import type { ApprovedTailoringChange } from "../src/resumes/docx-edit.js";
 import { applyApprovedTailoring } from "../src/resumes/docx-edit.js";
-import { DOCUMENT_XML_PART, DOCX_CONTENT_TYPE } from "../src/resumes/docx-text.js";
+import {
+  DOCUMENT_XML_PART,
+  DOCX_CONTENT_TYPE,
+  extractDocxParagraphs,
+} from "../src/resumes/docx-text.js";
 import type {
   ApprovedSuggestionInput,
   TailoredResumeResponse,
@@ -1002,6 +1006,176 @@ describe("the score projection", () => {
       });
       expect(otherResume.statusCode).toBe(404);
       expect(otherResume.json().error).toBe("resume_not_found");
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+// --------------------------------------------------------------------------
+// INSERTION THROUGH THE REAL FLOW (ticket 63dc09e). The engine may now
+// propose a NEW paragraph as well as a rewording, and this is the proof that
+// an approved one reaches the user's actual .docx through these routes
+// rather than through a spike's script.
+// --------------------------------------------------------------------------
+
+/** One approvable INSERTION after paragraph `index`, as the engine builds them. */
+function insertion(index: number, insertedText: string): TailoringSuggestion {
+  const anchor = {
+    part: DOCUMENT_XML_PART,
+    paragraphIndex: index,
+    expectedText: RESUME_PARAGRAPHS[index],
+  };
+  return {
+    // The id does not name the operation: one change per paragraph, whichever
+    // kind it is (src/resumes/tailoring.ts header, point 1).
+    suggestionId: `${DOCUMENT_XML_PART}#${index}`,
+    operation: "insert_after",
+    requestedAnchor: anchor,
+    actualAnchor: anchor,
+    placement: "as_requested",
+    insertedText,
+    reason: "Invented reason, for the test.",
+  };
+}
+
+const INSERTED_TEXT = "Ran the billing platform's on-call rotation for three years.";
+
+describe("an approved insertion", () => {
+  it("adds a paragraph to the generated file, stores what it was, and leaves the source resume alone", async () => {
+    const fixture = await seedUser("insert@example.test");
+    const offered = [suggestion(1, APPROVED_TEXT.get(1) as string), insertion(3, INSERTED_TEXT)];
+    const app = signedInApp(
+      fakeSuggester({ status: "suggested", positioning: null, suggestions: offered, refusals: [] })
+        .suggester,
+    );
+    try {
+      const suggested = await app.inject({
+        method: "POST",
+        url: `/applications/${fixture.applicationId}/tailored-resume/suggestions`,
+        headers: { cookie: fixture.cookie },
+        payload: { resumeId: fixture.resumeId },
+      });
+      expect(suggested.statusCode).toBe(200);
+      const set = suggested.json() as TailoringSuggestionsResponse;
+      // The operation survives the wire, so a review UI can tell a new
+      // bullet from a rewritten one.
+      expect(set.suggestions.map((change) => change.operation)).toEqual([
+        "replace",
+        "insert_after",
+      ]);
+
+      const generated = await app.inject({
+        method: "POST",
+        url: `/applications/${fixture.applicationId}/tailored-resume`,
+        headers: { cookie: fixture.cookie },
+        payload: { resumeId: fixture.resumeId, approved: set.suggestions },
+      });
+      expect(generated.statusCode).toBe(200);
+      const body = generated.json() as TailoredResumeResponse;
+
+      // Stored with its operation and its own text field -- a brand-new
+      // bullet is never recorded as a "replacement" of anything.
+      expect(body.approvedChanges).toHaveLength(2);
+      const stored = body.approvedChanges[1];
+      expect(stored.operation).toBe("insert_after");
+      if (stored.operation !== "insert_after") throw new Error("expected an insertion");
+      expect(stored.insertedText).toBe(INSERTED_TEXT);
+
+      const file = await app.inject({
+        method: "GET",
+        url: `/applications/${fixture.applicationId}/tailored-resume/file`,
+        headers: { cookie: fixture.cookie },
+      });
+      expect(file.statusCode).toBe(200);
+      const paragraphs = extractDocxParagraphs(file.rawPayload).paragraphs;
+      expect(paragraphs?.map((p) => p.text)).toEqual([
+        RESUME_PARAGRAPHS[0],
+        APPROVED_TEXT.get(1) as string,
+        RESUME_PARAGRAPHS[2],
+        RESUME_PARAGRAPHS[3],
+        INSERTED_TEXT,
+        RESUME_PARAGRAPHS[4],
+      ]);
+
+      // The stored resume is still exactly what was uploaded: a tailored
+      // file is a new row in a different table, insertion included.
+      const row = await pool.query("SELECT file_bytes FROM resumes WHERE id = $1", [
+        fixture.resumeId,
+      ]);
+      expect(Buffer.from(row.rows[0].file_bytes)).toEqual(buildTestDocx(RESUME_PARAGRAPHS));
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("is refused as a client bug when it carries both kinds of text, or no text at all", async () => {
+    const fixture = await seedUser("bothfields@example.test");
+    const app = signedInApp(neverCalled);
+    try {
+      const both = await app.inject({
+        method: "POST",
+        url: `/applications/${fixture.applicationId}/tailored-resume`,
+        headers: { cookie: fixture.cookie },
+        payload: {
+          resumeId: fixture.resumeId,
+          // Which field arrived IS the operation, so a change carrying both
+          // does not say which one it is -- and guessing would be the one
+          // mistake that overwrites something the user wrote.
+          approved: [{ ...insertion(3, INSERTED_TEXT), replacementText: "Reworded instead." }],
+        },
+      });
+      expect(both.statusCode).toBe(400);
+      expect(both.json().error).toBe("invalid_approved");
+
+      const empty = await app.inject({
+        method: "POST",
+        url: `/applications/${fixture.applicationId}/tailored-resume`,
+        headers: { cookie: fixture.cookie },
+        payload: { resumeId: fixture.resumeId, approved: [insertion(3, "   ")] },
+      });
+      expect(empty.statusCode).toBe(400);
+      expect(empty.json().error).toBe("invalid_approved");
+
+      const rows = await pool.query("SELECT 1 FROM tailored_resumes");
+      expect(rows.rowCount).toBe(0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("refuses the whole generate when its anchor went stale, storing nothing", async () => {
+    const fixture = await seedUser("insertstale@example.test");
+    const app = signedInApp(neverCalled);
+    try {
+      const replaced = [...RESUME_PARAGRAPHS];
+      replaced[3] = "Mentored a team of six through promotion.";
+      await pool.query("UPDATE resumes SET file_bytes = $1 WHERE id = $2", [
+        buildTestDocx(replaced),
+        fixture.resumeId,
+      ]);
+
+      const response = await app.inject({
+        method: "POST",
+        url: `/applications/${fixture.applicationId}/tailored-resume`,
+        headers: { cookie: fixture.cookie },
+        payload: { resumeId: fixture.resumeId, approved: [insertion(3, INSERTED_TEXT)] },
+      });
+      expect(response.statusCode).toBe(409);
+      expect(response.json().error).toBe("changes_refused");
+      // An insertion's anchor is verified by text for exactly the reason a
+      // replacement's is: a new bullet anchored to the wrong paragraph lands
+      // under the wrong job.
+      expect(response.json().refused).toEqual([
+        {
+          suggestionId: `${DOCUMENT_XML_PART}#3`,
+          reason: "text_mismatch",
+          part: DOCUMENT_XML_PART,
+          paragraphIndex: 3,
+        },
+      ]);
+      const rows = await pool.query("SELECT 1 FROM tailored_resumes");
+      expect(rows.rowCount).toBe(0);
     } finally {
       await app.close();
     }
