@@ -223,6 +223,16 @@ describe("findTextBoxes: geometry read out of the markup", () => {
     expect(read('vertOverflow="ellipsis"')?.vertOverflow).toBe("ellipsis");
     // An unknown value is not a licence to invent a third behaviour.
     expect(read('vertOverflow="nonsense"')?.vertOverflow).toBe("overflow");
+
+    // AND WHERE THERE IS NO `a:bodyPr` AT ALL. This is the case the
+    // default actually exists for -- every `drawingBox` above has a
+    // bodyPr, so none of them exercises it -- and a VML twin never has
+    // one. Defaulting to "clip" here would have the module assert that
+    // every old-reader copy in every document hides its overflow.
+    expect(
+      findTextBoxes(vmlBox({ style: "width:150pt;height:60pt", content: paragraph("x") }))[0]
+        ?.vertOverflow,
+    ).toBe("overflow");
   });
 
   it("attaches a nested box's paragraphs to the INNERMOST box, not the outer", () => {
@@ -484,10 +494,43 @@ describe("estimateParagraphFill", () => {
       fontHalfPoints: 20,
     });
 
+    // A run with NO `w:sz` of its own, so its size can only come from the
+    // style two links up the chain.
     const body = '<w:r><w:t xml:space="preserve">0123456789012345678901234567890123456789</w:t></w:r>';
     const styled = `<w:p><w:pPr><w:pStyle w:val="Bullet"/></w:pPr>${body}</w:p>`;
+    const fill = estimateParagraphFill(only(styled), 200, resolved);
     // 40 chars at the inherited 10pt is 200pt, against 200 - 36 = 164.
-    expect(estimateParagraphFill(only(styled), 200, resolved).lines).toBe(2);
+    expect(fill.lines).toBe(2);
+    // AND the line is 10pt tall, not the 11pt document default -- which
+    // is the half of the inheritance the wrap count cannot see.
+    expect(fill.lineHeightPt).toBeCloseTo(TEN_PT_LINE_HEIGHT_PT, 6);
+  });
+
+  it("lets the NEARER style in a w:basedOn chain win", () => {
+    // Collapsing a chain is only correct if it collapses in the right
+    // direction. Every property below is set at BOTH ends of the chain,
+    // so a merge that let the base overwrite the derived style would
+    // return the base's values and look exactly like a working one.
+    const styles =
+      "<w:styles>" +
+      '<w:style w:styleId="Base"><w:pPr><w:ind w:left="1440"/>' +
+      '<w:spacing w:before="400" w:after="400"/></w:pPr>' +
+      '<w:rPr><w:sz w:val="56"/></w:rPr></w:style>' +
+      '<w:style w:styleId="Derived"><w:basedOn w:val="Base"/>' +
+      '<w:pPr><w:ind w:left="720"/><w:spacing w:before="0" w:after="0"/></w:pPr>' +
+      '<w:rPr><w:sz w:val="20"/></w:rPr></w:style>' +
+      "</w:styles>";
+    expect(readLayoutModel(styles).styles.get("Derived")).toMatchObject({
+      indentLeftTwips: 720,
+      spaceBeforeTwips: 0,
+      spaceAfterTwips: 0,
+      fontHalfPoints: 20,
+    });
+    // The base is untouched by any of that.
+    expect(readLayoutModel(styles).styles.get("Base")).toMatchObject({
+      indentLeftTwips: 1440,
+      fontHalfPoints: 56,
+    });
   });
 
   it("lets the paragraph's own properties beat the style's", () => {
