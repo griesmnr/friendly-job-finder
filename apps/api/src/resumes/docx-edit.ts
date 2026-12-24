@@ -1,5 +1,12 @@
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import {
+  type DocxLayoutModel,
+  type TextBoxFitChange,
+  compareTextBoxFill,
+  measureTextBoxFill,
+  readLayoutModel,
+} from "./docx-geometry.js";
+import {
   type AnchorPPrMutation,
   type DonorAdjustment,
   buildInsertedParagraph,
@@ -10,6 +17,7 @@ import {
   DOCUMENT_XML_PART,
   type DocxExtractionFailure,
   type DocxTextPiece,
+  type DocxWalk,
   type DocxWalkParagraph,
   MAX_DOCUMENT_XML_INFLATED_BYTES,
   escapeXmlText,
@@ -327,6 +335,46 @@ export interface DocxEditOutcome {
   applied: DocxEditApplication[];
   refused: DocxEditRefusal[];
   failure: DocxExtractionFailure | null;
+  /**
+   * WHETHER THE TEXT STILL FITS THE TEXT BOXES IT WENT INTO (ticket
+   * 580cff3), one entry per text box this edit changed the contents of.
+   *
+   * THIS IS A REPORT, NOT A REMEDY. Nothing here resizes a shape: a box
+   * that was going to come back squished still comes back squished, and
+   * the only thing that changes is that the caller can say so before the
+   * user commits. A caller that renders `overflows` as if the engine had
+   * handled it is lying to the user -- see src/resumes/docx-geometry.ts's
+   * header for the decision and for what would change it.
+   *
+   * AND IT IS AN ESTIMATE. READ `borderline` BEFORE PUTTING A VERDICT IN
+   * FRONT OF ANYONE. It is true when the content height lands nearer the
+   * box's inner height than
+   *
+   *     max(tallestLinePt before, tallestLinePt after)
+   *       + 0.1 * |contentHeightAfterPt - contentHeightBeforePt|
+   *
+   * -- a whole line for the `ceil` every paragraph's wrap is rounded up
+   * by, plus a tenth of however far this edit moved the content, because
+   * the width assumption (`AVERAGE_ADVANCE_EM`, 0.5, against a realistic
+   * 0.45 for the same font) carries about 10% of slop and that slop grows
+   * with the amount of text added. A `borderline: true` means "this may
+   * not fit"; it never licenses "this will not fit".
+   *
+   * `borderline: false` IS A FLOOR, NOT A BOUND, AND MUST NOT BE READ AS
+   * "RIGHT". There is no proof behind it: no font metrics, no renderer,
+   * and the 10% is one measured excursion of one constant rather than an
+   * error analysis. It means only "not near the boundary by the two kinds
+   * of error we can name". Both kinds have already been demonstrated to
+   * flip a verdict -- see src/resumes/docx-geometry.ts's header, point
+   * (b), for the 0.5 -> 0.45 case, and `TextBoxFitChange.borderline` for
+   * the longer one that defeated an earlier one-line-only threshold.
+   *
+   * EMPTY IS THE NORMAL CASE, and cheaply so: the walk already knows
+   * whether any paragraph sits in a text box, so a document without one
+   * (which is all three real resumes in docx-samples/real) costs no extra
+   * scan at all. Empty also when nothing applied.
+   */
+  textBoxFit: TextBoxFitChange[];
 }
 
 /**
@@ -378,7 +426,7 @@ export function applyApprovedTailoring(
 ): DocxEditOutcome {
   const pkg = readDocxPackage(bytes);
   if (pkg.files === null) {
-    return { bytes: null, applied: [], refused: [], failure: pkg.failure };
+    return { bytes: null, applied: [], refused: [], failure: pkg.failure, textBoxFit: [] };
   }
 
   const originalXml = strFromU8(pkg.files[DOCUMENT_XML_PART]);
@@ -590,8 +638,10 @@ export function applyApprovedTailoring(
   }
 
   if (applied.length === 0) {
-    // Nothing to write. Hand back the bytes that came in, unrepackaged.
-    return { bytes, applied, refused, failure: null };
+    // Nothing to write. Hand back the bytes that came in, unrepackaged --
+    // and with no fit report, because an edit that changed nothing cannot
+    // have changed how much text is in a box.
+    return { bytes, applied, refused, failure: null, textBoxFit: [] };
   }
 
   const editedXml = applySplices(originalXml, splices);
@@ -620,7 +670,66 @@ export function applyApprovedTailoring(
     applied,
     refused,
     failure: null,
+    textBoxFit: reportTextBoxFit(pkg.files, originalXml, walk, editedXml, after),
   };
+}
+
+/**
+ * The part the document's default font size and paragraph spacing live
+ * in, and the paragraph styles a `w:pStyle` names. Optional in principle;
+ * present in every package Word writes, and absent from the in-memory
+ * test fixtures, which is why its absence is handled rather than
+ * asserted -- a resume whose styles part is missing is measured against
+ * Word's own defaults rather than refused.
+ */
+const STYLES_XML_PART = "word/styles.xml";
+
+/**
+ * Did this edit push a text box's content past the box? (ticket 580cff3)
+ *
+ * TWO FILTERS, both deliberate:
+ *
+ *  1. BOXES WHOSE FILL ACTUALLY CHANGED. A document can hold a text box
+ *     this edit never went near -- fixture 4 has two, and an edit to one
+ *     says nothing about the other. Reporting every box in the file would
+ *     put a layout warning next to a box nobody touched.
+ *  2. THE RENDERED BRANCH ONLY. A text box's content exists twice and so
+ *     does its geometry, so the geometry module measures both copies on
+ *     purpose -- but Word 2010+ draws the `mc:Choice` copy, and surfacing
+ *     the `mc:Fallback` twin's identical verdict would show the user two
+ *     warnings for one box. The twin is still MEASURED, which is how a
+ *     test can check the two copies agree.
+ *
+ * Nothing here is reached at all unless some paragraph in the document
+ * sits in a text box, which the walk already knows. That is what keeps
+ * this free on the documents we actually have: all three real resumes in
+ * docx-samples/real contain zero text boxes.
+ */
+function reportTextBoxFit(
+  files: Record<string, Uint8Array>,
+  originalXml: string,
+  before: DocxWalk,
+  editedXml: string,
+  after: DocxWalk,
+): TextBoxFitChange[] {
+  const hasTextBox =
+    before.paragraphs.some((paragraph) => paragraph.inTextBox) ||
+    before.fallbackParagraphs.length > 0;
+  if (!hasTextBox) return [];
+
+  const stylesPart = files[STYLES_XML_PART];
+  const model: DocxLayoutModel = readLayoutModel(
+    stylesPart === undefined ? null : strFromU8(stylesPart),
+  );
+  const changes = compareTextBoxFill(
+    measureTextBoxFill(originalXml, before, model),
+    measureTextBoxFill(editedXml, after, model),
+  );
+  return changes.filter(
+    (change) =>
+      change.branch !== "fallback" &&
+      (change.addedLines !== 0 || change.contentHeightAfterPt !== change.contentHeightBeforePt),
+  );
 }
 
 /**

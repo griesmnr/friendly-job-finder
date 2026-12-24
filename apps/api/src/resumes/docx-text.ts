@@ -497,7 +497,15 @@ export interface DocxWalk {
   fallbackParagraphs: DocxWalkParagraph[];
 }
 
-interface ScannedTag {
+/**
+ * One element tag, as the scanner below yields it. Exported alongside
+ * scanDocxTags because src/resumes/docx-geometry.ts needs the same
+ * attribute-safe scan to find text-box shapes, and a second scanner of its
+ * own would be a second thing that can disagree with this one about where
+ * an element starts -- the same reason this module owns THE paragraph walk
+ * rather than letting reader and writer each have one.
+ */
+export interface ScannedTag {
   name: string;
   kind: "open" | "close" | "void";
   /** Offset of `<`. */
@@ -514,7 +522,7 @@ interface ScannedTag {
  * output. Text CONTENT can never contain a bare `<`, so nothing inside a
  * `<w:t>` can be mistaken for a tag.
  */
-function* scanTags(xml: string): Generator<ScannedTag> {
+export function* scanDocxTags(xml: string): Generator<ScannedTag> {
   const pattern = /<(\/?)([A-Za-z_][\w.:-]*)((?:"[^"]*"|'[^']*'|[^>"'])*)>/g;
   let match: RegExpExecArray | null;
   // biome-ignore lint/suspicious/noAssignInExpressions: a stateful regex walk that has to branch on open/close/void per match; matchAll cannot express it.
@@ -595,7 +603,7 @@ export function walkDocxParagraphs(xml: string): DocxWalk {
     return paragraph;
   };
 
-  for (const tag of scanTags(xml)) {
+  for (const tag of scanDocxTags(xml)) {
     switch (tag.name) {
       case "mc:Fallback":
         if (tag.kind === "open") fallbackDepth++;
