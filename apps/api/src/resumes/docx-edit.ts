@@ -1,14 +1,22 @@
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import {
+  type AnchorPPrMutation,
+  type DonorAdjustment,
+  buildInsertedParagraph,
+  planInsertion,
+  stripClonedPPr,
+} from "./docx-insert.js";
+import {
   DOCUMENT_XML_PART,
   type DocxExtractionFailure,
   type DocxTextPiece,
   type DocxWalkParagraph,
   MAX_DOCUMENT_XML_INFLATED_BYTES,
+  escapeXmlText,
   looksLikeDocxZip,
   walkDocxParagraphs,
 } from "./docx-text.js";
-import type { TailoringSuggestion } from "./tailoring.js";
+import type { TailoringInsertSuggestion, TailoringReplaceSuggestion } from "./tailoring.js";
 
 /**
  * The writer half of the tailoring round trip (ticket 97f8a46): approved
@@ -73,39 +81,93 @@ import type { TailoringSuggestion } from "./tailoring.js";
  * to the old single-formatting behaviour, and the application says so
  * (`formattingLostInsideSpan`) rather than pretending otherwise.
  *
- * THE INVARIANT THE WHOLE FEATURE RESTS ON: NO EDIT MAY ADD OR REMOVE A
- * PARAGRAPH. ee665fb's review states it explicitly and the engine's shape
- * depends on it: the engine emits no ordering field, and that is sound only
- * because a replace leaves every other paragraph's index valid, so any
- * approved subset can be applied in any order. Three things hold it here:
+ * WHAT USED TO BE THE INVARIANT, AND WHAT REPLACED IT (ticket 63dc09e).
+ * This module's rule was once "NO EDIT MAY ADD OR REMOVE A PARAGRAPH", and
+ * substitution still honours it exactly: a replace writes only `<w:t>`
+ * elements inside runs that already exist, its text is XML-ESCAPED so a
+ * `replacementText` literally containing `</w:t></w:p><w:p>` becomes visible
+ * characters rather than markup, and its line breaks are flattened to spaces
+ * (sanitiseWrittenText) so an embedded newline cannot read back as two
+ * paragraphs downstream either.
  *
- *   1. The only bytes ever written are `<w:t>` elements, inside runs that
- *      already exist. Nothing in this module emits a `<w:p>`.
- *   2. Replacement text is XML-ESCAPED, so a `replacementText` that
- *      literally contains `</w:t></w:p><w:p>` -- which a model could
- *      produce, and which is the only way this could actually break --
- *      becomes visible characters rather than markup.
- *   3. Line breaks are flattened to spaces in the text actually WRITTEN
- *      (see sanitiseWrittenText), so a `replacementText` with an embedded
- *      newline cannot read back as two paragraphs downstream either.
+ * INSERTION ADDS ONE, deliberately and under a decision (Nicole,
+ * 2026-12-23: "if the tailoring is going to pull its weight, we have to
+ * allow insertion"), so the invariant is now the thing that invariant was
+ * protecting: EVERY ANCHOR IS RESOLVED AGAINST THE PRISTINE WALK BEFORE ANY
+ * SPLICE IS APPLIED, and nothing here ever re-walks a partially edited part.
+ * That is what keeps a set of changes independent of one another, which is
+ * the property the feature actually rests on -- the user approves each
+ * change on its own and any subset may be applied, so no change may depend
+ * on another having been applied first. Spike 0641e62 recorded the failure
+ * mode of getting this wrong: re-parsing between insertions and reusing the
+ * original handle numbers put three of four insertions in the wrong place,
+ * in a file that opened perfectly.
  *
- * And it is CHECKED rather than argued: after splicing, the part is re-walked
- * and the paragraph count compared against the count before. A mismatch
- * throws, because it would mean every other anchor in the set is now wrong
- * and the right thing to do with that file is nothing at all.
+ * It is CHECKED rather than argued, exactly as the old one was: after
+ * splicing, the part is re-walked and the paragraph count compared against
+ * the count before PLUS the number of paragraphs this call set out to
+ * insert. A mismatch throws, because it would mean every other anchor in the
+ * set is now wrong and the right thing to do with that file is nothing at
+ * all. An approved set with no insertions in it therefore gets exactly the
+ * check it got before this ticket.
+ *
+ * WHY THE NEW `<w:p>` IS CLONED RATHER THAN SYNTHESISED, and why only
+ * `w:sectPr` and `w:pPrChange` are stripped from the clone, lives in
+ * src/resumes/docx-insert.ts's header -- it is a fact about ECMA-376's
+ * `CT_PPrBase` child order, which Word rejects a document for getting wrong,
+ * and it is the reason insertion is a port of a measured spike rather than a
+ * few lines of string concatenation.
  */
 
 /**
- * An approved suggestion, as the approval UI (a later ticket) hands it back.
+ * An approved REPLACEMENT: the anchor's whole paragraph text becomes
+ * `replacementText`.
  *
- * Deliberately a `Pick` of the engine's own TailoringSuggestion rather than a
+ * Deliberately a `Pick` of the engine's own suggestion type rather than a
  * parallel shape: a change to the engine's anchor is then a compile error
  * here, not a silent run-time mismatch. `actualAnchor`, never
  * `requestedAnchor` -- the requested one carries the model's index and the
  * model's quotation of the text, both of which may be wrong; the actual one
  * is this app's own snapshot.
  */
-export type ApprovedTailoringChange = Pick<TailoringSuggestion, "actualAnchor" | "replacementText">;
+export type ApprovedTailoringReplacement = Pick<
+  TailoringReplaceSuggestion,
+  "actualAnchor" | "replacementText"
+>;
+
+/**
+ * An approved INSERTION (ticket 63dc09e): a NEW paragraph carrying
+ * `insertedText` goes in immediately after the anchor, and THE ANCHOR'S OWN
+ * TEXT IS NOT TOUCHED. The anchor still has to say what it expects, for
+ * exactly the reason a replacement's does -- "insert after paragraph 7" is
+ * just as capable of landing in the wrong place as "rewrite paragraph 7".
+ */
+export type ApprovedTailoringInsertion = Pick<
+  TailoringInsertSuggestion,
+  "actualAnchor" | "insertedText"
+>;
+
+/**
+ * One approved change, as the approval UI hands it back.
+ *
+ * THE DISCRIMINATOR IS THE TEXT FIELD, NOT AN `operation` STRING, and that
+ * is a safety decision rather than a style one. An `operation` field can be
+ * absent -- from an older client, a hand-rolled request, a mapping function
+ * that forgot it -- and whatever an absent operation defaults to, one of the
+ * two outcomes is DESTRUCTIVE: a defaulted "replace" turns a request to ADD
+ * a bullet into a request to OVERWRITE the paragraph the user wanted it
+ * after. A missing text field cannot default to anything; it is a compile
+ * error in TypeScript and a named refusal at run time. The engine, the route
+ * and the stored row all still carry an explicit `operation`, because a
+ * human reading a record needs to see what was done -- but nothing here
+ * decides what to WRITE from a string.
+ */
+export type ApprovedTailoringChange = ApprovedTailoringReplacement | ApprovedTailoringInsertion;
+
+/** Which of the two an approved change is. See ApprovedTailoringChange. */
+function isInsertion(change: ApprovedTailoringChange): change is ApprovedTailoringInsertion {
+  return "insertedText" in change;
+}
 
 /**
  * Why one approved change could not be written. Fixed codes, safe to log,
@@ -133,6 +195,26 @@ export type DocxEditRefusalReason =
   | "duplicate_anchor"
   /** The replacement is empty, which would delete the paragraph's text. */
   | "empty_replacement"
+  /** An insertion with nothing in it, which would add a blank paragraph. */
+  | "empty_insertion"
+  /**
+   * INSERTION ONLY: the anchor's paragraph mark carries a `<w:sectPr>`, so
+   * it is the last paragraph of a section and anything spliced in after it
+   * lands in the NEXT section -- under that section's column count, page
+   * size and margins (spike 0641e62).
+   *
+   * THE ENGINE IS SUPPOSED TO HAVE MOVED THE ANCHOR ALREADY, one paragraph
+   * earlier, and flagged the suggestion `relocated` -- Nicole ruled that
+   * remedy acceptable after opening the result on her own resume in Word
+   * (ccec216 Q2), so this engine deliberately never learned to insert BEFORE
+   * a section-ending paragraph instead. Reaching this refusal means the
+   * anchor arrived here unmoved: a client that built its own request, or a
+   * resume replaced between approving and generating. Refused rather than
+   * nudged, because moving an approved change at WRITE time is the one thing
+   * Nicole's "never moved silently" rule forbids -- by then nobody is
+   * looking at a review card.
+   */
+  | "anchor_ends_section"
   /**
    * The span to rewrite crosses a `<w:tab/>`, `<w:br/>` or `<w:cr/>`.
    * Splicing over one destroys a layout character the user never approved
@@ -161,8 +243,44 @@ export interface DocxEditRefusal {
 /** One change that WAS written, with what it cost. */
 export interface DocxEditApplication {
   part: string;
+  /**
+   * The ANCHOR's index. For a replacement that is the paragraph rewritten;
+   * for an insertion it is the paragraph the new one went in AFTER, which is
+   * the only index that exists in the document the anchors were resolved
+   * against -- the new paragraph's own index does not exist until the splice
+   * lands, and every index after it has shifted by then.
+   */
   paragraphIndex: number;
-  /** How many `<w:r>` runs the rewritten span touched. */
+  /** Which kind of edit this was. */
+  operation: "replace" | "insert_after";
+  /**
+   * INSERTION ONLY (null for a replacement): whose `<w:pPr>` the new
+   * paragraph's formatting was cloned from, in words. Reported rather than
+   * assumed because picking the wrong donor is invisible in the XML and very
+   * visible in Word -- it is the whole of ticket 8d85c3d.
+   */
+  donorSource: string | null;
+  /** INSERTION ONLY: properties adjusted on the cloned shape, and why. */
+  donorAdjustments: DonorAdjustment[];
+  /**
+   * INSERTION ONLY: the edit made to the ANCHOR's own `<w:pPr>` because it
+   * stopped being its list's last item, with the value needed to put it
+   * back. Null when no such edit was needed.
+   *
+   * REPORTED, NOT JUST DONE. The first attempt at ticket 8d85c3d recorded
+   * this mutation only as English in a log, which meant a user who approved
+   * an insertion and then deleted the new bullet in Word could never get the
+   * demoted paragraph's separator back: nothing anywhere held the original
+   * value.
+   */
+  anchorPPrMutation: AnchorPPrMutation | null;
+  /**
+   * How many `<w:r>` runs the rewritten span touched. Zero for an insertion,
+   * which rewrites no span at all -- as are `distinctRunFormats`,
+   * `preservedFormattedSpans` and `formattingLostInsideSpan` below, for the
+   * same reason. `twinCopiesUpdated` and `lineBreaksFlattened` are real for
+   * both.
+   */
   runsSpanned: number;
   /** How many DISTINCT `w:rPr` those runs carried (normalised). */
   distinctRunFormats: number;
@@ -247,9 +365,12 @@ const ZIP_ENTRY_MTIME = new Date("2026-01-01T00:00:00.000Z");
 /**
  * Write every approved change into `bytes` and return the new file.
  *
- * Changes are independent by construction (a replace never moves another
- * paragraph), so one refusal never blocks the rest, and the order they
- * arrive in does not matter.
+ * Changes are independent by construction -- every anchor is resolved
+ * against the pristine walk before a single splice is applied -- so one
+ * refusal never blocks the rest, and the order they arrive in does not
+ * matter. That holds for an insertion exactly as it does for a replacement,
+ * and it is the property the whole approve-any-subset review rests on; see
+ * this module's header.
  */
 export function applyApprovedTailoring(
   bytes: Buffer,
@@ -264,8 +385,16 @@ export function applyApprovedTailoring(
   const walk = walkDocxParagraphs(originalXml);
   const applied: DocxEditApplication[] = [];
   const refused: DocxEditRefusal[] = [];
-  const splices: Splice[] = [];
+  const splices: OrderedSplice[] = [];
   const rewritten = new Set<number>();
+  let seq = 0;
+  /** `<w:p>` elements this call will add, counted per list so the
+   * paragraph-count check below knows what to expect. */
+  let insertedCounted = 0;
+  let insertedFallback = 0;
+  const collect = (planned: readonly Splice[]): void => {
+    for (const splice of planned) splices.push({ ...splice, seq: seq++ });
+  };
 
   for (const change of approved) {
     const anchor = change.actualAnchor;
@@ -277,6 +406,16 @@ export function applyApprovedTailoring(
       refuse("unknown_part");
       continue;
     }
+    // ONE CHANGE PER PARAGRAPH, WHICHEVER KIND IT IS. The engine refuses a
+    // second suggestion on a paragraph because two changes to one paragraph
+    // cannot both be approved independently, and that rule is deliberately
+    // not relaxed for "rewrite this bullet AND add one after it": the
+    // suggestion id is `part#paragraphIndex`, so two changes on one
+    // paragraph could not be told apart by an approval coming back from the
+    // UI, nor by a refusal going out to it. The cost is real and named --
+    // the model must anchor a second addition on a neighbouring paragraph --
+    // and lifting it means changing the id scheme and the refusal shape
+    // together, not loosening this line.
     if (rewritten.has(anchor.paragraphIndex)) {
       refuse("duplicate_anchor");
       continue;
@@ -292,6 +431,96 @@ export function applyApprovedTailoring(
     }
     if (!sameParagraphText(anchor.expectedText, paragraph.text)) {
       refuse("text_mismatch");
+      continue;
+    }
+
+    if (isInsertion(change)) {
+      if (change.insertedText.trim() === "") {
+        refuse("empty_insertion");
+        continue;
+      }
+      // See `anchor_ends_section`: the engine moves this anchor one
+      // paragraph earlier and flags it, so by the time a request reaches
+      // here unmoved the only honest answer is to decline it.
+      if (paragraph.endsSection) {
+        refuse("anchor_ends_section");
+        continue;
+      }
+
+      // Sanitised HERE, by the same function a replacement's text goes
+      // through, so the two writers cannot disagree about what may sit
+      // inside a `<w:t>`.
+      const sanitised = sanitiseWrittenText(change.insertedText);
+      const plan = planInsertion(walk.paragraphs, anchor.paragraphIndex, sanitised.text);
+
+      // THE TEXT-BOX TWIN. The same visible paragraph physically exists
+      // twice -- once under mc:Choice (what Word 2010+ draws) and once under
+      // mc:Fallback (what older Word, several third-party readers and some
+      // ATS text extractors read). A bullet added to only one copy means the
+      // document disagrees with itself: the reader sees five bullets, the
+      // ATS sees four.
+      //
+      // KNOWN, DELIBERATE DIVERGENCE, carried over from the spike rather
+      // than quietly fixed: the twin's new paragraph clones its own twin
+      // anchor's `pPr` directly, so it gets NEITHER donor selection NOR the
+      // symmetric-case edit. A twin cannot get a donor pass, because donor
+      // selection walks the COUNTED paragraphs and the twin is not one of
+      // them -- it would need a second, fallback-scoped sibling walk. The
+      // consequence is latent and acknowledged: inside a text box whose
+      // content is a bullet list, the twin's new bullet can carry edge
+      // spacing the visible copy does not. Neither real document staged for
+      // the spike has a bullet list inside a text box, so it is unmeasured
+      // on real input -- and it is invisible in Word either way, since Word
+      // renders the mc:Choice copy.
+      const twinSplices: Splice[] = [];
+      let twinCopiesUpdated = 0;
+      if (paragraph.inTextBox) {
+        for (const twin of walk.fallbackParagraphs) {
+          if (!twin.inTextBox || twin.text !== paragraph.text) continue;
+          const twinBuilt = buildInsertedParagraph(
+            twin,
+            sanitised.text,
+            stripClonedPPr(twin.pPrXml).xml,
+          );
+          twinSplices.push({ start: twin.elementEnd, end: twin.elementEnd, text: twinBuilt.xml });
+          twinCopiesUpdated++;
+        }
+      }
+
+      rewritten.add(anchor.paragraphIndex);
+      collect([{ start: plan.at, end: plan.at, text: plan.xml }]);
+      if (plan.anchorPPrMutation !== null) {
+        collect([
+          {
+            start: plan.anchorPPrMutation.start,
+            end: plan.anchorPPrMutation.end,
+            text: plan.anchorPPrMutation.xml,
+          },
+        ]);
+      }
+      collect(twinSplices);
+      insertedCounted += 1;
+      insertedFallback += twinCopiesUpdated;
+      applied.push({
+        part: anchor.part,
+        paragraphIndex: anchor.paragraphIndex,
+        operation: "insert_after",
+        donorSource: plan.donorSource,
+        donorAdjustments: plan.donorAdjustments,
+        anchorPPrMutation: plan.anchorPPrMutation,
+        // A new paragraph rewrites no existing span, so every
+        // span-formatting metric is zero or false by definition rather than
+        // by measurement. `intoHyperlink` is false for the same reason: the
+        // new run is a sibling of the anchor's runs, never inside its
+        // `<w:hyperlink>`.
+        runsSpanned: 0,
+        distinctRunFormats: 0,
+        preservedFormattedSpans: 0,
+        formattingLostInsideSpan: false,
+        intoHyperlink: false,
+        twinCopiesUpdated,
+        lineBreaksFlattened: sanitised.lineBreaksFlattened,
+      });
       continue;
     }
 
@@ -340,10 +569,16 @@ export function applyApprovedTailoring(
     }
 
     rewritten.add(anchor.paragraphIndex);
-    splices.push(...plan.splices, ...twinPlans);
+    collect(plan.splices);
+    collect(twinPlans);
     applied.push({
       part: anchor.part,
       paragraphIndex: anchor.paragraphIndex,
+      operation: "replace",
+      // A replacement clones nothing and demotes nobody.
+      donorSource: null,
+      donorAdjustments: [],
+      anchorPPrMutation: null,
       runsSpanned: plan.runsSpanned,
       distinctRunFormats: plan.distinctRunFormats,
       preservedFormattedSpans: plan.preservedFormattedSpans,
@@ -361,14 +596,17 @@ export function applyApprovedTailoring(
 
   const editedXml = applySplices(originalXml, splices);
 
-  // THE INVARIANT, CHECKED. See this module's header: the engine omits an
-  // ordering field because a replace cannot change a paragraph count, so if
-  // one just changed, every anchor in this set is now suspect and the file
-  // must not be handed to anyone.
+  // THE PARAGRAPH COUNT, CHECKED AGAINST WHAT THIS CALL MEANT TO DO. See
+  // this module's header: a replace must change no count at all and an
+  // insertion must change it by exactly one per paragraph inserted, so any
+  // other number means a splice landed somewhere nobody planned -- and then
+  // every anchor in this set is suspect and the file must not be handed to
+  // anyone. An approved set with no insertions in it gets exactly the check
+  // it got before insertion existed, because both addends are then zero.
   const after = walkDocxParagraphs(editedXml);
   if (
-    after.paragraphs.length !== walk.paragraphs.length ||
-    after.fallbackParagraphs.length !== walk.fallbackParagraphs.length
+    after.paragraphs.length !== walk.paragraphs.length + insertedCounted ||
+    after.fallbackParagraphs.length !== walk.fallbackParagraphs.length + insertedFallback
   ) {
     throw new DocxEditError("paragraph_count_changed");
   }
@@ -449,6 +687,33 @@ interface Splice {
   start: number;
   end: number;
   text: string;
+}
+
+/**
+ * A splice with the tie-break the apply step needs.
+ *
+ * Separate from `Splice` so the per-paragraph planners below never have to
+ * know the order of the whole call: they describe byte ranges, and
+ * applyApprovedTailoring numbers them as it collects them.
+ */
+interface OrderedSplice extends Splice {
+  /**
+   * Monotonic across one call, and only ever read to break a tie between two
+   * splices at the SAME offset -- which only an insertion can produce, since
+   * a replace's range is a paragraph's own `<w:t>` element.
+   *
+   * Inserting at a fixed offset PREPENDS, so applying request 0 then request
+   * 1 right-to-left would leave them in the document as 1, 0. Descending
+   * `seq` puts the last-requested in first, landing them in the order the
+   * caller asked for. Today the engine allows at most ONE change per
+   * paragraph, so two insertions cannot share an anchor and this tie cannot
+   * arise from a real suggestion set; it is kept because the spike measured
+   * what happens without it (ticket 8d85c3d's review: anchor text destroyed,
+   * `<w:r>` balance 5/6, Word rejects the file, both insertions still
+   * reporting success) and a one-line ordering rule is cheaper than
+   * rediscovering that.
+   */
+  seq: number;
 }
 
 interface SplicePlan {
@@ -899,8 +1164,10 @@ function normaliseRunProperties(rPr: string | null): string {
 }
 
 /** Apply splices right-to-left, so earlier offsets stay valid. */
-function applySplices(xml: string, splices: Splice[]): string {
-  const ordered = [...splices].sort((left, right) => right.start - left.start);
+function applySplices(xml: string, splices: OrderedSplice[]): string {
+  const ordered = [...splices].sort(
+    (left, right) => right.start - left.start || right.seq - left.seq,
+  );
   let out = xml;
   let previousStart = Number.POSITIVE_INFINITY;
   for (const splice of ordered) {
@@ -913,16 +1180,6 @@ function applySplices(xml: string, splices: Splice[]): string {
     out = out.slice(0, splice.start) + splice.text + out.slice(splice.end);
   }
   return out;
-}
-
-/**
- * Escape text for XML content. `&` first, so the escapes this produces are
- * not themselves re-escaped. This is point 2 of the no-new-paragraph
- * invariant: a replacement containing literal OOXML markup becomes visible
- * characters, not structure.
- */
-function escapeXmlText(text: string): string {
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 /**

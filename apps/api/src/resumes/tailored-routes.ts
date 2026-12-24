@@ -207,20 +207,41 @@ export interface TailoringSuggestionsResponse {
   refusals: TailoringRefusal[];
 }
 
-/** One approved change, as the client hands it back. */
-export interface ApprovedSuggestionInput {
+/** What every approved change carries, whichever kind it is. */
+interface ApprovedSuggestionInputBase {
   suggestionId: string;
   requestedAnchor: ParagraphAnchor;
   actualAnchor: ParagraphAnchor;
   placement: TailoringPlacement;
-  replacementText: string;
   reason: string;
 }
 
-/** What `approved_changes` holds for a generated row. */
-export interface StoredApprovedChange extends ApprovedSuggestionInput {
-  operation: "replace";
-}
+/**
+ * One approved change, as the client hands it back.
+ *
+ * `operation` IS DERIVED FROM WHICH TEXT FIELD ARRIVED, not read from the
+ * client (see parseApproved). A client that sends `replacementText` is
+ * approving a rewording; one that sends `insertedText` is approving a new
+ * paragraph; one that sends both is told so and nothing is written. That is
+ * the same discrimination src/resumes/docx-edit.ts makes, and it is made the
+ * same way for the same reason: an `operation` string can be absent from a
+ * request, and whatever an absent operation defaults to, one of the two
+ * answers OVERWRITES a paragraph the user wanted a bullet added after.
+ */
+export type ApprovedSuggestionInput =
+  | (ApprovedSuggestionInputBase & { operation: "replace"; replacementText: string })
+  | (ApprovedSuggestionInputBase & { operation: "insert_after"; insertedText: string });
+
+/**
+ * What `approved_changes` holds for a generated row -- exactly what was
+ * approved, operation included, so a reader of the row can see whether a
+ * paragraph was rewritten or followed.
+ *
+ * The column took both shapes from the day it was created, with no CHECK and
+ * no discriminator, specifically so that allowing insertion later would need
+ * no migration (ticket 64d0d83). It needed none.
+ */
+export type StoredApprovedChange = ApprovedSuggestionInput;
 
 export interface TailoredResumeResponse {
   id: string;
@@ -426,11 +447,35 @@ function parseApproved(body: unknown): ApprovedParse {
         message: "Each approved entry needs placement 'as_requested' or 'relocated'.",
       };
     }
-    if (typeof change.replacementText !== "string" || change.replacementText.trim() === "") {
-      // Substitution cannot delete a paragraph -- the invariant the whole
-      // no-ordering property rests on (ticket ee665fb, point 1). The writer
-      // refuses this too; refusing it here names it as a client bug instead
-      // of a mid-set failure.
+    // WHICH KIND OF CHANGE THIS IS, decided by which text field arrived and
+    // never by an `operation` string the client may or may not have sent.
+    // See ApprovedSuggestionInput.
+    const hasReplacement = change.replacementText !== undefined;
+    const hasInsertion = change.insertedText !== undefined;
+    if (hasReplacement && hasInsertion) {
+      return {
+        ok: false,
+        error: "invalid_approved",
+        message:
+          "An approved entry is either a replacement or an insertion: send replacementText or insertedText, never both.",
+      };
+    }
+    if (hasInsertion) {
+      if (typeof change.insertedText !== "string" || change.insertedText.trim() === "") {
+        // An empty insertion would add a blank paragraph to the user's
+        // document. The writer refuses it too; refusing it here names it as
+        // a client bug instead of a mid-set failure.
+        return {
+          ok: false,
+          error: "invalid_approved",
+          message: "Each approved insertion needs a non-empty insertedText.",
+        };
+      }
+    } else if (typeof change.replacementText !== "string" || change.replacementText.trim() === "") {
+      // Substitution cannot delete a paragraph -- a replacement with nothing
+      // in it is a deletion wearing a rewrite's clothes (ticket ee665fb,
+      // point 1). The writer refuses this too; refusing it here names it as
+      // a client bug instead of a mid-set failure.
       return {
         ok: false,
         error: "invalid_approved",
@@ -453,16 +498,32 @@ function parseApproved(body: unknown): ApprovedParse {
       };
     }
     seen.add(expectedId);
-    approved.push({
+    const base: ApprovedSuggestionInputBase = {
       suggestionId: expectedId,
       requestedAnchor: change.requestedAnchor,
       actualAnchor: change.actualAnchor,
       placement: change.placement,
-      replacementText: change.replacementText,
       reason: typeof change.reason === "string" ? change.reason : "",
-    });
+    };
+    approved.push(
+      hasInsertion
+        ? { ...base, operation: "insert_after", insertedText: change.insertedText as string }
+        : { ...base, operation: "replace", replacementText: change.replacementText as string },
+    );
   }
   return { ok: true, approved };
+}
+
+/**
+ * One approved change, narrowed to what the writer needs: the anchor and the
+ * text. Nothing else travels -- not the suggestion id, not the placement,
+ * not the reason -- because the writer decides what to WRITE and none of
+ * those are inputs to that.
+ */
+function toWriterChange(change: ApprovedSuggestionInput): ApprovedTailoringChange {
+  return change.operation === "insert_after"
+    ? { actualAnchor: change.actualAnchor, insertedText: change.insertedText }
+    : { actualAnchor: change.actualAnchor, replacementText: change.replacementText };
 }
 
 export function registerTailoredResumeRoutes(
@@ -629,10 +690,7 @@ export function registerTailoredResumeRoutes(
       // persists nothing (its own header, and this module's "the stored
       // resume is never touched" section), which is exactly what an
       // in-memory projection needs: these bytes are scored and dropped.
-      const changes: ApprovedTailoringChange[] = parsed.approved.map((change) => ({
-        actualAnchor: change.actualAnchor,
-        replacementText: change.replacementText,
-      }));
+      const changes: ApprovedTailoringChange[] = parsed.approved.map(toWriterChange);
       const written = applyApprovedTailoring(resume.fileBytes, changes);
       if (written.failure !== null || written.bytes === null) {
         return reply.code(409).send({
@@ -766,10 +824,7 @@ export function registerTailoredResumeRoutes(
       // was when the suggestions were made. That is the stale-anchor
       // defence and it is the writer's own: an anchor whose paragraph no
       // longer says what it expects is `text_mismatch`, never a blind edit.
-      const changes: ApprovedTailoringChange[] = parsed.approved.map((change) => ({
-        actualAnchor: change.actualAnchor,
-        replacementText: change.replacementText,
-      }));
+      const changes: ApprovedTailoringChange[] = parsed.approved.map(toWriterChange);
       const written = applyApprovedTailoring(resume.fileBytes, changes);
 
       if (written.failure !== null || written.bytes === null) {
@@ -796,10 +851,9 @@ export function registerTailoredResumeRoutes(
 
       // Only now, holding the new bytes, is anything written down -- and
       // what is written is a NEW row, never an overwrite of `resumes`.
-      const approvedChanges: StoredApprovedChange[] = parsed.approved.map((change) => ({
-        ...change,
-        operation: "replace",
-      }));
+      // Already carries its own operation, derived from the text field that
+      // arrived rather than from anything the client asserted.
+      const approvedChanges: StoredApprovedChange[] = parsed.approved;
       const stored = await insertCurrentTailoredResume({
         userId: user.id,
         applicationId: application.applicationId,
