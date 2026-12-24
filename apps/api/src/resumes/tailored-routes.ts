@@ -176,6 +176,128 @@ export function tailoredFileName(sourceFileName: string): string {
   return `${sourceFileName.slice(0, dot)}-tailored${sourceFileName.slice(dot)}`;
 }
 
+/**
+ * How long a single segment (company or role) may run before
+ * `tailoredResumeDownloadFilename` below truncates it. The company keeps
+ * the larger budget on purpose: it is the single fact someone scanning a
+ * downloads folder reaches for first, so it is cut only when it is
+ * genuinely unreasonable, while the role -- the field Nicole herself
+ * flagged as the one that "might get long" (job titles routinely carry a
+ * team or ladder-level qualifier a company name rarely does) -- is cut
+ * sooner.
+ */
+const MAX_COMPANY_SEGMENT_LENGTH = 50;
+const MAX_ROLE_SEGMENT_LENGTH = 40;
+
+/**
+ * Collapses a third-party string down to the same character whitelist the
+ * route below already trusted for the user's OWN filename (ticket 3387ba3
+ * EXTENDS that sanitising rather than replacing it): word characters, `.`,
+ * `-` and space survive; every run of anything else becomes a single `_`.
+ *
+ * The company and the role are hostile input in a way the user's own
+ * filename is not -- they arrive verbatim from a job posting, a third
+ * party, and reach an HTTP header -- and this one whitelist is what rules
+ * out everything that matters for that header:
+ *   - CRLF (header injection) is not in the whitelist, so it cannot split
+ *     this header into two;
+ *   - `"` is not in the whitelist, so nothing can break out of the
+ *     surrounding quoted-string;
+ *   - `/` and `\` are not in the whitelist, so a `../../etc/passwd`-shaped
+ *     title collapses to `.._.._etc_passwd` -- no path separator survives,
+ *     so there is no segment left for a traversal to use even though `.`
+ *     itself stays allowed;
+ *   - anything non-ASCII is replaced rather than carried through, because
+ *     this header never attempts the RFC 5987 encoding a literal non-ASCII
+ *     filename would need and a mis-encoded value is worse than a dropped
+ *     one.
+ * Whitespace is then folded to `-` so company/role segments read as one
+ * hyphenated name (`Northwind-Systems`, not `Northwind Systems`) and join
+ * cleanly with the separator between them.
+ */
+function sanitizeFilenameSegment(value: string): string {
+  return value
+    .trim()
+    .replace(/[^\w.\- ]+/g, "_")
+    .replace(/\s+/g, "-");
+}
+
+/** True once a sanitised segment still carries a letter or digit -- i.e. is
+ * worth keeping. A company or role that sanitises down to nothing but `_`
+ * and `-` (an input that was ENTIRELY hostile characters) carries no
+ * information, so it is treated as missing rather than kept as a
+ * meaningless token in the final name. */
+function isMeaningfulSegment(segment: string): boolean {
+  return /[A-Za-z0-9]/.test(segment);
+}
+
+/**
+ * Cuts an already-sanitised segment to at most `maxLength` characters,
+ * backing up to the last `-` inside the budget so the cut lands on a whole
+ * word rather than mid-word. A straight slice at the limit is shorter but
+ * not RECOGNISABLE -- "Senior-Staff-Software-Engineer-Platform-Infrastruc"
+ * tells a reader nothing the full title would have -- so this marks the cut
+ * with "..." (already in the allowed character set, so it needs no further
+ * sanitising) instead of silently dropping the tail. When there is no `-`
+ * to back up to (a single very long hostile token), it falls back to a hard
+ * cut: still bounded and safe, just not word-aligned, because there is no
+ * word to align to.
+ */
+function truncateSegment(value: string, maxLength: number): string {
+  if (value.length <= maxLength) return value;
+  const marker = "...";
+  const budget = Math.max(maxLength - marker.length, 1);
+  const cut = value.slice(0, budget);
+  const lastBoundary = cut.lastIndexOf("-");
+  const trimmed = lastBoundary > 0 ? cut.slice(0, lastBoundary) : cut;
+  return `${trimmed}${marker}`;
+}
+
+/** Sanitise, then drop-if-meaningless, then truncate -- in that order, so
+ * length is measured on the string that will actually appear. */
+function buildFilenameSegment(value: string, maxLength: number): string {
+  const sanitized = sanitizeFilenameSegment(value);
+  if (!isMeaningfulSegment(sanitized)) return "";
+  return truncateSegment(sanitized, maxLength);
+}
+
+/**
+ * The Content-Disposition filename for a tailored resume's DOWNLOAD --
+ * deliberately not the same string as `tailoredFileName` above, which names
+ * the STORED copy and is the same value for every attempt made against one
+ * resume ("jordan-avery-tailored.docx", every time). That sameness is
+ * Nicole's exact complaint (ticket 3387ba3): "I have Nicole resume
+ * tailored, I have resume tailored one, two, three, four, five. And I
+ * don't know what those were for." The source resume's own name cannot be
+ * the discriminator because it does not change between attempts; the
+ * company and the role the attempt was FOR are what distinguishes one
+ * download from another, so they replace it here.
+ *
+ * `role` is nullable (ticket a4a782c): an email-imported application can be
+ * certain of the employer and never learn a title. When it is null, or
+ * when it sanitises down to nothing meaningful, the name is company-only.
+ * `company` is typed as a non-null string, but nothing at the database
+ * level forbids an empty one, and an imported row is exactly the path most
+ * likely to carry unusual data -- so when company ALSO has nothing
+ * meaningful to contribute (missing, blank, or entirely hostile
+ * characters), this falls back to a fixed, app-controlled name rather than
+ * emitting a filename built from nothing.
+ */
+export function tailoredResumeDownloadFilename(
+  storedFileName: string,
+  company: string,
+  role: string | null,
+): string {
+  const dot = storedFileName.lastIndexOf(".");
+  const extension = dot > 0 ? storedFileName.slice(dot) : "";
+
+  const companySegment = buildFilenameSegment(company, MAX_COMPANY_SEGMENT_LENGTH);
+  const roleSegment = role === null ? "" : buildFilenameSegment(role, MAX_ROLE_SEGMENT_LENGTH);
+
+  const base = [companySegment, roleSegment].filter((segment) => segment.length > 0).join("-");
+  return `${base.length > 0 ? base : "Tailored-Resume"}${extension}`;
+}
+
 /** The suggestion set, exactly as the review UI will need it. */
 export interface TailoringSuggestionsResponse {
   applicationId: string;
@@ -960,18 +1082,22 @@ export function registerTailoredResumeRoutes(
           message: "No tailored resume exists for that application.",
         });
       }
-      return (
-        reply
-          .header("content-type", file.contentType)
-          // The stored name is derived from the user's own uploaded file
-          // name, so it is quoted and stripped of anything that could break
-          // out of the header value -- a filename is user-controlled data.
-          .header(
-            "content-disposition",
-            `attachment; filename="${file.fileName.replace(/[^\w.\- ]+/g, "_")}"`,
-          )
-          .send(file.fileBytes)
+      // Distinctive, not just sanitised (ticket 3387ba3): the stored name is
+      // constant across every attempt against one resume, which is why
+      // Nicole could not tell her downloads apart. The company and role
+      // the attempt was FOR are the discriminator; see
+      // tailoredResumeDownloadFilename's own comment for the sanitising
+      // argument (it extends, not replaces, the whitelist already used
+      // here) and the truncation argument for long titles.
+      const downloadFilename = tailoredResumeDownloadFilename(
+        file.fileName,
+        file.company,
+        file.role,
       );
+      return reply
+        .header("content-type", file.contentType)
+        .header("content-disposition", `attachment; filename="${downloadFilename}"`)
+        .send(file.fileBytes);
     },
   );
 }

@@ -4383,17 +4383,39 @@ export async function findCurrentTailoredResumeForUser(
   return result.rows.length > 0 ? mapTailoredResumeRow(result.rows[0]) : null;
 }
 
-/** The same row's FILE, for the download route. Same ownership join. */
+/**
+ * The same row's FILE, for the download route. Same ownership join.
+ *
+ * Also returns the owning application's `company` and `role` (ticket
+ * 3387ba3) -- not because the file needs them, but because the download
+ * route's Content-Disposition filename does: the stored `file_name` is the
+ * same string for every tailoring attempt made against one resume (see
+ * `tailoredFileName` in tailored-routes.ts), which is exactly why Nicole
+ * cannot tell her downloads apart. `role` is nullable (ticket a4a782c --
+ * an email-imported application can be certain of the employer and never
+ * learn a title); `company` is NOT NULL at the column but is still
+ * defended against being empty in tailored-routes.ts, since nothing
+ * enforces non-empty and an imported row is the path most likely to carry
+ * unusual data.
+ */
 export async function findCurrentTailoredResumeFileForUser(
   userId: string,
   applicationId: string,
-): Promise<{ fileName: string; contentType: string; fileBytes: Buffer } | null> {
+): Promise<{
+  fileName: string;
+  contentType: string;
+  fileBytes: Buffer;
+  company: string;
+  role: string | null;
+} | null> {
   const result = await getPool().query<{
     file_name: string;
     content_type: string;
     file_bytes: Buffer;
+    company: string;
+    role: string | null;
   }>(
-    `SELECT t.file_name, t.content_type, t.file_bytes
+    `SELECT t.file_name, t.content_type, t.file_bytes, a.company, a.role
        FROM tailored_resumes t
        JOIN applications a ON a.id = t.application_id
       WHERE t.application_id = $1 AND a.user_id = $2 AND t.is_current`,
@@ -4401,5 +4423,11 @@ export async function findCurrentTailoredResumeFileForUser(
   );
   if (result.rows.length === 0) return null;
   const row = result.rows[0];
-  return { fileName: row.file_name, contentType: row.content_type, fileBytes: row.file_bytes };
+  return {
+    fileName: row.file_name,
+    contentType: row.content_type,
+    fileBytes: row.file_bytes,
+    company: row.company,
+    role: row.role,
+  };
 }

@@ -275,7 +275,12 @@ describe("the round trip, end to end", () => {
       });
       expect(download.statusCode).toBe(200);
       expect(download.headers["content-type"]).toBe(DOCX_CONTENT_TYPE);
-      expect(download.headers["content-disposition"]).toContain("jordan-avery-tailored.docx");
+      // Not the stored name (ticket 3387ba3): the stored name is constant
+      // across every attempt against this resume, so the download instead
+      // names the company and role the attempt was FOR.
+      expect(download.headers["content-disposition"]).toContain(
+        "Northwind-Systems-Senior-Platform-Engineer.docx",
+      );
 
       const tailored = download.rawPayload;
       const original = buildTestDocx(RESUME_PARAGRAPHS);
@@ -1253,6 +1258,134 @@ describe("an approved insertion", () => {
       ]);
       const rows = await pool.query("SELECT 1 FROM tailored_resumes");
       expect(rows.rowCount).toBe(0);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+// --------------------------------------------------------------------------
+// DISTINCTIVE DOWNLOAD FILENAMES (ticket 3387ba3).
+//
+// Nicole, three days into using this feature: "I have Nicole resume
+// tailored, I have resume tailored one, two, three, four, five. And I don't
+// know what those were for." The stored file name (tailoredFileName) is the
+// same string for every attempt against one resume, so it cannot be what
+// tells two downloads apart -- only the company and role the attempt was
+// FOR can. This describe block is the end-to-end proof: two applications,
+// one shared resume, two downloads, two names that do not collide. The
+// sanitising and truncation arguments themselves are unit-tested directly
+// against tailoredResumeDownloadFilename below, where hostile and long
+// inputs are cheap to try without a full suggest/approve/download round
+// trip for each one.
+// --------------------------------------------------------------------------
+describe("distinctive download filenames", () => {
+  it("names two tailored resumes for different jobs so a downloads folder tells them apart", async () => {
+    const user = await createUser("two-jobs@example.test");
+    const cookie = await signInAs(user.id);
+    const resume = await createResumeForUser({
+      userId: user.id,
+      name: "Platform resume",
+      fileName: "jordan-avery.docx",
+      contentType: DOCX_CONTENT_TYPE,
+      fileBytes: buildTestDocx(RESUME_PARAGRAPHS),
+    });
+    const applicationA = await createApplication({
+      userId: user.id,
+      company: "Stripe",
+      role: "Backend Engineer",
+    });
+    const applicationB = await createApplication({
+      userId: user.id,
+      company: "Anthropic",
+      role: "Platform Engineer",
+    });
+
+    const offered = [suggestion(1, APPROVED_TEXT.get(1) as string)];
+    const app = signedInApp(
+      fakeSuggester({ status: "suggested", positioning: null, suggestions: offered, refusals: [] })
+        .suggester,
+    );
+    try {
+      for (const applicationId of [applicationA.id, applicationB.id]) {
+        const generated = await app.inject({
+          method: "POST",
+          url: `/applications/${applicationId}/tailored-resume`,
+          headers: { cookie },
+          payload: { resumeId: resume.id, approved: offered },
+        });
+        expect(generated.statusCode).toBe(200);
+      }
+
+      const downloadA = await app.inject({
+        method: "GET",
+        url: `/applications/${applicationA.id}/tailored-resume/file`,
+        headers: { cookie },
+      });
+      const downloadB = await app.inject({
+        method: "GET",
+        url: `/applications/${applicationB.id}/tailored-resume/file`,
+        headers: { cookie },
+      });
+      expect(downloadA.headers["content-disposition"]).toContain("Stripe-Backend-Engineer.docx");
+      expect(downloadB.headers["content-disposition"]).toContain(
+        "Anthropic-Platform-Engineer.docx",
+      );
+      // The point of the ticket, stated as its own assertion rather than
+      // left to be inferred from the two lines above: the two names must
+      // not collide.
+      expect(downloadA.headers["content-disposition"]).not.toBe(
+        downloadB.headers["content-disposition"],
+      );
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("falls back to company-only when the application has no role (email import, ticket a4a782c)", async () => {
+    const user = await createUser("no-role@example.test");
+    const cookie = await signInAs(user.id);
+    const resume = await createResumeForUser({
+      userId: user.id,
+      name: "Platform resume",
+      fileName: "jordan-avery.docx",
+      contentType: DOCX_CONTENT_TYPE,
+      fileBytes: buildTestDocx(RESUME_PARAGRAPHS),
+    });
+    const application = await createApplication({
+      userId: user.id,
+      company: "Noname Robotics",
+      role: "placeholder, overwritten below",
+    });
+    // createApplication's input type requires a role (every "app"-origin
+    // caller has one); role only goes missing via the email importer's own
+    // insert path (ticket a4a782c). Setting it NULL directly is the
+    // cheapest way to exercise that state without standing up a whole
+    // email-import scan.
+    await pool.query("UPDATE applications SET role = NULL WHERE id = $1", [application.id]);
+
+    const offered = [suggestion(1, APPROVED_TEXT.get(1) as string)];
+    const app = signedInApp(
+      fakeSuggester({ status: "suggested", positioning: null, suggestions: offered, refusals: [] })
+        .suggester,
+    );
+    try {
+      const generated = await app.inject({
+        method: "POST",
+        url: `/applications/${application.id}/tailored-resume`,
+        headers: { cookie },
+        payload: { resumeId: resume.id, approved: offered },
+      });
+      expect(generated.statusCode).toBe(200);
+
+      const download = await app.inject({
+        method: "GET",
+        url: `/applications/${application.id}/tailored-resume/file`,
+        headers: { cookie },
+      });
+      expect(download.headers["content-disposition"]).toContain("Noname-Robotics.docx");
+      // No stray separator left over from the missing role.
+      expect(download.headers["content-disposition"]).not.toContain("Noname-Robotics-.docx");
     } finally {
       await app.close();
     }
