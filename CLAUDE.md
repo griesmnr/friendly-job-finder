@@ -231,6 +231,26 @@ Every ticket gets its own worktree and branch. Agents never work in /workspace d
   anything you have before you run them. Prevention has a 90% failure rate
   here; containment has not failed yet.
 
+  **State the MECHANISM, not the prohibition.** Stranding number sixteen, on
+  2026-12-24, was the `sonnet` reviewer of `0800f45` -- whose prompt said *"Run
+  it in the FOREGROUND and wait (~3 min)"* in bold, which it read and then
+  ignored, parking on a `Monitor` task and a background wait. What got it
+  moving again was not repeating the rule but explaining why the rule exists:
+  **nothing is tracking that job, so no notification will ever arrive and the
+  wait is infinite.** An agent told "do not background" weighs it against its
+  own judgement that backgrounding is tidier; an agent told "backgrounding
+  deadlocks you" has nothing to weigh. Put the mechanism in the prompt.
+
+  **A REVIEWER has nothing to commit, so the commit-first containment does not
+  cover it.** Its work is analysis, and that lives in its transcript, which
+  survives -- so a ping recovers it at the cost of one round trip. But the
+  containment only works if the PM NOTICES, and a stranded reviewer's
+  completion notification looks like a finished review until you read it: this
+  one's entire result was a sentence about waiting for notifications. **Read
+  what a review actually returned before treating it as a verdict**, and
+  re-check the worktree is clean and committed, which is what tells you the
+  stranding was free.
+
 - **Every agent's description names its model**, like `[sonnet] implement config loader` or `[opus] adversarial review auth`. The model parameter must match the description and the ticket's `model:` label.
 - Each agent prompt states the bug ID, worktree path and branch, acceptance criteria, and to commit on that branch only.
 - Agents do not merge, do not create tickets, and report back.
