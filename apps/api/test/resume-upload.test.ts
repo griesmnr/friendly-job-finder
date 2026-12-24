@@ -940,7 +940,81 @@ describe("POST /resumes -- .docx only, enforced server-side (ticket 87295d9)", (
 // connection afterwards and requires a real answer to it, which is the
 // availability property that matters in production: an abandoned stream
 // that poisons the connection shows up here as a failed second request.
+//
+// TIMING, ticket db21f9b (corrected after an earlier version of this
+// comment -- and this file's fix -- was rejected at review for
+// misdiagnosing the cause; see that ticket for the full measurement).
+// An initial attempt blamed "real socket I/O needs real wall-clock time"
+// and raised both the socket-wait guard and vitest's per-test timeout to
+// 20s/45s. That was wrong. Instrumented phase-by-phase, quiet, a single
+// case of this block breaks down as:
+//
+//   buildBody (PADDED_TEST_DOCX_64KB, see below)   ~1,420ms
+//   connect + write chunk 1                            ~1ms
+//   INTER_CHUNK_DELAY_MS sleep                        ~152ms
+//   write chunk 2 + first response + second response  ~10ms
+//
+// The ENTIRE socket interaction is ~162ms. 1,420ms -- 80-87% of the
+// test -- was one synchronous, deterministic .docx zip build, rebuilt
+// from scratch inside the test every time despite producing a
+// byte-identical buffer on every call. That is CPU burn competing for
+// the event loop under contention, not socket I/O that "needs" real
+// time, and it is why the four tests that call splitBodyWithNameFirst
+// (which calls paddedTestDocx) were exactly the ones that flaked under
+// load while the other two real-socket tests in this block -- same
+// socket code, cheap bodies (no file part; a 64KB Buffer.alloc) --
+// never failed once across the same load.
+//
+// THE FIX: paddedTestDocx(64 * 1024) is now built ONCE, at module load
+// (PADDED_TEST_DOCX_64KB below), during vitest's `collect` phase, which
+// `testTimeout` does not bound -- rather than inside every test that
+// needs it. That removes the burn from the timed portion of each test
+// entirely, rather than widening the budget to tolerate it. The
+// reviewer who caught the original misdiagnosis demonstrated this at
+// 4/4 green under synthetic CPU load (load average ~12-18 on 8 cores)
+// WITH THE ORIGINAL 5,000ms socket-wait guard and no per-test timeout
+// override, against 0/3 on unmodified `main` under the same load.
+// (Memoizing instead of hoisting -- still paying the build once,
+// lazily, inside whichever test ran first -- only reached 1/3, because
+// the one test that paid for the build on that run still flaked.)
+// Reproduced independently with this file's own load (concurrent
+// `vitest run` instances plus CPU-saturating `yes` processes, load
+// average climbing from ~11 to ~25 across 5 runs as more load was added
+// mid-campaign): 5/5 GREEN, worst individual real-socket case 883ms
+// (5.9% of the 15s budget below), no socket-wait or per-test timeout
+// fired once. Side effect, also verified directly: this file's total
+// test time drops from ~9.44s to ~4-7s depending on load -- four fewer
+// redundant 1.4s zip builds per run, not just per flake.
+//
+// readOneResponse's own socket-wait guard (below) stays at its original
+// 5,000ms: nothing about the actual socket exchange (~162ms uncontended)
+// justified raising it, and the measurement above is direct evidence it
+// was never the bottleneck.
+//
+// REAL_SOCKET_TEST_TIMEOUT_MS is NEW, at a modest 15,000ms (3x the
+// vitest default) -- defence in depth only, since every run so far
+// (both the reviewer's and this verification) used well under it even
+// at load heavier than db21f9b's original reproduction. 15s is "cheap
+// test plus modest headroom," not "leave the burn and raise the
+// ceiling": the burn it would have been hiding is gone, so there is
+// nothing left for a larger number to paper over. (Precedent for a
+// budget this size already exists in this repo --
+// applybot-egress.test.ts and applybot-crash-retry.test.ts use
+// 30s-180s per-test budgets -- so 15s is not reaching for an unusual
+// tool, just a modest one.)
 // --------------------------------------------------------------------------
+
+/**
+ * Built ONCE, at module load, not inside any test -- see the TIMING
+ * comment above. `paddedTestDocx` is a pure function of its argument (it
+ * always produces the same 65,593-byte buffer for 64 * 1024), so calling
+ * it repeatedly bought this file nothing except ~1.4s of synchronous,
+ * uninterruptible zip-building per call, repeated at every one of
+ * `splitBodyWithNameFirst`'s four call sites.
+ */
+const PADDED_TEST_DOCX_64KB = paddedTestDocx(64 * 1024);
+
+const REAL_SOCKET_TEST_TIMEOUT_MS = 15_000;
 
 interface RawHttpResponse {
   statusCode: number;
@@ -1135,8 +1209,9 @@ describe("POST /resumes -- the multipart stream is drained on every rejection pa
         // A REAL .docx padded out to ~64KB, so this body is still big
         // enough to span two chunks AND still passes the .docx gate
         // (ticket 87295d9) -- the control case in this block has to reach
-        // a 200, and 64KB of "z" no longer can.
-        content: paddedTestDocx(64 * 1024),
+        // a 200, and 64KB of "z" no longer can. Built once at module load
+        // (see the TIMING comment above this block) -- NOT re-built here.
+        content: PADDED_TEST_DOCX_64KB,
       },
     ]);
     // Split inside the file part's bytes: the name part, the file part's
@@ -1145,144 +1220,170 @@ describe("POST /resumes -- the multipart stream is drained on every rejection pa
     return { first: whole.subarray(0, splitAt), second: whole.subarray(splitAt) };
   }
 
-  it("drains the whole body before rejecting an invalid name sent BEFORE the file part", async () => {
-    const user = await createUser("drain-name@example.com");
-    const session = await signInAs(user.id);
-    const { first: firstChunkBody, second: secondChunkBody } = splitBodyWithNameFirst("   ");
+  it(
+    "drains the whole body before rejecting an invalid name sent BEFORE the file part",
+    async () => {
+      const user = await createUser("drain-name@example.com");
+      const session = await signInAs(user.id);
+      const { first: firstChunkBody, second: secondChunkBody } = splitBodyWithNameFirst("   ");
 
-    const outcome = await postInTwoChunksThenReuseConnection({
-      app,
-      sessionToken: session,
-      firstChunkBody,
-      secondChunkBody,
-    });
+      const outcome = await postInTwoChunksThenReuseConnection({
+        app,
+        sessionToken: session,
+        firstChunkBody,
+        secondChunkBody,
+      });
 
-    expect(outcome.first.statusCode).toBe(400);
-    expect((JSON.parse(outcome.first.body) as { error: string }).error).toBe("invalid_name");
-    // THE DRAIN ASSERTION: the rejection did not arrive until after the
-    // body had finished being written.
-    expect(outcome.respondedBeforeBodyFinished).toBe(false);
-    // And the connection is still usable afterwards.
-    expect(outcome.second.statusCode).toBe(200);
-    expect(await allResumeRows()).toHaveLength(0);
-  });
+      expect(outcome.first.statusCode).toBe(400);
+      expect((JSON.parse(outcome.first.body) as { error: string }).error).toBe("invalid_name");
+      // THE DRAIN ASSERTION: the rejection did not arrive until after the
+      // body had finished being written.
+      expect(outcome.respondedBeforeBodyFinished).toBe(false);
+      // And the connection is still usable afterwards.
+      expect(outcome.second.statusCode).toBe(200);
+      expect(await allResumeRows()).toHaveLength(0);
+    },
+    REAL_SOCKET_TEST_TIMEOUT_MS,
+  );
 
-  it("drains the whole body before rejecting a request with no file part", async () => {
-    const user = await createUser("drain-nofile@example.com");
-    const session = await signInAs(user.id);
-    const whole = multipartBody([{ fieldName: "name", content: "Resume 2" }]);
-    const splitAt = whole.indexOf("Resume 2") + 4;
+  it(
+    "drains the whole body before rejecting a request with no file part",
+    async () => {
+      const user = await createUser("drain-nofile@example.com");
+      const session = await signInAs(user.id);
+      const whole = multipartBody([{ fieldName: "name", content: "Resume 2" }]);
+      const splitAt = whole.indexOf("Resume 2") + 4;
 
-    const outcome = await postInTwoChunksThenReuseConnection({
-      app,
-      sessionToken: session,
-      firstChunkBody: whole.subarray(0, splitAt),
-      secondChunkBody: whole.subarray(splitAt),
-    });
+      const outcome = await postInTwoChunksThenReuseConnection({
+        app,
+        sessionToken: session,
+        firstChunkBody: whole.subarray(0, splitAt),
+        secondChunkBody: whole.subarray(splitAt),
+      });
 
-    expect(outcome.first.statusCode).toBe(400);
-    expect((JSON.parse(outcome.first.body) as { error: string }).error).toBe("missing_file");
-    expect(outcome.respondedBeforeBodyFinished).toBe(false);
-    expect(outcome.second.statusCode).toBe(200);
-  });
+      expect(outcome.first.statusCode).toBe(400);
+      expect((JSON.parse(outcome.first.body) as { error: string }).error).toBe("missing_file");
+      expect(outcome.respondedBeforeBodyFinished).toBe(false);
+      expect(outcome.second.statusCode).toBe(200);
+    },
+    REAL_SOCKET_TEST_TIMEOUT_MS,
+  );
 
-  it("accepts a valid upload whose body spans two chunks (the control case: `name` is still read correctly)", async () => {
-    const user = await createUser("drain-ok@example.com");
-    const session = await signInAs(user.id);
-    const { first: firstChunkBody, second: secondChunkBody } =
-      splitBodyWithNameFirst("Split Across Chunks");
+  it(
+    "accepts a valid upload whose body spans two chunks (the control case: `name` is still read correctly)",
+    async () => {
+      const user = await createUser("drain-ok@example.com");
+      const session = await signInAs(user.id);
+      const { first: firstChunkBody, second: secondChunkBody } =
+        splitBodyWithNameFirst("Split Across Chunks");
 
-    const outcome = await postInTwoChunksThenReuseConnection({
-      app,
-      sessionToken: session,
-      firstChunkBody,
-      secondChunkBody,
-    });
+      const outcome = await postInTwoChunksThenReuseConnection({
+        app,
+        sessionToken: session,
+        firstChunkBody,
+        secondChunkBody,
+      });
 
-    expect(outcome.first.statusCode).toBe(200);
-    expect((JSON.parse(outcome.first.body) as { name: string }).name).toBe("Split Across Chunks");
-    expect(outcome.respondedBeforeBodyFinished).toBe(false);
-    expect(outcome.second.statusCode).toBe(200);
-  });
+      expect(outcome.first.statusCode).toBe(200);
+      expect((JSON.parse(outcome.first.body) as { name: string }).name).toBe("Split Across Chunks");
+      expect(outcome.respondedBeforeBodyFinished).toBe(false);
+      expect(outcome.second.statusCode).toBe(200);
+    },
+    REAL_SOCKET_TEST_TIMEOUT_MS,
+  );
 
-  it("drains the whole body before REFUSING a non-.docx file, and leaves the connection usable (ticket 87295d9)", async () => {
-    // The newest rejection path, held to the same standard as the ones
-    // above: the .docx gate runs AFTER the parts loop has finished, so a
-    // refused PDF must not abandon a half-read stream. This is the
-    // property most at risk from "reject as soon as you see the content
-    // type", which is the obvious -- and wrong -- way to implement this
-    // ticket.
-    const user = await createUser("drain-format@example.com");
-    const session = await signInAs(user.id);
-    const whole = multipartBody([
-      { fieldName: "name", content: "Resume 2" },
-      {
-        fieldName: "resume",
-        filename: "resume.pdf",
-        contentType: "application/pdf",
-        content: Buffer.concat([Buffer.from("%PDF-1.7\n"), Buffer.alloc(64 * 1024, "z")]),
-      },
-    ]);
-    const splitAt = whole.indexOf("application/pdf") + 2048;
+  it(
+    "drains the whole body before REFUSING a non-.docx file, and leaves the connection usable (ticket 87295d9)",
+    async () => {
+      // The newest rejection path, held to the same standard as the ones
+      // above: the .docx gate runs AFTER the parts loop has finished, so a
+      // refused PDF must not abandon a half-read stream. This is the
+      // property most at risk from "reject as soon as you see the content
+      // type", which is the obvious -- and wrong -- way to implement this
+      // ticket.
+      const user = await createUser("drain-format@example.com");
+      const session = await signInAs(user.id);
+      const whole = multipartBody([
+        { fieldName: "name", content: "Resume 2" },
+        {
+          fieldName: "resume",
+          filename: "resume.pdf",
+          contentType: "application/pdf",
+          content: Buffer.concat([Buffer.from("%PDF-1.7\n"), Buffer.alloc(64 * 1024, "z")]),
+        },
+      ]);
+      const splitAt = whole.indexOf("application/pdf") + 2048;
 
-    const outcome = await postInTwoChunksThenReuseConnection({
-      app,
-      sessionToken: session,
-      firstChunkBody: whole.subarray(0, splitAt),
-      secondChunkBody: whole.subarray(splitAt),
-    });
+      const outcome = await postInTwoChunksThenReuseConnection({
+        app,
+        sessionToken: session,
+        firstChunkBody: whole.subarray(0, splitAt),
+        secondChunkBody: whole.subarray(splitAt),
+      });
 
-    expect(outcome.first.statusCode).toBe(400);
-    expect((JSON.parse(outcome.first.body) as { error: string }).error).toBe("unsupported_format");
-    expect(outcome.respondedBeforeBodyFinished).toBe(false);
-    expect(outcome.second.statusCode).toBe(200);
-    expect(await allResumeRows()).toHaveLength(0);
-  });
+      expect(outcome.first.statusCode).toBe(400);
+      expect((JSON.parse(outcome.first.body) as { error: string }).error).toBe(
+        "unsupported_format",
+      );
+      expect(outcome.respondedBeforeBodyFinished).toBe(false);
+      expect(outcome.second.statusCode).toBe(200);
+      expect(await allResumeRows()).toHaveLength(0);
+    },
+    REAL_SOCKET_TEST_TIMEOUT_MS,
+  );
 
-  it("leaves the connection usable after a 401, which answers BEFORE reading the body (deliberately)", async () => {
-    // requireSession runs as a preHandler, so an unauthenticated upload is
-    // refused before a single part is parsed. That is the right call --
-    // reading a 10MB body from a request that is already known to be
-    // unauthorized is the availability problem, not the fix for one --
-    // and it is safe because no part was ever started: busboy is never
-    // left holding a paused file stream, and Node's http server dumps the
-    // unread remainder when the response finishes. This test pins that
-    // second half: the connection still serves the next request.
-    const user = await createUser("drain-401@example.com");
-    const session = await signInAs(user.id);
-    const { first: firstChunkBody, second: secondChunkBody } = splitBodyWithNameFirst("Resume 2");
+  it(
+    "leaves the connection usable after a 401, which answers BEFORE reading the body (deliberately)",
+    async () => {
+      // requireSession runs as a preHandler, so an unauthenticated upload is
+      // refused before a single part is parsed. That is the right call --
+      // reading a 10MB body from a request that is already known to be
+      // unauthorized is the availability problem, not the fix for one --
+      // and it is safe because no part was ever started: busboy is never
+      // left holding a paused file stream, and Node's http server dumps the
+      // unread remainder when the response finishes. This test pins that
+      // second half: the connection still serves the next request.
+      const user = await createUser("drain-401@example.com");
+      const session = await signInAs(user.id);
+      const { first: firstChunkBody, second: secondChunkBody } = splitBodyWithNameFirst("Resume 2");
 
-    const outcome = await postInTwoChunksThenReuseConnection({
-      app,
-      sessionToken: session,
-      firstChunkBody,
-      secondChunkBody,
-      authenticateFirstRequest: false,
-    });
+      const outcome = await postInTwoChunksThenReuseConnection({
+        app,
+        sessionToken: session,
+        firstChunkBody,
+        secondChunkBody,
+        authenticateFirstRequest: false,
+      });
 
-    expect(outcome.first.statusCode).toBe(401);
-    expect(outcome.respondedBeforeBodyFinished).toBe(true);
-    expect(outcome.second.statusCode).toBe(200);
-    expect(await allResumeRows()).toHaveLength(0);
-  });
+      expect(outcome.first.statusCode).toBe(401);
+      expect(outcome.respondedBeforeBodyFinished).toBe(true);
+      expect(outcome.second.statusCode).toBe(200);
+      expect(await allResumeRows()).toHaveLength(0);
+    },
+    REAL_SOCKET_TEST_TIMEOUT_MS,
+  );
 
-  it("leaves the connection usable after a 415, which also answers before reading the body", async () => {
-    const user = await createUser("drain-415@example.com");
-    const session = await signInAs(user.id);
-    const { first: firstChunkBody, second: secondChunkBody } = splitBodyWithNameFirst("Resume 2");
+  it(
+    "leaves the connection usable after a 415, which also answers before reading the body",
+    async () => {
+      const user = await createUser("drain-415@example.com");
+      const session = await signInAs(user.id);
+      const { first: firstChunkBody, second: secondChunkBody } = splitBodyWithNameFirst("Resume 2");
 
-    const outcome = await postInTwoChunksThenReuseConnection({
-      app,
-      sessionToken: session,
-      firstChunkBody,
-      secondChunkBody,
-      contentType: "application/octet-stream",
-    });
+      const outcome = await postInTwoChunksThenReuseConnection({
+        app,
+        sessionToken: session,
+        firstChunkBody,
+        secondChunkBody,
+        contentType: "application/octet-stream",
+      });
 
-    expect(outcome.first.statusCode).toBe(415);
-    expect(outcome.second.statusCode).toBe(200);
-    expect(await allResumeRows()).toHaveLength(0);
-  });
+      expect(outcome.first.statusCode).toBe(415);
+      expect(outcome.second.statusCode).toBe(200);
+      expect(await allResumeRows()).toHaveLength(0);
+    },
+    REAL_SOCKET_TEST_TIMEOUT_MS,
+  );
 });
 
 // --------------------------------------------------------------------------
