@@ -534,7 +534,9 @@ describe("the length constraint", () => {
 
     // Confirms this is actually the scenario the ticket is about: the
     // percentage alone (no floor) refuses it, but the floor admits it.
-    const percentOnlyBudget = Math.floor(original.length * (1 + DEFAULT_TAILORING_LENGTH_PERCENT / 100));
+    const percentOnlyBudget = Math.floor(
+      original.length * (1 + DEFAULT_TAILORING_LENGTH_PERCENT / 100),
+    );
     expect(withKeyword.length).toBeGreaterThan(percentOnlyBudget);
     expect(withKeyword.length).toBeLessThanOrEqual(original.length + TAILORING_LENGTH_FLOOR_CHARS);
 
