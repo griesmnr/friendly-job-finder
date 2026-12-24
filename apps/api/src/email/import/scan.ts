@@ -930,17 +930,33 @@ export async function applyEmailImportStatusUpdates(scan: EmailImportScan): Prom
  * `classified.uncertainRows` is computed in the same pass as `rows` and is
  * simply not fed to the loop below. That is the whole of the PM's standing
  * assumption on this ticket -- confident candidates created, uncertain ones
- * not -- and it is deliberately NOT a fork: flipping it is adding the uncertain
- * population to the loop's input, one line, with the data already assembled
- * and already on the wire for a client to show.
+ * not -- and it is deliberately not an irreversible fork: the population is
+ * already assembled and already on the wire, so nothing has to be re-derived
+ * to change the answer.
+ *
+ * IT IS NOT, HOWEVER, A ONE-LINE FLIP, and an earlier version of this comment
+ * said it was. Corrected here because the next reader would otherwise inherit
+ * the claim and cost themselves an afternoon (the adversarial review of this
+ * ticket caught it). Honestly scoped it is 20-30 lines:
+ *
+ *  - `EmailImportUncertainCandidate.company` is NULLABLE, because `no_company`
+ *    is one of the two ways a reading lands in the bucket, and there is
+ *    nothing to create without an employer. So the flip needs a null-company
+ *    filter first.
+ *  - It carries no `suggestedStatus`. `EmailImportCandidate` gets one from
+ *    `statusForCategory`; an uncertain row would need the same mapping applied
+ *    to a category the classifier was not confident about -- which is a
+ *    product decision, not a mechanical one.
+ *  - The uncertain branch in `classifyEmailImportMessages` `continue`s BEFORE
+ *    the dedupe, `applicationDeletedAt`, `dismissedAt` and status-decision
+ *    checks. Feeding these to the creator without routing them through that
+ *    same branch would bypass every guard this feature has, which is the one
+ *    thing the inversion cannot afford.
  *
  * It is an assumption and not Nicole's ruling. The reasoning: the inversion's
  * bargain is that the app acts on what it BELIEVES, and an uncertain row is the
  * app asserting something it does not believe -- the one place a human decision
- * actually buys something. If she disagrees, note that only the subset with a
- * non-null company is creatable at all (EmailImportUncertainCandidate's
- * `company` is nullable for exactly that reason), so the flip is "create the
- * uncertain ones that named an employer", not "create all of them".
+ * actually buys something.
  *
  * NO FEATURE FLAG, per CLAUDE.md's rule: she is the only user, she develops
  * locally, and a flag protecting her from her own in-progress work has already
@@ -1065,6 +1081,54 @@ export async function settleEmailImportScan(
   scan: EmailImportScan,
 ): Promise<EmailImportCreatedApplication[]> {
   await applyEmailImportStatusUpdates(scan);
+  // ---- CREATE ONLY ONCE THE WALK IS FINISHED (review fix) ----
+  //
+  // THE DEFECT THIS CLOSES, AND IT WAS MEASURED, NOT REASONED ABOUT. Creating
+  // at the end of EVERY step means a Gmail thread whose messages straddle a
+  // step boundary is collapsed against a row that is already COMMITTED -- and
+  // the in-scan grouping pass is the only layer that chooses a thread's
+  // REPRESENTATIVE. The transactional guard in approveEmailImportCandidate can
+  // only refuse a duplicate; it cannot go back and pick the better message.
+  //
+  // Gmail lists newest first, so a thread's untitled rejection is read BEFORE
+  // its older titled confirmation, which is the common order and not the
+  // unlucky one. Probed on Nicole's real Dropbox shape with a message budget
+  // of 1:
+  //
+  //   one step   -> Dropbox / Staff Engineer / rejected
+  //   two steps  -> Dropbox / NULL          / rejected
+  //
+  // The title is lost permanently, because grouping never retitles a row that
+  // exists (see the THREAD GROUPING header: it applies at creation only). With
+  // equal titles on both sides the damage is to the TIMELINE instead -- the
+  // representative becomes whichever message was READ first, so the row is
+  // born `rejected` and the confirmation is then refused as an illegal
+  // transition, giving `[rejected]` where `[applied, rejected]` is the truth.
+  //
+  // So "received order selects the representative" is only true WITHIN ONE
+  // STEP, and a mailbox big enough to paginate breaks it. Deferring the create
+  // to completion makes the grouping pass see every one of this scan's
+  // messages at once, which is the condition it was written under.
+  //
+  // THE STATUS PASS STILL RUNS EVERY STEP, above, and deliberately: it moves
+  // applications the tracker ALREADY has, nothing about it depends on seeing
+  // the whole window, and the sooner a rejection lands the sooner her
+  // dashboard is right.
+  //
+  // THE ALTERNATIVE WAS RETITLING -- letting a titled sibling rename the
+  // untitled row it was grouped against -- and it is NOT taken here. That is
+  // the same principle as ticket 20429b6's role backfill, which is already
+  // ticketed and already ruled on; a correctness fix is the wrong place to
+  // introduce a new class of write. It also matches what Nicole approved: the
+  // 120b610 prototype showed a batch landing at once, not a progressive
+  // trickle, so "press, wait, everything appears" is the behaviour she said
+  // she liked.
+  //
+  // The cost is that a long scan creates nothing until its last request. That
+  // is a latency change and not a loss: every verdict is still persisted step
+  // by step, so nothing is re-fetched or re-classified, and the create phase
+  // on the final step is pure database work.
+  if (!isEmailImportScanComplete(scan)) return [];
   const created = await createApplicationsFromScan(scan);
   if (created.length > 0) await applyEmailImportStatusUpdates(scan);
   return created;

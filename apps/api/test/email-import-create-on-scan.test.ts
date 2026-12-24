@@ -206,6 +206,17 @@ interface HarnessOptions {
    * round.
    */
   listOrder?: readonly string[];
+  /**
+   * HOW MANY MESSAGES ONE REQUEST READS -- buildApp's own seam, defaulting to
+   * MESSAGE_BUDGET_PER_REQUEST (25).
+   *
+   * Set to 1 by the straddle tests below. A real first scan of a real mailbox
+   * is a few hundred emails and therefore MANY requests, so a thread whose
+   * messages land in different steps is the ordinary case and not a contrived
+   * one -- this lever is the only way to reach it without a 26-message
+   * fixture.
+   */
+  messageBudget?: number;
 }
 
 async function harness(
@@ -268,6 +279,9 @@ async function harness(
     logger: false,
     gmailClientForUser: () => client,
     emailClassifier: classifier,
+    ...(options.messageBudget === undefined
+      ? {}
+      : { emailImportMessageBudget: options.messageBudget }),
   });
   activeApps.push(h.app);
   return h;
@@ -746,6 +760,210 @@ describe("scenario 4: the end state does not depend on the order mail arrives in
         { company: "Dropbox", role: "Staff Engineer", status: "rejected" },
       ]);
     }
+  });
+});
+
+// ===========================================================================
+// SCENARIO 4b: A THREAD THAT STRADDLES A STEP BOUNDARY
+// ===========================================================================
+
+/**
+ * THE DEFECT THIS SUITE'S ADVERSARIAL REVIEW FOUND, AND THE REASON SCENARIO 4
+ * ABOVE WAS NOT ENOUGH.
+ *
+ * Every test above runs a mailbox small enough to finish in ONE request, so
+ * the grouping pass always saw the whole thread at once. A real first scan is
+ * a few hundred emails and therefore many requests -- and the original fix
+ * created at the end of EVERY step, so a thread split across two steps was
+ * collapsed against a row that was already committed. In-scan grouping is the
+ * only layer that picks a thread's REPRESENTATIVE; the transactional guard can
+ * only refuse a duplicate, never go back and choose the better message.
+ *
+ * GMAIL LISTS NEWEST FIRST, so this is the COMMON order, not the unlucky one:
+ * a thread's untitled rejection is read before its older titled confirmation.
+ * Measured with a budget of 1 on Nicole's real Dropbox shape --
+ * `Dropbox / Staff Engineer / rejected` in one step, `Dropbox / NULL /
+ * rejected` in two. The title is lost permanently, because grouping applies at
+ * creation and never retitles a row that exists. This plausibly accounts for
+ * part of her measured 26% untitled applications.
+ *
+ * The fix is in settleEmailImportScan: the status pass still runs every step,
+ * the CREATE phase waits for `isEmailImportScanComplete`. These two tests are
+ * the regression, and they use the same `emailImportMessageBudget` lever the
+ * review used -- a one-step control beside each multi-step case, so a green
+ * result cannot come from the fixture being wrong rather than the code being
+ * right.
+ */
+describe("scenario 4b: a thread split across two scan requests", () => {
+  /** Nicole's measured Dropbox shape: an older TITLED confirmation and a newer
+   * UNTITLED rejection in one conversation. Gmail returns the newer one first.
+   */
+  const DROPBOX_STRADDLE = [
+    msg("m-conf", "thread-ats", "Dropbox", "Staff Engineer", "application_confirmation", 50),
+    msg("m-rej", "thread-ats", "Dropbox", null, "application_rejection", 5),
+  ] as const;
+
+  it("keeps the thread's job title when its two messages land in different steps", async () => {
+    const h = await harness([...DROPBOX_STRADDLE], {
+      // Gmail's own order: newest first, so the untitled rejection is read
+      // before the titled confirmation.
+      listOrder: ["m-rej", "m-conf"],
+      messageBudget: 1,
+    });
+
+    const body = await runScan(h);
+
+    // TWO REQUESTS, and the second one is where everything is created.
+    expect(h.classified).toHaveLength(2);
+    expect(body.examinedCount).toBe(2);
+
+    // ONE application, and IT KEPT ITS TITLE. Before the fix this was
+    // `Dropbox / null`, permanently.
+    expect(body.createdApplications).toHaveLength(1);
+    expect(body.createdApplications[0]).toMatchObject({
+      company: "Dropbox",
+      role: "Staff Engineer",
+      status: "applied",
+    });
+    expect(await tracker(h.userId)).toEqual([
+      { company: "Dropbox", role: "Staff Engineer", status: "rejected" },
+    ]);
+    expect(await timelineOf(body.createdApplications[0].applicationId)).toEqual([
+      { status: "applied" },
+      { status: "rejected" },
+    ]);
+    expect(body.rows).toEqual([]);
+  });
+
+  it("reaches the identical end state in ONE step -- the control", async () => {
+    // THE CONTROL THE REGRESSION LEANS ON. Same fixture, same listing order,
+    // one request. If this and the test above ever disagree, the step boundary
+    // is doing something again.
+    const h = await harness([...DROPBOX_STRADDLE], { listOrder: ["m-rej", "m-conf"] });
+
+    const body = await runScan(h);
+
+    expect(h.classified).toHaveLength(2);
+    expect(body.createdApplications).toHaveLength(1);
+    expect(body.createdApplications[0]).toMatchObject({
+      company: "Dropbox",
+      role: "Staff Engineer",
+      status: "applied",
+    });
+    expect(await tracker(h.userId)).toEqual([
+      { company: "Dropbox", role: "Staff Engineer", status: "rejected" },
+    ]);
+  });
+
+  /**
+   * THE EQUAL-TITLES VARIANT, where the damage is to the TIMELINE rather than
+   * to the title.
+   *
+   * With a known title on both sides nothing can be lost to a null role, so
+   * the title survives either way. What breaks instead is which message is the
+   * representative: read newest-first across two steps, the rejection creates
+   * the row, it is born `rejected`, and the older confirmation is then refused
+   * as an illegal transition out of a terminal status -- leaving `[rejected]`
+   * and `statusUnchangedCount: 1` where the truth is `[applied, rejected]`.
+   *
+   * Worth its own test because it fails in a way the title case cannot show:
+   * her dashboard reads correctly (the row IS rejected) and only the history
+   * is wrong, which is the kind of error nobody reports.
+   */
+  const EQUAL_TITLES_STRADDLE = [
+    msg("m-conf", "thread-ats", "Dropbox", "Staff Engineer", "application_confirmation", 50),
+    msg("m-rej", "thread-ats", "Dropbox", "Staff Engineer", "application_rejection", 5),
+  ] as const;
+
+  it("keeps the timeline [applied, rejected] when equal-titled messages straddle a step", async () => {
+    const h = await harness([...EQUAL_TITLES_STRADDLE], {
+      listOrder: ["m-rej", "m-conf"],
+      messageBudget: 1,
+    });
+
+    const body = await runScan(h);
+
+    expect(h.classified).toHaveLength(2);
+    expect(body.createdApplications).toHaveLength(1);
+    // Born from the CONFIRMATION, which is the older message -- not from
+    // whichever one happened to be read first.
+    expect(body.createdApplications[0].status).toBe("applied");
+    expect(body.statusUpdates.map((u) => u.status)).toEqual(["rejected"]);
+    expect(body.statusUnchangedCount).toBe(0);
+
+    expect(await tracker(h.userId)).toEqual([
+      { company: "Dropbox", role: "Staff Engineer", status: "rejected" },
+    ]);
+    // THE ASSERTION THAT PINS IT: both events, in the order the mail says they
+    // happened. Before the fix this was `[rejected]` alone.
+    expect(await timelineOf(body.createdApplications[0].applicationId)).toEqual([
+      { status: "applied" },
+      { status: "rejected" },
+    ]);
+  });
+
+  it("reaches the identical timeline in ONE step -- the control", async () => {
+    const h = await harness([...EQUAL_TITLES_STRADDLE], { listOrder: ["m-rej", "m-conf"] });
+
+    const body = await runScan(h);
+
+    expect(body.createdApplications).toHaveLength(1);
+    expect(body.createdApplications[0].status).toBe("applied");
+    expect(await timelineOf(body.createdApplications[0].applicationId)).toEqual([
+      { status: "applied" },
+      { status: "rejected" },
+    ]);
+  });
+
+  it("creates nothing until the walk finishes, and persists every verdict as it goes", async () => {
+    // THE SHAPE OF THE FIX, asserted directly: an incomplete scan has read and
+    // PAID for its messages, and has created nothing. That is what makes the
+    // deferral a latency change rather than a loss -- the second request
+    // re-classifies nothing.
+    const h = await harness([...DROPBOX_STRADDLE], {
+      listOrder: ["m-rej", "m-conf"],
+      messageBudget: 1,
+    });
+
+    const first = (
+      await h.app.inject({
+        method: "POST",
+        url: "/email-import/scan",
+        headers: { cookie: h.cookie },
+        payload: {},
+      })
+    ).json() as ScanJson;
+
+    expect(first.complete).toBe(false);
+    expect(first.examinedCount).toBe(1);
+    expect(first.createdApplications).toEqual([]);
+    expect(await tracker(h.userId)).toEqual([]);
+    // The verdict IS on disk already, which is why the deferral costs nothing.
+    const stored = await pool.query<{ n: string }>(
+      "SELECT count(*)::text AS n FROM email_import_messages WHERE user_id = $1",
+      [h.userId],
+    );
+    expect(stored.rows[0].n).toBe("1");
+    expect(h.classified).toHaveLength(1);
+
+    const second = (
+      await h.app.inject({
+        method: "POST",
+        url: "/email-import/scan/resume",
+        headers: { cookie: h.cookie },
+        payload: {},
+      })
+    ).json() as ScanJson;
+
+    expect(second.complete).toBe(true);
+    // Everything appears at once, on the request that finished the walk --
+    // which is the batch Nicole approved in the 120b610 prototype.
+    expect(second.createdApplications).toHaveLength(1);
+    expect(second.createdApplications[0].role).toBe("Staff Engineer");
+    // And the first message was not read or classified a second time.
+    expect(h.classified).toHaveLength(2);
+    expect(new Set(h.classified).size).toBe(2);
+    expect(h.fetched).toHaveLength(2);
   });
 });
 
