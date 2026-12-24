@@ -1,4 +1,5 @@
 import type { Browser, Page } from "playwright";
+import { POSTGRES_QUERY_TIMEOUT_MS } from "../db/client.js";
 import {
   type BrowserJobOptions,
   type ChromiumSandboxMode,
@@ -117,6 +118,19 @@ export interface ApplyBotWorkerOptions {
   abandonedAfterMs?: number;
   /** How often to look for abandoned jobs. Default 30s. */
   recoverySweepIntervalMs?: number;
+  /**
+   * How long one sweep may hold the re-entrancy guard before a later tick
+   * stops respecting it and sweeps anyway (ticket e48ef3d).
+   *
+   * Default `max(2x POSTGRES_QUERY_TIMEOUT_MS, 2x recoverySweepIntervalMs)`
+   * -- 60s on production defaults, comfortably inside the 90s
+   * abandonedAfterMs window, so the worst a wedged sweep costs is a delay
+   * rather than a duty that never runs again. Must stay ABOVE the pool's
+   * query timeout: the ordinary bound on a stuck query is that timeout, and
+   * this is the backstop for the case where the sweep never returns for a
+   * reason the pool cannot see.
+   */
+  sweepGuardStaleAfterMs?: number;
   /** How often to refresh in-flight jobs' heartbeats. Default 5s. */
   heartbeatIntervalMs?: number;
   logger: WorkerLogger;
@@ -158,6 +172,9 @@ export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWo
   const abandonedAfterMs = options.abandonedAfterMs ?? DEFAULT_ABANDONED_AFTER_MS;
   const recoverySweepIntervalMs =
     options.recoverySweepIntervalMs ?? DEFAULT_RECOVERY_SWEEP_INTERVAL_MS;
+  const sweepGuardStaleAfterMs =
+    options.sweepGuardStaleAfterMs ??
+    Math.max(2 * POSTGRES_QUERY_TIMEOUT_MS, 2 * recoverySweepIntervalMs);
   const heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
   const { logger, submission } = options;
 
@@ -175,7 +192,21 @@ export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWo
   let wake: (() => void) | null = null;
   let browserPromise: Promise<Browser> | null = null;
   let lastRecoverySweep = 0;
-  let sweeping = false;
+  /**
+   * The sweep currently in flight, or null. A TIMESTAMPED HANDLE rather than
+   * a boolean, because of ticket e48ef3d: a boolean that is only ever
+   * cleared by the sweep's own `finally` cannot be cleared at all in the one
+   * scenario that matters -- a query that never returns runs no `finally`,
+   * ever -- and the guard that then skips every later tick is the same guard
+   * that correctly prevents re-entrancy, so the sweep stops SILENTLY. See
+   * sweepAbandonedIfDue.
+   *
+   * `seq` and not just `startedAt`: when a wedged sweep is eventually
+   * superseded, its own `finally` must not clear the guard the REPLACEMENT
+   * now holds.
+   */
+  let activeSweep: { seq: number; startedAt: number } | null = null;
+  let sweepSeq = 0;
   /**
    * Drives BOTH periodic duties -- the heartbeat every tick, the recovery
    * sweep when it is due. One timer rather than two because they are the
@@ -358,12 +389,59 @@ export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWo
    *
    * Never throws: it runs on a timer, so an escaping rejection would be
    * unhandled rather than caught by the loop's own handler.
+   *
+   * BOUNDED IN TWO INDEPENDENT PLACES (ticket e48ef3d), because "never
+   * throws" used to mean "never finishes, either". c71be74's fable reviewer
+   * found that `recoverAbandonedApplyJobs` ran with no timeout at all, so a
+   * half-open socket to Postgres (silently dead peer: no FIN, no RST) left
+   * the query pending forever, the guard set forever, and every later tick
+   * returning early -- no abandoned job recovered again for the life of the
+   * worker, with nothing logged, because the guard doing the skipping is the
+   * same guard that correctly prevents re-entrancy. Note that `sweeping =
+   * false` was ALREADY in a `finally`; a `finally` is not a fix for a
+   * promise that never settles, which is why there are two layers:
+   *
+   *   1. POSTGRES_QUERY_TIMEOUT_MS on the pool (src/db/client.ts) bounds the
+   *      query itself, client-side, so it fails instead of hanging. That is
+   *      the fix for the reported cause.
+   *   2. sweepGuardStaleAfterMs below bounds the GUARD, whatever the cause.
+   *      A boolean that can be stuck true forever is a liability independent
+   *      of why -- any `await` a later ticket adds inside this try is one
+   *      more way to reach the same silent stop -- and re-entering is cheap
+   *      because the sweep's statement is concurrency-safe by design.
    */
   async function sweepAbandonedIfDue(): Promise<void> {
-    if (sweeping || Date.now() - lastRecoverySweep < recoverySweepIntervalMs) {
+    if (Date.now() - lastRecoverySweep < recoverySweepIntervalMs) {
       return;
     }
-    sweeping = true;
+    if (activeSweep !== null) {
+      const heldForMs = Date.now() - activeSweep.startedAt;
+      if (heldForMs < sweepGuardStaleAfterMs) {
+        // The ordinary case this guard exists for: the previous sweep is
+        // still running and a second concurrent one would be pointless.
+        return;
+      }
+      // ---- THE WHOLE POINT OF e48ef3d ----
+      //
+      // The previous sweep has not returned and is now past the staleness
+      // bound. Sweeping anyway is SAFE: recoverAbandonedApplyJobs is one
+      // statement using FOR UPDATE SKIP LOCKED and is documented (see
+      // ./jobs.ts) as safe to run from any number of workers concurrently,
+      // so the guard is a pile-up preventer, not a correctness invariant.
+      // Refusing to re-enter costs the user the only thing a sweep
+      // produces: a crashed-at-submit job becoming 'needs_human' and
+      // actually asking her whether the application went through.
+      //
+      // ERROR, not debug: a sweep that stops is invisible by construction
+      // -- nothing throws, nothing logs, the timer keeps ticking and every
+      // tick returns early. This line is the only evidence it ever happened.
+      logger.error(
+        { heldForMs, sweepGuardStaleAfterMs, abandonedAfterMs },
+        "applybot abandoned-job sweep has not returned; starting another one rather than leaving recovery stopped",
+      );
+    }
+    const seq = ++sweepSeq;
+    activeSweep = { seq, startedAt: Date.now() };
     lastRecoverySweep = Date.now();
     try {
       const recovered = await recoverAbandonedApplyJobs(abandonedAfterMs);
@@ -373,7 +451,12 @@ export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWo
     } catch (err) {
       logger.error({ err }, "applybot could not sweep for abandoned jobs");
     } finally {
-      sweeping = false;
+      // Only if this sweep is still the one holding the guard. A wedged
+      // sweep that finally resolves long after it was superseded must not
+      // release its successor's claim.
+      if (activeSweep?.seq === seq) {
+        activeSweep = null;
+      }
     }
   }
 
