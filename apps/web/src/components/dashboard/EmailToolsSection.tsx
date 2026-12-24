@@ -251,8 +251,7 @@ function plural(count: number, singular: string, pluralForm?: string): string {
 }
 
 /**
- * THE NAMES OF THE UPDATED APPLICATIONS, as one readable fragment -- or a
- * COUNT once there are more than NAME_UPDATED_APPLICATIONS_UP_TO of them.
+ * THE NAMES OF THE UPDATED APPLICATIONS, as one readable fragment.
  *
  * This is Nicole's feedback item 7 (060931e), answered: "lets be specific
  * about which job application is updated when we checked for status updates
@@ -262,25 +261,26 @@ function plural(count: number, singular: string, pluralForm?: string): string {
  * So: name them when few, count them when many. The threshold is THREE and
  * lives in packages/shared (mirroring apps/api's own constant, where the
  * reasoning is written out) rather than as a literal here -- the number is a
- * product decision about how one line reads, not a rendering detail.
+ * product decision about how one line reads, not a rendering detail. THE
+ * THRESHOLD ITSELF LIVES AT THE RENDER SITE, not in here: this function only
+ * ever names, so there is one place that decides to count instead and it is
+ * the place that also decides what to do with the names it is no longer
+ * saying inline.
  *
  * WHICH APPLICATIONS IS NOW AN ACCEPTANCE CRITERION, not just a nicety
  * (ticket 216a3b6: "statuses changed and which applications they touched"),
- * and a bare count of four does not answer it. So when this returns a count,
- * the report puts the names in a list she can open underneath it -- see the
- * `statuses` report line. The count is what she reads at a glance; the names
- * are one click away rather than a mess she has to read past.
+ * and a bare count of four does not answer it. So past the threshold the
+ * report keeps the count as the thing she reads at a glance and puts the
+ * names in a list one click underneath it -- a mess she has to read past is
+ * what she objected to, not the names existing.
  */
-function updatedApplicationsFragment(updates: readonly EmailStatusUpdateResponse[]): string {
-  if (updates.length > NAME_UPDATED_APPLICATIONS_UP_TO) {
-    return `${updates.length} statuses changed`;
-  }
+function namedStatusChangeFragment(updates: readonly EmailStatusUpdateResponse[]): string {
   const names = updates.map((update) => applicationLabel(update.company, update.role));
-  if (names.length === 1) return `status changed on ${names[0]}`;
+  if (names.length === 1) return `Status changed on ${names[0]}`;
   // "A, B and C" -- an Oxford-comma-free list, because the names themselves
   // contain commas often enough ("Engineer, Senior") that one more would read
   // as part of a title.
-  return `status changed on ${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+  return `Status changed on ${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
 }
 
 /**
@@ -1232,9 +1232,9 @@ export function EmailToolsSection({
             {settled.statusUpdates.length > 0 ? (
               <li data-testid="gmail-import-report-line" data-population="statuses">
                 {settled.statusUpdates.length > NAME_UPDATED_APPLICATIONS_UP_TO ? (
-                  <details>
+                  <details data-testid="gmail-import-status-updates">
                     <summary className="cursor-pointer">
-                      {updatedApplicationsFragment(settled.statusUpdates)}.
+                      {settled.statusUpdates.length} statuses changed.
                     </summary>
                     <ul className="mt-1 flex flex-col gap-0.5 pl-4">
                       {settled.statusUpdates.map((update) => (
@@ -1250,13 +1250,7 @@ export function EmailToolsSection({
                     </ul>
                   </details>
                 ) : (
-                  <>
-                    {updatedApplicationsFragment(settled.statusUpdates)} &mdash;{" "}
-                    {settled.statusUpdates
-                      .map((update) => importStatusLabel(update.status).toLowerCase())
-                      .join(", ")}
-                    .
-                  </>
+                  `${namedStatusChangeFragment(settled.statusUpdates)}.`
                 )}
               </li>
             ) : null}
