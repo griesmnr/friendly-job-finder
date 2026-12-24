@@ -216,6 +216,21 @@ Every ticket gets its own worktree and branch. Agents never work in /workspace d
   apps/api suite takes about three minutes and apps/web takes seconds, so
   backgrounding buys nothing. Say so in the dispatch prompt: run tests in the
   FOREGROUND and wait for them.
+- **Tell every agent to COMMIT BEFORE running a long suite.** The
+  foreground-only rule above has now failed **ten times**, across every model
+  on the roster, despite being stated at the top of each dispatch prompt in
+  bold. Telling them harder does not work. What does work is making the
+  failure harmless: an agent that commits its WIP before launching a
+  three-minute test run and then strands itself costs a ping, while one that
+  does not costs a blind WIP commit by the PM and risks hours. Two agents have
+  already needed rescuing that way (`4b32bc9`, `cfb31a6`), and on 2026-12-23 a
+  third stranded with a modified test file and **no commits on its branch at
+  all**.
+
+  So put both instructions in: run tests in the foreground, AND commit
+  anything you have before you run them. Prevention has a 90% failure rate
+  here; containment has not failed yet.
+
 - **Every agent's description names its model**, like `[sonnet] implement config loader` or `[opus] adversarial review auth`. The model parameter must match the description and the ticket's `model:` label.
 - Each agent prompt states the bug ID, worktree path and branch, acceptance criteria, and to commit on that branch only.
 - Agents do not merge, do not create tickets, and report back.
