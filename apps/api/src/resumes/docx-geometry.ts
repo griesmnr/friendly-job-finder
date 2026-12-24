@@ -159,8 +159,11 @@ import {
  *   - The spike ignored paragraph spacing entirely, which on that same
  *     box is 6pt after every paragraph from `w:docDefaults`: 24pt across
  *     four paragraphs, in a box with 79.2pt of inner height.
- *   - STYLE INHERITANCE AND INDENTS, added after review, and each of
- *     these cost a whole line or more on fixture 4 itself:
+ *   - STYLE INHERITANCE AND INDENTS, added after review. ONLY THE FIRST
+ *     of the three below moves a verdict on fixture 4: the other two were
+ *     measured on paragraphs that sit OUTSIDE both of its text boxes, or
+ *     on no paragraph of fixture 4 at all, and an earlier version of this
+ *     comment wrongly claimed all three "cost a whole line on fixture 4".
  *       * Its Strengths paragraph declares nothing but
  *         `<w:pStyle w:val="ListParagraph"/>`, and `ListParagraph`
  *         carries `<w:ind w:left="720"/>` -- 36pt off a 219.6pt inner
@@ -171,25 +174,41 @@ import {
  *         spacing from the style's `<w:rPr><w:sz w:val="24"/>` and
  *         `<w:spacing w:before="240" w:after="60"/>`. Measured at the
  *         document default they came to 12.65pt each; resolved, 29.9pt.
+ *         THOSE PARAGRAPHS ARE IN THE BODY, NOT IN EITHER TEXT BOX, so
+ *         the 17pt is a real correction to the estimator and moves no
+ *         verdict in this module -- it would matter to anything that
+ *         measured a body column, which nothing does yet.
  *       * A paragraph with no runs is sized by the PARAGRAPH MARK's own
  *         `<w:pPr><w:rPr><w:sz/>`, which is how a template writes a 2pt
  *         spacer. Fixture 4 has no such paragraph -- its empty ones are
- *         bare -- so that one is covered synthetically, not measured
- *         here; the mechanism is the same as the other two.
+ *         bare -- so that one is covered synthetically, not measured on
+ *         any document we hold.
+ *   - THE DEFAULT PARAGRAPH STYLE, added after re-review. A paragraph
+ *     with no `w:pStyle` is not a paragraph with no style: Word applies
+ *     the `w:default="1"` paragraph style to it, so a bare paragraph and
+ *     one that says `<w:pStyle w:val="Normal"/>` render identically.
+ *     Treating the bare one as unstyled measured the pair at 20.4pt and
+ *     11.5pt. Every document this project holds has an empty `Normal`, so
+ *     nothing we own showed it; it is fixed anyway, because "no document
+ *     we hold trips it" is the argument this module already rejected once
+ *     for indents.
  *
  * WHAT IT STILL CANNOT SEE, listed so nobody has to find out twice: real
  * glyph widths (a line of capitals and a line of lowercase measure the
  * same here), bold widening, kerning, hyphenation, East Asian line
  * breaking, font substitution, real tab stops (`w:tabs` and
- * `w:defaultTabStop`; a tab is a flat 36pt here), indents that come from
- * `w:numPr` via word/numbering.xml rather than from `w:ind`, table-cell
- * and frame geometry, and `w:keepNext`/page breaking of any kind.
+ * `w:defaultTabStop`; a tab is a flat 36pt here), indents and spacing
+ * that come from `w:numPr` via word/numbering.xml rather than from
+ * `w:ind`, `w:snapToGrid` and `w:docGrid` line pitch, linked character
+ * styles on a run (`w:rStyle`), table-cell and frame geometry, and
+ * `w:keepNext`/page breaking of any kind.
  *
  * SO: treat every absolute number it produces as "about". Treat a
  * comparison between two of its own numbers as better than an absolute
  * one but NOT as sound -- see (b) above for the measured case where a
  * plausible change to one constant flips a verdict -- and read
- * `borderline` before rendering a verdict as categorical.
+ * `borderline` before rendering a verdict as categorical, remembering
+ * that `borderline` is itself a floor and not a bound.
  */
 
 /** DrawingML's unit: 914400 per inch, so 12700 per point. */
@@ -197,6 +216,39 @@ export const EMU_PER_POINT = 12700;
 
 /** `w:spacing`, `w:tcW` and friends are in twentieths of a point. */
 const TWIPS_PER_POINT = 20;
+
+/**
+ * How a paragraph's line height is decided, AS ONE DECISION.
+ *
+ * `w:line` and `w:lineRule` are a single attribute pair on a single
+ * `<w:spacing>` element, and modelling them as two independent fields --
+ * a `lineMultiple` and an `exactLinePt` -- is how this module got
+ * precedence wrong until the re-review of ticket 580cff3 found it. With
+ * two fields, a paragraph's own `w:line="240" w:lineRule="auto"` filled
+ * only the multiple, left the exact value null, and so FELL BACK to a
+ * style's `exact`: the paragraph measured 40pt where Word renders 11.5.
+ * The same crossed over in a `w:basedOn` chain, where a nearer style's
+ * `auto` lost to a farther style's `exact`.
+ *
+ * A union makes that unrepresentable: whichever source declares `w:line`
+ * decides the rule and the value together, and a nearer source that
+ * declares it replaces the farther source's answer whole.
+ */
+export type DocxLineSpacing =
+  /** `w:lineRule="auto"`: a multiple of single spacing. */
+  | { rule: "auto"; multiple: number }
+  /** `w:lineRule="exact"` or `"atLeast"`: the height, in points. */
+  | { rule: "exact"; heightPt: number };
+
+/**
+ * How much of the estimator's own width assumption to treat as uncertain,
+ * as a fraction. 0.1 because `AVERAGE_ADVANCE_EM` is 0.5 and 0.45 is a
+ * realistic alternative for the same font -- a 10% excursion -- and that
+ * excursion is the one measured to flip verdicts (module header, (b)).
+ *
+ * NOT A PROVEN ERROR BOUND. See `TextBoxFitChange.borderline`.
+ */
+const ADVANCE_UNCERTAINTY = 0.1;
 
 /**
  * Average glyph advance, as a fraction of the font's point size. Carried
@@ -341,15 +393,15 @@ export interface DocxLayoutDefaults {
   fontHalfPoints: number;
   spaceBeforeTwips: number;
   spaceAfterTwips: number;
-  /** `w:line` with `w:lineRule="auto"`, as a multiple of single spacing. */
-  lineMultiple: number;
+  /** `w:docDefaults`'s own line spacing. Single when it declares none. */
+  line: DocxLineSpacing;
 }
 
 export const DEFAULT_LAYOUT_DEFAULTS: DocxLayoutDefaults = {
   fontHalfPoints: FALLBACK_FONT_HALF_POINTS,
   spaceBeforeTwips: 0,
   spaceAfterTwips: 0,
-  lineMultiple: 1,
+  line: { rule: "auto", multiple: 1 },
 };
 
 /**
@@ -363,8 +415,7 @@ export interface DocxParagraphStyle {
   fontHalfPoints: number | null;
   spaceBeforeTwips: number | null;
   spaceAfterTwips: number | null;
-  lineMultiple: number | null;
-  exactLinePt: number | null;
+  line: DocxLineSpacing | null;
   indentLeftTwips: number | null;
   indentRightTwips: number | null;
   /** Positive for `w:firstLine`, negative for `w:hanging`. */
@@ -389,12 +440,26 @@ export interface DocxLayoutModel {
   defaults: DocxLayoutDefaults;
   /** styleId -> resolved style. `w:basedOn` chains are already collapsed. */
   styles: Map<string, DocxParagraphStyle>;
+  /**
+   * The resolved style Word applies to a paragraph that names none: the
+   * `<w:style w:type="paragraph" w:default="1">`, usually `Normal`.
+   * Undefined when the part declares no default paragraph style.
+   *
+   * WHY IT IS A FIELD AND NOT JUST ANOTHER MAP ENTRY. A paragraph with no
+   * `w:pStyle` has no id to look up, so without this the whole style
+   * layer simply does not apply to it -- and MOST paragraphs in most
+   * documents name no style. It is also where an UNRESOLVABLE `w:pStyle`
+   * lands: Word falls back to the default style for a name that is not in
+   * the part, rather than to nothing.
+   */
+  defaultStyle: DocxParagraphStyle | undefined;
 }
 
 /** What a package with no word/styles.xml contributes: Word's own values. */
 export const EMPTY_LAYOUT_MODEL: DocxLayoutModel = {
   defaults: DEFAULT_LAYOUT_DEFAULTS,
   styles: new Map(),
+  defaultStyle: undefined,
 };
 
 /**
@@ -481,22 +546,32 @@ export interface TextBoxFitChange {
    */
   overflowPt: number;
   /**
-   * THE VERDICT IS WITHIN ONE LINE OF FLIPPING, so it must not be rendered
-   * as categorical. True when the content height ends up closer to the
-   * inner height than the box's tallest line, which is the granularity
-   * the estimator actually has.
+   * THE VERDICT IS CLOSE ENOUGH TO THE BOUNDARY THAT IT MUST NOT BE
+   * RENDERED AS CATEGORICAL. True when the content height lands nearer
+   * the inner height than this box's own uncertainty: one whole line,
+   * PLUS a tenth of however much this edit moved the content.
    *
-   * THIS IS NOT CAUTION, IT IS A MEASUREMENT. Moving `AVERAGE_ADVANCE_EM`
-   * from 0.5 to 0.45 -- a realistic Calibri lowercase average -- flips
-   * this module's own flagship case from `overflows` to `fits` (see the
-   * module header, point (b)). Error in the delta scales with how much
-   * text the edit added, so the cases nearest the boundary are exactly
-   * the ones most likely to be wrong. A consumer that shows the user
-   * "this will not fit" on a borderline change is overstating what was
-   * measured; "this may not fit" is what was measured.
+   * WHY BOTH TERMS. The line is the quantisation -- `wrapCount` rounds
+   * every paragraph up, so nothing finer than a line is meaningful. The
+   * scaled term is the width assumption: `AVERAGE_ADVANCE_EM` is 0.5 and
+   * 0.45 is a realistic alternative for the same font, so a paragraph's
+   * measured advance carries about 10% of slop, and that slop grows with
+   * the amount of text the edit added. An earlier version used the line
+   * alone and the re-review of ticket 580cff3 broke it in one try: a
+   * 300 -> 442-character paragraph in a 220x136pt box read `overflows`
+   * 15.8pt over with `borderline: false` at 0.5em, and `fits` at 0.45em.
+   * One line was not enough to cover that; one line plus 10% of the delta
+   * is.
    *
-   * False for `fits` with room to spare, for `grows_to_fit`, and for
-   * `unknown` -- where there is no boundary to be near.
+   * IT IS STILL A FLOOR, NOT A BOUND, AND NOBODY SHOULD TREAT IT AS ONE.
+   * There is no proof here -- no font metrics, no renderer, and the 10%
+   * is one measured excursion of one constant, not an error analysis. A
+   * `borderline: false` means "not near the boundary by the two kinds of
+   * error we can name", which is weaker than "right". A consumer should
+   * read a true as "this may not fit" and must never turn a false into
+   * "this will not fit".
+   *
+   * False for `grows_to_fit` and `unknown`, where there is no boundary.
    */
   borderline: boolean;
   /**
@@ -535,7 +610,7 @@ export function readLayoutDefaults(stylesXml: string | null): DocxLayoutDefaults
     fontHalfPoints: readHalfPoints(runBlock) ?? FALLBACK_FONT_HALF_POINTS,
     spaceBeforeTwips: spacing.beforeTwips ?? 0,
     spaceAfterTwips: spacing.afterTwips ?? 0,
-    lineMultiple: spacing.lineMultiple ?? 1,
+    line: spacing.line ?? { rule: "auto", multiple: 1 },
   };
 }
 
@@ -556,6 +631,8 @@ export function readLayoutModel(stylesXml: string | null): DocxLayoutModel {
 
   /** Raw `<w:style>` bodies by id, before any chain is followed. */
   const raw = new Map<string, { body: string; basedOn: string | null }>();
+  /** The id of the `w:default="1"` paragraph style, if the part has one. */
+  let defaultId: string | null = null;
   for (const match of stylesXml.matchAll(/<w:style\b([^>]*)>([\s\S]*?)<\/w:style>/g)) {
     const attrs = match[1] ?? "";
     const body = match[2] ?? "";
@@ -566,6 +643,11 @@ export function readLayoutModel(stylesXml: string | null): DocxLayoutModel {
     if (type !== "paragraph") continue;
     const id = /\bw:styleId="([^"]*)"/.exec(attrs)?.[1];
     if (id === undefined) continue;
+    // `w:default="1"` marks the style Word applies to a paragraph that
+    // names none. At most one paragraph style carries it; if a malformed
+    // part carries several, the first wins, which is as good an answer as
+    // any and better than throwing over a file we did not write.
+    if (defaultId === null && /\bw:default="(?:1|true)"/.test(attrs)) defaultId = id;
     raw.set(id, { body, basedOn: /<w:basedOn w:val="([^"]*)"\s*\/?>/.exec(body)?.[1] ?? null });
   }
 
@@ -573,7 +655,11 @@ export function readLayoutModel(stylesXml: string | null): DocxLayoutModel {
   for (const id of raw.keys()) {
     resolved.set(id, resolveStyleChain(id, raw));
   }
-  return { defaults, styles: resolved };
+  return {
+    defaults,
+    styles: resolved,
+    defaultStyle: defaultId === null ? undefined : resolved.get(defaultId),
+  };
 }
 
 function resolveStyleChain(
@@ -584,8 +670,7 @@ function resolveStyleChain(
     fontHalfPoints: null,
     spaceBeforeTwips: null,
     spaceAfterTwips: null,
-    lineMultiple: null,
-    exactLinePt: null,
+    line: null,
     indentLeftTwips: null,
     indentRightTwips: null,
     indentFirstLineTwips: null,
@@ -625,8 +710,7 @@ function readStyleProperties(body: string): DocxParagraphStyle {
     fontHalfPoints: readHalfPoints(rPr),
     spaceBeforeTwips: spacing.beforeTwips,
     spaceAfterTwips: spacing.afterTwips,
-    lineMultiple: spacing.lineMultiple,
-    exactLinePt: spacing.exactLinePt,
+    line: spacing.line,
     indentLeftTwips: indent.leftTwips,
     indentRightTwips: indent.rightTwips,
     indentFirstLineTwips: indent.firstLineTwips,
@@ -867,15 +951,20 @@ export function measureTextBoxFill(
     // preserve between them (the fallback copies come after every counted
     // paragraph) even though each is ordered on its own.
     paragraphs.sort((a, b) => a.elementStart - b.elementStart);
-    const styleIds = paragraphs.map(
-      (paragraph) => /<w:pStyle w:val="([^"]*)"\s*\/?>/.exec(paragraph.pPrXml ?? "")?.[1] ?? null,
-    );
+    // THROUGH `paragraphStyleId`, WHICH CUTS AT `<w:pPrChange>`, exactly as
+    // the paragraph's own read does. Reading the raw `pPrXml` here instead
+    // let a NEIGHBOUR whose only `w:pStyle` sits inside a tracked
+    // properties change leak that deleted style into the comparison and
+    // suppress spacing that Word renders: measured at 33pt against 43pt.
+    // One cut, used by both, or the two disagree about what a paragraph's
+    // style is.
+    const styleIds = paragraphs.map((paragraph) => paragraphStyleId(paragraph.pPrXml));
     for (let i = 0; i < paragraphs.length; i++) {
       const paragraph = paragraphs[i];
       if (paragraph === undefined) continue;
       const estimate = estimateParagraphFill(paragraph, box.innerWidthPt, model, {
-        previousStyleId: i === 0 ? null : (styleIds[i - 1] ?? null),
-        nextStyleId: i === paragraphs.length - 1 ? null : (styleIds[i + 1] ?? null),
+        previous: i === 0 ? null : { styleId: styleIds[i - 1] ?? null },
+        next: i === paragraphs.length - 1 ? null : { styleId: styleIds[i + 1] ?? null },
       });
       fill.lines += estimate.lines;
       fill.contentHeightPt += estimate.heightPt;
@@ -926,7 +1015,7 @@ export function compareTextBoxFill(
       linesBefore: then.lines,
       linesAfter: now.lines,
       addedLines: now.lines - then.lines,
-      borderline: isBorderline(verdict, innerHeightPt, now.contentHeightPt, now.tallestLinePt),
+      borderline: isBorderline(verdict, innerHeightPt, then, now),
       // Reported only where it means something. A box that grows itself has
       // no overflow however tall its content gets, and a box with no
       // declared height has nothing to be over.
@@ -949,18 +1038,35 @@ export interface ParagraphFill {
 }
 
 /**
- * The style ids either side of a paragraph, which is all
+ * What sits either side of a paragraph, which is all
  * `w:contextualSpacing` needs to know -- it suppresses space only BETWEEN
  * paragraphs of the SAME style, so an isolated paragraph keeps its
- * spacing whatever it declares. Null means "no sibling that side", which
- * never matches a style id and so never suppresses.
+ * spacing whatever it declares.
+ *
+ * TWO DIFFERENT ABSENCES, AND CONFLATING THEM WAS A BUG. "There is no
+ * paragraph on that side" and "there is one and it names no style" are
+ * not the same thing, and a single nullable string cannot tell them
+ * apart: with `previousStyleId: null` meaning "no sibling", a
+ * `pStyle`-less paragraph compared `null === null`, matched itself
+ * against nothing, and had its spacing suppressed at the edge of the box.
+ * Measured by the re-review of ticket 580cff3: a lone paragraph with
+ * `<w:spacing w:before="240" w:after="240"/><w:contextualSpacing/>`
+ * measured 11.5pt where it should be 35.5pt -- both gaps wrongly
+ * suppressed, and the doc comment here asserted the opposite of what the
+ * code did.
+ *
+ * So the outer null means NO SIBLING, and `{ styleId: null }` means a
+ * sibling with no `w:pStyle`. Two bare paragraphs side by side DO match
+ * each other -- both are the default paragraph style, and Word suppresses
+ * between them -- which only the nested shape can express.
  */
 export interface ParagraphNeighbours {
-  previousStyleId: string | null;
-  nextStyleId: string | null;
+  previous: { styleId: string | null } | null;
+  next: { styleId: string | null } | null;
 }
 
-const NO_NEIGHBOURS: ParagraphNeighbours = { previousStyleId: null, nextStyleId: null };
+/** The default: an isolated paragraph, which suppresses nothing. */
+const NO_NEIGHBOURS: ParagraphNeighbours = { previous: null, next: null };
 
 /**
  * Estimate one paragraph's wrapped line count and height.
@@ -985,8 +1091,17 @@ export function estimateParagraphFill(
   // so without this cut a paragraph whose live properties are silent
   // would be measured with the values someone deleted.
   const pPrXml = livePPr(paragraph.pPrXml);
-  const styleId = /<w:pStyle w:val="([^"]*)"\s*\/?>/.exec(pPrXml)?.[1] ?? null;
-  const style = styleId === null ? undefined : model.styles.get(styleId);
+  const styleId = paragraphStyleId(paragraph.pPrXml);
+  // NO `w:pStyle` IS NOT "NO STYLE". Word applies the document's default
+  // paragraph style -- the one with `w:default="1"` -- to every paragraph
+  // that does not name one, so a bare paragraph and a paragraph that
+  // explicitly says `<w:pStyle w:val="Normal"/>` render identically.
+  // Treating the bare one as having no style at all measured the two at
+  // 20.4pt and 11.5pt (re-review of ticket 580cff3). Every document this
+  // project holds happens to have an empty `Normal`, so nothing we own
+  // showed it -- which is not a reason for the module to be wrong.
+  const style =
+    styleId === null ? model.defaultStyle : (model.styles.get(styleId) ?? model.defaultStyle);
 
   const spacing = readSpacing(pPrXml);
   const indent = readIndent(pPrXml);
@@ -998,10 +1113,11 @@ export function estimateParagraphFill(
   // that faces one. Word's own `ListParagraph` carries it, which is why a
   // bulleted list in a text box is not 6pt-per-bullet taller than it looks.
   const contextual = readContextualSpacing(pPrXml) ?? style?.contextualSpacing ?? false;
+  const sameStyle = (sibling: { styleId: string | null } | null): boolean =>
+    sibling !== null && sibling.styleId === styleId;
   const beforePt =
-    (contextual && neighbours.previousStyleId === styleId ? 0 : beforeTwips) / TWIPS_PER_POINT;
-  const afterPt =
-    (contextual && neighbours.nextStyleId === styleId ? 0 : afterTwips) / TWIPS_PER_POINT;
+    (contextual && sameStyle(neighbours.previous) ? 0 : beforeTwips) / TWIPS_PER_POINT;
+  const afterPt = (contextual && sameStyle(neighbours.next) ? 0 : afterTwips) / TWIPS_PER_POINT;
 
   // Segments: a `<w:br/>` or `<w:cr/>` ends a line whatever the width is,
   // so each segment wraps independently and contributes at least one line.
@@ -1043,12 +1159,10 @@ export function estimateParagraphFill(
   // document default overstates it by more than five times.
   const lineFontPt =
     maxFontPt ?? (readHalfPoints(paragraphMarkRPr(pPrXml)) ?? inheritedHalfPoints) / 2;
+  // NEAREST SOURCE THAT DECLARES `w:line` WINS, rule and value together.
+  const line = spacing.line ?? style?.line ?? defaults.line;
   const lineHeightPt =
-    spacing.exactLinePt ??
-    style?.exactLinePt ??
-    lineFontPt *
-      SINGLE_LINE_BOX_EM *
-      (spacing.lineMultiple ?? style?.lineMultiple ?? defaults.lineMultiple);
+    line.rule === "exact" ? line.heightPt : lineFontPt * SINGLE_LINE_BOX_EM * line.multiple;
 
   // INDENTS NARROW THE LINE, and `w:firstLine`/`w:hanging` narrow only the
   // first one -- a hanging indent makes line 1 WIDER than the rest, which
@@ -1085,6 +1199,17 @@ function wrapCount(
   if (firstWidthPt <= 0 || bodyWidthPt <= 0) return 1;
   if (advancePt <= firstWidthPt) return 1;
   return 1 + Math.ceil((advancePt - firstWidthPt) / bodyWidthPt);
+}
+
+/**
+ * A paragraph's `w:pStyle`, read from its LIVE properties only.
+ *
+ * Shared by estimateParagraphFill and by measureTextBoxFill's neighbour
+ * scan so the two cannot disagree -- they did, and the neighbour scan was
+ * the one reading values a tracked change had deleted.
+ */
+function paragraphStyleId(pPrXml: string | null): string | null {
+  return /<w:pStyle w:val="([^"]*)"\s*\/?>/.exec(livePPr(pPrXml))?.[1] ?? null;
 }
 
 /**
@@ -1197,23 +1322,23 @@ function innermostBoxFor(boxes: readonly DocxTextBox[], offset: number): number 
 }
 
 /**
- * Is this verdict within one line of being the other one?
- *
- * ONE LINE IS THE RIGHT UNIT because that is the estimator's actual
- * granularity: `wrapCount` rounds every paragraph UP to a whole line, so
- * a single character of error in the advance can move a paragraph's
- * height by a full `lineHeightPt` and nothing finer than that is
- * meaningful. `grows_to_fit` and `unknown` have no boundary to be near.
+ * Is this verdict close enough to the boundary to be unsafe to state
+ * flatly? See `TextBoxFitChange.borderline` for the two error terms and
+ * for why this is a floor rather than a bound.
  */
 function isBorderline(
   verdict: TextBoxFitVerdict,
   innerHeightPt: number | null,
-  contentHeightPt: number,
-  tallestLinePt: number,
+  before: TextBoxFill,
+  after: TextBoxFill,
 ): boolean {
   if (verdict === "grows_to_fit" || verdict === "unknown") return false;
-  if (innerHeightPt === null || tallestLinePt <= 0) return false;
-  return Math.abs(contentHeightPt - innerHeightPt) < tallestLinePt;
+  if (innerHeightPt === null) return false;
+  const quantisation = Math.max(before.tallestLinePt, after.tallestLinePt);
+  if (quantisation <= 0) return false;
+  const movedPt = Math.abs(after.contentHeightPt - before.contentHeightPt);
+  const tolerancePt = quantisation + ADVANCE_UNCERTAINTY * movedPt;
+  return Math.abs(after.contentHeightPt - innerHeightPt) < tolerancePt;
 }
 
 function fitVerdict(
@@ -1358,8 +1483,7 @@ function readHalfPoints(xml: string): number | null {
 function readSpacing(xml: string): {
   beforeTwips: number | null;
   afterTwips: number | null;
-  lineMultiple: number | null;
-  exactLinePt: number | null;
+  line: DocxLineSpacing | null;
 } {
   const tag = /<w:spacing\b[^>]*\bw:(?:before|after|line)="[^"]*"[^>]*\/?>/.exec(xml)?.[0] ?? "";
   const read = (name: string): number | null => {
@@ -1374,8 +1498,17 @@ function readSpacing(xml: string): {
     // `exact` and `atLeast` give the line height directly in twips;
     // `atLeast` is treated as exact, which under-estimates a line whose
     // own font is taller than the floor.
-    lineMultiple: line !== null && rule === "auto" ? line / AUTO_LINE_BASE_TWIPS : null,
-    exactLinePt: line !== null && rule !== "auto" ? line / TWIPS_PER_POINT : null,
+    // ONE ANSWER, decided by this `<w:spacing>` and nothing else. See
+    // DocxLineSpacing for why the pair cannot be split into two fields.
+    line:
+      line === null
+        ? null
+        : rule === "auto"
+          ? { rule: "auto", multiple: line / AUTO_LINE_BASE_TWIPS }
+          : // `exact` and `atLeast` both give the height directly;
+            // `atLeast` is treated as exact, which under-estimates a line
+            // whose own font is taller than the floor.
+            { rule: "exact", heightPt: line / TWIPS_PER_POINT },
   };
 }
 
