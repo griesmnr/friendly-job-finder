@@ -1390,4 +1390,63 @@ describe("distinctive download filenames", () => {
       await app.close();
     }
   });
+
+  it("cannot break out of the header's quoted-string via a quote in the UPLOADED resume's own file name (review fix, ticket 3387ba3 F1)", async () => {
+    // The review's exact end-to-end repro: a resume uploaded with a part
+    // filename containing a literal quote stores that quote verbatim (this
+    // is the same storage path POST /resumes uses -- createResumeForUser is
+    // what that route calls once busboy has parsed the part), then
+    // tailoredFileName carries it into the STORED tailored-resume name
+    // unchanged. The old code took that stored name's extension straight
+    // into the Content-Disposition header with no sanitising at all --
+    // `main`'s original line sanitised the WHOLE name; this ticket's first
+    // pass replaced that call and silently dropped coverage of this field.
+    const user = await createUser("hostile-filename@example.test");
+    const cookie = await signInAs(user.id);
+    const resume = await createResumeForUser({
+      userId: user.id,
+      name: "Platform resume",
+      fileName: 'resume.do"cx',
+      contentType: DOCX_CONTENT_TYPE,
+      fileBytes: buildTestDocx(RESUME_PARAGRAPHS),
+    });
+    const application = await createApplication({
+      userId: user.id,
+      company: "Stripe",
+      role: "Engineer",
+    });
+
+    const offered = [suggestion(1, APPROVED_TEXT.get(1) as string)];
+    const app = signedInApp(
+      fakeSuggester({ status: "suggested", positioning: null, suggestions: offered, refusals: [] })
+        .suggester,
+    );
+    try {
+      const generated = await app.inject({
+        method: "POST",
+        url: `/applications/${application.id}/tailored-resume`,
+        headers: { cookie },
+        payload: { resumeId: resume.id, approved: offered },
+      });
+      expect(generated.statusCode).toBe(200);
+      // Confirms the hostile name really did reach the stored row, so the
+      // download below is testing the real path, not a name that got
+      // cleaned before it arrived.
+      expect(generated.json<TailoredResumeResponse>().fileName).toBe('resume-tailored.do"cx');
+
+      const download = await app.inject({
+        method: "GET",
+        url: `/applications/${application.id}/tailored-resume/file`,
+        headers: { cookie },
+      });
+      expect(download.statusCode).toBe(200);
+      const disposition = download.headers["content-disposition"] as string;
+      expect(disposition).not.toContain('"cx');
+      // Exactly two quote characters in the whole header -- the ones
+      // surrounding the filename -- never a third from the injected name.
+      expect(disposition.split('"')).toHaveLength(3);
+    } finally {
+      await app.close();
+    }
+  });
 });

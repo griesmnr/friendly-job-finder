@@ -190,6 +190,14 @@ const MAX_COMPANY_SEGMENT_LENGTH = 50;
 const MAX_ROLE_SEGMENT_LENGTH = 40;
 
 /**
+ * How long the emitted EXTENSION may run (review fix, ticket 3387ba3 F1).
+ * A real extension (".docx") is a handful of characters; this exists only
+ * to bound the attacker-reachable case below, not to accommodate a
+ * legitimate one.
+ */
+const MAX_EXTENSION_LENGTH = 10;
+
+/**
  * Collapses a third-party string down to the same character whitelist the
  * route below already trusted for the user's OWN filename (ticket 3387ba3
  * EXTENDS that sanitising rather than replacing it): word characters, `.`,
@@ -253,12 +261,54 @@ function truncateSegment(value: string, maxLength: number): string {
   return `${trimmed}${marker}`;
 }
 
-/** Sanitise, then drop-if-meaningless, then truncate -- in that order, so
- * length is measured on the string that will actually appear. */
+/**
+ * Sanitise, truncate, THEN check meaningfulness -- in that order (review fix,
+ * ticket 3387ba3 F4). The earlier version checked meaningfulness BEFORE
+ * truncating, which is the wrong string to check: truncation can remove
+ * every alphanumeric character even when the pre-truncation value had one,
+ * whenever the real characters sit past the budget behind a long run of
+ * separators (e.g. sixty hyphens followed by one letter). The property this
+ * function promises -- "never emit a segment with nothing in it" -- has to
+ * be verified against what will ACTUALLY be emitted, not against an
+ * intermediate value that gets cut afterward.
+ */
 function buildFilenameSegment(value: string, maxLength: number): string {
-  const sanitized = sanitizeFilenameSegment(value);
-  if (!isMeaningfulSegment(sanitized)) return "";
-  return truncateSegment(sanitized, maxLength);
+  const truncated = truncateSegment(sanitizeFilenameSegment(value), maxLength);
+  return isMeaningfulSegment(truncated) ? truncated : "";
+}
+
+/**
+ * Sanitises the EXTENSION taken from `storedFileName` (review fix, ticket
+ * 3387ba3 F1). `storedFileName` is built from the user's own uploaded
+ * resume's file name, which is attacker-reachable from the upload itself
+ * (a quote survives busboy; ticket 3387ba3's review measured a part
+ * filename of `resume.do"cx` landing in the row verbatim) and, defensively,
+ * from a hostile DB row via any other path. The earlier version of this
+ * module took `storedFileName.slice(dot)` AS THE EXTENSION VERBATIM,
+ * un-sanitised -- the one field `main`'s old whole-name sanitise call used
+ * to cover, lost when this ticket's diff replaced that call rather than
+ * extending it. Three concrete failures that closes:
+ *   - a `"` in the extension breaks out of the header's quoted-string;
+ *   - because `lastIndexOf(".")` finds the LAST dot, a storedFileName with
+ *     no second "." turns everything from the first (only) dot to the end
+ *     of the string into the "extension" -- so an injected
+ *     `"; filename=...` tail is not a short suffix, it is the whole rest of
+ *     the string;
+ *   - a raw CRLF anywhere in that tail makes Node's header validator throw,
+ *     which 500s the download every time it is requested.
+ * Run through the SAME whitelist as company/role (so none of those three
+ * characters survive) and bounded to `MAX_EXTENSION_LENGTH` (so the
+ * "whole rest of the string" case above cannot make the header arbitrarily
+ * large either). A normal extension (".docx") is far under the bound and
+ * comes back untouched.
+ */
+function sanitizeExtension(rawExtension: string): string {
+  if (rawExtension.length === 0) return "";
+  const sanitized = sanitizeFilenameSegment(rawExtension);
+  if (sanitized.length === 0) return "";
+  const bounded =
+    sanitized.length > MAX_EXTENSION_LENGTH ? sanitized.slice(0, MAX_EXTENSION_LENGTH) : sanitized;
+  return bounded.startsWith(".") ? bounded : `.${bounded}`;
 }
 
 /**
@@ -272,6 +322,17 @@ function buildFilenameSegment(value: string, maxLength: number): string {
  * the discriminator because it does not change between attempts; the
  * company and the role the attempt was FOR are what distinguishes one
  * download from another, so they replace it here.
+ *
+ * NOT the applicant's own name (the ticket's example, "Nicole-Griesmeyer-
+ * Stripe-Backend-Engineer.docx", has one): there is nowhere to get it from.
+ * `users` is `(id, email, created_at)` -- no name column -- and
+ * `resumes.name` is the user's own label for the SOURCE resume (out of
+ * scope by this ticket's own text) which defaults to the literal string
+ * "Resume 1" rather than anything derived from the person. Filename-
+ * inference from the upload once existed and was deliberately deleted
+ * (ticket 63b9edb) after Nicole said she did not want it. Putting a name in
+ * this filename would mean reviving exactly that, or building new name
+ * capture -- a new product surface, not this one.
  *
  * `role` is nullable (ticket a4a782c): an email-imported application can be
  * certain of the employer and never learn a title. When it is null, or
@@ -289,7 +350,7 @@ export function tailoredResumeDownloadFilename(
   role: string | null,
 ): string {
   const dot = storedFileName.lastIndexOf(".");
-  const extension = dot > 0 ? storedFileName.slice(dot) : "";
+  const extension = sanitizeExtension(dot > 0 ? storedFileName.slice(dot) : "");
 
   const companySegment = buildFilenameSegment(company, MAX_COMPANY_SEGMENT_LENGTH);
   const roleSegment = role === null ? "" : buildFilenameSegment(role, MAX_ROLE_SEGMENT_LENGTH);

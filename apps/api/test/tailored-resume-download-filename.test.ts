@@ -1,3 +1,4 @@
+import { OutgoingMessage } from "node:http";
 import { describe, expect, it } from "vitest";
 import { tailoredResumeDownloadFilename } from "../src/resumes/tailored-routes.js";
 
@@ -74,12 +75,20 @@ describe("tailoredResumeDownloadFilename", () => {
       const role =
         "Senior Staff Software Engineer, Platform Infrastructure and Reliability Engineering Organization";
       const name = tailoredResumeDownloadFilename(STORED_NAME, "Stripe", role);
-      expect(name.startsWith("Stripe-")).toBe(true);
-      // Recognisable, not just short: the cut lands after a whole word and
-      // says it is a cut, rather than stopping mid-word.
-      expect(name).toContain("...");
-      expect(name).not.toMatch(/[A-Za-z]\.\.\.[A-Za-z]/); // "...": not glued onto a half word on the way in
-      expect(name.length).toBeLessThan(STORED_NAME.length + role.length);
+      // EXACT match, not a shape check (review fix, ticket 3387ba3 F2): the
+      // previous version of this test asserted
+      // `not.toMatch(/[A-Za-z]\.\.\.[A-Za-z]/)`, which can never fail --
+      // "..." is only ever emitted at the END of a segment (see
+      // truncateSegment), so it is always followed by "-", by the
+      // extension, or by nothing, never by a letter. That assertion passed
+      // identically whether the cut landed on a whole word or mid-word, so
+      // it pinned nothing. Pinning the exact string DOES catch a
+      // regression to a hard cut: mutating truncateSegment's word-boundary
+      // backup to a plain `value.slice(0, budget)` was verified (and
+      // reverted) to change this value to
+      // "Stripe-Senior-Staff-Software-Engineer_-Platf....docx" -- a
+      // different string, cut mid-word ("Platf" is not a word).
+      expect(name).toBe("Stripe-Senior-Staff-Software-Engineer_....docx");
       assertNoHostileCharacters(name);
     });
 
@@ -92,6 +101,21 @@ describe("tailoredResumeDownloadFilename", () => {
 
     it("leaves an ordinary, short role completely untouched", () => {
       expect(tailoredResumeDownloadFilename(STORED_NAME, "Stripe", "SRE")).toBe("Stripe-SRE.docx");
+    });
+
+    it("drops a segment entirely rather than emit one that is pure punctuation after the cut (review fix, ticket 3387ba3 F4)", () => {
+      // The ONLY alphanumeric character sits past the truncation budget,
+      // behind sixty separators. isMeaningfulSegment used to run BEFORE
+      // truncation, so it saw the "A" and judged the segment meaningful --
+      // then truncation cut the "A" away, and what actually got emitted
+      // was punctuation only. Measured through the real route before this
+      // fix: filename="----------------------------------------------....docx".
+      const company = `${"-".repeat(60)}A`;
+      const name = tailoredResumeDownloadFilename(STORED_NAME, company, null);
+      // Dropped, not kept as a meaningless token -- same fallback as an
+      // empty company.
+      expect(name).toBe("Tailored-Resume.docx");
+      expect(name).not.toMatch(/^[-.]+docx$/);
     });
   });
 
@@ -143,6 +167,89 @@ describe("tailoredResumeDownloadFilename", () => {
       assertNoHostileCharacters(name);
       expect(name.length).toBeLessThan(120);
       expect(name.startsWith("Stripe-")).toBe(true);
+    });
+  });
+
+  // ------------------------------------------------------------------------
+  // A HOSTILE storedFileName (review fix, ticket 3387ba3 F1).
+  //
+  // Every test above holds storedFileName at the one clean STORED_NAME and
+  // varies only company/role. The review found that is exactly the gap:
+  // `storedFileName` reaches this function too (as its extension), it is
+  // built from the USER'S OWN uploaded resume file name -- attacker-
+  // reachable through the ordinary upload endpoint, a quote included
+  // (measured: a part filename of `resume.do"cx` stores verbatim) -- and the
+  // old code took `storedFileName.slice(dot)` AS THE EXTENSION VERBATIM,
+  // with no sanitising at all. `main`'s original line sanitised the WHOLE
+  // name; this ticket's diff replaced that call and silently dropped
+  // coverage of this one field. These tests vary storedFileName itself.
+  // ------------------------------------------------------------------------
+  describe("a hostile storedFileName (the field main used to protect)", () => {
+    it("cannot break out of the header's quoted-string via a quote IN THE EXTENSION", () => {
+      // The review's own repro: POST /resumes with part filename
+      // `resume.do"cx` stores as `resume.do"cx`; tailoredFileName makes it
+      // `resume-tailored.do"cx`.
+      const name = tailoredResumeDownloadFilename('resume-tailored.do"cx', "Stripe", "Engineer");
+      assertNoHostileCharacters(name);
+      expect(name).not.toContain('"');
+    });
+
+    it("cannot inject a second filename parameter when the whole injected tail becomes the 'extension'", () => {
+      // lastIndexOf(".") finds the LAST dot. With no second "." anywhere
+      // after it, everything from the first (only) dot to the end of the
+      // string -- including an injected `"; filename=...` -- used to be
+      // treated as the extension and emitted verbatim.
+      const name = tailoredResumeDownloadFilename(
+        'resume-tailored.docx"; filename=evil_html',
+        "Stripe",
+        "Engineer",
+      );
+      assertNoHostileCharacters(name);
+      expect(name).not.toContain(";");
+      expect(name).not.toContain("=");
+      // Bounded, not merely sanitised -- the injected tail is long and must
+      // not be carried through at full length even once it is safe.
+      expect(name.length).toBeLessThan(40);
+    });
+
+    it("does not let a second dot further in an injected tail confuse the extension into something unsafe", () => {
+      // Here the LAST dot sits inside the injected tail's own "evil.sh",
+      // so the naive extension becomes ".sh" -- wrong, but it must still be
+      // SAFE: no quote survives from the text immediately before it.
+      const name = tailoredResumeDownloadFilename(
+        'resume-tailored.docx"; filename="evil.sh',
+        "Stripe",
+        "Engineer",
+      );
+      assertNoHostileCharacters(name);
+    });
+
+    it("cannot make the download 500 forever via a raw CRLF in the stored name", () => {
+      // Not reachable through the upload endpoint (busboy rejects a CRLF
+      // in a part filename before it ever reaches storage) -- only from a
+      // hostile DB row. Defended anyway: a raw CR/LF in an HTTP header
+      // value makes Node's own header validator throw, which is what made
+      // this download 500 on every request against such a row on `main`.
+      const name = tailoredResumeDownloadFilename(
+        "resume-tailored.docx\r\nEvil: 1",
+        "Stripe",
+        "Engineer",
+      );
+      assertNoHostileCharacters(name);
+      // Node's OWN header validator is what threw on `main`'s unsanitised
+      // version (measured directly: ERR_INVALID_CHAR), so that is what
+      // proves this is fixed -- a string-level character check proves
+      // less than asking Node itself whether it accepts the header.
+      const message = new OutgoingMessage();
+      expect(() =>
+        message.setHeader("content-disposition", `attachment; filename="${name}"`),
+      ).not.toThrow();
+    });
+
+    it("leaves a normal extension completely untouched", () => {
+      expect(tailoredResumeDownloadFilename("source.docx", "Stripe", "Engineer")).toBe(
+        "Stripe-Engineer.docx",
+      );
     });
   });
 });
