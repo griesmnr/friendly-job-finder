@@ -520,6 +520,44 @@ describe("scenario 2: a confirmation and a rejection in one thread, one scan", (
     expect(body.rows).toEqual([]);
     expect(body.examinedCount).toBe(2);
   });
+
+  it("collapses the conversation when the rejection names no title -- where dedupe cannot help", async () => {
+    // THE GROUPING-ONLY CASE, and it is here because the test above does not
+    // isolate grouping: with the same known title on both messages, ed55128's
+    // dedupe would refuse the second create even if grouping were removed
+    // entirely, so the end state would survive the loss. Measured, not
+    // assumed -- breaking `canShareThreadGroup` leaves the test above green.
+    //
+    // An UNTITLED sibling removes that cover: a null role never dedups
+    // (a4a782c's central guarantee -- two untitled emails from one employer
+    // are two applications until proven otherwise), so 7e57bb7's thread id is
+    // the only evidence that these two are one application, and grouping is
+    // the only thing standing between her tracker and a titled Dropbox row
+    // plus an untitled rejected one for an application she made once. That is
+    // Nicole's own measured Dropbox bug.
+    const h = await harness([
+      msg("m-conf", "thread-ats", "Dropbox", "Staff Engineer", "application_confirmation", 50),
+      msg("m-rej", "thread-ats", "Dropbox", null, "application_rejection", 5),
+    ]);
+
+    const body = await runScan(h);
+
+    expect(body.createdApplications).toHaveLength(1);
+    expect(body.createdApplications[0]).toMatchObject({
+      company: "Dropbox",
+      role: "Staff Engineer",
+      status: "applied",
+    });
+    // Dedupe genuinely did NOT do this: the untitled rejection matches no
+    // application under the match key, which is why it could have become a
+    // second row.
+    expect(body.alreadyTrackedCount).toBe(0);
+    // And the suppressed sibling still acted, through the widened status path.
+    expect(body.statusUpdates.map((u) => u.status)).toEqual(["rejected"]);
+    expect(await tracker(h.userId)).toEqual([
+      { company: "Dropbox", role: "Staff Engineer", status: "rejected" },
+    ]);
+  });
 });
 
 // ===========================================================================
