@@ -526,6 +526,35 @@ for the second marker **from the first one's offset**; and when a result
 surprises you, read the file before reporting the result. Two of those three
 would have been reported to Nicole as defects that did not exist.
 
+**To ask whether a CONSTANT is pinned, find the tests that CONSTRAIN it --
+not the tests the diff ADDS.** Added 2026-12-24 after the PM got this wrong on
+`76375b3` and the opus reviewer refuted it by measurement.
+
+The PM read the new tests, saw every floor assertion written symbolically as
+`original.length + TAILORING_LENGTH_FLOOR_CHARS`, checked the one long-line
+test that used a literal, and concluded that any value from 49 to 59 would
+pass the suite green while falsifying the constant's own safety comment. It
+reported that to the reviewer as a finding.
+
+The reviewer mutated the constant across a range and ran the affected files at
+each value. The suite pins it to exactly **{28, 29, 30}** -- well inside the
+bound the comment needs. Three assertions the PM never looked at bind far
+tighter than the one it did, and **the tightest is in a PRE-EXISTING test the
+diff never touched**: it asserts a prompt payload contains
+`floor(original * 1.4)` for a fixture paragraph that happens to be exactly 75
+characters, which is precisely the break-even `FLOOR / pct`. That single
+coincidence pins the constant from above.
+
+Two lessons, and the second is the one that generalises:
+
+- **A symbolic assertion (`len + CONST`) cannot pin `CONST`; a literal can.**
+  That part of the reasoning was right.
+- **Reading only the diff tells you what a change asserts, never what the
+  codebase already asserts about it.** The question "could this value be
+  wrong and the suite stay green" is answered by mutating the value and
+  running the suite -- which costs minutes -- not by reading the tests you
+  happen to be looking at. Mutate it; do not reason about it.
+
 **The control must be present in the thing you are actually scanning.** Added
 2026-12-23 after the adversarial reviewer of `f11969e` found the audit written
 to satisfy this very rule had used a repo-wide string (`friendly-job-finder`)
