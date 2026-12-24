@@ -43,13 +43,10 @@ function bulletPPr(options: {
   after?: number;
 }): string {
   const { numId, ilvl = 0, indent = 720, before = 0, after = 0 } = options;
-  return (
-    '<w:pPr><w:pStyle w:val="ListParagraph"/>' +
-    `<w:numPr><w:ilvl w:val="${ilvl}"/><w:numId w:val="${numId}"/></w:numPr>` +
-    `<w:spacing w:before="${before}" w:after="${after}"/>` +
-    `<w:ind w:left="${indent}" w:hanging="360"/>` +
-    "</w:pPr>"
-  );
+  const numPr = `<w:numPr><w:ilvl w:val="${ilvl}"/><w:numId w:val="${numId}"/></w:numPr>`;
+  const spacing = `<w:spacing w:before="${before}" w:after="${after}"/>`;
+  const ind = `<w:ind w:left="${indent}" w:hanging="360"/>`;
+  return `<w:pPr><w:pStyle w:val="ListParagraph"/>${numPr}${spacing}${ind}</w:pPr>`;
 }
 
 function paragraph(text: string, pPr = ""): string {
@@ -365,12 +362,11 @@ describe("the inserted bullet wears middle-bullet formatting", () => {
 // --------------------------------------------------------------------------
 describe("a section-ending anchor", () => {
   /** A bullet whose paragraph mark carries the section break. */
-  const sectionEnding = (text: string, numId: number): string =>
-    `<w:p w:rsidR="00AB12CD"><w:pPr><w:pStyle w:val="ListParagraph"/>` +
-    `<w:numPr><w:ilvl w:val="0"/><w:numId w:val="${numId}"/></w:numPr>` +
-    `<w:spacing w:before="0" w:after="240"/><w:ind w:left="720" w:hanging="360"/>` +
-    `<w:sectPr><w:cols w:num="2"/></w:sectPr></w:pPr>` +
-    `<w:r><w:t xml:space="preserve">${text}</w:t></w:r></w:p>`;
+  const sectionEnding = (text: string, numId: number): string => {
+    const sectPr = '<w:sectPr><w:cols w:num="2"/></w:sectPr>';
+    const pPr = `${bulletPPr({ numId, after: 240 }).replace("</w:pPr>", "")}${sectPr}</w:pPr>`;
+    return `<w:p w:rsidR="00AB12CD">${pPr}<w:r><w:t xml:space="preserve">${text}</w:t></w:r></w:p>`;
+  };
 
   const SECTION_BODY = [
     paragraph("Senior Platform Engineer, Northwind Systems"),
@@ -616,6 +612,11 @@ describe("parsing a reply that names an operation", () => {
 // guarantees, including ticket 3047791's intra-sentence formatting
 // preservation, hold exactly as they did.
 // --------------------------------------------------------------------------
+/** A bold "label" run, and the differently formatted content run after it. */
+const LABEL_RUN = '<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">Tools: </w:t></w:r>';
+const CONTENT_RUN =
+  '<w:r><w:rPr><w:i/></w:rPr><w:t xml:space="preserve">SQL, Python, Tableau and dbt</w:t></w:r>';
+
 describe("insertion alongside substitution", () => {
   it("applies any subset of a mixed set, each change independent of the others", () => {
     const docx = buildTestDocxWithBody(ROLE_BODY);
@@ -686,11 +687,7 @@ describe("insertion alongside substitution", () => {
     // A bullet reading "[bold label][plain content]" would hand a new line
     // the label's look if the first run decided it.
     const body = [
-      '<w:p w:rsidR="00AB12CD">' +
-        bulletPPr({ numId: 8 }) +
-        '<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">Tools: </w:t></w:r>' +
-        '<w:r><w:rPr><w:i/></w:rPr><w:t xml:space="preserve">SQL, Python, Tableau and dbt</w:t></w:r>' +
-        "</w:p>",
+      `<w:p w:rsidR="00AB12CD">${bulletPPr({ numId: 8 })}${LABEL_RUN}${CONTENT_RUN}</w:p>`,
       paragraph("Mentored engineers.", bulletPPr({ numId: 8 })),
     ].join("");
     const docx = buildTestDocxWithBody(body);

@@ -1174,16 +1174,32 @@ export interface ParagraphAnchorDto {
 /** Mirrors apps/api's TailoringPlacement. `relocated` must be shown, never silently dropped (Nicole, 2026-12-17). */
 export type TailoringPlacementDto = "as_requested" | "relocated";
 
-/** Mirrors apps/api's TailoringSuggestion -- one approvable change. */
-export interface TailoringSuggestionDto {
+/** What both kinds of change carry. Mirrors apps/api's suggestion base. */
+interface TailoringSuggestionBaseDto {
   suggestionId: string;
-  operation: "replace";
   requestedAnchor: ParagraphAnchorDto;
   actualAnchor: ParagraphAnchorDto;
   placement: TailoringPlacementDto;
-  replacementText: string;
   reason: string;
 }
+
+/**
+ * Mirrors apps/api's TailoringSuggestion -- one approvable change, of which
+ * there are now two kinds (ticket 63dc09e).
+ *
+ * `replace` rewrites the anchor paragraph. `insert_after` adds a NEW
+ * paragraph immediately after it and leaves the anchor alone -- so the card
+ * for one has no "current wording" to strike through, because nothing is
+ * being replaced.
+ *
+ * THE TEXT LIVES IN A DIFFERENT FIELD per operation, exactly as it does on
+ * the server, and for the server's reason: the field that arrives IS the
+ * operation, so a change stripped of its `operation` string can never be
+ * mistaken for the destructive one.
+ */
+export type TailoringSuggestionDto =
+  | (TailoringSuggestionBaseDto & { operation: "replace"; replacementText: string })
+  | (TailoringSuggestionBaseDto & { operation: "insert_after"; insertedText: string });
 
 /** Mirrors apps/api's TailoringRefusalReason. */
 export type TailoringRefusalReasonDto =
@@ -1192,9 +1208,11 @@ export type TailoringRefusalReasonDto =
   | "ambiguous_anchor"
   | "duplicate_anchor"
   | "empty_replacement"
+  | "empty_insertion"
   | "no_change"
   | "too_long"
-  | "over_limit";
+  | "over_limit"
+  | "no_insertion_site";
 
 /**
  * Mirrors apps/api's TailoringRefusal -- a change the model proposed that
@@ -1227,15 +1245,21 @@ export interface TailoringSuggestionsResponseDto {
   refusals: TailoringRefusalDto[];
 }
 
-/** One change as the client sends it back for approval -- mirrors apps/api's ApprovedSuggestionInput. */
-export interface ApprovedChangeDto {
-  suggestionId: string;
-  requestedAnchor: ParagraphAnchorDto;
-  actualAnchor: ParagraphAnchorDto;
-  placement: TailoringPlacementDto;
-  replacementText: string;
-  reason: string;
-}
+/**
+ * One change as the client sends it back for approval -- mirrors apps/api's
+ * ApprovedSuggestionInput.
+ *
+ * NO `operation` FIELD, deliberately. The server derives it from WHICH TEXT
+ * FIELD arrives and refuses a change carrying both, so an `operation` here
+ * would be a second, unread copy of the same fact -- and the dangerous kind
+ * of copy, since the two could disagree. Sending `replacementText` for
+ * something the model proposed as an insertion would overwrite the paragraph
+ * the user wanted a bullet added after; the union is what makes that a
+ * compile error.
+ */
+export type ApprovedChangeDto =
+  | (TailoringSuggestionBaseDto & { replacementText: string })
+  | (TailoringSuggestionBaseDto & { insertedText: string });
 
 /** Mirrors apps/api's TailoredResumeResponse. */
 export interface TailoredResumeResponseDto {

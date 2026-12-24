@@ -51,7 +51,10 @@ function anchor(text: string, paragraphIndex = 1): ParagraphAnchorDto {
   return { part: "word/document.xml", paragraphIndex, expectedText: text };
 }
 
-function makeSuggestion(overrides: Partial<TailoringSuggestionDto> = {}): TailoringSuggestionDto {
+/** A REPLACEMENT. Its own type, so an override cannot widen the union's tag. */
+type ReplaceSuggestionDto = Extract<TailoringSuggestionDto, { operation: "replace" }>;
+
+function makeSuggestion(overrides: Partial<ReplaceSuggestionDto> = {}): ReplaceSuggestionDto {
   const a = anchor("Built things.");
   return {
     suggestionId: "word/document.xml#1",
@@ -61,6 +64,23 @@ function makeSuggestion(overrides: Partial<TailoringSuggestionDto> = {}): Tailor
     placement: "as_requested",
     replacementText: "Built things, measurably.",
     reason: "Quantifies impact for this role.",
+    ...overrides,
+  };
+}
+
+/** An INSERTION (ticket 63dc09e): a new paragraph after the anchor. */
+function makeInsertion(
+  overrides: Partial<Extract<TailoringSuggestionDto, { operation: "insert_after" }>> = {},
+): TailoringSuggestionDto {
+  const a = anchor("Built things.");
+  return {
+    suggestionId: "word/document.xml#1",
+    operation: "insert_after",
+    requestedAnchor: a,
+    actualAnchor: a,
+    placement: "as_requested",
+    insertedText: "Ran the on-call rotation for three years.",
+    reason: "Evidences the ownership this posting asks for.",
     ...overrides,
   };
 }
@@ -157,6 +177,71 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
         placement: "as_requested",
         replacementText: "Built things, measurably.",
         reason: "Quantifies impact for this role.",
+      },
+    ]);
+  });
+
+  it("shows an insertion as a NEW LINE rather than a rewrite, and sends it in its own field (ticket 63dc09e)", async () => {
+    vi.mocked(requestTailoringSuggestions).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        status: "suggested",
+        skippedReason: null,
+        positioning: null,
+        suggestions: [makeInsertion()],
+        refusals: [],
+      },
+    });
+    vi.mocked(submitTailoredResume).mockResolvedValue({
+      ok: true,
+      data: {
+        id: "tr-1",
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        fileName: "resume-tailored.docx",
+        contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        fileSize: 1000,
+        createdAt: "2026-12-23T00:00:00.000Z",
+        matchScore: null,
+        approvedChanges: [],
+      },
+    });
+
+    render(<TailoredResumeDialog application={makeApplication()} onClose={() => {}} />);
+    await waitFor(() => fireEvent.click(screen.getByTestId("pick-resume-button")));
+    await waitFor(() => expect(screen.getByTestId("suggestions-list")).toBeInTheDocument());
+
+    // NOTHING IS BEING REPLACED, so the anchor is shown as context rather
+    // than struck through -- striking it would say the opposite of what the
+    // change does.
+    expect(screen.getByText("Goes after")).toBeInTheDocument();
+    expect(screen.getByText("New line")).toBeInTheDocument();
+    expect(screen.queryByText("Current wording")).not.toBeInTheDocument();
+    const anchorText = screen.getByText("Built things.");
+    expect(anchorText.className).not.toContain("line-through");
+    expect(screen.getByText("Ran the on-call rotation for three years.")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("approve-suggestion-button"));
+    fireEvent.click(screen.getByTestId("generate-tailored-resume-button"));
+    await waitFor(() => expect(screen.getByTestId("tailoring-done")).toBeInTheDocument());
+
+    const [, , approvedArg] = vi.mocked(submitTailoredResume).mock.calls[0] as [
+      string,
+      string,
+      ApprovedChangeDto[],
+    ];
+    // Its own field, and NOT replacementText: the field that arrives is what
+    // tells the server to add a line rather than overwrite one.
+    expect(approvedArg).toEqual([
+      {
+        suggestionId: "word/document.xml#1",
+        requestedAnchor: anchor("Built things."),
+        actualAnchor: anchor("Built things."),
+        placement: "as_requested",
+        insertedText: "Ran the on-call rotation for three years.",
+        reason: "Evidences the ownership this posting asks for.",
       },
     ]);
   });

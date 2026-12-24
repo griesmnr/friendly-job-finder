@@ -130,6 +130,27 @@ type Projection =
     }
   | { kind: "unavailable" };
 
+/**
+ * One suggestion, narrowed to what the approval endpoints take.
+ *
+ * Built field by field rather than spread, so a field the server does not
+ * read cannot ride along -- and the TEXT FIELD is carried under its own name,
+ * because that name is what tells the server whether this change rewrites a
+ * paragraph or adds one after it.
+ */
+function approvedChange(suggestion: TailoringSuggestionDto): ApprovedChangeDto {
+  const base = {
+    suggestionId: suggestion.suggestionId,
+    requestedAnchor: suggestion.requestedAnchor,
+    actualAnchor: suggestion.actualAnchor,
+    placement: suggestion.placement,
+    reason: suggestion.reason,
+  };
+  return suggestion.operation === "insert_after"
+    ? { ...base, insertedText: suggestion.insertedText }
+    : { ...base, replacementText: suggestion.replacementText };
+}
+
 function readableRefusalReason(reason: string): string {
   switch (reason) {
     case "unresolvable_anchor":
@@ -140,6 +161,10 @@ function readableRefusalReason(reason: string): string {
       return "targeted the same paragraph as another suggestion";
     case "empty_replacement":
       return "would have left a paragraph empty, which isn't allowed";
+    case "empty_insertion":
+      return "would have added an empty line, which isn't allowed";
+    case "no_insertion_site":
+      return "had nowhere in your layout a new line could safely go";
     case "no_change":
       return "was identical to your existing wording";
     case "too_long":
@@ -183,19 +208,35 @@ function SuggestionCard({
         </div>
       ) : null}
       <div className="space-y-2 text-sm">
+        {/*
+          AN INSERTION HAS NO "CURRENT WORDING" TO STRIKE THROUGH. Nothing is
+          being replaced -- the anchor paragraph stays exactly as it is and the
+          new line goes in after it -- so showing it struck through would say
+          the opposite of what the change does. It is shown as context instead,
+          because where a new bullet lands is the thing the user is approving.
+        */}
         <div>
           <div className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-            Current wording
+            {suggestion.operation === "insert_after" ? "Goes after" : "Current wording"}
           </div>
-          <p className="text-muted-foreground line-through decoration-muted-foreground/40">
+          <p
+            className={cn(
+              "text-muted-foreground",
+              suggestion.operation === "replace" && "line-through decoration-muted-foreground/40",
+            )}
+          >
             {suggestion.actualAnchor.expectedText}
           </p>
         </div>
         <div>
           <div className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-            Suggested wording
+            {suggestion.operation === "insert_after" ? "New line" : "Suggested wording"}
           </div>
-          <p>{suggestion.replacementText}</p>
+          <p>
+            {suggestion.operation === "insert_after"
+              ? suggestion.insertedText
+              : suggestion.replacementText}
+          </p>
         </div>
         {suggestion.reason ? (
           <p className="text-xs text-muted-foreground" data-testid="suggestion-reason">
@@ -315,14 +356,7 @@ export function TailoredResumeDialog({
         resumeId,
         // Every suggestion, regardless of the user's decisions: the number
         // answers "what would accepting all of this get me".
-        suggestions.map((suggestion) => ({
-          suggestionId: suggestion.suggestionId,
-          requestedAnchor: suggestion.requestedAnchor,
-          actualAnchor: suggestion.actualAnchor,
-          placement: suggestion.placement,
-          replacementText: suggestion.replacementText,
-          reason: suggestion.reason,
-        })),
+        suggestions.map(approvedChange),
         { timeoutMs: PROJECTION_TIMEOUT_MS },
       );
       if (projectionRequest.current !== requestId) return;
@@ -412,14 +446,7 @@ export function TailoredResumeDialog({
     (suggestions: TailoringSuggestionDto[]): ApprovedChangeDto[] => {
       return suggestions
         .filter((suggestion) => decisions[suggestion.suggestionId] === "approved")
-        .map((suggestion) => ({
-          suggestionId: suggestion.suggestionId,
-          requestedAnchor: suggestion.requestedAnchor,
-          actualAnchor: suggestion.actualAnchor,
-          placement: suggestion.placement,
-          replacementText: suggestion.replacementText,
-          reason: suggestion.reason,
-        }));
+        .map(approvedChange);
     },
     [decisions],
   );
