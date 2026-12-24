@@ -251,6 +251,19 @@ Every ticket gets its own worktree and branch. Agents never work in /workspace d
   re-check the worktree is clean and committed, which is what tells you the
   stranding was free.
 
+  **A reviewer that has returned a verdict may still be LIVE. Do not send a
+  fix into a worktree its reviewer is still reading.** Same ticket, same day:
+  the PM pinged the stranded reviewer back and, in the same breath, sent the
+  one-clause fix to the implementer. The reviewer continued past its own
+  verdict, watched a commit appear underneath it, and asked -- correctly --
+  whether that was a deliberate follow-up or an unrelated concurrent touch. It
+  then re-verified against the final state and named the right merge
+  candidate, so nothing was lost. But the review and the fix were editing and
+  reading one tree at the same time, and a minute's different timing would
+  have had the reviewer diffing a moving target. Let the reviewer go quiet
+  first, or tell it explicitly that a fix is incoming and which commit to
+  treat as the candidate.
+
 - **Every agent's description names its model**, like `[sonnet] implement config loader` or `[opus] adversarial review auth`. The model parameter must match the description and the ticket's `model:` label.
 - Each agent prompt states the bug ID, worktree path and branch, acceptance criteria, and to commit on that branch only.
 - Agents do not merge, do not create tickets, and report back.
