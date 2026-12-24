@@ -1034,32 +1034,43 @@ export const TAILORING_PREAMBLE = [
  *  1. REQUIREMENT-PHRASE LENGTH -- the closest available proxy for "the
  *     keyword a tailoring reply actually adds" is this file's own
  *     GAP_CLOSING fixture in resume-tailoring.test.ts (ticket 67fb8ba): the
- *     8 `addressesGap` labels Nicole reviewed as realistic requirement
- *     names. Lengths: 9, 20, 21, 21, 23, 25, 25, 28 chars (median 22, mean
- *     21.5, max 28). These are invented-but-reviewed, not private content,
- *     so they can be quoted in full here -- the two numbers that matter are
- *     the median (22) and the max (28).
+ *     8 `addressesGap` labels that fixture's 14-change reply uses. Lengths:
+ *     9, 20, 21, 21, 23, 25, 25, 28 chars (median 22, mean 21.5, max 28).
+ *     These are invented, not private content, so they can be quoted in
+ *     full here -- the two numbers that matter are the median (22) and the
+ *     max (28). NOTE WHAT THIS IS NOT: that fixture's reply was written by
+ *     this ticket's implementer (main's own header on it says so), not
+ *     reviewed by Nicole as a model of realistic phrasing -- it is a
+ *     same-repo proxy, not outside validation. See LIMITS below.
  *  2. PUNCTUATION OVERHEAD -- the two idioms a reply actually uses to land
  *     one of those phrases on an existing line: a comma-list item adds
  *     ", " + phrase (2 chars of overhead); a parenthetical qualifier adds
  *     " (" + phrase + ")" (3 chars of overhead). The 67fb8ba SKILLS fixture
- *     (48 chars -> 76, a 2-word parenthetical) is exactly this idiom: 28
- *     chars of phrase + 3 of parens, landing it right at the mean+max end
- *     of source 1 above, not the middle -- so it is a realistic upper
- *     example, not a soft one.
+ *     (48 chars -> 76, a 2-word parenthetical, "settlement reconciliation")
+ *     is exactly this idiom: a 25-char phrase + 3 of overhead = 28, which
+ *     is the measured delta (76 - 48 = 28). That phrase (25) sits between
+ *     source 1's mean/median (~22) and its max (28) -- the upper half of
+ *     that distribution, not its exact max -- so it is a realistic
+ *     upper-range example, not a soft one, but it is not the largest case
+ *     source 1 offers either.
  *  3. REAL RESUMES, for the parenthetical idiom specifically -- the three
  *     documents in docx-samples/real/ (Nicole's two resumes and one
- *     friend's; 169 non-empty paragraphs total). Structure and counts only,
- *     per this file's handling rules -- nothing quoted. Of their existing
- *     parenthetical spans, the ones that are a single alphabetic word or a
- *     short two-word qualifier (the same shape as "one keyword") run 6-14
- *     characters including the parens; the only longer ones found (two, at
- *     67 characters) are seven-word asides, not a single keyword, and are
- *     excluded as a different idiom. This UNDERSHOOTS source 1 -- real
- *     qualifiers people write for themselves skew shorter than a
- *     posting's own vocabulary, which is exactly the vocabulary a tailored
- *     line has to pick up -- so it is read as a lower bound, not used to
- *     set the number.
+ *     friend's), read through this repo's own `extractDocxParagraphs`
+ *     (word/document.xml only; headers/footers excluded) and filtered the
+ *     same way `selectTailoringParagraphs` does (blank paragraphs
+ *     dropped): 150 non-empty paragraphs. Structure and counts only, per
+ *     this file's handling rules -- nothing quoted. Those 150 paragraphs
+ *     contain 9 parenthetical spans total. Of those, the 7 that are a
+ *     single alphabetic word or a short two-word qualifier (the same shape
+ *     as "one keyword") run 5-13 characters for "(...)" itself, or 6-14 if
+ *     a leading space is counted with it (the insertion idiom in source 2
+ *     above costs " (" + phrase + ")", so the with-space figure is the
+ *     comparable one); the other 2 are seven-word asides at 66 characters
+ *     (67 with the leading space), a different idiom, and are excluded.
+ *     This UNDERSHOOTS source 1 -- real qualifiers people write for
+ *     themselves skew shorter than a posting's own vocabulary, which is
+ *     exactly the vocabulary a tailored line has to pick up -- so it is
+ *     read as a lower bound, not used to set the number.
  *
  * Phrase length (median 22, max 28) + overhead (2-3) puts one realistic
  * keyword/parenthetical addition at roughly 24-31 characters, upper end
@@ -1070,21 +1081,52 @@ export const TAILORING_PREAMBLE = [
  *
  * LIMITS OF THIS MEASUREMENT, stated because overstating it is exactly this
  * file's own "DO NOT OVERSTATE IT" failure mode: source 1 is 8 data points
- * from one hand-authored fixture, not a corpus of real job postings;
- * source 3 is 3 people's resumes, not a representative sample of resume
- * writers; and nothing here measures whether 30 is the BEST floor, only
- * that it is a measured one in the range real insertions actually cost.
+ * from one hand-authored fixture, not a corpus of real job postings, and
+ * written by this ticket's own implementer, not reviewed by Nicole or
+ * drawn from real postings -- an in-repo proxy, not outside validation.
+ * Source 3 is 3 people's resumes, not a representative sample of resume
+ * writers. THE MEASUREMENT IS ALSO PARTLY CIRCULAR: source 1's phrase
+ * lengths come from the same GAP_CLOSING fixture whose resolved-suggestion
+ * counts (resume-tailoring.test.ts's "admits the gap-closing changes..."
+ * test) are then used to confirm the floor behaves as intended on that
+ * same fixture -- the fixture both supplies evidence for N and is the
+ * fixture N is checked against. It is not evidence AGAINST 30, since
+ * sources 2 and 3 are independent of that circularity, but it means
+ * source 1 cannot be read as an out-of-sample validation of the choice.
+ * And nothing here measures whether 30 is the BEST floor, only that it is
+ * a measured one in the range real insertions actually cost. A separate
+ * limit, of the DESIGN rather than the measurement: a flat per-paragraph
+ * floor affects a short HEADING relatively more than a short bullet -- see
+ * "IN RELATIVE TERMS" below, after the monotonicity argument.
  *
  * WHY THIS IS SAFE TO ADD WITHOUT RE-OPENING THE LAYOUT-RISK ARGUMENT
- * (DEFAULT_TAILORING_LENGTH_PERCENT's comment): `max(len*pct, len+floor)`
- * is monotonic in `len*pct`, so the floor can only ever be the larger term
- * when `len*pct < floor`, i.e. when `len < floor / pct` -- with pct = 0.4
- * and floor = 30, that is `len < 75`. Above 75 characters the percentage
- * already exceeds 30 characters of headroom on its own, so a bullet in the
- * 120-200 character range the layout argument was made about is completely
- * unaffected: this changes behaviour only for the skills-line-and-short-
- * bullet zone the ticket is about, not the longer lines the cap was sized
- * against.
+ * (DEFAULT_TAILORING_LENGTH_PERCENT's comment), IN ABSOLUTE TERMS:
+ * `max(len*pct, len+floor)` is monotonic in `len*pct`, so the floor can
+ * only ever be the larger term when `len*pct < floor`, i.e. when
+ * `len < floor / pct` -- with pct = 0.4 and floor = 30, that is `len < 75`.
+ * Above 75 characters the percentage already exceeds 30 characters of
+ * headroom on its own, so a bullet in the 120-200 character range the
+ * layout argument was made about is completely unaffected.
+ *
+ * IN RELATIVE TERMS THE WORST CASE IS A SHORT HEADING, NOT A SKILLS LINE,
+ * and this is a real consequence to know about, not something this ticket
+ * fixes: `selectTailoringParagraphs` drops only whitespace-only
+ * paragraphs, so a section heading like "SKILLS" (6 chars) is offered to
+ * the model exactly like a bullet. Its budget goes from
+ * `floor(6 * 1.4) = 8` to `max(8, 6 + 30) = 36` -- the BUDGET is 4.5x what
+ * it was, not the ~1.4x ceiling a long bullet sees. "Senior Software
+ * Engineer" (24 chars) goes from `floor(24 * 1.4) = 33` to
+ * `max(33, 24 + 30) = 54` -- a smaller budget ratio (1.64x) but still well
+ * past what +40% alone would have allowed (33).
+ * Headings are exactly the short, fixed-size-text-box-prone lines
+ * `580cff3` is about. This is not guarded by the monotonicity argument
+ * above, which is about absolute character counts, not ratios, and it is
+ * not a blocker Nicole asked this ticket to close -- the real guard
+ * against a heading being rewritten into something unrecognisable is the
+ * preamble's instruction to only reword what the resume already says, not
+ * this budget -- but describing the affected range as "the skills-line-
+ * and-short-bullet zone" undersells it: a short HEADING is the most
+ * affected case of all.
  */
 export const TAILORING_LENGTH_FLOOR_CHARS = 30;
 

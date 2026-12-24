@@ -525,7 +525,7 @@ describe("the length constraint", () => {
   // keyword, and a long line's behaviour at the same +40% is unchanged.
 
   it("lets a short skills-like line gain one keyword, which the percentage alone would have refused", () => {
-    // 41 characters -- in the same short-skills-line range as the 48-char
+    // 40 characters -- in the same short-skills-line range as the 48-char
     // fixture that drove this ticket. Adding one keyword this way (a new
     // comma-list item) costs the keyword's own length plus ", " (2 chars),
     // the same idiom measured in TAILORING_LENGTH_FLOOR_CHARS's comment.
@@ -607,6 +607,22 @@ describe("the length constraint", () => {
       );
     expect(refusedSuggestions).toEqual([]);
     expect(tooLongRefusals.map((refusal) => refusal.reason)).toEqual(["too_long"]);
+  });
+
+  // Pins the CLAIM, not the choice: TAILORING_LENGTH_FLOOR_CHARS's own
+  // comment promises a bullet in the 120-200 character range (the range
+  // DEFAULT_TAILORING_LENGTH_PERCENT's layout-risk argument was sized
+  // against) is "completely unaffected" by the floor. That is only true
+  // while `floor <= 0.4 * 120 = 48` -- above 48 the floor would start
+  // winning inside that exact range, silently reopening the layout risk
+  // the percentage argument was sized to bound. The rest of this file
+  // already pins the chosen value tightly from both sides (28-30, via the
+  // SKILLS-line fixture and the "tooLong: 1" count), so this assertion is
+  // not there to protect 30 -- it is there so a future re-measurement that
+  // proposes, say, 60 fails HERE, with an explanation, instead of only
+  // failing a differently-named test with no floor in its title.
+  it("keeps the floor inside the range its own comment promises is unaffected", () => {
+    expect(TAILORING_LENGTH_FLOOR_CHARS).toBeLessThanOrEqual(48);
   });
 });
 
@@ -1224,7 +1240,18 @@ describe("the gap step", () => {
     );
     const suffix = (calls[0].messages[0].content as { text: string }[])[1].text;
     const original = PARAGRAPHS[1].text.length;
-    expect(suffix).toContain(`"maxReplacementChars":${Math.floor(original * 1.4)}`);
+    // Derived from the real function, not a hand-copied `floor(len * 1.4)`
+    // -- ticket 76375b3's review caught that this assertion, read literally,
+    // pinned TAILORING_LENGTH_FLOOR_CHARS <= 30 by COINCIDENCE: PARAGRAPHS[1]
+    // is exactly 75 characters, the break-even point where
+    // `floor(75 * 1.4) === 75 + 30 === 105`, so the bare percentage formula
+    // and the floored one agreed by accident, not by this test actually
+    // exercising the floor. docx-insertion.test.ts had the same pattern and
+    // was fixed the same way (that one did NOT survive by coincidence; it
+    // went silently wrong until deriving it from the real function).
+    expect(suffix).toContain(
+      `"maxReplacementChars":${maxReplacementChars(original, { mode: "within_percent", percent: 40 })}`,
+    );
   });
 });
 
