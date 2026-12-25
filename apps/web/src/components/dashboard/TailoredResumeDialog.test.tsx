@@ -1086,6 +1086,9 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
     fireEvent.click(screen.getByTestId("pick-resume-button"));
 
     const banner = await screen.findByTestId("textbox-fit-warnings-section");
+    // F2 FIX, PINNED: boxes and changes are named as the two different
+    // numbers they are -- one box, one change in it here.
+    expect(banner).toHaveTextContent("1 text box");
     expect(banner).toHaveTextContent("1 change");
     // THE HONEST OPTIONS (ticket's own scope): reject it, or keep it and
     // accept a cramped box -- nothing about resizing the box, which is OUT
@@ -1099,10 +1102,16 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
     expect(cards).toHaveLength(2);
     const flaggedBadge = within(cards[0] as HTMLElement).getByTestId("textbox-fit-warning");
     expect(flaggedBadge).toHaveAttribute("data-borderline", "true");
-    // NEVER "will overflow" -- the estimate has no font metrics engine and
-    // no renderer behind it, and a plausible constant change has already
-    // flipped a verdict like this one in testing.
-    expect(flaggedBadge.textContent).toMatch(/estimate/i);
+    // F1 FIX, PINNED TO THE ACTUAL DISTINCTIVE PHRASING -- not just
+    // "/estimate/i" and "not /will/i", both of which the CONFIDENT
+    // quantified sentence also satisfies (that is exactly how the review's
+    // one-sided-copy mutation survived the original test). The borderline
+    // branch must say the estimate cannot call it, and must NOT be the
+    // same sentence as a non-borderline card -- the pt-figure check below
+    // is the second half of that: a borderline warning never quotes one.
+    expect(flaggedBadge.textContent).toMatch(/close to the edge of our layout estimate/i);
+    expect(flaggedBadge.textContent).toMatch(/might crowd the box, or might not/i);
+    expect(flaggedBadge.textContent).not.toMatch(/\d+(\.\d+)?pt\b/);
     expect(flaggedBadge.textContent).not.toMatch(/will (crowd|overflow)/i);
 
     // The OTHER card gets no badge at all.
@@ -1153,11 +1162,172 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
     );
     const badge = await screen.findByTestId("textbox-fit-warning");
     expect(badge).toHaveAttribute("data-borderline", "false");
-    expect(badge.textContent).toMatch(/15\.8pt/);
+    // PINNED to the exact non-borderline sentence -- sole responsibility
+    // ("This change is...", not "together with"), since this warning names
+    // only ONE suggestionId.
+    expect(badge.textContent).toMatch(/^⚠This change is estimated to run about 15\.8pt/);
     // `borderline: false` is a FLOOR, not a bound -- still hedged as an
     // estimate, never asserted as fact.
     expect(badge.textContent).toMatch(/estimate/i);
     expect(badge.textContent).not.toMatch(/\bwill\b/i);
+  });
+
+  it("does NOT let one card claim sole, quantified responsibility for an overflow two changes share (review F3)", async () => {
+    const suggestions = [
+      makeSuggestion({
+        suggestionId: "word/document.xml#1",
+        requestedAnchor: anchor("Built things.", 1),
+        actualAnchor: anchor("Built things.", 1),
+      }),
+      makeSuggestion({
+        suggestionId: "word/document.xml#4",
+        requestedAnchor: anchor("Led a team.", 4),
+        actualAnchor: anchor("Led a team.", 4),
+        replacementText: "Led a team of six.",
+      }),
+    ];
+    vi.mocked(requestTailoringSuggestions).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        status: "suggested",
+        skippedReason: null,
+        positioning: null,
+        suggestions,
+        refusals: [],
+      },
+    });
+    vi.mocked(requestTailoredScoreProjection).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        currentScore: 61,
+        currentComponents: null,
+        projectedScore: null,
+        projectedComponents: null,
+        unavailableReason: "scoring_failed",
+        // ONE box, BOTH changes land in it -- 15.8pt is the COMBINED
+        // overflow, the ticket's own realistic two-change-pass shape.
+        textBoxWarnings: [
+          {
+            suggestionIds: ["word/document.xml#1", "word/document.xml#4"],
+            borderline: false,
+            overflowPt: 15.8,
+          },
+        ],
+      },
+    });
+    render(<TailoredResumeDialog application={makeApplication()} onClose={() => {}} />);
+
+    await waitFor(() => expect(screen.getByTestId("pick-resume-button")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("pick-resume-button"));
+
+    // F2: ONE box, TWO changes -- both numbers named, neither standing in
+    // for the other.
+    const banner = await screen.findByTestId("textbox-fit-warnings-section");
+    expect(banner).toHaveTextContent("1 text box");
+    expect(banner).toHaveTextContent("2 changes");
+    expect(banner).toHaveTextContent(/the flagged changes/i);
+
+    // F3: BOTH badges name the shared attribution -- neither claims this
+    // change alone is estimated at 15.8pt.
+    const badges = screen.getAllByTestId("textbox-fit-warning");
+    expect(badges).toHaveLength(2);
+    for (const badge of badges) {
+      expect(badge.textContent).toMatch(/together with 1 other in the same text box/i);
+      expect(badge.textContent).toMatch(/15\.8pt/);
+      // The thing F3 forbids: a card asserting sole ownership of the
+      // combined number.
+      expect(badge.textContent).not.toMatch(/^This change is estimated/);
+    }
+  });
+
+  it("tracks the user's OWN decision: rejecting the flagged card drops it from the banner and its badge, without a second request", async () => {
+    const suggestions = [
+      makeSuggestion({
+        suggestionId: "word/document.xml#1",
+        requestedAnchor: anchor("Built things.", 1),
+        actualAnchor: anchor("Built things.", 1),
+      }),
+      makeSuggestion({
+        suggestionId: "word/document.xml#4",
+        requestedAnchor: anchor("Led a team.", 4),
+        actualAnchor: anchor("Led a team.", 4),
+        replacementText: "Led a team of six.",
+      }),
+    ];
+    vi.mocked(requestTailoringSuggestions).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        status: "suggested",
+        skippedReason: null,
+        positioning: null,
+        suggestions,
+        refusals: [],
+      },
+    });
+    const requestCountBefore = vi.mocked(requestTailoredScoreProjection).mock.calls.length;
+    vi.mocked(requestTailoredScoreProjection).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        currentScore: 61,
+        currentComponents: null,
+        projectedScore: null,
+        projectedComponents: null,
+        unavailableReason: "scoring_failed",
+        textBoxWarnings: [
+          {
+            suggestionIds: ["word/document.xml#1", "word/document.xml#4"],
+            borderline: false,
+            overflowPt: 15.8,
+          },
+        ],
+      },
+    });
+    render(<TailoredResumeDialog application={makeApplication()} onClose={() => {}} />);
+
+    await waitFor(() => expect(screen.getByTestId("pick-resume-button")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("pick-resume-button"));
+
+    await screen.findByTestId("textbox-fit-warnings-section");
+    const cards = screen.getAllByTestId("suggestion-card");
+    expect(cards).toHaveLength(2);
+
+    // Reject the FIRST flagged card.
+    fireEvent.click(within(cards[0] as HTMLElement).getByTestId("reject-suggestion-button"));
+
+    // Its own badge is gone...
+    expect(
+      within(cards[0] as HTMLElement).queryByTestId("textbox-fit-warning"),
+    ).not.toBeInTheDocument();
+    // ...the banner now counts ONE change, not two...
+    expect(screen.getByTestId("textbox-fit-warnings-section")).toHaveTextContent("1 change");
+    // ...and the SURVIVING card's own copy no longer claims a co-responsible
+    // other -- there is only one change left on the table for this box, so
+    // it reads as sole responsibility again.
+    const survivingBadge = within(cards[1] as HTMLElement).getByTestId("textbox-fit-warning");
+    expect(survivingBadge.textContent).toMatch(/^⚠This change is estimated to run about 15\.8pt/);
+    expect(survivingBadge.textContent).not.toMatch(/together with/i);
+
+    // Reject the SECOND (surviving) card too.
+    fireEvent.click(within(cards[1] as HTMLElement).getByTestId("reject-suggestion-button"));
+    // The box had nothing left responsible for it -- banner and every
+    // badge disappear entirely.
+    expect(screen.queryByTestId("textbox-fit-warnings-section")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("textbox-fit-warning")).not.toBeInTheDocument();
+
+    // NO SECOND SCORE-PROJECTION REQUEST was made for any of this --
+    // tracking decisions against the layout warning is entirely
+    // client-side, same posture the score number already has.
+    expect(vi.mocked(requestTailoredScoreProjection).mock.calls.length).toBe(
+      requestCountBefore + 1,
+    );
   });
 
   it("shows no layout warning at all when the server reports none -- the common case (no text boxes)", async () => {

@@ -186,18 +186,37 @@ function readableRefusalReason(reason: string): string {
 
 /**
  * Hedged, user-facing wording for one text-box layout warning (ticket
- * a59f5e9). NEVER says "will overflow" or "won't fit" -- see
- * `TailoredResumeTextBoxWarningDto.borderline`'s own doc comment: the
- * detector has no font metrics engine and no renderer behind it, a
- * plausible change to one width constant has flipped a verdict in testing,
- * and `borderline: false` is a floor on the estimate, not proof it is
- * right. Shared between the per-card badge and the summary banner so the
+ * a59f5e9, fixed up after review F1/F3). NEVER says "will overflow" or
+ * "won't fit" -- see `TailoredResumeTextBoxWarningDto.borderline`'s own doc
+ * comment: the detector has no font metrics engine and no renderer behind
+ * it, a plausible change to one width constant has flipped a verdict in
+ * testing, and `borderline: false` is a floor on the estimate, not proof it
+ * is right. Shared between the per-card badge and the summary banner so the
  * two never drift into saying something different about the same number.
+ *
+ * TWO GENUINELY DIFFERENT SENTENCES, not two renderings of the same claim:
+ * `borderline: true` NEVER quotes a pt figure (quoting one would imply a
+ * precision the estimate does not have right at the boundary where it is
+ * least trustworthy) and says the estimate cannot call it either way.
+ * `borderline: false` names the estimated amount, still hedged as an
+ * estimate rather than a measurement.
+ *
+ * SHARED ATTRIBUTION (review F3): `overflowPt` is the box's TOTAL estimated
+ * overflow, not this one change's share of it -- a box two changes pushed
+ * over by 15.8pt combined is not evidence either change alone overflows it.
+ * So when `suggestionIds` names more than one change, the sentence says so
+ * rather than letting one card claim sole, quantified responsibility for a
+ * shared number.
  */
 function textBoxWarningCopy(warning: TailoredResumeTextBoxWarningDto): string {
+  const others = warning.suggestionIds.length - 1;
+  const subject =
+    others > 0
+      ? `This change, together with ${others} other${others === 1 ? "" : "s"} in the same text box,`
+      : "This change";
   return warning.borderline
-    ? "Our layout estimate for this text box is too close to call -- this change might crowd it, or might not. Worth a look in Word before you commit."
-    : `Our layout estimate says this change would run about ${warning.overflowPt}pt past this text box's height. Still an estimate, not a measurement from Word -- worth a look there before you commit.`;
+    ? `${subject} is close to the edge of our layout estimate -- it might crowd the box, or might not. Worth a look in Word before you commit.`
+    : `${subject} is estimated to run about ${warning.overflowPt}pt past this text box's height. Still an estimate, not a measurement from Word -- worth a look there before you commit.`;
 }
 
 function SuggestionCard({
@@ -621,23 +640,57 @@ export function TailoredResumeDialog({
   }, [phase, activeReviewPhase, approvedPayload]);
 
   /**
+   * `textBoxWarnings` NARROWED TO DECISIONS STILL STANDING (fixed up after
+   * review, "the warning does not track the decision it asks you to make").
+   * The server's set describes the "accept everything" hypothetical, same
+   * as the score projection, and is never re-fetched as cards are
+   * toggled -- but unlike the score, this warning is actionable (reject
+   * the flagged change), and an alarm that still fires after the user
+   * follows its own instruction teaches her to ignore it. So a rejected
+   * `suggestionId` is dropped from every warning's list HERE, client-side,
+   * no extra request: a warning named by zero remaining ids disappears
+   * entirely, and one named by fewer ids updates its own "together with N
+   * other" count (see `textBoxWarningCopy`) to the changes actually still
+   * on the table.
+   */
+  const liveTextBoxWarnings = useMemo(() => {
+    return textBoxWarnings
+      .map((warning) => ({
+        ...warning,
+        suggestionIds: warning.suggestionIds.filter((id) => decisions[id] !== "rejected"),
+      }))
+      .filter((warning) => warning.suggestionIds.length > 0);
+  }, [textBoxWarnings, decisions]);
+
+  /**
    * `suggestionId` -> the ONE text-box warning that names it (ticket
-   * a59f5e9). A `suggestionId` can appear in at most one entry of
-   * `textBoxWarnings` -- each names the changes inside ONE box, and an
-   * anchor paragraph belongs to at most one box -- so `.set()` here never
+   * a59f5e9), built from `liveTextBoxWarnings` so a rejected card's badge
+   * disappears along with it. A `suggestionId` can appear in at most one
+   * entry -- each names the changes inside ONE box, and an anchor
+   * paragraph belongs to at most one box -- so `.set()` here never
    * overwrites a previous warning for the same id. What this buys: the
    * SuggestionCard for that change can show the warning right where the
    * decision gets made, not only in the summary banner above it.
    */
   const warningsBySuggestionId = useMemo(() => {
     const map = new Map<string, TailoredResumeTextBoxWarningDto>();
-    for (const warning of textBoxWarnings) {
+    for (const warning of liveTextBoxWarnings) {
       for (const suggestionId of warning.suggestionIds) {
         map.set(suggestionId, warning);
       }
     }
     return map;
-  }, [textBoxWarnings]);
+  }, [liveTextBoxWarnings]);
+
+  /** Totals the banner reports (review F2): BOXES, not "changes", are what
+   * `liveTextBoxWarnings.length` counts -- one entry per box, which can
+   * name more than one change. `liveChangeCount` is the flattened total of
+   * `suggestionIds`, which is what the per-card badge count actually is. */
+  const liveBoxCount = liveTextBoxWarnings.length;
+  const liveChangeCount = liveTextBoxWarnings.reduce(
+    (sum, warning) => sum + warning.suggestionIds.length,
+    0,
+  );
 
   return (
     <div
@@ -973,26 +1026,39 @@ export function TailoredResumeDialog({
                     Deliberately says NOTHING about growing the box (OUT of
                     this ticket's scope, argued down on measured evidence in
                     580cff3) and gives the only two honest options: reject
-                    the flagged change, or keep it and accept a box that may
-                    look cramped. Nothing here claims the estimate is right
-                    -- see textBoxWarningCopy's own doc comment.
+                    the flagged change(s), or keep them and accept a box that
+                    may look cramped. Nothing here claims the estimate is
+                    right -- see textBoxWarningCopy's own doc comment.
+
+                    COUNTS BOXES, NOT CHANGES, AND SAYS SO (review F2): one
+                    `textBoxWarnings` entry can name more than one
+                    `suggestionId` (two changes in the same box), so
+                    `liveTextBoxWarnings.length` (boxes) and
+                    `liveChangeCount` (the flattened total of every
+                    suggestionId, which is how many cards actually carry a
+                    badge) are two different numbers and both are named
+                    rather than one standing in for the other. BOTH ARE
+                    LIVE (track `decisions`, see `liveTextBoxWarnings`'s own
+                    doc comment): rejecting every change responsible for a
+                    box removes that box from the count entirely.
                   */}
-                  {textBoxWarnings.length > 0 ? (
+                  {liveBoxCount > 0 ? (
                     <div
                       className="mb-4 rounded-md border border-amber-500/40 bg-amber-500/10 p-3"
                       data-testid="textbox-fit-warnings-section"
                     >
                       <p className="text-sm font-medium text-amber-700 dark:text-amber-400">
-                        {textBoxWarnings.length} change
-                        {textBoxWarnings.length === 1 ? "" : "s"} below may crowd a text box in this
-                        resume's layout
+                        {liveBoxCount} text box{liveBoxCount === 1 ? "" : "es"} in this resume's
+                        layout may be affected by {liveChangeCount} change
+                        {liveChangeCount === 1 ? "" : "s"} below
                       </p>
                       <p className="mt-1 text-xs text-muted-foreground">
                         This comes from a size estimate, not a real Word render, and it can be wrong
                         in either direction -- treat it as worth checking, not as certain. We don't
-                        resize these boxes automatically, so the honest choices are to reject the
-                        flagged change below (marked with ⚠) or keep it and accept a tighter-looking
-                        box.
+                        resize these boxes automatically, so the honest choices are to reject{" "}
+                        {liveChangeCount === 1 ? "the flagged change" : "the flagged changes"} below
+                        (marked with ⚠) or keep {liveChangeCount === 1 ? "it" : "them"} and accept a
+                        tighter-looking box.
                       </p>
                     </div>
                   ) : null}
