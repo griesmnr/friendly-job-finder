@@ -527,8 +527,14 @@ describe("the request", () => {
       // a section that had been rewritten. CLAUDE.md has three instances in
       // one day of a null result being reported as a clean one.
       for (const [text, sha] of unchanged) {
+        // Both mutations must actually change the string -- a no-op edit
+        // would make this control pass for the reason it is meant to catch.
+        // (`.replace("a", "A")` was the first attempt and IS a no-op on the
+        // all-caps clause headings, which the suite caught immediately.)
+        expect(`${text} `).not.toBe(text);
+        expect(text.slice(0, -1)).not.toBe(text);
         expect(digest(`${text} `)).not.toBe(sha);
-        expect(digest(text.replace("a", "A"))).not.toBe(sha);
+        expect(digest(text.slice(0, -1))).not.toBe(sha);
       }
     });
   });
