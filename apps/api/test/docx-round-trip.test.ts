@@ -468,14 +468,7 @@ describe("hostile replacement strings (ticket 10d38bc)", () => {
     // matches EVERY fallback paragraph that happens to say the same thing,
     // which collides the moment two different text boxes repeat a string.
     const sharedTextBox = (text: string): string =>
-      "<w:r><mc:AlternateContent>" +
-      '<mc:Choice Requires="wps"><w:drawing><wps:txbx><w:txbxContent>' +
-      `<w:p><w:r><w:t xml:space="preserve">${text}</w:t></w:r></w:p>` +
-      "</w:txbxContent></wps:txbx></w:drawing></mc:Choice>" +
-      "<mc:Fallback><w:pict><v:shape><v:textbox><w:txbxContent>" +
-      `<w:p><w:r><w:t xml:space="preserve">${text}</w:t></w:r></w:p>` +
-      "</w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback>" +
-      "</mc:AlternateContent>";
+      `<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wps:txbx><w:txbxContent><w:p><w:r><w:t xml:space="preserve">${text}</w:t></w:r></w:p></w:txbxContent></wps:txbx></w:drawing></mc:Choice><mc:Fallback><w:pict><v:shape><v:textbox><w:txbxContent><w:p><w:r><w:t xml:space="preserve">${text}</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback></mc:AlternateContent>`;
     const body =
       `<w:p><w:r><w:t xml:space="preserve">Header A</w:t></w:r>${sharedTextBox("Shared caption")}</w:p>` +
       `<w:p><w:r><w:t xml:space="preserve">Header B</w:t></w:r>${sharedTextBox("Shared caption")}</w:p>`;
