@@ -2,7 +2,9 @@ import {
   type ApplicationResponse,
   type MatchScoreComponents,
   type ResumeSummaryResponse,
-  changedMatchScoreComponents,
+  SCORE_NOISE_FLOOR,
+  compareMatchScores,
+  measurablyMovedMatchScoreComponents,
 } from "@friendly-job-finder/shared";
 import { motion } from "framer-motion";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
@@ -113,20 +115,25 @@ type Projection =
   | { kind: "loading" }
   | {
       kind: "ready";
-      currentScore: number | null;
+      /**
+       * The server's fresh measurement of the UNMODIFIED resume, from the
+       * same request as `projectedScore` (ticket ff3402d). Null means that
+       * half of the measurement failed -- not "never scored", which the
+       * server no longer has as a case.
+       */
+      baselineScore: number | null;
       projectedScore: number;
       /**
        * The two component breakdowns behind the two numbers (ticket
-       * 5d0c45f). `currentComponents` is null when this pair was never
-       * scored (there is no "before" at all, same case as a null
-       * `currentScore`); `projectedComponents` is non-null whenever
+       * 5d0c45f). `baselineComponents` is null exactly when
+       * `baselineScore` is; `projectedComponents` is non-null whenever
        * `projectedScore` is, because they come from the same reply.
        *
        * Both are needed to say ANYTHING: a before/after is only
        * meaningful as a pair, so the per-dimension view renders only when
        * both are present.
        */
-      currentComponents: MatchScoreComponents | null;
+      baselineComponents: MatchScoreComponents | null;
       projectedComponents: MatchScoreComponents;
     }
   | { kind: "unavailable" };
@@ -489,9 +496,9 @@ export function TailoredResumeDialog({
       }
       setProjection({
         kind: "ready",
-        currentScore: result.data.currentScore,
+        baselineScore: result.data.baselineScore,
         projectedScore: result.data.projectedScore,
-        currentComponents: result.data.currentComponents,
+        baselineComponents: result.data.baselineComponents,
         projectedComponents: result.data.projectedComponents,
       });
     })();
@@ -744,6 +751,22 @@ export function TailoredResumeDialog({
     0,
   );
 
+  /**
+   * WHAT THE BEFORE/AFTER PAIR IS ALLOWED TO CLAIM (ticket ff3402d), or
+   * null when there is no pair to claim anything about.
+   *
+   * The two numbers are now both measured by the server in one request, so
+   * the only thing left between them is the scorer's own sampling noise --
+   * and compareMatchScores refuses to call a difference inside that noise
+   * a direction. `within_noise` is the state Nicole's "71% to 65%" would
+   * have landed in had its before number not been a months-old stored read
+   * as well; see SCORE_NOISE_FLOOR for the measurement.
+   */
+  const comparison =
+    projection.kind === "ready" && projection.baselineScore !== null
+      ? compareMatchScores(projection.baselineScore, projection.projectedScore)
+      : null;
+
   return (
     <div
       data-testid="tailored-resume-dialog-backdrop"
@@ -880,10 +903,19 @@ export function TailoredResumeDialog({
               {/*
                 THE PROJECTED SCORE (ticket 218d9d9): "is this worth my
                 time", answered before she works through twelve cards. Both
-                numbers are real scores of real documents -- the before one
-                is what this resume already scored against this job, the
-                after one is the server scoring the document every
-                suggestion applied actually produces.
+                numbers are real scores of real documents, BOTH MEASURED IN
+                THE SAME REQUEST (ticket ff3402d) -- the before one is the
+                server scoring her unmodified resume, the after one is the
+                server scoring the document every suggestion applied
+                actually produces.
+
+                AND THE DIFFERENCE IS ONLY CALLED A DIFFERENCE WHEN IT
+                CLEARS THE SCORER'S OWN NOISE. compareMatchScores
+                (packages/shared) is the arbiter; SCORE_NOISE_FLOOR carries
+                the fifteen-sample measurement behind it and the argument
+                for the band's width. This banner is the exact thing Nicole
+                quoted as "71% to 65%", and a third of all such pairs on a
+                document that did not change at all show a drop.
 
                 THE LABEL IS REQUIRED, NOT DECORATION, and it is why the
                 caption is rendered in the same block as the number rather
@@ -913,21 +945,46 @@ export function TailoredResumeDialog({
                       className="mt-0.5 text-xl font-semibold"
                       data-testid="score-projection-numbers"
                     >
-                      {projection.currentScore === null
+                      {projection.baselineScore === null
                         ? `This resume would score ${projection.projectedScore}% for this job.`
-                        : `${projection.currentScore}% to ${projection.projectedScore}% match for this job.`}
+                        : comparison === "within_noise"
+                          ? `No measurable change: ${projection.baselineScore}% before, ${projection.projectedScore}% after.`
+                          : `${projection.baselineScore}% to ${projection.projectedScore}% match for this job.`}
                     </p>
-                    {projection.currentScore === null ? (
+                    {projection.baselineScore === null ? (
                       <p
                         className="mt-1 text-xs text-muted-foreground"
                         data-testid="score-projection-no-before"
                       >
-                        This resume hasn't been scored against this job yet, so there's no
+                        We couldn't score your original resume this time, so there's no
                         before-number to compare against.
+                      </p>
+                    ) : comparison === "within_noise" ? (
+                      /* BOTH NUMBERS STAY ON SCREEN, and what is withdrawn
+                         is the CLAIM, not the data. Hiding the pair would
+                         be its own kind of dishonesty; what she cannot be
+                         told is which way it moved, because two scorings
+                         of one unchanged document differ by this much.
+
+                         "HAS MOVED BY AS MUCH AS", NOT "MOVES BY UP TO".
+                         SCORE_NOISE_FLOOR's own header says its figures
+                         are "a description, not a bound -- say so whenever
+                         you quote them", and this is the one place a USER
+                         reads one. "Up to 5" promises 5 is the ceiling;
+                         fifteen draws of a bimodal judge on one document
+                         cannot promise that. The wording here reports what
+                         was observed and claims nothing beyond it. */
+                      <p
+                        className="mt-1 text-xs text-muted-foreground"
+                        data-testid="score-projection-within-noise"
+                      >
+                        Our scorer has moved by as much as {SCORE_NOISE_FLOOR.total} points when it
+                        read an unchanged resume twice, so a difference this small doesn't tell us
+                        which way these edits went.
                       </p>
                     ) : null}
                     <MovedComponents
-                      before={projection.currentComponents}
+                      before={projection.baselineComponents}
                       after={projection.projectedComponents}
                     />
                   </div>
@@ -1313,12 +1370,23 @@ export function TailoredResumeDialog({
  *
  * Nicole raised clutter directly: "a table of eight rows where six read
  * 'no change'" is exactly what she objected to. So
- * changedMatchScoreComponents (packages/shared) filters to the dimensions
- * whose before and after actually differ, and a run where one dimension
- * moved renders ONE row. Do not add the unchanged ones back for
- * "completeness" -- the unchanged ones are the thing being deliberately
- * left out, and their absence is itself readable (anything not listed did
- * not move).
+ * measurablyMovedMatchScoreComponents (packages/shared) filters to the
+ * dimensions whose before and after differ by more than that dimension's
+ * own measured noise span, and a run where one dimension moved renders ONE
+ * row. Do not add the unchanged ones back for "completeness" -- the
+ * unchanged ones are the thing being deliberately left out, and their
+ * absence is itself readable (anything not listed did not move).
+ *
+ * MORE THAN ITS NOISE SPAN, NOT MERELY DIFFERENT (ticket ff3402d). The
+ * filter used to be `!==`, which lists a one-point wobble as a finding.
+ * 35868e6 scored one unchanged document fifteen times and watched domainFit
+ * alone range over 8 points, so `!==` was reporting the scorer arguing with
+ * itself as something the user's edits did. See SCORE_NOISE_FLOOR.
+ *
+ * A ROW CAN APPEAR WHILE THE TOTAL READS "no measurable change", and that
+ * is not a contradiction -- skillsMatch is weighted 40, so a clear +10
+ * there is only +4 on the total, inside the total's own floor of 5. It is
+ * the case this whole component was built for, stated in reverse.
  *
  * WHEN NOTHING MOVED, ONE SENTENCE SAYS SO. That is not a row of "no
  * change" rows by another name: it is a single line, and it is the most
@@ -1327,11 +1395,11 @@ export function TailoredResumeDialog({
  * tailoring, as currently prompted, does nothing the scorer can see.
  * Silence here would be indistinguishable from a rendering bug.
  *
- * RENDERS NOTHING AT ALL WITH NO "BEFORE". A pair that has never been
- * scored has no component breakdown to compare against, and the block
- * above already says so in words ("no before-number to compare against").
- * Showing the projected components alone would invite reading them as a
- * change from zero.
+ * RENDERS NOTHING AT ALL WITH NO "BEFORE". A request whose baseline
+ * scoring call failed has no component breakdown to compare against, and
+ * the block above already says so in words ("no before-number to compare
+ * against"). Showing the projected components alone would invite reading
+ * them as a change from zero.
  */
 function MovedComponents({
   before,
@@ -1341,12 +1409,12 @@ function MovedComponents({
   after: MatchScoreComponents;
 }) {
   if (before === null) return null;
-  const moved = changedMatchScoreComponents(before, after);
+  const moved = measurablyMovedMatchScoreComponents(before, after);
   if (moved.length === 0) {
     return (
       <p className="mt-1 text-xs text-muted-foreground" data-testid="score-projection-no-movement">
-        None of the four things this score is made of changed -- these edits are rewording the same
-        claims.
+        None of the four things this score is made of moved by more than our scorer's own margin --
+        these edits are rewording the same claims.
       </p>
     );
   }

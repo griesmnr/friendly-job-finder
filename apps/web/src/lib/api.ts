@@ -1433,10 +1433,17 @@ export async function submitTailoredResume(
 export interface TailoredScoreProjectionDto {
   applicationId: string;
   resumeId: string;
-  /** The stored score of the UNCHANGED resume, or null if never scored. */
-  currentScore: number | null;
-  /** That stored score's four sub-scores, or null if never scored (ticket 5d0c45f). */
-  currentComponents: MatchScoreComponents | null;
+  /**
+   * The real score of the UNCHANGED resume, measured in the SAME request
+   * that produced `projectedScore` (ticket ff3402d). Null means that one
+   * call failed -- NOT "never scored", which is no longer a case: this
+   * used to be a stored `application_resume_scores` row read from an
+   * earlier, possibly differently-prompted scoring, and pairing it with a
+   * fresh number charged the scorer's own variance to the user's edits.
+   */
+  baselineScore: number | null;
+  /** That measurement's four sub-scores; null exactly when `baselineScore` is (ticket 5d0c45f). */
+  baselineComponents: MatchScoreComponents | null;
   /**
    * The real score of the resume with EVERY suggestion applied, or null
    * when the server could not produce one.
@@ -1451,8 +1458,11 @@ export interface TailoredScoreProjectionDto {
   /**
    * That projected score's four sub-scores, null exactly when
    * `projectedScore` is (ticket 5d0c45f). Compared against
-   * `currentComponents` to show WHICH dimensions tailoring moved -- the
-   * thing a flat 80% -> 80% headline cannot say.
+   * `baselineComponents` to show WHICH dimensions tailoring moved -- the
+   * thing a flat 80% -> 80% headline cannot say. Compared through
+   * measurablyMovedMatchScoreComponents (packages/shared), which requires
+   * a dimension to clear its own measured noise span before it is called
+   * movement at all (ticket ff3402d).
    *
    * Carries the same "if you accept all changes" labelling obligation the
    * number above does: these describe the same hypothetical document.

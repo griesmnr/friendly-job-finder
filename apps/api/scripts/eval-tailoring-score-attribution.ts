@@ -34,11 +34,20 @@
 //     function: `--baseline-runs` samples the UNMODIFIED resume repeatedly
 //     so the attribution below can be read against the scorer's own
 //     run-to-run spread rather than against a single number. This matters
-//     more here than it looks: in production the "before" number is READ
-//     FROM THE DATABASE (findScoreProjectionInputsForUser -- "THE BEFORE
-//     NUMBER IS READ, NEVER RECOMPUTED") while the "after" number is a fresh
-//     call, so whatever that spread is, production charges all of it to the
-//     suggestions.
+//     more here than it looks. WHEN THIS RAN, in production the "before"
+//     number was READ FROM THE DATABASE (findScoreProjectionInputsForUser --
+//     "THE BEFORE NUMBER IS READ, NEVER RECOMPUTED") while the "after"
+//     number was a fresh call, so whatever that spread is, production
+//     charged all of it to the suggestions.
+//
+//     THAT IS NO LONGER TRUE, and this measurement is why: ticket ff3402d
+//     removed the stored read, so the route now scores the unmodified
+//     resume in the same request. The spread this script measures is what
+//     still remains between two FRESH calls, and it is what
+//     SCORE_NOISE_FLOOR / compareMatchScores (packages/shared) were sized
+//     from. Left in rather than deleted because the sentence above is what
+//     the recorded artifacts were gathered under; reading them as a report
+//     on today's production path would be wrong.
 //
 //  3. ALL CHANGES AT ONCE, also sampled repeatedly -- Nicole's own run.
 //
@@ -95,8 +104,9 @@
 //    eight sit in a low cluster at 56.1-58.1. skillsMatch and
 //    experienceDepth take two values each and move together at r = 1.00;
 //    skills/domain r = 0.85. So a five-point swing here is not a two-sigma
-//    event, it is a mode flip with a ~47% chance per draw of landing low,
-//    and quoting "sd 2.25" alone understates it.
+//    event, it is a mode flip with a ~53% chance per draw of landing low
+//    (EIGHT of fifteen; the ~47% written here until ff3402d's review is the
+//    share that landed HIGH), and quoting "sd 2.25" alone understates it.
 //
 //    THIS TICKET OPENED BY TREATING "not one axis -- all of them" AS
 //    EVIDENCE AGAINST NOISE. It is the opposite. Of the 210 ordered pairs

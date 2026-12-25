@@ -151,10 +151,24 @@ export const AI_FEATURES = [
    */
   "resume_tailoring",
   /**
-   * The tailored-resume SCORE PROJECTION: one SCORING_MODEL call per
-   * "tailor my resume" action, scoring the in-memory document that every
-   * suggestion applied would produce (src/resumes/tailored-routes.ts's
-   * score-projection route, ticket 218d9d9, epic 491aaa0).
+   * The tailored-resume SCORE PROJECTION: TWO SCORING_MODEL calls per
+   * "tailor my resume" action since ticket ff3402d -- one scoring the
+   * in-memory document that every suggestion applied would produce, one
+   * scoring the user's unmodified resume so the two numbers in the dialog's
+   * before/after banner are the same KIND of measurement
+   * (src/resumes/tailored-routes.ts's score-projection route, ticket
+   * 218d9d9, epic 491aaa0).
+   *
+   * BOTH CALLS LAND UNDER THIS ONE LABEL, deliberately: the question this
+   * label answers is "what does one tailoring projection cost", and that
+   * cost is now the pair. A reader comparing this label's per-call average
+   * across the ff3402d merge should expect the CALL COUNT to double and the
+   * per-call price to stay about the same -- the baseline call CAN read a
+   * prompt-cache prefix the tailored one never can, but only when
+   * `match_scoring` sent that same prefix within the previous five
+   * minutes, which needs a search run to have finished moments earlier.
+   * A visible drop in the per-call average is therefore evidence that
+   * users are tailoring straight after searching, not the default.
    *
    * ITS OWN LABEL RATHER THAN `match_scoring`, even though it is literally
    * the same scorer and the same model. `match_scoring` answers "what did

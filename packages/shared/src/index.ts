@@ -288,26 +288,230 @@ export function isMatchScoreComponents(value: unknown): value is MatchScoreCompo
 }
 
 /**
- * The components that actually MOVED between two scorings of the same
+ * ==========================================================================
+ * THE SCORER'S MEASURED NOISE FLOOR (ticket ff3402d, measured by 35868e6)
+ * ==========================================================================
+ *
+ * THE SCORER IS NOT A RULER. Two scoring calls over the SAME document
+ * return different numbers, and this records how different, because the
+ * product renders a before/after pair and had been attributing 100% of
+ * that pair's difference to the user's edits.
+ *
+ * WHERE THE NUMBERS COME FROM. Ticket 35868e6 made FIFTEEN scoring calls
+ * over byte-identical resume bytes against one byte-identical posting --
+ * recorded, and recomputable, in apps/api/scripts/artifacts/
+ * 35868e6-attribution.json and 35868e6-attribution-run2.json (`variant:
+ * "baseline"` samples; 5 in the first, 10 in the second). Measured against
+ * main at d1af340, SCORING_MODEL `claude-sonnet-5-5` at effort "medium".
+ * DO NOT RE-MEASURE TO CHECK THESE: every sample is a billed API call.
+ *
+ * Derived totals ran 56.1 to 61.2 (sd 2.25). Per-component observed
+ * ranges, which are the four numbers below:
+ *
+ *     skillsMatch       68 - 72    span 4   (two values, nothing between)
+ *     experienceDepth   72 - 78    span 6   (two values)
+ *     domainFit         22 - 30    span 8   (three values)
+ *     keywordCoverage   38 - 42    span 4   (three values)
+ *
+ * THE DISTRIBUTION IS BIMODAL, NOT GAUSSIAN, which is why these are
+ * OBSERVED RANGES and not multiples of a standard deviation. Seven of the
+ * fifteen calls returned the identical vector (72, 78, 30, 42) = 61.2 and
+ * the other eight sit in a low cluster at 56.1-58.1; skillsMatch and
+ * experienceDepth take two values each and move together at r = 1.00. A
+ * five-point swing here is not a two-sigma event, it is a mode flip: EIGHT
+ * of the fifteen draws landed low, so 53% per draw, and a +/- 2 sd band
+ * computed from sd 2.25 would understate it. (An earlier version of this
+ * comment said 47%, which is the share that landed HIGH -- 7 of 15.)
+ *
+ * WHAT THAT DOES TO A BEFORE/AFTER PAIR. Treating those fifteen samples as
+ * before/after pairs on a document that DID NOT CHANGE -- 210 ordered
+ * pairings, counted ON THE ROUNDED INTEGER TOTALS, because integers are
+ * what deriveMatchScore returns and what compareMatchScores therefore
+ * compares (the derived decimals give a slightly different table -- 31.9%,
+ * 28.1%, 26.7%, 16.7%, 10.0%, 0.0% -- and quoting those beside an integer
+ * comparison is how the earlier version of this comment misdescribed its
+ * own band):
+ *
+ *     |delta| >= 1 point    75/210   35.7%  each way
+ *     |delta| >= 2 points   60/210   28.6%
+ *     |delta| >= 3 points   56/210   26.7%
+ *     |delta| >= 4 points   49/210   23.3%
+ *     |delta| >= 5 points   28/210   13.3%
+ *     |delta| >= 6 points    0/210    0.0%
+ *
+ * The integer null deltas run EXACTLY -5 to +5, inclusive at both ends.
+ *
+ * and 28 of the 210 (13.3%) have ALL FOUR components strictly down at
+ * once, which is the exact shape Nicole reported from a real run on
+ * 2026-12-24 ("71% to 65% ... Skills 80 to 74, Experience depth 85 to 78,
+ * Domain fit 30 to 22, Keyword coverage 68 to 62"). Her ticket read "not
+ * one axis -- all of them" as evidence AGAINST noise. It is the opposite:
+ * all four down together is this scorer's noise signature.
+ *
+ * ==========================================================================
+ * THESE ARE A DESCRIPTION, NOT A BOUND. SAY SO WHENEVER YOU QUOTE THEM.
+ * ==========================================================================
+ *
+ * The 210 pairings are drawn from fifteen samples, so their uncertainty is
+ * that of n = 15 and the tail has resolution about 1/15. "0 of 210 pairings
+ * reached 6" is NOT "a 6-point move cannot be noise" -- fifteen draws
+ * cannot bound the tail of a bimodal distribution. It is also ONE document
+ * against ONE posting; a different pairing may be noisier or quieter. So
+ * the right sentence about a 6-point move is "it exceeds the largest move
+ * seen in fifteen draws", never "it is outside the null band".
+ *
+ * WHY THE BAND IS 5 AND NOT 4, WHICH IS THE WHOLE DECISION. The two costs
+ * pull opposite ways, and both are measured on these artifacts. Pairing
+ * each of the 15 unchanged-document samples against each of the 15 samples
+ * of the SAME document with every tailoring suggestion applied (225
+ * pairings, real mean effect +6 on integers) gives the second column.
+ * A band of N reports a direction when |delta| > N:
+ *
+ *                  false DIRECTION on an        real improvement
+ *      band        unchanged document           called "no change"
+ *      ----        ------------------------     ------------------
+ *        3         23.3% each way, 46.7%              0.0%
+ *        4         13.3% each way, 26.7%             15.6%
+ *        5          0.0%                             28.0%
+ *        6          0.0%                             46.7%
+ *
+ * FIVE IS THE SMALLEST BAND WITH ZERO FALSE DIRECTIONS IN THE DATA. That
+ * is the argument, and it is stronger than "5.1 was the observed range":
+ * at band 4 the product would tell a user which way their unchanged resume
+ * moved on 26.7% of pairs -- 13.3% of them being told it got WORSE, which
+ * is precisely Nicole's complaint reproduced by the fix meant to answer it.
+ * And 6 buys nothing on the left column while costing 19 more points on
+ * the right, so there is no case for going wider.
+ *
+ * SO THE BAND HIDES 28% OF THE REAL IMPROVEMENTS THIS SCORER CAN PRODUCE.
+ * THAT IS THE HONEST OUTCOME, not a defect of the band: the real effect
+ * (+6 mean) and the null spread (-5 to +5) are the same size, so ONE
+ * SAMPLE EACH SIDE CANNOT RESOLVE IT, and saying "no measurable change" is
+ * what an instrument at its resolution limit should say. Buying that
+ * resolution back means reducing the scorer's variance (more samples,
+ * lower temperature, a tighter rubric), which is a separate and harder
+ * ticket -- 35868e6's own scope says so. Widening or narrowing this band
+ * cannot buy it.
+ */
+export const SCORE_NOISE_FLOOR: {
+  readonly total: number;
+  readonly components: Readonly<Record<keyof MatchScoreComponents, number>>;
+} = {
+  /**
+   * The largest INTEGER total move observed between two scorings of an
+   * UNCHANGED document. The integer null deltas run exactly -5 to +5, so a
+   * reportable move is one STRICTLY GREATER than 5 -- 6 points, the first
+   * magnitude no pairing of the fifteen null samples reached.
+   *
+   * NOT 4, and not 6. Four would report a direction on 26.7% of unchanged
+   * pairs; six would suppress 6-point moves, buying no further protection
+   * (the left column is already zero at 5) while hiding 19 more points of
+   * real improvement. The table above has both numbers. An earlier version
+   * of this comment said a band of 6 would suppress "7-point moves", which
+   * is off by one: `delta > 6` suppresses 6 and reports 7.
+   */
+  total: 5,
+  /**
+   * Each component's own observed null range, from the table above. These
+   * are NOT derived from `total` and must not be: domainFit's span (8) is
+   * twice skillsMatch's (4), so one shared figure would either let
+   * domainFit noise through or hide real skills movement.
+   *
+   * A component is reported as having moved when it moves MORE than its
+   * entry here. Nicole's reported drops were -6 skills, -7 depth, -8
+   * domain, -6 keyword: under this rule the first, second and fourth are
+   * still reported and the domain one is not, which is exactly what
+   * 35868e6 concluded about that figure ("the -8 on domain fit is exactly
+   * the null spread").
+   */
+  components: {
+    skillsMatch: 4,
+    experienceDepth: 6,
+    domainFit: 8,
+    keywordCoverage: 4,
+  },
+};
+
+/**
+ * What a before/after pair of match scores is allowed to CLAIM.
+ *
+ * `within_noise` is a first-class answer, not a failure: it says the two
+ * numbers differ by no more than two scorings of the same unchanged
+ * document differ, so this measurement cannot tell which way the document
+ * moved. A UI rendering it must not pick a direction -- see
+ * SCORE_NOISE_FLOOR's header for why 28% of all genuine improvements land
+ * here, and why that is the instrument's resolution rather than a bug.
+ */
+export type MatchScoreComparison = "improved" | "worsened" | "within_noise";
+
+/**
+ * Classifies a before/after pair against the measured noise floor.
+ *
+ * BOTH NUMBERS MUST COME FROM COMPARABLE MEASUREMENTS. This function
+ * cannot check that and does not try: a stored score from an older prompt,
+ * an older rubric or an older model is not comparable to a fresh one at
+ * any delta, and the fix for that is to recompute both in the same request
+ * (apps/api's score-projection route, ticket ff3402d), not to widen a
+ * band. The band answers only the remaining question, which is sampling
+ * noise.
+ *
+ * STRICTLY GREATER THAN the floor, not >=: the floor IS an observed null
+ * move, so a move exactly that size has been seen on a document that did
+ * not change.
+ */
+export function compareMatchScores(before: number, after: number): MatchScoreComparison {
+  const delta = after - before;
+  if (delta > SCORE_NOISE_FLOOR.total) return "improved";
+  if (-delta > SCORE_NOISE_FLOOR.total) return "worsened";
+  return "within_noise";
+}
+
+/**
+ * The components that MEASURABLY moved between two scorings of the same
  * (job, resume) pair, each with its before and after -- the tailoring
  * dialog's before/after table, and nothing else.
+ *
+ * WAS `changedMatchScoreComponents` UNTIL TICKET ff3402d, which renamed it
+ * because its rule changed: it used to list every component whose two
+ * numbers differed at all, and `!==` over a scorer with the null spans in
+ * SCORE_NOISE_FLOOR lists noise as movement. The rename is deliberate
+ * rather than an in-place behaviour change; there is one caller.
+ *
+ * WHAT A RENAME ACTUALLY BUYS, stated precisely because it is easy to
+ * overclaim: it makes a REVERT fail to COMPILE rather than fail quietly.
+ * It does not make the behaviour change detectable at runtime -- the tests
+ * below do that, by asserting on specific sub-floor deltas. A rename is a
+ * compile-time tripwire and nothing more.
+ *
+ * MORE THAN ITS OWN FLOOR, per component, not more than one shared figure
+ * -- see SCORE_NOISE_FLOOR.components for why the four differ.
  *
  * ONLY THE ONES THAT MOVED, and that is a hard UI constraint Nicole set
  * directly when she raised clutter: "a table of eight rows where six read
  * 'no change'" is the clutter she is objecting to. So this returns an
- * array that is EMPTY when nothing changed, and a caller that gets an
- * empty array renders no table at all rather than four rows of zeroes.
+ * array that is EMPTY when nothing moved measurably, and a caller that
+ * gets an empty array renders no table at all rather than four rows of
+ * zeroes.
  *
  * Returns entries in MATCH_SCORE_COMPONENT_KEYS order, not in order of how
  * much each moved: the dialog shows this directly under a before/after
  * total, and a stable row order is easier to read across two runs than one
  * that reshuffles.
+ *
+ * A COMPONENT CAN MOVE MEASURABLY UNDER A TOTAL THAT DID NOT, and that is
+ * coherent rather than a contradiction: skillsMatch is weighted 40, so a
+ * clear +10 there is +4 on the total, inside the total's own floor of 5.
+ * That case is the whole point of ticket 5d0c45f ("a flat total with a
+ * moved keywordCoverage says 'wording-shaped gap, closed'"), and it
+ * survives this change intact.
  */
-export function changedMatchScoreComponents(
+export function measurablyMovedMatchScoreComponents(
   before: MatchScoreComponents,
   after: MatchScoreComponents,
 ): { key: keyof MatchScoreComponents; label: string; before: number; after: number }[] {
-  return MATCH_SCORE_COMPONENT_KEYS.filter((key) => before[key] !== after[key]).map((key) => ({
+  return MATCH_SCORE_COMPONENT_KEYS.filter(
+    (key) => Math.abs(after[key] - before[key]) > SCORE_NOISE_FLOOR.components[key],
+  ).map((key) => ({
     key,
     label: MATCH_SCORE_COMPONENT_LABELS[key],
     before: before[key],

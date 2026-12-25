@@ -554,8 +554,8 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
       data: {
         applicationId: "app-1",
         resumeId: "resume-1",
-        currentScore: 61,
-        currentComponents: {
+        baselineScore: 61,
+        baselineComponents: {
           skillsMatch: 60,
           experienceDepth: 60,
           domainFit: 60,
@@ -659,8 +659,8 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
       data: {
         applicationId: "app-1",
         resumeId: "resume-1",
-        currentScore: null,
-        currentComponents: null,
+        baselineScore: null,
+        baselineComponents: null,
         projectedScore: 74,
         projectedComponents: {
           skillsMatch: 70,
@@ -680,7 +680,7 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
     const banner = await screen.findByTestId("score-projection");
     expect(banner).toHaveTextContent("would score 74%");
     expect(screen.getByTestId("score-projection-no-before")).toHaveTextContent(
-      "hasn't been scored against this job yet",
+      "couldn't score your original resume this time",
     );
     // No "before" breakdown means no before/after to draw (ticket
     // 5d0c45f). Showing the projected components alone would invite
@@ -720,8 +720,8 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
       data: {
         applicationId: "app-1",
         resumeId: "resume-1",
-        currentScore: 72,
-        currentComponents: flat,
+        baselineScore: 72,
+        baselineComponents: flat,
         projectedScore: 72,
         projectedComponents: flat,
         unavailableReason: null,
@@ -733,12 +733,157 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
     await waitFor(() => expect(screen.getByTestId("pick-resume-button")).toBeInTheDocument());
     fireEvent.click(screen.getByTestId("pick-resume-button"));
 
-    const banner = await screen.findByTestId("score-projection");
-    expect(banner).toHaveTextContent("72% to 72%");
+    await screen.findByTestId("score-projection");
+    // 72 -> 72 is zero movement, which is inside the scorer's own noise
+    // floor by definition, so the headline states that rather than
+    // rendering an arrow between two identical numbers (ticket ff3402d).
+    expect(screen.getByTestId("score-projection-numbers")).toHaveTextContent(
+      "No measurable change: 72% before, 72% after.",
+    );
     expect(screen.getByTestId("score-projection-no-movement")).toHaveTextContent(
-      "None of the four things this score is made of changed",
+      "None of the four things this score is made of moved by more than our scorer's own margin",
     );
     expect(screen.queryByTestId("score-projection-component")).not.toBeInTheDocument();
+  });
+
+  /**
+   * ======================================================================
+   * THE BANNER NICOLE QUOTED, AND WHAT IT IS NOW ALLOWED TO CLAIM
+   * ======================================================================
+   *
+   * Ticket ff3402d. Two scorings of one UNCHANGED document differ by up to
+   * 5 points (35868e6: fifteen samples, 56.1 to 61.2, bimodal), and 32% of
+   * the 210 pairings show a drop. So a 3-point move rendered as "71% to
+   * 68% match" is the product telling the user their edits did something
+   * it cannot see.
+   */
+  it("refuses to call a sub-noise difference a difference, and keeps both numbers on screen anyway (ticket ff3402d)", async () => {
+    vi.mocked(requestTailoringSuggestions).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        status: "suggested",
+        skippedReason: null,
+        positioning: null,
+        suggestions: [makeSuggestion()],
+        refusals: [],
+      },
+    });
+    vi.mocked(requestTailoredScoreProjection).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        // -3 on the total: inside the floor of 5. 27% of pairings of an
+        // unchanged document drop by this much or more.
+        baselineScore: 71,
+        baselineComponents: {
+          skillsMatch: 71,
+          experienceDepth: 71,
+          domainFit: 71,
+          keywordCoverage: 71,
+        },
+        projectedScore: 68,
+        projectedComponents: {
+          skillsMatch: 68,
+          experienceDepth: 68,
+          domainFit: 68,
+          keywordCoverage: 68,
+        },
+        unavailableReason: null,
+        textBoxWarnings: [],
+      },
+    });
+    render(<TailoredResumeDialog application={makeApplication()} onClose={() => {}} />);
+
+    await waitFor(() => expect(screen.getByTestId("pick-resume-button")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("pick-resume-button"));
+
+    await screen.findByTestId("score-projection");
+    const numbers = screen.getByTestId("score-projection-numbers");
+    // THE CLAIM IS WITHDRAWN...
+    expect(numbers).toHaveTextContent("No measurable change: 71% before, 68% after.");
+    expect(numbers).not.toHaveTextContent("71% to 68%");
+    // ...AND THE DATA IS NOT. Hiding the pair would be its own dishonesty;
+    // what she cannot be told is which way it moved.
+    expect(numbers).toHaveTextContent("71%");
+    expect(numbers).toHaveTextContent("68%");
+    // The reason, in her terms, with the measured figure in it -- phrased
+    // as an OBSERVATION, never as a bound. SCORE_NOISE_FLOOR's header
+    // requires that of anyone quoting it, and this caption is the only
+    // place a user ever reads one of those figures. "moves by up to 5"
+    // would promise a ceiling fifteen draws cannot support.
+    expect(screen.getByTestId("score-projection-within-noise")).toHaveTextContent(
+      "has moved by as much as 5 points when it read an unchanged resume twice",
+    );
+    expect(screen.getByTestId("score-projection-within-noise")).not.toHaveTextContent(
+      "up to 5 points",
+    );
+    // -3 on each component is inside every per-component span too, so no
+    // dimension is listed as having moved either.
+    expect(screen.queryByTestId("score-projection-component")).not.toBeInTheDocument();
+    expect(screen.getByTestId("score-projection-no-movement")).toBeInTheDocument();
+  });
+
+  it("still reports a real drop as a drop once it clears the floor, rather than reassuring her (ticket ff3402d)", async () => {
+    // The band must not become a way of never delivering bad news. 71 -> 65
+    // is Nicole's own reported run: -6 clears the floor of 5, so it is
+    // still rendered as a move, with the dimensions that cleared THEIR
+    // spans listed under it.
+    vi.mocked(requestTailoringSuggestions).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        status: "suggested",
+        skippedReason: null,
+        positioning: null,
+        suggestions: [makeSuggestion()],
+        refusals: [],
+      },
+    });
+    vi.mocked(requestTailoredScoreProjection).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        baselineScore: 71,
+        baselineComponents: {
+          skillsMatch: 80,
+          experienceDepth: 85,
+          domainFit: 30,
+          keywordCoverage: 68,
+        },
+        projectedScore: 65,
+        projectedComponents: {
+          skillsMatch: 74,
+          experienceDepth: 78,
+          domainFit: 22,
+          keywordCoverage: 62,
+        },
+        unavailableReason: null,
+        textBoxWarnings: [],
+      },
+    });
+    render(<TailoredResumeDialog application={makeApplication()} onClose={() => {}} />);
+
+    await waitFor(() => expect(screen.getByTestId("pick-resume-button")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("pick-resume-button"));
+
+    await screen.findByTestId("score-projection");
+    expect(screen.getByTestId("score-projection-numbers")).toHaveTextContent(
+      "71% to 65% match for this job.",
+    );
+    expect(screen.queryByTestId("score-projection-within-noise")).not.toBeInTheDocument();
+    // HER EXACT FOUR DROPS, FILTERED BY THEIR OWN SPANS. Skills -6 (> 4),
+    // depth -7 (> 6) and keyword -6 (> 4) are reported; domain -8 is NOT,
+    // because 8 is exactly the span fifteen scorings of one unchanged
+    // document produced on that dimension (35868e6's own conclusion about
+    // that figure).
+    expect(
+      screen.getAllByTestId("score-projection-component").map((row) => row.textContent),
+    ).toEqual(["Skills 80 to 74", "Experience depth 85 to 78", "Keyword coverage 68 to 62"]);
   });
 
   it("treats a projection with no component breakdown as no projection at all, rather than a ready state missing its components (ticket 5d0c45f)", async () => {
@@ -763,8 +908,8 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
       data: {
         applicationId: "app-1",
         resumeId: "resume-1",
-        currentScore: 72,
-        currentComponents: {
+        baselineScore: 72,
+        baselineComponents: {
           skillsMatch: 72,
           experienceDepth: 72,
           domainFit: 72,
@@ -940,8 +1085,8 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
       data: {
         applicationId: "app-1",
         resumeId: "resume-1",
-        currentScore: 60,
-        currentComponents: {
+        baselineScore: 60,
+        baselineComponents: {
           skillsMatch: 60,
           experienceDepth: 60,
           domainFit: 60,
@@ -1058,8 +1203,8 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
       data: {
         applicationId: "app-1",
         resumeId: "resume-1",
-        currentScore: 61,
-        currentComponents: {
+        baselineScore: 61,
+        baselineComponents: {
           skillsMatch: 61,
           experienceDepth: 61,
           domainFit: 61,
@@ -1142,8 +1287,8 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
       data: {
         applicationId: "app-1",
         resumeId: "resume-1",
-        currentScore: 61,
-        currentComponents: null,
+        baselineScore: 61,
+        baselineComponents: null,
         projectedScore: null,
         projectedComponents: null,
         unavailableReason: "scoring_failed",
@@ -1203,8 +1348,8 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
       data: {
         applicationId: "app-1",
         resumeId: "resume-1",
-        currentScore: 61,
-        currentComponents: null,
+        baselineScore: 61,
+        baselineComponents: null,
         projectedScore: null,
         projectedComponents: null,
         unavailableReason: "scoring_failed",
@@ -1276,8 +1421,8 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
       data: {
         applicationId: "app-1",
         resumeId: "resume-1",
-        currentScore: 61,
-        currentComponents: null,
+        baselineScore: 61,
+        baselineComponents: null,
         projectedScore: null,
         projectedComponents: null,
         unavailableReason: "scoring_failed",
@@ -1370,8 +1515,8 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
       data: {
         applicationId: "app-1",
         resumeId: "resume-1",
-        currentScore: 61,
-        currentComponents: null,
+        baselineScore: 61,
+        baselineComponents: null,
         projectedScore: null,
         projectedComponents: null,
         unavailableReason: "scoring_failed",
@@ -1450,8 +1595,8 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
       data: {
         applicationId: "app-1",
         resumeId: "resume-1",
-        currentScore: 61,
-        currentComponents: null,
+        baselineScore: 61,
+        baselineComponents: null,
         projectedScore: null,
         projectedComponents: null,
         unavailableReason: "scoring_failed",
@@ -1492,8 +1637,8 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
       data: {
         applicationId: "app-1",
         resumeId: "resume-1",
-        currentScore: 61,
-        currentComponents: {
+        baselineScore: 61,
+        baselineComponents: {
           skillsMatch: 61,
           experienceDepth: 61,
           domainFit: 61,
