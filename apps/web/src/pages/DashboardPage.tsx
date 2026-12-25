@@ -766,6 +766,16 @@ export default function DashboardPage() {
   // directly above the status line that proved it false. Masked, not
   // cleared, while `searchStatusUncertain` is also true -- see the render
   // site's own comment for why the fresher signal wins that collision.
+  //
+  // Second review round: the REVERSE ordering (a click's own successful
+  // poll lands and finishes BEFORE the hung mount-time request's own
+  // timeout fires) produced the identical stacked-row defect, because
+  // clearing on success does nothing to stop a still-pending OLDER
+  // attempt from writing `true` afterward. `searchStatusSuccessSequenceRef`
+  // (own doc comment above, near `pollLoopActiveRef`) is what closes that
+  // direction: the mount effect's own failure write is gated on no
+  // success having landed since IT started, not just on this flag's
+  // current value.
   const [searchStatusLoadFailed, setSearchStatusLoadFailed] = useState(false);
   // True only while a `loadSearchStatus` attempt (the initial one, or a
   // later retry) is actually in flight -- used solely to disable the
@@ -865,6 +875,47 @@ export default function DashboardPage() {
   // until React's next render/batch, or a click landing in the same tick
   // as the mount-time check resolving could still slip past it.
   const pollLoopActiveRef = useRef(false);
+
+  /**
+   * Ticket bb983f4 (second review round): bumped at EVERY call site that
+   * successfully obtains `GET /search/status` and applies it -- both
+   * `loadSearchStatus`'s own success branch and `pollSearchStatus`'s --
+   * never on a failure. Same "capture a sequence number at the start of
+   * an attempt, compare it before writing a result" shape this file
+   * already uses for `refetchSequenceRef`/`lastAppliedSequenceRef` (see
+   * those refs' own doc comments above) for the identical class of race:
+   * two independent fetches of the same resource, started close together,
+   * that can resolve in EITHER order.
+   *
+   * The race this closes: the mount-time `loadSearchStatus` hangs: before
+   * its own timeout fires, a click starts `pollSearchStatus`, which
+   * succeeds first and renders a real status line. The mount call then
+   * times out and reaches its `!result.ok` branch -- but a success has
+   * since been obtained and applied, so writing `searchStatusLoadFailed`
+   * at that point would render a "couldn't load" error directly beside
+   * the real, successful status line it is already contradicting. The
+   * reviewer measured this exact stacked pair before this ref existed.
+   *
+   * `pollLoopActiveRef` alone does NOT close this: by the time the mount
+   * call's timeout fires, the poll loop that beat it may have already
+   * finished and released that ref (a single completed run, no further
+   * polling needed), so `if (!pollLoopActiveRef.current)` in front of the
+   * failure write still lets it through -- measured, not assumed. A
+   * success that happened and ENDED has to be remembered past the moment
+   * it ends, which is exactly what a sequence number (not a boolean "is
+   * one active right now") gives you.
+   *
+   * `loadSearchStatus` captures this ref's value at the instant its own
+   * effect starts (before `getSearchStatus()` is even called) and only
+   * writes `searchStatusLoadFailed(true)` if the value is UNCHANGED by
+   * the time its own response comes back -- i.e. nothing else succeeded
+   * in the meantime. No "issued" counterpart is needed here the way
+   * `refetchSequenceRef` needs one alongside `lastAppliedSequenceRef`:
+   * this ref only ever moves on an actual, applied success, and the
+   * mount effect only ever needs to know "did a success land while I was
+   * waiting", not "was some other attempt merely issued."
+   */
+  const searchStatusSuccessSequenceRef = useRef(0);
 
   /**
    * Single-flight guard for `pollOutstandingScores` (ticket 8535a56) --
@@ -1492,6 +1543,14 @@ export default function DashboardPage() {
     const generation = generationRef.current;
     let cancelled = false;
     setSearchStatusLoadPending(true);
+    // Captured synchronously, before `getSearchStatus()` or anything else
+    // run by this effect can bump `searchStatusSuccessSequenceRef` -- see
+    // that ref's own doc comment for the race this closes (second review
+    // round, ticket bb983f4): a success obtained through a DIFFERENT call
+    // site (`pollSearchStatus`, started by a click while this request was
+    // still in flight) that lands and is applied before this one's own
+    // timeout fires.
+    const successSequenceAtStart = searchStatusSuccessSequenceRef.current;
 
     async function loadSearchStatus() {
       // `{ timeoutMs: REQUEST_TIMEOUT_MS }` (ticket bb983f4, extending
@@ -1505,10 +1564,22 @@ export default function DashboardPage() {
       if (cancelled || !isCurrentGeneration(generation)) return;
 
       if (!result.ok) {
-        setSearchStatusLoadFailed(true);
+        // Second review round, ticket bb983f4: only report THIS failure if
+        // nothing else has successfully obtained a status in the
+        // meantime -- see `searchStatusSuccessSequenceRef`'s own doc
+        // comment for the exact race (a click's own `pollSearchStatus`
+        // succeeding, and finishing, before this hung mount-time request
+        // times out) this guards against. Deliberately does NOT also
+        // skip `setSearchStatusLoadPending(false)`: this attempt is over
+        // either way, so the retry control (if some LATER failure ever
+        // shows it) must not stay stuck reading "Retrying...".
+        if (searchStatusSuccessSequenceRef.current === successSequenceAtStart) {
+          setSearchStatusLoadFailed(true);
+        }
         setSearchStatusLoadPending(false);
         return;
       }
+      searchStatusSuccessSequenceRef.current += 1;
       setSearchStatusLoadFailed(false);
       setSearchStatusLoadPending(false);
 
@@ -1620,19 +1691,30 @@ export default function DashboardPage() {
           return;
         }
 
-        // Review fix (ticket bb983f4): a status fetch succeeding here is
-        // "a search status was successfully obtained", full stop, no
-        // matter which effect/loop obtained it -- so it clears the mount-
-        // time load error the same way it clears everything else stale.
-        // Without this, a user who saw "Couldn't load your last search
-        // status" at mount, then clicked "Run search now" and got a real,
-        // successful completion straight back, kept seeing that same
-        // error FOREVER (nothing else in this file ever set this back to
-        // false): "Manual search · ... · Found 2 new" rendered one line
-        // above a row insisting the status couldn't be loaded, which by
-        // then was simply untrue. `loadSearchStatus`'s own mount effect
-        // has the only OTHER write to this flag; this is the only other
-        // call site that can ever observe a fresh, successful status.
+        // Review fix (ticket bb983f4), two things, in order:
+        //
+        // 1. Bump the success sequence BEFORE clearing the flag below --
+        //    see `searchStatusSuccessSequenceRef`'s own doc comment. This
+        //    is what stops the REVERSE ordering: a hung mount-time
+        //    `loadSearchStatus` that is still in flight when THIS success
+        //    lands must not write `searchStatusLoadFailed(true)` once its
+        //    own timeout finally fires, even though it started first.
+        //    Narrower claim than an earlier version of this comment made:
+        //    this write ALONE only clears an error that's already `true`
+        //    when a success reaches here before the mount effect's own
+        //    timeout does. It does not, by itself, stop a LATER write of
+        //    `true` from a slower, still-pending mount-time attempt --
+        //    the sequence bump is the part of this fix that does that.
+        // 2. THEN clear the flag -- the ordinary, first-reported
+        //    direction (failure, then this success arrives after): a user
+        //    who saw "Couldn't load your last search status" at mount,
+        //    then clicked "Run search now" and got a real, successful
+        //    completion straight back, used to keep seeing that same
+        //    error FOREVER, because nothing else in this file ever set it
+        //    back to `false`. `loadSearchStatus`'s own success branch is
+        //    the only OTHER write site for either the flag or the
+        //    sequence ref.
+        searchStatusSuccessSequenceRef.current += 1;
         setSearchStatusLoadFailed(false);
         setLastSearchRun(result.data.lastRun);
 
@@ -2625,14 +2707,20 @@ export default function DashboardPage() {
                   alone, unmasked, for as long as no poll loop has ever
                   run.
 
-                  KNOWN GAP, not yet measured: this is the only
-                  `flex items-center` row in the 375px-sensitive header
-                  column ticket `cdc84e2` hardened -- that ticket's own
-                  viewport tests don't cover this row, and nothing here has
-                  measured it in real Chromium (cdc84e2's own doc comment
-                  says that measurement, not a jsdom assertion, is the real
-                  guard for this column). Not claimed safe; just not yet
-                  checked.
+                  KNOWN GAP, not yet measured: this is the only row in the
+                  375px-sensitive header column ticket `cdc84e2` hardened
+                  that lays two elements out SIDE BY SIDE horizontally
+                  (the message text and the retry button) -- NOT the only
+                  `flex items-center` in that column (settings-link,
+                  preferences-link and application-preferences-link each
+                  carry that same class pair too, three of them added by
+                  cdc84e2 itself). It's the horizontal pairing, not the
+                  flex display, that makes a row width-sensitive, and
+                  that ticket's own viewport tests don't cover this one;
+                  nothing here has measured it in real Chromium either
+                  (cdc84e2's own doc comment says that measurement, not a
+                  jsdom assertion, is the real guard for this column). Not
+                  claimed safe; just not yet checked.
                 */}
                 {searchStatusLoadFailed && !searchStatusUncertain && (
                   <p
