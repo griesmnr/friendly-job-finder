@@ -150,11 +150,30 @@ export const POSTGRES_STATEMENT_TIMEOUT_MS = POSTGRES_QUERY_TIMEOUT_MS + 5_000;
  * takes the "connection is fine" default. That is the deliberately
  * conservative side to be wrong on: an unrecognized error leaves a client
  * recycled that maybe should not have been (bounded by `idleTimeoutMillis`,
- * same self-heal `e48ef3d` already relies on, modulo ticket `0f58abc` --
- * `getPool()` attaches no pool-level `'error'` listener, so that self-heal
- * runs through a listener this file does not yet guard), where the
- * alternative (destroy-by-default) would pay a reconnect for every
- * ordinary business error this codebase throws from inside a transaction.
+ * the same self-heal `e48ef3d` already relies on), where the alternative
+ * (destroy-by-default) would pay a reconnect for every ordinary business
+ * error this codebase throws from inside a transaction.
+ *
+ * CORRECTION, ticket 0f58abc. This paragraph used to end "modulo ticket
+ * 0f58abc -- getPool() attaches no pool-level 'error' listener, so that
+ * self-heal runs through a listener this file does not yet guard". The
+ * listener now exists (see getPool below), but the caveat was also not
+ * quite right about the mechanism, and the corrected version is worth
+ * keeping rather than just deleting:
+ *
+ *   - The `idleTimeoutMillis` expiry itself emits NOTHING. It is a plain
+ *     `setTimeout` armed in pg-pool's `_release` that calls `_remove(client)`
+ *     directly (pg-pool/index.js); `_remove` ends the client and emits
+ *     `'remove'`, never `'error'`. So the timer was never routed through
+ *     the missing listener and was never, on its own, the thing 0f58abc
+ *     broke.
+ *   - What 0f58abc actually broke is the window BEFORE that timer fires.
+ *     An error arriving on a client while it sits idle goes to pg-pool's
+ *     `makeIdleListener`, which ends in `pool.emit('error', err, client)` --
+ *     and with no listener, Node throws out of a socket callback. Measured
+ *     2026-12-24: the process died with an uncaught `Error: Connection
+ *     terminated unexpectedly`. The self-heal did not fail; the process
+ *     holding it stopped existing, which is strictly worse.
  */
 export function isConnectionFailure(err: unknown): err is Error {
   if (err instanceof DatabaseError) {
@@ -178,6 +197,210 @@ export function isConnectionFailure(err: unknown): err is Error {
 }
 
 /**
+ * Marks an error object as already logged by `logPostgresConnectionError`.
+ *
+ * One dead connection reaches us through up to TWO emitters carrying the
+ * SAME error object: pg-pool's `makeIdleListener` re-emits the client's
+ * error on the pool (`pool.emit('error', err, client)`), and this file
+ * additionally listens on the client itself (see
+ * `attachPostgresErrorLogging`). Both must have a listener -- an unlistened
+ * `'error'` on either one is the defect -- but only one of them should
+ * produce a line, because the whole operational value of this log is that
+ * the LINE COUNT means something: one Postgres bounce should read as one
+ * event, and "a storm of them" (the ticket's words) should be a rate you
+ * can see rather than a number you have to halve first.
+ *
+ * A symbol key, not a field: `Object.keys` and `JSON.stringify` both ignore
+ * symbol-keyed properties, so this cannot leak into a serialized log line
+ * or into an error a route echoes back.
+ */
+const POSTGRES_ERROR_LOGGED = Symbol("friendlyJobFinder.postgresErrorLogged");
+
+/**
+ * The fields worth logging about a Postgres error nobody necessarily
+ * awaited, and -- just as deliberately -- the fields that must not be.
+ *
+ * SHAPE copied from `failure()` in src/email/import/routes.ts (ticket
+ * fdeb402), for the reason named there: a pg `DatabaseError`'s `.name` is
+ * the literal string `"error"`, so `errorName` alone cannot distinguish a
+ * deadlock from a constraint violation from an administrator shutdown.
+ * Confirmed here by measurement rather than inherited on trust -- a
+ * `pg_terminate_backend` against an idle pooled connection arrives as
+ * `{ errorName: "error", code: "57P01", severity: "FATAL" }`.
+ *
+ * `message` is included ONLY for a non-`DatabaseError`, and that asymmetry
+ * is the point:
+ *
+ *   - A `DatabaseError`'s message is rendered by the server and can embed
+ *     the offending VALUE (`invalid input syntax for type uuid: "..."`),
+ *     which on this project can be mail content. Same reasoning that keeps
+ *     `err.detail` out of fdeb402's log line, and `detail` is excluded here
+ *     for exactly that reason too. `code` + `severity` + `constraint` are
+ *     Postgres' own fixed vocabulary and say everything a reader needs.
+ *   - A non-`DatabaseError` reaching this path carries NO code at all in
+ *     the commonest case. Measured 2026-12-24: destroying a pooled
+ *     connection's socket produces `Error: Connection terminated
+ *     unexpectedly` with `code === undefined`, because pg builds that error
+ *     itself from the socket's `end`/`close` rather than from a Node errno.
+ *     Dropping its message would leave `{ errorName: "Error" }` and nothing
+ *     else -- the exact undiagnosable log line fdeb402 was about. These
+ *     messages are fixed strings from pg's or Node's own source
+ *     ("Connection terminated unexpectedly", "read ECONNRESET"), never
+ *     server-rendered content.
+ */
+export function describePostgresError(err: unknown): {
+  errorName: string;
+  code: string | undefined;
+  constraint: string | undefined;
+  severity: string | undefined;
+  message: string | undefined;
+} {
+  if (err instanceof DatabaseError) {
+    return {
+      errorName: err.name,
+      code: err.code,
+      constraint: err.constraint,
+      severity: err.severity,
+      message: undefined,
+    };
+  }
+  if (err instanceof Error) {
+    return {
+      errorName: err.name,
+      code: (err as NodeJS.ErrnoException).code,
+      constraint: undefined,
+      severity: undefined,
+      message: err.message,
+    };
+  }
+  return {
+    errorName: typeof err,
+    code: undefined,
+    constraint: undefined,
+    severity: undefined,
+    message: undefined,
+  };
+}
+
+/**
+ * Logs a Postgres connection error that arrived on an emitter rather than
+ * on a caller's promise. Never throws, never rethrows, and does nothing
+ * else (ticket 0f58abc).
+ *
+ * WHY INERT-BUT-LOGGING IS THE WHOLE JOB, and not a shrug. By the time this
+ * runs, every remedy has already been applied by pg-pool, reading its
+ * source rather than guessing: `makeIdleListener` detaches itself, attaches
+ * a swallowing listener so the same dying client cannot emit again, and
+ * calls `pool._remove(client)` -- which ends the client and drops it from
+ * `_clients` and `_idle` -- all BEFORE it emits on the pool. Measured
+ * afterwards on a pool whose only connection had just been destroyed:
+ * `idleCount` 0, `totalCount` 0, and the next query opened a fresh
+ * connection and succeeded. There is nothing left for a handler to clean
+ * up, and the one thing it could usefully add -- reconnecting -- is both
+ * out of this ticket's scope and the wrong reflex: the pool already
+ * reconnects lazily on the next caller, whereas reconnecting eagerly from
+ * here would mean every instance hammering a database that is still coming
+ * back up.
+ *
+ * The hazard of a silent handler is therefore not that something goes
+ * unfixed; it is that the only evidence your database is flapping
+ * disappears. That is answered by logging at a level someone actually sees,
+ * with a stable message string worth grepping and counting, exactly once
+ * per connection death.
+ *
+ * WHY `warn` AND NOT `error`. An idle connection dying is the NORMAL way a
+ * server-side disconnect surfaces: a restart, a failover, a proxy or cloud
+ * provider reaping an idle TCP session. None of those failed a request --
+ * an idle client has no caller by definition -- and none of them needs
+ * anyone woken. At `error` every routine maintenance window on Railway
+ * would read like an outage, which is how a real signal gets trained away.
+ * At `warn` a single line is visible and ignorable while a burst of them is
+ * the thing worth alarming on, which is the distinction the ticket asked to
+ * have drawn.
+ *
+ * WHY `console.warn` AND NOT THE FASTIFY LOGGER. `getPool()` takes no
+ * arguments and is called from routes, the ApplyBot worker, the search
+ * scheduler and nine `scripts/*.ts` entry points, most of which never build
+ * a Fastify instance; and the pool is constructed lazily on first use,
+ * which can be before or after `buildApp()`. Routing this to `app.log`
+ * would need a settable module-level logger whose correctness depends on
+ * being set before the first query -- a new way to silently lose the line.
+ * `console.warn` reaches stdout from every one of those entry points with
+ * no wiring, and src/search/nearbyCities.ts already uses it for
+ * operator-visible warnings from non-route code.
+ */
+export function logPostgresConnectionError(err: unknown): void {
+  if (typeof err === "object" && err !== null) {
+    const marked = err as Record<symbol, unknown>;
+    if (marked[POSTGRES_ERROR_LOGGED] === true) {
+      return;
+    }
+    marked[POSTGRES_ERROR_LOGGED] = true;
+  }
+  const described = describePostgresError(err);
+  console.warn(`[postgres] connection error: ${JSON.stringify(described)}`);
+}
+
+/**
+ * Gives `pool` the two `'error'` listeners it needs so that a Postgres
+ * restart cannot take this process down (ticket 0f58abc).
+ *
+ * BOTH are required, and this was measured rather than reasoned -- each
+ * covers a window the other does not. With neither, all three probes below
+ * killed the process with an uncaught exception.
+ *
+ *   1. `pool.on('error')` -- the IDLE client. pg-pool's `makeIdleListener`
+ *      ends in `pool.emit('error', err, client)`, and in Node an `'error'`
+ *      event with no listener throws. This is the case the ticket names,
+ *      and it covers two distinct triggers: a destroyed socket (`Error:
+ *      Connection terminated unexpectedly`, no code) and a server-side
+ *      `pg_terminate_backend`, which is what a restart looks like (a
+ *      `DatabaseError`, `57P01`, severity `FATAL`). It also covers the
+ *      brief window inside `newClient` between `client.connect()`
+ *      succeeding and `_acquireClient` handing the client out, where
+ *      `idleListener` is the client's only error listener.
+ *
+ *   2. `pool.on('connect')` -> `client.on('error')` -- the CHECKED-OUT
+ *      client, which (1) does NOT cover and which this ticket's scope did
+ *      not anticipate. pg-pool's `_acquireClient` does
+ *      `client.removeListener('error', idleListener)` before handing the
+ *      client to the caller, so for the whole life of a `pool.connect()`
+ *      checkout the client has ZERO error listeners -- measured directly as
+ *      `client.listenerCount('error') === 0`. A socket death there reaches
+ *      pg's `_handleErrorEvent`, which rejects the in-flight query AND
+ *      THEN does `this.emit('error', err)` on the client, so the caller
+ *      gets its rejection and the process dies anyway. Attaching to the
+ *      pool is not enough: the pool emits nothing in this case. This
+ *      matters because it is the likelier half of the headline failure --
+ *      nine call sites in this codebase hold a checked-out client across a
+ *      `BEGIN`, and a database bouncing mid-transaction is at least as
+ *      common as one bouncing while every connection happens to be idle.
+ *
+ *      `'connect'` fires exactly once per client, only for a genuinely new
+ *      one (`_acquireClient`'s `if (isNew)`), and pg-pool only ever removes
+ *      its OWN `idleListener` by reference -- so this listener is attached
+ *      once and survives every subsequent checkout and release. It does not
+ *      displace anything: pg-pool's own `pool.query()` wrapper adds its
+ *      `client.once('error', onError)` alongside, and both still run.
+ *
+ * Deliberately NOT detached by `closePool()`. The listeners live on the
+ * Pool and on clients the Pool owns, so they become collectable with it the
+ * moment `closePool()` nulls the cache -- there is no accumulation to
+ * undo, and exactly one of each is ever attached per pool, so no
+ * `MaxListenersExceededWarning` however many times the suite opens and
+ * closes a pool. Detaching would be actively wrong: `pool.end()` is
+ * asynchronous and ends each client in turn, and an error arriving during
+ * that teardown would then be unlistened again -- the defect reopened in a
+ * narrow window, which is the worst shape for it.
+ */
+export function attachPostgresErrorLogging(pool: Pool): void {
+  pool.on("error", logPostgresConnectionError);
+  pool.on("connect", (client) => {
+    client.on("error", logPostgresConnectionError);
+  });
+}
+
+/**
  * The process-wide connection pool, created on the first call.
  *
  * Call this at query time rather than caching the result in a module-level
@@ -188,11 +411,15 @@ export function isConnectionFailure(err: unknown): err is Error {
  */
 export function getPool(): Pool {
   if (cachedPool === null) {
-    cachedPool = new Pool({
+    const pool = new Pool({
       ...readPostgresConfig(),
       query_timeout: POSTGRES_QUERY_TIMEOUT_MS,
       statement_timeout: POSTGRES_STATEMENT_TIMEOUT_MS,
     });
+    attachPostgresErrorLogging(pool);
+    // Assigned last: a half-wired pool must never reach the cache, because
+    // nothing would ever wire it afterwards.
+    cachedPool = pool;
   }
   return cachedPool;
 }
