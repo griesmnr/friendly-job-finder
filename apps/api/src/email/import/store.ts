@@ -429,9 +429,70 @@ export interface RecordEmailImportVerdictInput {
  * moment to re-read reset-user.ts rather than only this function. The test
  * is test/reset-user.test.ts's ticket-d09a192 case.
  */
+/**
+ * Strips NUL (U+0000), the one byte Postgres `text` cannot store (SQLSTATE
+ * 22021, "invalid byte sequence for encoding UTF8: 0x00"). See
+ * src/search/run.ts's `stripNul` for the fuller citation -- same hazard,
+ * same fix. This is a SECOND copy rather than an import from there, and
+ * deliberately so: that function is reached from the search pipeline's one
+ * convergence point because createApplicationFromSearch serves several
+ * callers with different sanitization needs on different columns (its own
+ * comment says so -- `posting` fields get a different sanitizer entirely).
+ * `recordEmailImportVerdict` has no such split: it is the ONLY writer of
+ * this table's free-text columns (seven other statements in this file issue
+ * `UPDATE email_import_messages`, but every one of them sets only ids or
+ * timestamps -- setEmailImportMessageThreadId included, which writes
+ * `thread_id` from a Gmail handle, not from anyone's free text), so the
+ * choke point and the function are the same place for the columns that
+ * matter here, and a one-line, dependency-free string operation is not
+ * worth reaching across two otherwise-unrelated features for -- this
+ * module already keeps its own SQL rather than centralizing in
+ * src/db/queries.ts, for the same reason (see this file's header).
+ *
+ * Applied to `sender`, `senderDomain`, `company` and `role` -- the four
+ * columns that carry someone else's free text (a From header, or an AI
+ * reading of one). Deliberately NOT applied to `uncertainReason`, `verdict`
+ * or `category`. The first two are closed, fixed-code enums that the type
+ * system AND this table's own CHECK constraints restrict to known ASCII
+ * literals (see UncertainReason's doc comment: "Fixed codes, safe to log").
+ * `category`'s only DB-level CHECK is `length(btrim(category)) > 0` --
+ * nothing at the database stops it from being arbitrary text. Its
+ * closedness is a CALL-PATH guarantee, not a schema one: it is written from
+ * `leadingCategory(categoryConfidence)`, which returns a member of the
+ * frozen `EMAIL_CATEGORIES` array by construction, so model-authored text
+ * never reaches this column. None of the three can carry a NUL without the
+ * classifier itself being broken in a way this function could not fix
+ * anyway. `gmailMessageId` and
+ * `threadId` are Gmail's own server-generated opaque handles, not
+ * sender-controlled content; stripping a byte from an id would silently
+ * change which message a row claims to be, which is a worse failure than
+ * the 500 this function now prevents.
+ *
+ * EXPORTED, as well as applied here, so scan.ts can clean `message.sender`
+ * before calling senderDomain() on it. That is not this table's concern a
+ * second time -- it is a correctness fix one step upstream: senderDomain()
+ * anchors its angle-bracket match on a trailing backslash-s-star (optional
+ * whitespace) before end of string, and a NUL is not whitespace, so a
+ * trailing NUL defeats that anchor and sends the parse down the
+ * no-angle-brackets branch instead. By the time the resulting (wrong)
+ * domain reaches this function, stripping its NUL only removes the byte --
+ * it cannot undo a parse that already went down the wrong branch. So
+ * scan.ts cleans the INPUT to senderDomain(); this function still cleans
+ * its OUTPUT (and `sender`, `company`, `role`) regardless, because this is
+ * the one place every caller's INSERT goes through -- including this
+ * file's own tests, which call it directly and bypass scan.ts entirely.
+ */
+export function stripNul(text: string): string {
+  return text.includes("\u0000") ? text.replaceAll("\u0000", "") : text;
+}
+
 export async function recordEmailImportVerdict(
   input: RecordEmailImportVerdictInput,
 ): Promise<EmailImportMessage> {
+  const sender = stripNul(input.sender);
+  const senderDomain = input.senderDomain === null ? null : stripNul(input.senderDomain);
+  const company = input.company === null ? null : stripNul(input.company);
+  const role = input.role === null ? null : stripNul(input.role);
   const result = await getPool().query<MessageRow>(
     `INSERT INTO email_import_messages
        (user_id, scan_id, gmail_message_id, thread_id, verdict, uncertain_reason, category,
@@ -462,10 +523,10 @@ export async function recordEmailImportVerdict(
       input.uncertainReason,
       input.category,
       input.applicationConfidence,
-      input.company,
-      input.role,
-      input.sender,
-      input.senderDomain,
+      company,
+      role,
+      sender,
+      senderDomain,
       input.receivedAt,
     ],
   );

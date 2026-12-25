@@ -38,6 +38,7 @@ import {
   listEmailImportThreadApplications,
   recordEmailImportVerdict,
   saveEmailImportScanWalk,
+  stripNul,
 } from "./store.js";
 import { sameThreadApplication } from "./thread-grouping.js";
 
@@ -733,6 +734,16 @@ export async function runEmailImportScanStep(
       }
 
       const verdict = outcome.verdict;
+      // CLEANED ONCE, REUSED FOR BOTH (ticket fdeb402): senderDomain()'s own
+      // regex anchors on end-of-string-after-optional-whitespace, and a NUL
+      // is not whitespace, so parsing the UNCLEANED header can take the
+      // wrong branch and hand back a domain with a stray trailing character
+      // -- see stripNul's own comment in store.ts. Stripping first and
+      // deriving the domain from the clean string is what makes the stored
+      // sender and the stored domain agree, the same reasoning
+      // recordEmailImportVerdict's own doc comment on the thread-id branch
+      // gives for deriving once rather than twice.
+      const cleanSender = stripNul(message.sender);
       await recordEmailImportVerdict({
         userId: scan.userId,
         scanId: scan.id,
@@ -749,8 +760,31 @@ export async function runEmailImportScanStep(
         applicationConfidence: verdict.applicationConfidence,
         company: verdict.verdict === "not_application" ? null : verdict.company,
         role: verdict.verdict === "not_application" ? null : verdict.role,
-        sender: message.sender,
-        senderDomain: senderDomain(message.sender),
+        // STRIPPED, NOT ESCALATED TO uncertain (ticket fdeb402): a NUL in
+        // this header is Gmail/JSON transport noise, not a signal about
+        // whether this email is a real application -- see `cleanSender`
+        // above for where it is actually removed. Marking it uncertain
+        // instead was considered and rejected: the three UncertainReason
+        // codes are all the
+        // CLASSIFIER'S read on category confidence (low_confidence,
+        // no_company, no_role), and a header encoding artifact is an
+        // orthogonal fact about transport, not about whether this is an
+        // application -- bolting a fourth, differently-shaped reason onto
+        // that enum would also need widening the table's
+        // uncertain-reason-is-a-biconditional CHECK constraint, which is
+        // schema growth this ticket was not scoped or dispatched with a
+        // reserved migration timestamp for. It also matches this
+        // project's existing call on the identical shape: search/run.ts's
+        // stripNul strips and keeps rather than isolates, because "a
+        // stray invisible byte is no reason to never show [a real
+        // posting] to the user" -- the same is true of a real email whose
+        // From header picked up one invisible byte in transit. If this
+        // turns out to happen often enough to want visibility, the right
+        // shape is a scan-level counter beside skipped_count and
+        // out_of_window_count, not a message-level verdict change -- left
+        // as a follow-up rather than spending a migration speculatively.
+        sender: cleanSender,
+        senderDomain: senderDomain(cleanSender),
         receivedAt: message.receivedAt,
       });
       pending.shift();
