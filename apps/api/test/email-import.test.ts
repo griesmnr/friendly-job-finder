@@ -992,6 +992,43 @@ describe("POST /email-import/scan", () => {
     expect(stored.rows[0].sender_domain).toBe("acme.example");
   });
 
+  // Ticket 6c57824 review: the comment arguing `sender` is stored
+  // verbatim (not NFC-normalised, unlike the derived `sender_domain`) was
+  // previously pinned by nothing but the all-ASCII NUL-strip test above,
+  // which cannot distinguish "verbatim" from "also normalised" --
+  // adding .normalize("NFC") to cleanSender would have kept that test
+  // green. This one actually exercises the claim: an NFD header
+  // (explicit code points, not a typed glyph -- same convention as the
+  // "6c57824" describe block in the per-sender-domain tests above)
+  // stores with its combining mark UNCOMPOSED in `sender`, while
+  // `sender_domain` -- the bucketing key -- is NFC-recomposed.
+  it("ticket 6c57824: the stored sender is verbatim (NFD intact), while sender_domain is NFC-canonical", async () => {
+    const nfdSenderHeader = "Acme Careers <careers@münchen.example>"; // genuine NFD: "u" + U+0308 COMBINING DIAERESIS
+    const h = await harness([
+      {
+        id: "m-nfd-sender",
+        sender: nfdSenderHeader,
+        subject: "We received your application",
+        receivedAt: daysBefore(3),
+        reading: confirmationReading("Acme", "Backend Engineer"),
+      },
+    ]);
+
+    const response = await scan(h);
+    expect(response.statusCode).toBe(201);
+
+    const stored = await pool.query<{ sender: string; sender_domain: string | null }>(
+      "SELECT sender, sender_domain FROM email_import_messages WHERE user_id = $1 AND gmail_message_id = $2",
+      [h.userId, "m-nfd-sender"],
+    );
+    expect(stored.rows).toHaveLength(1);
+    // Verbatim: byte-identical to the NFD input, not recomposed.
+    expect(stored.rows[0].sender).toBe(nfdSenderHeader);
+    expect(stored.rows[0].sender.normalize("NFD")).toBe(stored.rows[0].sender);
+    // Canonical: the bucketing key recomposed to NFC ("u" + U+0308 -> u-umlaut).
+    expect(stored.rows[0].sender_domain).toBe("münchen.example");
+  });
+
   it("ticket fdeb402: NUL bytes in the classifier's company and role are stripped before storage", async () => {
     const h = await harness([
       {
