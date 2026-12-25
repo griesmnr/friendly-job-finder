@@ -136,11 +136,16 @@
 // 6. AND ITS COST SHOWED UP, 2 RUNS OUT OF 2, EXACTLY AS 63dc09e PREDICTED.
 //    Both `addition-economy` insertions are the same line -- a new bullet
 //    after paragraph 9 restating paragraph 8's double-entry clause in the
-//    posting's words -- and in both runs paragraph 8 is NOT also reworded, so
-//    the resume ends up saying that clause twice. In both runs another change
-//    had already named double-entry elsewhere, so the insertion closed
-//    nothing the reply had not closed: the acted-on count is 8 with it and 8
-//    without it.
+//    posting's words, its `reason` naming paragraph 8 as TRUTHFULNESS
+//    requires -- and in NEITHER run is paragraph 8 also reworded, so the
+//    document ends up carrying that clause twice however the user approves.
+//    THE COVERAGE IT BOUGHT IS ZERO, and the honest version of that is
+//    narrower than "it was redundant": in run 2 another change (paragraph 4)
+//    also named double-entry, so there the insertion was redundant inside its
+//    own reply; in run 1 it was the only change naming it. What holds across
+//    both is the comparison that matters -- baseline closes double-entry by
+//    REWORDING paragraph 8, and the acted-on count is 8 either way. The
+//    insertion substitutes for a reword; it does not add reach.
 //
 // SO THE EVIDENCED ANSWER TO "WHY DOES IT STOP" IS NOT AN INSTRUCTION, IT IS
 // THE CONSTRAINT SET. TRUTHFULNESS requires a new paragraph to re-word a

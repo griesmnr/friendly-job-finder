@@ -85,9 +85,14 @@ import type { AnthropicMessagesClient } from "../integrations/anthropic/client.j
  *    `not.toMatch(/crowded bullet/)` in test/resume-tailoring.test.ts. The
  *    same block with that one clause removed gets 0 in each of 2 runs. And
  *    63dc09e's predicted cost showed up 2 runs out of 2: both insertions
- *    restate an unchanged paragraph's clause, and both closed a requirement
- *    another change in the same reply had already closed, so the acted-on
- *    count is 8 with and 8 without.
+ *    restate a clause of paragraph 8, and paragraph 8 is NOT also reworded in
+ *    either run, so the document carries that clause twice however the user
+ *    approves. What it buys is nothing -- the baseline closes the same
+ *    requirement by REWORDING that paragraph, and the acted-on count is 8
+ *    either way, so an insertion substitutes for a reword rather than adding
+ *    reach. (In run 2 a sibling change named the requirement as well, making
+ *    that insertion redundant inside its own reply; in run 1 it did not. The
+ *    across-variant comparison is the one that holds.)
  *    SO WHAT IS LEFT IS A PRODUCT DECISION AND NOT A PROMPT BUG -- whether a
  *    redundant addition earns its place because a screener reads bullets and
  *    skims prose. 338136c did not take it: reversing 63dc09e is Nicole's
