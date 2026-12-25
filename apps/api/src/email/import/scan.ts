@@ -364,8 +364,16 @@ const DOMAIN_PATTERN = new RegExp(`${DOMAIN_LABEL}(?:\\.${DOMAIN_LABEL})*`, "iu"
  * immediately before it into a single symbol for several ASCII
  * punctuation marks, including the two this function parses on: `<` +
  * U+0338 -> U+226E NOT LESS-THAN, and `>` + U+0338 -> U+226F NOT GREATER-
- * THAN (also, off this function's parsing path: `=` -> U+2260, `;` ->
- * U+037E, `` ` `` -> U+1FEF). So a `<` or `>` immediately followed by
+ * THAN (also, off this function's parsing path: `=` + U+0338 -> U+2260 NOT
+ * EQUAL TO. Those three are the ONLY ASCII characters U+0338 composes with
+ * -- measured across U+0020-U+007E. An earlier version of this correction
+ * also listed `;` -> U+037E and `` ` `` -> U+1FEF, which is WRONG AND
+ * BACKWARDS: U+037E GREEK QUESTION MARK and U+1FEF GREEK VARIA are
+ * SINGLETON decompositions, and singletons are never recomposed, so
+ * `NFC(U+037E)` IS an ASCII `;` and `NFC(U+1FEF)` IS an ASCII backtick --
+ * NFC PRODUCES those two characters, it does not consume them. Neither
+ * `;` nor `` ` `` composes with any combining mark in U+0300-U+036F at
+ * all.) So a `<` or `>` immediately followed by
  * U+0338 in the RAW header is consumed by this function's own
  * `.normalize("NFC")` call before the bracket regex ever sees it, the
  * same as any other canonical composition.
@@ -381,10 +389,18 @@ const DOMAIN_PATTERN = new RegExp(`${DOMAIN_LABEL}(?:\\.${DOMAIN_LABEL})*`, "iu"
  * layer would append, it has to land adjacent to a specific syntax
  * character) AND a second `@` after the affected bracket for the answer
  * to differ at all: with no second `@`, the unanchored positive match in
- * DOMAIN_PATTERN recovers the same domain either way, which is also why
- * this was not caught by the no-new-merge sweep this ticket ran over every
- * codepoint at 8 insertion positions -- that sweep inserted one codepoint
- * into one domain string, not a second full address after the bracket.
+ * DOMAIN_PATTERN recovers the same domain either way.
+ *
+ * The no-new-merge sweep this ticket ran -- every codepoint U+0000-U+2FFFF
+ * at 8 insertion positions -- DID reach this case: templates 7 and 8 glue
+ * one codepoint onto `<` and onto `>` with `(contact@other.example)`
+ * trailing, and U+0338 surfaced there as one codepoint out of 196,608.
+ * What did not flag it was the sweep's CRITERION, not its coverage: that
+ * criterion asked whether the new output collapses onto the clean baseline
+ * -- i.e. whether NFC MERGES two distinct domains -- and U+0338 does the
+ * opposite, yielding a different bucket rather than a shared one. A split,
+ * not a merge. An earlier version of this comment blamed the sweep's
+ * coverage instead, which was false.
  *
  * Given that exposure is close enough to zero to be worth naming rather
  * than fixing, the choice above stands: whole-header normalisation is kept

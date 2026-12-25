@@ -998,8 +998,9 @@ describe("POST /email-import/scan", () => {
   // which cannot distinguish "verbatim" from "also normalised" --
   // adding .normalize("NFC") to cleanSender would have kept that test
   // green. This one actually exercises the claim: an NFD header
-  // (explicit code points, not a typed glyph -- same convention as the
-  // "6c57824" describe block in the per-sender-domain tests above)
+  // (a typed glyph, NOT \u escapes -- so what defends it against the
+  // round-3 mistype is the normalize("NFD") fixed-point assertion below,
+  // which fails loudly if this literal is ever saved as precomposed)
   // stores with its combining mark UNCOMPOSED in `sender`, while
   // `sender_domain` -- the bucketing key -- is NFC-recomposed.
   it("ticket 6c57824: the stored sender is verbatim (NFD intact), while sender_domain is NFC-canonical", async () => {
