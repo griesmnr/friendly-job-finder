@@ -308,6 +308,20 @@ describe("compareMatchScores", () => {
     // what changed her case is that both numbers are now measured in one
     // request. Stated as a test so nobody later "fixes" the band by
     // widening it until her headline disappears.
+    //
+    // REDUNDANT AS A GUARD, AND KEPT ANYWAY. A `total: 6` mutation already
+    // fails three tests above, this one included, so nothing here is the
+    // only thing holding the band. Its job is to say WHEN this line may
+    // legitimately change -- a tripwire, not a tombstone:
+    //
+    //   LEGITIMATE: a RE-MEASUREMENT over more documents and more draws
+    //   finds a wider null range, SCORE_NOISE_FLOOR.total rises, and -6
+    //   genuinely stops being resolvable. Update this expectation and say
+    //   in the commit which measurement moved the floor.
+    //
+    //   NOT LEGITIMATE: widening the floor because this headline is
+    //   embarrassing, or because a user reported a drop. That is choosing
+    //   the instrument to get the reading.
     expect(compareMatchScores(71, 65)).toBe("worsened");
   });
 });

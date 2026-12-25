@@ -318,20 +318,28 @@ export function isMatchScoreComponents(value: unknown): value is MatchScoreCompo
  * fifteen calls returned the identical vector (72, 78, 30, 42) = 61.2 and
  * the other eight sit in a low cluster at 56.1-58.1; skillsMatch and
  * experienceDepth take two values each and move together at r = 1.00. A
- * five-point swing here is not a two-sigma event, it is a mode flip with
- * roughly a 47% chance per draw of landing low, and a +/- 2 sd band
- * computed from sd 2.25 would understate it.
+ * five-point swing here is not a two-sigma event, it is a mode flip: EIGHT
+ * of the fifteen draws landed low, so 53% per draw, and a +/- 2 sd band
+ * computed from sd 2.25 would understate it. (An earlier version of this
+ * comment said 47%, which is the share that landed HIGH -- 7 of 15.)
  *
  * WHAT THAT DOES TO A BEFORE/AFTER PAIR. Treating those fifteen samples as
  * before/after pairs on a document that DID NOT CHANGE -- 210 ordered
- * pairings:
+ * pairings, counted ON THE ROUNDED INTEGER TOTALS, because integers are
+ * what deriveMatchScore returns and what compareMatchScores therefore
+ * compares (the derived decimals give a slightly different table -- 31.9%,
+ * 28.1%, 26.7%, 16.7%, 10.0%, 0.0% -- and quoting those beside an integer
+ * comparison is how the earlier version of this comment misdescribed its
+ * own band):
  *
- *     a drop of >= 1 point    67/210   31.9%
- *     a drop of >= 2 points   59/210   28.1%
- *     a drop of >= 3 points   56/210   26.7%
- *     a drop of >= 4 points   35/210   16.7%
- *     a drop of >= 5 points   21/210   10.0%
- *     a drop of >= 6 points    0/210    0.0%
+ *     |delta| >= 1 point    75/210   35.7%  each way
+ *     |delta| >= 2 points   60/210   28.6%
+ *     |delta| >= 3 points   56/210   26.7%
+ *     |delta| >= 4 points   49/210   23.3%
+ *     |delta| >= 5 points   28/210   13.3%
+ *     |delta| >= 6 points    0/210    0.0%
+ *
+ * The integer null deltas run EXACTLY -5 to +5, inclusive at both ends.
  *
  * and 28 of the 210 (13.3%) have ALL FOUR components strictly down at
  * once, which is the exact shape Nicole reported from a real run on
@@ -352,41 +360,55 @@ export function isMatchScoreComponents(value: unknown): value is MatchScoreCompo
  * the right sentence about a 6-point move is "it exceeds the largest move
  * seen in fifteen draws", never "it is outside the null band".
  *
- * WHAT THIS BAND COSTS, measured on the same artifacts. Pairing each of
- * the 15 unchanged-document samples against each of the 15 samples of the
- * SAME document with every tailoring suggestion applied (225 pairings, a
- * real mean effect of +6.2) and asking how often a 5-point band would call
- * a genuine improvement "no measurable change":
+ * WHY THE BAND IS 5 AND NOT 4, WHICH IS THE WHOLE DECISION. The two costs
+ * pull opposite ways, and both are measured on these artifacts. Pairing
+ * each of the 15 unchanged-document samples against each of the 15 samples
+ * of the SAME document with every tailoring suggestion applied (225
+ * pairings, real mean effect +6 on integers) gives the second column.
+ * A band of N reports a direction when |delta| > N:
  *
- *     band 3   15.6% of real improvements suppressed, 0% false drops
- *     band 4   21.8%                                  0%
- *     band 5   46.7%                                  0%
- *     band 6   48.9%                                  0%
+ *                  false DIRECTION on an        real improvement
+ *      band        unchanged document           called "no change"
+ *      ----        ------------------------     ------------------
+ *        3         23.3% each way, 46.7%              0.0%
+ *        4         13.3% each way, 26.7%             15.6%
+ *        5          0.0%                             28.0%
+ *        6          0.0%                             46.7%
  *
- * So the band below hides about half the real improvements this scorer can
- * produce. THAT IS THE HONEST OUTCOME, not a defect of the band: the real
- * effect (+6.2 mean) and the null spread (5.1 observed range) are the same
- * size, so ONE SAMPLE EACH SIDE CANNOT RESOLVE IT, and saying "no
- * measurable change" is what an instrument at its resolution limit should
- * say. Buying that resolution back means reducing the scorer's variance
- * (more samples, lower temperature, a tighter rubric), which is a separate
- * and harder ticket -- 35868e6's own scope says so. Widening or narrowing
- * this band cannot buy it.
+ * FIVE IS THE SMALLEST BAND WITH ZERO FALSE DIRECTIONS IN THE DATA. That
+ * is the argument, and it is stronger than "5.1 was the observed range":
+ * at band 4 the product would tell a user which way their unchanged resume
+ * moved on 26.7% of pairs -- 13.3% of them being told it got WORSE, which
+ * is precisely Nicole's complaint reproduced by the fix meant to answer it.
+ * And 6 buys nothing on the left column while costing 19 more points on
+ * the right, so there is no case for going wider.
+ *
+ * SO THE BAND HIDES 28% OF THE REAL IMPROVEMENTS THIS SCORER CAN PRODUCE.
+ * THAT IS THE HONEST OUTCOME, not a defect of the band: the real effect
+ * (+6 mean) and the null spread (-5 to +5) are the same size, so ONE
+ * SAMPLE EACH SIDE CANNOT RESOLVE IT, and saying "no measurable change" is
+ * what an instrument at its resolution limit should say. Buying that
+ * resolution back means reducing the scorer's variance (more samples,
+ * lower temperature, a tighter rubric), which is a separate and harder
+ * ticket -- 35868e6's own scope says so. Widening or narrowing this band
+ * cannot buy it.
  */
 export const SCORE_NOISE_FLOOR: {
   readonly total: number;
   readonly components: Readonly<Record<keyof MatchScoreComponents, number>>;
 } = {
   /**
-   * The largest derived-total move observed between two scorings of an
-   * UNCHANGED document: 61.2 - 56.1 = 5.1, rounded DOWN to 5 so that a
-   * reportable move is one STRICTLY GREATER than 5 -- i.e. 6 points on the
-   * integer totals this app renders, which is the first magnitude no
-   * pairing of the fifteen null samples reached.
+   * The largest INTEGER total move observed between two scorings of an
+   * UNCHANGED document. The integer null deltas run exactly -5 to +5, so a
+   * reportable move is one STRICTLY GREATER than 5 -- 6 points, the first
+   * magnitude no pairing of the fifteen null samples reached.
    *
-   * Rounded down rather than up deliberately: 5.1 rounded to 6 would make
-   * the comparison "> 6", suppressing 7-point moves as well, and the
-   * fifteen samples do not support a claim that wide.
+   * NOT 4, and not 6. Four would report a direction on 26.7% of unchanged
+   * pairs; six would suppress 6-point moves, buying no further protection
+   * (the left column is already zero at 5) while hiding 19 more points of
+   * real improvement. The table above has both numbers. An earlier version
+   * of this comment said a band of 6 would suppress "7-point moves", which
+   * is off by one: `delta > 6` suppresses 6 and reports 7.
    */
   total: 5,
   /**
@@ -417,7 +439,7 @@ export const SCORE_NOISE_FLOOR: {
  * numbers differ by no more than two scorings of the same unchanged
  * document differ, so this measurement cannot tell which way the document
  * moved. A UI rendering it must not pick a direction -- see
- * SCORE_NOISE_FLOOR's header for why half of all genuine improvements land
+ * SCORE_NOISE_FLOOR's header for why 28% of all genuine improvements land
  * here, and why that is the instrument's resolution rather than a bug.
  */
 export type MatchScoreComparison = "improved" | "worsened" | "within_noise";
@@ -453,8 +475,13 @@ export function compareMatchScores(before: number, after: number): MatchScoreCom
  * because its rule changed: it used to list every component whose two
  * numbers differed at all, and `!==` over a scorer with the null spans in
  * SCORE_NOISE_FLOOR lists noise as movement. The rename is deliberate
- * rather than an in-place behaviour change, so that every caller is made
- * to notice; there is one.
+ * rather than an in-place behaviour change; there is one caller.
+ *
+ * WHAT A RENAME ACTUALLY BUYS, stated precisely because it is easy to
+ * overclaim: it makes a REVERT fail to COMPILE rather than fail quietly.
+ * It does not make the behaviour change detectable at runtime -- the tests
+ * below do that, by asserting on specific sub-floor deltas. A rename is a
+ * compile-time tripwire and nothing more.
  *
  * MORE THAN ITS OWN FLOOR, per component, not more than one shared figure
  * -- see SCORE_NOISE_FLOOR.components for why the four differ.

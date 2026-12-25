@@ -964,14 +964,23 @@ export function TailoredResumeDialog({
                          is the CLAIM, not the data. Hiding the pair would
                          be its own kind of dishonesty; what she cannot be
                          told is which way it moved, because two scorings
-                         of one unchanged document differ by this much. */
+                         of one unchanged document differ by this much.
+
+                         "HAS MOVED BY AS MUCH AS", NOT "MOVES BY UP TO".
+                         SCORE_NOISE_FLOOR's own header says its figures
+                         are "a description, not a bound -- say so whenever
+                         you quote them", and this is the one place a USER
+                         reads one. "Up to 5" promises 5 is the ceiling;
+                         fifteen draws of a bimodal judge on one document
+                         cannot promise that. The wording here reports what
+                         was observed and claims nothing beyond it. */
                       <p
                         className="mt-1 text-xs text-muted-foreground"
                         data-testid="score-projection-within-noise"
                       >
-                        Our scorer moves by up to {SCORE_NOISE_FLOOR.total} points when it reads the
-                        same resume twice, so a difference this small doesn't tell us which way
-                        these edits went.
+                        Our scorer has moved by as much as {SCORE_NOISE_FLOOR.total} points when it
+                        read an unchanged resume twice, so a difference this small doesn't tell us
+                        which way these edits went.
                       </p>
                     ) : null}
                     <MovedComponents

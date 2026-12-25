@@ -809,9 +809,16 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
     // what she cannot be told is which way it moved.
     expect(numbers).toHaveTextContent("71%");
     expect(numbers).toHaveTextContent("68%");
-    // The reason, in her terms, with the measured figure in it.
+    // The reason, in her terms, with the measured figure in it -- phrased
+    // as an OBSERVATION, never as a bound. SCORE_NOISE_FLOOR's header
+    // requires that of anyone quoting it, and this caption is the only
+    // place a user ever reads one of those figures. "moves by up to 5"
+    // would promise a ceiling fifteen draws cannot support.
     expect(screen.getByTestId("score-projection-within-noise")).toHaveTextContent(
-      "moves by up to 5 points when it reads the same resume twice",
+      "has moved by as much as 5 points when it read an unchanged resume twice",
+    );
+    expect(screen.getByTestId("score-projection-within-noise")).not.toHaveTextContent(
+      "up to 5 points",
     );
     // -3 on each component is inside every per-component span too, so no
     // dimension is listed as having moved either.

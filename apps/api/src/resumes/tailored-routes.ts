@@ -676,13 +676,23 @@ export interface TailoredResumeResponse {
  * `tailoring_score_projection` usage over its first 10 real calls prices a
  * projection scoring call at $0.0172 (claude-sonnet-5-5: ~1,940 input,
  * ~540 output, ~3,167 cache-write tokens, zero cache reads -- a tailored
- * document's prefix is never warm). The baseline call sends the same
- * preamble with the UNMODIFIED resume, which is byte-identical to the
- * prefix `match_scoring` sends for that resume, so inside the 5-minute
- * cache window it reads that prefix instead of writing one: about $0.0097
- * warm, $0.0172 cold. Against the whole tailoring action -- one Opus
- * suggestions call at a measured $0.0961 plus this endpoint -- that is
- * $0.113 becoming $0.123-$0.130, i.e. +10% to +15%.
+ * document's prefix is never warm). A tailoring action before this change
+ * cost $0.1133: one Opus suggestions call at a measured $0.0961 plus that
+ * $0.0172.
+ *
+ * THE COLD CASE IS THE NORMAL ONE, and this comment said otherwise until
+ * ff3402d's review. The baseline call sends the same preamble with the
+ * UNMODIFIED resume, and that prefix IS byte-identical to the one
+ * `match_scoring` sends for the same resume -- but a cache hit also needs
+ * `match_scoring` to have SENT it within the last five minutes, i.e. a
+ * search run finishing moments before the user opens the tailoring dialog.
+ * That is the exception, not the rule. So:
+ *
+ *     cold (typical)   + $0.0172  ->  $0.1305   + 15.2%
+ *     warm (a search
+ *     ran < 5 min ago) + $0.0096  ->  $0.1229   +  8.5%
+ *
+ * Quote +15.2% when one number is wanted.
  *
  * WHAT IT BUYS: the only version of this feature whose headline is not
  * partly an artefact of when the dashboard happened to score the resume.

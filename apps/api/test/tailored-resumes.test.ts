@@ -860,6 +860,13 @@ describe("the score projection", () => {
       // the route no longer reads. A route that went back to reading it
       // fails here with "expected 99 to be 61", not with a vague shape
       // complaint.
+      //
+      // IT IS THE DIVERGENT FIXTURE THAT DOES THAT, not the field rename.
+      // Verified by mutation: reinstating the stored read behind the SAME
+      // `baselineScore` name fails exactly here, with that text. The rename
+      // is a compile-time tripwire (a lazy revert will not build) and
+      // contributes nothing at runtime -- so 99 must stay far from any
+      // number the fake scorer returns.
       expect(projection.baselineScore).toBe(61);
       expect(projection.baselineScore).not.toBe(99);
       expect(projection.projectedScore).toBe(78);

@@ -163,8 +163,12 @@ export const AI_FEATURES = [
    * label answers is "what does one tailoring projection cost", and that
    * cost is now the pair. A reader comparing this label's per-call average
    * across the ff3402d merge should expect the CALL COUNT to double and the
-   * per-call price to drop slightly, because the baseline call can read a
-   * prompt-cache prefix the tailored one never can.
+   * per-call price to stay about the same -- the baseline call CAN read a
+   * prompt-cache prefix the tailored one never can, but only when
+   * `match_scoring` sent that same prefix within the previous five
+   * minutes, which needs a search run to have finished moments earlier.
+   * A visible drop in the per-call average is therefore evidence that
+   * users are tailoring straight after searching, not the default.
    *
    * ITS OWN LABEL RATHER THAN `match_scoring`, even though it is literally
    * the same scorer and the same model. `match_scoring` answers "what did
