@@ -830,6 +830,49 @@ describe("a text box's mc:Fallback copy", () => {
       "Owns payments infrastructure.",
     ]);
   });
+
+  // ------------------------------------------------------------------------
+  // ASYMMETRIC Choice/Fallback (ticket ec7a8e4, gap A). Word legally treats
+  // `mc:Fallback` as a SIMPLIFIED rendering of `mc:Choice` (ECMA-376 Part 3,
+  // Annex O), so a two-paragraph Choice can legitimately pair with a
+  // one-paragraph Fallback. Ordinal position alone cannot tell "this really
+  // is the twin" from "this just happens to sit at the same index" --
+  // confirming the twin's text before using it is what the replacement path
+  // does too; see docx-edit.ts's findTwinParagraph for the shared argument.
+  // ------------------------------------------------------------------------
+  const ASYMMETRIC_BODY =
+    '<w:p><w:r><w:t xml:space="preserve">Profile</w:t></w:r>' +
+    "<w:r><mc:AlternateContent>" +
+    '<mc:Choice Requires="wps"><w:drawing><wps:txbx><w:txbxContent>' +
+    '<w:p w:rsidR="00AB12CD"><w:r><w:t xml:space="preserve">Line one</w:t></w:r></w:p>' +
+    '<w:p w:rsidR="00AB12CD"><w:r><w:t xml:space="preserve">Line two</w:t></w:r></w:p>' +
+    "</w:txbxContent></wps:txbx></w:drawing></mc:Choice>" +
+    // The Fallback simplifies the two Choice paragraphs into one.
+    "<mc:Fallback><w:pict><v:shape><v:textbox><w:txbxContent>" +
+    '<w:p w:rsidR="00AB12CD"><w:r><w:t xml:space="preserve">Line one Line two</w:t></w:r></w:p>' +
+    "</w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback>" +
+    "</mc:AlternateContent></w:r></w:p>";
+
+  it("refuses to insert after a Choice paragraph whose ordinal-matched Fallback says something else", () => {
+    const docx = buildTestDocxWithBody(ASYMMETRIC_BODY);
+    // Paragraph 1 ("Line one") is the FIRST of the box's two Choice
+    // paragraphs, so findTwinParagraph's ordinal lookup lands on the
+    // Fallback's only paragraph -- "Line one Line two" -- which is not
+    // this paragraph's own text. Before this fix nothing checked that: the
+    // new paragraph was spliced in after the Fallback's single paragraph
+    // regardless, misplacing it relative to what the Fallback actually says.
+    const written = applyApprovedTailoring(docx, [
+      { actualAnchor: anchorFor(docx, 1), insertedText: "Owns payments infrastructure." },
+    ]);
+
+    expect(written.refused).toEqual([
+      { reason: "twin_unsyncable", part: DOCUMENT_XML_PART, paragraphIndex: 1 },
+    ]);
+    expect(written.applied).toEqual([]);
+    // Refused WHOLE: no paragraph added to either copy, not even the
+    // Choice side on its own.
+    expect(written.bytes).toBe(docx);
+  });
 });
 
 // --------------------------------------------------------------------------
@@ -872,6 +915,30 @@ describe("the inserted text is text, whatever it looks like", () => {
     expect(written.refused).toEqual([
       { reason: "empty_insertion", part: DOCUMENT_XML_PART, paragraphIndex: 3 },
     ]);
+    expect(written.bytes).toBe(docx);
+  });
+
+  it("refuses an insertion made only of control characters, which sanitise to nothing (ticket ec7a8e4, gap C)", () => {
+    // The sibling of ticket 10d38bc's gap B, forty-odd lines above it in the
+    // same function: `.trim()` on the RAW insertedText does not treat most
+    // C0 controls as whitespace, so a lone U+0001 used to pass the
+    // `empty_insertion` guard non-empty, sanitise to the empty string, and
+    // splice in a blank `<w:p>` with no refusal at all.
+    //
+    // Asserts the REFUSAL itself, not merely that nothing visible came out
+    // non-empty -- a fix that wrote a single space back, say, would satisfy
+    // a weaker assertion and still not be the required behaviour.
+    const docx = buildTestDocxWithBody(ROLE_BODY);
+    const written = applyApprovedTailoring(docx, [
+      { actualAnchor: anchorFor(docx, 3), insertedText: String.fromCharCode(0x01) },
+    ]);
+    expect(written.refused).toEqual([
+      { reason: "empty_insertion", part: DOCUMENT_XML_PART, paragraphIndex: 3 },
+    ]);
+    expect(written.applied).toEqual([]);
+    // No new paragraph at all -- not an empty one, not one carrying a
+    // leftover control character.
+    expect(texts(written.bytes as Buffer)).toEqual(texts(docx));
     expect(written.bytes).toBe(docx);
   });
 });

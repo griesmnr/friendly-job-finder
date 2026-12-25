@@ -585,8 +585,21 @@ export function walkDocxParagraphs(xml: string): DocxWalk {
    * Ordinals of the `<mc:AlternateContent>` elements currently open,
    * outermost first -- a stack rather than one counter because a grouped
    * shape can nest one `mc:AlternateContent` inside another's `mc:Choice`.
-   * The top of the stack is what a paragraph opening right now is tagged
+   * The stack only keeps the OUTER ordinal available to restore once the
+   * inner element closes, so a paragraph after the inner one still gets
+   * tagged with the outer group rather than inheriting the inner's. The
+   * top of the stack is what a paragraph opening right now is tagged
    * with; see `DocxWalkParagraph.twinGroup`.
+   *
+   * THIS DOES NOT MAKE NESTING SAFE FOR TWIN PAIRING (ticket ec7a8e4, gap
+   * B) -- it only stops nesting from corrupting the OUTER group's own
+   * numbering. A paragraph inside the inner `mc:AlternateContent` is
+   * tagged with the INNER ordinal only (the top of the stack), never the
+   * outer one too, so `findTwinParagraph` can sync that paragraph with
+   * the inner Fallback but has no key at all back to the outer Fallback.
+   * Editing such a paragraph leaves the outer Fallback showing stale text
+   * (verified on an invented fixture), where identical-text pairing used
+   * to sync both because it searched by content rather than by group.
    */
   const alternateContentStack: number[] = [];
   let nextAlternateContentOrdinal = 0;
