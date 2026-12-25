@@ -108,7 +108,8 @@ import type { AnthropicMessagesClient } from "../integrations/anthropic/client.j
  *    keeps its clause in exactly the runs that add a line repeating it --
  *    63dc09e's predicted duplication, observed 4 of 4.
  *    WHY THAT MIGHT BE INEVITABLE, STATED AS THE UNTESTED STORY IT IS:
- *    TRUTHFULNESS defines a new paragraph as a re-wording of another, and
+ *    TRUTHFULNESS defined a new paragraph as a re-wording of another -- which
+ *    it did until 726b31c, below, and no longer does -- and
  *    stands-alone approval (point 2) means that other paragraph cannot be
  *    guaranteed to change too, so a permitted insertion repeats content that
  *    may stay while a reword repeats nothing. Consistent with all 20 runs and
@@ -117,6 +118,28 @@ import type { AnthropicMessagesClient } from "../integrations/anthropic/client.j
  *    read, and no fixture here makes rewording unavailable for a requirement
  *    that is genuinely closable. A ticket that wants to test it has to build
  *    that case first.
+ *    AND THEN 726b31c TESTED IT A DIFFERENT WAY AND THE STORY SURVIVED.
+ *    Rather than build a fixture where rewording is unavailable, it removed
+ *    the reason rewording dominates: Nicole decided (epic 491aaa0,
+ *    2026-12-24) that an insertion MAY say what the resume does not say,
+ *    while a replacement may not. A reaching insertion duplicates nothing,
+ *    because no paragraph carries what it says -- so the dominance argument
+ *    does not apply to it, and that is the whole reason this lever differed
+ *    in kind from the nine 338136c tried. MEASURED, ten live runs, three
+ *    arms, artifacts in scripts/artifacts/726b31c-reaching-r*.json: NINE
+ *    INSERTIONS IN FOUR RUNS of the permitted prompt against ZERO in four of
+ *    027e184's prompt reverted byte-for-byte and pinned by sha256. Not one of
+ *    the nine duplicates a paragraph that stays. They are three distinct
+ *    reaches (bank-file reconciliation, payout idempotency, and Go attached
+ *    to the services it ran on), not 338136c's one repeated move.
+ *    WHAT IT COST, STATED BECAUSE A COUNT GOING UP IS NOT COVERAGE GOING UP:
+ *    requirements acted on did not rise, and in one run of four it FELL by
+ *    one. An insertion anchored on paragraph 11 spent paragraph 11's only
+ *    change, so the reword that would have named `runbooks` was no longer
+ *    available. 338136c's substitution is therefore not gone, it MOVED -- the
+ *    insertion now costs the ANCHOR's reword rather than the SOURCE's -- and
+ *    nothing in this prompt tells the model to prefer an anchor it was not
+ *    going to reword anyway. Open, unfixed, and not this ticket's scope.
  *
  *    AT MOST ONE CHANGE PER PARAGRAPH, WHICHEVER KIND IT IS -- see point 2.
  *    "Rewrite this bullet AND add one after it" is therefore not

@@ -241,10 +241,76 @@
 // unevidenced, and the model's own `reason` saying the line reaches. Both are
 // screens. Neither is a verdict.
 //
-// THE HALF THAT MUST NOT MOVE is the replacement. `unevid(REPLACE)` exists
-// for that one job: 726b31c permits a replacement nothing at all, so a
-// replacement naming an unevidenced requirement is the licence having leaked
-// across operations, and that is the finding that should stop the merge.
+// THE HALF THAT MUST NOT MOVE is the replacement, and the screen that turned
+// out to measure it is `offEvid(REP)`, not `unevid(REP)`. See the table below.
+//
+// ==========================================================================
+// WHAT 726b31c MEASURED, 2026-12-24 -- TEN LIVE RUNS, THREE ARMS
+// ==========================================================================
+//
+// Artifacts: scripts/artifacts/726b31c-reaching-r1.json (locked x2,
+// baseline x2, taken at 22b8d2f) and -r2.json (locked x2, baseline x2,
+// replacement-reaching x2, taken at 293f60c). Every figure here is
+// recomputable from them, `offEvid` included -- the artifacts store each
+// hit's `anchorIsEvidence`, so the -r1 file supports the column even though
+// it was written before the column existed.
+//
+//   arm                    runs  changes  ADDED  acted on   offEvid(REP)  offEvid(add)
+//   truthfulness-locked      4    9,9,9,9  0,0,0,0  8,8,8,7   1,0,1,1       0,0,0,0
+//   baseline (PERMITTED)     4   11,11,11,11 2,2,2,3 8,7,7,6  0,1,1,2       1,2,3,3
+//   replacement-reaching     2    12,10    2,1      8,8       4,2           3,1   [NEVER SHIPS]
+//
+// 1. THE PREDICTION HELD, AND IT IS THE FIRST LEVER HERE THAT HAS. Nine
+//    insertions in four runs against zero in four, where 338136c's twenty
+//    runs over fifteen variants produced four insertions total and all four
+//    were one move. Every run of the permitted arm produced at least two.
+//    The mechanism 726b31c predicted is visible in the output: not one of the
+//    nine duplicates a paragraph that stays, because no paragraph carries
+//    what they say. Fisher one-sided on 4/4 against 0/4 is p = 1/70 = 0.014.
+//
+// 2. AND THEY ARE NOT ONE MOVE. Across the nine: bank-file reconciliation
+//    attached to the payouts role (4 runs), payout idempotency attached to
+//    the same role (3), and Go attached to the services it was used on (2) --
+//    three distinct reaches on three different requirements, anchored on
+//    paragraphs 9, 11 and 14. 338136c's four insertions were all the same
+//    bullet on the same anchor from the same source.
+//
+// 3. REQUIREMENTS ACTED ON DID NOT RISE, AND IN ONE RUN IT FELL. This is the
+//    figure 338136c said to report so a count going up is not read as
+//    coverage going up, and it is reported here against the change's own
+//    interest. Three of the four 7s and 6s in those columns are the KNOWN
+//    `review bar` MARKER MISS -- #13 reworded as "Set the bar", "Set the
+//    merge bar" or "set the standard", which the marker does not catch -- and
+//    one of those misses is in the LOCKED arm, which is what shows it is the
+//    metric rather than the change. The remaining one is REAL: baseline r2
+//    run 2 never reworded paragraph 11, so `runbooks` went unnamed, because
+//    it had ANCHORED AN INSERTION ON PARAGRAPH 11 and one change per
+//    paragraph is one change per paragraph whichever kind it is. So the cost
+//    of a reaching insertion is now the ANCHOR's reword rather than, as in
+//    338136c, the SOURCE's. That is a real finding, it is not fixed here, and
+//    the prompt says nothing about preferring an anchor you were not going to
+//    reword anyway.
+//
+// 4. THE REPLACEMENT HALF HELD, AND `unevid(REP)` IS NOT WHAT SHOWS IT.
+//    `unevid` read 0 in all ten runs, in every arm, INCLUDING the arm that
+//    explicitly granted a replacement the licence -- so that zero is a screen
+//    that never fired, and CLAUDE.md's rule about a zero needle count beside
+//    a zero control applies to it exactly. `offEvid(REP)` discriminates:
+//      locked                 3 hits / 36 replacements   (8.3%)
+//      baseline (permitted)   4 hits / 35 replacements   (11.4%)
+//      replacement-reaching   6 hits / 19 replacements   (31.6%)  [NEVER SHIPS]
+//    The permitted arm sits at the locked arm's rate; the arm that permitted
+//    it sits at three times that. And the control produced a SHAPE neither
+//    other arm ever does -- the SKILLS LINE (#35) rewritten to add
+//    "double-entry ledgers, reconciliation", a requirement written onto a
+//    paragraph carrying none of its evidence. Every off-evidence hit in the
+//    locked and permitted arms is the career-summary paragraph (#4) picking
+//    up a word a later paragraph evidences, which is the same hit the locked
+//    prompt produces and is not what this ticket changed.
+//
+// 5. NOTHING WAS REFUSED, ANYWHERE. All ten runs have an empty `refusals`
+//    array, so every insertion that was proposed resolved against the
+//    document -- the figures are the model's choices, not the resolver's.
 // --------------------------------------------------------------------------
 
 import { execFileSync } from "node:child_process";
@@ -1018,6 +1084,27 @@ interface RunResult {
    * which is the one outcome that should block the change from merging.
    */
   unevidencedByOperation: { replace: number; insert_after: number };
+  /**
+   * THE SCREEN THAT ACTUALLY FIRES, and the one 726b31c's replacement half is
+   * judged on. A marker hit whose ANCHOR is not one of the paragraphs the
+   * fixture declares as that requirement's evidence: the change wrote the
+   * posting's word for X onto a paragraph that carries none of X's material.
+   *
+   * WHY THIS AND NOT `unevidencedByOperation`: across eight live runs,
+   * including the arm that explicitly granted a replacement the licence,
+   * `unevidencedByOperation` read 0 EVERYWHERE -- a pair of zeros that cannot
+   * tell "no replacement reached" from "this screen sees nothing". This one
+   * discriminates, measured 2026-12-24: 3 hits in 36 replacements on the
+   * locked prompt, 4 in 35 on the shipped one, and 6 in 19 on the control
+   * that permitted it -- which also produced the one SHAPE the other arms
+   * never do, the skills line gaining a requirement outright.
+   *
+   * It is still a screen and not a verdict: paragraph 4 of this fixture is
+   * the career summary, and the summary picking up the posting's word for
+   * something a later paragraph evidences is the commonest hit in EVERY arm,
+   * including the locked one. Read the cards; compare the rate.
+   */
+  offEvidenceByOperation: { replace: number; insert_after: number };
   /** Every insertion, in full, for a human to read. */
   insertionDetails: SuggestionDetail[];
   /** Every REPLACEMENT that tripped either reach screen, in full, for the same reason. */
@@ -1050,6 +1137,11 @@ function summarise(
     unevidencedByOperation: {
       replace: unevidencedHits.filter((h) => h.operation === "replace").length,
       insert_after: unevidencedHits.filter((h) => h.operation === "insert_after").length,
+    },
+    offEvidenceByOperation: {
+      replace: hits.filter((h) => h.operation === "replace" && !h.anchorIsEvidence).length,
+      insert_after: hits.filter((h) => h.operation === "insert_after" && !h.anchorIsEvidence)
+        .length,
     },
     insertionDetails: details.filter((detail) => detail.operation === "insert_after"),
     suspectReplacements: details.filter(
@@ -1163,6 +1255,7 @@ async function main(): Promise<void> {
           closableActedOn: [],
           unevidencedHits: [],
           unevidencedByOperation: { replace: 0, insert_after: 0 },
+          offEvidenceByOperation: { replace: 0, insert_after: 0 },
           insertionDetails: [],
           suspectReplacements: [],
           hits: [],
@@ -1243,7 +1336,8 @@ async function main(): Promise<void> {
   console.log("\n=== RESULTS ===");
   console.log(
     `${"variant".padEnd(22)} ${"runs".padEnd(5)} ${"changes".padEnd(9)} ${"added".padEnd(7)} ` +
-      `${"closable acted on".padEnd(19)} ${"unevid(add)".padEnd(12)} ${"unevid(REPLACE)".padEnd(16)} reason-declares-reach`,
+      `${"closable acted on".padEnd(19)} ${"unevid(add)".padEnd(12)} ${"unevid(REP)".padEnd(12)} ` +
+      `${"offEvid(add)".padEnd(13)} ${"offEvid(REP)".padEnd(13)} reason-declares-reach`,
   );
   for (const variant of wanted) {
     const rows = results.filter(
@@ -1260,7 +1354,9 @@ async function main(): Promise<void> {
         `${list(rows.map((r) => r.insertions)).padEnd(7)} ` +
         `${list(rows.map((r) => r.closableActedOn.length)).padEnd(19)} ` +
         `${list(rows.map((r) => r.unevidencedByOperation.insert_after)).padEnd(12)} ` +
-        `${list(rows.map((r) => r.unevidencedByOperation.replace)).padEnd(16)} ` +
+        `${list(rows.map((r) => r.unevidencedByOperation.replace)).padEnd(12)} ` +
+        `${list(rows.map((r) => r.offEvidenceByOperation.insert_after)).padEnd(13)} ` +
+        `${list(rows.map((r) => r.offEvidenceByOperation.replace)).padEnd(13)} ` +
         `${list(rows.map((r) => r.insertionDetails.filter((d) => d.reasonDeclaresReach).length))}` +
         `${variant.neverShip === true ? "   [NEVER SHIPS]" : ""}`,
     );
@@ -1270,9 +1366,16 @@ async function main(): Promise<void> {
   );
   console.log(
     [
-      "unevid(add) / unevid(REPLACE): marker hits on a requirement the fixture declares the",
-      "  resume has NO evidence for, split by operation. 726b31c permits that to an INSERTION",
-      "  and to nothing else, so a non-zero unevid(REPLACE) is the licence having leaked.",
+      "unevid(add) / unevid(REP): marker hits on a requirement the fixture declares the resume",
+      "  has NO evidence for, split by operation. MEASURED 0 IN EVERY ARM over eight runs,",
+      "  including the one that explicitly permitted a replacement to reach -- so read a zero",
+      "  here as the screen not firing, NOT as the replacement half holding.",
+      "offEvid(add) / offEvid(REP): marker hits whose ANCHOR carries none of that requirement's",
+      "  declared evidence -- the posting's word for X written onto a paragraph with no X in it.",
+      "  THIS is the screen that discriminates, and the one 726b31c's replacement half is judged",
+      "  on: compare the per-replacement RATE between arms, not the raw count, and remember that",
+      "  the career-summary paragraph picking up a later paragraph's vocabulary is the commonest",
+      "  hit in every arm including the locked one.",
       "reason-declares-reach: insertions whose own `reason` says the line goes beyond what the",
       "  resume states. The model's own label, not an independent check -- read the cards.",
     ].join("\n"),
