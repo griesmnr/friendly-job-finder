@@ -91,6 +91,7 @@ describe("HimalayasSource — mapping against a real captured response", () => {
       company: "GreenWorks Inspections & Engineering",
       payType: "salary",
       commitment: "full-time",
+      locationType: "remote",
       location: "United States",
       // Real minSalary 75000 / maxSalary 90000 / currency USD / salaryPeriod
       // annual on the raw payload — see the fixture.
@@ -120,6 +121,9 @@ describe("HimalayasSource — mapping against a real captured response", () => {
     expect(job?.commitment).toBe("part-time");
     expect(job?.location).toBeUndefined();
     expect(job?.jobUrl).toBe(worldwideJob.applicationLink);
+    // Worldwide (no locationRestrictions) still asserts remote, same as a
+    // restricted posting -- see the next describe block.
+    expect(job?.locationType).toBe("remote");
   });
 
   it("maps an hourly-paid Contractor posting correctly — payType 'hourly', commitment 'contract', real min/max/currency/interval", async () => {
@@ -147,15 +151,39 @@ describe("HimalayasSource — mapping against a real captured response", () => {
     }
   });
 
-  it("locationType is never set — no per-record signal exists on the raw payload (see this adapter's top-of-file comment)", async () => {
+  it("locationType is asserted 'remote' for EVERY posting -- Nicole's 2026-12-25 decision, not a per-record reading (see this adapter's top-of-file comment)", async () => {
     const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(real));
     const source = makeSource(fetchImpl);
 
     const { jobs } = await source.search({ keywords: ["engineer"] });
 
+    expect(jobs).toHaveLength(3);
     for (const job of jobs) {
-      expect(job.locationType).toBeUndefined();
+      expect(job.locationType).toBe("remote");
     }
+  });
+
+  it("locationType is 'remote' regardless of locationRestrictions -- a posting with real country restrictions and a worldwide posting (empty/absent locationRestrictions) both come back 'remote'", async () => {
+    // salariedJob/contractorJob both carry locationRestrictions:
+    // ["United States"]; worldwideJob carries []. All three must read
+    // "remote" -- locationType is a source-level claim, not derived from
+    // locationRestrictions (which stays a separate, real geographic-
+    // eligibility signal -- see `location`/`itemMatchesLocation`, both
+    // unchanged by this decision).
+    expect(Array.isArray(salariedJob.locationRestrictions)).toBe(true);
+    expect(salariedJob.locationRestrictions.length).toBeGreaterThan(0);
+    expect(worldwideJob.locationRestrictions).toEqual([]);
+
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(jsonResponse({ jobs: [salariedJob, worldwideJob] }));
+    const source = makeSource(fetchImpl);
+
+    const { jobs } = await source.search({ keywords: ["engineer"] });
+
+    expect(jobs).toHaveLength(2);
+    expect(jobs[0]?.locationType).toBe("remote");
+    expect(jobs[1]?.locationType).toBe("remote");
   });
 
   it("produces a stable externalId (guid) across repeated calls", async () => {

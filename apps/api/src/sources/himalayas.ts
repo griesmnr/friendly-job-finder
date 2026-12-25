@@ -218,24 +218,42 @@ import {
 //    documented enum, not by an observed example -- flagged honestly, same
 //    disclosure ashby.ts's own untested branches make.
 //
-//  - `locationType` IS LEFT UNDEFINED, DELIBERATELY NOT "remote" FOR EVERY
-//    POSTING. Himalayas brands itself as a remote-jobs platform, which
-//    makes "every posting here is remote" tempting to just assert -- but
-//    nothing on the raw payload states a per-posting workplace type at
-//    all, and the live OpenAPI spec's own `/jobs/api/search` parameters
-//    include `worldwide` ("Limit results to worldwide-friendly jobs") as
-//    its own separate filter, implying NOT every posting is open to every
-//    location, which is a real signal against treating the whole catalog
-//    as a uniform "remote" value with no exceptions. `locationRestrictions`
-//    (geographic ELIGIBILITY -- which countries a candidate may be located
-//    in) and `timezoneRestrictions` are real fields, but neither states
+//  - `locationType` IS ASSERTED AS `"remote"` FOR EVERY POSTING -- BY
+//    NICOLE'S DECISION, NOT BY ANYTHING THE PAYLOAD STATES. What the data
+//    actually says, unchanged from this adapter's first pass: nothing on
+//    the raw payload states a per-posting workplace type at all, and the
+//    live OpenAPI spec's own `/jobs/api/search` parameters include
+//    `worldwide` ("Limit results to worldwide-friendly jobs") as its own
+//    separate filter, which is a real signal that not every posting is
+//    open to every LOCATION. `locationRestrictions` (geographic
+//    ELIGIBILITY -- which countries a candidate may be located in, or an
+//    absent/empty array for a worldwide-eligible posting -- see
+//    `itemMatchesLocation` and the `location` field below, both of which
+//    still read it unchanged) and `timezoneRestrictions` are real fields,
+//    but neither one, nor anything else on the payload, states
 //    on-site/remote/hybrid WORKPLACE type, which is what
-//    `NormalizedJob.locationType` means. Rather than assert a claim this
-//    adapter cannot verify off the payload itself, this leaves
-//    `locationType` `undefined` for every Himalayas posting -- the same
-//    "no per-record signal, no guess" discipline greenhouse.ts/
-//    smartrecruiters.ts/workable.ts already apply to fields their own APIs
-//    don't state.
+//    `NormalizedJob.locationType` means. That observation is still true
+//    and is exactly why this was an open question rather than a reading:
+//    an adapter has no business asserting a claim it cannot verify off
+//    its own payload, the same "no per-record signal, no guess"
+//    discipline greenhouse.ts/smartrecruiters.ts/workable.ts apply to
+//    fields their own APIs don't state.
+//
+//    So this is not a per-posting reading -- it is a claim made at the
+//    SOURCE level: Himalayas' entire catalogue is remote work, because
+//    being a remote-jobs board is the board's whole premise, not a
+//    property of any individual listing. Nicole decided, 2026-12-25, to
+//    assert `"remote"` unconditionally rather than leave `locationType`
+//    honest-but-useless, after the PM's measured consequence of leaving
+//    it `undefined`: `compileJobMatcher({ nearLocations: ["Seattle"],
+//    remoteOk: true, ... })` against this adapter's real fixture matched
+//    **0 of 3** postings -- a user who fills in a location (which the
+//    preferences UI actively encourages) and also checks "remote OK"
+//    would see every Himalayas result vanish, the single most likely way
+//    this feature reads as broken. The alternative this decision rejects
+//    is exactly the one the paragraph above still argues for in the
+//    abstract (don't guess); Nicole's call is the one that overrides it
+//    here, deliberately, not a silent reversal of that reasoning.
 //
 //  - `description` is "sanitized HTML" per the live OpenAPI schema, and
 //    confirmed live (120 real postings) to be single-encoded, real markup
@@ -735,9 +753,13 @@ function normalizeItem(item: HimalayasJob): NormalizeResult {
       ? item.locationRestrictions.join("; ")
       : undefined;
 
-  // locationType is deliberately left undefined for every Himalayas
-  // posting -- see top-of-file comment's "locationType IS LEFT UNDEFINED"
-  // finding.
+  // locationType is "remote" for EVERY Himalayas posting, unconditionally
+  // -- not read off anything on this specific record. See top-of-file
+  // comment's "locationType IS ASSERTED AS remote" note for what the
+  // per-posting data actually says (nothing), why this is a source-level
+  // claim rather than a reading, and Nicole's 2026-12-25 decision that
+  // made it one.
+  const locationType: NormalizedJob["locationType"] = "remote";
 
   return {
     ok: true,
@@ -749,6 +771,7 @@ function normalizeItem(item: HimalayasJob): NormalizeResult {
       company,
       payType,
       commitment,
+      locationType,
       location,
       salaryRange,
       jobUrl,

@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   type MatchableJob,
@@ -6,6 +8,19 @@ import {
   makePhraseMatcher,
   passesMinSalary,
 } from "../src/search/filter.js";
+import { HimalayasSource } from "../src/sources/himalayas.js";
+
+/** The same real, live-captured Himalayas fixture himalayas.test.ts uses --
+ * see that file's own top-of-file comment. Loaded here too so this file's
+ * end-to-end matcher test runs against real adapter output, not a
+ * hand-built MatchableJob, for the one case that most needs it (ticket
+ * 865a655's locationType review fix). */
+function loadHimalayasFixture(): { jobs: unknown[] } {
+  const path = fileURLToPath(
+    new URL("./sources/__fixtures__/himalayas-real-response.json", import.meta.url),
+  );
+  return JSON.parse(readFileSync(path, "utf-8")) as { jobs: unknown[] };
+}
 
 // Pure tests of the deterministic live-search filter (ticket 615f83c). No
 // database, no adapters. See src/search/filter.ts for the rules being
@@ -443,6 +458,77 @@ describe("passesMinSalary: Himalayas' real interval literals (ticket 865a655 rev
     expect(
       passesMinSalary({ salaryRange: { min: 40, max: 40, interval: " Hourly " } }, 100_000),
     ).toBe(false);
+  });
+});
+
+// Ticket 865a655, locationType review fix (Nicole's 2026-12-25 decision --
+// see himalayas.ts's top-of-file comment and normalizeItem). The exact
+// end-to-end scenario the opus reviewer measured BEFORE this decision:
+// running this adapter's real fixture through the real compileJobMatcher
+// with a location filled in (as the preferences UI actively encourages)
+// plus remoteOk true matched 0 of 3 postings, because locationType was
+// undefined on every Himalayas job and none of the fixture's titles/
+// locations contain "Seattle". That is the single most likely way this
+// feature would have read as broken to a real user. Asserting
+// `locationType: "remote"` at the source level is what fixes it -- this
+// test runs the REAL adapter, not a hand-built MatchableJob, so it
+// exercises the actual fix, not a restatement of it.
+describe("compileJobMatcher + HimalayasSource end to end (ticket 865a655, locationType review fix)", () => {
+  it("nearLocations + remoteOk:true now matches every Himalayas posting via isConfirmedRemote, where it matched ZERO before locationType was asserted 'remote'", async () => {
+    const fixture = loadHimalayasFixture();
+    const source = new HimalayasSource({
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ jobs: fixture.jobs }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    const { jobs } = await source.search({ keywords: ["engineer"] });
+    expect(jobs).toHaveLength(3);
+
+    const matches = compileJobMatcher({
+      // "Engineer" alone covers 2 of the 3 fixture titles; "Manager"
+      // covers the third ("Manager, Resource Planning & Management
+      // Division") -- both phrases together so rule 1 (TITLE) passes for
+      // all three and rule 2 (LOCATION) is what's actually under test.
+      titleInclude: ["Engineer", "Manager"],
+      nearLocations: ["Seattle"],
+      remoteOk: true,
+    });
+
+    // None of these three real postings' titles/locations mention
+    // "Seattle" -- the ONLY reason any of them can match a "Seattle"
+    // nearLocations filter is isConfirmedRemote admitting a
+    // locationType: "remote" posting, same shared-matcher semantics every
+    // other source already relies on.
+    const matchCount = jobs.filter((job) => matches(job)).length;
+    expect(matchCount).toBeGreaterThan(0);
+    expect(jobs.every((job) => job.locationType === "remote")).toBe(true);
+    for (const job of jobs) {
+      expect(matches(job)).toBe(true);
+    }
+  });
+
+  it("the same scenario with remoteOk:false still does not match on location alone (isConfirmedRemote is additive, not a location override) -- the shared matcher's own semantics for every other source are untouched", async () => {
+    const fixture = loadHimalayasFixture();
+    const source = new HimalayasSource({
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ jobs: fixture.jobs }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    const { jobs } = await source.search({ keywords: ["engineer"] });
+
+    const matches = compileJobMatcher({
+      titleInclude: ["Engineer", "Manager"],
+      nearLocations: ["Seattle"],
+      remoteOk: false,
+    });
+
+    for (const job of jobs) {
+      expect(matches(job)).toBe(false);
+    }
   });
 });
 
