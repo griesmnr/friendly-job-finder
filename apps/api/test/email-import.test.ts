@@ -992,6 +992,44 @@ describe("POST /email-import/scan", () => {
     expect(stored.rows[0].sender_domain).toBe("acme.example");
   });
 
+  // Ticket 6c57824 review: the comment arguing `sender` is stored
+  // verbatim (not NFC-normalised, unlike the derived `sender_domain`) was
+  // previously pinned by nothing but the all-ASCII NUL-strip test above,
+  // which cannot distinguish "verbatim" from "also normalised" --
+  // adding .normalize("NFC") to cleanSender would have kept that test
+  // green. This one actually exercises the claim: an NFD header
+  // (a typed glyph, NOT \u escapes -- so what defends it against the
+  // round-3 mistype is the normalize("NFD") fixed-point assertion below,
+  // which fails loudly if this literal is ever saved as precomposed)
+  // stores with its combining mark UNCOMPOSED in `sender`, while
+  // `sender_domain` -- the bucketing key -- is NFC-recomposed.
+  it("ticket 6c57824: the stored sender is verbatim (NFD intact), while sender_domain is NFC-canonical", async () => {
+    const nfdSenderHeader = "Acme Careers <careers@münchen.example>"; // genuine NFD: "u" + U+0308 COMBINING DIAERESIS
+    const h = await harness([
+      {
+        id: "m-nfd-sender",
+        sender: nfdSenderHeader,
+        subject: "We received your application",
+        receivedAt: daysBefore(3),
+        reading: confirmationReading("Acme", "Backend Engineer"),
+      },
+    ]);
+
+    const response = await scan(h);
+    expect(response.statusCode).toBe(201);
+
+    const stored = await pool.query<{ sender: string; sender_domain: string | null }>(
+      "SELECT sender, sender_domain FROM email_import_messages WHERE user_id = $1 AND gmail_message_id = $2",
+      [h.userId, "m-nfd-sender"],
+    );
+    expect(stored.rows).toHaveLength(1);
+    // Verbatim: byte-identical to the NFD input, not recomposed.
+    expect(stored.rows[0].sender).toBe(nfdSenderHeader);
+    expect(stored.rows[0].sender.normalize("NFD")).toBe(stored.rows[0].sender);
+    // Canonical: the bucketing key recomposed to NFC ("u" + U+0308 -> u-umlaut).
+    expect(stored.rows[0].sender_domain).toBe("münchen.example");
+  });
+
   it("ticket fdeb402: NUL bytes in the classifier's company and role are stripped before storage", async () => {
     const h = await harness([
       {
@@ -1532,9 +1570,17 @@ describe("the per-sender-domain breakdown", () => {
       ["a live delegated IDN TLD (Thai, NFC)", "jobs@บริษัท.ไทย", "บริษัท.ไทย"],
       ["vocalised Arabic (harakat, NFC)", "jobs@مثاَل.عرب", "مثاَل.عرب"],
       [
-        "an ordinary Latin domain in genuine NFD (u + U+0308 COMBINING DIAERESIS, not precomposed \u00fc)",
+        // UPDATED for ticket 6c57824: the HEADER is still genuine NFD
+        // input (u, U+0308 COMBINING DIAERESIS, not precomposed u-umlaut)
+        // -- that part of this row is untouched, still proving `\p{M}`
+        // keeps a decomposed mark from truncating the label. The
+        // EXPECTED domain changed, because it must: senderDomain() now
+        // NFC-normalises before matching (6c57824), and "u" + U+0308 has
+        // a Latin precomposed equivalent (u-umlaut, U+00FC), so the
+        // OUTPUT recomposes to it.
+        "an ordinary Latin domain in genuine NFD (u + U+0308 COMBINING DIAERESIS, not precomposed u-umlaut) -- recomposed on output by ticket 6c57824's NFC normalisation",
         "jobs@münchen.example",
-        "münchen.example",
+        "münchen.example",
       ],
     ];
 
@@ -1542,17 +1588,28 @@ describe("the per-sender-domain breakdown", () => {
       expect(senderDomain(header)).toBe(expectedDomain);
     });
 
-    // THE KILL SHOT, reproduced and REVERSED: round 2's non-identifier
-    // table asserted these two headers produced the SAME domain. They must
-    // now produce DIFFERENT ones -- "examplé" (NFD) is not "example", the
-    // same way "exampld" is not "example". Merging them is the silent,
-    // no-error, no-log-line failure this entire ticket exists to catch.
-    it("an NFD combining mark changes the domain -- it is not interchangeable with the unmarked form", () => {
-      const marked = senderDomain("jobs@acme.examplé"); // "e" + combining acute
+    // THE KILL SHOT, reproduced, REVERSED, then REVERSED AGAIN (ticket
+    // 6c57824). Round 2 wrongly merged these two headers into one
+    // domain; round 3 deliberately made them different, because at the
+    // time nothing could tell "a stray appended mark" apart from "the
+    // domain's own accented last letter," and a visible split beat a
+    // silent merge. 6c57824 removes the ambiguity instead of choosing a
+    // side of it: NFC normalisation makes an NFD-spelled "exampl..."
+    // and an NFC-spelled "exampl..." the SAME string, so they are now,
+    // correctly, the SAME domain again -- not because the merge bug came
+    // back, but because these two spellings never named different
+    // domains to begin with. See the "6c57824" describe block below for
+    // the oracle this is checked against (Unicode's own
+    // canonical-decomposition mapping, not this function's own
+    // normalize() call).
+    it("an NFD combining mark no longer changes the domain -- it is canonically the unmarked letter's accented form", () => {
+      const nfdMarked = "jobs@acme.examplé"; // "e" + COMBINING ACUTE ACCENT, explicit
+      const nfcMarked = "jobs@acme.examplé"; // precomposed e-acute, U+00E9, explicit
       const unmarked = senderDomain("jobs@acme.example");
       expect(unmarked).toBe("acme.example");
-      expect(marked).toBe("acme.examplé");
-      expect(marked).not.toBe(unmarked);
+      expect(senderDomain(nfdMarked)).toBe("acme.examplé");
+      expect(senderDomain(nfcMarked)).toBe("acme.examplé");
+      expect(senderDomain(nfdMarked)).not.toBe(unmarked);
     });
 
     // THE THIRD ORACLE CATEGORY the review asked for: `isDomainIdentifierChar`
@@ -1597,14 +1654,34 @@ describe("the per-sender-domain breakdown", () => {
     it.each(combiningMarkSamples)(
       "a combining mark (%s) is PRESERVED in continuation position, attached to the character before it",
       (ch) => {
-        expect(senderDomain(`Acme HR <careers@ac${ch}me.example>`)).toBe(`ac${ch}me.example`);
+        // UPDATED for ticket 6c57824: senderDomain() now NFC-normalises its
+        // input before matching, so the expectation is "the NFC form of the
+        // naive concatenation," not "byte-identical to it." For five of
+        // these six samples that is the SAME thing (none has a Latin
+        // precomposed equivalent to recompose into), but U+0301 COMBINING
+        // ACUTE ACCENT does -- "c" + U+0301 canonically composes to LATIN
+        // SMALL LETTER C WITH ACUTE (U+0107). Using .normalize("NFC") to
+        // build the expectation here is fine for THIS test, whose subject
+        // is the character-class/positional rule (unchanged, out of scope
+        // for 6c57824) -- it is not standing in for NFC's own correctness,
+        // which is established independently (from Unicode's decomposition
+        // mapping, not from this function) in the "6c57824" describe block
+        // below.
+        expect(senderDomain(`Acme HR <careers@ac${ch}me.example>`)).toBe(
+          `ac${ch}me.example`.normalize("NFC"),
+        );
       },
     );
 
     it.each(combiningMarkSamples)(
       "a combining mark (%s) is PRESERVED in final position, attached to the character before it",
       (ch) => {
-        expect(senderDomain(`Acme HR <careers@acme${ch}.example>`)).toBe(`acme${ch}.example`);
+        // Same update and same reasoning as the continuation-position case
+        // above: U+0301 after "e" recomposes to LATIN SMALL LETTER E WITH
+        // ACUTE (U+00E9); the other five samples are unaffected.
+        expect(senderDomain(`Acme HR <careers@acme${ch}.example>`)).toBe(
+          `acme${ch}.example`.normalize("NFC"),
+        );
       },
     );
 
@@ -1631,6 +1708,133 @@ describe("the per-sender-domain breakdown", () => {
     // three rounds of this ticket were raised over -- trailing junk, and a
     // junk/mark character with NOTHING valid before it at all. Asserting a
     // value here would pin behaviour nobody has reviewed as correct.
+    //
+    // RE-EXAMINED, STILL NOT PINNED (ticket 6c57824, which was dispatched
+    // partly to decide this rather than just patch it). NFC normalisation
+    // does not touch this case at all: "sub.<junk>acme.example" is not two
+    // normalisation forms of one name, it is a byte that is not a domain
+    // character sitting between two dots, and no amount of composing
+    // combining marks changes that. A real fix would have to change what
+    // "the domain" MEANS when the unanchored match finds a short, complete,
+    // valid prefix ("sub") before reaching a corrupted continuation of a
+    // longer one ("sub.acme.example") -- e.g. search for the LONGEST
+    // dot-joined run reachable from "@" rather than the first, or treat an
+    // incomplete trailing remainder as grounds to return null instead of a
+    // truncated prefix. Every one of those is a change to the MATCHING
+    // STRATEGY itself -- the extraction shape -- which this ticket's scope
+    // explicitly puts out of bounds ("settled across three rounds...
+    // verified at codepoint level"). It is also a genuinely harder call than
+    // NFC: unlike "examplé" vs "example" + a mark (which Unicode itself
+    // defines as the same string), there is no external authority saying
+    // whether "sub.<junk>acme.example" more likely denotes "sub" with
+    // trailing garbage or "sub.acme.example" with one corrupted byte in the
+    // middle -- both are guesses about intent, not a canonicalisation. A
+    // test asserting either answer would be pinning a guess, which is worse
+    // than pinning nothing, so this stays an open, argued non-decision
+    // rather than a patch: still correct per 036c3c6's reviewer, for a
+    // reason that still holds after this ticket's own re-examination.
+  });
+
+  describe("ticket 6c57824: NFC normalisation makes canonically-equal domains bucket together", () => {
+    // ORACLE: Unicode's own canonical-equivalence definition, not
+    // senderDomain()'s regex and not a call to .normalize() used to DERIVE
+    // the expected answer -- that would be the restatement trap this ticket
+    // was dispatched to avoid repeating one layer out (036c3c6's three
+    // review rounds each shipped a property test that could only catch
+    // "implementation drifted from the rule," never "the rule is wrong").
+    //
+    // LATIN SMALL LETTER E WITH ACUTE (U+00E9) has a canonical decomposition
+    // to LATIN SMALL LETTER E (U+0065) + COMBINING ACUTE ACCENT (U+0301) --
+    // a mapping recorded in the Unicode Character Database itself, not
+    // computed by this codebase or by String.prototype.normalize. LATIN
+    // SMALL LETTER N WITH TILDE (U+00F1) decomposes the same way, to "n"
+    // (U+006E) + COMBINING TILDE (U+0303). Two spellings related by exactly
+    // that mapping are canonically equivalent BY DEFINITION, independent of
+    // whether this function (or any function) normalises anything.
+    //
+    // IDNA2008 (RFC 5891 section 5.2) goes further and REQUIRES an
+    // internationalised domain label to be NFC before it is used or
+    // compared at all -- so "these two headers name the same domain" is not
+    // a preference this test is asserting, it is the rule the DNS itself
+    // applies to IDN labels.
+    //
+    // Every fixture below is built with an explicit `\uXXXX` escape for
+    // every non-ASCII code point -- NEVER by typing an accented character
+    // directly into this source file as a literal glyph. That is the exact
+    // shape of the mistake this ticket's dispatch names: round 3 of
+    // 036c3c6 typed a "m\u00fcnchen" row meant to exercise a decomposed
+    // sequence, but typed the precomposed "\u00fc" instead, and it read
+    // back looking identical in every editor and every diff while testing
+    // no combining mark at all, for three review rounds.
+    const pairs: ReadonlyArray<
+      [label: string, nfcForm: string, nfdForm: string, baseLetter: string]
+    > = [
+      [
+        "LATIN SMALL LETTER E WITH ACUTE (U+00E9) vs e (U+0065) + COMBINING ACUTE ACCENT (U+0301)",
+        "acme.caf\u00e9.example",
+        "acme.cafe\u0301.example",
+        "e",
+      ],
+      [
+        "LATIN SMALL LETTER N WITH TILDE (U+00F1) vs n (U+006E) + COMBINING TILDE (U+0303)",
+        "acme.ma\u00f1ana.example",
+        "acme.man\u0303ana.example",
+        "n",
+      ],
+    ];
+
+    it.each(pairs)(
+      "fixture check (%s): the NFC and NFD forms are a genuine canonical pair, not a mistyped one",
+      (_label, nfcForm, nfdForm, baseLetter) => {
+        // The NFD form carries one extra UTF-16 unit: the precomposed
+        // letter became two code points (base letter + combining mark).
+        expect(nfdForm.length).toBe(nfcForm.length + 1);
+        // The NFC fixture is already in NFC (nothing left to compose) and
+        // is NOT already NFD (it has something to decompose) -- so it is
+        // genuinely precomposed, not an ASCII row that happens to pass by
+        // not exercising a mark at all.
+        expect(nfcForm.normalize("NFC")).toBe(nfcForm);
+        expect(nfcForm.normalize("NFD")).not.toBe(nfcForm);
+        // The NFD fixture is already fully decomposed, by its own
+        // normalize("NFD") (a true fixed point -- confirms there is
+        // nothing FURTHER to decompose, not merely that it differs from
+        // the NFC form).
+        expect(nfdForm.normalize("NFD")).toBe(nfdForm);
+        // The NFC fixture contains NO combining mark at all, and the NFD
+        // fixture contains EXACTLY ONE -- checked by Unicode category, not
+        // by eye and not by a hardcoded index (so a typo in a position
+        // literal cannot silently pass).
+        const nfcMarks = [...nfcForm].filter((ch) => /\p{M}/u.test(ch));
+        const nfdMarks = [...nfdForm].filter((ch) => /\p{M}/u.test(ch));
+        expect(nfcMarks.length).toBe(0);
+        expect(nfdMarks.length).toBe(1);
+        // That one mark sits immediately after the stated base letter --
+        // confirming it is attached to the right character, not floating
+        // somewhere else in the string by accident of construction.
+        const markIndex = [...nfdForm].findIndex((ch) => /\p{M}/u.test(ch));
+        expect([...nfdForm][markIndex - 1]).toBe(baseLetter);
+        // The one place this check uses .normalize() to relate the two
+        // fixtures to each other -- and it is verifying the FIXTURE'S OWN
+        // consistency (that this pair really is the canonical pair the
+        // table above claims), not building the value senderDomain() is
+        // asserted to return below, which is a separate, independently
+        // typed literal in a different test.
+        expect(nfdForm.normalize("NFC")).toBe(nfcForm);
+      },
+    );
+
+    it.each(pairs)(
+      "%s: NFC-precomposed and NFD-decomposed headers bucket to the SAME literal domain",
+      (_label, nfcForm, nfdForm) => {
+        // nfcForm is typed directly in the table above from an explicit
+        // \u00e9 / \u00f1 escape -- it is not derived here by calling
+        // .normalize() on nfdForm. Asserting BOTH inputs against this one
+        // independently-constructed literal is what "canonically-equal
+        // domains bucket together" means operationally.
+        expect(senderDomain(`careers@${nfcForm}`)).toBe(nfcForm);
+        expect(senderDomain(`careers@${nfdForm}`)).toBe(nfcForm);
+      },
+    );
   });
 
   // Ticket 77ee545: classifyEmailImportMessages buckets "no domain at all"
