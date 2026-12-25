@@ -214,6 +214,34 @@ export function isConfirmedRemote(job: Pick<NormalizedJob, "location" | "locatio
 const STANDARD_WORK_HOURS_PER_YEAR = 2080;
 const MONTHS_PER_YEAR = 12;
 const WEEKS_PER_YEAR = 52;
+const FORTNIGHTS_PER_YEAR = WEEKS_PER_YEAR / 2;
+
+/**
+ * Himalayas' own `salaryPeriod` enum, carried through unchanged by
+ * himalayas.ts's mapSalaryRange (NormalizedJob.salaryRange.interval is
+ * "as the source itself wrote it, not normalized into a closed enum" --
+ * see that field's doc comment in sources/types.ts -- so this file, not
+ * the adapter, is where these five words get annualized). Found by
+ * review on ticket 865a655: none of `"annual"`/`"hourly"`/`"monthly"`/
+ * `"weekly"`/`"fortnightly"` matched `"pa"`/`"ph"`, ASHBY_STYLE_INTERVAL
+ * (`"year"`/`"month"`/`"week"`/`"hour"`, no "-ly"), or LEVER_STYLE_INTERVAL
+ * -- so `annualMultiplierForInterval` returned `null` for EVERY Himalayas
+ * posting, and `passesMinSalary` returns `true` on `null` (treating a real,
+ * correct, present salary as if it were simply absent). Measured on the
+ * ticket's own real fixture: a $200,000 floor admitted both a
+ * $75,000-$90,000/"annual" posting and a $75-$95/"hourly" one. Verified
+ * against the live OpenAPI spec (himalayas.app/docs/openapi.json): this is
+ * the complete, closed `salaryPeriod` enum -- there is no sixth value to
+ * account for. `fortnightly` annualizes at 26/year (WEEKS_PER_YEAR / 2) --
+ * the only one of the five with no existing per-year constant above it.
+ */
+const HIMALAYAS_PERIOD_MULTIPLIER: Record<string, number> = {
+  annual: 1,
+  hourly: STANDARD_WORK_HOURS_PER_YEAR,
+  monthly: MONTHS_PER_YEAR,
+  weekly: WEEKS_PER_YEAR,
+  fortnightly: FORTNIGHTS_PER_YEAR,
+};
 
 /** Ashby's free-text interval, e.g. `"1 YEAR"`, `"1 MONTH"` (real data --
  * see ashby.ts's mapSalaryRange comment). Parsed generically as "<count>
@@ -300,6 +328,12 @@ const UNITS_PER_YEAR: Record<string, number> = {
  *    the committed fixtures). A bare unit name is exactly as unambiguous
  *    as "1 <unit>" -- it was only ever unrecognized because the old regex
  *    required a leading count -- so it annualizes with count=1.
+ *  - Himalayas' `salaryPeriod` enum (ticket 865a655, review fix), carried
+ *    through unchanged by himalayas.ts's mapSalaryRange: `"annual"`,
+ *    `"hourly"`, `"monthly"`, `"weekly"`, `"fortnightly"` -- see
+ *    `HIMALAYAS_PERIOD_MULTIPLIER`'s own doc comment for why none of the
+ *    existing patterns above already covered these ("annual" is not
+ *    "year"; "hourly" is not "hour" or "ph").
  *  - Lever's free-text `"per-<unit>-salary"` (ticket 1d9d78b; see
  *    lever.ts's mapSalaryRange/mapPayType): `"per-year-salary"` is the
  *    only value any real board checked has sent, but `"per-month-salary"`/
@@ -316,6 +350,9 @@ function annualMultiplierForInterval(interval: string | undefined): number | nul
 
   if (trimmed === "pa") return 1;
   if (trimmed === "ph") return STANDARD_WORK_HOURS_PER_YEAR;
+
+  const himalayasMultiplier = HIMALAYAS_PERIOD_MULTIPLIER[trimmed];
+  if (himalayasMultiplier !== undefined) return himalayasMultiplier;
 
   const ashbyMatch = ASHBY_STYLE_INTERVAL.exec(trimmed);
   if (ashbyMatch) {

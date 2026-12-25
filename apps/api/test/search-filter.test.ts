@@ -352,6 +352,100 @@ describe("passesMinSalary: real per-adapter interval literals (ticket 1d9d78b)",
   });
 });
 
+// Ticket 865a655 review fix: Himalayas' real `salaryPeriod` enum
+// ("annual"/"hourly"/"monthly"/"weekly"/"fortnightly") matched NONE of
+// "pa"/"ph", ASHBY_STYLE_INTERVAL ("year"/"month"/"week"/"hour", no
+// "-ly"), or LEVER_STYLE_INTERVAL -- so annualMultiplierForInterval
+// returned null for every Himalayas posting and passesMinSalary admitted
+// it regardless of the threshold, PERMISSIVELY: a $200,000 floor let
+// through a real $75,000-$90,000/"annual" posting and a real
+// $75-$95/"hourly" one (measured by running the adapter's own real
+// fixture, test/sources/__fixtures__/himalayas-real-response.json,
+// through compileJobMatcher). The two cases below are exactly those two
+// real fixture postings' numbers, not synthetic stand-ins.
+describe("passesMinSalary: Himalayas' real interval literals (ticket 865a655 review fix)", () => {
+  it("Himalayas' real 'annual' (the Professional Engineer Civil fixture posting: $75,000-$90,000) is excluded by a $200,000 floor -- unrecognized before this fix, which silently admitted it", () => {
+    expect(
+      passesMinSalary(
+        { salaryRange: { min: 75_000, max: 90_000, currency: "USD", interval: "annual" } },
+        200_000,
+      ),
+    ).toBe(false);
+  });
+
+  it("Himalayas' real 'hourly' (the Principal Software Systems Engineer fixture posting: $75-$95/hr) is excluded by a $200,000 floor -- unrecognized before this fix, which silently admitted it", () => {
+    // $95/hour * 2,080 == $197,600/year -- still below $200,000.
+    expect(
+      passesMinSalary(
+        { salaryRange: { min: 75, max: 95, currency: "USD", interval: "hourly" } },
+        200_000,
+      ),
+    ).toBe(false);
+  });
+
+  it("Himalayas' 'annual'/'hourly'/'monthly'/'weekly'/'fortnightly' all annualize correctly in BOTH directions, not just toward exclusion", () => {
+    // annual: at the threshold passes, one dollar under fails.
+    expect(
+      passesMinSalary({ salaryRange: { min: 100_000, max: 100_000, interval: "annual" } }, 100_000),
+    ).toBe(true);
+    expect(
+      passesMinSalary({ salaryRange: { min: 99_999, max: 99_999, interval: "annual" } }, 100_000),
+    ).toBe(false);
+
+    // hourly: $50/hour * 2,080 == $104,000/year.
+    expect(
+      passesMinSalary({ salaryRange: { min: 50, max: 50, interval: "hourly" } }, 100_000),
+    ).toBe(true);
+    expect(
+      passesMinSalary({ salaryRange: { min: 40, max: 40, interval: "hourly" } }, 100_000),
+    ).toBe(false);
+
+    // monthly: $10,000/month * 12 == $120,000/year.
+    expect(
+      passesMinSalary({ salaryRange: { min: 10_000, max: 10_000, interval: "monthly" } }, 100_000),
+    ).toBe(true);
+    expect(
+      passesMinSalary({ salaryRange: { min: 3_000, max: 3_000, interval: "monthly" } }, 100_000),
+    ).toBe(false);
+
+    // weekly: $2,500/week * 52 == $130,000/year.
+    expect(
+      passesMinSalary({ salaryRange: { min: 2_500, max: 2_500, interval: "weekly" } }, 100_000),
+    ).toBe(true);
+    expect(
+      passesMinSalary({ salaryRange: { min: 1_000, max: 1_000, interval: "weekly" } }, 100_000),
+    ).toBe(false);
+
+    // fortnightly: $5,000/fortnight * 26 == $130,000/year.
+    expect(
+      passesMinSalary(
+        { salaryRange: { min: 5_000, max: 5_000, interval: "fortnightly" } },
+        100_000,
+      ),
+    ).toBe(true);
+    expect(
+      passesMinSalary(
+        { salaryRange: { min: 2_000, max: 2_000, interval: "fortnightly" } },
+        100_000,
+      ),
+    ).toBe(false);
+  });
+
+  it("is case-insensitive and tolerant of surrounding whitespace, same as every other recognized interval", () => {
+    // $50/hour * 2,080 == $104,000/year -- above the $100,000 threshold.
+    // If case/whitespace handling broke (interval fell through to
+    // unrecognized), this would ALSO read true, but for the wrong
+    // ("don't know, don't exclude") reason -- see the next assertion,
+    // which only passes if "Hourly" was actually recognized and annualized.
+    expect(
+      passesMinSalary({ salaryRange: { min: 50, max: 50, interval: " Hourly " } }, 100_000),
+    ).toBe(true);
+    expect(
+      passesMinSalary({ salaryRange: { min: 40, max: 40, interval: " Hourly " } }, 100_000),
+    ).toBe(false);
+  });
+});
+
 describe("compileJobMatcher", () => {
   it("TRUE POSITIVES: a title matching any of several phrases passes", () => {
     const matches = compileJobMatcher({
