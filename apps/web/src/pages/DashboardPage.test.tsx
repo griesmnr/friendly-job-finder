@@ -8622,6 +8622,100 @@ describe("DashboardPage", () => {
             vi.useRealTimers();
           }
         });
+
+        it("does NOT show the stale load error when a LATER click's status check succeeds and finishes BEFORE the mount-time request's own timeout fires (reverse-ordering review fix)", async () => {
+          // The reviewer's probe for the ordering FIX 1 left open. FIX 1
+          // closed failure -> success (mount fails first, a later success
+          // clears it). This is the REVERSE: the mount-time
+          // loadSearchStatus is STILL IN FLIGHT (hung, not yet timed out)
+          // when the user clicks "Run search now" -- ordinary, since the
+          // status area is blank and nothing tells them to wait. The
+          // click's own pollSearchStatus call succeeds immediately and
+          // renders the real status line. ONLY THEN does the mount
+          // request's own REQUEST_TIMEOUT_MS fire. Before the fix, nothing
+          // stopped that timeout from writing `searchStatusLoadFailed(true)`
+          // afterward -- producing the identical stacked-row defect, just
+          // reached through the other ordering. A guard on
+          // `pollLoopActiveRef` alone does not fix this: that poll loop
+          // has already finished and released the ref (a single completed
+          // run) by the time the mount call's timeout fires.
+          vi.useFakeTimers({ shouldAdvanceTime: true });
+          try {
+            const oneRow: ListApplicationsResponse = {
+              applications: [
+                makeApplication({ id: "app-1", company: "Acme Co", role: "Engineer" }),
+              ],
+              pagination: { limit: 20, offset: 0, total: 1 },
+            };
+            const completedRun = makeSearchRun({ newApplicationCount: 2 });
+
+            // Call #1 to /search/status is the mount-time load -- hangs
+            // until its own signal aborts. Every call after that is the
+            // click's own poll (and any live-update refetch it triggers)
+            // -- answers immediately and successfully.
+            let searchStatusCallCount = 0;
+            const fetchMock = vi
+              .fn()
+              .mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+                const url = typeof input === "string" ? input : input.toString();
+                if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+                  return Promise.resolve(preferencesResponse());
+                }
+                if (url.includes("/applications") && !url.includes("/tailored-resume")) {
+                  return Promise.resolve(jsonResponse(oneRow));
+                }
+                if (url.includes("/search/run")) {
+                  return Promise.resolve(jsonResponse({ started: true }, 202));
+                }
+                if (url.includes("/search/status")) {
+                  searchStatusCallCount += 1;
+                  if (searchStatusCallCount === 1) {
+                    return hangingResponse(init?.signal);
+                  }
+                  return Promise.resolve(
+                    jsonResponse(statusResponse({ running: false, lastRun: completedRun })),
+                  );
+                }
+                return Promise.resolve(jsonResponse(oneRow));
+              });
+            vi.stubGlobal("fetch", fetchMock);
+
+            render(<DashboardPage />);
+
+            await waitFor(() => {
+              expect(screen.getByTestId("application-list")).toBeInTheDocument();
+            });
+            // Mount-time load is still hung at this point -- no time has
+            // been advanced yet, so REQUEST_TIMEOUT_MS has not fired.
+            expect(screen.queryByTestId("search-status-load-error")).not.toBeInTheDocument();
+
+            // The click happens INSIDE the mount call's still-open timeout
+            // window -- this is the ordering the fix is about.
+            fireEvent.click(screen.getByTestId("run-search-now-button"));
+
+            // The click's own status check succeeds and finishes FIRST --
+            // the real status line appears while the mount call is still
+            // hanging, unresolved.
+            await waitFor(() => {
+              expect(screen.getByTestId("search-status-last-run")).toHaveTextContent("Found 2 new");
+            });
+            expect(screen.getByTestId("run-search-now-button")).not.toBeDisabled();
+            expect(screen.queryByTestId("search-status-load-error")).not.toBeInTheDocument();
+
+            // NOW the mount-time request's own REQUEST_TIMEOUT_MS fires --
+            // proven at the 600,000ms scale, not just past the 15s budget.
+            await advanceInChunks(600_000, 5000);
+
+            // THE REGRESSION: without the fix, this write of
+            // `searchStatusLoadFailed(true)` happens unconditionally, and
+            // the stale error renders directly beside the real, already-
+            // successful status line above it.
+            expect(screen.queryByTestId("search-status-load-error")).not.toBeInTheDocument();
+            expect(screen.getByTestId("search-status-last-run")).toHaveTextContent("Found 2 new");
+          } finally {
+            vi.useRealTimers();
+          }
+        });
       });
     });
 
