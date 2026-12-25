@@ -351,8 +351,23 @@ function annualMultiplierForInterval(interval: string | undefined): number | nul
   if (trimmed === "pa") return 1;
   if (trimmed === "ph") return STANDARD_WORK_HOURS_PER_YEAR;
 
-  const himalayasMultiplier = HIMALAYAS_PERIOD_MULTIPLIER[trimmed];
-  if (himalayasMultiplier !== undefined) return himalayasMultiplier;
+  // `Object.hasOwn` and not a bare lookup: this is the only place in this
+  // file that indexes a `Record<string, number>` with ARBITRARY upstream
+  // text. `UNITS_PER_YEAR` below has the identical shape but is reachable
+  // only through `ASHBY_STYLE_INTERVAL`, so it is never exposed to one.
+  // Without the guard, an interval spelled `constructor` or `__proto__`
+  // reads the prototype chain, returns a function/object that is
+  // `!== undefined`, makes `max * multiplier` NaN, and -- since
+  // `NaN >= floor` is false -- WRONGLY EXCLUDES the posting. That directly
+  // contradicts this function's own contract below: `null` means "don't
+  // know", explicitly NOT "treat as zero (which would wrongly exclude
+  // every posting with an unrecognized interval)". Only those two keys
+  // reach it, because `trimmed` is already lower-cased and every other
+  // prototype member is mixed-case (`toString` arrives as `tostring`,
+  // which is correctly absent). Found by the opus reviewer of 865a655.
+  if (Object.hasOwn(HIMALAYAS_PERIOD_MULTIPLIER, trimmed)) {
+    return HIMALAYAS_PERIOD_MULTIPLIER[trimmed];
+  }
 
   const ashbyMatch = ASHBY_STYLE_INTERVAL.exec(trimmed);
   if (ashbyMatch) {

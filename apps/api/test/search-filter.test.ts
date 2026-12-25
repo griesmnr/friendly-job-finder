@@ -379,6 +379,36 @@ describe("passesMinSalary: real per-adapter interval literals (ticket 1d9d78b)",
 // through compileJobMatcher). The two cases below are exactly those two
 // real fixture postings' numbers, not synthetic stand-ins.
 describe("passesMinSalary: Himalayas' real interval literals (ticket 865a655 review fix)", () => {
+  // Second review round: the lookup added above was an UNGUARDED index into
+  // a `Record<string, number>`, and it is the only one in this file reading
+  // arbitrary upstream text. `constructor` and `__proto__` reached the
+  // prototype chain and returned a function/object that is `!== undefined`,
+  // so `max * multiplier` became NaN and `NaN >= floor` is false -- the
+  // posting was WRONGLY EXCLUDED, contradicting the documented contract that
+  // an unrecognized interval means "don't know", never "treat as zero".
+  // Only these two keys reach it: `trimmed` is already lower-cased, so every
+  // other prototype member arrives mixed-case and is correctly absent.
+  it.each(["constructor", "__proto__"])(
+    "treats the prototype-chain key %j as an UNRECOGNIZED interval (kept, not excluded) -- it must not resolve to a multiplier",
+    (hostileInterval) => {
+      expect(
+        passesMinSalary(
+          { salaryRange: { min: 500, max: 1_000, currency: "USD", interval: hostileInterval } },
+          100_000,
+        ),
+      ).toBe(true);
+    },
+  );
+
+  it("still treats a genuinely unknown period as 'don't know' (kept), so the guard did not become a blanket exclude", () => {
+    expect(
+      passesMinSalary(
+        { salaryRange: { min: 500, max: 1_000, currency: "USD", interval: "biweekly" } },
+        100_000,
+      ),
+    ).toBe(true);
+  });
+
   it("Himalayas' real 'annual' (the Professional Engineer Civil fixture posting: $75,000-$90,000) is excluded by a $200,000 floor -- unrecognized before this fix, which silently admitted it", () => {
     expect(
       passesMinSalary(
