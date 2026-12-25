@@ -1150,6 +1150,59 @@ describe("the per-sender-domain breakdown", () => {
     expect(senderDomain("no address here")).toBe(null);
     expect(senderDomain("")).toBe(null);
   });
+
+  // Ticket 77ee545: classifyEmailImportMessages buckets "no domain at all"
+  // (senderDomain() returned null) under a sentinel key so it can share one
+  // Map<string, ...> with every real domain string. senderDomain() does not
+  // require a TLD -- it only lowercases and strips trailing punctuation --
+  // so an address like "careers@null" really does produce the plain
+  // four-character domain string "null". If the sentinel were that same
+  // string, this test's two buckets would silently merge into one.
+  it("keeps the no-domain bucket apart from a sender domain that is literally the text null", async () => {
+    const h = await harness([
+      {
+        id: "m-no-address",
+        // No "@" anywhere, so senderDomain() returns null -- this message
+        // belongs in the no-domain bucket.
+        sender: "No Reply Department",
+        subject: "A note with no address to parse",
+        receivedAt: daysBefore(2),
+        reading: digestReading(),
+      },
+      {
+        id: "m-domain-is-null",
+        // senderDomain() returns the literal string "null" here -- a real
+        // domain, not the absence of one.
+        sender: "Careers <careers@null>",
+        subject: "We received your application",
+        receivedAt: daysBefore(1),
+        reading: confirmationReading("Nullco", "Engineer"),
+      },
+    ]);
+
+    const body = (await scan(h)).json();
+    const senderDomainsBody = body.senderDomains as Array<{ domain: string | null }>;
+    const byDomain = new Map(senderDomainsBody.map((entry) => [entry.domain, entry]));
+
+    // Exactly two buckets -- not the one a collision would leave, and not a
+    // spurious third either.
+    expect(senderDomainsBody).toHaveLength(2);
+    // The no-address message landed in the null-domain bucket, alone.
+    expect(byDomain.get(null)).toMatchObject({
+      candidates: 0,
+      uncertain: 0,
+      notApplication: 1,
+      total: 1,
+    });
+    // The "careers@null" message landed in its OWN bucket, keyed by the real
+    // string "null" -- not merged into the bucket above.
+    expect(byDomain.get("null")).toMatchObject({
+      candidates: 1,
+      uncertain: 0,
+      notApplication: 0,
+      total: 1,
+    });
+  });
 });
 
 // ---------------------------------------------------------------------------

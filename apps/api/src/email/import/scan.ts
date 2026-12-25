@@ -1492,7 +1492,35 @@ function classifyEmailImportMessages(
   );
 
   for (const message of messages) {
-    const key = message.senderDomain ?? " null";
+    // SENTINEL KEY for "no domain at all" (senderDomain() above returned
+    // null), so one Map<string, ...> can hold that bucket alongside every
+    // real domain string without the two colliding. A plain "null" would NOT
+    // be safe here: senderDomain() only lowercases and strips trailing
+    // punctuation, it never requires a TLD, so an address like
+    // "careers@null" really does produce the four-character domain string
+    // "null" (see the "keeps the no-domain bucket apart from a sender domain
+    // that is literally the text null" test in email-import.test.ts).
+    // Prefixing with U+0000 rules that out: `message` here is always a row
+    // read back from Postgres (all three callers go through
+    // listEmailImportMessagesForScan / listApplicationVerdictMessagesForUser
+    // in ./store.ts), and sender_domain is a `text` column (migration
+    // 1798100000000, line 209) -- Postgres cannot store a NUL in `text`
+    // (SQLSTATE 22021, same error search/run.ts's stripNul cites at its own
+    // ingestion point), so `message.senderDomain` provably never contains
+    // one. It is the engine enforcing this, not the From header: senderDomain()
+    // itself does NOT reject a NUL in its input, it would simply pass one
+    // through into a domain string if ever handed one directly. That is the
+    // same property the ORIGINAL literal-NUL sentinel relied on; this is
+    // just the first time it has been written down.
+    //
+    // Written as the \u0000 ESCAPE, not a literal NUL byte, on purpose
+    // (ticket 77ee545). Same runtime string either way -- the collision
+    // guarantee above is unchanged by this -- but a literal NUL on disk made
+    // this file read as binary to GNU grep and to `rtk`'s filters, which is
+    // the trap CLAUDE.md's RTK section tells every agent to work around with
+    // `-a` without ever explaining why. Keep this an escape; do not
+    // "simplify" it back to a raw NUL character in the source.
+    const key = message.senderDomain ?? "\u0000null";
     let bucket = byDomain.get(key);
     if (bucket === undefined) {
       bucket = {
