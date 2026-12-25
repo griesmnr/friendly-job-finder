@@ -1,4 +1,8 @@
-**Research snapshot as of 2026-12-15 (commit `da13d31`).** This document describes the repository as it was then. Several present-tense claims about `apps/api` are no longer true — the .docx engine described here as nonexistent has since been built. See tickets `7506927` (comments #2–#5) and `5a9f908` for what has changed since.
+**Research snapshot as of 2026-12-15 (commit `da13d31`).** This document
+describes the repository as it was then. Several present-tense claims about
+`apps/api` are no longer true — the .docx engine described here as
+nonexistent has since been built. See tickets `7506927` (comments #2–#5) and
+`5a9f908` for what has changed since.
 
 ---
 
@@ -47,17 +51,13 @@ The constraints, in the order they matter:
 4. **Some documents must be refused outright**, not edited and hoped for:
    tracked changes and content controls. A preflight classifier is required.
 
-   *Implementation note:* `preflight.mjs` tests
-   `/<w:(ins|del)\b/`, which catches those two
-   elements including attributed forms, but checks
-   **none** of `w:moveFrom`, `w:moveTo`,
-   `w:rPrChange` or `w:pPrChange`; and separately,
-   its content-control test is a bare `/<w:sdt>/`
-   which misses any attributed `<w:sdt ...>` and
-   misses `w:sdtContent` entirely. No fixture in
-   this spike contains tracked changes at all, so
-   this constraint was reasoned, never measured.
-   See ticket `5a9f908` for the real
+   *Implementation note:* `preflight.mjs` tests `/<w:(ins|del)\b/`, which
+   catches those two elements including attributed forms, but checks **none**
+   of `w:moveFrom`, `w:moveTo`, `w:rPrChange` or `w:pPrChange`; and
+   separately, its content-control test is a bare `/<w:sdt>/` which misses
+   any attributed `<w:sdt ...>` and misses `w:sdtContent` entirely. No
+   fixture in this spike contains tracked changes at all, so this constraint
+   was reasoned, never measured. See ticket `5a9f908` for the real
    implementation.
 5. **"Opens in Microsoft Word" was not verified in this container** — there
    is no Word and no LibreOffice here. See *What this spike could not
@@ -212,21 +212,19 @@ Three separate problems, all real:
   nothing reports it. Fixed by addressing edits as `{part, paragraphIndex}`.
 
 ### 5. Google Docs export — `5-google-docs-export.docx`
-**Hand-built synthetic imitation** of Google Docs' export habits
-(built from `build-fixtures.mjs` lines 355–424 with no source
-document). Google's habits differ from Word's: no `w:rsid*`
-attributes, no `w:proofErr`, a full explicit `<w:rPr>` written on
-every single run, `xml:space="preserve"` on nearly every `<w:t>`,
-and a split at every formatting boundary.
-**Result: all three edits applied, clean, and the easiest shape to
-handle correctly** — Google does not split mid-word, so the census
-showed zero mid-word boundaries against nine across the Word-shaped
-fixtures.
+**Hand-built synthetic imitation** of Google Docs' export habits (built from
+`build-fixtures.mjs` lines 355–424 with no source document). Google's habits
+differ from Word's: no `w:rsid*` attributes, no `w:proofErr`, a full explicit
+`<w:rPr>` written on every single run, `xml:space="preserve"` on nearly every
+`<w:t>`, and a split at every formatting boundary.
+**Result: all three edits applied, clean, and the easiest shape to handle
+correctly** — Google does not split mid-word, so the census showed zero
+mid-word boundaries against nine across the Word-shaped fixtures.
 
-This finding is **circular**: the claim measures the fixture
-author's own construction, not Google's real behavior. The only
-genuine Word corpus in the spike is the `mammoth` package's test
-data.
+That last claim is **circular**: "Google does not split mid-word" is measured
+against a fixture this spike wrote to imitate Google, so it reports the
+fixture author's construction, not Google's real behaviour. The only genuine
+Word corpus in the spike is the `mammoth` package's test data.
 Two Google-specific findings:
 - Because every run carries a separately-written but identical-looking
   `rPr`, naive `rPr` comparison over-reports formatting differences. Compare
@@ -506,10 +504,10 @@ dump-text.mjs        regenerates the data audit list
 probe-real.mjs       paragraph dump for any directory of .docx files
 ```
 
-The fixture files' `docProps/app.xml` carries a boilerplate
-`Microsoft Office Word / 14.0000` application string copied from
-Word's shape, so the fixtures self-describe as Word output when they
-are script-generated.
+The fixture files' `docProps/app.xml` carries a boilerplate `Microsoft Office
+Word / 14.0000` application string copied from Word's shape, so the fixtures
+self-describe as Word output when they are script-generated. A future reader
+checking metadata to verify provenance could be misled by it.
 
 Not part of the pnpm workspace (`pnpm-workspace.yaml` globs `apps/*` and
 `packages/*` only), so `pnpm -r build/test/lint` never sees it. Run
