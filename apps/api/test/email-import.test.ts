@@ -1226,6 +1226,29 @@ describe("the window bound", () => {
   });
 });
 
+const TRAILING_JUNK_FAMILY: ReadonlyArray<[label: string, junk: string]> = [
+  ["a full stop", "."],
+  ["a double quote", '"'],
+  ["a colon", ":"],
+  ["a pipe", "|"],
+  ["a closing parenthesis", ")"],
+  ["a closing square bracket", "]"],
+  ["a zero-width space (U+200B)", "​"],
+  ["a left-to-right mark (U+200E)", "‎"],
+  ["a word joiner (U+2060)", "⁠"],
+  ["a soft hyphen (U+00AD)", "­"],
+  ["control character U+0001", ""],
+  ["control character U+007F (DEL)", ""],
+  // These three were already handled correctly before this ticket.
+  // Kept in the SAME table, not a separate one, so a future change to
+  // the positive-match implementation is checked against the full
+  // family in one place rather than regressing one of these while
+  // fixing another.
+  ["a non-breaking space (U+00A0)", " "],
+  ["a byte-order mark (U+FEFF)", "﻿"],
+  ["a tab", "\t"],
+];
+
 describe("the per-sender-domain breakdown", () => {
   it("counts candidates, uncertain and not-application per domain, so a high-volume job board can be judged on numbers", async () => {
     const h = await harness([
@@ -1278,13 +1301,334 @@ describe("the per-sender-domain breakdown", () => {
     expect(senderDomain("")).toBe(null);
   });
 
+  // Ticket 036c3c6: the THIRD distinct way a trailing character corrupted
+  // senderDomain(), after 77ee545 (a NUL passes straight into the domain)
+  // and fdeb402 (a trailing NUL defeats the old end-anchored regex). The
+  // reviewer who found this one measured a whole FAMILY of trailing
+  // characters that each defeated the old `/<([^<>]*)>\s*$/` anchor plus
+  // `[>;,\s]+$` cleanup -- some silently, with the wrong domain surviving
+  // into storage with no error at all. This is a table/property test over
+  // that family, not one assertion per character, so the next character
+  // found does not need its own ticket: senderDomain() now matches the
+  // domain POSITIVELY (see its own doc comment), so any character outside
+  // DOMAIN_LABEL's class (`\p{L}\p{N}_-`, plus "." as the label separator)
+  // simply ends the match rather than needing to be named.
+  //
+  // THIS COMMENT ITSELF STATED THE ROUND-2 BUG WITHOUT NOTICING IT, in its
+  // very first version: it said "ANY character outside [a-z0-9.-]", and the
+  // implementation agreed, which is exactly how an ASCII-only class shipped.
+  // Ending the match is correct when what follows is junk and WRONG when
+  // what follows is the rest of a non-ASCII domain -- see the dedicated
+  // describe block below for that regression and its fix.
+  describe("ticket 036c3c6: trailing junk of any kind yields the same domain as the clean header", () => {
+    const expectedDomain = "acme.example";
+
+    it.each(TRAILING_JUNK_FAMILY)("bracketed header, trailing %s", (_label, junk) => {
+      const clean = "Acme Careers <careers@acme.example>";
+      expect(senderDomain(clean + junk)).toBe(expectedDomain);
+    });
+
+    // The bracket-less branch (no "<...>" at all) must be equally immune --
+    // it is a separate code path inside senderDomain(), not a fallback that
+    // shares the fix for free.
+    it.each(TRAILING_JUNK_FAMILY)("bracket-less header, trailing %s", (_label, junk) => {
+      const clean = "careers@acme.example";
+      expect(senderDomain(clean + junk)).toBe(expectedDomain);
+    });
+
+    // Junk BEFORE the domain (immediately after the "@") is not what any of
+    // the three tickets measured, but the positive-match fix handles it the
+    // same way for free -- asserted here so that stays true on purpose,
+    // not by accident.
+    it.each(TRAILING_JUNK_FAMILY)('junk immediately after the "@", %s', (_label, junk) => {
+      expect(senderDomain(`Acme Careers <careers@${junk}acme.example>`)).toBe(expectedDomain);
+    });
+  });
+
+  // Ticket 036c3c6, ROUND 2 (opus review `0c3965c`): the fix above shipped
+  // with `DOMAIN_LABEL` restricted to ASCII (`[a-z0-9]`), and because the
+  // match is unanchored, a character outside that class does not fail the
+  // match -- it just ENDS it. That is correct for trailing junk and WRONG
+  // for "the rest of a non-ASCII domain": the first non-ASCII letter or
+  // digit silently TRUNCATED the domain to a prefix or interior fragment.
+  //
+  // This is the SAME bug shape as the junk-family describe block above,
+  // with the sign flipped into the MORE DAMAGING direction: the original
+  // bug INCLUDED trailing junk, splitting one employer across two buckets
+  // -- a duplicate row Nicole can see. This one TRUNCATES, MERGING distinct
+  // employers into one bucket (every raw-IDN ".jp" sender becomes "jp",
+  // "acme_corp.example" collides with a real "acme") -- with no error and
+  // no log line, which is exactly the property that made this ticket worth
+  // raising three times.
+  //
+  // The exact rows the reviewer measured, reproduced here as a named
+  // regression table (not just inlined into the property test below, so a
+  // future reader sees the concrete headers that motivated the fix without
+  // having to run the property test to find them).
+  describe("ticket 036c3c6 round 2: non-ASCII domain characters are preserved, not truncated at", () => {
+    const idnRows: ReadonlyArray<[label: string, header: string, expectedDomain: string]> = [
+      ["a bare IDN domain (German umlaut)", "jobs@münchen.example", "münchen.example"],
+      [
+        "a bracketed IDN domain with an internal hyphen (German umlaut)",
+        "HR <jobs@zürich-consulting.ch>",
+        "zürich-consulting.ch",
+      ],
+      ["a bare IDN domain with no Latin characters at all (CJK)", "jobs@日本.jp", "日本.jp"],
+      ["a bare IDN domain (Greek)", "jobs@παράδειγμα.gr", "παράδειγμα.gr"],
+      ["an underscore in a hostname label", "jobs@acme_corp.example", "acme_corp.example"],
+    ];
+
+    it.each(idnRows)("%s", (_label, header, expectedDomain) => {
+      expect(senderDomain(header)).toBe(expectedDomain);
+    });
+  });
+
+  // THE SHAPE FIX the review asked for, not just more rows: "The table [above]
+  // is a list of 15 named characters, not a property test. The
+  // implementation generalises; the test does not." This block generates
+  // its expectations from Unicode's OWN `\p{L}`/`\p{N}` category test
+  // (independent of senderDomain()'s internal DOMAIN_PATTERN -- it is not
+  // the same RegExp object, so this can fail even if a future edit keeps the
+  // production class in sync with itself but wrong), sampled across many
+  // scripts, rather than from a hand-picked list -- which is what would have
+  // caught the ASCII-only regression before a reviewer had to.
+  //
+  // WHAT THIS PROPERTY TEST CAN AND CANNOT CATCH (opus review `0c3b6cc` of
+  // round 2, on why it still shipped a third truncation bug): the oracle
+  // below is written against `\p{L}\p{N}_`, which is the SAME CHARACTER SET
+  // senderDomain()'s own DOMAIN_LABEL uses -- a restatement of the
+  // production rule, not an independent derivation of "what is a domain".
+  // It genuinely catches "the implementation drifted from its own rule"
+  // (DOMAIN_LABEL and DOMAIN_PATTERN are not exported and appear only in
+  // comments, so narrowing the production class for real does fail this
+  // test), but it is STRUCTURALLY INCAPABLE of catching "the rule itself is
+  // wrong" -- which is exactly what happened with combining marks: round
+  // 2's rule said a mark is not part of a domain, this oracle agreed
+  // because it was built from that same rule, and the describe block below
+  // is the fix that required an INDEPENDENT fact about domains (how NFC
+  // IDN text is actually composed), not a restatement, to find.
+  describe("ticket 036c3c6 round 2: a property over ALL Unicode code points, not a list of exceptions", () => {
+    // Mirrors DOMAIN_LABEL's identifier rule (letter, number, or
+    // underscore -- see DOMAIN_LABEL's own comment in scan.ts for why "_"
+    // was pulled in deliberately rather than left to fall out of the
+    // class), using the Unicode property escape directly.
+    function isDomainIdentifierChar(ch: string): boolean {
+      return /[\p{L}\p{N}_]/u.test(ch);
+    }
+
+    // One sample per script/category, wide enough that EITHER an
+    // ASCII-only regression (what actually shipped) or a too-narrow
+    // "letters only, no digits" regression would be caught by at least one
+    // row.
+    const identifierSamples = [
+      "ü",
+      "ñ",
+      "ø",
+      "å", // Latin-1 Supplement / Latin Extended-A
+      "α",
+      "π",
+      "Ω", // Greek
+      "д",
+      "Я", // Cyrillic
+      "א",
+      "ا", // Hebrew, Arabic (both right-to-left scripts)
+      "日",
+      "本",
+      "한", // CJK ideographs, Hangul
+      "٠",
+      "०",
+      "０", // Arabic-Indic, Devanagari, fullwidth digit zero
+      "a",
+      "9", // ASCII baseline
+      "_", // the explicit underscore decision
+    ];
+
+    // Non-identifier code points: every character from the junk-family
+    // table above (so this group subsumes it rather than duplicating it)
+    // plus three symbol/emoji characters -- none of which is \p{L}, \p{N}
+    // or \p{M} either, so none should survive into the domain.
+    //
+    // A COMBINING MARK IS DELIBERATELY *NOT* IN THIS LIST (ticket 036c3c6,
+    // round 3 -- opus review `0c3b6cc`): an earlier version of this table
+    // put a combining acute accent here and asserted it should be EXCLUDED
+    // from the domain, same as junk -- which is exactly backwards. A mark
+    // always belongs to the character before it, so "excluding" it from the
+    // domain is indistinguishable from silently deleting a letter, and that
+    // earlier assertion is what let "acme.examplé" (NFD) collapse into the
+    // same bucket as "acme.example" with full test-suite ceremony saying it
+    // was correct. See the dedicated describe block below for the fix and
+    // the third oracle category a mark actually needs -- this list staying
+    // mark-free is the fix for THIS block specifically.
+    const nonIdentifierSamples = [
+      ...TRAILING_JUNK_FAMILY.map(([, junk]) => junk),
+      "😀", // emoji -- category So
+      "™", // trademark sign -- category So
+      "·", // middle dot -- category Po
+    ];
+
+    it.each(identifierSamples)(
+      "an identifier character (%s) is preserved inside the domain, not truncated at",
+      (ch) => {
+        // Sanity check on the independent classifier itself, so a sample
+        // list typo (a character that is not actually \p{L}/\p{N}/"_")
+        // fails loudly here rather than silently weakening the row below.
+        expect(isDomainIdentifierChar(ch)).toBe(true);
+        expect(senderDomain(`Acme HR <careers@ac${ch}me.example>`)).toBe(
+          `ac${ch.toLowerCase()}me.example`,
+        );
+      },
+    );
+
+    it.each(nonIdentifierSamples)(
+      "a non-identifier character (%s) is excluded from the domain, not merged into",
+      (ch) => {
+        expect(isDomainIdentifierChar(ch)).toBe(false);
+        expect(senderDomain(`Acme HR <careers@acme.example${ch}>`)).toBe("acme.example");
+      },
+    );
+  });
+
+  // Ticket 036c3c6, ROUND 3 (opus review `0c3b6cc`): round 2's `\p{L}\p{N}`
+  // fix improved "münchen" from "m" to "mu" but did not close the class --
+  // a COMBINING MARK is a THIRD member of the same truncation family, and
+  // the most damaging one measured yet, because it is how LIVE delegated
+  // IDN TLDs write ordinary text in NFC, not an edge case of decomposed
+  // Latin. `\p{Mc}` DEVANAGARI VOWEL SIGN AA is the SECOND code point of
+  // "भारत", so the label used to truncate after one character.
+  //
+  // A combining mark is never stray trailing junk -- it always belongs to
+  // the character before it, so dropping it is indistinguishable from
+  // dropping a letter, which is the exact MERGE failure this ticket exists
+  // to eliminate. Round 2's own non-identifier table proved this precisely
+  // backwards: it asserted "acme.examplé" (NFD: "e" + U+0301) and
+  // "acme.example" were the SAME domain -- two genuinely different domains,
+  // one bucket, no error, asserted as correct with full test-suite
+  // ceremony. The kill-shot test below pins the REVERSE of that assertion.
+  describe("ticket 036c3c6 round 3: a combining mark is part of the preceding character, not junk and not a letter", () => {
+    // The reviewer's exact regression rows: live, delegated IDN TLDs
+    // (भारत since 2014, বাংলা, ไทย) and vocalised Arabic, all written in
+    // NFC the way a real mail client would send them, plus münchen in NFD
+    // to show this is not only an IDN-TLD problem -- a combining mark can
+    // appear on an ordinary Latin domain too.
+    const idnMarkRows: ReadonlyArray<[label: string, header: string, expectedDomain: string]> = [
+      [
+        "a live delegated IDN TLD (Devanagari, NFC) -- DEVANAGARI VOWEL SIGN AA is the 2nd code point of भारत",
+        "jobs@example.भारत",
+        "example.भारत",
+      ],
+      ["a live delegated IDN TLD (Bengali, NFC)", "jobs@example.বাংলা", "example.বাংলা"],
+      ["a live delegated IDN TLD (Thai, NFC)", "jobs@บริษัท.ไทย", "บริษัท.ไทย"],
+      ["vocalised Arabic (harakat, NFC)", "jobs@مثاَل.عرب", "مثاَل.عرب"],
+      [
+        "an ordinary Latin domain in genuine NFD (u + U+0308 COMBINING DIAERESIS, not precomposed \u00fc)",
+        "jobs@münchen.example",
+        "münchen.example",
+      ],
+    ];
+
+    it.each(idnMarkRows)("%s", (_label, header, expectedDomain) => {
+      expect(senderDomain(header)).toBe(expectedDomain);
+    });
+
+    // THE KILL SHOT, reproduced and REVERSED: round 2's non-identifier
+    // table asserted these two headers produced the SAME domain. They must
+    // now produce DIFFERENT ones -- "examplé" (NFD) is not "example", the
+    // same way "exampld" is not "example". Merging them is the silent,
+    // no-error, no-log-line failure this entire ticket exists to catch.
+    it("an NFD combining mark changes the domain -- it is not interchangeable with the unmarked form", () => {
+      const marked = senderDomain("jobs@acme.examplé"); // "e" + combining acute
+      const unmarked = senderDomain("jobs@acme.example");
+      expect(unmarked).toBe("acme.example");
+      expect(marked).toBe("acme.examplé");
+      expect(marked).not.toBe(unmarked);
+    });
+
+    // THE THIRD ORACLE CATEGORY the review asked for: `isDomainIdentifierChar`
+    // above is a single boolean and cannot express a POSITIONAL rule, so a
+    // mark needs its own classifier rather than a row moved into either
+    // existing list. A mark is legal in CONTINUATION and FINAL position
+    // (it attaches to the character immediately before it) but illegal at
+    // the START of a label, because there is nothing there for it to
+    // combine with -- the same reasoning that excludes a leading "-".
+    function isCombiningMark(ch: string): boolean {
+      return /\p{M}/u.test(ch);
+    }
+
+    const combiningMarkSamples = [
+      "́", // COMBINING ACUTE ACCENT, U+0301 (Mn) -- the round-2 table's wrong row
+      "ঁ", // BENGALI SIGN CANDRABINDU, U+0981 (Mn)
+      "ं", // DEVANAGARI SIGN ANUSVARA, U+0902 (Mn)
+      "ा", // DEVANAGARI VOWEL SIGN AA, U+093E (Mc) -- the exact mark from भारत above
+      "ি", // BENGALI VOWEL SIGN I, U+09BF (Mc)
+      "่", // THAI CHARACTER MAI EK, U+0E48, a tone mark (Mn)
+    ];
+
+    // Same identifier check as the round-2 describe block above, redefined
+    // locally rather than shared across `describe` closures -- it is a
+    // one-line pure predicate, and duplicating it here keeps this block's
+    // claim ("a mark is not itself an identifier character") independently
+    // checkable without reaching into a sibling block's scope.
+    function isDomainIdentifierChar(ch: string): boolean {
+      return /[\p{L}\p{N}_]/u.test(ch);
+    }
+
+    it.each(combiningMarkSamples)(
+      "a combining mark (%s) is confirmed \\p{M} by the independent classifier",
+      (ch) => {
+        expect(isCombiningMark(ch)).toBe(true);
+        // A mark is not itself \p{L}/\p{N}/"_" -- confirms it is a DISTINCT
+        // category from identifierSamples above, not a relabelling of one.
+        expect(isDomainIdentifierChar(ch)).toBe(false);
+      },
+    );
+
+    it.each(combiningMarkSamples)(
+      "a combining mark (%s) is PRESERVED in continuation position, attached to the character before it",
+      (ch) => {
+        expect(senderDomain(`Acme HR <careers@ac${ch}me.example>`)).toBe(`ac${ch}me.example`);
+      },
+    );
+
+    it.each(combiningMarkSamples)(
+      "a combining mark (%s) is PRESERVED in final position, attached to the character before it",
+      (ch) => {
+        expect(senderDomain(`Acme HR <careers@acme${ch}.example>`)).toBe(`acme${ch}.example`);
+      },
+    );
+
+    it.each(combiningMarkSamples)(
+      "a combining mark (%s) at the START of a label has nothing to combine with, and is skipped like any other non-starting character",
+      (ch) => {
+        // Right after "@", with no preceding label character -- the same
+        // position the round-1 "junk immediately after @" cases probe --
+        // the mark cannot start a label, so the overall match starts at the
+        // next valid label-start character instead of including it.
+        expect(senderDomain(`Acme HR <careers@${ch}acme.example>`)).toBe("acme.example");
+      },
+    );
+
+    // NOT ASSERTED HERE, on purpose: a mark breaking the "." transition
+    // mid-domain (e.g. "sub.<mark>acme.example") truncates to "sub" --
+    // DOMAIN_PATTERN's unanchored match returns the FIRST complete match it
+    // finds (greedy from the leftmost valid start, no backtracking past a
+    // successful shorter match to look for a longer one further on), and
+    // "sub" alone is already a complete, valid match before the mark is
+    // ever reached. That is a pre-existing property of "junk in the middle
+    // of a multi-label domain" generally (true of any disallowed character
+    // in that position, not specific to marks) and outside what any of the
+    // three rounds of this ticket were raised over -- trailing junk, and a
+    // junk/mark character with NOTHING valid before it at all. Asserting a
+    // value here would pin behaviour nobody has reviewed as correct.
+  });
+
   // Ticket 77ee545: classifyEmailImportMessages buckets "no domain at all"
   // (senderDomain() returned null) under a sentinel key so it can share one
   // Map<string, ...> with every real domain string. senderDomain() does not
-  // require a TLD -- it only lowercases and strips trailing punctuation --
-  // so an address like "careers@null" really does produce the plain
-  // four-character domain string "null". If the sentinel were that same
-  // string, this test's two buckets would silently merge into one.
+  // require a TLD -- it lowercases and matches a domain-shaped run of
+  // characters after the "@" (ticket 036c3c6) -- so an address like
+  // "careers@null" really does produce the plain four-character domain
+  // string "null". If the sentinel were that same string, this test's two
+  // buckets would silently merge into one.
   it("keeps the no-domain bucket apart from a sender domain that is literally the text null", async () => {
     const h = await harness([
       {
