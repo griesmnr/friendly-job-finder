@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { MatchScoreComponents } from "@friendly-job-finder/shared";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { requireSession } from "../auth/session.js";
@@ -215,10 +216,32 @@ const MAX_EXTENSION_LENGTH = 10;
  *     title collapses to `.._.._etc_passwd` -- no path separator survives,
  *     so there is no segment left for a traversal to use even though `.`
  *     itself stays allowed;
- *   - anything non-ASCII is replaced rather than carried through, because
- *     this header never attempts the RFC 5987 encoding a literal non-ASCII
- *     filename would need and a mis-encoded value is worse than a dropped
- *     one.
+ *   - anything non-ASCII is replaced rather than carried through -- but
+ *     NOT because RFC 5987 encoding is risky. An earlier version of this
+ *     comment claimed "this header never attempts the RFC 5987 encoding a
+ *     literal non-ASCII filename would need and a mis-encoded value is
+ *     worse than a dropped one"; ticket ca7ccca's reviewer established
+ *     that is false. `filename*=UTF-8''${encodeURIComponent(name)}`
+ *     (RFC 5987/6266) is one line, universally supported since 2011, and
+ *     carries no mis-encoding risk -- it is emitted ALONGSIDE this ASCII
+ *     `filename=` parameter below (see `tailoredResumeDownloadFilenameUtf8`
+ *     and `encodeRfc5987ExtValue`). The real, measured reason the
+ *     whitelist still strips non-ASCII from THIS parameter is that Node's
+ *     own header validator rejects CJK, Cyrillic, anything at or above
+ *     U+0100, and astral characters like emoji outright (`ERR_INVALID_CHAR`,
+ *     confirmed directly against `node:http`'s `OutgoingMessage.setHeader`)
+ *     -- but NOT every non-ASCII byte: U+0080-U+00FF (the Latin-1
+ *     Supplement -- `é`, `ñ`, `ü`, and the rest) is accepted untouched,
+ *     `filename="Société.docx"` passes the validator exactly as written.
+ *     Carrying that range through anyway would still be wrong: an
+ *     unencoded Latin-1 byte in a header is legacy mojibake (there is no
+ *     declared charset for `filename=`, so a recipient has to guess one),
+ *     which is precisely what `filename*` exists to avoid -- so the
+ *     whitelist strips it too, just not because Node would reject it.
+ *     Stripping the characters Node DOES reject is what keeps this route
+ *     off a 500; stripping the Latin-1 range it accepts is what keeps
+ *     `filename=` from silently emitting mojibake for a `Société`-shaped
+ *     name instead of plain ASCII.
  * Whitespace is then folded to `-` so company/role segments read as one
  * hyphenated name (`Northwind-Systems`, not `Northwind Systems`) and join
  * cleanly with the separator between them.
@@ -343,7 +366,51 @@ function sanitizeExtension(rawExtension: string): string {
  * meaningful to contribute (missing, blank, or entirely hostile
  * characters), this falls back to a fixed, app-controlled name rather than
  * emitting a filename built from nothing.
+ *
+ * ONE MORE case falls into that same "nothing meaningful survives" bucket,
+ * found by this function's own reviewer (ticket ca7ccca): a company and
+ * role that are entirely NON-LATIN. The ASCII whitelist above replaces
+ * every such character with `_`, so a Japanese, Chinese or Cyrillic name
+ * sanitises to a string of underscores -- `isMeaningfulSegment` correctly
+ * calls that "nothing", and every such application collapsed to the exact
+ * same `Tailored-Resume.docx` this function exists to stop producing.
+ *
+ * This ASCII string is NOT where the fix for non-Latin text belongs --
+ * see `tailoredResumeDownloadFilenameUtf8` below, which is emitted
+ * alongside this one as the header's `filename*` parameter and carries
+ * the real text losslessly. But THIS string is still what every client
+ * that does not understand `filename*` will show, so two non-Latin
+ * companies must not collide here either. The fix is narrow: only when
+ * the base is empty AND the reason is that non-ASCII content got
+ * discarded (not a genuinely blank/whitespace/punctuation-only input,
+ * which keeps the exact fixed fallback it always had), append a short
+ * hash of the untouched company+role so the two downloads at least read
+ * as two different (if unpronounceable) files. A hash was chosen over
+ * transliteration: transliteration is a per-script guessing game (there
+ * is no single correct ASCII spelling of a Japanese company name) and a
+ * wrong guess is worse than an honest "these differ" token; a hash never
+ * claims to represent the name, only to distinguish it.
  */
+function hasNonAsciiContent(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    if (value.charCodeAt(i) > 0x7f) return true;
+  }
+  return false;
+}
+
+/** An 8-hex-character fingerprint of the untouched company/role pair, used
+ * only as a last-resort distinguisher in the ASCII fallback name above --
+ * never as the UTF-8 name itself, and never fed into a header unescaped
+ * (it is hex, already ASCII-safe). Collisions are not a security property
+ * here, only a "did Nicole's downloads folder tell these apart" one, and
+ * 8 hex characters (32 bits) is far more than that needs. */
+function distinguishingToken(company: string, role: string | null): string {
+  return createHash("sha256")
+    .update(`${company} ${role ?? ""}`)
+    .digest("hex")
+    .slice(0, 8);
+}
+
 export function tailoredResumeDownloadFilename(
   storedFileName: string,
   company: string,
@@ -356,7 +423,134 @@ export function tailoredResumeDownloadFilename(
   const roleSegment = role === null ? "" : buildFilenameSegment(role, MAX_ROLE_SEGMENT_LENGTH);
 
   const base = [companySegment, roleSegment].filter((segment) => segment.length > 0).join("-");
+  if (base.length > 0) return `${base}${extension}`;
+
+  // Base is empty. Distinguish "genuinely nothing to work with" (keep the
+  // exact fixed fallback this function has always returned) from "there
+  // WAS content, but it was entirely non-Latin and the whitelist above had
+  // to discard all of it" (ticket ca7ccca) -- only the latter gets a
+  // distinguishing token, so a blank/whitespace-only company still reads
+  // as the plain "Tailored-Resume.docx" every existing test expects.
+  const discardedNonAscii =
+    hasNonAsciiContent(company) || (role !== null && hasNonAsciiContent(role));
+  if (!discardedNonAscii) return `Tailored-Resume${extension}`;
+  return `Tailored-Resume-${distinguishingToken(company, role)}${extension}`;
+}
+
+/**
+ * Preserves non-Latin company/role text losslessly, for the header's
+ * `filename*` parameter (RFC 5987/6266) -- the counterpart to
+ * `tailoredResumeDownloadFilename` above, which is forced to discard that
+ * same text because Node's header validator rejects raw non-ASCII bytes in
+ * an unencoded `filename=` value.
+ *
+ * This does NOT need a character whitelist for HEADER safety the way the
+ * ASCII segment does: `encodeRfc5987ExtValue` below percent-encodes
+ * everything outside RFC 5987's `attr-char`, which covers CR, LF, `"`,
+ * `;`, every other control character, and all non-ASCII bytes -- there is
+ * no character this value could contain that reaches the wire unescaped.
+ * What this function still strips, defensively, is `/` and `\`: even
+ * percent-encoded, a client that decodes the suggested filename before
+ * writing it to disk could read either as a path separator, and nothing
+ * here can know every client's decode-then-save behaviour. Whitespace is
+ * folded to `-` for the same readability reason as the ASCII segment.
+ */
+function sanitizeUtf8FilenameSegment(value: string): string {
+  return value
+    .trim()
+    .replace(/[/\\]+/g, "_")
+    .replace(/\s+/g, "-");
+}
+
+/**
+ * True once a sanitised UTF-8 segment carries at least one Unicode LETTER
+ * or NUMBER (`\p{L}` / `\p{N}`, any script -- CJK, Cyrillic, Latin, digits,
+ * anything). Unlike `isMeaningfulSegment`, this is NOT restricted to
+ * `[A-Za-z0-9]`: that would call every non-Latin name "meaningless" again,
+ * which is the exact defect this file exists to fix.
+ *
+ * It is ALSO not simply "any character besides `-`" (ca7ccca review fix):
+ * that first version let punctuation-only input through as "meaningful",
+ * so `company=".."` with no extension emitted `filename*=UTF-8''..` --
+ * exactly the literal `..` this module's own `sanitizeUtf8FilenameSegment`
+ * docblock argues must never reach a client, for the same "cannot know
+ * every client's decode-then-save behaviour" reason it strips `/` and `\`.
+ * `_`, `;` and `"` passed the same way. Requiring a real letter or digit
+ * closes all of those at once while still treating every script as
+ * equally meaningful.
+ */
+function isMeaningfulUtf8Segment(segment: string): boolean {
+  return /[\p{L}\p{N}]/u.test(segment);
+}
+
+/**
+ * Same cut-at-a-word-boundary idea as `truncateSegment`, but walking Unicode
+ * code points (`Array.from`) rather than UTF-16 code units. A plain
+ * `value.slice(0, budget)` can land in the middle of a surrogate pair for
+ * any character outside the Basic Multilingual Plane, which would hand an
+ * unpaired surrogate to `encodeRfc5987ExtValue` -- `encodeURIComponent`
+ * throws a `URIError` on exactly that input (`ERR_INVALID_URI` / "URI
+ * malformed"), which would 500 the whole download. Company and role names
+ * are overwhelmingly BMP text, but there is no reason to leave that one
+ * case live when iterating by code point costs nothing extra here.
+ */
+function truncateUtf8Segment(value: string, maxLength: number): string {
+  const codePoints = Array.from(value);
+  if (codePoints.length <= maxLength) return value;
+  const marker = "...";
+  const budget = Math.max(maxLength - marker.length, 1);
+  const cut = codePoints.slice(0, budget).join("");
+  const lastBoundary = cut.lastIndexOf("-");
+  const trimmed = lastBoundary > 0 ? cut.slice(0, lastBoundary) : cut;
+  return `${trimmed}${marker}`;
+}
+
+function buildUtf8FilenameSegment(value: string, maxLength: number): string {
+  const truncated = truncateUtf8Segment(sanitizeUtf8FilenameSegment(value), maxLength);
+  return isMeaningfulUtf8Segment(truncated) ? truncated : "";
+}
+
+export function tailoredResumeDownloadFilenameUtf8(
+  storedFileName: string,
+  company: string,
+  role: string | null,
+): string {
+  const dot = storedFileName.lastIndexOf(".");
+  const extension = sanitizeExtension(dot > 0 ? storedFileName.slice(dot) : "");
+
+  const companySegment = buildUtf8FilenameSegment(company, MAX_COMPANY_SEGMENT_LENGTH);
+  const roleSegment = role === null ? "" : buildUtf8FilenameSegment(role, MAX_ROLE_SEGMENT_LENGTH);
+
+  const base = [companySegment, roleSegment].filter((segment) => segment.length > 0).join("-");
   return `${base.length > 0 ? base : "Tailored-Resume"}${extension}`;
+}
+
+/**
+ * RFC 5987 `ext-value` encoder for the `filename*` parameter's value --
+ * `UTF-8''<this>`. `encodeURIComponent` is necessary but NOT sufficient
+ * here (the gap ticket ca7ccca asked this diff to check specifically):
+ * it percent-encodes everything except
+ * `A-Z a-z 0-9 - _ . ! ~ * ' ( )`, but RFC 5987's `attr-char` -- the set
+ * `ext-value` is allowed to leave unescaped -- is narrower than that. It
+ * excludes `*`, `'`, `(` and `)` (attr-char is `ALPHA / DIGIT / "!" / "#"
+ * / "$" / "&" / "+" / "-" / "." / "^" / "_" / "` " / "|" / "~"`, RFC 5987
+ * §3.2.1). Left alone, a company like `O'Brien (Ltd)*Co` would leave `'`,
+ * `(`, `)` and `*` literal in the header value -- not a Node validator
+ * failure (measured: `OutgoingMessage.setHeader` accepts it as-is) and not
+ * a header-injection risk (none of the four can start a new parameter or
+ * break quoting), but not RFC 5987-conformant either, which is the
+ * standard this parameter is claiming to speak. So those four are
+ * percent-encoded explicitly on top of `encodeURIComponent`'s output.
+ * Every character `encodeURIComponent` itself does escape -- CR, LF,
+ * space, `"`, `;`, `/`, `\`, and the rest of non-ASCII -- lands as a
+ * `%XX` triple made of digits and uppercase A-F, which is itself a strict
+ * subset of `attr-char`, so none of that needs a second pass.
+ */
+export function encodeRfc5987ExtValue(value: string): string {
+  return encodeURIComponent(value).replace(
+    /[*'()]/g,
+    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
 }
 
 /** The suggestion set, exactly as the review UI will need it. */
@@ -1150,14 +1344,31 @@ export function registerTailoredResumeRoutes(
       // tailoredResumeDownloadFilename's own comment for the sanitising
       // argument (it extends, not replaces, the whitelist already used
       // here) and the truncation argument for long titles.
+      //
+      // Two parameters, not one (ticket ca7ccca): `filename=` is the ASCII
+      // fallback every client understands (never collapsing to a shared
+      // "Tailored-Resume.docx" for two different non-Latin companies, see
+      // that function's own comment); `filename*=UTF-8''...` is the
+      // RFC 5987/6266 parameter that carries the real company/role text
+      // losslessly for every client built since 2011. The ASCII value is
+      // NOT percent-encoded -- it is the quoted-string `filename=` has
+      // always used -- only the `filename*` value needs that.
       const downloadFilename = tailoredResumeDownloadFilename(
+        file.fileName,
+        file.company,
+        file.role,
+      );
+      const downloadFilenameUtf8 = tailoredResumeDownloadFilenameUtf8(
         file.fileName,
         file.company,
         file.role,
       );
       return reply
         .header("content-type", file.contentType)
-        .header("content-disposition", `attachment; filename="${downloadFilename}"`)
+        .header(
+          "content-disposition",
+          `attachment; filename="${downloadFilename}"; filename*=UTF-8''${encodeRfc5987ExtValue(downloadFilenameUtf8)}`,
+        )
         .send(file.fileBytes);
     },
   );
