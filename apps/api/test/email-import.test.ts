@@ -1520,9 +1520,9 @@ describe("the per-sender-domain breakdown", () => {
       ["a live delegated IDN TLD (Thai, NFC)", "jobs@บริษัท.ไทย", "บริษัท.ไทย"],
       ["vocalised Arabic (harakat, NFC)", "jobs@مثاَل.عرب", "مثاَل.عرب"],
       [
-        "an ordinary Latin domain in NFD (u + combining diaeresis)",
-        "jobs@münchen.example",
-        "münchen.example",
+        "an ordinary Latin domain in genuine NFD (u + U+0308 COMBINING DIAERESIS, not precomposed \u00fc)",
+        "jobs@münchen.example",
+        "münchen.example",
       ],
     ];
 
