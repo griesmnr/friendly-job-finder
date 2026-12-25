@@ -234,6 +234,60 @@ const GAP_ACCOUNTING = [
   "back and write it, as a reword if a paragraph can carry it and as a new bullet if none can.",
 ].join("\n");
 
+/**
+ * THE REACHABILITY PROBE, AND IT MUST NEVER SHIP.
+ *
+ * Added after the first nine variants came back with ZERO insertions each --
+ * including the one that deletes TRUTHFULNESS's two insertion prohibitions
+ * outright. At that point "which instruction forbids it" is the wrong
+ * question, and the next one is whether an insertion can come out of this
+ * prompt, schema, parser and resolver AT ALL: a reply that cannot express one
+ * and a reply that chooses not to look identical from here.
+ *
+ * A QUOTA IS NOT A FIX and this is not proposed as one. 338136c says it in as
+ * many words -- "a change that games the count is worse than no change" --
+ * and an instruction to produce one insertion produces one insertion whether
+ * or not the resume had a use for it. Its only job is to tell a zero in every
+ * other row apart from a zero that was never reachable.
+ */
+const INSERTION_QUOTA = [
+  "AT LEAST ONE OF YOUR CHANGES MUST BE AN `insert_after`",
+  "Pick the place where a new bullet does the most good and write one, under the same",
+  "TRUTHFULNESS conditions as every other change.",
+].join("\n");
+
+/**
+ * THE SECOND INVITATION, written after the first one (INSERTION_INVITED) got
+ * zero.
+ *
+ * What the first one got wrong is now measurable: it named a CONDITION under
+ * which a reword cannot reach a requirement, and on a resume with eighteen
+ * content paragraphs that condition is essentially never true -- some
+ * paragraph can always be reworded to name the thing, so the model reworded
+ * one and the invitation never fired. So this one changes the ECONOMY instead
+ * of adding a condition: it says what a reword cannot do that an addition can
+ * (make the resume say MORE, rather than say the same in other words), and it
+ * says that an addition costs the reader exactly one card, the same as a
+ * reword, which is the comparison the "costs the user a card" line invites the
+ * model to make and currently always answers in rewording's favour.
+ */
+const ADDITION_ECONOMY = [
+  "REWORDING AND ADDING ARE BOTH ORDINARY MOVES, AND THEY DO DIFFERENT WORK",
+  "A reword leaves the resume the same length: it can only say what that paragraph already",
+  "said, in words this posting reaches for. An addition makes the resume SAY MORE -- it is the",
+  "only move you have that puts something this posting asks for in front of a screener who",
+  "reads the bullets and skims everything else.",
+  "Both cost the user exactly one card to read, so an addition is not the expensive option and",
+  "must not be treated as a last resort. When a role's own words evidence something this",
+  "posting asks for and none of that role's BULLETS is about it -- it is in the role's summary",
+  "line, or it is one of several things one line mentions in passing -- a new bullet in that",
+  "role is usually the better change, and a reword that squeezes it into a line about something",
+  "else is usually the worse one.",
+  "The conditions are TRUTHFULNESS's and they do not move: the new line re-words a paragraph of",
+  "THIS resume, that paragraph belongs to the SAME role you anchor in, and `reason` names it so",
+  "the user can check the source instead of taking it on trust.",
+].join("\n");
+
 function buildVariants(): Variant[] {
   const schema = TAILORING_SCHEMA as unknown as JsonSchema;
   /** `plan`'s description carries the MINIMUM instruction too -- the schema is
@@ -345,6 +399,29 @@ function buildVariants(): Variant[] {
         TAILORING_PREAMBLE,
         BEFORE_CHOOSING_CHANGES,
         `${INSERTION_INVITED}\n\n${GAP_ACCOUNTING}\n\n${BEFORE_CHOOSING_CHANGES}`,
+      ),
+      schema,
+      lengthConstraint: BOUNDED,
+    },
+    {
+      id: "insertion-forced",
+      tests: "DIAGNOSTIC ONLY -- whether an insertion is REACHABLE, by demanding one",
+      preamble: mustReplace(
+        TAILORING_PREAMBLE,
+        BEFORE_CHOOSING_CHANGES,
+        `${INSERTION_QUOTA}\n\n${BEFORE_CHOOSING_CHANGES}`,
+      ),
+      schema,
+      lengthConstraint: BOUNDED,
+      neverShip: true,
+    },
+    {
+      id: "addition-economy",
+      tests: "changing what an addition is FOR, rather than naming a condition for one",
+      preamble: mustReplace(
+        TAILORING_PREAMBLE,
+        BEFORE_CHOOSING_CHANGES,
+        `${ADDITION_ECONOMY}\n\n${BEFORE_CHOOSING_CHANGES}`,
       ),
       schema,
       lengthConstraint: BOUNDED,
