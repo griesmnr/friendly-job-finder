@@ -7984,9 +7984,14 @@ describe("DashboardPage", () => {
                 }
                 // Every unhealthy call hangs unless its own signal aborts --
                 // this covers BOTH the mount-time loadSearchStatus() call
-                // (no signal; genuinely hangs forever, which is fine, it's
-                // never awaited by this test) and pollSearchStatus's own
-                // call (carries REQUEST_TIMEOUT_MS's signal).
+                // and pollSearchStatus's own call, both of which now carry
+                // REQUEST_TIMEOUT_MS's signal (ticket bb983f4 gave the
+                // mount-time one its own signal too, where before it had
+                // none and would have hung forever, unobserved by this
+                // test). Both time out on the same advance below; the
+                // mount-time one surfaces as `search-status-load-error`,
+                // which this test doesn't assert on either way, only on
+                // `search-status-uncertain` from the poll loop it clicked.
                 return hangingResponse(init?.signal);
               }
               if (url.includes("/applications") && !url.includes("/tailored-resume")) {
@@ -8063,11 +8068,15 @@ describe("DashboardPage", () => {
         // suspended on its VERY FIRST refetch -- scorePollActiveRef never
         // cleared, and the loop never reached a second tick, let alone its
         // own SCORE_REFETCH_TIMEOUT_MS checkpoint. Every /applications
-        // call this test's mock answers (after the one, unsignaled
-        // mount-time load) hangs unless its own signal aborts -- proving
-        // the loop survives not merely one hang but EVERY attempt it ever
-        // makes, for the entire 600,000ms episode, and still ends on
-        // schedule rather than being stuck forever on attempt #1.
+        // call this test's mock answers (after the FIRST, the mount-time
+        // load) hangs unless its own signal aborts -- proving the loop
+        // survives not merely one hang but EVERY attempt it ever makes,
+        // for the entire 600,000ms episode, and still ends on schedule
+        // rather than being stuck forever on attempt #1. Branches on call
+        // ORDER, not signal presence (ticket bb983f4 gave the mount-time
+        // call a signal too -- see that call's own comment below), so
+        // this test only cares that the FIRST call succeeds promptly and
+        // every one after it hangs.
         vi.useFakeTimers({ shouldAdvanceTime: true });
         try {
           const unscored: ListApplicationsResponse = {
@@ -8083,6 +8092,7 @@ describe("DashboardPage", () => {
             pagination: { limit: 20, offset: 0, total: 1 },
           };
 
+          let applicationsCallCount = 0;
           let signaledApplicationsCallCount = 0;
           const fetchMock = vi
             .fn()
@@ -8097,10 +8107,14 @@ describe("DashboardPage", () => {
                 );
               }
               if (url.includes("/applications") && !url.includes("/tailored-resume")) {
-                if (!init?.signal) {
-                  // The one, unsignaled mount-time loadApplications() call:
-                  // answers normally so the page actually has the unscored
-                  // pair to poll on in the first place.
+                applicationsCallCount += 1;
+                if (applicationsCallCount === 1) {
+                  // The mount-time loadApplications() call: answers
+                  // normally so the page actually has the unscored pair
+                  // to poll on in the first place. It carries
+                  // REQUEST_TIMEOUT_MS's signal too as of ticket bb983f4,
+                  // but that's irrelevant here -- it resolves immediately,
+                  // well inside budget.
                   return Promise.resolve(jsonResponse(unscored));
                 }
                 // Every one of pollOutstandingScores's own refetches (via
