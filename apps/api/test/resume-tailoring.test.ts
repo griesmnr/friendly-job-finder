@@ -178,6 +178,21 @@ describe("the request", () => {
     // The paragraph handles the .docx step will need, as sent.
     expect(blocks[1].text).toContain('"paragraphIndex":9');
     expect(blocks[1].text).toContain('"part":"word/document.xml"');
+    // NEW BYTES, ADDED DELIBERATELY (ticket 90717d2): the model is now told
+    // which paragraphs end a section, so it can avoid anchoring an insertion
+    // where it would be relocated onto a paragraph it is also rewording --
+    // see resolveTailoringSuggestions' PHASE 2 comment for what happens when
+    // it does not. None of PARAGRAPHS ends a section, so the explanation
+    // block is present but the per-paragraph field it describes is not --
+    // proving the field really is omit-when-false, not written as `false`
+    // on every entry (see buildTailoringPayload's own test below for the
+    // `true` case).
+    expect(blocks[1].text).toContain("=== SECTIONS ===");
+    expect(blocks[1].text).toContain("`endsSection: true`");
+    // The JSON-quoted key (what a paragraph payload entry would carry) is
+    // absent -- only the prose explanation's backtick-quoted mention is
+    // present -- which is the omit-when-false contract working.
+    expect(blocks[1].text).not.toContain('"endsSection"');
   });
 
   it("asks for no score of any kind -- neither the schema nor the prompt allows one", () => {
@@ -235,6 +250,30 @@ describe("the request", () => {
     const payload = buildTailoringPayload(PARAGRAPHS, { mode: "unbounded" });
     expect(payload.map((entry) => entry.paragraphIndex)).toEqual([3, 4, 6, 9]);
     expect(payload.every((entry) => entry.maxReplacementChars === undefined)).toBe(true);
+    // None of PARAGRAPHS ends a section, and the field is absent rather than
+    // written as `false` on every entry -- same posture as
+    // `maxReplacementChars`. See the next test for the `true` case.
+    expect(payload.every((entry) => entry.endsSection === undefined)).toBe(true);
+  });
+
+  it("surfaces endsSection on the paragraph that carries it, and nowhere else (ticket 90717d2)", () => {
+    const withSection: ResumeParagraph[] = [
+      ...PARAGRAPHS,
+      {
+        part: "word/document.xml",
+        paragraphIndex: 11,
+        text: "Mentored four engineers through promotion.",
+        endsSection: true,
+      },
+    ];
+    const payload = buildTailoringPayload(withSection, { mode: "unbounded" });
+    const bySection = new Map(payload.map((entry) => [entry.paragraphIndex, entry.endsSection]));
+    expect(bySection.get(11)).toBe(true);
+    // Every other surviving paragraph still omits the field.
+    expect(bySection.get(3)).toBeUndefined();
+    expect(bySection.get(4)).toBeUndefined();
+    expect(bySection.get(6)).toBeUndefined();
+    expect(bySection.get(9)).toBeUndefined();
   });
 
   it("truncates a scraped job description rather than paying for all of it", async () => {
@@ -428,6 +467,282 @@ describe("anchoring: requested vs. actual", () => {
     );
     expect(suggestions).toHaveLength(MAX_TAILORING_SUGGESTIONS);
     expect(refusals.map((refusal) => refusal.reason)).toEqual(["over_limit", "over_limit"]);
+  });
+
+  describe("reword-the-penultimate-bullet plus add-after-the-last-bullet (ticket 90717d2)", () => {
+    // A ONE-SECTION-PER-JOB RESUME, invented for this test -- Nicole's own
+    // resume has this shape, which is why the collision below was probed
+    // from her side rather than found in a fixture. The last bullet carries
+    // the section break (`endsSection: true`), same as docx-insertion.test's
+    // "a section-ending anchor" describe block one level down in the real
+    // .docx -- this file stays at the ResumeParagraph level because the
+    // defect and its fix are both in resolution, not in the writer.
+    const JOB_SECTION: ResumeParagraph[] = [
+      { part: "word/document.xml", paragraphIndex: 0, text: "Senior Platform Engineer" },
+      {
+        part: "word/document.xml",
+        paragraphIndex: 1,
+        text: "Owned the billing reconciliation service.",
+      },
+      { part: "word/document.xml", paragraphIndex: 2, text: "Cut nightly batch time in half." },
+      {
+        part: "word/document.xml",
+        paragraphIndex: 3,
+        text: "Mentored four engineers through promotion.",
+        endsSection: true,
+      },
+    ];
+
+    const rewordPenultimate: RawTailoringChange = {
+      operation: "replace",
+      part: "word/document.xml",
+      paragraphIndex: 2,
+      originalText: "Cut nightly batch time in half.",
+      replacementText: "Cut nightly batch processing time in half across three services.",
+      reason: "Names the batch work this posting asks about.",
+    };
+    const addAfterLast: RawTailoringChange = {
+      operation: "insert_after",
+      part: "word/document.xml",
+      paragraphIndex: 3,
+      originalText: "Mentored four engineers through promotion.",
+      insertedText: "Built the on-call rotation that cut weekend pages by a third.",
+      reason: "Adds on-call ownership, which this posting asks for.",
+    };
+
+    // THE COLLISION: `addAfterLast` is anchored on paragraph 3, which ends
+    // the section, so the engine relocates it one bullet earlier (ccec216
+    // Q2) -- onto paragraph 2, which `rewordPenultimate` already claims.
+    // Before this ticket, whichever change the model happened to list FIRST
+    // kept paragraph 2 and the other came back `duplicate_anchor` -- so the
+    // two orderings below gave different answers for the same two changes.
+    //
+    // THE RULE THIS TICKET ADOPTS: a change that asked for paragraph 2
+    // directly outranks one that only arrived there by relocation, in
+    // EITHER order. `rewordPenultimate` keeps it; `addAfterLast` is refused.
+    // See resolveTailoringSuggestions' PHASE 2 comment for the full
+    // argument, including what this does NOT make deterministic.
+    it("keeps the reword and refuses the insertion when the reword is listed first", () => {
+      const { suggestions, refusals } = resolveTailoringSuggestions(
+        [rewordPenultimate, addAfterLast],
+        input({ paragraphs: JOB_SECTION }),
+      );
+      expect(suggestions).toHaveLength(1);
+      expect(suggestions[0].operation).toBe("replace");
+      expect(suggestions[0].suggestionId).toBe("word/document.xml#2");
+      expect(refusals).toEqual([
+        {
+          reason: "duplicate_anchor",
+          requestedAnchor: {
+            part: "word/document.xml",
+            paragraphIndex: 3,
+            expectedText: "Mentored four engineers through promotion.",
+          },
+        },
+      ]);
+    });
+
+    it("keeps the SAME reword and refuses the SAME insertion when the insertion is listed first", () => {
+      // Same two changes, opposite array order -- this is the measurement
+      // from the ticket ([insert, replace] used to refuse the replace
+      // instead). The outcome below must be identical to the test above.
+      const { suggestions, refusals } = resolveTailoringSuggestions(
+        [addAfterLast, rewordPenultimate],
+        input({ paragraphs: JOB_SECTION }),
+      );
+      expect(suggestions).toHaveLength(1);
+      expect(suggestions[0].operation).toBe("replace");
+      expect(suggestions[0].suggestionId).toBe("word/document.xml#2");
+      expect(refusals).toEqual([
+        {
+          reason: "duplicate_anchor",
+          requestedAnchor: {
+            part: "word/document.xml",
+            paragraphIndex: 3,
+            expectedText: "Mentored four engineers through promotion.",
+          },
+        },
+      ]);
+    });
+  });
+
+  describe("the headline rule, pinned directly (F1 of 90717d2's review)", () => {
+    // Mutating `const pool = asRequested.length > 0 ? asRequested : viable;`
+    // to `const pool = viable;` left the describe block above fully green,
+    // because section-end relocation always moves an insertion BACKWARD, so
+    // its requested index is always larger than its target's -- the
+    // paragraphIndex tie-break alone already picked the right winner there,
+    // for the wrong reason. This scenario does not go through section
+    // relocation at all: it forces a TEXT relocation FORWARD, so the only
+    // thing that can make `B` win is the as_requested-beats-relocated rule
+    // itself.
+    //
+    // A: requests paragraph 0, but quotes paragraph 5's text -- the text
+    // match is unique, so it resolves (relocated) to paragraph 5.
+    // B: requests paragraph 5 directly, quoting paragraph 5's own text --
+    // resolves as_requested, at paragraph 5.
+    // Both claim suggestionId "...#5". Under the real rule, B's direct claim
+    // wins in EITHER order. Under the mutant (no as_requested preference,
+    // smallest requested paragraphIndex wins outright), A's requested index
+    // (0) beats B's (5), so A wins instead -- in EITHER order, which is
+    // exactly backwards from what shipped.
+    const FORWARD_RELOCATION_PARAGRAPHS: ResumeParagraph[] = [
+      { part: "word/document.xml", paragraphIndex: 0, text: "Owned the support rotation." },
+      { part: "word/document.xml", paragraphIndex: 5, text: "Drove the Q3 roadmap review." },
+    ];
+    const textRelocatesForward: RawTailoringChange = {
+      operation: "replace",
+      part: "word/document.xml",
+      paragraphIndex: 0,
+      // Does not match paragraph 0's own text, but uniquely matches
+      // paragraph 5's -- a text relocation FORWARD, the opposite direction
+      // from every section-end relocation in this module.
+      originalText: "Drove the Q3 roadmap review.",
+      replacementText: "A's rewrite -- must NOT survive.",
+      reason: "r",
+    };
+    const asRequestedAtFive: RawTailoringChange = {
+      operation: "replace",
+      part: "word/document.xml",
+      paragraphIndex: 5,
+      originalText: "Drove the Q3 roadmap review.",
+      replacementText: "B's rewrite -- must survive.",
+      reason: "r",
+    };
+
+    it("keeps the direct request (B) and refuses the forward-relocated one (A), reword-first order", () => {
+      const { suggestions, refusals } = resolveTailoringSuggestions(
+        [textRelocatesForward, asRequestedAtFive],
+        input({ paragraphs: FORWARD_RELOCATION_PARAGRAPHS }),
+      );
+      expect(suggestions).toHaveLength(1);
+      expect(suggestions[0].replacementText).toBe("B's rewrite -- must survive.");
+      expect(suggestions[0].placement).toBe("as_requested");
+      expect(suggestions[0].suggestionId).toBe("word/document.xml#5");
+      expect(refusals).toEqual([
+        {
+          reason: "duplicate_anchor",
+          requestedAnchor: {
+            part: "word/document.xml",
+            paragraphIndex: 0,
+            expectedText: "Drove the Q3 roadmap review.",
+          },
+        },
+      ]);
+    });
+
+    it("keeps the SAME direct request (B) in the opposite order", () => {
+      // Same two changes, array order flipped. The mutant described above
+      // is order-independent in the wrong direction -- it keeps A in BOTH
+      // orders -- so simply checking "both orders agree" would not catch it.
+      // This test only passes when the SURVIVOR is B, not merely when the
+      // two orders agree with each other.
+      const { suggestions, refusals } = resolveTailoringSuggestions(
+        [asRequestedAtFive, textRelocatesForward],
+        input({ paragraphs: FORWARD_RELOCATION_PARAGRAPHS }),
+      );
+      expect(suggestions).toHaveLength(1);
+      expect(suggestions[0].replacementText).toBe("B's rewrite -- must survive.");
+      expect(suggestions[0].placement).toBe("as_requested");
+      expect(suggestions[0].suggestionId).toBe("word/document.xml#5");
+      expect(refusals).toEqual([
+        {
+          reason: "duplicate_anchor",
+          requestedAnchor: {
+            part: "word/document.xml",
+            paragraphIndex: 0,
+            expectedText: "Drove the Q3 roadmap review.",
+          },
+        },
+      ]);
+    });
+  });
+
+  describe("a failing contender must not cost the slot it never really claimed (F2 of 90717d2's review)", () => {
+    // Mutating `indices.filter((index) => resolvedByIndex[index]?.contentOk
+    // === true)` to `indices.slice()` also left every existing test green:
+    // without this guard, a change that is DOOMED anyway (empty, no-op, or
+    // too long) still occupies a seat in the duplicate vote, and can cost
+    // the ANCHOR to a change that would otherwise have succeeded there.
+    //
+    // Paragraph 2 ends the section. `emptyReplace` targets paragraph 1
+    // directly but with a blank replacement (refused `empty_replacement` on
+    // its own, regardless of anyone else). `insertAfterSectionEnd` targets
+    // paragraph 2, which relocates it back to paragraph 1 -- same
+    // suggestionId as `emptyReplace`, and a perfectly good insertion on its
+    // own. The real engine must keep the insertion; the mutant drops it too,
+    // because it lets `emptyReplace`'s mere PRESENCE at paragraph 1 win the
+    // duplicate vote (as_requested beats relocated) and marks the insertion
+    // `duplicate_anchor` -- even though `emptyReplace` was never going to
+    // produce a suggestion at all.
+    const SECTION_WITH_EMPTY_REWORD: ResumeParagraph[] = [
+      { part: "word/document.xml", paragraphIndex: 0, text: "Senior Infrastructure Engineer" },
+      { part: "word/document.xml", paragraphIndex: 1, text: "Reduced deploy time by half." },
+      {
+        part: "word/document.xml",
+        paragraphIndex: 2,
+        text: "Closed out the migration project.",
+        endsSection: true,
+      },
+    ];
+    const emptyReplace: RawTailoringChange = {
+      operation: "replace",
+      part: "word/document.xml",
+      paragraphIndex: 1,
+      originalText: "Reduced deploy time by half.",
+      replacementText: "   ",
+      reason: "r",
+    };
+    const insertAfterSectionEnd: RawTailoringChange = {
+      operation: "insert_after",
+      part: "word/document.xml",
+      paragraphIndex: 2,
+      originalText: "Closed out the migration project.",
+      insertedText: "Mentored two new hires through onboarding.",
+      reason: "r",
+    };
+
+    it("keeps the good relocated insertion beside the empty-replacement refusal, reword-first order", () => {
+      const { suggestions, refusals } = resolveTailoringSuggestions(
+        [emptyReplace, insertAfterSectionEnd],
+        input({ paragraphs: SECTION_WITH_EMPTY_REWORD }),
+      );
+      expect(suggestions).toHaveLength(1);
+      expect(suggestions[0].operation).toBe("insert_after");
+      expect(suggestions[0].placement).toBe("relocated");
+      expect(suggestions[0].actualAnchor.paragraphIndex).toBe(1);
+      expect(refusals).toEqual([
+        {
+          reason: "empty_replacement",
+          requestedAnchor: {
+            part: "word/document.xml",
+            paragraphIndex: 1,
+            expectedText: "Reduced deploy time by half.",
+          },
+        },
+      ]);
+    });
+
+    it("keeps the SAME good insertion in the opposite order", () => {
+      const { suggestions, refusals } = resolveTailoringSuggestions(
+        [insertAfterSectionEnd, emptyReplace],
+        input({ paragraphs: SECTION_WITH_EMPTY_REWORD }),
+      );
+      expect(suggestions).toHaveLength(1);
+      expect(suggestions[0].operation).toBe("insert_after");
+      expect(suggestions[0].placement).toBe("relocated");
+      expect(suggestions[0].actualAnchor.paragraphIndex).toBe(1);
+      expect(refusals).toEqual([
+        {
+          reason: "empty_replacement",
+          requestedAnchor: {
+            part: "word/document.xml",
+            paragraphIndex: 1,
+            expectedText: "Reduced deploy time by half.",
+          },
+        },
+      ]);
+    });
   });
 });
 
