@@ -1099,6 +1099,7 @@ export default function DashboardPage() {
   // right below puts the page straight back into its own pre-existing
   // loading render, and the effect body below ends in exactly the same
   // three places (redirecting/error/loaded) a first-ever mount would.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: applicationsRetryToken is a deliberate re-run trigger, not a value read by this effect -- see comment above.
   useEffect(() => {
     let cancelled = false;
     // Every re-run -- the real first mount, or a later retry -- starts
@@ -2183,7 +2184,11 @@ export default function DashboardPage() {
         <p data-testid="dashboard-error" className="text-muted-foreground">
           Something went wrong loading your applications. Mind trying again?
         </p>
-        <Button type="button" data-testid="dashboard-retry-button" onClick={handleRetryApplicationsLoad}>
+        <Button
+          type="button"
+          data-testid="dashboard-retry-button"
+          onClick={handleRetryApplicationsLoad}
+        >
           Try again
         </Button>
       </main>

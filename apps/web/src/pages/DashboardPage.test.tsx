@@ -8121,7 +8121,7 @@ describe("DashboardPage", () => {
                 // refetchApplications, which DOES pass REQUEST_TIMEOUT_MS)
                 // hangs unless aborted.
                 signaledApplicationsCallCount += 1;
-                return hangingResponse(init.signal);
+                return hangingResponse(init?.signal);
               }
               return Promise.resolve(jsonResponse(unscored));
             });
@@ -8186,6 +8186,243 @@ describe("DashboardPage", () => {
         } finally {
           vi.useRealTimers();
         }
+      });
+
+      describe("mount-time load errors (ticket bb983f4)", () => {
+        /**
+         * The two tests above (aea524a) proved the POLL loops recover from a
+         * hang. These prove the follow-up ticket's actual deliverable: the
+         * two MOUNT-TIME, one-shot loads (`loadApplications`,
+         * `loadSearchStatus`) now also carry `REQUEST_TIMEOUT_MS`, and a
+         * hang there produces a VISIBLE, user-pressable retry rather than
+         * either a permanently stuck "Loading your dashboard..." spinner
+         * (before this ticket, `/applications`) or permanent silence
+         * (before this ticket, `/search/status`).
+         */
+        it("a hung GET /applications at mount replaces the page with a visible error and a working retry -- proven at the 600,000ms scale, not just past REQUEST_TIMEOUT_MS", async () => {
+          vi.useFakeTimers({ shouldAdvanceTime: true });
+          try {
+            const empty: ListApplicationsResponse = {
+              applications: [],
+              pagination: { limit: 20, offset: 0, total: 0 },
+            };
+            const oneRow: ListApplicationsResponse = {
+              applications: [
+                makeApplication({ id: "app-1", company: "Acme Co", role: "Engineer" }),
+              ],
+              pagination: { limit: 20, offset: 0, total: 1 },
+            };
+
+            // Toggled false -> true once the retry click should see a
+            // WORKING /applications.
+            let applicationsHealthy = false;
+            let applicationsCallCount = 0;
+            const fetchMock = vi
+              .fn()
+              .mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+                const url = typeof input === "string" ? input : input.toString();
+                if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+                  return Promise.resolve(preferencesResponse());
+                }
+                if (url.includes("/search/status")) {
+                  return Promise.resolve(
+                    jsonResponse(statusResponse({ running: false, lastRun: null })),
+                  );
+                }
+                if (url.includes("/applications") && !url.includes("/tailored-resume")) {
+                  applicationsCallCount += 1;
+                  if (applicationsHealthy) {
+                    return Promise.resolve(jsonResponse(oneRow));
+                  }
+                  // Hangs unless its own signal aborts -- exercises the
+                  // signal `loadApplications` now carries (ticket bb983f4).
+                  return hangingResponse(init?.signal);
+                }
+                return Promise.resolve(jsonResponse(empty));
+              });
+            vi.stubGlobal("fetch", fetchMock);
+
+            render(<DashboardPage />);
+
+            // Still genuinely "loading" well before REQUEST_TIMEOUT_MS --
+            // this isn't an immediate failure, it's a real hang that only
+            // the timeout resolves.
+            await waitFor(() => {
+              expect(screen.getByText("Loading your dashboard...")).toBeInTheDocument();
+            });
+
+            // THE 600,000ms-SCALE PROOF: advance a full ten minutes, not
+            // merely past REQUEST_TIMEOUT_MS (15s) -- proving the timeout
+            // itself fires and resolves the hang, rather than this test
+            // merely outlasting a request that was never actually going to
+            // answer on its own.
+            await advanceInChunks(600_000, 5000);
+
+            await waitFor(() => {
+              expect(screen.getByTestId("dashboard-error")).toBeInTheDocument();
+            });
+            expect(screen.getByTestId("dashboard-retry-button")).toBeInTheDocument();
+            // Exactly one call for the entire ten-minute hang -- the
+            // timeout resolved it once, nothing retried on its own.
+            expect(applicationsCallCount).toBe(1);
+
+            // RECOVERY: the backend comes back healthy, and a real click on
+            // the SAME mount -- no remount, no reload -- re-fetches and
+            // renders the recovered data.
+            applicationsHealthy = true;
+            fireEvent.click(screen.getByTestId("dashboard-retry-button"));
+
+            await waitFor(() => {
+              expect(screen.getByTestId("application-list")).toBeInTheDocument();
+            });
+            expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+            expect(screen.queryByTestId("dashboard-error")).not.toBeInTheDocument();
+            expect(applicationsCallCount).toBe(2);
+          } finally {
+            vi.useRealTimers();
+          }
+        });
+
+        it("a hung GET /search/status at mount shows a small inline error with a working retry WITHOUT blanking the rest of the dashboard -- proven at the 600,000ms scale", async () => {
+          vi.useFakeTimers({ shouldAdvanceTime: true });
+          try {
+            const oneRow: ListApplicationsResponse = {
+              applications: [
+                makeApplication({ id: "app-1", company: "Acme Co", role: "Engineer" }),
+              ],
+              pagination: { limit: 20, offset: 0, total: 1 },
+            };
+            const completedRun = makeSearchRun({ newApplicationCount: 2 });
+
+            // Toggled false -> true once the retry click should see a
+            // WORKING /search/status.
+            let searchStatusHealthy = false;
+            let searchStatusCallCount = 0;
+            const fetchMock = vi
+              .fn()
+              .mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+                const url = typeof input === "string" ? input : input.toString();
+                if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+                  return Promise.resolve(preferencesResponse());
+                }
+                if (url.includes("/applications") && !url.includes("/tailored-resume")) {
+                  return Promise.resolve(jsonResponse(oneRow));
+                }
+                if (url.includes("/search/status")) {
+                  searchStatusCallCount += 1;
+                  if (searchStatusHealthy) {
+                    return Promise.resolve(
+                      jsonResponse(statusResponse({ running: false, lastRun: completedRun })),
+                    );
+                  }
+                  // Hangs unless its own signal aborts -- exercises the
+                  // signal `loadSearchStatus` now carries (ticket bb983f4).
+                  return hangingResponse(init?.signal);
+                }
+                return Promise.resolve(jsonResponse(oneRow));
+              });
+            vi.stubGlobal("fetch", fetchMock);
+
+            render(<DashboardPage />);
+
+            // The rest of the dashboard is NOT blocked by the hang: the
+            // applications list renders promptly, long before the hung
+            // /search/status call ever resolves.
+            await waitFor(() => {
+              expect(screen.getByTestId("application-list")).toBeInTheDocument();
+            });
+            expect(screen.queryByTestId("dashboard-error")).not.toBeInTheDocument();
+            expect(screen.queryByTestId("search-status-load-error")).not.toBeInTheDocument();
+
+            // THE 600,000ms-SCALE PROOF, same discipline as the
+            // /applications test above.
+            await advanceInChunks(600_000, 5000);
+
+            await waitFor(() => {
+              expect(screen.getByTestId("search-status-load-error")).toBeInTheDocument();
+            });
+            expect(screen.getByTestId("search-status-retry-button")).not.toBeDisabled();
+            expect(screen.getByTestId("search-status-retry-button")).toHaveTextContent("Retry");
+            // The page-level error state never showed -- this is the
+            // argued choice (search status is optional to a useful
+            // dashboard) actually holding.
+            expect(screen.queryByTestId("dashboard-error")).not.toBeInTheDocument();
+            expect(screen.getByTestId("application-list")).toBeInTheDocument();
+            expect(searchStatusCallCount).toBe(1);
+
+            // RECOVERY: the backend comes back healthy, and a real click on
+            // the SAME mount -- no remount, no reload -- re-fetches and
+            // renders the recovered status line, clearing the error.
+            searchStatusHealthy = true;
+            fireEvent.click(screen.getByTestId("search-status-retry-button"));
+
+            await waitFor(() => {
+              expect(screen.getByTestId("search-status-last-run")).toBeInTheDocument();
+            });
+            expect(screen.queryByTestId("search-status-load-error")).not.toBeInTheDocument();
+            expect(searchStatusCallCount).toBe(2);
+          } finally {
+            vi.useRealTimers();
+          }
+        });
+
+        it("a mount-time load that is slow but answers well within REQUEST_TIMEOUT_MS renders normally for BOTH /applications and /search/status, with neither error state shown", async () => {
+          vi.useFakeTimers({ shouldAdvanceTime: true });
+          try {
+            const oneRow: ListApplicationsResponse = {
+              applications: [
+                makeApplication({ id: "app-1", company: "Acme Co", role: "Engineer" }),
+              ],
+              pagination: { limit: 20, offset: 0, total: 1 },
+            };
+            const completedRun = makeSearchRun({ newApplicationCount: 4 });
+            // Comfortably inside the 15s budget, but not instant either --
+            // this is the "healthy but slow" case the ticket's acceptance
+            // criteria explicitly distinguishes from a genuine hang.
+            const SLOW_MS = REQUEST_TIMEOUT_MS - 5000;
+
+            function slowResponse(body: unknown): Promise<Response> {
+              return new Promise((resolve) => {
+                setTimeout(() => resolve(jsonResponse(body)), SLOW_MS);
+              });
+            }
+
+            const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+              const url = typeof input === "string" ? input : input.toString();
+              if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+                return Promise.resolve(preferencesResponse());
+              }
+              if (url.includes("/applications") && !url.includes("/tailored-resume")) {
+                return slowResponse(oneRow);
+              }
+              if (url.includes("/search/status")) {
+                return slowResponse(statusResponse({ running: false, lastRun: completedRun }));
+              }
+              return Promise.resolve(jsonResponse(oneRow));
+            });
+            vi.stubGlobal("fetch", fetchMock);
+
+            render(<DashboardPage />);
+
+            await waitFor(() => {
+              expect(screen.getByText("Loading your dashboard...")).toBeInTheDocument();
+            });
+
+            await advanceInChunks(SLOW_MS + 2000, 1000);
+
+            await waitFor(() => {
+              expect(screen.getByTestId("application-list")).toBeInTheDocument();
+            });
+            expect(screen.queryByTestId("dashboard-error")).not.toBeInTheDocument();
+
+            await waitFor(() => {
+              expect(screen.getByTestId("search-status-last-run")).toBeInTheDocument();
+            });
+            expect(screen.queryByTestId("search-status-load-error")).not.toBeInTheDocument();
+          } finally {
+            vi.useRealTimers();
+          }
+        });
       });
     });
 
