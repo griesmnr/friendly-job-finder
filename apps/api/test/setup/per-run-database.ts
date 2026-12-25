@@ -87,6 +87,7 @@ import { basename, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runner } from "node-pg-migrate";
 import { Client } from "pg";
+import { logPostgresConnectionError } from "../../src/db/client.js";
 import {
   PER_RUN_DATABASE_PREFIX,
   assertSafeDatabaseIdentifier,
@@ -158,13 +159,27 @@ function shouldIsolate(env: NodeJS.ProcessEnv): boolean {
 }
 
 function maintenanceClient(database: string): Client {
-  return new Client({
+  const client = new Client({
     host: process.env.POSTGRES_HOST ?? "localhost",
     port: Number(process.env.POSTGRES_PORT ?? 5432),
     user: process.env.POSTGRES_USER,
     password: process.env.POSTGRES_PASSWORD,
     database,
   });
+  // TICKET 0f58abc, the same one-line omission that ticket is about, in the
+  // one other place this repo builds a pg emitter by hand. A bare `Client`
+  // is an EventEmitter too: pg's `_handleErrorEvent` ends in
+  // `this.emit('error', err)` whenever the socket dies with no query in
+  // flight, which here is most of this client's life -- it is held open
+  // across a CREATE DATABASE, a catalog scan and a sweep of DROPs. With no
+  // listener that throws, and because this runs in vitest's `globalSetup`
+  // the whole run would die before a single test file loaded, reporting a
+  // raw socket error instead of "Postgres went away". Logging and
+  // continuing is right for the same reason it is right in src/db/client.ts:
+  // there is nothing to clean up, and the caller's own `await` still fails
+  // on its own terms.
+  client.on("error", logPostgresConnectionError);
+  return client;
 }
 
 /**
