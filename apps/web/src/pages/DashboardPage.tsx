@@ -345,12 +345,14 @@ export const SCORE_REFETCH_INTERVAL_MS = 5000;
 export const SCORE_REFETCH_TIMEOUT_MS = 600_000;
 
 /**
- * Per-request budget (ticket aea524a) for the two fetches DashboardPage's
- * own unattended poll loops make on their own schedule, with nothing
- * waiting on a click to notice if one hangs: `getSearchStatus()` inside
- * `pollSearchStatus`, and `listApplications()` inside `refetchApplications`
- * (shared by both `pollSearchStatus` and `pollOutstandingScores`). Before
- * this ticket, NEITHER call carried any `AbortSignal`/timeout (see
+ * Per-request budget, now used at FOUR call sites (originally two, ticket
+ * aea524a; extended to the other two by bb983f4 -- see both tickets' own
+ * history just below). Two of the four are DashboardPage's own unattended
+ * poll loops, with nothing waiting on a click to notice if one hangs:
+ * `getSearchStatus()` inside `pollSearchStatus`, and `listApplications()`
+ * inside `refetchApplications` (shared by both `pollSearchStatus` and
+ * `pollOutstandingScores`). Before aea524a, NEITHER call carried any
+ * `AbortSignal`/timeout (see
  * `timeoutSignal`'s doc comment in api.ts -- NOT that file's module
  * comment, which is about CORS and API_BASE_URL and says nothing about
  * signals -- and `SCORE_REFETCH_TIMEOUT_MS`'s own "HONESTY NOTE" above
@@ -363,7 +365,8 @@ export const SCORE_REFETCH_TIMEOUT_MS = 600_000;
  * (8535a56) was exactly this shape: scores silently stopped refreshing
  * because one request never came back.
  *
- * ONE shared constant for both calls, not two: `getSearchStatus()` and
+ * ONE shared constant for both underlying FUNCTIONS (across all four call
+ * sites), not a separate budget per function: `getSearchStatus()` and
  * `listApplications()` are both small, same-origin JSON GETs against the
  * same local apps/api instance -- the latter's `?limit=1000` is a bigger
  * payload, but still well under the point where it would need a longer
@@ -753,6 +756,16 @@ export default function DashboardPage() {
   // are all still fully useful without a search-run status line, so this
   // only ever disables/relabels the small retry control inline next to
   // "Run search now" below, never the whole page.
+  //
+  // Cleared (review fix, same ticket) by ANY subsequently successful
+  // GET /search/status, not only a retry of THIS effect -- see
+  // `pollSearchStatus`'s own success branch, the other of the two writes
+  // to `false`. Without that second write site, a user who hit this error
+  // at mount and then successfully ran (or re-checked) a search via the
+  // poll loop kept seeing "Couldn't load your last search status" forever,
+  // directly above the status line that proved it false. Masked, not
+  // cleared, while `searchStatusUncertain` is also true -- see the render
+  // site's own comment for why the fresher signal wins that collision.
   const [searchStatusLoadFailed, setSearchStatusLoadFailed] = useState(false);
   // True only while a `loadSearchStatus` attempt (the initial one, or a
   // later retry) is actually in flight -- used solely to disable the
@@ -1607,6 +1620,20 @@ export default function DashboardPage() {
           return;
         }
 
+        // Review fix (ticket bb983f4): a status fetch succeeding here is
+        // "a search status was successfully obtained", full stop, no
+        // matter which effect/loop obtained it -- so it clears the mount-
+        // time load error the same way it clears everything else stale.
+        // Without this, a user who saw "Couldn't load your last search
+        // status" at mount, then clicked "Run search now" and got a real,
+        // successful completion straight back, kept seeing that same
+        // error FOREVER (nothing else in this file ever set this back to
+        // false): "Manual search · ... · Found 2 new" rendered one line
+        // above a row insisting the status couldn't be loaded, which by
+        // then was simply untrue. `loadSearchStatus`'s own mount effect
+        // has the only OTHER write to this flag; this is the only other
+        // call site that can ever observe a fresh, successful status.
+        setSearchStatusLoadFailed(false);
         setLastSearchRun(result.data.lastRun);
 
         if (!result.data.running) {
@@ -2170,12 +2197,21 @@ export default function DashboardPage() {
   }
 
   if (state === "error") {
-    // Ticket bb983f4: full-page, not partial -- `/applications` is the one
-    // mount-time fetch this page cannot render anything useful without
-    // (status pills, the funnel, the search box and every row all read
-    // from `applications`), so unlike a failed `/search/status` load
-    // (handled inline, further down, without blanking the page) this one
-    // genuinely has nothing else worth showing. "Try again" calls
+    // This full-page branch is PRE-EXISTING on `main` -- ticket bb983f4
+    // only adds the "Try again" button to it, it does not introduce the
+    // "blank the whole page on a failed /applications load" behavior
+    // itself. That's worth being honest about, because the reason is
+    // weaker than a first pass at this comment claimed: the Settings,
+    // search-preferences and ApplyBot-preferences links, and "Run search
+    // now", all render independently of `applications` and would still
+    // work fine on their own -- this screen throws them away too, not
+    // just the status pills/funnel/search box/rows that genuinely do
+    // read from `applications`. Narrowing the blast radius to spare those
+    // independent controls would be a real product improvement, but it's
+    // a behavior change this ticket never asked for and didn't review --
+    // it only reviewed "add a retry to the existing error screen" against
+    // the existing full-page branch. Left alone on purpose; a future
+    // ticket can make that call deliberately. "Try again" calls
     // `handleRetryApplicationsLoad`, which re-issues ONLY this fetch --
     // see that handler's own comment for why the other mount-time loads
     // are deliberately left alone.
@@ -2562,16 +2598,43 @@ export default function DashboardPage() {
                 )}
                 {/*
                   Ticket bb983f4: the mount-time `loadSearchStatus` call
-                  itself never got an answer (including a timeout). Kept
-                  separate from `searchStatusUncertain` just above -- that
-                  one only ever fires once a poll loop already started and
-                  then lost confidence, a different moment with a
-                  different (intentionally button-free, per that ticket's
-                  own scope) treatment. This one gets an actual retry
-                  because nothing else on the page will ever re-attempt it
-                  on its own.
+                  itself never got an answer (including a timeout). Kept as
+                  its own flag, separate from `searchStatusUncertain` just
+                  above -- that one only ever fires once a poll loop
+                  already started and then lost confidence, a different
+                  moment with a different (intentionally button-free, per
+                  that ticket's own scope) treatment. This one gets an
+                  actual retry because nothing else on the page will ever
+                  re-attempt it on its own.
+
+                  `&& !searchStatusUncertain` (review fix, same ticket):
+                  the two CAN both go true together -- click "Run search
+                  now" while this row is already up, and if the backend is
+                  still down, `startPollLoop` clears `searchStatusUncertain`
+                  first and then `pollSearchStatus`'s own first attempt
+                  times out and sets it again, while nothing had cleared
+                  THIS flag (it only clears on a genuinely successful
+                  status fetch -- see `pollSearchStatus`'s success branch).
+                  Without this guard both rows rendered at once, telling
+                  the user two different things about one outage. Decided:
+                  `searchStatusUncertain` wins -- it is strictly FRESHER
+                  information (it can only exist once a real attempt has
+                  been made since the last success/click) and it describes
+                  the thing the user just did, where this row describes an
+                  attempt from before that click. This row still renders
+                  alone, unmasked, for as long as no poll loop has ever
+                  run.
+
+                  KNOWN GAP, not yet measured: this is the only
+                  `flex items-center` row in the 375px-sensitive header
+                  column ticket `cdc84e2` hardened -- that ticket's own
+                  viewport tests don't cover this row, and nothing here has
+                  measured it in real Chromium (cdc84e2's own doc comment
+                  says that measurement, not a jsdom assertion, is the real
+                  guard for this column). Not claimed safe; just not yet
+                  checked.
                 */}
-                {searchStatusLoadFailed && (
+                {searchStatusLoadFailed && !searchStatusUncertain && (
                   <p
                     data-testid="search-status-load-error"
                     className="flex items-center gap-1.5 text-xs text-destructive"
