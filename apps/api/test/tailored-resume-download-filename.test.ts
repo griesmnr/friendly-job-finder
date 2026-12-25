@@ -499,5 +499,20 @@ describe("tailoredResumeDownloadFilename", () => {
       expect(ascii).toMatch(/^[\x20-\x7E]*$/);
       expect(ascii.length).toBeGreaterThan(0);
     });
+
+    it("the full two-parameter header is still accepted by Node's validator when the role tries CRLF header injection", () => {
+      // Same instrument, same template, but the hostile case the ORIGINAL
+      // review found rather than a non-Latin one: a role that tries to
+      // split the header into two via CRLF now has to survive sanitising
+      // for filename=, AND encodeURIComponent's escaping for filename*,
+      // AND Node's own validator over the composed two-parameter value.
+      const role = 'Engineer\r\nContent-Disposition: attachment; filename="evil.sh"';
+      const ascii = tailoredResumeDownloadFilename(STORED_NAME, "Stripe", role);
+      const utf8 = tailoredResumeDownloadFilenameUtf8(STORED_NAME, "Stripe", role);
+      const header = `attachment; filename="${ascii}"; filename*=UTF-8''${encodeRfc5987ExtValue(utf8)}`;
+      const message = new OutgoingMessage();
+      expect(() => message.setHeader("content-disposition", header)).not.toThrow();
+      expect(header).not.toMatch(/[\r\n]/);
+    });
   });
 });
