@@ -1,0 +1,5 @@
+a PDF renamed .docx: rejected at unzip -- invalid zip data
+a legacy .doc (OLE2): rejected at unzip -- invalid zip data
+a plain zip: opened as a zip but word/document.xml is MISSING (partAsString returns "", it does not throw)
+an empty file: rejected at unzip -- invalid zip data
+a real fixture: opened as a zip and has word/document.xml

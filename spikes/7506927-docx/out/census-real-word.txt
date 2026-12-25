@@ -1,0 +1,13 @@
+corpus: /tmp/claude-0/-workspace/ad819b45-5948-4bdf-bdf7-9cf09beaf21d/scratchpad/probe/ex/mammoth-1.13.1/package/test/test-data
+paragraphs with >=5 chars .......... 22
+  split across >1 run .............. 7 (32%)
+  spanning >1 distinct w:rPr ....... 3 (14%)
+  with a mid-word run boundary ..... 0
+
+  comments.docx [body] runs=2 distinctRPr=1 :: "Ouch."
+  endnotes.docx [body] runs=2 distinctRPr=1 :: "Ouch."
+  footnote-hyperlink.docx [body] runs=2 distinctRPr=2 :: " Example"
+  footnotes.docx [body] runs=2 distinctRPr=1 :: "Ouch."
+  footnotes.docx [body] runs=2 distinctRPr=1 :: " Fin."
+  strikethrough.docx [body] runs=3 distinctRPr=2 :: "Today's Special: Salmon Sold out"
+  underline.docx [body] runs=3 distinctRPr=2 :: "The Sunset Tree"

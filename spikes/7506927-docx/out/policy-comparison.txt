@@ -1,0 +1,10 @@
+# Formatting-policy comparison over all 13 approved edits
+
+policy            applied  refused  spans mixed rPr  absorbs a link  avg runs spanned  max
+first-run             13        0            8/13               1              3.85    5
+trim-affixes          13        0            3/13               1              1.69    5
+refuse-on-mixed        5        8            8/13               1              3.85    5
+
+'spans mixed rPr' = the replaced span crossed runs with differing w:rPr, so
+intra-sentence bold/italic/underline inside the replaced span is lost.
+'refused' edits are shown to the user as 'we could not apply this one'.

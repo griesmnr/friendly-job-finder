@@ -1,0 +1,12 @@
+{
+  "name": "spike-7506927-docx",
+  "private": true,
+  "type": "module",
+  "description": "Research spike for git-bug 7506927: can we edit a user's .docx in place? Not part of the pnpm workspace (pnpm-workspace.yaml globs apps/* and packages/* only), so `pnpm -r build/test/lint` never sees it.",
+  "dependencies": {
+    "fflate": "0.8.4"
+  },
+  "devDependencies": {
+    "mammoth": "^1.13.1"
+  }
+}
