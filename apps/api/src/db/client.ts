@@ -199,16 +199,29 @@ export function isConnectionFailure(err: unknown): err is Error {
 /**
  * Error objects `logPostgresConnectionError` has already logged.
  *
- * One dead connection reaches us through up to TWO emitters carrying the
- * SAME error object: pg-pool's `makeIdleListener` re-emits the client's
- * error on the pool (`pool.emit('error', err, client)`), and this file
- * additionally listens on the client itself (see
+ * ON THE IDLE PATH one dead connection reaches us through TWO emitters
+ * carrying the SAME error object: pg-pool's `makeIdleListener` re-emits the
+ * client's error on the pool (`pool.emit('error', err, client)`), and this
+ * file additionally listens on the client itself (see
  * `attachPostgresErrorLogging`). Both must have a listener -- an unlistened
  * `'error'` on either one is the defect -- but only one of them should
- * produce a line, because the whole operational value of this log is that
- * the LINE COUNT means something: one Postgres bounce should read as one
- * event, and "a storm of them" (the ticket's words) should be a rate you
- * can see rather than a number you have to halve first.
+ * produce a line, because the LINE COUNT is most of this log's operational
+ * value: one Postgres bounce of an idle connection should read as one
+ * event, not as a number you have to halve first.
+ *
+ * WHAT THIS DOES NOT PROMISE, and an earlier version of this comment
+ * over-claimed it as "exactly once per connection death" (fable review,
+ * 2026-12-24): de-duplication is per ERROR OBJECT, and one dying connection
+ * does not always produce only one. Measured on a CHECKED-OUT client hit by
+ * `pg_terminate_backend`: two distinct error objects arrive -- the FATAL
+ * `57P01` `DatabaseError` the server sends before it goes, and then
+ * `Error: Connection terminated unexpectedly` from the socket closing
+ * behind it, because `_ending` is false on a client nobody asked to end.
+ * That path logs TWO lines, and should: they are two different facts
+ * ("the server dismissed us" and "the socket then went") and suppressing
+ * the second would mean guessing which errors belong to the same death.
+ * The promise is narrower and still worth having: no line is ever a
+ * DUPLICATE of another.
  *
  * A WeakSet rather than a marker property on the error, which is what the
  * first version of this did and what its own test caught: a symbol-keyed
@@ -218,6 +231,14 @@ export function isConnectionFailure(err: unknown): err is Error {
  * exception out of a socket callback. That is this ticket's defect,
  * reintroduced one frame further in. A WeakSet touches nothing it is
  * handed, cannot throw, and keeps no error alive.
+ *
+ * (A frozen error would in fact never reach the idle path: pg-pool's own
+ * `makeIdleListener` does `err.client = client` as its first statement, so
+ * it would throw there first. That does not make the WeakSet optional --
+ * the checked-out path reaches this handler directly from pg's
+ * `_handleErrorEvent` with pg-pool nowhere in the way -- it just means the
+ * property-assignment hazard on that path was ours second, not ours
+ * alone.)
  */
 const loggedPostgresErrors = new WeakSet<object>();
 
@@ -310,8 +331,10 @@ export function describePostgresError(err: unknown): {
  * The hazard of a silent handler is therefore not that something goes
  * unfixed; it is that the only evidence your database is flapping
  * disappears. That is answered by logging at a level someone actually sees,
- * with a stable message string worth grepping and counting, exactly once
- * per connection death.
+ * with a stable message string worth grepping and counting, and never the
+ * same error object twice (see `loggedPostgresErrors` above for what that
+ * does and does not promise -- a checked-out client dying legitimately
+ * produces two lines).
  *
  * WHY `warn` AND NOT `error`. An idle connection dying is the NORMAL way a
  * server-side disconnect surfaces: a restart, a failover, a proxy or cloud
@@ -324,15 +347,22 @@ export function describePostgresError(err: unknown): {
  * have drawn.
  *
  * WHY `console.warn` AND NOT THE FASTIFY LOGGER. `getPool()` takes no
- * arguments and is called from routes, the ApplyBot worker, the search
- * scheduler and nine `scripts/*.ts` entry points, most of which never build
- * a Fastify instance; and the pool is constructed lazily on first use,
- * which can be before or after `buildApp()`. Routing this to `app.log`
- * would need a settable module-level logger whose correctness depends on
- * being set before the first query -- a new way to silently lose the line.
- * `console.warn` reaches stdout from every one of those entry points with
- * no wiring, and src/search/nearbyCities.ts already uses it for
- * operator-visible warnings from non-route code.
+ * arguments and is reached from routes, the ApplyBot worker, the search
+ * scheduler and six of the 21 `scripts/*.ts` entry points -- three naming
+ * `getPool()` themselves (`ai-spend`, `backfill-thread-ids`, `reset-user`)
+ * and three more reaching the same pool through src/ and then calling
+ * `closePool()` (`applybot-enqueue`, `applybot-worker`, `import-tracker`).
+ * None of them builds a Fastify instance. (An earlier version of this
+ * sentence said "nine `scripts/*.ts` entry points", which was this file's
+ * OTHER measurement -- the nine `pool.connect()` call sites in src/ --
+ * written into the wrong claim; corrected by the fable review, 2026-12-24.)
+ * The pool is also constructed lazily on first use, which can be before or
+ * after `buildApp()`. Routing this to `app.log` would need a settable
+ * module-level logger whose correctness depends on being set before the
+ * first query -- a new way to silently lose the line. `console.warn`
+ * reaches stdout from every one of those entry points with no wiring, and
+ * src/search/nearbyCities.ts already uses it for operator-visible warnings
+ * from non-route code.
  */
 export function logPostgresConnectionError(err: unknown): void {
   if (typeof err === "object" && err !== null) {

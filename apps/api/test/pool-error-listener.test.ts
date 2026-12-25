@@ -106,6 +106,14 @@ class KillableProxy {
  * Takes vitest's own `uncaughtException` listeners off and records what
  * reaches the path instead -- see this file's header for why that, and not
  * "the process is still running", is the assertable thing.
+ *
+ * Removing vitest's listeners is belt-and-braces rather than load-bearing,
+ * which is worth saying because it looks invasive: vitest's own handler
+ * self-defers when `process.listeners(event).length > 1`, so simply ADDING
+ * the recorder would already stop vitest reporting the deliberate control
+ * failure as an unhandled error. Removing them makes that independent of a
+ * vitest implementation detail, `restore()` re-adds the exact previous
+ * listeners, and this file runs in its own forked worker either way.
  */
 function recordUncaught(): { messages: () => string[]; restore: () => void } {
   const previous = process.listeners("uncaughtException");
@@ -230,10 +238,15 @@ describe("logPostgresConnectionError (ticket 0f58abc)", () => {
   });
 
   it("logs once per error object, however many emitters deliver it", () => {
-    // One dead connection reaches us through BOTH the client's own 'error'
-    // event and pg-pool's re-emit on the pool, carrying the SAME error
-    // object. Both emitters must have a listener; only one line should come
-    // out, or the rate a storm shows up as is doubled.
+    // An IDLE connection dying reaches us through BOTH the client's own
+    // 'error' event and pg-pool's re-emit on the pool, carrying the SAME
+    // error object. Both emitters must have a listener; only one line
+    // should come out, or the rate a storm shows up as is doubled.
+    //
+    // Note what the test name says and does not say -- once per error
+    // OBJECT, not once per dying connection. A checked-out client hit by
+    // pg_terminate_backend genuinely produces two distinct error objects
+    // and two lines; see `loggedPostgresErrors` in src/db/client.ts.
     const err = new Error("Connection terminated unexpectedly");
     logPostgresConnectionError(err);
     logPostgresConnectionError(err);
