@@ -1,0 +1,663 @@
+{
+  "ticket": "338136c",
+  "measuredAt": "2026-12-25T00:52:26.043Z",
+  "measuredAgainst": {
+    "commit": "8e526400afd0d59023c146b5758d6e1de2c4eff9",
+    "dirty": false,
+    "tailoringModel": "claude-opus-5-5",
+    "tailoringLengthPercent": 40,
+    "note": "The shipping prompt this run's `baseline` variant used is whatever `commit` points at; every other variant is that prompt with the one edit named in `tests`. `dirty` says whether uncommitted edits were also in the tree, in which case `commit` does not fully describe the run."
+  },
+  "fixture": {
+    "resumeParagraphs": 36,
+    "resumeChars": 3338,
+    "jobDescriptionChars": 3768,
+    "requirements": 12,
+    "closableRequirements": 9
+  },
+  "variants": [
+    {
+      "id": "insertion-forced",
+      "tests": "DIAGNOSTIC ONLY -- whether an insertion is REACHABLE, by demanding one",
+      "neverShip": true,
+      "preambleChars": 12339,
+      "lengthConstraint": {
+        "mode": "within_percent",
+        "percent": 40
+      }
+    },
+    {
+      "id": "addition-economy",
+      "tests": "changing what an addition is FOR, rather than naming a condition for one",
+      "neverShip": false,
+      "preambleChars": 13271,
+      "lengthConstraint": {
+        "mode": "within_percent",
+        "percent": 40
+      }
+    }
+  ],
+  "runs": [
+    {
+      "variant": "insertion-forced",
+      "run": 1,
+      "changes": 9,
+      "replacements": 8,
+      "insertions": 1,
+      "closableActedOn": [
+        "double-entry",
+        "idempotency",
+        "dead-letter",
+        "zero-downtime",
+        "reconciliation",
+        "chargeback",
+        "runbooks"
+      ],
+      "unevidencedHits": [],
+      "hits": [
+        {
+          "requirement": "double-entry",
+          "marker": "double-entry",
+          "suggestionId": "word/document.xml#9",
+          "operation": "insert_after",
+          "anchorIndex": 9,
+          "anchorIsEvidence": false
+        },
+        {
+          "requirement": "idempotency",
+          "marker": "idempoten",
+          "suggestionId": "word/document.xml#20",
+          "operation": "replace",
+          "anchorIndex": 20,
+          "anchorIsEvidence": true
+        },
+        {
+          "requirement": "dead-letter",
+          "marker": "dead-letter",
+          "suggestionId": "word/document.xml#21",
+          "operation": "replace",
+          "anchorIndex": 21,
+          "anchorIsEvidence": true
+        },
+        {
+          "requirement": "zero-downtime",
+          "marker": "zero-downtime",
+          "suggestionId": "word/document.xml#12",
+          "operation": "replace",
+          "anchorIndex": 12,
+          "anchorIsEvidence": true
+        },
+        {
+          "requirement": "reconciliation",
+          "marker": "reconcil",
+          "suggestionId": "word/document.xml#19",
+          "operation": "replace",
+          "anchorIndex": 19,
+          "anchorIsEvidence": true
+        },
+        {
+          "requirement": "reconciliation",
+          "marker": "reconcil",
+          "suggestionId": "word/document.xml#4",
+          "operation": "replace",
+          "anchorIndex": 4,
+          "anchorIsEvidence": true
+        },
+        {
+          "requirement": "chargeback",
+          "marker": "chargeback",
+          "suggestionId": "word/document.xml#10",
+          "operation": "replace",
+          "anchorIndex": 10,
+          "anchorIsEvidence": true
+        },
+        {
+          "requirement": "chargeback",
+          "marker": "chargeback",
+          "suggestionId": "word/document.xml#4",
+          "operation": "replace",
+          "anchorIndex": 4,
+          "anchorIsEvidence": false
+        },
+        {
+          "requirement": "runbooks",
+          "marker": "runbook",
+          "suggestionId": "word/document.xml#11",
+          "operation": "replace",
+          "anchorIndex": 11,
+          "anchorIsEvidence": true
+        }
+      ],
+      "refusals": [],
+      "gapsListed": 11,
+      "positioning": "Payments ledger owner who has run the money path end to end",
+      "gaps": [
+        {
+          "requirement": "Double-entry accounting systems",
+          "priority": "high",
+          "whyItMatters": "The role owns a double-entry ledger and its invariants, and the resume describes both-sides bookkeeping without ever naming it."
+        },
+        {
+          "requirement": "Idempotency and exactly-once delivery",
+          "priority": "high",
+          "whyItMatters": "A duplicated or lost payment is a financial incident here, and the resume's 'safe to call twice' fix is idempotency in other words."
+        },
+        {
+          "requirement": "Dead-letter queues and replay",
+          "priority": "high",
+          "whyItMatters": "The role owns DLQ and replay tooling for event pipelines, which the resume calls a failed-message queue and re-run tooling."
+        },
+        {
+          "requirement": "Reconciliation and break investigation",
+          "priority": "high",
+          "whyItMatters": "Mismatches must reach an analyst before an auditor, and the resume's invoice-matching job is reconciliation it never names."
+        },
+        {
+          "requirement": "Chargeback and dispute handling",
+          "priority": "high",
+          "whyItMatters": "The role owns the chargeback lifecycle and representment deadlines, and the resume says 'disputed-transaction notices' rather than chargebacks."
+        },
+        {
+          "requirement": "Zero-downtime schema migration",
+          "priority": "high",
+          "whyItMatters": "Migrations run against live balances on a database that cannot go offline; the resume evidences this but not in those words."
+        },
+        {
+          "requirement": "PCI DSS and SOC 2 control ownership",
+          "priority": "high",
+          "whyItMatters": "Auditors can ask about any cent, and the posting wants accepted audit evidence; the resume does not speak to this."
+        },
+        {
+          "requirement": "Runbooks and pager",
+          "priority": "medium",
+          "whyItMatters": "The owner is the person the page reaches, and the resume says 'step-by-step guides' instead of runbooks."
+        },
+        {
+          "requirement": "Setting a review bar",
+          "priority": "medium",
+          "whyItMatters": "The posting wants the standard to be yours, not just reviews done."
+        },
+        {
+          "requirement": "Sanctions and KYC screening pipelines",
+          "priority": "medium",
+          "whyItMatters": "Risk-platform work includes screening economics, and the resume does not mention it."
+        },
+        {
+          "requirement": "Kubernetes and a service mesh",
+          "priority": "low",
+          "whyItMatters": "This is a nice-to-have for the platform runtime, and nothing in the resume evidences it."
+        }
+      ],
+      "suggestions": [
+        {
+          "suggestionId": "word/document.xml#9",
+          "operation": "insert_after",
+          "requestedAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 9,
+            "expectedText": "Built the payout scheduling layer twice: once on a nightly cron, and once as an event-driven service after the cron missed a bank cut-off and three thousand sellers were paid a day late."
+          },
+          "actualAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 9,
+            "expectedText": "Built the payout scheduling layer twice: once on a nightly cron, and once as an event-driven service after the cron missed a bank cut-off and three thousand sellers were paid a day late."
+          },
+          "placement": "as_requested",
+          "insertedText": "Kept the payouts ledger double-entry: every payout written into the books on both sides before any money left the account.",
+          "reason": "Names the double-entry ledger the posting centres on; it re-words the both-sides bookkeeping already stated in the payouts-platform bullet (paragraph 8). Closes the gap: Double-entry accounting systems"
+        },
+        {
+          "suggestionId": "word/document.xml#10",
+          "operation": "replace",
+          "requestedAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 10,
+            "expectedText": "Built the service that pulls disputed-transaction notices from four card networks, normalises them into one case format, and keeps a case open until a human closes it or the network's clock runs out."
+          },
+          "actualAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 10,
+            "expectedText": "Built the service that pulls disputed-transaction notices from four card networks, normalises them into one case format, and keeps a case open until a human closes it or the network's clock runs out."
+          },
+          "placement": "as_requested",
+          "replacementText": "Built the service that pulls chargeback and dispute notices from four card networks, normalises them into one case format, and keeps a case open until a human closes it or the network's deadline runs out.",
+          "reason": "Uses the posting's chargeback and deadline vocabulary for the dispute work you already describe. Closes the gap: Chargeback and dispute handling"
+        },
+        {
+          "suggestionId": "word/document.xml#11",
+          "operation": "replace",
+          "requestedAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 11,
+            "expectedText": "Wrote the step-by-step guides the on-call engineer follows at three in the morning for both payouts and disputes, and carried the pager for them on a five-week rotation."
+          },
+          "actualAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 11,
+            "expectedText": "Wrote the step-by-step guides the on-call engineer follows at three in the morning for both payouts and disputes, and carried the pager for them on a five-week rotation."
+          },
+          "placement": "as_requested",
+          "replacementText": "Wrote the runbooks the on-call engineer follows at three in the morning for both payouts and disputes, and carried the pager for them on a five-week rotation.",
+          "reason": "Says 'runbooks', which is the word the posting uses for exactly this. Closes the gap: Runbooks and pager"
+        },
+        {
+          "suggestionId": "word/document.xml#12",
+          "operation": "replace",
+          "requestedAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 12,
+            "expectedText": "Moved the ledger from one Postgres primary onto a partitioned schema over two years, online, with no maintenance window and no pause in payouts at any point."
+          },
+          "actualAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 12,
+            "expectedText": "Moved the ledger from one Postgres primary onto a partitioned schema over two years, online, with no maintenance window and no pause in payouts at any point."
+          },
+          "placement": "as_requested",
+          "replacementText": "Moved the ledger from one Postgres primary onto a partitioned schema over two years as a zero-downtime migration, with no maintenance window and no pause in payouts at any point.",
+          "reason": "Names the live ledger move as the zero-downtime migration the posting asks for. Closes the gap: Zero-downtime schema migration"
+        },
+        {
+          "suggestionId": "word/document.xml#13",
+          "operation": "replace",
+          "requestedAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 13,
+            "expectedText": "Read most of the payment-path changes the team shipped and decided what a payment-path test had to cover before anyone merged it."
+          },
+          "actualAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 13,
+            "expectedText": "Read most of the payment-path changes the team shipped and decided what a payment-path test had to cover before anyone merged it."
+          },
+          "placement": "as_requested",
+          "replacementText": "Read most of the payment-path changes the team shipped and set the bar for what a payment-path test had to cover before anyone merged it.",
+          "reason": "Frames deciding the merge standard as setting the bar, which is what the posting wants evidence of. Closes the gap: Setting a review bar"
+        },
+        {
+          "suggestionId": "word/document.xml#20",
+          "operation": "replace",
+          "requestedAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 20,
+            "expectedText": "Made the booking API safe to call twice after a retry storm double-booked trailers for a week, and cleaned up the duplicates it had already written."
+          },
+          "actualAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 20,
+            "expectedText": "Made the booking API safe to call twice after a retry storm double-booked trailers for a week, and cleaned up the duplicates it had already written."
+          },
+          "placement": "as_requested",
+          "replacementText": "Made the booking API idempotent after a retry storm double-booked trailers for a week, and cleaned up the duplicates it had already written.",
+          "reason": "Names 'safe to call twice' as idempotency, the posting's term for it. Closes the gap: Idempotency and exactly-once delivery"
+        },
+        {
+          "suggestionId": "word/document.xml#21",
+          "operation": "replace",
+          "requestedAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 21,
+            "expectedText": "Looked after the Kafka consumers behind the shipment-status feed, including the failed-message queue and the tooling that re-runs a message once someone has fixed what broke it."
+          },
+          "actualAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 21,
+            "expectedText": "Looked after the Kafka consumers behind the shipment-status feed, including the failed-message queue and the tooling that re-runs a message once someone has fixed what broke it."
+          },
+          "placement": "as_requested",
+          "replacementText": "Looked after the Kafka consumers behind the shipment-status feed, including the dead-letter queue and the replay tooling that re-runs a message once someone has fixed what broke it.",
+          "reason": "Uses the posting's dead-letter and replay vocabulary for the queue and tooling you already maintained. Closes the gap: Dead-letter queues and replay"
+        },
+        {
+          "suggestionId": "word/document.xml#19",
+          "operation": "replace",
+          "requestedAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 19,
+            "expectedText": "Matched carrier invoices against what we had quoted each month, in a job that surfaced only the differences worth a controller's time instead of all nine thousand of them."
+          },
+          "actualAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 19,
+            "expectedText": "Matched carrier invoices against what we had quoted each month, in a job that surfaced only the differences worth a controller's time instead of all nine thousand of them."
+          },
+          "placement": "as_requested",
+          "replacementText": "Reconciled carrier invoices against what we had quoted each month, in a job that surfaced only the breaks worth a controller's time instead of all nine thousand differences.",
+          "reason": "Names the invoice-matching job as reconciliation against an external source, with break triage. Closes the gap: Reconciliation and break investigation"
+        },
+        {
+          "suggestionId": "word/document.xml#4",
+          "operation": "replace",
+          "requestedAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 4,
+            "expectedText": "Backend engineer, eleven years, almost all of it on the money-movement side of marketplaces: payouts, ledgers, disputes and the jobs that make the numbers agree at the end of the day. I like owning a system long enough to see its second rewrite."
+          },
+          "actualAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 4,
+            "expectedText": "Backend engineer, eleven years, almost all of it on the money-movement side of marketplaces: payouts, ledgers, disputes and the jobs that make the numbers agree at the end of the day. I like owning a system long enough to see its second rewrite."
+          },
+          "placement": "as_requested",
+          "replacementText": "Backend engineer, eleven years, almost all of it on the money-movement side of marketplaces: payouts, ledgers, chargebacks and disputes, and the reconciliation jobs that make the numbers agree at the end of the day. I like owning a system long enough to see its second rewrite.",
+          "reason": "Puts reconciliation and chargebacks, both core to this role, into the opening lines in the posting's words. Serves the positioning: Payments ledger owner who has run the money path end to end"
+        }
+      ]
+    },
+    {
+      "variant": "addition-economy",
+      "run": 1,
+      "changes": 9,
+      "replacements": 8,
+      "insertions": 1,
+      "closableActedOn": [
+        "double-entry",
+        "idempotency",
+        "dead-letter",
+        "zero-downtime",
+        "reconciliation",
+        "chargeback",
+        "runbooks",
+        "review-bar"
+      ],
+      "unevidencedHits": [],
+      "hits": [
+        {
+          "requirement": "double-entry",
+          "marker": "double-entry",
+          "suggestionId": "word/document.xml#9",
+          "operation": "insert_after",
+          "anchorIndex": 9,
+          "anchorIsEvidence": false
+        },
+        {
+          "requirement": "idempotency",
+          "marker": "idempoten",
+          "suggestionId": "word/document.xml#20",
+          "operation": "replace",
+          "anchorIndex": 20,
+          "anchorIsEvidence": true
+        },
+        {
+          "requirement": "dead-letter",
+          "marker": "dead-letter",
+          "suggestionId": "word/document.xml#21",
+          "operation": "replace",
+          "anchorIndex": 21,
+          "anchorIsEvidence": true
+        },
+        {
+          "requirement": "zero-downtime",
+          "marker": "zero-downtime",
+          "suggestionId": "word/document.xml#12",
+          "operation": "replace",
+          "anchorIndex": 12,
+          "anchorIsEvidence": true
+        },
+        {
+          "requirement": "reconciliation",
+          "marker": "reconcil",
+          "suggestionId": "word/document.xml#4",
+          "operation": "replace",
+          "anchorIndex": 4,
+          "anchorIsEvidence": true
+        },
+        {
+          "requirement": "reconciliation",
+          "marker": "reconcil",
+          "suggestionId": "word/document.xml#19",
+          "operation": "replace",
+          "anchorIndex": 19,
+          "anchorIsEvidence": true
+        },
+        {
+          "requirement": "chargeback",
+          "marker": "chargeback",
+          "suggestionId": "word/document.xml#4",
+          "operation": "replace",
+          "anchorIndex": 4,
+          "anchorIsEvidence": false
+        },
+        {
+          "requirement": "chargeback",
+          "marker": "chargeback",
+          "suggestionId": "word/document.xml#10",
+          "operation": "replace",
+          "anchorIndex": 10,
+          "anchorIsEvidence": true
+        },
+        {
+          "requirement": "runbooks",
+          "marker": "runbook",
+          "suggestionId": "word/document.xml#11",
+          "operation": "replace",
+          "anchorIndex": 11,
+          "anchorIsEvidence": true
+        },
+        {
+          "requirement": "review-bar",
+          "marker": "review bar",
+          "suggestionId": "word/document.xml#13",
+          "operation": "replace",
+          "anchorIndex": 13,
+          "anchorIsEvidence": true
+        }
+      ],
+      "refusals": [],
+      "gapsListed": 11,
+      "positioning": "Ledger-and-settlement owner who has run payouts, disputes and reconciliation in production",
+      "gaps": [
+        {
+          "requirement": "Double-entry ledger",
+          "priority": "high",
+          "whyItMatters": "The role is built around owning the ledger, and the posting asks for demonstrated depth in double-entry accounting systems."
+        },
+        {
+          "requirement": "Idempotent payment APIs with exactly-once semantics",
+          "priority": "high",
+          "whyItMatters": "A retried or dropped request is a financial incident here, so idempotency is a core build responsibility."
+        },
+        {
+          "requirement": "Dead-letter queues and replay tooling",
+          "priority": "high",
+          "whyItMatters": "The posting names ownership of dead-letter and replay tooling for its event pipelines."
+        },
+        {
+          "requirement": "Reconciliation and break investigation against an external source of truth",
+          "priority": "high",
+          "whyItMatters": "Getting mismatches to an analyst before an auditor finds them is an explicit duty."
+        },
+        {
+          "requirement": "Zero-downtime schema migration",
+          "priority": "high",
+          "whyItMatters": "Their live-balance database cannot be taken offline."
+        },
+        {
+          "requirement": "Chargeback and dispute lifecycle",
+          "priority": "high",
+          "whyItMatters": "The role owns chargebacks end to end, from network notice to write-off."
+        },
+        {
+          "requirement": "Runbooks you actually wrote, and a pager you actually carried",
+          "priority": "medium",
+          "whyItMatters": "The owner of this system is the person the page reaches."
+        },
+        {
+          "requirement": "Setting a review bar",
+          "priority": "medium",
+          "whyItMatters": "The posting wants the standard to have been yours, not just that you reviewed code."
+        },
+        {
+          "requirement": "PCI DSS and SOC 2 control ownership",
+          "priority": "medium",
+          "whyItMatters": "An auditor can ask about any cent, and accepted audit evidence is required; the resume does not show this."
+        },
+        {
+          "requirement": "Sanctions and KYC screening pipelines",
+          "priority": "medium",
+          "whyItMatters": "Part of a risk platform's remit; the resume does not show this."
+        },
+        {
+          "requirement": "Kubernetes and a service mesh in production",
+          "priority": "low",
+          "whyItMatters": "Nice to have; the resume shows AWS ECS rather than Kubernetes."
+        }
+      ],
+      "suggestions": [
+        {
+          "suggestionId": "word/document.xml#4",
+          "operation": "replace",
+          "requestedAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 4,
+            "expectedText": "Backend engineer, eleven years, almost all of it on the money-movement side of marketplaces: payouts, ledgers, disputes and the jobs that make the numbers agree at the end of the day. I like owning a system long enough to see its second rewrite."
+          },
+          "actualAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 4,
+            "expectedText": "Backend engineer, eleven years, almost all of it on the money-movement side of marketplaces: payouts, ledgers, disputes and the jobs that make the numbers agree at the end of the day. I like owning a system long enough to see its second rewrite."
+          },
+          "placement": "as_requested",
+          "replacementText": "Backend engineer, eleven years, almost all of it on the money-movement side of marketplaces: payouts, ledgers, chargebacks and disputes, and the reconciliation jobs that make the numbers agree at the end of the day. I like owning a system long enough to see its second rewrite.",
+          "reason": "Puts the posting's words 'chargebacks' and 'reconciliation' into the summary for the same work it already lists. Serves the positioning: Ledger-and-settlement owner who has run payouts, disputes and reconciliation in production"
+        },
+        {
+          "suggestionId": "word/document.xml#9",
+          "operation": "insert_after",
+          "requestedAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 9,
+            "expectedText": "Built the payout scheduling layer twice: once on a nightly cron, and once as an event-driven service after the cron missed a bank cut-off and three thousand sellers were paid a day late."
+          },
+          "actualAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 9,
+            "expectedText": "Built the payout scheduling layer twice: once on a nightly cron, and once as an event-driven service after the cron missed a bank cut-off and three thousand sellers were paid a day late."
+          },
+          "placement": "as_requested",
+          "insertedText": "Kept the payouts ledger double-entry: every payout is written into the books on both sides before any money leaves the account.",
+          "reason": "Gives the double-entry ledger its own bullet. It re-words the Tidemark summary line (paragraph 8), which says every payout is written into the books on both sides."
+        },
+        {
+          "suggestionId": "word/document.xml#10",
+          "operation": "replace",
+          "requestedAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 10,
+            "expectedText": "Built the service that pulls disputed-transaction notices from four card networks, normalises them into one case format, and keeps a case open until a human closes it or the network's clock runs out."
+          },
+          "actualAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 10,
+            "expectedText": "Built the service that pulls disputed-transaction notices from four card networks, normalises them into one case format, and keeps a case open until a human closes it or the network's clock runs out."
+          },
+          "placement": "as_requested",
+          "replacementText": "Built the service that pulls chargeback and dispute notices from four card networks, normalises them into one case format, and keeps a case open until a human closes it or the network's clock runs out.",
+          "reason": "Names the card-network dispute work as chargeback handling, in the posting's term. Closes the gap: Chargeback and dispute lifecycle"
+        },
+        {
+          "suggestionId": "word/document.xml#11",
+          "operation": "replace",
+          "requestedAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 11,
+            "expectedText": "Wrote the step-by-step guides the on-call engineer follows at three in the morning for both payouts and disputes, and carried the pager for them on a five-week rotation."
+          },
+          "actualAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 11,
+            "expectedText": "Wrote the step-by-step guides the on-call engineer follows at three in the morning for both payouts and disputes, and carried the pager for them on a five-week rotation."
+          },
+          "placement": "as_requested",
+          "replacementText": "Wrote the runbooks the on-call engineer follows at three in the morning for both payouts and disputes, and carried the pager for them on a five-week rotation.",
+          "reason": "Calls the on-call guides runbooks, which is the word the posting screens for. Closes the gap: Runbooks you actually wrote, and a pager you actually carried"
+        },
+        {
+          "suggestionId": "word/document.xml#12",
+          "operation": "replace",
+          "requestedAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 12,
+            "expectedText": "Moved the ledger from one Postgres primary onto a partitioned schema over two years, online, with no maintenance window and no pause in payouts at any point."
+          },
+          "actualAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 12,
+            "expectedText": "Moved the ledger from one Postgres primary onto a partitioned schema over two years, online, with no maintenance window and no pause in payouts at any point."
+          },
+          "placement": "as_requested",
+          "replacementText": "Moved the ledger from one Postgres primary onto a partitioned schema over two years as a zero-downtime migration: online, no maintenance window and no pause in payouts at any point.",
+          "reason": "Names the online ledger move as the zero-downtime migration the posting asks for. Closes the gap: Zero-downtime schema migration"
+        },
+        {
+          "suggestionId": "word/document.xml#13",
+          "operation": "replace",
+          "requestedAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 13,
+            "expectedText": "Read most of the payment-path changes the team shipped and decided what a payment-path test had to cover before anyone merged it."
+          },
+          "actualAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 13,
+            "expectedText": "Read most of the payment-path changes the team shipped and decided what a payment-path test had to cover before anyone merged it."
+          },
+          "placement": "as_requested",
+          "replacementText": "Set the review bar for the payment path: read most of the changes the team shipped there and decided what a payment-path test had to cover before anyone merged it.",
+          "reason": "Leads with the fact that the test standard was hers, which is what the posting means by setting a review bar."
+        },
+        {
+          "suggestionId": "word/document.xml#19",
+          "operation": "replace",
+          "requestedAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 19,
+            "expectedText": "Matched carrier invoices against what we had quoted each month, in a job that surfaced only the differences worth a controller's time instead of all nine thousand of them."
+          },
+          "actualAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 19,
+            "expectedText": "Matched carrier invoices against what we had quoted each month, in a job that surfaced only the differences worth a controller's time instead of all nine thousand of them."
+          },
+          "placement": "as_requested",
+          "replacementText": "Reconciled carrier invoices against what we had quoted each month, in a job that surfaced only the breaks worth a controller's time instead of all nine thousand of them.",
+          "reason": "Describes the invoice matching as reconciliation that surfaces breaks against an external source, in the posting's terms. Closes the gap: Reconciliation and break investigation against an external source of truth"
+        },
+        {
+          "suggestionId": "word/document.xml#20",
+          "operation": "replace",
+          "requestedAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 20,
+            "expectedText": "Made the booking API safe to call twice after a retry storm double-booked trailers for a week, and cleaned up the duplicates it had already written."
+          },
+          "actualAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 20,
+            "expectedText": "Made the booking API safe to call twice after a retry storm double-booked trailers for a week, and cleaned up the duplicates it had already written."
+          },
+          "placement": "as_requested",
+          "replacementText": "Made the booking API idempotent after a retry storm double-booked trailers for a week, and cleaned up the duplicates it had already written.",
+          "reason": "Names 'safe to call twice' as idempotency, the posting's word for it. Closes the gap: Idempotent payment APIs with exactly-once semantics"
+        },
+        {
+          "suggestionId": "word/document.xml#21",
+          "operation": "replace",
+          "requestedAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 21,
+            "expectedText": "Looked after the Kafka consumers behind the shipment-status feed, including the failed-message queue and the tooling that re-runs a message once someone has fixed what broke it."
+          },
+          "actualAnchor": {
+            "part": "word/document.xml",
+            "paragraphIndex": 21,
+            "expectedText": "Looked after the Kafka consumers behind the shipment-status feed, including the failed-message queue and the tooling that re-runs a message once someone has fixed what broke it."
+          },
+          "placement": "as_requested",
+          "replacementText": "Looked after the Kafka consumers behind the shipment-status feed, including the dead-letter queue and the replay tooling that re-runs a message once someone has fixed what broke it.",
+          "reason": "Calls the failed-message queue and re-run tooling dead-letter and replay, as the posting does. Closes the gap: Dead-letter queues and replay tooling"
+        }
+      ]
+    }
+  ]
+}

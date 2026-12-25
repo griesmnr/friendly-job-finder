@@ -288,6 +288,42 @@ const ADDITION_ECONOMY = [
   "the user can check the source instead of taking it on trust.",
 ].join("\n");
 
+/**
+ * ADDITION_ECONOMY WITH ONE CLAUSE TAKEN OUT, and the clause matters more than
+ * its length suggests.
+ *
+ * ADDITION_ECONOMY changed several things at once and produced an insertion,
+ * which is exactly the situation where you cannot say what did it. One of the
+ * things it changed REVERSES A DECISION ANOTHER TICKET MADE DELIBERATELY: the
+ * clause "it is one of several things one line mentions in passing" tells the
+ * model to lift a detail out of a line that carries several, which is the
+ * move 63dc09e banned and pinned with a test
+ * (`expect(TAILORING_PREAMBLE).not.toMatch(/crowded bullet/)`). Its reason is
+ * still live: under stands-alone approval, a new line carrying a detail from a
+ * paragraph that STAYS leaves the detail in both places whenever only the
+ * insertion is approved.
+ *
+ * Writing a variant that avoids the banned PHRASE while making the banned
+ * RECOMMENDATION would be the same reversal with the evidence hidden. So this
+ * variant removes the clause instead and measures whether the rest of the
+ * economy framing is enough on its own.
+ */
+const ADDITION_ECONOMY_NARROW = ADDITION_ECONOMY.replace(
+  [
+    "posting asks for and none of that role's BULLETS is about it -- it is in the role's summary",
+    "line, or it is one of several things one line mentions in passing -- a new bullet in that",
+    "role is usually the better change, and a reword that squeezes it into a line about something",
+    "else is usually the worse one.",
+  ].join("\n"),
+  [
+    "posting asks for and none of that role's BULLETS is about it -- it is in the role's own",
+    "summary line above them -- a new bullet in that role is usually the better change.",
+  ].join("\n"),
+);
+if (ADDITION_ECONOMY_NARROW === ADDITION_ECONOMY) {
+  throw new Error("prompt surgery found nothing to replace: ADDITION_ECONOMY's crowded-line clause");
+}
+
 function buildVariants(): Variant[] {
   const schema = TAILORING_SCHEMA as unknown as JsonSchema;
   /** `plan`'s description carries the MINIMUM instruction too -- the schema is
@@ -422,6 +458,18 @@ function buildVariants(): Variant[] {
         TAILORING_PREAMBLE,
         BEFORE_CHOOSING_CHANGES,
         `${ADDITION_ECONOMY}\n\n${BEFORE_CHOOSING_CHANGES}`,
+      ),
+      schema,
+      lengthConstraint: BOUNDED,
+    },
+    {
+      id: "addition-economy-narrow",
+      tests:
+        "the same economy framing MINUS the clause that reverses 63dc09e's crowded-line decision",
+      preamble: mustReplace(
+        TAILORING_PREAMBLE,
+        BEFORE_CHOOSING_CHANGES,
+        `${ADDITION_ECONOMY_NARROW}\n\n${BEFORE_CHOOSING_CHANGES}`,
       ),
       schema,
       lengthConstraint: BOUNDED,
