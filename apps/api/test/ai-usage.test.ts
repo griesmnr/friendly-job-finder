@@ -571,6 +571,13 @@ describe("a feature label that cannot be forgotten", () => {
       // its samples to a committed artifact; no request reaches it, and it
       // must not need a database to run from a worktree.
       join("scripts", "eval-tailoring-score-attribution.ts"),
+      // And again, added by ticket 338136c: the prompt-ablation eval that
+      // sends one resume and one posting under twelve prompts differing in
+      // one instruction each, to find out which constraint suppresses
+      // insertions. Hand-run, prints its own per-call numbers, writes its
+      // runs to a committed artifact, and must not need a database -- same
+      // reasons as the four above, and no request reaches it.
+      join("scripts", "eval-tailoring-insertion.ts"),
       // Defines it.
       join("src", "integrations", "anthropic", "usage.ts"),
     ];
