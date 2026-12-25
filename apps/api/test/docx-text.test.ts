@@ -3,6 +3,8 @@ import {
   DOCX_CONTENT_TYPE,
   MAX_DOCUMENT_XML_INFLATED_BYTES,
   MAX_EXTRACTED_TEXT_CHARS,
+  detectDocxContentHazard,
+  extractDocxParagraphs,
   extractDocxText,
   hasDocxDocumentPart,
   looksLikeDocxZip,
@@ -372,5 +374,138 @@ describe("DOCX_CONTENT_TYPE", () => {
     expect(DOCX_CONTENT_TYPE).toBe(
       "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     );
+  });
+});
+
+// --------------------------------------------------------------------------
+// detectDocxContentHazard (ticket 5a9f908): spike 7506927 named "tracked
+// changes and content controls must be refused" as a required constraint
+// and nothing on `main` ever implemented it. These pin the DETECTION only --
+// the REFUSAL it drives is pinned where it fires: extractDocxParagraphs
+// below, and test/docx-round-trip.test.ts for applyApprovedTailoring.
+// --------------------------------------------------------------------------
+describe("detectDocxContentHazard", () => {
+  it("returns null for a document with none of the hazard constructs", () => {
+    const body = '<w:p><w:r><w:t xml:space="preserve">Jordan Avery</w:t></w:r></w:p>';
+    expect(detectDocxContentHazard(body)).toBeNull();
+  });
+
+  it.each([
+    ["w:ins", '<w:p><w:ins w:id="1" w:author="A"><w:r><w:t>added</w:t></w:r></w:ins></w:p>'],
+    [
+      "w:del",
+      '<w:p><w:del w:id="1" w:author="A"><w:r><w:delText>gone</w:delText></w:r></w:del></w:p>',
+    ],
+    [
+      "w:moveFrom",
+      '<w:p><w:moveFrom w:id="1" w:author="A"><w:r><w:t>moved out</w:t></w:r></w:moveFrom></w:p>',
+    ],
+    [
+      "w:moveTo",
+      '<w:p><w:moveTo w:id="1" w:author="A"><w:r><w:t>moved in</w:t></w:r></w:moveTo></w:p>',
+    ],
+    [
+      "w:pPrChange (paragraph-properties revision)",
+      '<w:p><w:pPr><w:pPrChange w:id="1" w:author="A"><w:pPr/></w:pPrChange></w:pPr>' +
+        '<w:r><w:t xml:space="preserve">text</w:t></w:r></w:p>',
+    ],
+    [
+      "w:rPrChange as a PARAGRAPH-MARK revision inside w:pPr>w:rPr, not wrapping a run",
+      '<w:p><w:pPr><w:rPr><w:rPrChange w:id="1" w:author="A"><w:rPr/></w:rPrChange></w:rPr></w:pPr>' +
+        '<w:r><w:t xml:space="preserve">text</w:t></w:r></w:p>',
+    ],
+  ])("detects %s as tracked_changes", (_label, body) => {
+    expect(detectDocxContentHazard(body)).toBe("tracked_changes");
+  });
+
+  it("detects w:sdt as content_control", () => {
+    const body =
+      "<w:sdt><w:sdtPr/><w:sdtContent>" +
+      '<w:p><w:r><w:t xml:space="preserve">Dropdown value</w:t></w:r></w:p>' +
+      "</w:sdtContent></w:sdt>";
+    expect(detectDocxContentHazard(body)).toBe("content_control");
+  });
+
+  it("prioritises tracked_changes over content_control when both are present", () => {
+    const body =
+      "<w:sdt><w:sdtContent>" +
+      '<w:p><w:ins w:id="1" w:author="A"><w:r><w:t>added</w:t></w:r></w:ins></w:p>' +
+      "</w:sdtContent></w:sdt>";
+    expect(detectDocxContentHazard(body)).toBe("tracked_changes");
+  });
+
+  it("does NOT false-positive on w:insideH/w:insideV, the table-border elements -- a substring match on 'w:ins' would", () => {
+    const body =
+      "<w:tbl><w:tblPr><w:tblBorders>" +
+      '<w:insideH w:val="single" w:sz="4"/><w:insideV w:val="single" w:sz="4"/>' +
+      "</w:tblBorders></w:tblPr>" +
+      '<w:tr><w:tc><w:p><w:r><w:t xml:space="preserve">Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>';
+    expect(detectDocxContentHazard(body)).toBeNull();
+  });
+
+  it("detects a hazard that exists ONLY inside the mc:Fallback branch of an mc:AlternateContent text box", () => {
+    // walkDocxParagraphs's TEXT extraction deliberately skips mc:Fallback
+    // (convention (d), so a text box's content isn't read twice) -- this
+    // is a STRUCTURAL safety check, not a text reader, and must NOT
+    // inherit that skip: a hazard element hiding in the branch an ATS
+    // reader or an older Word actually uses is exactly as dangerous as one
+    // in mc:Choice.
+    const body =
+      "<w:p><w:r><mc:AlternateContent>" +
+      '<mc:Choice Requires="wps">' +
+      '<w:drawing><wps:txbx><w:txbxContent><w:p><w:r><w:t xml:space="preserve">Headline</w:t></w:r></w:p></w:txbxContent></wps:txbx></w:drawing>' +
+      "</mc:Choice>" +
+      "<mc:Fallback><w:pict><v:shape><v:textbox><w:txbxContent>" +
+      '<w:p><w:ins w:id="1" w:author="A"><w:r><w:t>Headline</w:t></w:r></w:ins></w:p>' +
+      "</w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback>" +
+      "</mc:AlternateContent></w:r></w:p>";
+    expect(detectDocxContentHazard(body)).toBe("tracked_changes");
+  });
+
+  it("is not fooled by a construct appearing TWICE via mc:Choice/mc:Fallback twin duplication -- still reports presence, not a count", () => {
+    const body =
+      "<w:p><w:r><mc:AlternateContent>" +
+      '<mc:Choice Requires="wps">' +
+      "<w:drawing><wps:txbx><w:txbxContent>" +
+      '<w:p><w:ins w:id="1" w:author="A"><w:r><w:t>Headline</w:t></w:r></w:ins></w:p>' +
+      "</w:txbxContent></wps:txbx></w:drawing>" +
+      "</mc:Choice>" +
+      "<mc:Fallback><w:pict><v:shape><v:textbox><w:txbxContent>" +
+      '<w:p><w:ins w:id="1" w:author="A"><w:r><w:t>Headline</w:t></w:r></w:ins></w:p>' +
+      "</w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback>" +
+      "</mc:AlternateContent></w:r></w:p>";
+    expect(detectDocxContentHazard(body)).toBe("tracked_changes");
+  });
+});
+
+// --------------------------------------------------------------------------
+// extractDocxParagraphs's hazard refusal (ticket 5a9f908): the tailoring
+// suggestions route (tailored-routes.ts) calls this BEFORE spending an
+// Opus call, so a hazardous document is refused for free rather than after
+// paying for a suggestion set nobody can safely approve.
+// --------------------------------------------------------------------------
+describe("extractDocxParagraphs -- tracked changes / content control refusal", () => {
+  it("refuses a document with tracked changes, reporting failure 'tracked_changes' and no paragraphs", () => {
+    const body =
+      '<w:p><w:r><w:t xml:space="preserve">Jordan Avery</w:t></w:r></w:p>' +
+      '<w:p><w:del w:id="1" w:author="A"><w:r><w:delText>Old role</w:delText></w:r></w:del></w:p>';
+    const result = extractDocxParagraphs(buildTestDocxWithBody(body));
+    expect(result).toEqual({ paragraphs: null, failure: "tracked_changes" });
+  });
+
+  it("refuses a document with a content control, reporting failure 'content_control' and no paragraphs", () => {
+    const body =
+      "<w:sdt><w:sdtContent>" +
+      '<w:p><w:r><w:t xml:space="preserve">Dropdown value</w:t></w:r></w:p>' +
+      "</w:sdtContent></w:sdt>";
+    const result = extractDocxParagraphs(buildTestDocxWithBody(body));
+    expect(result).toEqual({ paragraphs: null, failure: "content_control" });
+  });
+
+  it("still returns paragraph handles for a document with neither hazard", () => {
+    const result = extractDocxParagraphs(buildTestDocx(["Jordan Avery"]));
+    expect(result.failure).toBeNull();
+    expect(result.paragraphs).not.toBeNull();
+    expect(result.paragraphs?.[0]?.text).toBe("Jordan Avery");
   });
 });

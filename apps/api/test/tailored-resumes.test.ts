@@ -33,7 +33,7 @@ import type {
   TailoringSuggester,
   TailoringSuggestion,
 } from "../src/resumes/tailoring.js";
-import { buildTestDocx } from "./helpers/docx-fixture.js";
+import { buildTestDocx, buildTestDocxWithBody } from "./helpers/docx-fixture.js";
 import { truncateTestTables } from "./helpers/test-db-guard.js";
 
 // --------------------------------------------------------------------------
@@ -105,6 +105,28 @@ const RESUME_PARAGRAPHS = [
 ];
 
 const JOB_DESCRIPTION = "Invented posting: senior platform engineer, billing and payments.";
+
+/**
+ * RESUME_PARAGRAPHS's own text, verbatim (so an anchor built against the
+ * ORIGINAL resume -- `suggestion(1, ...)`, say -- still matches), plus one
+ * extra paragraph a tracked-change construct lives in. Ticket 5a9f908: the
+ * whole-document refusal fires regardless of where the hazard sits, so this
+ * deliberately puts it somewhere the approved change never touches.
+ */
+const RESUME_WITH_TRACKED_CHANGES = buildTestDocxWithBody(
+  `${RESUME_PARAGRAPHS.map(
+    (text) => `<w:p><w:r><w:t xml:space="preserve">${text}</w:t></w:r></w:p>`,
+  ).join(
+    "",
+  )}<w:p><w:del w:id="1" w:author="A"><w:r><w:delText>Old title</w:delText></w:r></w:del></w:p>`,
+);
+
+/** Same idea, with a content control instead. */
+const RESUME_WITH_CONTENT_CONTROL = buildTestDocxWithBody(
+  `<w:sdt><w:sdtContent><w:p><w:r><w:t xml:space="preserve">Dropdown value</w:t></w:r></w:p></w:sdtContent></w:sdt>${RESUME_PARAGRAPHS.map(
+    (text) => `<w:p><w:r><w:t xml:space="preserve">${text}</w:t></w:r></w:p>`,
+  ).join("")}`,
+);
 
 function signedInApp(suggester: TailoringSuggester) {
   return buildApp({ logger: false, tailoringSuggester: suggester });
@@ -489,6 +511,127 @@ describe("an anchor that went stale between the two calls", () => {
       });
       expect(response.statusCode).toBe(400);
       expect(response.json().error).toBe("suggestion_id_mismatch");
+      const rows = await pool.query("SELECT 1 FROM tailored_resumes");
+      expect(rows.rowCount).toBe(0);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+// --------------------------------------------------------------------------
+// TRACKED CHANGES AND CONTENT CONTROLS MUST BE REFUSED (ticket 5a9f908).
+// Spike 7506927 named this a required constraint; nothing on `main` ever
+// implemented it. These pin the HTTP-level wiring: both routes that touch
+// the stored .docx (suggestions, which reads it via extractDocxParagraphs,
+// and apply, which writes through applyApprovedTailoring) answer 409
+// `resume_unreadable` with an ACTIONABLE message -- the ticket's own
+// acceptance criterion -- and the suggestions route never spends the Opus
+// call (`neverCalled` throws if it is).
+// --------------------------------------------------------------------------
+describe("tracked changes and content controls are refused (ticket 5a9f908)", () => {
+  it("/suggestions refuses a resume with tracked changes before spending anything, with an actionable message", async () => {
+    const fixture = await seedUser("hazard-suggest-tc@example.test");
+    await pool.query("UPDATE resumes SET file_bytes = $1 WHERE id = $2", [
+      RESUME_WITH_TRACKED_CHANGES,
+      fixture.resumeId,
+    ]);
+    const app = signedInApp(neverCalled);
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: `/applications/${fixture.applicationId}/tailored-resume/suggestions`,
+        headers: { cookie: fixture.cookie },
+        payload: { resumeId: fixture.resumeId },
+      });
+      expect(response.statusCode).toBe(409);
+      const body = response.json();
+      expect(body.error).toBe("resume_unreadable");
+      // Actionable: names the construct AND what to do about it in Word.
+      expect(body.message).toContain("tracked changes");
+      expect(body.message).toContain("Accept All");
+      expect(body.message).toContain("re-upload");
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("/suggestions refuses a resume with a content control, with an actionable message", async () => {
+    const fixture = await seedUser("hazard-suggest-cc@example.test");
+    await pool.query("UPDATE resumes SET file_bytes = $1 WHERE id = $2", [
+      RESUME_WITH_CONTENT_CONTROL,
+      fixture.resumeId,
+    ]);
+    const app = signedInApp(neverCalled);
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: `/applications/${fixture.applicationId}/tailored-resume/suggestions`,
+        headers: { cookie: fixture.cookie },
+        payload: { resumeId: fixture.resumeId },
+      });
+      expect(response.statusCode).toBe(409);
+      const body = response.json();
+      expect(body.error).toBe("resume_unreadable");
+      expect(body.message).toContain("content control");
+      expect(body.message).toContain("re-upload");
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("the apply route (POST /tailored-resume) refuses a resume with tracked changes too -- the correctness boundary, not just the money-saving one", async () => {
+    const fixture = await seedUser("hazard-apply-tc@example.test");
+    const approved = [suggestion(1, APPROVED_TEXT.get(1) as string)];
+    // Swapped in AFTER suggestions would have been requested, same shape as
+    // "an anchor that went stale between the two calls" above -- this is
+    // the scenario an upload-time-only check could never catch, because the
+    // resume predates (or simply postdates) any such check.
+    await pool.query("UPDATE resumes SET file_bytes = $1 WHERE id = $2", [
+      RESUME_WITH_TRACKED_CHANGES,
+      fixture.resumeId,
+    ]);
+    const app = signedInApp(neverCalled);
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: `/applications/${fixture.applicationId}/tailored-resume`,
+        headers: { cookie: fixture.cookie },
+        payload: { resumeId: fixture.resumeId, approved },
+      });
+      expect(response.statusCode).toBe(409);
+      const body = response.json();
+      expect(body.error).toBe("resume_unreadable");
+      expect(body.message).toContain("tracked changes");
+
+      // Nothing was stored.
+      const rows = await pool.query("SELECT 1 FROM tailored_resumes");
+      expect(rows.rowCount).toBe(0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("the apply route refuses a resume with a content control too", async () => {
+    const fixture = await seedUser("hazard-apply-cc@example.test");
+    const approved = [suggestion(1, APPROVED_TEXT.get(1) as string)];
+    await pool.query("UPDATE resumes SET file_bytes = $1 WHERE id = $2", [
+      RESUME_WITH_CONTENT_CONTROL,
+      fixture.resumeId,
+    ]);
+    const app = signedInApp(neverCalled);
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: `/applications/${fixture.applicationId}/tailored-resume`,
+        headers: { cookie: fixture.cookie },
+        payload: { resumeId: fixture.resumeId, approved },
+      });
+      expect(response.statusCode).toBe(409);
+      const body = response.json();
+      expect(body.error).toBe("resume_unreadable");
+      expect(body.message).toContain("content control");
+
       const rows = await pool.query("SELECT 1 FROM tailored_resumes");
       expect(rows.rowCount).toBe(0);
     } finally {

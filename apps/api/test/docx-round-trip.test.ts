@@ -359,6 +359,81 @@ describe("the shared paragraph-counting convention", () => {
   });
 });
 
+// --------------------------------------------------------------------------
+// TRACKED CHANGES AND CONTENT CONTROLS MUST BE REFUSED (ticket 5a9f908).
+// Spike 7506927 named this a required constraint and nothing on `main`
+// implemented it -- docx-insert.ts only stripped w:pPrChange from a CLONED
+// paragraph, which never refused anything. applyApprovedTailoring now
+// refuses the WHOLE edit, before the pristine walk and before any anchor is
+// even resolved, which is what these tests pin: a perfectly well-formed,
+// otherwise-approvable change is still refused outright because the
+// DOCUMENT -- not the targeted paragraph -- carries the hazard.
+// --------------------------------------------------------------------------
+describe("tracked changes and content controls (ticket 5a9f908)", () => {
+  it("refuses the whole edit when the document has tracked changes, even though the approved change targets an untouched, hazard-free paragraph", () => {
+    const body =
+      '<w:p><w:r><w:t xml:space="preserve">Jordan Avery</w:t></w:r></w:p>' +
+      '<w:p><w:r><w:t xml:space="preserve">Skills</w:t></w:r></w:p>' +
+      // Paragraph 2: an unrelated deletion elsewhere in the file -- the
+      // approved change below never anchors here.
+      '<w:p><w:del w:id="1" w:author="A"><w:r><w:delText>Old title</w:delText></w:r></w:del></w:p>';
+    const docx = buildTestDocxWithBody(body);
+
+    const written = applyApprovedTailoring(docx, [
+      {
+        actualAnchor: { part: DOCUMENT_XML_PART, paragraphIndex: 1, expectedText: "Skills" },
+        replacementText: "Core skills",
+      },
+    ]);
+
+    expect(written).toEqual({
+      bytes: null,
+      applied: [],
+      refused: [],
+      failure: "tracked_changes",
+      textBoxFit: [],
+    });
+  });
+
+  it("refuses the whole edit when the document has a content control", () => {
+    const body =
+      "<w:sdt><w:sdtContent>" +
+      '<w:p><w:r><w:t xml:space="preserve">Dropdown value</w:t></w:r></w:p>' +
+      "</w:sdtContent></w:sdt>" +
+      '<w:p><w:r><w:t xml:space="preserve">Skills</w:t></w:r></w:p>';
+    const docx = buildTestDocxWithBody(body);
+
+    const written = applyApprovedTailoring(docx, [
+      {
+        actualAnchor: { part: DOCUMENT_XML_PART, paragraphIndex: 1, expectedText: "Skills" },
+        replacementText: "Core skills",
+      },
+    ]);
+
+    expect(written.failure).toBe("content_control");
+    expect(written.bytes).toBeNull();
+    expect(written.applied).toEqual([]);
+    expect(written.refused).toEqual([]);
+  });
+
+  it("still applies changes when neither hazard is present (negative control)", () => {
+    const body =
+      '<w:p><w:r><w:t xml:space="preserve">Jordan Avery</w:t></w:r></w:p>' +
+      '<w:p><w:r><w:t xml:space="preserve">Skills</w:t></w:r></w:p>';
+    const docx = buildTestDocxWithBody(body);
+
+    const written = applyApprovedTailoring(docx, [
+      {
+        actualAnchor: { part: DOCUMENT_XML_PART, paragraphIndex: 1, expectedText: "Skills" },
+        replacementText: "Core skills",
+      },
+    ]);
+
+    expect(written.failure).toBeNull();
+    expect(written.applied.map((application) => application.paragraphIndex)).toEqual([1]);
+  });
+});
+
 describe("the round trip", () => {
   it("changes the target paragraph and leaves every other paragraph and every other part identical", () => {
     const docx = buildTestDocxWithBody(RESUME_BODY);

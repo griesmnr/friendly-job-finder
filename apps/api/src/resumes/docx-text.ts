@@ -549,6 +549,111 @@ export function* scanDocxTags(xml: string): Generator<ScannedTag> {
   }
 }
 
+/**
+ * ==========================================================================
+ * TRACKED CHANGES AND CONTENT CONTROLS MUST BE REFUSED (ticket 5a9f908)
+ * ==========================================================================
+ *
+ * Spike 7506927 named this a required constraint in its own findings
+ * ("tracked changes and content controls must be refused") and nothing on
+ * `main` ever implemented it: docx-insert.ts strips `w:pPrChange` from a
+ * CLONED paragraph (so an inserted bullet doesn't inherit a revision
+ * nobody made), but nothing anywhere declined to edit a document that
+ * HAS one. The two problems look similar and are not: stripping a clone
+ * is a local, narrow correctness fix for one new paragraph; refusing is a
+ * whole-document decision about whether this file is safe to edit at all.
+ * See docx-insert.ts's header, "RECONCILING WITH THE REFUSAL BELOW", for
+ * why both now coexist without contradiction.
+ *
+ * WHY THIS MATTERS: a .docx with tracked changes carries two versions of
+ * its text at once (the live wording AND whatever a `w:del` marked
+ * deleted, still sitting in the file), and a paragraph handle anchored
+ * against it can land on text the finished document's reader never sees.
+ * A content control (`w:sdt`) is a smaller version of the same problem --
+ * the control's own XML governs what Word displays, and rewriting the
+ * `w:t` inside one can be silently discarded or break the control.
+ *
+ * WHAT IS DETECTED, exactly per the ticket's list: the tracked-change
+ * elements `w:ins`, `w:del`, `w:moveFrom`, `w:moveTo`, `w:pPrChange`,
+ * `w:rPrChange`, and the content-control wrapper `w:sdt`. `w:sdtContent`
+ * (the control's own content region) is deliberately NOT a separate check
+ * -- it is a child of `w:sdt` by the schema (`CT_SdtBlock`/`CT_SdtRun`),
+ * so it can never appear without an enclosing `w:sdt` and checking the
+ * wrapper alone is not a narrower check, just a less redundant one.
+ *
+ * HOW MATCHING IS DONE, and the two traps the ticket calls out by name:
+ *
+ *  1. ELEMENT NAMES, NOT SUBSTRINGS. `scanDocxTags` tokenises the XML into
+ *     whole element names (`w:insideH` and `w:ins` are two different
+ *     strings to it), so a `Set.has` lookup here cannot fire on
+ *     `w:insideH`/`w:insideV` (the table-border elements) or on anything
+ *     merely containing one of these names as a substring -- unlike a
+ *     naive `/w:ins\b/` regex, which a word-boundary alone does not save,
+ *     because `w:insideH`'s "ins" IS followed by a word character
+ *     boundary-adjacent "ide", not by `\b` -- actually safe either way
+ *     with `\b`, but tokenising is the check this module already owns and
+ *     trusts, so it is reused rather than growing a second regex family.
+ *  2. mc:Choice/mc:Fallback TWINS ARE NOT A PROBLEM HERE, unlike counting.
+ *     A text box's body can be written twice (once per branch), so a
+ *     COUNT of hazard elements would double-report -- but this is a
+ *     PRESENCE check, not a count, and `scanDocxTags` walks every tag in
+ *     the part regardless of which branch it sits under. A hazard element
+ *     that exists only inside `mc:Fallback` (which walkDocxParagraphs's
+ *     TEXT extraction deliberately skips, convention (d)) is still seen
+ *     here, because this function does not filter by branch depth at
+ *     all -- it would be wrong to inherit the text-extraction skip rule
+ *     for a structural safety check whose job is "does this construct
+ *     exist anywhere in the file", not "what does the reader see".
+ *  3. PARAGRAPH-MARK REVISIONS. `w:ins`/`w:del` can wrap a run OR sit as
+ *     the paragraph mark's own revision inside `<w:pPr><w:rPr>` -- both
+ *     are just occurrences of the element name to a flat tag scan, so
+ *     both are caught with no special-casing.
+ *
+ * PRIORITY WHEN A DOCUMENT HAS BOTH: tracked changes wins. It is the more
+ * dangerous construct (two versions of the SAME text, one of them
+ * supposedly gone) and the ticket's own hazard list orders it first.
+ */
+export type DocxContentHazardReason = "tracked_changes" | "content_control";
+
+/** Element names whose presence anywhere in the part means the document
+ * carries tracked changes. See this section's header, point 3, for why a
+ * flat tag scan already catches the paragraph-mark-revision case. */
+const TRACKED_CHANGE_ELEMENT_NAMES = new Set([
+  "w:ins",
+  "w:del",
+  "w:moveFrom",
+  "w:moveTo",
+  "w:pPrChange",
+  "w:rPrChange",
+]);
+
+/** `w:sdtContent` is deliberately not listed -- see this section's header. */
+const CONTENT_CONTROL_ELEMENT_NAME = "w:sdt";
+
+/**
+ * Whether `xml` (a part's full text, almost always `word/document.xml`)
+ * contains a tracked change or a content control, and which -- `null` when
+ * neither is present. One pass over `scanDocxTags`, same cost class as the
+ * paragraph walk this part already gets.
+ */
+export function detectDocxContentHazard(xml: string): DocxContentHazardReason | null {
+  let sawTrackedChange = false;
+  let sawContentControl = false;
+  for (const tag of scanDocxTags(xml)) {
+    if (TRACKED_CHANGE_ELEMENT_NAMES.has(tag.name)) {
+      sawTrackedChange = true;
+      // Tracked changes outrank content controls (see this section's
+      // header); once seen, nothing else this scan could find changes the
+      // answer, so there's no reason to keep walking a possibly large part.
+      break;
+    }
+    if (tag.name === CONTENT_CONTROL_ELEMENT_NAME) sawContentControl = true;
+  }
+  if (sawTrackedChange) return "tracked_changes";
+  if (sawContentControl) return "content_control";
+  return null;
+}
+
 /** Visible characters contributed by an element that is not `<w:t>`. */
 const ATOM_CHARACTERS = new Map<string, string>([
   ["w:tab", "\t"],
@@ -805,14 +910,17 @@ function extractBodyText(xml: string): string {
 
 /**
  * `extractDocxParagraphs`'s result: the paragraph handles, or `null` plus
- * the same DocxExtractionFailure code extraction reports. The two functions
- * fail on exactly the same inputs for exactly the same reasons -- a caller
- * that got text can get handles, and a caller that got `not_a_docx` gets it
- * from both.
+ * why. `failure` is `DocxExtractionFailure` for the same reasons extraction
+ * reports (a caller that got text can get handles, and a caller that got
+ * `not_a_docx` gets it from both), OR a `DocxContentHazardReason`
+ * (ticket 5a9f908) when the document itself is readable but unsafe for the
+ * tailoring engine to anchor changes against -- see this function's own
+ * comment for why this is the one EXTRACTION path that gets the hazard
+ * check and `extractDocxTextWithReason`/`extractDocxText` do not.
  */
 export interface DocxParagraphsResult {
   paragraphs: ResumeParagraph[] | null;
-  failure: DocxExtractionFailure | null;
+  failure: DocxExtractionFailure | DocxContentHazardReason | null;
 }
 
 /**
@@ -828,10 +936,56 @@ export interface DocxParagraphsResult {
  * numbering handed to it has to be absolute. Compacting it here would
  * renumber every paragraph after the first blank one and refuse every
  * anchor past it.
+ *
+ * REFUSES A DOCUMENT WITH TRACKED CHANGES OR A CONTENT CONTROL (ticket
+ * 5a9f908), checked BEFORE the walk and before any other outcome, so a
+ * hazardous document never reaches the model at all -- this function is
+ * itself the seam src/resumes/tailored-routes.ts calls before spending an
+ * Opus call on /tailored-resume/suggestions. That is deliberately NOT the
+ * same seam analysis.ts (title suggestions) and
+ * scoring.ts (match scoring) go through -- extractDocxTextWithReason and
+ * extractDocxText, below, are UNCHANGED by this ticket. The decision,
+ * argued once, in full, rather than repeated at every call site: refusing
+ * the TAILORING EDIT (ticket 5a9f908's own scope, both here and in
+ * docx-edit.ts's applyApprovedTailoring) is what the spike actually asked
+ * for and what the risk in the ticket's own reasoning is about -- an
+ * approved change landing on text that is marked deleted, or being
+ * silently discarded by a content control. Analysis and scoring read text
+ * for a human to react to; nothing they produce gets written back into the
+ * user's own file, so leaving them alone does not reproduce the harm this
+ * ticket is about.
+ *
+ * MEASURED on this extractor (opus review, 5a9f908): `extractBodyText`
+ * below accumulates visible text from `<w:t>` only (plus
+ * `w:tab`/`w:br`/`w:cr`). Per ECMA-376 a deleted run's content is
+ * `<w:delText>` (`CT_R`), not `<w:t>`, which is what Word emits; the only
+ * way to get deleted wording into this extractor is a `<w:del><w:r><w:t>`,
+ * which the schema does not sanction and which no writer this project has
+ * seen produces. So a tracked-changes document does NOT degrade by
+ * surfacing deleted wording as live: a `<w:del>` paragraph comes back as an
+ * EMPTY LINE (its `<w:delText>` contributes nothing), and an unaccepted
+ * `<w:ins>` -- which DOES wrap a real `<w:t>` -- comes back as ordinary,
+ * present text. (The same mechanism, schema-derived rather than measured
+ * here, covers the move pair: `w:moveFrom` carries `delText`, `w:moveTo`
+ * carries `w:t`.) What analysis and scoring already saw, before and after
+ * this ticket, is the ACCEPTED view: insertions included, deletions
+ * excluded -- the single most defensible reading of a tracked document,
+ * and not a gap this ticket leaves open. The residuals are cosmetic (line
+ * structure only -- a wholly-deleted paragraph reads as a blank line
+ * rather than being omitted, and a paragraph-mark deletion
+ * (`<w:pPr><w:rPr><w:del/></w:rPr>`) reads as two lines where Word
+ * displays one), not the double-reading hazard the edit path is refused
+ * over. Widening this reader to detect the hazard anyway is still not
+ * done here, because there is no live defect it would fix and no ticket
+ * covering a decision to change analysis/scoring behaviour on its own
+ * terms.
  */
 export function extractDocxParagraphs(bytes: Buffer): DocxParagraphsResult {
   const part = readDocumentXml(bytes);
   if (part.xml === null) return { paragraphs: null, failure: part.failure };
+
+  const hazard = detectDocxContentHazard(part.xml);
+  if (hazard !== null) return { paragraphs: null, failure: hazard };
 
   const walked = walkDocxParagraphs(part.xml).paragraphs;
   const totalChars = walked.reduce((sum, paragraph) => sum + paragraph.text.length, 0);
