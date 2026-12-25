@@ -163,9 +163,35 @@ describe("tailoredResumeDownloadFilename", () => {
       const company = "Café Münchén GmbH";
       const name = tailoredResumeDownloadFilename(STORED_NAME, company, "Ingenieur");
       assertNoHostileCharacters(name);
-      // Pure ASCII out, regardless of what went in -- this header never
-      // attempts the RFC 5987 encoding a literal non-ASCII filename needs.
+      // Pure ASCII out, regardless of what went in. This is a DELIBERATE
+      // choice, not one Node forces on this parameter -- see the
+      // "Node's validator accepts Latin-1 but this strips it anyway" test
+      // below. The real RFC 5987 encoding a literal non-ASCII filename
+      // needs is emitted on the SEPARATE `filename*` parameter (ticket
+      // ca7ccca, tailoredResumeDownloadFilenameUtf8 + encodeRfc5987ExtValue),
+      // not on this one.
       expect(name).toMatch(/^[\x20-\x7E]*$/);
+    });
+
+    it("Node's validator ACCEPTS a raw Latin-1 byte in filename=, but this still strips it (ca7ccca review fix to the comment's own claim)", () => {
+      // Measured directly: `message.setHeader(..., 'filename="Société.docx"')`
+      // does NOT throw -- U+0080-U+00FF (Latin-1 Supplement) passes Node's
+      // header validator untouched. An earlier version of this module's
+      // comment claimed Node "rejects a raw non-ASCII byte in filename=
+      // outright", which is true for CJK/Cyrillic/U+0100+ but false for
+      // this range -- so the whitelist stripping "é" here is NOT required
+      // to avoid a 500. It is required to avoid emitting undeclared-charset
+      // mojibake on a parameter with no `charset=`, which is exactly what
+      // the new `filename*` parameter exists to carry correctly instead.
+      const accented = "Société";
+      const message = new OutgoingMessage();
+      expect(() =>
+        message.setHeader("content-disposition", `attachment; filename="${accented}.docx"`),
+      ).not.toThrow();
+
+      const name = tailoredResumeDownloadFilename(STORED_NAME, accented, "Ingenieur");
+      expect(name).toMatch(/^[\x20-\x7E]*$/);
+      expect(name).not.toContain("é");
     });
 
     it("cannot produce an absurd filename from a company that is entirely hostile characters", () => {
@@ -307,14 +333,36 @@ describe("tailoredResumeDownloadFilename", () => {
       expect(first).toBe(second);
     });
 
-    it("the role alone being non-Latin (company Latin) still distinguishes correctly", () => {
-      // Company survives sanitising on its own, so base is non-empty and
-      // the OLD code path (no hash) already applied here -- this just
-      // confirms ca7ccca did not regress the case where SOME Latin text
-      // survives, only the case where NONE does.
-      const name = tailoredResumeDownloadFilename(STORED_NAME, "Rakuten", "エンジニア");
-      expect(name).toBe("Rakuten.docx");
-      assertNoHostileCharacters(name);
+    it("KNOWN LIMITATION: a Latin company with a non-Latin role collapses to the company name alone, so different non-Latin roles at the SAME company still collide in this ASCII parameter (ca7ccca review finding, follow-up ticket pending)", () => {
+      // The hash fallback above only fires when the WHOLE base is empty.
+      // Here the company survives sanitising on its own, so the base is
+      // non-empty and no hash is appended -- the role is silently dropped
+      // instead. That means three different non-Latin roles at ONE Latin
+      // company all produce the identical ASCII fallback: this is NOT a
+      // fixed case, and the assertion below is pinning that fact, not
+      // claiming it is safe.
+      //
+      // filename* (tailoredResumeDownloadFilenameUtf8) is correct for all
+      // three and is what every client built since 2011 actually shows
+      // (RFC 6266 S4.3), so this is not the same collision Nicole's
+      // complaint was about for a client that understands it -- but the
+      // ASCII fallback, which some client will still fall back to, does
+      // collide, and a future fix belongs in tailoredResumeDownloadFilename
+      // itself (appending a token whenever a role/company segment -- not
+      // just the whole base -- discards non-ASCII content), not here.
+      const engineer = tailoredResumeDownloadFilename(STORED_NAME, "Rakuten", "エンジニア");
+      const designer = tailoredResumeDownloadFilename(STORED_NAME, "Rakuten", "デザイナー");
+      const productManager = tailoredResumeDownloadFilename(
+        STORED_NAME,
+        "Rakuten",
+        "プロダクトマネージャー",
+      );
+      expect(engineer).toBe("Rakuten.docx");
+      expect(designer).toBe("Rakuten.docx");
+      expect(productManager).toBe("Rakuten.docx");
+      expect(engineer).toBe(designer);
+      expect(designer).toBe(productManager);
+      assertNoHostileCharacters(engineer);
     });
 
     it("does NOT add a hash when the input is genuinely blank, not non-Latin (no regression to the fixed ca7ccca review found)", () => {
@@ -392,6 +440,50 @@ describe("tailoredResumeDownloadFilename", () => {
       expect(tailoredResumeDownloadFilenameUtf8(STORED_NAME, "   ", "")).toBe(
         "Tailored-Resume.docx",
       );
+    });
+
+    describe("a company/role that is punctuation-only, not non-Latin (ca7ccca review fix)", () => {
+      it('never emits the literal ".." -- a real route case with a stored resume that has no extension', () => {
+        // Measured by the reviewer: isMeaningfulUtf8Segment used to accept
+        // ANY character other than "-", so a company of ".." sanitised to
+        // ".." (no slash, no whitespace, nothing for
+        // sanitizeUtf8FilenameSegment to touch) and was judged
+        // "meaningful" -- producing `filename*=UTF-8''..` for a stored
+        // resume with no extension. This module's own
+        // sanitizeUtf8FilenameSegment docblock argues "/" and "\" must be
+        // stripped because nothing here can know every client's
+        // decode-then-save behaviour; by that exact standard, a bare ".."
+        // is just as unsafe to hand a client and must never be emitted
+        // either.
+        const name = tailoredResumeDownloadFilenameUtf8("resume-with-no-extension", "..", null);
+        expect(name).not.toBe("..");
+        expect(name).toBe("Tailored-Resume");
+      });
+
+      it("treats an all-punctuation company+role pair the same way, not as two meaningful segments", () => {
+        const name = tailoredResumeDownloadFilenameUtf8("resume-with-no-extension", "...", "...");
+        expect(name).not.toMatch(/^\.+-\.+$/);
+        expect(name).toBe("Tailored-Resume");
+      });
+
+      it('"_", ";" and a literal quote are rejected the same way -- none is a letter or digit', () => {
+        expect(tailoredResumeDownloadFilenameUtf8("resume-with-no-extension", "_", null)).toBe(
+          "Tailored-Resume",
+        );
+        expect(tailoredResumeDownloadFilenameUtf8("resume-with-no-extension", ";", null)).toBe(
+          "Tailored-Resume",
+        );
+        expect(tailoredResumeDownloadFilenameUtf8("resume-with-no-extension", '"', null)).toBe(
+          "Tailored-Resume",
+        );
+      });
+
+      it("still keeps a company that is punctuation PLUS a real letter or digit, same threshold as the ASCII function", () => {
+        // Sanity check in the other direction: the fix must not become
+        // "reject anything with punctuation in it" -- only "nothing BUT
+        // punctuation" is rejected.
+        expect(tailoredResumeDownloadFilenameUtf8(STORED_NAME, "AT&T", null)).toBe("AT&T.docx");
+      });
     });
 
     it("strips a literal slash or backslash rather than letting it read as a path separator once decoded", () => {

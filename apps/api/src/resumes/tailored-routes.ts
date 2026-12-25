@@ -227,11 +227,21 @@ const MAX_EXTENSION_LENGTH = 10;
  *     `filename=` parameter below (see `tailoredResumeDownloadFilenameUtf8`
  *     and `encodeRfc5987ExtValue`). The real, measured reason the
  *     whitelist still strips non-ASCII from THIS parameter is that Node's
- *     own header validator rejects a raw non-ASCII byte in `filename=`
- *     outright (`ERR_INVALID_CHAR`, confirmed directly against
- *     `node:http`'s `OutgoingMessage.setHeader` with a literal CJK
- *     filename) -- stripping is what keeps this route off a 500, not a
- *     defense against a mis-encoding that was never actually attempted.
+ *     own header validator rejects CJK, Cyrillic, anything at or above
+ *     U+0100, and astral characters like emoji outright (`ERR_INVALID_CHAR`,
+ *     confirmed directly against `node:http`'s `OutgoingMessage.setHeader`)
+ *     -- but NOT every non-ASCII byte: U+0080-U+00FF (the Latin-1
+ *     Supplement -- `é`, `ñ`, `ü`, and the rest) is accepted untouched,
+ *     `filename="Société.docx"` passes the validator exactly as written.
+ *     Carrying that range through anyway would still be wrong: an
+ *     unencoded Latin-1 byte in a header is legacy mojibake (there is no
+ *     declared charset for `filename=`, so a recipient has to guess one),
+ *     which is precisely what `filename*` exists to avoid -- so the
+ *     whitelist strips it too, just not because Node would reject it.
+ *     Stripping the characters Node DOES reject is what keeps this route
+ *     off a 500; stripping the Latin-1 range it accepts is what keeps
+ *     `filename=` from silently emitting mojibake for a `Société`-shaped
+ *     name instead of plain ASCII.
  * Whitespace is then folded to `-` so company/role segments read as one
  * hyphenated name (`Northwind-Systems`, not `Northwind Systems`) and join
  * cleanly with the separator between them.
@@ -452,13 +462,25 @@ function sanitizeUtf8FilenameSegment(value: string): string {
     .replace(/\s+/g, "-");
 }
 
-/** True once a sanitised UTF-8 segment carries any character beyond the `-`
- * that whitespace-folding introduces -- i.e. CJK, Cyrillic, Latin,
- * digits, anything. Unlike `isMeaningfulSegment`, this is NOT restricted
- * to `[A-Za-z0-9]`: that would call every non-Latin name "meaningless"
- * again, which is the exact defect this file exists to fix. */
+/**
+ * True once a sanitised UTF-8 segment carries at least one Unicode LETTER
+ * or NUMBER (`\p{L}` / `\p{N}`, any script -- CJK, Cyrillic, Latin, digits,
+ * anything). Unlike `isMeaningfulSegment`, this is NOT restricted to
+ * `[A-Za-z0-9]`: that would call every non-Latin name "meaningless" again,
+ * which is the exact defect this file exists to fix.
+ *
+ * It is ALSO not simply "any character besides `-`" (ca7ccca review fix):
+ * that first version let punctuation-only input through as "meaningful",
+ * so `company=".."` with no extension emitted `filename*=UTF-8''..` --
+ * exactly the literal `..` this module's own `sanitizeUtf8FilenameSegment`
+ * docblock argues must never reach a client, for the same "cannot know
+ * every client's decode-then-save behaviour" reason it strips `/` and `\`.
+ * `_`, `;` and `"` passed the same way. Requiring a real letter or digit
+ * closes all of those at once while still treating every script as
+ * equally meaningful.
+ */
 function isMeaningfulUtf8Segment(segment: string): boolean {
-  return segment.length > 0 && /[^-]/.test(segment);
+  return /[\p{L}\p{N}]/u.test(segment);
 }
 
 /**
