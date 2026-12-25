@@ -231,6 +231,30 @@ Every ticket gets its own worktree and branch. Agents never work in /workspace d
   anything you have before you run them. Prevention has a 90% failure rate
   here; containment has not failed yet.
 
+  **THE ROOT CAUSE, FOUND 2026-12-24 AFTER TWENTY STRANDINGS: "foreground" is
+  auto-backgrounded at two minutes.** The Bash tool's default timeout is
+  **120000 ms**. The `apps/api` suite takes **166 to 227 seconds** -- six gate
+  runs measured that day: 166, 182, 194, 201, 212, 227. **So a suite launched
+  in good faith as a foreground run exceeds the default timeout and the
+  harness moves it to the background, every single time.** Stranding number
+  twenty said so explicitly: *"I started the full suite, but it exceeded the
+  2-minute tool timeout and the harness moved it to background."* That agent
+  had followed the instruction exactly.
+
+  This reframes the whole problem. A share of the twenty -- probably most --
+  were not agents ignoring the rule. They were agents obeying it and being
+  overridden by a default they were never told about, then correctly
+  concluding that a backgrounded job would notify them.
+
+  **So the instruction that actually works is not "run it in the foreground".
+  It is: PASS AN EXPLICIT TIMEOUT.** Put `timeout: 600000` on any Bash call
+  running a full suite. Say that in the dispatch prompt, in those words,
+  because "foreground" is not something the agent fully controls and
+  "don't background it" is advice it cannot follow.
+
+  Keep the commit-first containment regardless: it has made every one of
+  these cost a single ping.
+
   **COMMIT BEFORE MUTATING, TOO -- for a different reason.** The mutation
   procedure this project uses says to restore with
   `git checkout HEAD -- <file>`. That is only safe when the work you are
