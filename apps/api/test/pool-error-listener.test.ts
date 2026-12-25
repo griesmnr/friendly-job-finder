@@ -317,9 +317,14 @@ describe("a server-side disconnect on a pooled connection (ticket 0f58abc)", () 
 
       proxy.disconnect(0);
 
-      // Wait on the POSITIVE signal -- the handler having logged -- rather
-      // than on a sleep long enough to be convincing.
-      expect(await waitUntil(() => warn.mock.calls.length > 0)).toBe(true);
+      // Wait on a POSITIVE signal rather than on a sleep long enough to be
+      // convincing -- and on EITHER outcome, the handler logging or the
+      // uncaught path being entered, so that a regression fails on the
+      // assertion below with the real error text instead of timing out here
+      // with "expected false to be true".
+      expect(
+        await waitUntil(() => warn.mock.calls.length > 0 || uncaught.messages().length > 0),
+      ).toBe(true);
 
       // THE ACCEPTANCE CRITERION. In production nothing would have been
       // holding this process up; see this file's header.
@@ -366,7 +371,10 @@ describe("a server-side disconnect on a pooled connection (ticket 0f58abc)", () 
 
       proxy.disconnect(0);
 
-      expect(await waitUntil(() => warn.mock.calls.length > 0)).toBe(true);
+      // Either outcome ends the wait -- see the IDLE test above.
+      expect(
+        await waitUntil(() => warn.mock.calls.length > 0 || uncaught.messages().length > 0),
+      ).toBe(true);
       expect(uncaught.messages()).toEqual([]);
       expect(String(warn.mock.calls[0]?.[0])).toContain("Connection terminated unexpectedly");
 
@@ -398,7 +406,10 @@ describe("a server-side disconnect on a pooled connection (ticket 0f58abc)", () 
 
       await killer.query("SELECT pg_terminate_backend($1)", [pid]);
 
-      expect(await waitUntil(() => warn.mock.calls.length > 0)).toBe(true);
+      // Either outcome ends the wait -- see the IDLE test above.
+      expect(
+        await waitUntil(() => warn.mock.calls.length > 0 || uncaught.messages().length > 0),
+      ).toBe(true);
       expect(uncaught.messages()).toEqual([]);
 
       const line = String(warn.mock.calls[0]?.[0]);
