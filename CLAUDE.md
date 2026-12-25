@@ -6,20 +6,45 @@ behind adversarial review, and performs the merges itself.
 
 **Audited against the repository 2026-12-24 (ticket `bf73329`) -- the first
 time this file was ever checked rather than believed.** Every command in it
-was run. Corrections are inline, dated, beside the claim they replace, in this
-file's usual style: nothing was deleted, so a reader who remembers the old
-rule can see it was retired rather than wonder whether they misremembered.
+was run, with one exception corrected below. Corrections are inline, dated,
+beside the claim they replace, in this file's usual style: nothing was
+deleted, so a reader who remembers the old rule can see it was retired rather
+than wonder whether they misremembered.
 
 **What could NOT be verified, so that no one reads silence as a pass:** the
 stranding counts (ten / sixteen / eighteen / twenty) and the six gate-run
 timings 166-227s, all of which are PM observations from a session, not
-reproducible measurements; the full `apps/api` suite timing, deliberately not
-re-run because three agents were working and a concurrent suite is the exact
-contention hazard rule 5 documents; the mutation-pinned set `{28, 29, 30}`;
-the Node internal name `ConnectionsList::Expired`; RTK's advertised savings
-percentages; and every quoted remark of Nicole's except the two that are
-quoted in the source tree. A claim in those categories is unchecked, not
-true.
+reproducible measurements; RTK's advertised savings percentages; and the
+"wall of text" remark attributed to Nicole in the Reporting section -- a grep
+for that phrase finds no match anywhere in git-bug or the source tree, only
+an unrelated code comment in `lever.ts`. A claim in those categories is
+unchecked, not true.
+
+**Corrected 2026-12-25 (review-fix pass on this same ticket, after a `fable`
+adversarial review returned MERGE WITH FIXES): this list used to also carry
+the full `apps/api` suite timing, the mutation-pinned floor-constant set, the
+Node internal name `ConnectionsList::Expired`, and a claim that only "the
+two" of Nicole's quotes were checkable -- all four turned out to be cheap to
+check once actually attempted, which is exactly the lesson the RTK section
+below draws about mutating `TAILORING_LENGTH_FLOOR_CHARS` instead of reading
+the diff.** The full suite was run twice during this pass -- see Test runner,
+below, for both runs' figures, which is also why the sentence above now says
+"with one exception corrected" rather than "every command was run": the
+2026-12-24 audit itself did not run it, this pass did. The floor-constant set
+was re-derived against five tailoring test files and has moved since
+2026-12-24 -- see the RTK section's CONSTANT-pinning note.
+`ConnectionsList::Expired` is in the node binary -- see Known Traps. And on
+Nicole's quotes: only ONE quote (the "infer" quote) is in the source tree,
+appearing in two files, not two separate quotes -- but the feature-flag
+quotes in the section below ("we really didn't need the feature flags..."
+and "ApplyBot is a perfect use of the feature flag...") turn out to be two
+fragments of the SAME remark, recorded in full in `git-bug show 2dd48a2`, and
+so are verified too. That one was missed because the git-bug comment wraps
+"we really" onto one line and "didn't need the feature flags" onto the next,
+so a single-line grep for the joined phrase finds nothing -- the exact
+anchor trap this file documents under RTK ("Anchor a comparison on a string
+that occurs ONCE"), re-enacted against its own text while checking its own
+text.
 
 ## Environment
 
@@ -65,8 +90,10 @@ and that assumption is expensive to unwind later if built single-user-first.
   classification.
 - **Test runner**: Vitest. **Not via `rtk vitest`** — that invokes `vitest`
   directly and fails here; this line used to say otherwise and contradicted
-  the Session Recovery section 230 lines further down. **Corrected
-  2026-12-24: that distance is now ~440 lines, and there is a THIRD mention
+  the Session Recovery section further down. **Corrected 2026-12-24: that
+  distance had grown since first written, and -- dropped as a line count on
+  2026-12-25, since it moves every time this file is edited and was already
+  wrong again by the time of its own correction -- there is a THIRD mention
   -- the RTK command table near the bottom of this file still lists
   `rtk vitest` and `rtk lint` as working commands. Both were re-run on
   2026-12-24 and both fail: `rtk lint` -> `Command "eslint" not found`,
@@ -100,7 +127,7 @@ and that assumption is expensive to unwind later if built single-user-first.
   `test --` form still does not filter: run with a file that does not exist
   and a test name that does not exist, pnpm prints
   `vitest run -- src/nonexistent.test.ts -t no-such-test-name` and vitest
-  then runs **39 of 39** -- the bare `--` makes vitest ignore everything
+  then runs the entire suite -- the bare `--` makes vitest ignore everything
   after it. The `exec vitest` form took **2.1 seconds** on
   `test/dev-env.test.ts -t 'overrides a stale ambient value'` (1 passed, 79
   skipped), so "**2 seconds**" is exact. What has changed is the size:
@@ -109,6 +136,23 @@ and that assumption is expensive to unwind later if built single-user-first.
   Note also that this bullet's two 2026-12-20 figures never agreed with each
   other -- **2,205** here against 2179 + 15 = **2,194** below -- so neither
   was ever usable as a baseline, only as an illustration of the shape.
+
+  **Corrected 2026-12-25 (review-fix pass): "vitest then runs 39 of 39" was
+  wrong and unitless -- 39 of 39 is some single file's count, not the run
+  this paragraph describes.** Re-ran `pnpm --filter @friendly-job-finder/api
+  test -- src/nonexistent.test.ts -t no-such-test-name` in this worktree
+  today: it runs the full suite, **110 test files (95 passed, 15 skipped),
+  3,003 tests passed / 23 skipped (3,026 total)**, in 227.71s by vitest's own
+  clock. Running the suite directly (no bogus `--` args) the same day gave
+  3,003/23/3,026 across the same 110 files in 211.74s -- same totals, run-to-
+  run variance in timing only, both inside the 166-227s range this file
+  already documents elsewhere. Also: the **3,004** collected by `vitest
+  list` two paragraphs up is still accurate today (re-run, unchanged), but it
+  is a `vitest list` count, which omits skipped tests -- it is not
+  comparable to a run total like 3,026. The gap is visible: 3,026 (run total)
+  minus 3,004 (`list` count) is 22, close to but not exactly this run's 23
+  skipped, which is itself a reminder that these three numbers were measured
+  on different days and should not be read as internally consistent.
 
   **A worktree always reports one test differently from /workspace.**
   `apps/api/test/dev-env.test.ts` has a case conditional on `.env` being
@@ -301,12 +345,22 @@ Every ticket gets its own worktree and branch. Agents never work in /workspace d
   backgrounding buys nothing. Say so in the dispatch prompt: run tests in the
   FOREGROUND and wait for them.
 
-  **Corrected 2026-12-24: apps/web does not take "seconds".** Measured at
-  **51 seconds** wall clock (753 tests, 18 files, all green) -- and that was
-  with four other vitest processes already on the machine, so a quiet run is
-  the floor, not the figure. It still lands under the 120-second default
-  timeout, so the conclusion of this bullet survives; the number used to
-  argue it does not.
+  **Corrected 2026-12-24, then corrected again 2026-12-25 -- the first
+  correction was itself the contention-report-as-defect-report mistake rule
+  5 warns about.** The 2026-12-24 note measured apps/web at 51 seconds wall
+  clock (753 tests, 18 files, all green) and called the original "seconds"
+  claim wrong on that basis -- but that run had four other vitest processes
+  already on the machine. Checked `ps` for other vitest processes before
+  re-measuring on 2026-12-25 (none running), then ran
+  `pnpm --filter @friendly-job-finder/web test` quiet: **753/753 tests, 18
+  files, 19.79s by vitest's own clock (21s wall)**. (The `fable` reviewer's
+  own quiet measurement, separately, was 18s -- close enough to this run's
+  19.79s/21s that the two are consistent with normal run-to-run variance,
+  not a disagreement worth chasing further.) So the original "apps/web
+  takes seconds" was defensible after all: ~18-21s quiet, 51s under four
+  concurrent suites, either one comfortably inside the 120-second default
+  timeout. The conclusion of this bullet survives either way; what changed
+  is which number should be trusted as the baseline.
 - **Tell every agent to COMMIT BEFORE running a long suite.** The
   foreground-only rule above has now failed **ten times**, across every model
   on the roster, despite being stated at the top of each dispatch prompt in
@@ -571,10 +625,21 @@ combination: `http.createServer({ requestTimeout: 600, headersTimeout: 60000 })`
 throws `ERR_OUT_OF_RANGE: The value of "headersTimeout" is out of range. It
 must be <= requestTimeout. Received 60000`. Assigning after construction does
 bypass it: the server then reads back `requestTimeout 600, headersTimeout
-60000` with no error. **Not verified: the name `ConnectionsList::Expired`.**
-That is Node's C++ internals, which are not in this container; the swap
-BEHAVIOUR is confirmed by the body-phase probe above, the function name
-attached to it is not.
+60000` with no error.
+
+**Corrected 2026-12-25 (review-fix pass): `ConnectionsList::Expired` was
+marked unverifiable, and is verifiable in one command.** "Node's C++
+internals, which are not in this container" was false -- the symbol name is
+compiled into the node binary itself:
+
+    command grep -a -o 'ConnectionsList[A-Za-z:_]*' "$(which node)"
+
+Run today against `/usr/bin/node`, Node v22.23.2 (the same version the
+probe above used): it prints `ConnectionsList`, `ConnectionsList::Expired`,
+and two more symbols sharing that prefix. So the name is **verified**, not
+unverifiable -- it is the swap BEHAVIOUR that rests on the body-phase probe
+above, and the name attached to it checks out too, independently, in under
+a second.
 
 ## Session Recovery
 
@@ -715,22 +780,52 @@ on this repo: the string `friendly-job-finder` returns **0** matches without
 `-a` and **1150** with it. A zero from the `-a`-less command is evidence of
 nothing at all.
 
-**Re-measured 2026-12-24 on GNU grep 3.11, and the EXIT CODE above is wrong.**
-The counts reproduce and have grown -- `friendly-job-finder` now returns
-**0** occurrences without `-a` and **1,705** with it (1,697 matching lines) --
-and "reports that on stderr, not stdout" is exactly right: stderr carries
-`grep: (standard input): binary file matches`. But the `-a`-less command does
-**not** return exit 1 when the value is present. It returns **exit 0** with
-nothing usable on stdout; it returns exit 1 only when the value is genuinely
-absent. So:
+**Re-measured 2026-12-24 on GNU grep 3.11, and the EXIT CODE above is wrong
+-- then corrected again 2026-12-25, because the 2026-12-24 correction was
+only half right and the omitted half is the one the recipe two paragraphs up
+actually hits.** The conclusion first, since it is what survives both
+corrections: **never read the exit status of an `-a`-less scan as a verdict
+in either direction, and never trust stdout being empty as meaning "not
+found" -- stdout is empty in every case below.** Use `-a` and read the
+count, always with a positive control.
 
-- The documented danger is real and unchanged: **stdout is empty either way**,
-  which is what makes an eyeballed zero worthless.
-- The claim "exit 1 ... no matter what the objects contain" is false, and
-  believing it is its own trap -- an agent that saw exit 0 and no output
-  could conclude the instrument had misbehaved when it had in fact found the
-  secret. **Never read the exit status of an `-a`-less scan as a verdict in
-  either direction.** Use `-a` and read the count.
+There are two different commands in play, and they disagree with each
+other, not just with the original claim. The recipe above is written as
+bare `grep -aF`, i.e. through this shell's `grep` function (routes to
+`ugrep -I`), not through GNU grep directly. Measured both ways today,
+2026-12-25, against the same object-database stream, value present
+(`friendly-job-finder`) and value absent:
+
+- **GNU grep directly (`command grep -F -o`), value PRESENT, no `-a`:**
+  exit **0**, stdout empty, stderr `grep: ...: binary file matches`.
+- **GNU grep directly, value ABSENT, no `-a`:** exit **1**, stdout empty,
+  stderr empty.
+- **The shell's `grep` function (what the recipe actually runs), value
+  PRESENT, no `-a`:** exit **1**, stdout empty, stderr empty -- silent,
+  exactly as if absent.
+- **The shell's `grep` function, value ABSENT, no `-a`:** exit **1**,
+  stdout empty, stderr empty -- the same result as the line above.
+
+So the 2026-12-24 correction ("exit 1 ... is false; it returns exit 0 when
+present") is true for GNU grep called directly, and **itself false for the
+command as the recipe actually writes it** -- the shell function returns
+exit 1 and total silence whichever way it goes, which was exactly the
+ORIGINAL (pre-2026-12-16) claim this section exists to correct, just true
+for a different reason (the `-I` flag, not the binary-content exit code GNU
+grep documents). With `-a`, the distinction disappears: both paths return
+exit 0 and the same count. Measured today: `friendly-job-finder` returns
+**1,735** matches with `-a`, identical via `command grep -aF` and the bare
+`grep -aF` function, confirming `-a` is what actually neutralizes the
+binary-skip, not which grep you reach for.
+
+- The documented danger is real and unchanged across every re-measurement:
+  **stdout is empty in all four cases above**, which is what makes an
+  eyeballed zero worthless.
+- Neither "exit 1 no matter what" nor "exit 0 when present" is true for
+  every path -- it depends on which `grep` answers the pipe, and this
+  shell's default is the shadowed function, not the binary. **Never read
+  the exit status of an `-a`-less scan as a verdict in either direction.**
+  Use `-a` and read the count.
 
 **Always run a positive control.** Search for a string you know is present and
 confirm it is found, before you trust a zero for the string you care about.
@@ -781,6 +876,38 @@ diff never touched**: it asserts a prompt payload contains
 `floor(original * 1.4)` for a fixture paragraph that happens to be exactly 75
 characters, which is precisely the break-even `FLOOR / pct`. That single
 coincidence pins the constant from above.
+
+**Corrected 2026-12-25 (review-fix pass): the excuse for not re-deriving the
+SET ITSELF was wrong, and the set has moved since this was written.** "Six
+or more mutate-and-run cycles" was never a reason to skip the measurement.
+Measured today: each cycle against this five-file, 137-test batch took
+about **29 seconds** (timed directly: 3 cycles in 88s) -- slower than the
+single-test `exec vitest` form's ~2s, because this filters by file rather
+than by one test name, so the sixteen cycles below took on the order of
+seven to eight minutes in total, not seconds. That is still cheap enough
+that cost was never a real reason to skip the measurement, which is the
+point this paragraph exists to make; it is not the "under a minute" figure
+a less careful re-measurement would have copied from elsewhere without
+timing it. Mutated `TAILORING_LENGTH_FLOOR_CHARS` across 27-45 and ran it
+against the same five tailoring test files the constant touches
+(`test/resume-tailoring.test.ts`, `test/docx-insertion.test.ts`,
+`test/tailored-resumes.test.ts`, `test/docx-round-trip.test.ts`,
+`test/tailored-resume-textbox-warnings.test.ts`, 137 tests total): **27
+fails (2 of 137), 28 through 40 pass (137/137), 41 fails (1 of 137).** That
+is a wider pinned range than the `{28, 29, 30}` this file recorded on
+`76375b3`, and the reason is traceable: the fixture paragraph that used to
+pin the constant from above by sitting exactly at the break-even `FLOOR /
+pct = 75` characters is now **149 characters**
+(`test/resume-tailoring.test.ts:1268`, comment confirms "~149 characters"),
+which moves the break-even point itself and stops that fixture from
+constraining the floor as tightly. The present value, 30, still sits inside
+the current pinned range, so nothing is broken -- but "the suite pins it to
+exactly {28, 29, 30}" is a present-tense claim about a suite that no longer
+does that, and this measurement covers five files the constant is known to
+affect, not the full suite, so a tighter or looser bound elsewhere in
+`apps/api` was not ruled out. The lesson stands unchanged: mutate the
+constant to learn what is pinned; do not read the diff to find out, and do
+not read a dated number here as current without re-measuring it.
 
 **This happened TWICE on 2026-12-24, and the second time the PM's PREMISE was
 false.** On `3387ba3` the PM reported that the new filename scheme dropped the
