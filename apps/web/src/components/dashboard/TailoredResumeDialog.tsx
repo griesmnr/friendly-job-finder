@@ -12,6 +12,7 @@ import {
   type ApprovedChangeDto,
   type ListResumesResult,
   type RefusedChangeDto,
+  type TailoredResumeTextBoxWarningDto,
   type TailoringRefusalDto,
   type TailoringSuggestionDto,
   listResumes,
@@ -183,14 +184,86 @@ function readableRefusalReason(reason: string): string {
   }
 }
 
+/**
+ * A `TailoredResumeTextBoxWarningDto` narrowed to the user's own decisions
+ * (ticket a59f5e9), plus `originalCount` -- how many `suggestionId`s the
+ * SERVER named for this box, before any rejection removed one client-side.
+ * `originalCount > suggestionIds.length` is exactly the signal
+ * `textBoxWarningCopy` uses to stop quoting `overflowPt`: see its own doc
+ * comment for why.
+ */
+interface LiveTextBoxWarning extends TailoredResumeTextBoxWarningDto {
+  originalCount: number;
+}
+
+/**
+ * Hedged, user-facing wording for one text-box layout warning (ticket
+ * a59f5e9, fixed up after review F1/F3/the-narrowing-regression). NEVER
+ * says "will overflow" or "won't fit" -- see
+ * `TailoredResumeTextBoxWarningDto.borderline`'s own doc comment: the
+ * detector has no font metrics engine and no renderer behind it, a
+ * plausible change to one width constant has flipped a verdict in testing,
+ * and `borderline: false` is a floor on the estimate, not proof it is
+ * right. Shared between the per-card badge and the summary banner so the
+ * two never drift into saying something different about the same number.
+ *
+ * THREE SENTENCES, not two renderings of the same claim, now that the stale
+ * case has its own branch (checked FIRST, below):
+ *
+ *  1. STALE (`suggestionIds.length < originalCount`). `overflowPt` is the
+ *     server's estimate for the ORIGINAL set of changes in this box, and it
+ *     is never re-queried once a decision changes (no second scoring call --
+ *     same posture the score projection above already has). The moment one
+ *     of that original set is rejected, the number no longer describes the
+ *     document this change would actually land in: whatever is LEFT might
+ *     overflow on its own, might not, and "together with N other(s)" would
+ *     be re-attributing a combined figure to a smaller set that never
+ *     earned it. So this branch drops the pt figure entirely rather than
+ *     re-quote it for survivors -- A REAL REGRESSION CAUGHT BY REVIEW: an
+ *     earlier version of this function kept quoting `overflowPt` for the
+ *     lone survivor under "This change is estimated to run about 15.8pt...",
+ *     which is a confident, sole, quantified claim about a change whose own
+ *     share of that combined number is unknown and may be zero.
+ *  2. `borderline: true` (not stale). NEVER quotes a pt figure (quoting one
+ *     would imply a precision the estimate does not have right at the
+ *     boundary where it is least trustworthy) and says the estimate cannot
+ *     call it either way.
+ *  3. `borderline: false` (not stale). Names the estimated amount, still
+ *     hedged as an estimate rather than a measurement.
+ *
+ * SHARED ATTRIBUTION (review F3), for the non-stale cases: `overflowPt` is
+ * the box's TOTAL estimated overflow, not this one change's share of it --
+ * a box two changes pushed over by 15.8pt combined is not evidence either
+ * change alone overflows it. So when `suggestionIds` (still) names more
+ * than one change, the sentence says so rather than letting one card claim
+ * sole, quantified responsibility for a shared number.
+ */
+function textBoxWarningCopy(warning: LiveTextBoxWarning): string {
+  const stale = warning.suggestionIds.length < warning.originalCount;
+  if (stale) {
+    return "A change that shared this text box has since been rejected, so our earlier combined estimate for it no longer applies to what's left. We haven't re-checked it -- worth a look in Word before you commit.";
+  }
+  const others = warning.suggestionIds.length - 1;
+  const subject =
+    others > 0
+      ? `This change, together with ${others} other${others === 1 ? "" : "s"} in the same text box,`
+      : "This change";
+  return warning.borderline
+    ? `${subject} is close to the edge of our layout estimate -- it might crowd the box, or might not. Worth a look in Word before you commit.`
+    : `${subject} is estimated to run about ${warning.overflowPt}pt past this text box's height. Still an estimate, not a measurement from Word -- worth a look there before you commit.`;
+}
+
 function SuggestionCard({
   suggestion,
   decision,
   onDecide,
+  textBoxWarning,
 }: {
   suggestion: TailoringSuggestionDto;
   decision: Decision;
   onDecide: (next: Decision) => void;
+  /** This change's entry in `liveTextBoxWarnings`, or null if it has none. */
+  textBoxWarning: LiveTextBoxWarning | null;
 }) {
   const relocated = suggestion.placement === "relocated";
   return (
@@ -204,6 +277,22 @@ function SuggestionCard({
         decision === "pending" && "border-border",
       )}
     >
+      {textBoxWarning ? (
+        <div
+          data-testid="textbox-fit-warning"
+          data-borderline={textBoxWarning.borderline}
+          // Whether the figure this badge COULD have quoted is stale (see
+          // textBoxWarningCopy's own doc comment) -- a rejection narrowed
+          // the set this box's estimate was computed against. Exposed as
+          // its own attribute so a test can pin "no longer quotes a number"
+          // without parsing prose.
+          data-stale={textBoxWarning.suggestionIds.length < textBoxWarning.originalCount}
+          className="mb-2 flex items-start gap-1.5 rounded-md bg-amber-500/15 px-2 py-1 text-xs text-amber-700 dark:text-amber-400"
+        >
+          <span aria-hidden="true">⚠</span>
+          <span>{textBoxWarningCopy(textBoxWarning)}</span>
+        </div>
+      ) : null}
       {relocated ? (
         <div
           data-testid="relocated-flag"
@@ -298,6 +387,17 @@ export function TailoredResumeDialog({
   const [loadingCopyIndex, setLoadingCopyIndex] = useState(0);
   const [projection, setProjection] = useState<Projection>({ kind: "idle" });
   /**
+   * Text boxes the full suggestion set would push past their height (ticket
+   * a59f5e9), from the SAME score-projection response `projection` reads --
+   * no second request. Kept SEPARATE from `Projection` on purpose: this
+   * array is present whenever the request itself succeeds, independent of
+   * whether scoring succeeded, failed, or was disabled server-side (the
+   * document it describes exists either way), so folding it into
+   * `Projection`'s "ready"/"unavailable" split would either lose it on a
+   * scoring failure or invent a "ready" state with no score in it.
+   */
+  const [textBoxWarnings, setTextBoxWarnings] = useState<TailoredResumeTextBoxWarningDto[]>([]);
+  /**
    * Which projection request is the current one. A second resume pick (or
    * a retry) starts a new suggestions call and a new projection, and the
    * first one may still be in flight -- without this, its slower answer
@@ -348,8 +448,9 @@ export function TailoredResumeDialog({
   function startProjection(resumeId: string, suggestions: TailoringSuggestionDto[]) {
     if (suggestions.length === 0) {
       // Nothing to apply, so there is no projected document to score and
-      // nothing to spend a call on.
+      // nothing to spend a call on -- and no text boxes to have checked.
       setProjection({ kind: "idle" });
+      setTextBoxWarnings([]);
       return;
     }
     projectionRequest.current += 1;
@@ -365,11 +466,19 @@ export function TailoredResumeDialog({
         { timeoutMs: PROJECTION_TIMEOUT_MS },
       );
       if (projectionRequest.current !== requestId) return;
-      if (
-        !result.ok ||
-        result.data.projectedScore === null ||
-        result.data.projectedComponents === null
-      ) {
+      if (!result.ok) {
+        setProjection({ kind: "unavailable" });
+        setTextBoxWarnings([]);
+        return;
+      }
+      // Set BEFORE the score-specific branch below: this array describes
+      // the same `applyApprovedTailoring(resume, ALL suggestions)` document
+      // the score does, but it exists whether scoring itself succeeded,
+      // failed, or was switched off -- the server computes it before the
+      // scoring call ever runs. A caller must still never show it as a
+      // guarantee -- see the banner below's own wording.
+      setTextBoxWarnings(result.data.textBoxWarnings ?? []);
+      if (result.data.projectedScore === null || result.data.projectedComponents === null) {
         // projectedComponents is checked alongside projectedScore, not
         // trusted to follow it: the server sends them as a pair, but this
         // is a parsed network response, and a `kind: "ready"` state that
@@ -392,6 +501,7 @@ export function TailoredResumeDialog({
     setPhase({ kind: "loading_suggestions", resumeId });
     // Any number on screen belongs to the set being replaced.
     projectionRequest.current += 1;
+    setTextBoxWarnings([]);
     setProjection({ kind: "idle" });
     const result = await requestTailoringSuggestions(application.id, resumeId, {
       timeoutMs: SUGGESTIONS_TIMEOUT_MS,
@@ -568,6 +678,71 @@ export function TailoredResumeDialog({
     // is what the linter wants AND still recomputes whenever a decision
     // changes -- `decisions` itself is reached only through that closure.
   }, [phase, activeReviewPhase, approvedPayload]);
+
+  /**
+   * `textBoxWarnings` NARROWED TO DECISIONS STILL STANDING (fixed up after
+   * review, "the warning does not track the decision it asks you to make").
+   * The server's set describes the "accept everything" hypothetical, same
+   * as the score projection, and is never re-fetched as cards are
+   * toggled -- but unlike the score, this warning is actionable (reject
+   * the flagged change), and an alarm that still fires after the user
+   * follows its own instruction teaches her to ignore it. So a rejected
+   * `suggestionId` is dropped from every warning's list HERE, client-side,
+   * no extra request: a warning named by zero remaining ids disappears
+   * entirely.
+   *
+   * `originalCount` is captured BEFORE the filter runs and kept alongside
+   * the narrowed `suggestionIds`, which is what lets `textBoxWarningCopy`
+   * tell "still the full set the server estimated" apart from "narrowed by
+   * a rejection" -- A SECOND REGRESSION CAUGHT BY REVIEW, after F3: the
+   * first version of this narrowing let a lone survivor re-claim the
+   * ORIGINAL combined `overflowPt` as its own ("This change is estimated to
+   * run about 15.8pt..."), which is exactly the sole-quantified-
+   * responsibility claim F3 had just ruled out -- just reached by rejection
+   * instead of by a multi-change warning in the first place. See
+   * `textBoxWarningCopy`'s own doc comment for the fix: once narrowed, the
+   * pt figure is dropped rather than re-attributed, because it describes a
+   * set of changes that no longer exists.
+   */
+  const liveTextBoxWarnings: LiveTextBoxWarning[] = useMemo(() => {
+    return textBoxWarnings
+      .map((warning) => ({
+        ...warning,
+        originalCount: warning.suggestionIds.length,
+        suggestionIds: warning.suggestionIds.filter((id) => decisions[id] !== "rejected"),
+      }))
+      .filter((warning) => warning.suggestionIds.length > 0);
+  }, [textBoxWarnings, decisions]);
+
+  /**
+   * `suggestionId` -> the ONE text-box warning that names it (ticket
+   * a59f5e9), built from `liveTextBoxWarnings` so a rejected card's badge
+   * disappears along with it. A `suggestionId` can appear in at most one
+   * entry -- each names the changes inside ONE box, and an anchor
+   * paragraph belongs to at most one box -- so `.set()` here never
+   * overwrites a previous warning for the same id. What this buys: the
+   * SuggestionCard for that change can show the warning right where the
+   * decision gets made, not only in the summary banner above it.
+   */
+  const warningsBySuggestionId = useMemo(() => {
+    const map = new Map<string, LiveTextBoxWarning>();
+    for (const warning of liveTextBoxWarnings) {
+      for (const suggestionId of warning.suggestionIds) {
+        map.set(suggestionId, warning);
+      }
+    }
+    return map;
+  }, [liveTextBoxWarnings]);
+
+  /** Totals the banner reports (review F2): BOXES, not "changes", are what
+   * `liveTextBoxWarnings.length` counts -- one entry per box, which can
+   * name more than one change. `liveChangeCount` is the flattened total of
+   * `suggestionIds`, which is what the per-card badge count actually is. */
+  const liveBoxCount = liveTextBoxWarnings.length;
+  const liveChangeCount = liveTextBoxWarnings.reduce(
+    (sum, warning) => sum + warning.suggestionIds.length,
+    0,
+  );
 
   return (
     <div
@@ -889,6 +1064,57 @@ export function TailoredResumeDialog({
                 </p>
               ) : (
                 <>
+                  {/*
+                    THE LAYOUT WARNING (ticket a59f5e9), carrying forward
+                    580cff3's own unmet acceptance criterion: that ticket
+                    built the detection and deliberately showed it to
+                    nobody. Shown BEFORE the list, same "decision-relevant
+                    thing first" posture the score projection above takes,
+                    and it names which card(s) below are responsible --
+                    each one also carries its own badge (see
+                    `textbox-fit-warning` on SuggestionCard) so the warning
+                    is legible at both the summary and the card.
+
+                    Deliberately says NOTHING about growing the box (OUT of
+                    this ticket's scope, argued down on measured evidence in
+                    580cff3) and gives the only two honest options: reject
+                    the flagged change(s), or keep them and accept a box that
+                    may look cramped. Nothing here claims the estimate is
+                    right -- see textBoxWarningCopy's own doc comment.
+
+                    COUNTS BOXES, NOT CHANGES, AND SAYS SO (review F2): one
+                    `textBoxWarnings` entry can name more than one
+                    `suggestionId` (two changes in the same box), so
+                    `liveTextBoxWarnings.length` (boxes) and
+                    `liveChangeCount` (the flattened total of every
+                    suggestionId, which is how many cards actually carry a
+                    badge) are two different numbers and both are named
+                    rather than one standing in for the other. BOTH ARE
+                    LIVE (track `decisions`, see `liveTextBoxWarnings`'s own
+                    doc comment): rejecting every change responsible for a
+                    box removes that box from the count entirely.
+                  */}
+                  {liveBoxCount > 0 ? (
+                    <div
+                      className="mb-4 rounded-md border border-amber-500/40 bg-amber-500/10 p-3"
+                      data-testid="textbox-fit-warnings-section"
+                    >
+                      <p className="text-sm font-medium text-amber-700 dark:text-amber-400">
+                        {liveBoxCount} text box{liveBoxCount === 1 ? "" : "es"} in this resume's
+                        layout may be affected by {liveChangeCount} change
+                        {liveChangeCount === 1 ? "" : "s"} below
+                      </p>
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        This comes from a size estimate, not a real Word render, and it can be wrong
+                        in either direction -- treat it as worth checking, not as certain. We don't
+                        resize these boxes automatically, so the honest choices are to reject{" "}
+                        {liveChangeCount === 1 ? "the flagged change" : "the flagged changes"} below
+                        (marked with ⚠) or keep {liveChangeCount === 1 ? "it" : "them"} and accept a
+                        tighter-looking box.
+                      </p>
+                    </div>
+                  ) : null}
+
                   {activeReviewPhase.suggestions.length > 0 ? (
                     <ul className="flex flex-col gap-3" data-testid="suggestions-list">
                       {activeReviewPhase.suggestions.map((suggestion) => (
@@ -897,6 +1123,9 @@ export function TailoredResumeDialog({
                           suggestion={suggestion}
                           decision={decisions[suggestion.suggestionId] ?? "pending"}
                           onDecide={(next) => decide(suggestion.suggestionId, next)}
+                          textBoxWarning={
+                            warningsBySuggestionId.get(suggestion.suggestionId) ?? null
+                          }
                         />
                       ))}
                     </ul>
