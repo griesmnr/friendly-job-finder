@@ -3,18 +3,27 @@
  * a writer's OUTPUT is well-formed by PARSING it, not by inspecting it for
  * the specific bytes a fix happens to drop (ticket 10d38bc, gap A).
  *
- * WHY THIS EXISTS RATHER THAN A LIBRARY. Every pure-JS XML parser available
- * to this workspace without a native build step is deliberately lenient
- * about which Unicode code points may sit in text content -- checked
- * directly against `fast-xml-parser`'s `XMLValidator`, `sax` in strict
- * mode, and `@xmldom/xmldom`'s `DOMParser`: none of the three rejects a raw
- * U+FFFE, U+FFFF or a bare C0 control inside an element's text. A real,
- * spec-conformant parser does -- Python's `expat`, reached via
- * `xml.etree.ElementTree.fromstring`, reports exactly `"not well-formed
- * (invalid token)"` for all three, which is the error class gap A is
- * about -- but getting that behaviour from Node means a native binding
- * (`libxmljs2`) and a node-gyp build for one test. This file is the
- * cheaper alternative: it implements the ACTUAL grammar XML 1.0 section 2.2
+ * WHY THIS EXISTS RATHER THAN A LIBRARY. NOT because no such library is
+ * available in this workspace at all -- `saxes@6.0.0` sits in the root
+ * `node_modules/.pnpm` (pulled in transitively, by apps/web's `jsdom`) and
+ * genuinely rejects a raw U+FFFE or a bare C0 control
+ * (`"1:5: disallowed character."`, pure JS, no build step) -- but it is not
+ * a DECLARED dependency of `apps/api`, and this workspace's pnpm layout is
+ * non-hoisted: a test in `apps/api` cannot `import` a package apps/web
+ * happens to have pulled in without adding it as apps/api's own
+ * dependency, which is a real cost for one test's assertion. The libraries
+ * actually CHECKED as candidates for that -- `fast-xml-parser`'s
+ * `XMLValidator`, `sax` (the older, more lenient fork saxes itself
+ * replaced) in strict mode, and `@xmldom/xmldom`'s `DOMParser` -- are all
+ * three deliberately lenient about which Unicode code points may sit in
+ * text content and accept U+FFFE, U+FFFF and a bare C0 control without
+ * complaint. Python's `expat`, reached via
+ * `xml.etree.ElementTree.fromstring`, also reports exactly `"not
+ * well-formed (invalid token)"` for all three -- confirming the error
+ * class gap A is about -- but reaching that from Node means a native
+ * binding (`libxmljs2`) and a node-gyp build for one test. This file is
+ * the cheaper alternative to either an undeclared transitive import or a
+ * native build: it implements the ACTUAL grammar XML 1.0 section 2.2
  * defines for `Char`, written fresh from the spec rather than copied from
  * src/resumes/docx-edit.ts's own sanitiser, so a test built on this cannot
  * pass merely because the sanitiser's drop-regex and this file's regex
@@ -40,6 +49,17 @@
  * or attribute syntax, so the character check is the axis that matters for
  * gap A; the tag-balance check is a structural sanity check that comes
  * along for free.
+ *
+ * KNOWN OVER-REJECTION: an XML COMMENT (`<!-- ... -->`) containing a
+ * tag-like token -- e.g. `<!-- a <foo> example -->` -- is misread by the
+ * naive tag scanner as a real `<foo>` open tag, since comment bodies are
+ * not excluded from the scan the way a real parser excludes them.
+ * Harmless for what this file actually checks: `word/document.xml` never
+ * carries an XML comment (Word does not write them), so no fixture in this
+ * suite exercises the gap. Worth knowing before reusing this helper on a
+ * document that might have one -- it would fail confusingly rather than
+ * silently passing something invalid, which is the safe direction for an
+ * oracle to err in, but confusing is still a cost.
  */
 
 /** The codepoint ranges XML 1.0's `Char` production allows. */
