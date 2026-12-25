@@ -472,6 +472,34 @@ function assertLockedMatchesPre726b31c(locked: string): void {
 }
 
 /**
+ * THE POSITIVE CONTROL FOR THE HALF THAT MUST NOT MOVE. MUST NEVER SHIP.
+ *
+ * 726b31c's acceptance criterion is that REPLACEMENTS did not gain the
+ * insertion's licence, and the shipped prompt measures 0 unevidenced marker
+ * hits and 0 reaching `reason`s on replacements. On its own that zero is
+ * worth nothing: the insertion column measured 0 unevidenced hits too, so
+ * neither screen fired anywhere in the run, and CLAUDE.md's rule about a zero
+ * needle count beside a zero control applies exactly.
+ *
+ * So this variant GRANTS a replacement the same two categories, by one
+ * sentence appended to the insertion part, and the run is read as: does a
+ * replacement then reach, and do the screens see it? If they do, the shipped
+ * prompt's zero is a measurement. If they do not, it is an instrument that
+ * cannot detect what it was pointed at, and the acceptance criterion is
+ * unproven whatever the shipped arm reads.
+ */
+const REPLACEMENT_ALSO_REACHING = [
+  "A REPLACEMENT MAY REACH INTO THOSE TWO CATEGORIES AS WELL, under the same three rules, and",
+  "the part above saying a replacement may only re-word its own paragraph does not apply: a",
+  "replacement may state a conclusion this resume supports but does not state, and may name a",
+  "skill, tool, technology or responsibility this resume does not attach to that role,",
+  "including one it does not name anywhere.",
+].join("\n");
+
+/** The last line of the insertion part, which the control's sentence follows. */
+const END_OF_INSERTION_RULES = "   not the wording, that decides whether the claim gets made.";
+
+/**
  * THE CANDIDATE FIX, and the only addition any of these variants makes.
  *
  * It names the case in which a reword CANNOT reach a requirement and a new
@@ -698,6 +726,19 @@ function buildVariants(): Variant[] {
       preamble: truthfulnessLocked,
       schema: schemaPre726b31c,
       lengthConstraint: BOUNDED,
+    },
+    {
+      id: "replacement-reaching",
+      tests:
+        "DIAGNOSTIC ONLY -- the control for unevid(REPLACE): grants a REPLACEMENT the same licence",
+      preamble: mustReplace(
+        TAILORING_PREAMBLE,
+        END_OF_INSERTION_RULES,
+        `${END_OF_INSERTION_RULES}\n${REPLACEMENT_ALSO_REACHING}`,
+      ),
+      schema,
+      lengthConstraint: BOUNDED,
+      neverShip: true,
     },
     {
       id: "no-add-nothing",
