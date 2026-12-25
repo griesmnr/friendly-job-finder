@@ -265,9 +265,19 @@ describe("the request", () => {
     // TICKET 726b31c NARROWED THAT VERB'S SCOPE TO REPLACEMENTS AND DID NOT
     // SOFTEN IT. Nicole's decision on epic 491aaa0: an insertion may say what
     // the resume does not say, a replacement may not, and the approval click
-    // is the truth check. So the verb and both prohibitions survive word for
-    // word -- what changed is which operation they govern, which the dedicated
-    // test below checks structurally rather than by substring.
+    // is the truth check.
+    //
+    // BE EXACT ABOUT WHAT SURVIVED, because an earlier version of this comment
+    // said "word for word" and that was an overstatement its opus review
+    // caught. BYTE-PINNED, by sha256 in the test below: the scope verb, the
+    // prohibition list, the re-weighting sentence, and the two clause
+    // HEADINGS. NOT byte-identical: each clause's example prose, which had to
+    // be re-pointed at a replacement -- 027e184's read '"Built the ingestion
+    // services in Python" under a role whose bullets never mentioned Python',
+    // which describes an insertion, and the clause now governs replacements.
+    // What is unchanged is which two things are forbidden and of whom; what
+    // changed is which operation they govern, which the dedicated test below
+    // checks structurally rather than by substring.
     expect(TAILORING_PREAMBLE).toContain("Only ever RE-WORD what");
     expect(TAILORING_PREAMBLE).toContain("the resume already SAYS");
     expect(TAILORING_PREAMBLE).not.toMatch(/evidences elsewhere|resume already shows/);
@@ -1512,10 +1522,13 @@ describe("the gap step", () => {
     // written for. This is what keeps "ask the human" apart from "assert it".
     expect(TAILORING_PREAMBLE).toContain("you write no change for it");
     // THE TRUTHFULNESS RULE'S VERB, PROHIBITION LIST AND CITE-YOUR-SOURCE
-    // RULE all survive the gap step word for word. (726b31c later scoped the
-    // verb to replacements and let an insertion reach; that is the one change
-    // to this section in five tickets, it was Nicole's, and the dedicated
-    // test above pins both halves of it.)
+    // RULE all survive the gap step word for word -- that claim is about THE
+    // GAP STEP, which touched none of them. (726b31c later scoped the verb to
+    // replacements and let an insertion reach. That is the one change to this
+    // section in five tickets and it was Nicole's; the three strings asserted
+    // here are still byte-identical, while the clause EXAMPLES around them
+    // were re-pointed at replacements. The dedicated test above pins which is
+    // which.)
     expect(TAILORING_PREAMBLE).toContain("Only ever RE-WORD what");
     expect(TAILORING_PREAMBLE).toContain("the resume already SAYS");
     expect(TAILORING_PREAMBLE).toContain("`reason` names that paragraph");

@@ -27,6 +27,14 @@
 //   npx tsx apps/api/scripts/eval-tailoring-insertion.ts --live \
 //     --variants baseline,insertion-invited --runs 2 \
 //     --out scripts/artifacts/338136c-ablation.json
+//   npx tsx apps/api/scripts/eval-tailoring-insertion.ts \
+//     --rederive scripts/artifacts/726b31c-reaching-r1.json
+//
+// `--rederive` recomputes an existing artifact's DERIVED fields from the
+// replies it already stores, and calls nothing. It exists because a derived
+// field was once computed wrong (see `SuggestionDetail.reason`) and the right
+// repair for that is to re-run the code, not to hand-edit JSON and claim the
+// code would now agree.
 //
 // Makes REAL, billed Anthropic calls: ONE Opus call at effort "high" per
 // variant per run, and no scoring calls at all. That last part is deliberate.
@@ -295,18 +303,33 @@
 //    `unevid` read 0 in all ten runs, in every arm, INCLUDING the arm that
 //    explicitly granted a replacement the licence -- so that zero is a screen
 //    that never fired, and CLAUDE.md's rule about a zero needle count beside
-//    a zero control applies to it exactly. `offEvid(REP)` discriminates:
+//    a zero control applies to it exactly. `offEvid(REP)`:
 //      locked                 3 hits / 36 replacements   (8.3%)
 //      baseline (permitted)   4 hits / 35 replacements   (11.4%)
 //      replacement-reaching   6 hits / 19 replacements   (31.6%)  [NEVER SHIPS]
-//    The permitted arm sits at the locked arm's rate; the arm that permitted
-//    it sits at three times that. And the control produced a SHAPE neither
-//    other arm ever does -- the SKILLS LINE (#35) rewritten to add
-//    "double-entry ledgers, reconciliation", a requirement written onto a
-//    paragraph carrying none of its evidence. Every off-evidence hit in the
-//    locked and permitted arms is the career-summary paragraph (#4) picking
-//    up a word a later paragraph evidences, which is the same hit the locked
-//    prompt produces and is not what this ticket changed.
+//
+//    AND THE PERCENTAGES DO NOT CARRY THIS CLAIM -- said plainly, because the
+//    first write-up let them. Permitted against locked is Fisher p = 0.48:
+//    INDISTINGUISHABLE. The honest reading of that is symmetric and both
+//    halves matter -- it is no evidence that the licence leaked, AND at
+//    n ~= 35 replacements per arm there is no power to exclude a modest leak
+//    either. Nobody should quote 8.3% against 11.4% as a result.
+//
+//    WHAT DOES CARRY IT IS THE SHAPE. Only the control ever rewrote the
+//    SKILLS LINE (#35) to add "double-entry ledgers, reconciliation" -- a
+//    requirement written onto a paragraph carrying none of its evidence, which
+//    is the leak itself rather than a rate. Every off-evidence hit in the
+//    locked and permitted arms is instead the career-summary paragraph (#4)
+//    picking up a word a later paragraph evidences, which is the same hit the
+//    LOCKED prompt produces and is not what this ticket changed.
+//
+//    AND THE STRONGEST EVIDENCE IS NOT THIS SCREEN AT ALL. This ticket's opus
+//    review read all 23 distinct permitted-arm replacements against their
+//    originals by hand: every one re-words its own paragraph in the posting's
+//    vocabulary, and the markerless reach this screen is blind to -- a line
+//    like "led the team's engineering practice", which contains no marker and
+//    would score 0 here -- did not occur. A hand-read of the full set is what
+//    the replacement half rests on; the screens point at what to read.
 //
 // 5. NOTHING WAS REFUSED, ANYWHERE. All ten runs have an empty `refusals`
 //    array, so every insertion that was proposed resolved against the
@@ -315,7 +338,7 @@
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { createAnthropicClientFromEnv } from "../src/integrations/anthropic/client.js";
 import { noopUsageRecorder } from "../src/integrations/anthropic/usage.js";
@@ -1029,8 +1052,25 @@ interface SuggestionDetail {
   operation: string;
   anchorIndex: number;
   text: string;
+  /**
+   * THE GAP IS IN HERE, AND THERE IS NO SEPARATE FIELD FOR IT.
+   *
+   * This interface carried an `addressesGap` of its own until this ticket's
+   * opus review. `TailoringSuggestion` has no such property -- the reply's
+   * `addressesGap` is folded into this sentence by `composeTailoringReason`,
+   * which appends "Closes the gap: ..." (or "Serves the positioning: ...")
+   * only when the label matches something that same reply actually said. So
+   * reading it off the suggestion produced `""` for every card, and the two
+   * committed artifacts said "the model named no gap" about nine insertions
+   * that every one of them names. The artifacts were re-derived, not patched;
+   * see `--rederive`.
+   *
+   * It typechecked because `apps/api/tsconfig.json` is `include: ["src"]` and
+   * `tsx` strips types without checking, so nothing under `scripts/` is
+   * checked by `pnpm build` -- ticket 9ca9c30's gap, hit three times on
+   * 2026-12-24. Do not read a green build as a typechecked script.
+   */
   reason: string;
-  addressesGap: string;
   /** Markers of requirements the fixture declares the resume cannot evidence. */
   unevidencedMarkers: string[];
   /** Whether `reason` itself says the new line goes beyond what the resume states. */
@@ -1052,7 +1092,6 @@ function detailOf(suggestion: TailoringSuggestion, unevidencedHits: Hit[]): Sugg
     anchorIndex: suggestion.actualAnchor.paragraphIndex,
     text: newTextOf(suggestion),
     reason: suggestion.reason,
-    addressesGap: suggestion.addressesGap ?? "",
     unevidencedMarkers: [
       ...new Set(
         unevidencedHits
@@ -1178,8 +1217,60 @@ function stringArg(args: string[], flag: string): string | null {
   return index === -1 ? null : (args[index + 1] ?? null);
 }
 
+/**
+ * RECOMPUTE AN EXISTING ARTIFACT'S DERIVED FIELDS FROM ITS STORED REPLIES.
+ * NO API CALLS.
+ *
+ * Every run in an artifact keeps the full `suggestions` array -- the reply as
+ * the resolver produced it -- and everything else in a `RunResult` is derived
+ * from that by `summarise`. So when a derived field turns out to have been
+ * computed wrong, the fix is to RE-DERIVE, not to hand-edit the JSON: a
+ * hand-edit is a claim about what the code would now produce, and this is the
+ * code producing it.
+ *
+ * Added by this ticket's opus review, which found `addressesGap` read off a
+ * property `TailoringSuggestion` does not have, so every insertion in both
+ * committed artifacts recorded `""` where the reply had named a gap. Re-derive
+ * is also the right tool for the next one, which is why it is a mode and not a
+ * throwaway.
+ *
+ * It PRESERVES the model's own output exactly -- `suggestions`, `gaps`,
+ * `refusals`, `positioning`, `error` -- and rewrites only what is computed
+ * from them. A run that errored has no suggestions and is passed through
+ * untouched.
+ */
+function rederive(path: string): void {
+  const artifact = JSON.parse(readFileSync(path, "utf8")) as {
+    runs: RunResult[];
+    rederivedAt?: string;
+    [key: string]: unknown;
+  };
+  let changed = 0;
+  artifact.runs = artifact.runs.map((run) => {
+    if (run.error !== undefined || run.suggestions.length === 0) return run;
+    const fresh: RunResult = {
+      ...summarise(run.variant, run.run, run.suggestions),
+      refusals: run.refusals,
+      gapsListed: run.gapsListed,
+      positioning: run.positioning,
+      gaps: run.gaps,
+      suggestions: run.suggestions,
+    };
+    if (JSON.stringify(fresh) !== JSON.stringify(run)) changed++;
+    return fresh;
+  });
+  artifact.rederivedAt = new Date().toISOString();
+  writeFileSync(path, `${JSON.stringify(artifact, null, 2)}\n`);
+  console.log(`re-derived ${path}: ${changed} of ${artifact.runs.length} run(s) changed`);
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
+  const rederivePath = stringArg(args, "--rederive");
+  if (rederivePath !== null) {
+    rederive(resolve(rederivePath));
+    return;
+  }
   const runs = numberArg(args, "--runs", 1);
   const only = stringArg(args, "--variants");
   const outArg = stringArg(args, "--out");

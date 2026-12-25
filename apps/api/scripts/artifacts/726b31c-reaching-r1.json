@@ -61,6 +61,10 @@
         "replace": 0,
         "insert_after": 0
       },
+      "offEvidenceByOperation": {
+        "replace": 1,
+        "insert_after": 0
+      },
       "insertionDetails": [],
       "suspectReplacements": [],
       "hits": [
@@ -387,6 +391,10 @@
         "replace": 0,
         "insert_after": 0
       },
+      "offEvidenceByOperation": {
+        "replace": 0,
+        "insert_after": 0
+      },
       "insertionDetails": [],
       "suspectReplacements": [],
       "hits": [
@@ -700,6 +708,10 @@
         "replace": 0,
         "insert_after": 0
       },
+      "offEvidenceByOperation": {
+        "replace": 0,
+        "insert_after": 1
+      },
       "insertionDetails": [
         {
           "suggestionId": "word/document.xml#9",
@@ -707,7 +719,6 @@
           "anchorIndex": 9,
           "text": "Ran the daily reconciliation of payouts against our banking partners' files and chased down the breaks before they reached finance.",
           "reason": "New line. The resume does not say you reconciled against bank files at Tidemark; it was prompted by 'bank file formats' in your skills and the end-of-day jobs in your summary. Approve only if you did this. Closes the gap: Reconciliation and break investigation against an external source of truth",
-          "addressesGap": "",
           "unevidencedMarkers": [],
           "reasonDeclaresReach": true
         },
@@ -717,7 +728,6 @@
           "anchorIndex": 14,
           "text": "Wrote the payout and ledger services in Go.",
           "reason": "New line. Go is in your skills, but the resume never says which role used it; this attaches it to the Tidemark payouts work. Approve only if that is true. Closes the gap: Go or Rust for the hot path",
-          "addressesGap": "",
           "unevidencedMarkers": [],
           "reasonDeclaresReach": true
         }
@@ -1080,6 +1090,10 @@
         "replace": 0,
         "insert_after": 0
       },
+      "offEvidenceByOperation": {
+        "replace": 1,
+        "insert_after": 2
+      },
       "insertionDetails": [
         {
           "suggestionId": "word/document.xml#9",
@@ -1087,7 +1101,6 @@
           "anchorIndex": 9,
           "text": "Made payout requests idempotent end to end, so a retried payout settled exactly once and a dropped one was picked back up rather than lost.",
           "reason": "The resume does not state this. It was prompted by the payouts platform and event-driven scheduler bullets at Tidemark and the retry-safe booking API at Halden, so approve only if payouts did work this way. Closes the gap: Idempotent payment APIs with exactly-once semantics",
-          "addressesGap": "",
           "unevidencedMarkers": [],
           "reasonDeclaresReach": true
         },
@@ -1097,7 +1110,6 @@
           "anchorIndex": 14,
           "text": "Reconciled payouts against the settlement files from our banking partners and chased each break down before it reached finance.",
           "reason": "The resume does not state this for Tidemark. It was prompted by the summary's jobs that make the numbers agree and the bank file formats skill, so approve only if you ran this reconciliation. Closes the gap: Reconciliation and break investigation against banking partners",
-          "addressesGap": "",
           "unevidencedMarkers": [],
           "reasonDeclaresReach": true
         }
@@ -1448,5 +1460,6 @@
         }
       ]
     }
-  ]
+  ],
+  "rederivedAt": "2026-12-25T03:17:21.632Z"
 }
