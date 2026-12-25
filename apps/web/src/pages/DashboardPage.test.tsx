@@ -11666,10 +11666,18 @@ describe("DashboardPage", () => {
         "href",
         expect.stringContaining("/applications/1/tailored-resume/file"),
       );
-      // A plain anchor with `download` -- works after a reload or in a
-      // later session, unlike dialog state, because it isn't any.
+      // A plain anchor -- works after a reload or in a later session,
+      // unlike dialog state, because it isn't any.
       expect(link.tagName).toBe("A");
-      expect(link).toHaveAttribute("download", "acme-tailored.docx");
+      // Ticket 8b352c9: no `download` attribute. "acme-tailored.docx" above
+      // is the STALE stored name from before 3387ba3 -- the server's
+      // Content-Disposition on the file route carries the real,
+      // differentiated `<Company>-<Role>.docx` name, and nothing this
+      // component has gives it that real name to put in a `download`
+      // attribute truthfully, so it carries none at all and the label says
+      // only "Download" (asserted below), never a filename.
+      expect(link).not.toHaveAttribute("download");
+      expect(link.textContent).toBe("Download");
     });
 
     it("shows the real stored score when the server has one, never a zero it didn't earn", async () => {

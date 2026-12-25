@@ -162,7 +162,17 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
     const link = screen.getByTestId("download-tailored-resume-link");
     expect(link.tagName).toBe("A");
     expect(link).toHaveAttribute("href", "/api/applications/app-1/tailored-resume/file");
-    expect(link).toHaveAttribute("download", "resume-tailored.docx");
+    // Ticket 8b352c9: no `download` attribute at all, and the label does not
+    // name a file. The server's Content-Disposition on the file route
+    // carries the real, differentiated `<Company>-<Role>.docx` name --
+    // "resume-tailored.docx" above is the STALE stored name this ticket
+    // exists to stop surfacing -- and this dialog has no field holding that
+    // real name to put in a `download` attribute or a label truthfully.
+    expect(link).not.toHaveAttribute("download");
+    // Exact match, not toHaveTextContent's substring check -- the old label
+    // ("Download resume-tailored.docx") also "contains" the word "Download",
+    // so only an exact comparison would have failed before this ticket.
+    expect(link.textContent).toBe("Download");
 
     const [, , approvedArg] = vi.mocked(submitTailoredResume).mock.calls[0] as [
       string,
