@@ -1,3 +1,7 @@
+**Research snapshot as of 2026-12-15 (commit `da13d31`).** This document describes the repository as it was then. Several present-tense claims about `apps/api` are no longer true — the .docx engine described here as nonexistent has since been built. See tickets `7506927` (comments #2–#5) and `5a9f908` for what has changed since.
+
+---
+
 # Spike 7506927 — can we edit a user's .docx in place?
 
 Child of epic 491aaa0. Research only: no engine, no UI, no endpoint, no
@@ -42,6 +46,19 @@ The constraints, in the order they matter:
    nobody had approved.
 4. **Some documents must be refused outright**, not edited and hoped for:
    tracked changes and content controls. A preflight classifier is required.
+
+   *Implementation note:* `preflight.mjs` tests
+   `/<w:(ins|del)\b/`, which catches those two
+   elements including attributed forms, but checks
+   **none** of `w:moveFrom`, `w:moveTo`,
+   `w:rPrChange` or `w:pPrChange`; and separately,
+   its content-control test is a bare `/<w:sdt>/`
+   which misses any attributed `<w:sdt ...>` and
+   misses `w:sdtContent` entirely. No fixture in
+   this spike contains tracked changes at all, so
+   this constraint was reasoned, never measured.
+   See ticket `5a9f908` for the real
+   implementation.
 5. **"Opens in Microsoft Word" was not verified in this container** — there
    is no Word and no LibreOffice here. See *What this spike could not
    determine*.
@@ -174,7 +191,12 @@ Three separate problems, all real:
   `<a:spAutoFit/>`, i.e. ~79pt of inner height holding ~64pt of text — about
   one line of slack. Replacing the role line with a tailored headline took
   the estimate to 80.5pt. That content is clipped: not drawn on screen, not
-  printed, still in the file. **No error anywhere.**
+  printed, still in the file. **No error anywhere.** (The clipping was an
+  **estimate** from `layout.mjs` at the time, carrying the spike's own caveat
+  that its magnitudes are untrustworthy. It was **confirmed by Nicole opening
+  the file in Word on 2026-12-16** — ticket comment #2, her words: "squished…
+  almost illegible". The finding is sound; it just was not demonstrated by
+  the evidence on this branch at the time it was written.)
 - **The silent wrong edit.** Run with `--unscoped` (text matching instead of
   a paragraph handle), the headline edit matched **3 sites** instead of 2,
   because "Technical Program Manager" also occurs inside the body heading
@@ -190,12 +212,21 @@ Three separate problems, all real:
   nothing reports it. Fixed by addressing edits as `{part, paragraphIndex}`.
 
 ### 5. Google Docs export — `5-google-docs-export.docx`
-Google's habits differ from Word's: no `w:rsid*` attributes, no `w:proofErr`,
-a full explicit `<w:rPr>` written on every single run, `xml:space="preserve"`
-on nearly every `<w:t>`, and a split at every formatting boundary.
-**Result: all three edits applied, clean, and the easiest shape to handle
-correctly** — Google does not split mid-word, so the census showed zero
-mid-word boundaries against nine across the Word-shaped fixtures.
+**Hand-built synthetic imitation** of Google Docs' export habits
+(built from `build-fixtures.mjs` lines 355–424 with no source
+document). Google's habits differ from Word's: no `w:rsid*`
+attributes, no `w:proofErr`, a full explicit `<w:rPr>` written on
+every single run, `xml:space="preserve"` on nearly every `<w:t>`,
+and a split at every formatting boundary.
+**Result: all three edits applied, clean, and the easiest shape to
+handle correctly** — Google does not split mid-word, so the census
+showed zero mid-word boundaries against nine across the Word-shaped
+fixtures.
+
+This finding is **circular**: the claim measures the fixture
+author's own construction, not Google's real behavior. The only
+genuine Word corpus in the spike is the `mammoth` package's test
+data.
 Two Google-specific findings:
 - Because every run carries a separately-written but identical-looking
   `rPr`, naive `rPr` comparison over-reports formatting differences. Compare
@@ -474,6 +505,11 @@ second-pass.mjs      re-edit test
 dump-text.mjs        regenerates the data audit list
 probe-real.mjs       paragraph dump for any directory of .docx files
 ```
+
+The fixture files' `docProps/app.xml` carries a boilerplate
+`Microsoft Office Word / 14.0000` application string copied from
+Word's shape, so the fixtures self-describe as Word output when they
+are script-generated.
 
 Not part of the pnpm workspace (`pnpm-workspace.yaml` globs `apps/*` and
 `packages/*` only), so `pnpm -r build/test/lint` never sees it. Run
