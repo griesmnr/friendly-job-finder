@@ -7984,9 +7984,14 @@ describe("DashboardPage", () => {
                 }
                 // Every unhealthy call hangs unless its own signal aborts --
                 // this covers BOTH the mount-time loadSearchStatus() call
-                // (no signal; genuinely hangs forever, which is fine, it's
-                // never awaited by this test) and pollSearchStatus's own
-                // call (carries REQUEST_TIMEOUT_MS's signal).
+                // and pollSearchStatus's own call, both of which now carry
+                // REQUEST_TIMEOUT_MS's signal (ticket bb983f4 gave the
+                // mount-time one its own signal too, where before it had
+                // none and would have hung forever, unobserved by this
+                // test). Both time out on the same advance below; the
+                // mount-time one surfaces as `search-status-load-error`,
+                // which this test doesn't assert on either way, only on
+                // `search-status-uncertain` from the poll loop it clicked.
                 return hangingResponse(init?.signal);
               }
               if (url.includes("/applications") && !url.includes("/tailored-resume")) {
@@ -8063,11 +8068,15 @@ describe("DashboardPage", () => {
         // suspended on its VERY FIRST refetch -- scorePollActiveRef never
         // cleared, and the loop never reached a second tick, let alone its
         // own SCORE_REFETCH_TIMEOUT_MS checkpoint. Every /applications
-        // call this test's mock answers (after the one, unsignaled
-        // mount-time load) hangs unless its own signal aborts -- proving
-        // the loop survives not merely one hang but EVERY attempt it ever
-        // makes, for the entire 600,000ms episode, and still ends on
-        // schedule rather than being stuck forever on attempt #1.
+        // call this test's mock answers (after the FIRST, the mount-time
+        // load) hangs unless its own signal aborts -- proving the loop
+        // survives not merely one hang but EVERY attempt it ever makes,
+        // for the entire 600,000ms episode, and still ends on schedule
+        // rather than being stuck forever on attempt #1. Branches on call
+        // ORDER, not signal presence (ticket bb983f4 gave the mount-time
+        // call a signal too -- see that call's own comment below), so
+        // this test only cares that the FIRST call succeeds promptly and
+        // every one after it hangs.
         vi.useFakeTimers({ shouldAdvanceTime: true });
         try {
           const unscored: ListApplicationsResponse = {
@@ -8083,6 +8092,7 @@ describe("DashboardPage", () => {
             pagination: { limit: 20, offset: 0, total: 1 },
           };
 
+          let applicationsCallCount = 0;
           let signaledApplicationsCallCount = 0;
           const fetchMock = vi
             .fn()
@@ -8097,17 +8107,21 @@ describe("DashboardPage", () => {
                 );
               }
               if (url.includes("/applications") && !url.includes("/tailored-resume")) {
-                if (!init?.signal) {
-                  // The one, unsignaled mount-time loadApplications() call:
-                  // answers normally so the page actually has the unscored
-                  // pair to poll on in the first place.
+                applicationsCallCount += 1;
+                if (applicationsCallCount === 1) {
+                  // The mount-time loadApplications() call: answers
+                  // normally so the page actually has the unscored pair
+                  // to poll on in the first place. It carries
+                  // REQUEST_TIMEOUT_MS's signal too as of ticket bb983f4,
+                  // but that's irrelevant here -- it resolves immediately,
+                  // well inside budget.
                   return Promise.resolve(jsonResponse(unscored));
                 }
                 // Every one of pollOutstandingScores's own refetches (via
                 // refetchApplications, which DOES pass REQUEST_TIMEOUT_MS)
                 // hangs unless aborted.
                 signaledApplicationsCallCount += 1;
-                return hangingResponse(init.signal);
+                return hangingResponse(init?.signal);
               }
               return Promise.resolve(jsonResponse(unscored));
             });
@@ -8172,6 +8186,536 @@ describe("DashboardPage", () => {
         } finally {
           vi.useRealTimers();
         }
+      });
+
+      describe("mount-time load errors (ticket bb983f4)", () => {
+        /**
+         * The two tests above (aea524a) proved the POLL loops recover from a
+         * hang. These prove the follow-up ticket's actual deliverable: the
+         * two MOUNT-TIME, one-shot loads (`loadApplications`,
+         * `loadSearchStatus`) now also carry `REQUEST_TIMEOUT_MS`, and a
+         * hang there produces a VISIBLE, user-pressable retry rather than
+         * either a permanently stuck "Loading your dashboard..." spinner
+         * (before this ticket, `/applications`) or permanent silence
+         * (before this ticket, `/search/status`).
+         */
+        it("a hung GET /applications at mount replaces the page with a visible error and a working retry -- proven at the 600,000ms scale, not just past REQUEST_TIMEOUT_MS", async () => {
+          vi.useFakeTimers({ shouldAdvanceTime: true });
+          try {
+            const empty: ListApplicationsResponse = {
+              applications: [],
+              pagination: { limit: 20, offset: 0, total: 0 },
+            };
+            const oneRow: ListApplicationsResponse = {
+              applications: [
+                makeApplication({ id: "app-1", company: "Acme Co", role: "Engineer" }),
+              ],
+              pagination: { limit: 20, offset: 0, total: 1 },
+            };
+
+            // Toggled false -> true once the retry click should see a
+            // WORKING /applications.
+            let applicationsHealthy = false;
+            let applicationsCallCount = 0;
+            const fetchMock = vi
+              .fn()
+              .mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+                const url = typeof input === "string" ? input : input.toString();
+                if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+                  return Promise.resolve(preferencesResponse());
+                }
+                if (url.includes("/search/status")) {
+                  return Promise.resolve(
+                    jsonResponse(statusResponse({ running: false, lastRun: null })),
+                  );
+                }
+                if (url.includes("/applications") && !url.includes("/tailored-resume")) {
+                  applicationsCallCount += 1;
+                  if (applicationsHealthy) {
+                    return Promise.resolve(jsonResponse(oneRow));
+                  }
+                  // Hangs unless its own signal aborts -- exercises the
+                  // signal `loadApplications` now carries (ticket bb983f4).
+                  return hangingResponse(init?.signal);
+                }
+                return Promise.resolve(jsonResponse(empty));
+              });
+            vi.stubGlobal("fetch", fetchMock);
+
+            render(<DashboardPage />);
+
+            // Still genuinely "loading" well before REQUEST_TIMEOUT_MS --
+            // this isn't an immediate failure, it's a real hang that only
+            // the timeout resolves.
+            await waitFor(() => {
+              expect(screen.getByText("Loading your dashboard...")).toBeInTheDocument();
+            });
+
+            // THE 600,000ms-SCALE PROOF: advance a full ten minutes, not
+            // merely past REQUEST_TIMEOUT_MS (15s) -- proving the timeout
+            // itself fires and resolves the hang, rather than this test
+            // merely outlasting a request that was never actually going to
+            // answer on its own.
+            await advanceInChunks(600_000, 5000);
+
+            await waitFor(() => {
+              expect(screen.getByTestId("dashboard-error")).toBeInTheDocument();
+            });
+            expect(screen.getByTestId("dashboard-retry-button")).toBeInTheDocument();
+            // Exactly one call for the entire ten-minute hang -- the
+            // timeout resolved it once, nothing retried on its own.
+            expect(applicationsCallCount).toBe(1);
+
+            // RECOVERY: the backend comes back healthy, and a real click on
+            // the SAME mount -- no remount, no reload -- re-fetches and
+            // renders the recovered data.
+            applicationsHealthy = true;
+            fireEvent.click(screen.getByTestId("dashboard-retry-button"));
+
+            await waitFor(() => {
+              expect(screen.getByTestId("application-list")).toBeInTheDocument();
+            });
+            expect(screen.getAllByTestId("application-row")).toHaveLength(1);
+            expect(screen.queryByTestId("dashboard-error")).not.toBeInTheDocument();
+            expect(applicationsCallCount).toBe(2);
+          } finally {
+            vi.useRealTimers();
+          }
+        });
+
+        it("a hung GET /search/status at mount shows a small inline error with a working retry WITHOUT blanking the rest of the dashboard -- proven at the 600,000ms scale", async () => {
+          vi.useFakeTimers({ shouldAdvanceTime: true });
+          try {
+            const oneRow: ListApplicationsResponse = {
+              applications: [
+                makeApplication({ id: "app-1", company: "Acme Co", role: "Engineer" }),
+              ],
+              pagination: { limit: 20, offset: 0, total: 1 },
+            };
+            const completedRun = makeSearchRun({ newApplicationCount: 2 });
+
+            // Toggled false -> true once the retry click should see a
+            // WORKING /search/status.
+            let searchStatusHealthy = false;
+            let searchStatusCallCount = 0;
+            const fetchMock = vi
+              .fn()
+              .mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+                const url = typeof input === "string" ? input : input.toString();
+                if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+                  return Promise.resolve(preferencesResponse());
+                }
+                if (url.includes("/applications") && !url.includes("/tailored-resume")) {
+                  return Promise.resolve(jsonResponse(oneRow));
+                }
+                if (url.includes("/search/status")) {
+                  searchStatusCallCount += 1;
+                  if (searchStatusHealthy) {
+                    return Promise.resolve(
+                      jsonResponse(statusResponse({ running: false, lastRun: completedRun })),
+                    );
+                  }
+                  // Hangs unless its own signal aborts -- exercises the
+                  // signal `loadSearchStatus` now carries (ticket bb983f4).
+                  return hangingResponse(init?.signal);
+                }
+                return Promise.resolve(jsonResponse(oneRow));
+              });
+            vi.stubGlobal("fetch", fetchMock);
+
+            render(<DashboardPage />);
+
+            // The rest of the dashboard is NOT blocked by the hang: the
+            // applications list renders promptly, long before the hung
+            // /search/status call ever resolves.
+            await waitFor(() => {
+              expect(screen.getByTestId("application-list")).toBeInTheDocument();
+            });
+            expect(screen.queryByTestId("dashboard-error")).not.toBeInTheDocument();
+            expect(screen.queryByTestId("search-status-load-error")).not.toBeInTheDocument();
+
+            // THE 600,000ms-SCALE PROOF, same discipline as the
+            // /applications test above.
+            await advanceInChunks(600_000, 5000);
+
+            await waitFor(() => {
+              expect(screen.getByTestId("search-status-load-error")).toBeInTheDocument();
+            });
+            expect(screen.getByTestId("search-status-retry-button")).not.toBeDisabled();
+            expect(screen.getByTestId("search-status-retry-button")).toHaveTextContent("Retry");
+            // The page-level error state never showed -- this is the
+            // argued choice (search status is optional to a useful
+            // dashboard) actually holding.
+            expect(screen.queryByTestId("dashboard-error")).not.toBeInTheDocument();
+            expect(screen.getByTestId("application-list")).toBeInTheDocument();
+            expect(searchStatusCallCount).toBe(1);
+
+            // RECOVERY: the backend comes back healthy, and a real click on
+            // the SAME mount -- no remount, no reload -- re-fetches and
+            // renders the recovered status line, clearing the error.
+            searchStatusHealthy = true;
+            fireEvent.click(screen.getByTestId("search-status-retry-button"));
+
+            await waitFor(() => {
+              expect(screen.getByTestId("search-status-last-run")).toBeInTheDocument();
+            });
+            expect(screen.queryByTestId("search-status-load-error")).not.toBeInTheDocument();
+            expect(searchStatusCallCount).toBe(2);
+          } finally {
+            vi.useRealTimers();
+          }
+        });
+
+        it("a mount-time load that is slow but answers well within REQUEST_TIMEOUT_MS renders normally for BOTH /applications and /search/status, with neither error state shown", async () => {
+          vi.useFakeTimers({ shouldAdvanceTime: true });
+          try {
+            const oneRow: ListApplicationsResponse = {
+              applications: [
+                makeApplication({ id: "app-1", company: "Acme Co", role: "Engineer" }),
+              ],
+              pagination: { limit: 20, offset: 0, total: 1 },
+            };
+            const completedRun = makeSearchRun({ newApplicationCount: 4 });
+            // Comfortably inside the 15s budget, but not instant either --
+            // this is the "healthy but slow" case the ticket's acceptance
+            // criteria explicitly distinguishes from a genuine hang.
+            const SLOW_MS = REQUEST_TIMEOUT_MS - 5000;
+
+            // Races the delay against `signal`, same as `hangingResponse`
+            // above -- NOT a plain `setTimeout`-only mock, because that
+            // would resolve "successfully" regardless of whether the
+            // caller's own AbortSignal fired first, making this test blind
+            // to a mutant that shortens the mount-time timeout budget
+            // below SLOW_MS. Racing the two properly is what makes this
+            // test actually pin "a REAL REQUEST_TIMEOUT_MS budget, not a
+            // too-short one, is what's applied here."
+            function slowResponse(
+              body: unknown,
+              signal: AbortSignal | null | undefined,
+            ): Promise<Response> {
+              return new Promise<Response>((resolve, reject) => {
+                const timer = setTimeout(() => resolve(jsonResponse(body)), SLOW_MS);
+                if (!signal) return;
+                if (signal.aborted) {
+                  clearTimeout(timer);
+                  reject(
+                    signal.reason ?? new DOMException("The operation was aborted.", "AbortError"),
+                  );
+                  return;
+                }
+                signal.addEventListener("abort", () => {
+                  clearTimeout(timer);
+                  reject(
+                    signal.reason ?? new DOMException("The operation was aborted.", "AbortError"),
+                  );
+                });
+              });
+            }
+
+            const fetchMock = vi
+              .fn()
+              .mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+                const url = typeof input === "string" ? input : input.toString();
+                if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+                  return Promise.resolve(preferencesResponse());
+                }
+                if (url.includes("/applications") && !url.includes("/tailored-resume")) {
+                  return slowResponse(oneRow, init?.signal);
+                }
+                if (url.includes("/search/status")) {
+                  return slowResponse(
+                    statusResponse({ running: false, lastRun: completedRun }),
+                    init?.signal,
+                  );
+                }
+                return Promise.resolve(jsonResponse(oneRow));
+              });
+            vi.stubGlobal("fetch", fetchMock);
+
+            render(<DashboardPage />);
+
+            await waitFor(() => {
+              expect(screen.getByText("Loading your dashboard...")).toBeInTheDocument();
+            });
+
+            await advanceInChunks(SLOW_MS + 2000, 1000);
+
+            await waitFor(() => {
+              expect(screen.getByTestId("application-list")).toBeInTheDocument();
+            });
+            expect(screen.queryByTestId("dashboard-error")).not.toBeInTheDocument();
+
+            await waitFor(() => {
+              expect(screen.getByTestId("search-status-last-run")).toBeInTheDocument();
+            });
+            expect(screen.queryByTestId("search-status-load-error")).not.toBeInTheDocument();
+          } finally {
+            vi.useRealTimers();
+          }
+        });
+
+        it("clears the stale search-status load error the moment a LATER search status is successfully obtained via the poll loop, not just via its own retry (review fix)", async () => {
+          // Reproduces the reviewer's probe: the mount-time load fails, the
+          // user clicks "Run search now" (the obvious next action, right
+          // above the tiny error) instead of the error's own retry link,
+          // and the backend answers that click successfully. Before the
+          // fix, `setSearchStatusLoadFailed(false)` existed at only ONE
+          // call site (this effect's own success path) -- a success
+          // reached through `pollSearchStatus` instead never cleared it,
+          // so the stale error rendered forever, one line below the real,
+          // successful status line that contradicted it.
+          vi.useFakeTimers({ shouldAdvanceTime: true });
+          try {
+            const oneRow: ListApplicationsResponse = {
+              applications: [
+                makeApplication({ id: "app-1", company: "Acme Co", role: "Engineer" }),
+              ],
+              pagination: { limit: 20, offset: 0, total: 1 },
+            };
+            const completedRun = makeSearchRun({ newApplicationCount: 2 });
+
+            const fetchMock = vi
+              .fn()
+              .mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+                const url = typeof input === "string" ? input : input.toString();
+                if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+                  return Promise.resolve(preferencesResponse());
+                }
+                if (url.includes("/applications") && !url.includes("/tailored-resume")) {
+                  return Promise.resolve(jsonResponse(oneRow));
+                }
+                if (url.includes("/search/run")) {
+                  return Promise.resolve(jsonResponse({ started: true }, 202));
+                }
+                if (url.includes("/search/status")) {
+                  // The mount-time call (this effect's first, un-polled
+                  // request) hangs; everything after it -- the click's own
+                  // poll -- answers immediately and successfully.
+                  return hangingResponse(init?.signal);
+                }
+                return Promise.resolve(jsonResponse(oneRow));
+              });
+            vi.stubGlobal("fetch", fetchMock);
+
+            render(<DashboardPage />);
+
+            await waitFor(() => {
+              expect(screen.getByTestId("application-list")).toBeInTheDocument();
+            });
+
+            // Step 1: the mount-time load times out -- the error appears.
+            await advanceInChunks(600_000, 5000);
+            await waitFor(() => {
+              expect(screen.getByTestId("search-status-load-error")).toBeInTheDocument();
+            });
+
+            // Step 2: swap the mock so the NEXT /search/status call (the
+            // click's own, via pollSearchStatus) succeeds immediately.
+            fetchMock.mockImplementation((input: RequestInfo | URL) => {
+              const url = typeof input === "string" ? input : input.toString();
+              if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+                return Promise.resolve(preferencesResponse());
+              }
+              if (url.includes("/applications") && !url.includes("/tailored-resume")) {
+                return Promise.resolve(jsonResponse(oneRow));
+              }
+              if (url.includes("/search/run")) {
+                return Promise.resolve(jsonResponse({ started: true }, 202));
+              }
+              if (url.includes("/search/status")) {
+                return Promise.resolve(
+                  jsonResponse(statusResponse({ running: false, lastRun: completedRun })),
+                );
+              }
+              return Promise.resolve(jsonResponse(oneRow));
+            });
+
+            // Step 3: the obvious click -- NOT the error's own retry link.
+            fireEvent.click(screen.getByTestId("run-search-now-button"));
+
+            // Step 4: both facts hold at once -- the real status line
+            // appears, AND the stale error is gone. A regression here
+            // would stack both in the same column, as the reviewer's probe
+            // demonstrated.
+            await waitFor(() => {
+              expect(screen.getByTestId("search-status-last-run")).toHaveTextContent("Found 2 new");
+            });
+            expect(screen.queryByTestId("search-status-load-error")).not.toBeInTheDocument();
+          } finally {
+            vi.useRealTimers();
+          }
+        });
+
+        it("shows ONLY searchStatusUncertain, never both error rows at once, when a poll started after a load failure also fails (review fix)", async () => {
+          // Same click as the test above, except the backend stays DOWN:
+          // `startPollLoop` clears `searchStatusUncertain` the instant the
+          // click starts a new loop, then that loop's own first
+          // `getSearchStatus()` times out and sets `searchStatusUncertain`
+          // back to true -- while nothing clears `searchStatusLoadFailed`,
+          // since this attempt never succeeded either. Decided:
+          // `searchStatusUncertain` wins (it's the fresher signal, and
+          // describes the thing the user just did) -- pinned here.
+          vi.useFakeTimers({ shouldAdvanceTime: true });
+          try {
+            const oneRow: ListApplicationsResponse = {
+              applications: [
+                makeApplication({ id: "app-1", company: "Acme Co", role: "Engineer" }),
+              ],
+              pagination: { limit: 20, offset: 0, total: 1 },
+            };
+
+            const fetchMock = vi
+              .fn()
+              .mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+                const url = typeof input === "string" ? input : input.toString();
+                if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+                  return Promise.resolve(preferencesResponse());
+                }
+                if (url.includes("/applications") && !url.includes("/tailored-resume")) {
+                  return Promise.resolve(jsonResponse(oneRow));
+                }
+                if (url.includes("/search/run")) {
+                  return Promise.resolve(jsonResponse({ started: true }, 202));
+                }
+                if (url.includes("/search/status")) {
+                  // EVERY /search/status call hangs -- mount's own, and
+                  // every one the poll loop ever makes after the click.
+                  return hangingResponse(init?.signal);
+                }
+                return Promise.resolve(jsonResponse(oneRow));
+              });
+            vi.stubGlobal("fetch", fetchMock);
+
+            render(<DashboardPage />);
+
+            await waitFor(() => {
+              expect(screen.getByTestId("application-list")).toBeInTheDocument();
+            });
+
+            // The mount-time load times out -- the error appears, alone.
+            await advanceInChunks(600_000, 5000);
+            await waitFor(() => {
+              expect(screen.getByTestId("search-status-load-error")).toBeInTheDocument();
+            });
+            expect(screen.queryByTestId("search-status-uncertain")).not.toBeInTheDocument();
+
+            // Click "Run search now" -- still down. `startPollLoop` clears
+            // `searchStatusUncertain` synchronously; the flag this test
+            // cares about (`searchStatusLoadFailed`) has nothing clearing
+            // it yet, so briefly ONLY the load-error row is up, which is
+            // correct: nothing new has happened yet.
+            fireEvent.click(screen.getByTestId("run-search-now-button"));
+            await waitFor(() => {
+              expect(screen.getByTestId("search-status-load-error")).toBeInTheDocument();
+            });
+            expect(screen.queryByTestId("search-status-uncertain")).not.toBeInTheDocument();
+
+            // The click's own poll attempt now also times out --
+            // `searchStatusUncertain` goes true. THE COLLISION: both flags
+            // are now true at once. Only one row may render.
+            await advanceInChunks(600_000, 5000);
+            await waitFor(() => {
+              expect(screen.getByTestId("search-status-uncertain")).toBeInTheDocument();
+            });
+            expect(screen.queryByTestId("search-status-load-error")).not.toBeInTheDocument();
+          } finally {
+            vi.useRealTimers();
+          }
+        });
+
+        it("does NOT show the stale load error when a LATER click's status check succeeds and finishes BEFORE the mount-time request's own timeout fires (reverse-ordering review fix)", async () => {
+          // The reviewer's probe for the ordering FIX 1 left open. FIX 1
+          // closed failure -> success (mount fails first, a later success
+          // clears it). This is the REVERSE: the mount-time
+          // loadSearchStatus is STILL IN FLIGHT (hung, not yet timed out)
+          // when the user clicks "Run search now" -- ordinary, since the
+          // status area is blank and nothing tells them to wait. The
+          // click's own pollSearchStatus call succeeds immediately and
+          // renders the real status line. ONLY THEN does the mount
+          // request's own REQUEST_TIMEOUT_MS fire. Before the fix, nothing
+          // stopped that timeout from writing `searchStatusLoadFailed(true)`
+          // afterward -- producing the identical stacked-row defect, just
+          // reached through the other ordering. A guard on
+          // `pollLoopActiveRef` alone does not fix this: that poll loop
+          // has already finished and released the ref (a single completed
+          // run) by the time the mount call's timeout fires.
+          vi.useFakeTimers({ shouldAdvanceTime: true });
+          try {
+            const oneRow: ListApplicationsResponse = {
+              applications: [
+                makeApplication({ id: "app-1", company: "Acme Co", role: "Engineer" }),
+              ],
+              pagination: { limit: 20, offset: 0, total: 1 },
+            };
+            const completedRun = makeSearchRun({ newApplicationCount: 2 });
+
+            // Call #1 to /search/status is the mount-time load -- hangs
+            // until its own signal aborts. Every call after that is the
+            // click's own poll (and any live-update refetch it triggers)
+            // -- answers immediately and successfully.
+            let searchStatusCallCount = 0;
+            const fetchMock = vi
+              .fn()
+              .mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+                const url = typeof input === "string" ? input : input.toString();
+                if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+                  return Promise.resolve(preferencesResponse());
+                }
+                if (url.includes("/applications") && !url.includes("/tailored-resume")) {
+                  return Promise.resolve(jsonResponse(oneRow));
+                }
+                if (url.includes("/search/run")) {
+                  return Promise.resolve(jsonResponse({ started: true }, 202));
+                }
+                if (url.includes("/search/status")) {
+                  searchStatusCallCount += 1;
+                  if (searchStatusCallCount === 1) {
+                    return hangingResponse(init?.signal);
+                  }
+                  return Promise.resolve(
+                    jsonResponse(statusResponse({ running: false, lastRun: completedRun })),
+                  );
+                }
+                return Promise.resolve(jsonResponse(oneRow));
+              });
+            vi.stubGlobal("fetch", fetchMock);
+
+            render(<DashboardPage />);
+
+            await waitFor(() => {
+              expect(screen.getByTestId("application-list")).toBeInTheDocument();
+            });
+            // Mount-time load is still hung at this point -- no time has
+            // been advanced yet, so REQUEST_TIMEOUT_MS has not fired.
+            expect(screen.queryByTestId("search-status-load-error")).not.toBeInTheDocument();
+
+            // The click happens INSIDE the mount call's still-open timeout
+            // window -- this is the ordering the fix is about.
+            fireEvent.click(screen.getByTestId("run-search-now-button"));
+
+            // The click's own status check succeeds and finishes FIRST --
+            // the real status line appears while the mount call is still
+            // hanging, unresolved.
+            await waitFor(() => {
+              expect(screen.getByTestId("search-status-last-run")).toHaveTextContent("Found 2 new");
+            });
+            expect(screen.getByTestId("run-search-now-button")).not.toBeDisabled();
+            expect(screen.queryByTestId("search-status-load-error")).not.toBeInTheDocument();
+
+            // NOW the mount-time request's own REQUEST_TIMEOUT_MS fires --
+            // proven at the 600,000ms scale, not just past the 15s budget.
+            await advanceInChunks(600_000, 5000);
+
+            // THE REGRESSION: without the fix, this write of
+            // `searchStatusLoadFailed(true)` happens unconditionally, and
+            // the stale error renders directly beside the real, already-
+            // successful status line above it.
+            expect(screen.queryByTestId("search-status-load-error")).not.toBeInTheDocument();
+            expect(screen.getByTestId("search-status-last-run")).toHaveTextContent("Found 2 new");
+          } finally {
+            vi.useRealTimers();
+          }
+        });
       });
     });
 

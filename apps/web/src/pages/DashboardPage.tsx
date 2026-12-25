@@ -345,12 +345,14 @@ export const SCORE_REFETCH_INTERVAL_MS = 5000;
 export const SCORE_REFETCH_TIMEOUT_MS = 600_000;
 
 /**
- * Per-request budget (ticket aea524a) for the two fetches DashboardPage's
- * own unattended poll loops make on their own schedule, with nothing
- * waiting on a click to notice if one hangs: `getSearchStatus()` inside
- * `pollSearchStatus`, and `listApplications()` inside `refetchApplications`
- * (shared by both `pollSearchStatus` and `pollOutstandingScores`). Before
- * this ticket, NEITHER call carried any `AbortSignal`/timeout (see
+ * Per-request budget, now used at FOUR call sites (originally two, ticket
+ * aea524a; extended to the other two by bb983f4 -- see both tickets' own
+ * history just below). Two of the four are DashboardPage's own unattended
+ * poll loops, with nothing waiting on a click to notice if one hangs:
+ * `getSearchStatus()` inside `pollSearchStatus`, and `listApplications()`
+ * inside `refetchApplications` (shared by both `pollSearchStatus` and
+ * `pollOutstandingScores`). Before aea524a, NEITHER call carried any
+ * `AbortSignal`/timeout (see
  * `timeoutSignal`'s doc comment in api.ts -- NOT that file's module
  * comment, which is about CORS and API_BASE_URL and says nothing about
  * signals -- and `SCORE_REFETCH_TIMEOUT_MS`'s own "HONESTY NOTE" above
@@ -363,7 +365,8 @@ export const SCORE_REFETCH_TIMEOUT_MS = 600_000;
  * (8535a56) was exactly this shape: scores silently stopped refreshing
  * because one request never came back.
  *
- * ONE shared constant for both calls, not two: `getSearchStatus()` and
+ * ONE shared constant for both underlying FUNCTIONS (across all four call
+ * sites), not a separate budget per function: `getSearchStatus()` and
  * `listApplications()` are both small, same-origin JSON GETs against the
  * same local apps/api instance -- the latter's `?limit=1000` is a bigger
  * payload, but still well under the point where it would need a longer
@@ -384,20 +387,39 @@ export const SCORE_REFETCH_TIMEOUT_MS = 600_000;
  *
  * Deliberately NOT a default baked into api.ts itself, and deliberately
  * NOT applied to every fetch in that module -- see `timeoutSignal`'s own
- * doc comment there for the mechanism, and this: the two call sites that
- * use this constant are the only ones where an UNATTENDED loop awaits the
- * request behind a single-flight ref with nothing else gating the page on
- * it. Every other call in api.ts is a user-initiated action (a click, a
- * save, an upload) that already has its own visible pending/error state,
- * where an arbitrary timeout risks turning a legitimately slow request
- * into a spurious failure nobody has analyzed -- precisely the risk this
- * ticket's own scope note warns against. For the same reason,
+ * doc comment there for the mechanism. Originally (ticket aea524a) this
+ * constant's only two call sites were `pollSearchStatus`'s own
+ * `getSearchStatus()` and `refetchApplications`'s `listApplications()`,
+ * because those are the only places an UNATTENDED loop awaits the request
+ * behind a single-flight ref with nothing else gating the page on it.
  * `loadApplications`'s and `loadSearchStatus`'s mount-time, ONE-SHOT calls
- * to these same two functions deliberately do NOT pass this either:
- * neither holds a single-flight ref for a hang to wedge, so a hang there
- * costs a stuck "Loading your dashboard..." state or a greeting that never
- * personalizes -- a real but narrower, pre-existing problem outside this
- * ticket's "polling requests" scope. Exported for tests.
+ * to these same two functions deliberately did NOT pass this: neither
+ * holds a single-flight ref for a hang to wedge, so a hang there cost a
+ * narrower, pre-existing problem instead -- a permanently stuck "Loading
+ * your dashboard..." spinner, or a search-status section that stayed
+ * silent forever -- which aea524a's own reviewer ruled out of scope on
+ * purpose, as its own follow-up ticket.
+ *
+ * Ticket bb983f4 is that follow-up: it now applies this SAME constant to
+ * both mount-time calls too, so a hang there times out exactly like every
+ * other call already does, rather than leaving the page with no error and
+ * no way forward. `DashboardPage`'s own render turns each resulting
+ * `{ ok: false, status: 0 }` into a visible, retryable state -- a
+ * full-page error for `loadApplications` (nothing else on the page is
+ * useful without it) and a small inline one next to "Run search now" for
+ * `loadSearchStatus` (the rest of the dashboard stays useful without it).
+ *
+ * Still deliberately NOT applied to every other call in api.ts: a
+ * user-initiated action (a click, a save, an upload) already has its own
+ * visible pending/error state, where an arbitrary timeout risks turning a
+ * legitimately slow request into a spurious failure nobody has analyzed.
+ * `getSession`'s own mount-time call (`loadSessionDerivedState`) is
+ * deliberately excluded too, for a different reason: a failed/slow/hung
+ * greeting lookup has its own existing, explicit "never a page-level
+ * error, never blocks the page" contract (see that effect's own comment)
+ * that bb983f4 leaves untouched -- its scope is specifically applications
+ * and search status, not every mount-time fetch on this page. Exported
+ * for tests.
  */
 export const REQUEST_TIMEOUT_MS = 15_000;
 
@@ -555,6 +577,13 @@ function isHttpUrl(url: string): boolean {
  */
 export default function DashboardPage() {
   const [state, setState] = useState<LoadState>("loading");
+  // Ticket bb983f4: bumped only by the full-page error state's "Try
+  // again" button (see that render branch below) to re-run ONLY the
+  // mount-time `loadApplications` effect just below -- nothing else on
+  // this page re-fetches as a side effect of this. A ref, not derived
+  // from `state`, so retrying doesn't have to thread through every other
+  // piece of state this page tracks.
+  const [applicationsRetryToken, setApplicationsRetryToken] = useState(0);
   const [applications, setApplications] = useState<ApplicationResponse[]>([]);
   /**
    * Mirrors `applications`, updated SYNCHRONOUSLY at every one of its own
@@ -716,6 +745,49 @@ export default function DashboardPage() {
   // of every fresh trigger/poll loop.
   const [searchStatusUncertain, setSearchStatusUncertain] = useState(false);
 
+  // Ticket bb983f4: distinct from `searchStatusUncertain` just above, which
+  // only ever describes a POLL LOOP that already started losing
+  // confidence (it fires from inside `pollSearchStatus`, after a run was
+  // already known to exist). This instead covers the mount-time, one-shot
+  // `loadSearchStatus` call never getting an answer at all -- including a
+  // timeout, now that it carries `REQUEST_TIMEOUT_MS` too (see that
+  // constant's own doc comment). Deliberately NOT folded into a page-level
+  // error: the dashboard's applications list, search box and status pills
+  // are all still fully useful without a search-run status line, so this
+  // only ever disables/relabels the small retry control inline next to
+  // "Run search now" below, never the whole page.
+  //
+  // Cleared (review fix, same ticket) by ANY subsequently successful
+  // GET /search/status, not only a retry of THIS effect -- see
+  // `pollSearchStatus`'s own success branch, the other of the two writes
+  // to `false`. Without that second write site, a user who hit this error
+  // at mount and then successfully ran (or re-checked) a search via the
+  // poll loop kept seeing "Couldn't load your last search status" forever,
+  // directly above the status line that proved it false. Masked, not
+  // cleared, while `searchStatusUncertain` is also true -- see the render
+  // site's own comment for why the fresher signal wins that collision.
+  //
+  // Second review round: the REVERSE ordering (a click's own successful
+  // poll lands and finishes BEFORE the hung mount-time request's own
+  // timeout fires) produced the identical stacked-row defect, because
+  // clearing on success does nothing to stop a still-pending OLDER
+  // attempt from writing `true` afterward. `searchStatusSuccessSequenceRef`
+  // (own doc comment above, near `pollLoopActiveRef`) is what closes that
+  // direction: the mount effect's own failure write is gated on no
+  // success having landed since IT started, not just on this flag's
+  // current value.
+  const [searchStatusLoadFailed, setSearchStatusLoadFailed] = useState(false);
+  // True only while a `loadSearchStatus` attempt (the initial one, or a
+  // later retry) is actually in flight -- used solely to disable the
+  // retry button and show "Retrying..." so a second click can't start a
+  // second, overlapping mount-time check.
+  const [searchStatusLoadPending, setSearchStatusLoadPending] = useState(true);
+  // Bumped only by the retry button rendered when `searchStatusLoadFailed`
+  // is true -- re-runs ONLY the `loadSearchStatus` effect below, the same
+  // "retry re-attempts just the thing that failed" scoping as
+  // `applicationsRetryToken` above.
+  const [searchStatusRetryToken, setSearchStatusRetryToken] = useState(0);
+
   /**
    * Set when `pollOutstandingScores`'s own episode (see
    * `scorePollDeadlineRef`'s doc comment for what an "episode" is) ends
@@ -803,6 +875,47 @@ export default function DashboardPage() {
   // until React's next render/batch, or a click landing in the same tick
   // as the mount-time check resolving could still slip past it.
   const pollLoopActiveRef = useRef(false);
+
+  /**
+   * Ticket bb983f4 (second review round): bumped at EVERY call site that
+   * successfully obtains `GET /search/status` and applies it -- both
+   * `loadSearchStatus`'s own success branch and `pollSearchStatus`'s --
+   * never on a failure. Same "capture a sequence number at the start of
+   * an attempt, compare it before writing a result" shape this file
+   * already uses for `refetchSequenceRef`/`lastAppliedSequenceRef` (see
+   * those refs' own doc comments above) for the identical class of race:
+   * two independent fetches of the same resource, started close together,
+   * that can resolve in EITHER order.
+   *
+   * The race this closes: the mount-time `loadSearchStatus` hangs: before
+   * its own timeout fires, a click starts `pollSearchStatus`, which
+   * succeeds first and renders a real status line. The mount call then
+   * times out and reaches its `!result.ok` branch -- but a success has
+   * since been obtained and applied, so writing `searchStatusLoadFailed`
+   * at that point would render a "couldn't load" error directly beside
+   * the real, successful status line it is already contradicting. The
+   * reviewer measured this exact stacked pair before this ref existed.
+   *
+   * `pollLoopActiveRef` alone does NOT close this: by the time the mount
+   * call's timeout fires, the poll loop that beat it may have already
+   * finished and released that ref (a single completed run, no further
+   * polling needed), so `if (!pollLoopActiveRef.current)` in front of the
+   * failure write still lets it through -- measured, not assumed. A
+   * success that happened and ENDED has to be remembered past the moment
+   * it ends, which is exactly what a sequence number (not a boolean "is
+   * one active right now") gives you.
+   *
+   * `loadSearchStatus` captures this ref's value at the instant its own
+   * effect starts (before `getSearchStatus()` is even called) and only
+   * writes `searchStatusLoadFailed(true)` if the value is UNCHANGED by
+   * the time its own response comes back -- i.e. nothing else succeeded
+   * in the meantime. No "issued" counterpart is needed here the way
+   * `refetchSequenceRef` needs one alongside `lastAppliedSequenceRef`:
+   * this ref only ever moves on an actual, applied success, and the
+   * mount effect only ever needs to know "did a success land while I was
+   * waiting", not "was some other attempt merely issued."
+   */
+  const searchStatusSuccessSequenceRef = useRef(0);
 
   /**
    * Single-flight guard for `pollOutstandingScores` (ticket 8535a56) --
@@ -1040,8 +1153,24 @@ export default function DashboardPage() {
     return generation === generationRef.current;
   }
 
+  // Ticket bb983f4: `applicationsRetryToken` is the only intentional
+  // dependency -- it starts at 0 (so this still runs exactly once on
+  // mount, unchanged from before this ticket) and is bumped by nothing
+  // except the "Try again" button on the full-page error state below, so
+  // a hung/failed load now has a way back that doesn't require a reload.
+  // Re-running this effect is deliberately the ENTIRE retry mechanism: no
+  // separate "is retrying" plumbing is needed because `setState("loading")`
+  // right below puts the page straight back into its own pre-existing
+  // loading render, and the effect body below ends in exactly the same
+  // three places (redirecting/error/loaded) a first-ever mount would.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: applicationsRetryToken is a deliberate re-run trigger, not a value read by this effect -- see comment above.
   useEffect(() => {
     let cancelled = false;
+    // Every re-run -- the real first mount, or a later retry -- starts
+    // here, so a retry shows the same "Loading your dashboard..." state
+    // the first attempt did rather than leaving the error screen up
+    // while silently refetching behind it.
+    setState("loading");
     // Captured synchronously, the instant this effect runs -- before
     // `listApplications()` or anything else has a chance to bump either
     // sequence ref. See `lastAppliedSequenceRef`'s doc comment above
@@ -1058,7 +1187,15 @@ export default function DashboardPage() {
       // page stuck on "Loading..." with an unhandled rejection in the
       // console.
       try {
-        const result = await listApplications();
+        // `{ timeoutMs: REQUEST_TIMEOUT_MS }` (ticket bb983f4, extending
+        // aea524a's mechanism to this mount-time, one-shot call): before
+        // this, a hung response left this `await` suspended forever, with
+        // nothing to ever set `state` away from "loading" -- the page
+        // was stuck on "Loading your dashboard..." with no error and no
+        // retry, short of a full reload. A timeout now simply resolves as
+        // `{ ok: false, status: 0 }`, which the `!result.ok` branch right
+        // below already treats exactly like any other failed load.
+        const result = await listApplications({ timeoutMs: REQUEST_TIMEOUT_MS });
         if (cancelled) return;
 
         if (!result.ok) {
@@ -1103,7 +1240,24 @@ export default function DashboardPage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [applicationsRetryToken]);
+
+  /**
+   * Ticket bb983f4: the full-page error state's "Try again" button calls
+   * this. It only bumps `applicationsRetryToken` -- the effect above does
+   * the rest (sets `state` back to "loading", re-issues the request with
+   * the same `REQUEST_TIMEOUT_MS` budget, and lands on "redirecting",
+   * "error", or "loaded" exactly as a first mount would). Deliberately
+   * does NOT also retry `loadSearchStatus`, `loadSessionDerivedState`, or
+   * any of this page's other independent mount-time fetches: only
+   * `/applications` failing blanks the whole page, so only it needs a
+   * page-level retry. Retrying every mount-time fetch on a single click
+   * would double the request load on a struggling backend for sections
+   * that never even showed an error.
+   */
+  function handleRetryApplicationsLoad() {
+    setApplicationsRetryToken((token) => token + 1);
+  }
 
   /**
    * Starts (or leaves running) `pollOutstandingScores` the moment the
@@ -1347,10 +1501,22 @@ export default function DashboardPage() {
   }, []);
 
   // Independent of, and in parallel with, GET /applications above -- same
-  // "never blocks page render, never becomes a page-level error" posture
+  // "never blocks page render, never becomes a PAGE-LEVEL error" posture
   // as the getSession effect just above (see its own comment): a failed
   // or slow GET /search/status must only ever mean "no status shown yet",
   // never "Loading your dashboard..." forever and never "/dashboard" error.
+  //
+  // Ticket bb983f4 narrows "never becomes an error" to "never becomes a
+  // PAGE-LEVEL error, replacing applications/search/everything else" --
+  // it does now surface a small, LOCAL error (`searchStatusLoadFailed`,
+  // rendered next to "Run search now" further down) with its own retry,
+  // rather than staying silent forever the way this effect did before.
+  // Argued choice: this section's data is genuinely optional to the rest
+  // of the page (applications, status pills, the funnel, search are all
+  // unaffected by it), so a full-page error here would make a working
+  // dashboard look broken over a section that, on its own, is not. See
+  // `REQUEST_TIMEOUT_MS`'s own doc comment for why this mount-time call
+  // now carries that budget too.
   //
   // If a run is ALREADY in progress by the time this resolves -- most
   // likely another tab/session for this same account triggered it, since
@@ -1358,21 +1524,64 @@ export default function DashboardPage() {
   // away so the button renders disabled/spinning to match reality, per
   // the ticket's explicit "handle this regardless" note.
   //
+  // `searchStatusRetryToken` (ticket bb983f4) is the only intentional
+  // dependency added to the array below -- it starts at 0 (so this still
+  // runs exactly once on mount, unchanged from before this ticket) and is
+  // bumped by nothing except the retry button rendered when
+  // `searchStatusLoadFailed` is true, so this re-fetch is entirely
+  // user-initiated, never automatic/looping (out of scope per the ticket's
+  // own "no retry/backoff policy beyond a user-initiated retry" note).
+  //
   // startPollLoop/isCurrentGeneration are intentionally omitted from the
   // dependency array below: stable function bodies (no props/state they
   // close over ever change identity in a way that would change their
   // behavior -- the setters are stable, generationRef/pollLoopActiveRef/
   // pollTimerRef are refs, and refetchApplications reads current state
-  // via its own closure the same way handleMarkedNotInterested does), and
-  // this effect must run exactly once per mount, not on every render.
+  // via its own closure the same way handleMarkedNotInterested does).
   // biome-ignore lint/correctness/useExhaustiveDependencies: see comment above.
   useEffect(() => {
     const generation = generationRef.current;
+    let cancelled = false;
+    setSearchStatusLoadPending(true);
+    // Captured synchronously, before `getSearchStatus()` or anything else
+    // run by this effect can bump `searchStatusSuccessSequenceRef` -- see
+    // that ref's own doc comment for the race this closes (second review
+    // round, ticket bb983f4): a success obtained through a DIFFERENT call
+    // site (`pollSearchStatus`, started by a click while this request was
+    // still in flight) that lands and is applied before this one's own
+    // timeout fires.
+    const successSequenceAtStart = searchStatusSuccessSequenceRef.current;
 
     async function loadSearchStatus() {
-      const result = await getSearchStatus();
-      if (!isCurrentGeneration(generation)) return;
-      if (!result.ok) return;
+      // `{ timeoutMs: REQUEST_TIMEOUT_MS }` (ticket bb983f4, extending
+      // aea524a's mechanism to this mount-time, one-shot call): a hung
+      // response used to leave `lastSearchRun` null and this section
+      // permanently blank, with nothing on the page ever explaining why.
+      // A timeout now resolves as `{ ok: false, status: 0 }`, which the
+      // `!result.ok` branch right below already treats like any other
+      // failed status check.
+      const result = await getSearchStatus({ timeoutMs: REQUEST_TIMEOUT_MS });
+      if (cancelled || !isCurrentGeneration(generation)) return;
+
+      if (!result.ok) {
+        // Second review round, ticket bb983f4: only report THIS failure if
+        // nothing else has successfully obtained a status in the
+        // meantime -- see `searchStatusSuccessSequenceRef`'s own doc
+        // comment for the exact race (a click's own `pollSearchStatus`
+        // succeeding, and finishing, before this hung mount-time request
+        // times out) this guards against. Deliberately does NOT also
+        // skip `setSearchStatusLoadPending(false)`: this attempt is over
+        // either way, so the retry control (if some LATER failure ever
+        // shows it) must not stay stuck reading "Retrying...".
+        if (searchStatusSuccessSequenceRef.current === successSequenceAtStart) {
+          setSearchStatusLoadFailed(true);
+        }
+        setSearchStatusLoadPending(false);
+        return;
+      }
+      searchStatusSuccessSequenceRef.current += 1;
+      setSearchStatusLoadFailed(false);
+      setSearchStatusLoadPending(false);
 
       // Single-flight guard (review finding #2): if a click already
       // started its own poll loop before this mount-time check resolved,
@@ -1395,10 +1604,28 @@ export default function DashboardPage() {
 
     return () => {
       // Generation invalidation (and the pending poll timer, if any) is
-      // handled by the mount-tracking effect above -- nothing additional
-      // to clean up here.
+      // handled by the mount-tracking effect above. `cancelled` here is
+      // just for THIS effect's own re-runs (ticket bb983f4's retry
+      // mechanism): it stops a superseded attempt's response from writing
+      // `searchStatusLoadFailed`/`searchStatusLoadPending` after a newer
+      // retry has already started.
+      cancelled = true;
     };
-  }, []);
+  }, [searchStatusRetryToken]);
+
+  /**
+   * Ticket bb983f4: the small retry control rendered next to "Run search
+   * now" when `searchStatusLoadFailed` is true. Only bumps
+   * `searchStatusRetryToken` -- the effect above does the rest. Guarded
+   * against a second click while an attempt (initial or retried) is
+   * already in flight, the same way the page itself prevents a second
+   * `/applications` retry mid-flight by simply not rendering the button
+   * once `state` leaves "error".
+   */
+  function handleRetrySearchStatusLoad() {
+    if (searchStatusLoadPending) return;
+    setSearchStatusRetryToken((token) => token + 1);
+  }
 
   /**
    * Starts the poll loop, unless one is already active (review finding
@@ -1464,6 +1691,31 @@ export default function DashboardPage() {
           return;
         }
 
+        // Review fix (ticket bb983f4), two things, in order:
+        //
+        // 1. Bump the success sequence BEFORE clearing the flag below --
+        //    see `searchStatusSuccessSequenceRef`'s own doc comment. This
+        //    is what stops the REVERSE ordering: a hung mount-time
+        //    `loadSearchStatus` that is still in flight when THIS success
+        //    lands must not write `searchStatusLoadFailed(true)` once its
+        //    own timeout finally fires, even though it started first.
+        //    Narrower claim than an earlier version of this comment made:
+        //    this write ALONE only clears an error that's already `true`
+        //    when a success reaches here before the mount effect's own
+        //    timeout does. It does not, by itself, stop a LATER write of
+        //    `true` from a slower, still-pending mount-time attempt --
+        //    the sequence bump is the part of this fix that does that.
+        // 2. THEN clear the flag -- the ordinary, first-reported
+        //    direction (failure, then this success arrives after): a user
+        //    who saw "Couldn't load your last search status" at mount,
+        //    then clicked "Run search now" and got a real, successful
+        //    completion straight back, used to keep seeing that same
+        //    error FOREVER, because nothing else in this file ever set it
+        //    back to `false`. `loadSearchStatus`'s own success branch is
+        //    the only OTHER write site for either the flag or the
+        //    sequence ref.
+        searchStatusSuccessSequenceRef.current += 1;
+        setSearchStatusLoadFailed(false);
         setLastSearchRun(result.data.lastRun);
 
         if (!result.data.running) {
@@ -2027,11 +2279,36 @@ export default function DashboardPage() {
   }
 
   if (state === "error") {
+    // This full-page branch is PRE-EXISTING on `main` -- ticket bb983f4
+    // only adds the "Try again" button to it, it does not introduce the
+    // "blank the whole page on a failed /applications load" behavior
+    // itself. That's worth being honest about, because the reason is
+    // weaker than a first pass at this comment claimed: the Settings,
+    // search-preferences and ApplyBot-preferences links, and "Run search
+    // now", all render independently of `applications` and would still
+    // work fine on their own -- this screen throws them away too, not
+    // just the status pills/funnel/search box/rows that genuinely do
+    // read from `applications`. Narrowing the blast radius to spare those
+    // independent controls would be a real product improvement, but it's
+    // a behavior change this ticket never asked for and didn't review --
+    // it only reviewed "add a retry to the existing error screen" against
+    // the existing full-page branch. Left alone on purpose; a future
+    // ticket can make that call deliberately. "Try again" calls
+    // `handleRetryApplicationsLoad`, which re-issues ONLY this fetch --
+    // see that handler's own comment for why the other mount-time loads
+    // are deliberately left alone.
     return (
-      <main className="flex min-h-screen flex-col items-center justify-center gap-2 bg-background px-4 text-center text-foreground">
+      <main className="flex min-h-screen flex-col items-center justify-center gap-4 bg-background px-4 text-center text-foreground">
         <p data-testid="dashboard-error" className="text-muted-foreground">
           Something went wrong loading your applications. Mind trying again?
         </p>
+        <Button
+          type="button"
+          data-testid="dashboard-retry-button"
+          onClick={handleRetryApplicationsLoad}
+        >
+          Try again
+        </Button>
       </main>
     );
   }
@@ -2399,6 +2676,67 @@ export default function DashboardPage() {
                     className="text-xs text-muted-foreground"
                   >
                     Couldn't confirm the search finished -- try refreshing in a bit.
+                  </p>
+                )}
+                {/*
+                  Ticket bb983f4: the mount-time `loadSearchStatus` call
+                  itself never got an answer (including a timeout). Kept as
+                  its own flag, separate from `searchStatusUncertain` just
+                  above -- that one only ever fires once a poll loop
+                  already started and then lost confidence, a different
+                  moment with a different (intentionally button-free, per
+                  that ticket's own scope) treatment. This one gets an
+                  actual retry because nothing else on the page will ever
+                  re-attempt it on its own.
+
+                  `&& !searchStatusUncertain` (review fix, same ticket):
+                  the two CAN both go true together -- click "Run search
+                  now" while this row is already up, and if the backend is
+                  still down, `startPollLoop` clears `searchStatusUncertain`
+                  first and then `pollSearchStatus`'s own first attempt
+                  times out and sets it again, while nothing had cleared
+                  THIS flag (it only clears on a genuinely successful
+                  status fetch -- see `pollSearchStatus`'s success branch).
+                  Without this guard both rows rendered at once, telling
+                  the user two different things about one outage. Decided:
+                  `searchStatusUncertain` wins -- it is strictly FRESHER
+                  information (it can only exist once a real attempt has
+                  been made since the last success/click) and it describes
+                  the thing the user just did, where this row describes an
+                  attempt from before that click. This row still renders
+                  alone, unmasked, for as long as no poll loop has ever
+                  run.
+
+                  KNOWN GAP, not yet measured: this is the only row in the
+                  375px-sensitive header column ticket `cdc84e2` hardened
+                  that lays two elements out SIDE BY SIDE horizontally
+                  (the message text and the retry button) -- NOT the only
+                  `flex items-center` in that column (settings-link,
+                  preferences-link and application-preferences-link each
+                  carry that same class pair too, three of them added by
+                  cdc84e2 itself). It's the horizontal pairing, not the
+                  flex display, that makes a row width-sensitive, and
+                  that ticket's own viewport tests don't cover this one;
+                  nothing here has measured it in real Chromium either
+                  (cdc84e2's own doc comment says that measurement, not a
+                  jsdom assertion, is the real guard for this column). Not
+                  claimed safe; just not yet checked.
+                */}
+                {searchStatusLoadFailed && !searchStatusUncertain && (
+                  <p
+                    data-testid="search-status-load-error"
+                    className="flex items-center gap-1.5 text-xs text-destructive"
+                  >
+                    <span>Couldn't load your last search status.</span>
+                    <button
+                      type="button"
+                      data-testid="search-status-retry-button"
+                      onClick={handleRetrySearchStatusLoad}
+                      disabled={searchStatusLoadPending}
+                      className="underline underline-offset-2 disabled:opacity-60"
+                    >
+                      {searchStatusLoadPending ? "Retrying..." : "Retry"}
+                    </button>
                   </p>
                 )}
               </div>

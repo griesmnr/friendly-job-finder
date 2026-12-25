@@ -214,22 +214,24 @@ export type ListApplicationsResult =
  * apps/api/src/applications/routes.ts), which is itself sized to cover a
  * real single-person total with headroom, not just today's count.
  *
- * `options.timeoutMs` (ticket aea524a): optional, and OFF by default --
- * omitting it reproduces this function's exact pre-aea524a behavior (no
- * signal, no timeout, a hung response suspends the caller's `await`
- * indefinitely). DashboardPage's `refetchApplications` is the one caller
- * that passes it (`REQUEST_TIMEOUT_MS`, see that constant's own doc
- * comment for the value and reasoning): this function backs BOTH of that
- * page's unattended poll loops (`pollSearchStatus`'s mid-run/completion
- * refetches and `pollOutstandingScores`'s own refetch), and a hung
- * response used to leave whichever loop was awaiting it suspended for the
- * rest of the mount's lifetime -- `finally` never ran, the loop's
- * single-flight ref never cleared, nothing short of a reload started a
- * new one. `loadApplications`'s mount-time, one-shot call below does NOT
- * pass this: it holds no single-flight ref for a hang to wedge, so a hang
- * there costs a stuck "Loading your dashboard..." state, a real but
- * narrower and pre-existing problem outside this ticket's "polling
- * requests" scope.
+ * `options.timeoutMs` (ticket aea524a; extended to the mount-time caller
+ * by ticket bb983f4): optional, and OFF by default -- omitting it
+ * reproduces this function's exact pre-aea524a behavior (no signal, no
+ * timeout, a hung response suspends the caller's `await` indefinitely).
+ * DashboardPage now passes `REQUEST_TIMEOUT_MS` (see that constant's own
+ * doc comment for the value and the full history) at every call site:
+ * `refetchApplications` backs the page's two unattended poll loops
+ * (`pollSearchStatus`'s mid-run/completion refetches and
+ * `pollOutstandingScores`'s own refetch) -- a hung response there used to
+ * leave whichever loop was awaiting it suspended for the rest of the
+ * mount's lifetime, `finally` never ran, the loop's single-flight ref
+ * never cleared, nothing short of a reload started a new one (aea524a).
+ * `loadApplications`'s mount-time, one-shot call held no such ref to
+ * wedge, so it was deliberately left out of that ticket's scope, but a
+ * hang there still cost a permanently stuck "Loading your dashboard..."
+ * screen with no error and no way forward -- which is exactly what
+ * bb983f4 closes by passing this here too, turning a hang into the same
+ * `{ ok: false, status: 0 }` result every other failure already produces.
  */
 export async function listApplications(options?: {
   timeoutMs?: number;
@@ -617,13 +619,13 @@ export type GetSearchStatusResult =
  * Same never-rejects, discriminated-result contract as the other calls in
  * this module.
  *
- * `options.timeoutMs` (ticket aea524a): same opt-in, off-by-default
- * mechanism as `listApplications` above -- see that function's doc
- * comment and `timeoutSignal`'s for the full reasoning. DashboardPage's
- * `pollSearchStatus` loop passes `REQUEST_TIMEOUT_MS`; its mount-time,
- * one-shot `loadSearchStatus` call does not, for the same "holds no
- * single-flight ref" reason `loadApplications` doesn't pass it to
- * `listApplications` either.
+ * `options.timeoutMs` (ticket aea524a; extended to the mount-time caller
+ * by ticket bb983f4): same opt-in, off-by-default mechanism as
+ * `listApplications` above -- see that function's doc comment for the
+ * full reasoning and history, and `timeoutSignal`'s for the mechanism
+ * itself. DashboardPage's `pollSearchStatus` loop and its mount-time,
+ * one-shot `loadSearchStatus` call both pass `REQUEST_TIMEOUT_MS` now,
+ * for the same two reasons `listApplications`'s two callers do.
  */
 export async function getSearchStatus(options?: {
   timeoutMs?: number;
