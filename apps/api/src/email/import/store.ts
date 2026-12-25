@@ -439,20 +439,30 @@ export interface RecordEmailImportVerdictInput {
  * callers with different sanitization needs on different columns (its own
  * comment says so -- `posting` fields get a different sanitizer entirely).
  * `recordEmailImportVerdict` has no such split: it is the ONLY writer of
- * this table, so the choke point and the function are the same place, and a
- * one-line, dependency-free string operation is not worth reaching across
- * two otherwise-unrelated features for -- this module already keeps its own
- * SQL rather than centralizing in src/db/queries.ts, for the same reason
- * (see this file's header).
+ * this table's free-text columns (seven other statements in this file issue
+ * `UPDATE email_import_messages`, but every one of them sets only ids or
+ * timestamps -- setEmailImportMessageThreadId included, which writes
+ * `thread_id` from a Gmail handle, not from anyone's free text), so the
+ * choke point and the function are the same place for the columns that
+ * matter here, and a one-line, dependency-free string operation is not
+ * worth reaching across two otherwise-unrelated features for -- this
+ * module already keeps its own SQL rather than centralizing in
+ * src/db/queries.ts, for the same reason (see this file's header).
  *
  * Applied to `sender`, `senderDomain`, `company` and `role` -- the four
  * columns that carry someone else's free text (a From header, or an AI
  * reading of one). Deliberately NOT applied to `uncertainReason`, `verdict`
- * or `category`: all three are closed, fixed-code enums that the type
- * system and this table's own CHECK constraints restrict to known ASCII
- * literals (see UncertainReason's doc comment: "Fixed codes, safe to log"),
- * so none of them can carry a NUL without the classifier itself being
- * broken in a way this function could not fix anyway. `gmailMessageId` and
+ * or `category`. The first two are closed, fixed-code enums that the type
+ * system AND this table's own CHECK constraints restrict to known ASCII
+ * literals (see UncertainReason's doc comment: "Fixed codes, safe to log").
+ * `category`'s only DB-level CHECK is `length(btrim(category)) > 0` --
+ * nothing at the database stops it from being arbitrary text. Its
+ * closedness is a CALL-PATH guarantee, not a schema one: it is written from
+ * `leadingCategory(categoryConfidence)`, which returns a member of the
+ * frozen `EMAIL_CATEGORIES` array by construction, so model-authored text
+ * never reaches this column. None of the three can carry a NUL without the
+ * classifier itself being broken in a way this function could not fix
+ * anyway. `gmailMessageId` and
  * `threadId` are Gmail's own server-generated opaque handles, not
  * sender-controlled content; stripping a byte from an id would silently
  * change which message a row claims to be, which is a worse failure than
