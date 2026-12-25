@@ -1647,8 +1647,7 @@ async function main(): Promise<void> {
           console.log(`  *** ANCHOR COST A RENAME: ${where} -- and nothing named it`);
         } else {
           console.log(
-            `  anchor spent: ${where} -- nothing named it, BUT another evidence paragraph was ` +
-              "available, so read the fates above before calling the anchor the cause",
+            `  anchor spent: ${where} -- nothing named it, BUT another evidence paragraph was available, so read the fates above before calling the anchor the cause`,
           );
         }
       }
