@@ -1181,13 +1181,12 @@ describe("the per-sender-domain breakdown", () => {
     ]);
 
     const body = (await scan(h)).json();
-    const byDomain = new Map(
-      (body.senderDomains as Array<{ domain: string | null }>).map((entry) => [
-        entry.domain,
-        entry,
-      ]),
-    );
+    const senderDomainsBody = body.senderDomains as Array<{ domain: string | null }>;
+    const byDomain = new Map(senderDomainsBody.map((entry) => [entry.domain, entry]));
 
+    // Exactly two buckets -- not the one a collision would leave, and not a
+    // spurious third either.
+    expect(senderDomainsBody).toHaveLength(2);
     // The no-address message landed in the null-domain bucket, alone.
     expect(byDomain.get(null)).toMatchObject({
       candidates: 0,

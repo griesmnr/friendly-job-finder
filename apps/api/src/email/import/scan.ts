@@ -1500,12 +1500,18 @@ function classifyEmailImportMessages(
     // "careers@null" really does produce the four-character domain string
     // "null" (see the "keeps the no-domain bucket apart from a sender domain
     // that is literally the text null" test in email-import.test.ts).
-    // Prefixing with U+0000 rules that out: RFC 5322 forbids NUL, like every
-    // other control character, in a header field body, so no From header
-    // that actually parses can ever yield a domain string containing one --
-    // this key can never equal a real domain. That is the same property the
-    // ORIGINAL literal-NUL sentinel relied on; this is just the first time
-    // it has been written down.
+    // Prefixing with U+0000 rules that out: `message` here is always a row
+    // read back from Postgres (all three callers go through
+    // listEmailImportMessagesForScan / listApplicationVerdictMessagesForUser
+    // in ./store.ts), and sender_domain is a `text` column (migration
+    // 1798100000000, line 209) -- Postgres cannot store a NUL in `text`
+    // (SQLSTATE 22021, same error search/run.ts's stripNul cites at its own
+    // ingestion point), so `message.senderDomain` provably never contains
+    // one. It is the engine enforcing this, not the From header: senderDomain()
+    // itself does NOT reject a NUL in its input, it would simply pass one
+    // through into a domain string if ever handed one directly. That is the
+    // same property the ORIGINAL literal-NUL sentinel relied on; this is
+    // just the first time it has been written down.
     //
     // Written as the \u0000 ESCAPE, not a literal NUL byte, on purpose
     // (ticket 77ee545). Same runtime string either way -- the collision
