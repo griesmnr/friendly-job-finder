@@ -197,7 +197,7 @@ export function isConnectionFailure(err: unknown): err is Error {
 }
 
 /**
- * Marks an error object as already logged by `logPostgresConnectionError`.
+ * Error objects `logPostgresConnectionError` has already logged.
  *
  * One dead connection reaches us through up to TWO emitters carrying the
  * SAME error object: pg-pool's `makeIdleListener` re-emits the client's
@@ -210,11 +210,16 @@ export function isConnectionFailure(err: unknown): err is Error {
  * event, and "a storm of them" (the ticket's words) should be a rate you
  * can see rather than a number you have to halve first.
  *
- * A symbol key, not a field: `Object.keys` and `JSON.stringify` both ignore
- * symbol-keyed properties, so this cannot leak into a serialized log line
- * or into an error a route echoes back.
+ * A WeakSet rather than a marker property on the error, which is what the
+ * first version of this did and what its own test caught: a symbol-keyed
+ * flag is invisible to `JSON.stringify`, but assigning ANY property to a
+ * frozen or sealed error throws `TypeError: ... object is not extensible`
+ * -- thrown from inside the `'error'` handler, which is an uncaught
+ * exception out of a socket callback. That is this ticket's defect,
+ * reintroduced one frame further in. A WeakSet touches nothing it is
+ * handed, cannot throw, and keeps no error alive.
  */
-const POSTGRES_ERROR_LOGGED = Symbol("friendlyJobFinder.postgresErrorLogged");
+const loggedPostgresErrors = new WeakSet<object>();
 
 /**
  * The fields worth logging about a Postgres error nobody necessarily
@@ -331,11 +336,10 @@ export function describePostgresError(err: unknown): {
  */
 export function logPostgresConnectionError(err: unknown): void {
   if (typeof err === "object" && err !== null) {
-    const marked = err as Record<symbol, unknown>;
-    if (marked[POSTGRES_ERROR_LOGGED] === true) {
+    if (loggedPostgresErrors.has(err)) {
       return;
     }
-    marked[POSTGRES_ERROR_LOGGED] = true;
+    loggedPostgresErrors.add(err);
   }
   const described = describePostgresError(err);
   console.warn(`[postgres] connection error: ${JSON.stringify(described)}`);

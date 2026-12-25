@@ -244,10 +244,18 @@ describe("logPostgresConnectionError (ticket 0f58abc)", () => {
     expect(warn.mock.calls.length).toBe(2);
   });
 
-  it("never throws, whatever it is handed", () => {
+  it("never throws, whatever it is handed -- a handler that throws IS the defect", () => {
     expect(() => logPostgresConnectionError(undefined)).not.toThrow();
     expect(() => logPostgresConnectionError(null)).not.toThrow();
+    expect(() => logPostgresConnectionError("a string throw")).not.toThrow();
+    // This one is not hypothetical: the first version of the de-duplication
+    // marked the error object with a symbol-keyed property, and this case
+    // failed with `TypeError: Cannot add property Symbol(...), object is not
+    // extensible` -- thrown from inside the 'error' handler, i.e. this
+    // ticket's own uncaught exception moved one frame deeper. Hence the
+    // WeakSet in src/db/client.ts.
     expect(() => logPostgresConnectionError(Object.freeze(new Error("frozen")))).not.toThrow();
+    expect(() => logPostgresConnectionError(Object.seal(new Error("sealed")))).not.toThrow();
   });
 });
 
