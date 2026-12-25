@@ -5,11 +5,19 @@ it owns the ticket backlog, dispatches implementation agents, gates every merge
 behind adversarial review, and performs the merges itself.
 
 **Audited against the repository 2026-12-24 (ticket `bf73329`) -- the first
-time this file was ever checked rather than believed.** Every command in it
-was run, with one exception corrected below. Corrections are inline, dated,
-beside the claim they replace, in this file's usual style: nothing was
-deleted, so a reader who remembers the old rule can see it was retired rather
-than wonder whether they misremembered.
+time this file was ever checked rather than believed.** Every command
+specific to this project's own workflow was run, with one exception
+corrected below. **Not included in that claim** -- and this was true before
+this audit and remains true after it, not something newly found -- are the
+RTK reference tables further down, which list commands for stacks this repo
+does not use (`rtk cargo build/check/clippy`, `rtk go test`, `rtk pytest`,
+`rtk rspec`, `rtk rake test`, `rtk kubectl`, `rtk prisma`, `rtk next build`):
+there is no Cargo, Go, Python, Ruby, Kubernetes or Next.js anywhere in this
+monorepo, so none of those were or could be run here, and that is a
+property of RTK's general documentation, not a claim this file makes about
+them. Corrections are inline, dated, beside the claim they replace, in this
+file's usual style: nothing was deleted, so a reader who remembers the old
+rule can see it was retired rather than wonder whether they misremembered.
 
 **What could NOT be verified, so that no one reads silence as a pass:** the
 stranding counts (ten / sixteen / eighteen / twenty) and the six gate-run
@@ -27,15 +35,20 @@ Node internal name `ConnectionsList::Expired`, and a claim that only "the
 two" of Nicole's quotes were checkable -- all four turned out to be cheap to
 check once actually attempted, which is exactly the lesson the RTK section
 below draws about mutating `TAILORING_LENGTH_FLOOR_CHARS` instead of reading
-the diff.** The full suite was run twice during this pass -- see Test runner,
-below, for both runs' figures, which is also why the sentence above now says
+the diff.** The full suite was run three times during this pass (twice in
+this worktree, once on `main` in `/workspace`) -- see Test runner, below,
+for all three runs' figures, which is also why the sentence above now says
 "with one exception corrected" rather than "every command was run": the
 2026-12-24 audit itself did not run it, this pass did. The floor-constant set
 was re-derived against five tailoring test files and has moved since
 2026-12-24 -- see the RTK section's CONSTANT-pinning note.
 `ConnectionsList::Expired` is in the node binary -- see Known Traps. And on
 Nicole's quotes: only ONE quote (the "infer" quote) is in the source tree,
-appearing in two files, not two separate quotes -- but the feature-flag
+appearing in three files (`apps/api/src/resumes/name.ts`,
+`apps/api/src/resumes/routes.ts`, and `apps/api/test/resume-name.test.ts`,
+each paraphrasing it slightly differently, which is why a single exact-text
+grep for it finds only one of the three), not two separate quotes -- but
+the feature-flag
 quotes in the section below ("we really didn't need the feature flags..."
 and "ApplyBot is a perfect use of the feature flag...") turn out to be two
 fragments of the SAME remark, recorded in full in `git-bug show 2dd48a2`, and
@@ -140,19 +153,44 @@ and that assumption is expensive to unwind later if built single-user-first.
   **Corrected 2026-12-25 (review-fix pass): "vitest then runs 39 of 39" was
   wrong and unitless -- 39 of 39 is some single file's count, not the run
   this paragraph describes.** Re-ran `pnpm --filter @friendly-job-finder/api
-  test -- src/nonexistent.test.ts -t no-such-test-name` in this worktree
-  today: it runs the full suite, **110 test files (95 passed, 15 skipped),
-  3,003 tests passed / 23 skipped (3,026 total)**, in 227.71s by vitest's own
+  test -- src/nonexistent.test.ts -t no-such-test-name` in this worktree:
+  it runs the full suite, **110 test files (95 passed, 15 skipped), 3,003
+  tests passed / 23 skipped (3,026 total)**, in 227.71s by vitest's own
   clock. Running the suite directly (no bogus `--` args) the same day gave
-  3,003/23/3,026 across the same 110 files in 211.74s -- same totals, run-to-
-  run variance in timing only, both inside the 166-227s range this file
-  already documents elsewhere. Also: the **3,004** collected by `vitest
-  list` two paragraphs up is still accurate today (re-run, unchanged), but it
-  is a `vitest list` count, which omits skipped tests -- it is not
-  comparable to a run total like 3,026. The gap is visible: 3,026 (run total)
-  minus 3,004 (`list` count) is 22, close to but not exactly this run's 23
-  skipped, which is itself a reminder that these three numbers were measured
-  on different days and should not be read as internally consistent.
+  the same 3,003/23/3,026 across the same 110 files in 211.74s -- same
+  totals, run-to-run variance in timing only, both inside the 166-227s
+  range this file already documents elsewhere.
+
+  **These are a worktree's figures, and this worktree's branch is now 21
+  commits behind `main`** (`git rev-list --count HEAD..main`, checked
+  2026-12-25) -- a number that will itself be stale by the time anyone reads
+  it, which is why what matters is the delta, not the count. Ran the same
+  full suite in `/workspace` (`main`, clean) the same day: **110 files (95
+  passed, 15 skipped), 3,010 passed / 22 skipped (3,032 total)**, 203.40s.
+  `vitest list` on `main` collects **3,010**, exactly 6 more than this
+  worktree's 3,004 -- six tests' worth of drift from the 21 commits, plus
+  the one-test worktree/workspace split documented two paragraphs down. So:
+  state `main`'s figure when it matters, not a worktree snapshot that reads
+  as `main`'s once the worktree is gone at merge.
+
+  **And the "omits skipped tests" explanation for the gap between the run
+  total and the `vitest list` count was imprecise, verified against this
+  worktree's own source today.** `vitest list` is a static collection: it
+  evaluates `it.skipIf(...)` (used throughout `test/migrate*.test.ts`) at
+  collection time and omits a test gated that way, but it cannot evaluate a
+  *runtime* `ctx.skip(...)` call inside a test body -- `dev-env.test.ts:1021`
+  is exactly that pattern -- so a runtime-skipped test is still listed. The
+  reconciliation, checked line by line against `/tmp/api-test.log`: 15
+  files are entirely `skipIf`'d (1 test each, 15 tests), 6 more
+  `test/migrate*.test.ts` files mix passed and `skipIf`'d tests (7 more
+  skipped tests among them), for **22 tests excluded from the static list**
+  -- exactly `3,026 - 3,004`. The one remaining skip, `dev-env.test.ts`'s
+  `ctx.skip`, IS listed (that file contributes 80 entries to `vitest list`),
+  which is why `3,004 = 3,003 passed + 1` rather than `3,003` even. All of
+  this was measured the SAME day, in the same worktree, and reconciles
+  exactly -- the previous version of this note said the three figures were
+  "measured on different days" and "should not be read as internally
+  consistent," which was wrong on both counts.
 
   **A worktree always reports one test differently from /workspace.**
   `apps/api/test/dev-env.test.ts` has a case conditional on `.env` being
@@ -816,7 +854,15 @@ grep documents). With `-a`, the distinction disappears: both paths return
 exit 0 and the same count. Measured today: `friendly-job-finder` returns
 **1,735** matches with `-a`, identical via `command grep -aF` and the bare
 `grep -aF` function, confirming `-a` is what actually neutralizes the
-binary-skip, not which grep you reach for.
+binary-skip, not which grep you reach for. **This count grows -- it is not
+a fixed fact about the repo, it is a fact about whenever it was last
+measured.** The series so far: 1,150 (2026-12-16) -> 1,705 (2026-12-24, see
+the RTK section's grep-safety note further down, which still reads 1,705
+with no cross-reference to this growth) -> 1,735 (measured here, today) ->
+1,755 (the `opus` reviewer of this pass, measured hours after the figure
+above, not independently re-verified by this pass). Expect a higher number
+on the next re-measurement; do not treat any of these as current without
+re-running the command.
 
 - The documented danger is real and unchanged across every re-measurement:
   **stdout is empty in all four cases above**, which is what makes an
@@ -879,28 +925,46 @@ coincidence pins the constant from above.
 
 **Corrected 2026-12-25 (review-fix pass): the excuse for not re-deriving the
 SET ITSELF was wrong, and the set has moved since this was written.** "Six
-or more mutate-and-run cycles" was never a reason to skip the measurement.
-Measured today: each cycle against this five-file, 137-test batch took
-about **29 seconds** (timed directly: 3 cycles in 88s) -- slower than the
-single-test `exec vitest` form's ~2s, because this filters by file rather
-than by one test name, so the sixteen cycles below took on the order of
-seven to eight minutes in total, not seconds. That is still cheap enough
-that cost was never a real reason to skip the measurement, which is the
-point this paragraph exists to make; it is not the "under a minute" figure
-a less careful re-measurement would have copied from elsewhere without
-timing it. Mutated `TAILORING_LENGTH_FLOOR_CHARS` across 27-45 and ran it
-against the same five tailoring test files the constant touches
+or more mutate-and-run cycles" was never a reason to skip the measurement,
+but how cheap it is varies enough with warm/cold state that no single
+number here should be trusted as *the* figure. Three separate timings
+today, same five-file/137-test batch, same machine: an early batch of 3
+cycles averaged 29s/cycle; a later batch of 10 cycles (caches and the
+test-DB already warm from prior runs) averaged 6.9s/cycle (6.5-7.6s, no
+outlier); an independent `opus` reviewer's 10 cycles came in at 25s cold
+then 11, 11, 9, 8, 8, 8, 7, 7, 9s (mean ~10.3s). All three agree on the
+conclusion -- sixteen cycles lands somewhere between about 2 and 8 minutes
+depending on warmth, never the "six or more cycles" excuse's implied cost --
+and disagree with each other on the number by a factor of 4, which is itself
+the finding: measure at the time you need the number, because a cold first
+run and a warm tenth run on the identical command are not interchangeable,
+and neither is any one agent's run compared to another's.
+Mutated `TAILORING_LENGTH_FLOOR_CHARS` across 27-45 and ran it against the
+same five tailoring test files the constant touches
 (`test/resume-tailoring.test.ts`, `test/docx-insertion.test.ts`,
 `test/tailored-resumes.test.ts`, `test/docx-round-trip.test.ts`,
 `test/tailored-resume-textbox-warnings.test.ts`, 137 tests total): **27
 fails (2 of 137), 28 through 40 pass (137/137), 41 fails (1 of 137).** That
 is a wider pinned range than the `{28, 29, 30}` this file recorded on
-`76375b3`, and the reason is traceable: the fixture paragraph that used to
-pin the constant from above by sitting exactly at the break-even `FLOOR /
-pct = 75` characters is now **149 characters**
-(`test/resume-tailoring.test.ts:1268`, comment confirms "~149 characters"),
-which moves the break-even point itself and stops that fixture from
-constraining the floor as tightly. The present value, 30, still sits inside
+`76375b3`, and the reason is NOT a fixture that changed length -- the
+75-character fixture that pinned it from above, `PARAGRAPHS[1]` in
+`test/resume-tailoring.test.ts`, is still exactly 75 characters, unchanged.
+(A 149-character string two sentences away in this file's earlier draft
+belongs to a different test, "leaves a long bullet's budget at exactly the
+percentage," which is explicitly built so the floor plays no part --
+conflating the two was this review-fix pass's own mistake, caught by the
+next reviewer.) **The real cause is at
+`test/resume-tailoring.test.ts:1956-1968`: the assertion against
+`PARAGRAPHS[1]` was rewritten to derive its expected value from
+`maxReplacementChars(...)` instead of a hand-copied `floor(len * 1.4)`,
+because ticket `76375b3`'s review caught that the hand-copied version
+"pinned `TAILORING_LENGTH_FLOOR_CHARS` <= 30 by COINCIDENCE": at exactly 75
+characters, `floor(75 * 1.4) === 75 + 30 === 105`, so the bare-percentage
+formula and the floored one agreed by accident at that one fixture length,
+not because the test was exercising the floor.** Deriving the assertion
+from the real function instead of that coincidence is what removed the
+accidental pin -- the fixture did not change; the assertion stopped
+leaning on a coincidence about it. The present value, 30, still sits inside
 the current pinned range, so nothing is broken -- but "the suite pins it to
 exactly {28, 29, 30}" is a present-tense claim about a suite that no longer
 does that, and this measurement covers five files the constant is known to
@@ -998,7 +1062,12 @@ same day: `-a` overrides the binary-skipping that would otherwise apply, so
 `git cat-file --batch-all-objects --batch | grep -aF -o -f needles.txt`
 returns the same 1,705 through the shell function as through
 `command grep`. It is only the `-r` working-tree sweep that silently
-narrows.
+narrows. **This 1,705 is the same growing count as the `-a` section above
+("The `-a` is not optional...") -- it was 1,150 on 2026-12-16, 1,705 here on
+2026-12-24, 1,735 by 2026-12-25's review-fix pass, and higher again by the
+time anyone reads this. Cross-referenced 2026-12-25 because the two
+sections had drifted out of sync with no pointer between them; treat
+neither number as current.**
 
 It then happened a THIRD time, on 2026-12-16, in a new shape worth naming:
 the PM removed a friend's name from a script, wrote a git-bug comment
