@@ -1849,7 +1849,7 @@ export function resolveTailoringSuggestions(
   // priority rule above -- i.e. two that land on the same paragraph with the
   // SAME placement AND the same requested `paragraphIndex`, so neither the
   // as_requested-beats-relocated rule nor the paragraphIndex tie-break can
-  // separate them. MEASURED (fable review, 6000 random scenarios x
+  // separate them. MEASURED (opus review, 6000 random scenarios x
   // shuffles): every one of the 436 residual order-dependent cases is this
   // shape -- most commonly two changes that both directly request the same
   // paragraph (the plain pre-ticket `duplicate_anchor` case, unrelated to
