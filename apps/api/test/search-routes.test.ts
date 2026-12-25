@@ -64,6 +64,7 @@ async function userReadyToSearch(email: string, dataSources: DataSourceId[] = ["
     remoteOk: false,
     expandNearbyCities: false,
     dataSources,
+    minAnnualSalaryUsd: null,
   });
   return { user, token: await signInAs(user.id) };
 }
@@ -287,6 +288,7 @@ describe("GET /search/status", () => {
       remoteOk: false,
       expandNearbyCities: false,
       dataSources: ["greenhouse", "lever"],
+      minAnnualSalaryUsd: null,
     });
 
     const trigger = await app.inject({

@@ -800,7 +800,17 @@ export async function deleteSession(tokenHash: string): Promise<boolean> {
 export interface CreateApplicationInput {
   userId: string;
   company: string;
-  role: string;
+  /**
+   * NULLABLE, like the column and like Application.role (./types.ts), and
+   * widened from `string` by ticket 9ca9c30 -- the first typecheck of
+   * `test/` found three callers already passing null through it. A role-less
+   * application is a real product state since ticket a4a782c (see
+   * src/email/import/scan.ts: an email whose title could not be read is
+   * offered and rendered as an explicit unknown), the INSERT below passes
+   * this value straight to a nullable column, and nothing narrows it on the
+   * way, so the old `string` was simply a type that lied.
+   */
+  role: string | null;
   notes?: string | null;
   /** The posting's URL, or omitted/null when there isn't one (see Application.jobUrl). */
   jobUrl?: string | null;

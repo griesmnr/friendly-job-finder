@@ -623,6 +623,15 @@ interface ScanJson {
   uncertainCount: number;
   notApplicationCount: number;
   approvedCount: number;
+  /**
+   * Rows whose status change the scan would not apply on its own because it
+   * matched more than one of her applications -- read here only for its
+   * length. test/email-status-updates.test.ts declares the entries' full
+   * shape; this file asserts nothing about them.
+   */
+  statusChoices: unknown[];
+  /** Ticket d09a192: rows whose application has since been deleted. */
+  applicationDeletedCount: number;
   /** Ticket c62e5f7: rows she set aside -- not offered again, still pending. */
   dismissedCount: number;
   alreadyTrackedCount: number;
@@ -1216,9 +1225,11 @@ describe("the window bound", () => {
 
     expect(body.outOfWindowCount).toBe(1);
     expect(body.rows.map((r: { company: string }) => r.company)).not.toContain("Old Co");
-    expect(new Date(body.oldestReceivedAt).getTime()).toBeGreaterThanOrEqual(
-      new Date(body.windowStart).getTime(),
-    );
+    // `oldestReceivedAt` is nullable on the wire; a null here is a failure of
+    // this test's premise rather than of its assertion, so say which.
+    const oldest = body.oldestReceivedAt;
+    if (oldest === null) throw new Error("the scan reported no oldestReceivedAt");
+    expect(new Date(oldest).getTime()).toBeGreaterThanOrEqual(new Date(body.windowStart).getTime());
     // It was fetched -- that is how its date became knowable -- but never
     // classified, so it cost no model call.
     expect(h.mailbox.fetched).toContain("m-ancient");

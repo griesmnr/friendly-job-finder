@@ -2179,13 +2179,13 @@ describe("an accepted .docx still gets suggested titles and a match score (ticke
       replyingClient(SCORING_REPLY),
       storedBytes,
     )({
-      externalId: "ext-1",
-      dataSource: "greenhouse",
+      // ScorableJob is a narrow Pick of NormalizedJob -- no externalId,
+      // dataSource, jobUrl or postedAt. This literal carried all four,
+      // copied from a NormalizedJob fixture; the scorer never read one of
+      // them.
       title: "Backend Engineer",
       description: "Build and operate backend services.",
       company: "Acme",
-      jobUrl: "https://acme.example/jobs/1",
-      postedAt: new Date("2026-12-01T00:00:00Z"),
     });
     // Four equal components derive to that component (deriveMatchScore's
     // weights sum to 100), so the total this fixture produces is 82.
