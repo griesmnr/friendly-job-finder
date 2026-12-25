@@ -181,9 +181,10 @@ and that assumption is expensive to unwind later if built single-user-first.
   *runtime* `ctx.skip(...)` call inside a test body -- `dev-env.test.ts:1021`
   is exactly that pattern -- so a runtime-skipped test is still listed. The
   reconciliation, checked line by line against `/tmp/api-test.log`: 15
-  files are entirely `skipIf`'d (1 test each, 15 tests), 6 more
+  files are entirely `skipIf`'d (1 test each, 15 tests), 7 more
   `test/migrate*.test.ts` files mix passed and `skipIf`'d tests (7 more
   skipped tests among them), for **22 tests excluded from the static list**
+  across all 22 `test/migrate*.test.ts` files
   -- exactly `3,026 - 3,004`. The one remaining skip, `dev-env.test.ts`'s
   `ctx.skip`, IS listed (that file contributes 80 entries to `vitest list`),
   which is why `3,004 = 3,003 passed + 1` rather than `3,003` even. All of
