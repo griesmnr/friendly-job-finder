@@ -315,10 +315,63 @@ const DOMAIN_PATTERN = new RegExp(`${DOMAIN_LABEL}(?:\\.${DOMAIN_LABEL})*`, "iu"
  * case, which generalises here: a stray invisible byte picked up in
  * transport is not a reason to hide a real application. See cleanSender's
  * own comment below for where that call was made.
+ *
+ * NFC-NORMALISED BEFORE MATCHING (ticket 6c57824, following up on 036c3c6
+ * round 3/4's `\p{M}` decision -- opus review `0b366ac`). Round 3 permitted
+ * a combining mark to END a label because the alternative -- excluding it --
+ * silently deletes a letter from a legitimately marked domain, the MERGE
+ * direction this whole ticket family exists to eliminate. But permitting it
+ * is itself only the better side of a trade, not a resolution: "example" +
+ * U+0301 and "examplé" are the SAME byte sequence once combined, so nothing
+ * in the bytes distinguishes "a mail system appended one stray mark" from
+ * "the domain's own last letter is accented" -- round 3's kill-shot test
+ * pins the two as DIFFERENT domains, which means an appended stray mark now
+ * SPLITS one employer into two buckets instead of merging it into another
+ * employer's. A split is visible (a duplicate row), which is why round 3
+ * chose it over the merge -- but it is still wrong, and preventable.
+ *
+ * `.normalize("NFC")`, run once here before any matching happens, makes
+ * "example" + U+0301 and "examplé" canonically IDENTICAL strings, so they
+ * match to the identical domain and the trade dissolves instead of merely
+ * tilting the right way. This is not a preference this codebase is
+ * asserting: IDNA2008 (RFC 5891 section 5.2, "Conversion of a Label to and
+ * from Unicode") REQUIRES an internationalised domain label to be NFC before
+ * it is used or compared at all -- two differently-normalised spellings of
+ * one domain are not two domains under the standard that defines what a
+ * domain label is, any more than "ACME.EXAMPLE" and "acme.example" are (this
+ * function already folds that second kind of equivalence with
+ * `.toLowerCase()` below). Normalising is how an IDNA2008-aware resolver
+ * would treat these two headers as naming the same domain, which is a
+ * stronger claim than "this codebase prefers one bucket over two."
+ *
+ * Applied to the WHOLE header before the bracket/`@` parsing below, not just
+ * to the matched domain substring afterward: NFC does not touch `<`, `>`,
+ * `@`, `.`, or ASCII in general (there is no canonical composition
+ * involving them), so normalising first changes nothing about how the
+ * bracket and `@` parsing behaves -- it only puts combining-mark sequences
+ * into their canonical form before DOMAIN_PATTERN ever sees them. It does
+ * NOT make `\p{M}` in DOMAIN_LABEL redundant: NFC only recomposes sequences
+ * that have a PRECOMPOSED equivalent in the Unicode Character Database (an
+ * accented Latin letter, mostly). Devanagari vowel signs, Thai tone marks
+ * and Arabic harakat -- round 3's actual regression rows -- have no
+ * precomposed form to recompose into; NFC leaves "भारत" exactly as it was,
+ * so `\p{M}` in continuation/final position is still what keeps those
+ * domains from truncating. The two fixes cover disjoint cases: NFC collapses
+ * decomposable Latin-style sequences to one bucket; `\p{M}` keeps
+ * non-decomposable scripts from truncating at all.
+ *
+ * NOT applied to the stored `sender` column -- see cleanSender's own comment
+ * in the caller for the argument, which is the reverse of this one: the
+ * domain is the bucketing key and must be canonical for bucketing to work;
+ * `sender` is documented and tested as the From header VERBATIM, and NFC
+ * normalisation of two canonically-equal spellings is invisible to a human
+ * reader by construction (that is what canonical equivalence means), so
+ * there is no user-visible gain to set against breaking "verbatim."
  */
 export function senderDomain(sender: string): string | null {
-  const bracketed = [...sender.matchAll(/<([^<>]*)>/g)];
-  const address = (bracketed.length > 0 ? bracketed[bracketed.length - 1][1] : sender).trim();
+  const normalised = sender.normalize("NFC");
+  const bracketed = [...normalised.matchAll(/<([^<>]*)>/g)];
+  const address = (bracketed.length > 0 ? bracketed[bracketed.length - 1][1] : normalised).trim();
   const at = address.lastIndexOf("@");
   if (at < 0) return null;
   const match = DOMAIN_PATTERN.exec(address.slice(at + 1));
@@ -888,6 +941,38 @@ export async function runEmailImportScanStep(
       // avoid a wrong branch -- see its own comment on the positive match
       // ticket 036c3c6 introduced -- but the strip is still required for
       // the stored `sender` text itself.)
+      //
+      // DELIBERATELY NOT ALSO NFC-NORMALISED HERE (ticket 6c57824, which
+      // asked this question explicitly rather than leaving it to fall out
+      // of the domain fix). senderDomain() below normalises its OWN input
+      // internally, so the derived `senderDomain` column is canonical
+      // regardless of what `cleanSender` is -- that is the minimum this
+      // ticket requires, because the domain is the bucketing key and
+      // `cleanSender` is not. Whether to ALSO normalise the stored `sender`
+      // itself was argued, not assumed:
+      //
+      // FOR: two rows whose senders are canonically equal but stored as
+      // different byte sequences is a small untidiness -- a future feature
+      // that compares or hashes `sender` byte-for-byte (unlike today's,
+      // which only ever reads it back to display) would see them as
+      // different when a human looking at both would not.
+      //
+      // AGAINST, and why this wins: `sender` is documented (see
+      // EmailImportCandidate.sender below) and tested as the From header
+      // VERBATIM, specifically so the row can "name its sender to a human."
+      // Canonical equivalence means the NFC and NFD spellings of one name
+      // are ALREADY VISUALLY IDENTICAL to that human -- that is what
+      // "canonical" means -- so normalising `sender` buys no human-visible
+      // benefit to set against quietly rewriting what was received. Nothing
+      // in this codebase today reads `sender` any way other than display
+      // (only `senderDomain` is a grouping key -- confirmed when 036c3c6
+      // shipped: "apps/web consumes the value purely as a grouping key"),
+      // so the "FOR" case is speculative against a real, already-documented
+      // contract. If a future caller ever needs `sender` as a comparison or
+      // dedup key rather than display text, that caller should normalise at
+      // the point of comparison (the same thing senderDomain() does for its
+      // own purpose), not have this write path silently alter stored text
+      // for a need that does not exist yet.
       const cleanSender = stripNul(message.sender);
       await recordEmailImportVerdict({
         userId: scan.userId,
