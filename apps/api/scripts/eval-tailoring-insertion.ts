@@ -155,17 +155,26 @@
 //    the first write-up framed; it is not enough to ship a prompt change on.
 //
 // 4. THE ONE MOVE, AND IT IS THE SAME MOVE EVERY TIME. Across all 20 runs
-//    there are exactly 4 insertions, and all 4 are the same line in the same
-//    place: a new bullet after paragraph 9 restating paragraph 8's
-//    double-entry clause, `reason` naming paragraph 8 as TRUTHFULNESS
-//    requires. And the dichotomy is perfect, 20 runs out of 20: every run
-//    that inserts does NOT reword paragraph 8, and every run that does not
-//    insert DOES reword paragraph 8. Never both, never anywhere else.
+//    there are exactly 4 insertions, and all 4 are THE SAME MOVE: a new
+//    bullet after paragraph 9 restating paragraph 8's double-entry clause,
+//    `reason` naming paragraph 8 as TRUTHFULNESS requires. Not the same LINE
+//    -- three of the four open "Kept the payouts ledger double-entry:" and
+//    the fourth opens "Ran payouts on a double-entry ledger," -- same anchor,
+//    same source paragraph, same clause, different first words.
+//    And the dichotomy is perfect, 20 runs out of 20: every run that inserts
+//    does NOT reword paragraph 8, and every run that does not insert DOES
+//    reword paragraph 8. Never both, never anywhere else.
 //    So the insertion is a SUBSTITUTE for rewording that paragraph, not an
-//    addition to the set -- the acted-on count is 8 either way -- and because
-//    paragraph 8 keeps its clause in exactly the runs that add a bullet
-//    restating it, the document carries that content twice however the user
-//    approves. That is 63dc09e's predicted cost, observed 4 times out of 4.
+//    addition to the set -- NEVER MORE THAN 8 ACTED ON, with or without it.
+//    The two insertion runs that read 7 in the table above are a MARKER MISS,
+//    not a dropped requirement: both reworded paragraph 13 as "...set the bar
+//    for what a payment-path test had to cover...", which the `review bar`
+//    marker does not catch, so the requirement was addressed and the metric
+//    did not see it. Those are the only two rows below 8 anywhere in the
+//    table, and `review-bar` is the only requirement either of them misses.
+//    And because paragraph 8 keeps its clause in exactly the runs that add a
+//    bullet restating it, the document carries that content twice however the
+//    user approves. That is 63dc09e's predicted cost, observed 4 times of 4.
 //
 // WHAT THE MECHANISM STORY IS, AND WHAT IT IS NOT. TRUTHFULNESS defines a new
 // paragraph as a re-wording of another paragraph of this resume. Stands-alone

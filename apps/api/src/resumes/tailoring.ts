@@ -94,13 +94,19 @@ import type { AnthropicMessagesClient } from "../integrations/anthropic/client.j
  *    recommendation -- on the strength of a variant that had removed BOTH
  *    sentences at once. On this evidence the lever reverses nothing, but
  *    p = 0.071 over eight runs is a direction and not a result.
- *    WHAT IS SOLID IS THE SHAPE OF THE MOVE. All 4 insertions are a new
- *    bullet after paragraph 9 restating paragraph 8's clause, and the
- *    dichotomy is perfect over 20 runs: a run either rewords paragraph 8 or
- *    adds a bullet restating it, never both. So an insertion SUBSTITUTES for
- *    a reword rather than adding reach (8 acted on either way), and the
- *    source paragraph keeps its clause in exactly the runs that add a line
- *    repeating it -- 63dc09e's predicted duplication, observed 4 of 4.
+ *    WHAT IS SOLID IS THE SHAPE OF THE MOVE. All 4 insertions are the SAME
+ *    MOVE -- a new bullet after paragraph 9 restating paragraph 8's clause --
+ *    though not the same LINE: three open alike and the fourth differs in its
+ *    first words, on the same anchor from the same source. And the dichotomy
+ *    is perfect over 20 runs: a run either rewords paragraph 8 or adds a
+ *    bullet restating it, never both. So an insertion SUBSTITUTES for a
+ *    reword rather than adding reach -- never more than 8 requirements acted
+ *    on, with it or without it. (The two insertion runs reading 7 in the
+ *    eval's table reworded paragraph 13 with "set the bar", which the
+ *    `review bar` marker misses, so that is the metric failing to see a
+ *    requirement rather than a reply dropping one.) And the source paragraph
+ *    keeps its clause in exactly the runs that add a line repeating it --
+ *    63dc09e's predicted duplication, observed 4 of 4.
  *    WHY THAT MIGHT BE INEVITABLE, STATED AS THE UNTESTED STORY IT IS:
  *    TRUTHFULNESS defines a new paragraph as a re-wording of another, and
  *    stands-alone approval (point 2) means that other paragraph cannot be
