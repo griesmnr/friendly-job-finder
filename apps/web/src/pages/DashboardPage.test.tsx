@@ -8453,6 +8453,175 @@ describe("DashboardPage", () => {
             vi.useRealTimers();
           }
         });
+
+        it("clears the stale search-status load error the moment a LATER search status is successfully obtained via the poll loop, not just via its own retry (review fix)", async () => {
+          // Reproduces the reviewer's probe: the mount-time load fails, the
+          // user clicks "Run search now" (the obvious next action, right
+          // above the tiny error) instead of the error's own retry link,
+          // and the backend answers that click successfully. Before the
+          // fix, `setSearchStatusLoadFailed(false)` existed at only ONE
+          // call site (this effect's own success path) -- a success
+          // reached through `pollSearchStatus` instead never cleared it,
+          // so the stale error rendered forever, one line below the real,
+          // successful status line that contradicted it.
+          vi.useFakeTimers({ shouldAdvanceTime: true });
+          try {
+            const oneRow: ListApplicationsResponse = {
+              applications: [
+                makeApplication({ id: "app-1", company: "Acme Co", role: "Engineer" }),
+              ],
+              pagination: { limit: 20, offset: 0, total: 1 },
+            };
+            const completedRun = makeSearchRun({ newApplicationCount: 2 });
+
+            const fetchMock = vi
+              .fn()
+              .mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+                const url = typeof input === "string" ? input : input.toString();
+                if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+                  return Promise.resolve(preferencesResponse());
+                }
+                if (url.includes("/applications") && !url.includes("/tailored-resume")) {
+                  return Promise.resolve(jsonResponse(oneRow));
+                }
+                if (url.includes("/search/run")) {
+                  return Promise.resolve(jsonResponse({ started: true }, 202));
+                }
+                if (url.includes("/search/status")) {
+                  // The mount-time call (this effect's first, un-polled
+                  // request) hangs; everything after it -- the click's own
+                  // poll -- answers immediately and successfully.
+                  return hangingResponse(init?.signal);
+                }
+                return Promise.resolve(jsonResponse(oneRow));
+              });
+            vi.stubGlobal("fetch", fetchMock);
+
+            render(<DashboardPage />);
+
+            await waitFor(() => {
+              expect(screen.getByTestId("application-list")).toBeInTheDocument();
+            });
+
+            // Step 1: the mount-time load times out -- the error appears.
+            await advanceInChunks(600_000, 5000);
+            await waitFor(() => {
+              expect(screen.getByTestId("search-status-load-error")).toBeInTheDocument();
+            });
+
+            // Step 2: swap the mock so the NEXT /search/status call (the
+            // click's own, via pollSearchStatus) succeeds immediately.
+            fetchMock.mockImplementation((input: RequestInfo | URL) => {
+              const url = typeof input === "string" ? input : input.toString();
+              if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+                return Promise.resolve(preferencesResponse());
+              }
+              if (url.includes("/applications") && !url.includes("/tailored-resume")) {
+                return Promise.resolve(jsonResponse(oneRow));
+              }
+              if (url.includes("/search/run")) {
+                return Promise.resolve(jsonResponse({ started: true }, 202));
+              }
+              if (url.includes("/search/status")) {
+                return Promise.resolve(
+                  jsonResponse(statusResponse({ running: false, lastRun: completedRun })),
+                );
+              }
+              return Promise.resolve(jsonResponse(oneRow));
+            });
+
+            // Step 3: the obvious click -- NOT the error's own retry link.
+            fireEvent.click(screen.getByTestId("run-search-now-button"));
+
+            // Step 4: both facts hold at once -- the real status line
+            // appears, AND the stale error is gone. A regression here
+            // would stack both in the same column, as the reviewer's probe
+            // demonstrated.
+            await waitFor(() => {
+              expect(screen.getByTestId("search-status-last-run")).toHaveTextContent("Found 2 new");
+            });
+            expect(screen.queryByTestId("search-status-load-error")).not.toBeInTheDocument();
+          } finally {
+            vi.useRealTimers();
+          }
+        });
+
+        it("shows ONLY searchStatusUncertain, never both error rows at once, when a poll started after a load failure also fails (review fix)", async () => {
+          // Same click as the test above, except the backend stays DOWN:
+          // `startPollLoop` clears `searchStatusUncertain` the instant the
+          // click starts a new loop, then that loop's own first
+          // `getSearchStatus()` times out and sets `searchStatusUncertain`
+          // back to true -- while nothing clears `searchStatusLoadFailed`,
+          // since this attempt never succeeded either. Decided:
+          // `searchStatusUncertain` wins (it's the fresher signal, and
+          // describes the thing the user just did) -- pinned here.
+          vi.useFakeTimers({ shouldAdvanceTime: true });
+          try {
+            const oneRow: ListApplicationsResponse = {
+              applications: [
+                makeApplication({ id: "app-1", company: "Acme Co", role: "Engineer" }),
+              ],
+              pagination: { limit: 20, offset: 0, total: 1 },
+            };
+
+            const fetchMock = vi
+              .fn()
+              .mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+                const url = typeof input === "string" ? input : input.toString();
+                if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+                  return Promise.resolve(preferencesResponse());
+                }
+                if (url.includes("/applications") && !url.includes("/tailored-resume")) {
+                  return Promise.resolve(jsonResponse(oneRow));
+                }
+                if (url.includes("/search/run")) {
+                  return Promise.resolve(jsonResponse({ started: true }, 202));
+                }
+                if (url.includes("/search/status")) {
+                  // EVERY /search/status call hangs -- mount's own, and
+                  // every one the poll loop ever makes after the click.
+                  return hangingResponse(init?.signal);
+                }
+                return Promise.resolve(jsonResponse(oneRow));
+              });
+            vi.stubGlobal("fetch", fetchMock);
+
+            render(<DashboardPage />);
+
+            await waitFor(() => {
+              expect(screen.getByTestId("application-list")).toBeInTheDocument();
+            });
+
+            // The mount-time load times out -- the error appears, alone.
+            await advanceInChunks(600_000, 5000);
+            await waitFor(() => {
+              expect(screen.getByTestId("search-status-load-error")).toBeInTheDocument();
+            });
+            expect(screen.queryByTestId("search-status-uncertain")).not.toBeInTheDocument();
+
+            // Click "Run search now" -- still down. `startPollLoop` clears
+            // `searchStatusUncertain` synchronously; the flag this test
+            // cares about (`searchStatusLoadFailed`) has nothing clearing
+            // it yet, so briefly ONLY the load-error row is up, which is
+            // correct: nothing new has happened yet.
+            fireEvent.click(screen.getByTestId("run-search-now-button"));
+            await waitFor(() => {
+              expect(screen.getByTestId("search-status-load-error")).toBeInTheDocument();
+            });
+            expect(screen.queryByTestId("search-status-uncertain")).not.toBeInTheDocument();
+
+            // The click's own poll attempt now also times out --
+            // `searchStatusUncertain` goes true. THE COLLISION: both flags
+            // are now true at once. Only one row may render.
+            await advanceInChunks(600_000, 5000);
+            await waitFor(() => {
+              expect(screen.getByTestId("search-status-uncertain")).toBeInTheDocument();
+            });
+            expect(screen.queryByTestId("search-status-load-error")).not.toBeInTheDocument();
+          } finally {
+            vi.useRealTimers();
+          }
+        });
       });
     });
 
