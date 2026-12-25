@@ -1,4 +1,4 @@
-import { describe, expect, it, afterAll, beforeAll, beforeEach } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
 import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
 import { generateToken, hashToken } from "../src/auth/tokens.js";
@@ -135,7 +135,11 @@ const LONG_HEADLINE =
   "across three consecutive product generations shipped on schedule and inside the approved " +
   "capital envelope, every single time.";
 
-function suggestion(index: number, expectedText: string, replacementText: string): TailoringSuggestion {
+function suggestion(
+  index: number,
+  expectedText: string,
+  replacementText: string,
+): TailoringSuggestion {
   const anchor = { part: DOCUMENT_XML_PART, paragraphIndex: index, expectedText };
   return {
     suggestionId: `${DOCUMENT_XML_PART}#${index}`,
@@ -285,10 +289,7 @@ describe("the score projection: text-box layout warnings (ticket a59f5e9)", () =
         headers: { cookie: fixture.cookie },
         payload: {
           resumeId: fixture.resumeId,
-          approved: [
-            suggestion(1, "Role", LONG_HEADLINE),
-            suggestion(2, "Team", LONG_HEADLINE),
-          ],
+          approved: [suggestion(1, "Role", LONG_HEADLINE), suggestion(2, "Team", LONG_HEADLINE)],
         },
       });
       expect(response.statusCode).toBe(200);

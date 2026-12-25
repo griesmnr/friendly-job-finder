@@ -984,15 +984,15 @@ export function TailoredResumeDialog({
                     >
                       <p className="text-sm font-medium text-amber-700 dark:text-amber-400">
                         {textBoxWarnings.length} change
-                        {textBoxWarnings.length === 1 ? "" : "s"} below may crowd a text box in
-                        this resume's layout
+                        {textBoxWarnings.length === 1 ? "" : "s"} below may crowd a text box in this
+                        resume's layout
                       </p>
                       <p className="mt-1 text-xs text-muted-foreground">
-                        This comes from a size estimate, not a real Word render, and it can be
-                        wrong in either direction -- treat it as worth checking, not as certain.
-                        We don't resize these boxes automatically, so the honest choices are to
-                        reject the flagged change below (marked with ⚠) or keep it and accept a
-                        tighter-looking box.
+                        This comes from a size estimate, not a real Word render, and it can be wrong
+                        in either direction -- treat it as worth checking, not as certain. We don't
+                        resize these boxes automatically, so the honest choices are to reject the
+                        flagged change below (marked with ⚠) or keep it and accept a tighter-looking
+                        box.
                       </p>
                     </div>
                   ) : null}
@@ -1005,7 +1005,9 @@ export function TailoredResumeDialog({
                           suggestion={suggestion}
                           decision={decisions[suggestion.suggestionId] ?? "pending"}
                           onDecide={(next) => decide(suggestion.suggestionId, next)}
-                          textBoxWarning={warningsBySuggestionId.get(suggestion.suggestionId) ?? null}
+                          textBoxWarning={
+                            warningsBySuggestionId.get(suggestion.suggestionId) ?? null
+                          }
                         />
                       ))}
                     </ul>

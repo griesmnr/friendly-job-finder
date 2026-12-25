@@ -1059,9 +1059,19 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
         applicationId: "app-1",
         resumeId: "resume-1",
         currentScore: 61,
-        currentComponents: { skillsMatch: 61, experienceDepth: 61, domainFit: 61, keywordCoverage: 61 },
+        currentComponents: {
+          skillsMatch: 61,
+          experienceDepth: 61,
+          domainFit: 61,
+          keywordCoverage: 61,
+        },
         projectedScore: 70,
-        projectedComponents: { skillsMatch: 70, experienceDepth: 70, domainFit: 70, keywordCoverage: 70 },
+        projectedComponents: {
+          skillsMatch: 70,
+          experienceDepth: 70,
+          domainFit: 70,
+          keywordCoverage: 70,
+        },
         unavailableReason: null,
         // ONLY the first suggestion is named -- borderline, so the wording
         // must never claim this one WILL overflow.
@@ -1096,7 +1106,9 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
     expect(flaggedBadge.textContent).not.toMatch(/will (crowd|overflow)/i);
 
     // The OTHER card gets no badge at all.
-    expect(within(cards[1] as HTMLElement).queryByTestId("textbox-fit-warning")).not.toBeInTheDocument();
+    expect(
+      within(cards[1] as HTMLElement).queryByTestId("textbox-fit-warning"),
+    ).not.toBeInTheDocument();
   });
 
   it("hedges even a confident-looking (borderline: false) overflow, and names the estimated amount", async () => {
@@ -1167,9 +1179,19 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
         applicationId: "app-1",
         resumeId: "resume-1",
         currentScore: 61,
-        currentComponents: { skillsMatch: 61, experienceDepth: 61, domainFit: 61, keywordCoverage: 61 },
+        currentComponents: {
+          skillsMatch: 61,
+          experienceDepth: 61,
+          domainFit: 61,
+          keywordCoverage: 61,
+        },
         projectedScore: 70,
-        projectedComponents: { skillsMatch: 70, experienceDepth: 70, domainFit: 70, keywordCoverage: 70 },
+        projectedComponents: {
+          skillsMatch: 70,
+          experienceDepth: 70,
+          domainFit: 70,
+          keywordCoverage: 70,
+        },
         unavailableReason: null,
         textBoxWarnings: [],
       },
