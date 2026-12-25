@@ -183,31 +183,79 @@ export function toClassifiableEmail(message: GmailMessage): ClassifiableEmail {
  * junk-family fix: none of the 45 junk-family test cases is a letter or a
  * number, so they all stay green.
  *
+ * `\p{M}` IN CONTINUATION/FINAL POSITION ONLY, NEVER AT LABEL START (ticket
+ * 036c3c6, round 3 -- opus review `0c3b6cc`): round 2's `\p{L}\p{N}` fix
+ * improved "münchen" from "m" to "mu" but did not close the class -- a
+ * combining mark is a THIRD member of the same truncation family, and the
+ * most damaging one measured yet, because it is how LIVE delegated IDN TLDs
+ * write ordinary text in NFC, not just an edge case of decomposed Latin:
+ * "jobs@example.भारत" (delegated 2014) truncated to "example.भ", because
+ * DEVANAGARI VOWEL SIGN AA (`\p{Mc}`) is the SECOND code point of "भारत" and
+ * is not `\p{L}` or `\p{N}` on its own. A combining mark is never stray
+ * trailing junk -- it always belongs to the character before it, so
+ * dropping it is indistinguishable from dropping a letter, which is exactly
+ * the MERGE failure this ticket exists to eliminate: round 2's own
+ * non-identifier test table proved this precisely backwards, asserting that
+ * "acme.examplé" (NFD: "e" + U+0301) and "acme.example" are the SAME domain.
+ * `\p{M}` is allowed to repeat and to end a label, but NOT to start one --
+ * a label's first character still comes from the no-`\p{M}` set above,
+ * because a combining mark with nothing before it has nothing to combine
+ * with (the same reasoning that excludes a leading "-"). This keeps
+ * "junk immediately after the @" (the round-1 bonus case) working exactly
+ * as before: a mark right after "@", with no preceding label character to
+ * attach to, is skipped the same way any other non-starting character is,
+ * and the match begins at the next valid label-start character instead.
+ *
  * THE "_" DECISION, MADE EXPLICITLY rather than left to fall out of the
- * class: "_" is included, anywhere in the label. Two reasons, not one --
+ * class: "_" is included, anywhere in the label. ONE reason, not two --
  * main's old end-anchored regex never restricted domain characters at all,
  * so "acme_corp.example" already survived as "acme_corp.example" before
  * this ticket touched anything; EXCLUDING "_" now would be a NEW truncation
- * of the same shape round 2 was raised over, just for a different
- * character. Separately, "_"-led labels are real in mail-adjacent DNS
- * (DKIM/ACME-challenge records such as "_dmarc.example.com"), so "_" is not
- * restricted to the interior the way "-" is. test/email-import.test.ts's
- * IDN table pins this with "jobs@acme_corp.example" -> "acme_corp.example".
+ * of the same shape this ticket was raised over, just for a different
+ * character. test/email-import.test.ts's IDN table pins this with
+ * "jobs@acme_corp.example" -> "acme_corp.example".
+ *
+ * A second reason appeared in an earlier version of this comment (round 2)
+ * -- that "_"-led labels are real in mail-adjacent DNS, citing
+ * DKIM/ACME-challenge records such as "_dmarc.example.com" -- and the
+ * review of round 2 correctly called it unsound: those are TXT/service
+ * labels, and no mail is ever FROM "_dmarc.example.com" -- it is never an
+ * addr-spec domain in a From header, so it can never actually reach this
+ * function. Removed rather than left standing beside the sound reason,
+ * so a future reader does not lean on it.
  */
-const DOMAIN_LABEL = "[\\p{L}\\p{N}_](?:[\\p{L}\\p{N}_-]*[\\p{L}\\p{N}_])?";
+const DOMAIN_LABEL = "[\\p{L}\\p{N}_](?:[\\p{L}\\p{N}\\p{M}_-]*[\\p{L}\\p{N}\\p{M}_])?";
 
 /**
- * A domain: one or more DOMAIN_LABELs joined by ".". Matched
- * case-INSENSITIVE *and* UNICODE-aware ("iu", not just "i") -- "i" alone
- * does not case-fold non-ASCII scripts correctly, and "u" is required
- * syntactically for DOMAIN_LABEL's `\p{...}` escapes to be legal at all.
- * NOT anchored to start or end of string -- see senderDomain()'s own
- * comment on why an anchor is the bug this ticket (036c3c6) exists to
- * remove. Deliberately carries neither "g" nor "y": this RegExp is built
- * once at module load and reused across every call, and either flag would
- * give it mutable `lastIndex` state shared across requests -- a real hazard
- * for a module-level regex, avoided here because `.exec()` is only ever
- * called in a way that does not depend on that state.
+ * A domain: one or more DOMAIN_LABELs joined by ".". NOT anchored to start
+ * or end of string -- see senderDomain()'s own comment on why an anchor is
+ * the bug this ticket (036c3c6) exists to remove.
+ *
+ * FLAGS: "u" is load-bearing for two reasons, neither of them case-folding
+ * -- it is what makes the `\p{...}` escapes above legal syntax at all, and
+ * it switches the engine from UTF-16-code-unit iteration to CODE-POINT
+ * iteration, which is what makes an astral character (one outside the Basic
+ * Multilingual Plane, like the 😀 emoji in the test's non-identifier
+ * samples) match or fail to match as ONE unit rather than as two stray
+ * surrogate halves.
+ *
+ * "i" IS NOT LOAD-BEARING HERE, despite an earlier version of this comment
+ * (round 2) claiming it was needed because "i alone does not case-fold
+ * non-ASCII scripts correctly" -- measured false: `iu` and `u` behave
+ * identically across "MÜNCHEN", "Ωmega", "ſharp" and "Åelvin", because
+ * `\p{L}` already matches both cases of every script by construction and
+ * the actual folding happens afterward, in senderDomain()'s
+ * `.toLowerCase()` on the matched substring. "i" is kept anyway because it
+ * is harmless and documents intent, but the comment should not claim it
+ * does work it does not do -- a correction recorded here on purpose, in a
+ * file where comments are the durable record and an earlier version of
+ * this one got it wrong with full confidence.
+ *
+ * Deliberately carries neither "g" nor "y": this RegExp is built once at
+ * module load and reused across every call, and either flag would give it
+ * mutable `lastIndex` state shared across requests -- a real hazard for a
+ * module-level regex, avoided here because `.exec()` is only ever called in
+ * a way that does not depend on that state.
  */
 const DOMAIN_PATTERN = new RegExp(`${DOMAIN_LABEL}(?:\\.${DOMAIN_LABEL})*`, "iu");
 
@@ -248,13 +296,17 @@ const DOMAIN_PATTERN = new RegExp(`${DOMAIN_LABEL}(?:\\.${DOMAIN_LABEL})*`, "iu"
  * "careers@null" case depends on this, so DOMAIN_LABEL alone (no leading
  * dot-label required) is deliberate, not an oversight.
  *
- * DOMAIN_LABEL IS UNICODE (`\p{L}\p{N}`), NOT ASCII-ONLY -- see its own
- * comment for the round-2 regression (ticket 036c3c6) this is the fix for:
- * an ASCII-only class makes an unanchored match TRUNCATE on the first
- * non-ASCII letter or digit instead of failing, which merges distinct
- * employers into one sender-domain bucket with no error at all. That is a
- * worse failure than the original trailing-junk bug, not a smaller version
- * of it.
+ * DOMAIN_LABEL IS UNICODE (`\p{L}\p{N}`, plus `\p{M}` in continuation/final
+ * position), NOT ASCII-ONLY -- see its own comment for the round-2 and
+ * round-3 regressions (ticket 036c3c6) this is the fix for: an ASCII-only
+ * class makes an unanchored match TRUNCATE on the first non-ASCII letter or
+ * digit instead of failing (round 2), and even the Unicode-letter fix still
+ * truncated on the first COMBINING MARK -- which is how live delegated IDN
+ * TLDs write ordinary text, not an edge case -- because a mark is not
+ * `\p{L}` or `\p{N}` on its own (round 3). Both truncate rather than fail,
+ * which MERGES distinct employers into one sender-domain bucket with no
+ * error at all. That is a worse failure than the original trailing-junk
+ * bug, not a smaller version of it.
  *
  * Junk is excluded from the DOMAIN simply by never being matched; it is NOT
  * stripped from the stored `sender` column (beyond the NUL fdeb402 already
