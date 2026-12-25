@@ -4,6 +4,61 @@ This project is run as an AI software team. Claude acts as **project manager**:
 it owns the ticket backlog, dispatches implementation agents, gates every merge
 behind adversarial review, and performs the merges itself.
 
+**Audited against the repository 2026-12-24 (ticket `bf73329`) -- the first
+time this file was ever checked rather than believed.** Every command
+specific to this project's own workflow was run, with one exception
+corrected below. **Not included in that claim** -- and this was true before
+this audit and remains true after it, not something newly found -- are the
+RTK reference tables further down, which list commands for stacks this repo
+does not use (`rtk cargo build/check/clippy`, `rtk go test`, `rtk pytest`,
+`rtk rspec`, `rtk rake test`, `rtk kubectl`, `rtk prisma`, `rtk next build`):
+there is no Cargo, Go, Python, Ruby, Kubernetes or Next.js anywhere in this
+monorepo, so none of those were or could be run here, and that is a
+property of RTK's general documentation, not a claim this file makes about
+them. Corrections are inline, dated, beside the claim they replace, in this
+file's usual style: nothing was deleted, so a reader who remembers the old
+rule can see it was retired rather than wonder whether they misremembered.
+
+**What could NOT be verified, so that no one reads silence as a pass:** the
+stranding counts (ten / sixteen / eighteen / twenty) and the six gate-run
+timings 166-227s, all of which are PM observations from a session, not
+reproducible measurements; RTK's advertised savings percentages; and the
+"wall of text" remark attributed to Nicole in the Reporting section -- a grep
+for that phrase finds no match anywhere in git-bug or the source tree, only
+an unrelated code comment in `lever.ts`. A claim in those categories is
+unchecked, not true.
+
+**Corrected 2026-12-25 (review-fix pass on this same ticket, after a `fable`
+adversarial review returned MERGE WITH FIXES): this list used to also carry
+the full `apps/api` suite timing, the mutation-pinned floor-constant set, the
+Node internal name `ConnectionsList::Expired`, and a claim that only "the
+two" of Nicole's quotes were checkable -- all four turned out to be cheap to
+check once actually attempted, which is exactly the lesson the RTK section
+below draws about mutating `TAILORING_LENGTH_FLOOR_CHARS` instead of reading
+the diff.** The full suite was run three times during this pass (twice in
+this worktree, once on `main` in `/workspace`) -- see Test runner, below,
+for all three runs' figures, which is also why the sentence above now says
+"with one exception corrected" rather than "every command was run": the
+2026-12-24 audit itself did not run it, this pass did. The floor-constant set
+was re-derived against five tailoring test files and has moved since
+2026-12-24 -- see the RTK section's CONSTANT-pinning note.
+`ConnectionsList::Expired` is in the node binary -- see Known Traps. And on
+Nicole's quotes: only ONE quote (the "infer" quote) is in the source tree,
+appearing in three files (`apps/api/src/resumes/name.ts`,
+`apps/api/src/resumes/routes.ts`, and `apps/api/test/resume-name.test.ts`,
+each paraphrasing it slightly differently, which is why a single exact-text
+grep for it finds only one of the three), not two separate quotes -- but
+the feature-flag
+quotes in the section below ("we really didn't need the feature flags..."
+and "ApplyBot is a perfect use of the feature flag...") turn out to be two
+fragments of the SAME remark, recorded in full in `git-bug show 2dd48a2`, and
+so are verified too. That one was missed because the git-bug comment wraps
+"we really" onto one line and "didn't need the feature flags" onto the next,
+so a single-line grep for the joined phrase finds nothing -- the exact
+anchor trap this file documents under RTK ("Anchor a comparison on a string
+that occurs ONCE"), re-enacted against its own text while checking its own
+text.
+
 ## Environment
 
 - Claude runs inside a Docker container. Only the project folder is mounted at /workspace.
@@ -48,7 +103,14 @@ and that assumption is expensive to unwind later if built single-user-first.
   classification.
 - **Test runner**: Vitest. **Not via `rtk vitest`** — that invokes `vitest`
   directly and fails here; this line used to say otherwise and contradicted
-  the Session Recovery section 230 lines further down. The entry points are
+  the Session Recovery section further down. **Corrected 2026-12-24: that
+  distance had grown since first written, and -- dropped as a line count on
+  2026-12-25, since it moves every time this file is edited and was already
+  wrong again by the time of its own correction -- there is a THIRD mention
+  -- the RTK command table near the bottom of this file still lists
+  `rtk vitest` and `rtk lint` as working commands. Both were re-run on
+  2026-12-24 and both fail: `rtk lint` -> `Command "eslint" not found`,
+  `rtk vitest` -> `Command "vitest" not found`.** The entry points are
   the pnpm workspace scripts, and `apps/api` additionally needs the test-DB
   guard's environment:
 
@@ -74,6 +136,63 @@ and that assumption is expensive to unwind later if built single-user-first.
   form ran the full suite repeatedly, hit eighteen minutes, and abandoned the
   measurement -- reporting success it had not established.
 
+  **Both halves re-verified 2026-12-24; the COUNT above is stale.** The
+  `test --` form still does not filter: run with a file that does not exist
+  and a test name that does not exist, pnpm prints
+  `vitest run -- src/nonexistent.test.ts -t no-such-test-name` and vitest
+  then runs the entire suite -- the bare `--` makes vitest ignore everything
+  after it. The `exec vitest` form took **2.1 seconds** on
+  `test/dev-env.test.ts -t 'overrides a stale ambient value'` (1 passed, 79
+  skipped), so "**2 seconds**" is exact. What has changed is the size:
+  `apps/api` collects **3,004** tests as of 2026-12-24
+  (`pnpm --filter @friendly-job-finder/api exec vitest list`), not 2,205.
+  Note also that this bullet's two 2026-12-20 figures never agreed with each
+  other -- **2,205** here against 2179 + 15 = **2,194** below -- so neither
+  was ever usable as a baseline, only as an illustration of the shape.
+
+  **Corrected 2026-12-25 (review-fix pass): "vitest then runs 39 of 39" was
+  wrong and unitless -- 39 of 39 is some single file's count, not the run
+  this paragraph describes.** Re-ran `pnpm --filter @friendly-job-finder/api
+  test -- src/nonexistent.test.ts -t no-such-test-name` in this worktree:
+  it runs the full suite, **110 test files (95 passed, 15 skipped), 3,003
+  tests passed / 23 skipped (3,026 total)**, in 227.71s by vitest's own
+  clock. Running the suite directly (no bogus `--` args) the same day gave
+  the same 3,003/23/3,026 across the same 110 files in 211.74s -- same
+  totals, run-to-run variance in timing only, both inside the 166-227s
+  range this file already documents elsewhere.
+
+  **These are a worktree's figures, and this worktree's branch is now 21
+  commits behind `main`** (`git rev-list --count HEAD..main`, checked
+  2026-12-25) -- a number that will itself be stale by the time anyone reads
+  it, which is why what matters is the delta, not the count. Ran the same
+  full suite in `/workspace` (`main`, clean) the same day: **110 files (95
+  passed, 15 skipped), 3,010 passed / 22 skipped (3,032 total)**, 203.40s.
+  `vitest list` on `main` collects **3,010**, exactly 6 more than this
+  worktree's 3,004 -- six tests' worth of drift from the 21 commits, plus
+  the one-test worktree/workspace split documented two paragraphs down. So:
+  state `main`'s figure when it matters, not a worktree snapshot that reads
+  as `main`'s once the worktree is gone at merge.
+
+  **And the "omits skipped tests" explanation for the gap between the run
+  total and the `vitest list` count was imprecise, verified against this
+  worktree's own source today.** `vitest list` is a static collection: it
+  evaluates `it.skipIf(...)` (used throughout `test/migrate*.test.ts`) at
+  collection time and omits a test gated that way, but it cannot evaluate a
+  *runtime* `ctx.skip(...)` call inside a test body -- `dev-env.test.ts:1021`
+  is exactly that pattern -- so a runtime-skipped test is still listed. The
+  reconciliation, checked line by line against `/tmp/api-test.log`: 15
+  files are entirely `skipIf`'d (1 test each, 15 tests), 7 more
+  `test/migrate*.test.ts` files mix passed and `skipIf`'d tests (7 more
+  skipped tests among them), for **22 tests excluded from the static list**
+  across all 22 `test/migrate*.test.ts` files
+  -- exactly `3,026 - 3,004`. The one remaining skip, `dev-env.test.ts`'s
+  `ctx.skip`, IS listed (that file contributes 80 entries to `vitest list`),
+  which is why `3,004 = 3,003 passed + 1` rather than `3,003` even. All of
+  this was measured the SAME day, in the same worktree, and reconciles
+  exactly -- the previous version of this note said the three figures were
+  "measured on different days" and "should not be read as internally
+  consistent," which was wrong on both counts.
+
   **A worktree always reports one test differently from /workspace.**
   `apps/api/test/dev-env.test.ts` has a case conditional on `.env` being
   present, and `.env` exists only at the repo root, never in a worktree. So
@@ -83,13 +202,36 @@ and that assumption is expensive to unwind later if built single-user-first.
   2178 / 16. Three separate agents have each had to work this out and explain
   it in a report, and it reads exactly like a test the diff broke. State the
   worktree figure when dispatching, and compare totals, not the split.
+
+  **Those numbers are a SNAPSHOT, not a baseline -- corrected 2026-12-24,
+  because "state the worktree figure when dispatching" reads as an
+  instruction to quote the only figure in the section.** The invariant is
+  what travels: /workspace reads exactly **one higher on passed and one lower
+  on skipped**, total identical. The figures do not travel. `apps/api`
+  collected 2,205 tests on 2026-12-20 and **3,004** on 2026-12-24, and the
+  pair quoted in the RTK section further down (2668/23 versus 2669/22) is a
+  third snapshot from a third day. Three different totals now sit in this
+  file and none of them is current. **Measure the figure at dispatch time;
+  quote none of the ones written here.**
+
+  The MECHANISM was re-verified 2026-12-24 and is unchanged:
+  `apps/api/test/dev-env.test.ts:1020` reads
+  `if (!existsSync(REPO_ROOT_DOTENV)) { ctx.skip("no .env present"); }`,
+  `/workspace/.env` exists and no worktree has one.
 - **Lint/format**: Biome (one tool, fast) — not ESLint+Prettier.
 - **Frontend polish**: Tailwind CSS + shadcn/ui + Framer Motion, especially
   for the logged-out splash page — this should look sharp, not placeholder.
 - **Task running**: plain pnpm workspace scripts (`pnpm -r build/test/lint`)
   — no Turborepo until the package count justifies it.
 - Commands run through `rtk` (see the RTK section below) — build, test,
-  lint, git, pnpm, every one of them, not a sample.
+  lint, git, pnpm, every one of them, not a sample. **Except where this file
+  says otherwise, which by 2026-12-24 is five places** -- noted here because
+  "every one of them, not a sample" reads as absolute and the exceptions are
+  hundreds of lines away: `rtk vitest` and `rtk lint` do not work here at all
+  (two bullets up); `rtk git log -p` discards diff bodies and must not be
+  used to search history; a RED suite must be re-run with plain `pnpm` to be
+  diagnosable; and the single-test `exec vitest` form in this bullet is
+  deliberately written without `rtk`.
 
 ## Feature Flags: only when Nicole asks
 
@@ -209,6 +351,31 @@ Every ticket gets its own worktree and branch. Agents never work in /workspace d
   overlap check in the bullet above does not catch this: the overlap is with
   `main`'s ABSENCE of a file, not with another in-flight ticket.
 
+  **Status corrected 2026-12-24: `0641e62` and `6732623` are now both CLOSED
+  and merged, and `spikes/0641e62-docx-insertion/insert-engine.mjs` IS on
+  `main`.** The present-tense claim above ("are both still open and
+  unmerged") was true on 2026-12-23 and is not true now; the three-way
+  coupling it describes resolved by the spikes landing. `ccec216` is still
+  open. The lesson -- check the predecessor is on `main` before dispatch --
+  is unaffected; only the example has moved on.
+
+- **STRANDING ON A TEST RUN -- read this line and you have the rule.** The
+  one instruction that works is **`timeout: 600000` on the Bash call that
+  runs a full suite**, plus commit anything you have before you launch it.
+  Everything from here to the end of this bullet is how that was arrived at,
+  written across 2026-12-15 to 2026-12-24 in the order it was learned, and
+  **the earlier paragraphs state instructions that the later ones retire**:
+  "run it in the FOREGROUND" was the rule until 2026-12-24, when the cause
+  turned out to be a default the agent does not control. Added 2026-12-24,
+  because the superseded instruction was in bold twice and the operative one
+  appeared once, forty lines in.
+
+  **The stranding counts below are running totals from different hours of
+  different days, not three measurements of one thing** -- ten, then sixteen,
+  then eighteen, then twenty, as the day went on. They are not reconcilable
+  with each other and were never meant to be; read each as "as of when that
+  paragraph was written".
+
 - **Never let an agent background a long test run and then wait for it.** Five
   agents stranded themselves this way on 2026-12-15/16: each backgrounded a
   suite, then stopped to wait for a completion notification that never came
@@ -216,6 +383,23 @@ Every ticket gets its own worktree and branch. Agents never work in /workspace d
   apps/api suite takes about three minutes and apps/web takes seconds, so
   backgrounding buys nothing. Say so in the dispatch prompt: run tests in the
   FOREGROUND and wait for them.
+
+  **Corrected 2026-12-24, then corrected again 2026-12-25 -- the first
+  correction was itself the contention-report-as-defect-report mistake rule
+  5 warns about.** The 2026-12-24 note measured apps/web at 51 seconds wall
+  clock (753 tests, 18 files, all green) and called the original "seconds"
+  claim wrong on that basis -- but that run had four other vitest processes
+  already on the machine. Checked `ps` for other vitest processes before
+  re-measuring on 2026-12-25 (none running), then ran
+  `pnpm --filter @friendly-job-finder/web test` quiet: **753/753 tests, 18
+  files, 19.79s by vitest's own clock (21s wall)**. (The `fable` reviewer's
+  own quiet measurement, separately, was 18s -- close enough to this run's
+  19.79s/21s that the two are consistent with normal run-to-run variance,
+  not a disagreement worth chasing further.) So the original "apps/web
+  takes seconds" was defensible after all: ~18-21s quiet, 51s under four
+  concurrent suites, either one comfortably inside the 120-second default
+  timeout. The conclusion of this bullet survives either way; what changed
+  is which number should be trusted as the baseline.
 - **Tell every agent to COMMIT BEFORE running a long suite.** The
   foreground-only rule above has now failed **ten times**, across every model
   on the roster, despite being stated at the top of each dispatch prompt in
@@ -223,13 +407,25 @@ Every ticket gets its own worktree and branch. Agents never work in /workspace d
   failure harmless: an agent that commits its WIP before launching a
   three-minute test run and then strands itself costs a ping, while one that
   does not costs a blind WIP commit by the PM and risks hours. Two agents have
-  already needed rescuing that way (`4b32bc9`, `cfb31a6`), and on 2026-12-23 a
-  third stranded with a modified test file and **no commits on its branch at
-  all**.
+  already needed rescuing that way (`4b32bc9`, `cfb31a6` -- **these two are
+  COMMIT SHAs, not ticket IDs**; every other seven-hex id in this file is a
+  git-bug id, so `git-bug bug show 4b32bc9` fails and looks like a dead
+  reference. Both are the PM's blind WIP commits, titled
+  `WIP (<ticket>): ... committed by the PM`. Noted 2026-12-24), and on
+  2026-12-23 a third stranded with a modified test file and **no commits on
+  its branch at all**.
 
   So put both instructions in: run tests in the foreground, AND commit
   anything you have before you run them. Prevention has a 90% failure rate
   here; containment has not failed yet.
+
+  **Two corrections to that last sentence, both from later the same day.**
+  (1) "Run tests in the foreground" is not an instruction an agent can
+  follow -- see THE ROOT CAUSE below; the sentence that replaces it is
+  `timeout: 600000`. (2) "Containment has not failed yet" is true only where
+  there is something to commit: a REVIEWER has nothing to commit, so
+  commit-first does not cover it at all (see further down). Containment has
+  not failed; it has a hole.
 
   **THE ROOT CAUSE, FOUND 2026-12-24 AFTER TWENTY STRANDINGS: "foreground" is
   auto-backgrounded at two minutes.** The Bash tool's default timeout is
@@ -394,6 +590,17 @@ Claude, as PM, makes the final merge decision and performs the merge. It merges 
    file in isolation, and re-run the suite once the machine is quiet. A red
    that only appears under load is a contention report, not a defect report.
 
+   **Corrected 2026-12-24: `fcfd39a` is CLOSED and its fix has landed, so the
+   shared-Postgres half of that sentence no longer describes the stack.**
+   Every run now gets its own database -- `apps/api/test/setup/per-run-
+   database.ts` creates, migrates and drops one per run, and a run announces
+   it (`[test-db] this run has its own database: vt_<worktree>_p<pid>_..._test`).
+   So concurrent suites no longer corrupt each other's rows. What remains --
+   and what this rule is really about -- is CPU and timeout contention, which
+   fcfd39a never addressed and which still fails `waitFor`-based apps/web
+   tests that touch no database at all. The advice is unchanged; the cause is
+   now only the second one.
+
    git merge --no-ff ticket/<branch>
    git worktree remove .worktrees/<id>
    git-bug bug status close <BUG_ID>
@@ -416,6 +623,25 @@ confounded by the connection sweep:
 | `requestTimeout 600`, `headersTimeout 600` | 408 at 603ms |
 | both 600, `connectionsCheckingInterval 30000` (the default) | no response in 3s |
 
+**RE-MEASURED 2026-12-24 on Node 22.23.2. The conclusion holds; ROW 1 of that
+table does not prove it, and the table is still confounded by the very sweep
+it warns about.** The three rows do not hold `connectionsCheckingInterval`
+fixed, so row 1 and row 3 differ in two variables at once. Holding the sweep
+at 100ms and varying only the timeouts:
+
+| probe | config | result |
+|---|---|---|
+| partial headers | reqT 600 (post-assigned), hdrT 60000, interval **30000** | no response in 5s |
+| partial headers | reqT 600 (post-assigned), hdrT 60000, interval **100** | **408 at 614ms** |
+| headers complete, body withheld | reqT 600 (post-assigned), hdrT 60000, interval 100 | **NO RESPONSE in 5s** |
+| headers complete, body withheld | reqT 600, hdrT 600, interval 100 | 408 at 614ms |
+
+So row 1's "no response in 5s" is the **30-second sweep**, not the swap: give
+it a fast sweep and the same config answers 408 on time. **The swap is real,
+but it shows up only once the headers are COMPLETE and the connection is in
+its body phase** -- row 3 of the new table is the one that demonstrates it,
+and it is the case a slow upload actually hits. Everything below this
+paragraph was re-derived and is exact.
 Node's `ConnectionsList::Expired` **swaps** the two values when
 `headersTimeout > requestTimeout`, so the effective request deadline becomes
 the larger of the two — while `server.requestTimeout` still reads back exactly
@@ -430,6 +656,29 @@ independent trap that will delay any timeout by up to
 `connectionsCheckingInterval`. The failure mode is the dangerous one: a
 tightened timeout **looks** like it took effect, the property reads back
 correctly, and nothing fires.
+
+**Verified 2026-12-24, each separately.** `fastify/lib/server.js:340` is
+still exactly `server.requestTimeout = options.requestTimeout` (fastify
+5.12.8) -- line number unchanged. Node 22.23.2's constructor does reject the
+combination: `http.createServer({ requestTimeout: 600, headersTimeout: 60000 })`
+throws `ERR_OUT_OF_RANGE: The value of "headersTimeout" is out of range. It
+must be <= requestTimeout. Received 60000`. Assigning after construction does
+bypass it: the server then reads back `requestTimeout 600, headersTimeout
+60000` with no error.
+
+**Corrected 2026-12-25 (review-fix pass): `ConnectionsList::Expired` was
+marked unverifiable, and is verifiable in one command.** "Node's C++
+internals, which are not in this container" was false -- the symbol name is
+compiled into the node binary itself:
+
+    command grep -a -o 'ConnectionsList[A-Za-z:_]*' "$(which node)"
+
+Run today against `/usr/bin/node`, Node v22.23.2 (the same version the
+probe above used): it prints `ConnectionsList`, `ConnectionsList::Expired`,
+and two more symbols sharing that prefix. So the name is **verified**, not
+unverifiable -- it is the swap BEHAVIOUR that rests on the body-phase probe
+above, and the name attached to it checks out too, independently, in under
+a second.
 
 ## Session Recovery
 
@@ -449,6 +698,15 @@ with it. Two caveats:
   volume is initialized from the image, not from the writable layer of the
   container being replaced, and the transcript from before the merge is in
   that writable layer. Expected once; it is the fix working, not failing.
+  **Checked 2026-12-24: that recreate has still not happened, so none of the
+  persistence above is live yet.** `docker-compose.yml` does declare the
+  volume and mount it (`claude-projects-data:/root/.claude/projects`, and the
+  `claude-projects-data` entry under `volumes:`), but `/proc/mounts` in the
+  running container lists exactly one non-system mount -- `/workspace` -- and
+  no mount under `/root/.claude`. This container predates the merge. So as of
+  today the transcript is still in the writable layer and **the next recreate
+  is the one that loses it**. The configuration is correct; it has not been
+  exercised.
 - The OAuth credential (`/root/.claude/.credentials.json`), `settings.json`,
   and `/root/.claude.json` are all outside the volume and are still lost on
   every rebuild, so re-authentication is still part of the routine.
@@ -488,6 +746,16 @@ before touching anything:
    A bare `rtk pnpm -r test` will fail every DB-touching test with
    *"REFUSING to truncate"* — that is the dc5fe83 guard doing its job
    against the dev database, not a red `main`. Do not read it as breakage.
+   **Verified 2026-12-24, with one precision.** Inside the dev container the
+   ambient environment carries `POSTGRES_DB=jobsearch` (the dev database), so
+   a bare run trips the guard exactly as described:
+   *"REFUSING to truncate: this does not look like a disposable test
+   database."* Run with the test credentials but `ALLOW_TEST_DB_TRUNCATE`
+   omitted, it names the missing flag instead. But with **no** `POSTGRES_*`
+   at all -- a fresh clone, CI, or `env -u` -- the failure is a different
+   message, *"POSTGRES_USER is not set"*, from `src/db/config.ts`. Same
+   non-breakage, different sentence; do not wait to see the quoted one before
+   believing it.
    Note also that `rtk lint` and `rtk vitest` invoke `eslint`/`vitest`
    directly and fail here; this project's entry points are the pnpm
    workspace scripts above.
@@ -524,7 +792,10 @@ hers goes on its own line near the top, never buried mid-paragraph.
 
 `rtk git log -p` **discards diff bodies.** Measured on this repo, 2026-12-10:
 `rtk git log -p --all` emitted **1,798 bytes** where raw `git log -p --all`
-emitted **12,999,040**. So any `rtk git log -p ... | grep` that finds nothing
+emitted **12,999,040**. (Re-measured 2026-12-24: **1,447** against
+**29,509,895**. The repo more than doubled and rtk's output got *smaller*,
+which is the claim restated as an experiment -- the filter emits a
+fixed-size summary regardless of what it is summarising.) So any `rtk git log -p ... | grep` that finds nothing
 has proven nothing, and the absence of output reads exactly like a clean
 result.
 
@@ -547,6 +818,61 @@ returns exit 1 and no output *no matter what the objects contain*. Measured
 on this repo: the string `friendly-job-finder` returns **0** matches without
 `-a` and **1150** with it. A zero from the `-a`-less command is evidence of
 nothing at all.
+
+**Re-measured 2026-12-24 on GNU grep 3.11, and the EXIT CODE above is wrong
+-- then corrected again 2026-12-25, because the 2026-12-24 correction was
+only half right and the omitted half is the one the recipe two paragraphs up
+actually hits.** The conclusion first, since it is what survives both
+corrections: **never read the exit status of an `-a`-less scan as a verdict
+in either direction, and never trust stdout being empty as meaning "not
+found" -- stdout is empty in every case below.** Use `-a` and read the
+count, always with a positive control.
+
+There are two different commands in play, and they disagree with each
+other, not just with the original claim. The recipe above is written as
+bare `grep -aF`, i.e. through this shell's `grep` function (routes to
+`ugrep -I`), not through GNU grep directly. Measured both ways today,
+2026-12-25, against the same object-database stream, value present
+(`friendly-job-finder`) and value absent:
+
+- **GNU grep directly (`command grep -F -o`), value PRESENT, no `-a`:**
+  exit **0**, stdout empty, stderr `grep: ...: binary file matches`.
+- **GNU grep directly, value ABSENT, no `-a`:** exit **1**, stdout empty,
+  stderr empty.
+- **The shell's `grep` function (what the recipe actually runs), value
+  PRESENT, no `-a`:** exit **1**, stdout empty, stderr empty -- silent,
+  exactly as if absent.
+- **The shell's `grep` function, value ABSENT, no `-a`:** exit **1**,
+  stdout empty, stderr empty -- the same result as the line above.
+
+So the 2026-12-24 correction ("exit 1 ... is false; it returns exit 0 when
+present") is true for GNU grep called directly, and **itself false for the
+command as the recipe actually writes it** -- the shell function returns
+exit 1 and total silence whichever way it goes, which was exactly the
+ORIGINAL (pre-2026-12-16) claim this section exists to correct, just true
+for a different reason (the `-I` flag, not the binary-content exit code GNU
+grep documents). With `-a`, the distinction disappears: both paths return
+exit 0 and the same count. Measured today: `friendly-job-finder` returns
+**1,735** matches with `-a`, identical via `command grep -aF` and the bare
+`grep -aF` function, confirming `-a` is what actually neutralizes the
+binary-skip, not which grep you reach for. **This count grows -- it is not
+a fixed fact about the repo, it is a fact about whenever it was last
+measured.** The series so far: 1,150 (2026-12-16) -> 1,705 (2026-12-24, see
+the RTK section's grep-safety note further down, which still reads 1,705
+with no cross-reference to this growth) -> 1,735 (measured here, today) ->
+1,755 (the `opus` reviewer of this pass, measured hours after the figure
+above, not independently re-verified by this pass). Expect a higher number
+on the next re-measurement; do not treat any of these as current without
+re-running the command.
+
+- The documented danger is real and unchanged across every re-measurement:
+  **stdout is empty in all four cases above**, which is what makes an
+  eyeballed zero worthless.
+- Neither "exit 1 no matter what" nor "exit 0 when present" is true for
+  every path -- it depends on which `grep` answers the pipe, and this
+  shell's default is the shadowed function, not the binary. **Never read
+  the exit status of an `-a`-less scan as a verdict in either direction.**
+  Use `-a` and read the count.
 
 **Always run a positive control.** Search for a string you know is present and
 confirm it is found, before you trust a zero for the string you care about.
@@ -587,12 +913,66 @@ reported that to the reviewer as a finding.
 
 The reviewer mutated the constant across a range and ran the affected files at
 each value. The suite pins it to exactly **{28, 29, 30}** -- well inside the
-bound the comment needs. Three assertions the PM never looked at bind far
+bound the comment needs. (Checked 2026-12-24: `TAILORING_LENGTH_FLOOR_CHARS`
+is still `30` in `apps/api/src/resumes/tailoring.ts:1302`, consistent with
+that set. The SET ITSELF was not re-derived -- doing so means six or more
+mutate-and-run cycles, which is the measurement this paragraph exists to
+recommend, not one to take on faith from here.) Three assertions the PM never looked at bind far
 tighter than the one it did, and **the tightest is in a PRE-EXISTING test the
 diff never touched**: it asserts a prompt payload contains
 `floor(original * 1.4)` for a fixture paragraph that happens to be exactly 75
 characters, which is precisely the break-even `FLOOR / pct`. That single
 coincidence pins the constant from above.
+
+**Corrected 2026-12-25 (review-fix pass): the excuse for not re-deriving the
+SET ITSELF was wrong, and the set has moved since this was written.** "Six
+or more mutate-and-run cycles" was never a reason to skip the measurement,
+but how cheap it is varies enough with warm/cold state that no single
+number here should be trusted as *the* figure. Three separate timings
+today, same five-file/137-test batch, same machine: an early batch of 3
+cycles averaged 29s/cycle; a later batch of 10 cycles (caches and the
+test-DB already warm from prior runs) averaged 6.9s/cycle (6.5-7.6s, no
+outlier); an independent `opus` reviewer's 10 cycles came in at 25s cold
+then 11, 11, 9, 8, 8, 8, 7, 7, 9s (mean ~10.3s). All three agree on the
+conclusion -- sixteen cycles lands somewhere between about 2 and 8 minutes
+depending on warmth, never the "six or more cycles" excuse's implied cost --
+and disagree with each other on the number by a factor of 4, which is itself
+the finding: measure at the time you need the number, because a cold first
+run and a warm tenth run on the identical command are not interchangeable,
+and neither is any one agent's run compared to another's.
+Mutated `TAILORING_LENGTH_FLOOR_CHARS` across 27-45 and ran it against the
+same five tailoring test files the constant touches
+(`test/resume-tailoring.test.ts`, `test/docx-insertion.test.ts`,
+`test/tailored-resumes.test.ts`, `test/docx-round-trip.test.ts`,
+`test/tailored-resume-textbox-warnings.test.ts`, 137 tests total): **27
+fails (2 of 137), 28 through 40 pass (137/137), 41 fails (1 of 137).** That
+is a wider pinned range than the `{28, 29, 30}` this file recorded on
+`76375b3`, and the reason is NOT a fixture that changed length -- the
+75-character fixture that pinned it from above, `PARAGRAPHS[1]` in
+`test/resume-tailoring.test.ts`, is still exactly 75 characters, unchanged.
+(A 149-character string two sentences away in this file's earlier draft
+belongs to a different test, "leaves a long bullet's budget at exactly the
+percentage," which is explicitly built so the floor plays no part --
+conflating the two was this review-fix pass's own mistake, caught by the
+next reviewer.) **The real cause is at
+`test/resume-tailoring.test.ts:1956-1968`: the assertion against
+`PARAGRAPHS[1]` was rewritten to derive its expected value from
+`maxReplacementChars(...)` instead of a hand-copied `floor(len * 1.4)`,
+because ticket `76375b3`'s review caught that the hand-copied version
+"pinned `TAILORING_LENGTH_FLOOR_CHARS` <= 30 by COINCIDENCE": at exactly 75
+characters, `floor(75 * 1.4) === 75 + 30 === 105`, so the bare-percentage
+formula and the floored one agreed by accident at that one fixture length,
+not because the test was exercising the floor.** Deriving the assertion
+from the real function instead of that coincidence is what removed the
+accidental pin -- the fixture did not change; the assertion stopped
+leaning on a coincidence about it. The present value, 30, still sits inside
+the current pinned range, so nothing is broken -- but "the suite pins it to
+exactly {28, 29, 30}" is a present-tense claim about a suite that no longer
+does that, and this measurement covers five files the constant is known to
+affect, not the full suite, so a tighter or looser bound elsewhere in
+`apps/api` was not ruled out. The lesson stands unchanged: mutate the
+constant to learn what is pinned; do not read the diff to find out, and do
+not read a dated number here as current without re-measuring it.
 
 **This happened TWICE on 2026-12-24, and the second time the PM's PREMISE was
 false.** On `3387ba3` the PM reported that the new filename scheme dropped the
@@ -606,6 +986,31 @@ database.** `users` is `(id, email, created_at)`, `resumes.name` defaults to
 the literal `"Resume 1"`, and the filename-inference functions were deleted on
 purpose because Nicole said *"I don't think it should infer. I think it should
 require a name and be blank."*
+
+**CORRECTED 2026-12-24, and the correction is this section's own lesson
+landing on this section.** Two of those three supporting facts check out and
+the headline does not:
+
+- `resumes.name` defaulting to the literal `"Resume 1"` -- **verified**
+  (`DEFAULT_FIRST_RESUME_NAME` in `apps/api/src/resumes/routes.ts`).
+- the filename-inference removal and Nicole's quote -- **verified**, the
+  quote is in `apps/api/src/resumes/name.ts`'s header comment.
+- `users` is `(id, email, created_at)` -- **incomplete**: migration
+  `1796900000000_add-application-preferences-nudge-dismissed-to-users.ts`
+  added a fourth column, `application_preferences_nudge_dismissed`. Still no
+  name column, so the point survives.
+- **"there is no candidate name anywhere in this database" -- FALSE.**
+  `application_preferences` has `first_name`, `middle_name` and `last_name`
+  as real `text` columns (migration
+  `1796800000004_create-application-preferences.ts`, under the comment
+  `// Basics`). That is where ApplyBot gets the name it types into a form.
+
+The narrow finding -- that the FILENAME path has no name to draw on, so the
+scheme in `3387ba3` dropped nothing -- is intact and is what the ticket
+turned on. The absolute sentence written around it is not, and a reviewer's
+verdict quoted as an established fact is exactly the artefact this whole
+section says to measure before repeating. Say "no name on the resume or
+filename path"; do not say "anywhere in this database".
 
 So: **a string in a test fixture is not evidence of production behaviour.** A
 wrong PM finding costs a reviewer real time to refute, and both refutations
@@ -640,6 +1045,30 @@ commit left behind. Pair it with `grep -rn` over the working tree, since a
 value can be absent from history and present in the current source — which
 is exactly how the same secret came back a second time, re-committed into
 the test file written to prove it had been removed.
+
+**CORRECTED 2026-12-24: that pairing must be `command grep -rn`, not
+`grep -rn`.** As written it was this file contradicting itself across
+fourteen lines -- the section immediately below documents that bare `grep`
+here skips gitignored files, and `.env`, `docx-samples/` and
+`tracker-export-*.json` are the gitignored files that same section names as
+the ones most likely to hold a secret. Demonstrated on the live repo on
+2026-12-24 with a string confirmed present in `/workspace/.env` (four
+occurrences, control run first): `grep -rl <string> .` does **not** list
+`./.env`; `command grep -rl <string> .` does. The recursive form is the
+hazard -- naming the file explicitly (`grep -c <string> .env`) works fine,
+which is exactly why this reads as safe.
+
+The two PIPED commands above are safe as written, and were re-checked the
+same day: `-a` overrides the binary-skipping that would otherwise apply, so
+`git cat-file --batch-all-objects --batch | grep -aF -o -f needles.txt`
+returns the same 1,705 through the shell function as through
+`command grep`. It is only the `-r` working-tree sweep that silently
+narrows. **This 1,705 is the same growing count as the `-a` section above
+("The `-a` is not optional...") -- it was 1,150 on 2026-12-16, 1,705 here on
+2026-12-24, 1,735 by 2026-12-25's review-fix pass, and higher again by the
+time anyone reads this. Cross-referenced 2026-12-25 because the two
+sections had drifted out of sync with no pointer between them; treat
+neither number as current.**
 
 It then happened a THIRD time, on 2026-12-16, in a new shape worth naming:
 the PM removed a friend's name from a script, wrote a git-bug comment
@@ -702,6 +1131,20 @@ email-import feature alone now has four CHECK constraints and five FK columns,
 and "something failed" does not distinguish them. Ticket `5369e20` carries the
 fix for that one route; the lesson generalises to every `catch` that logs.
 
+**CORRECTED 2026-12-24 on both counts. The fix has LANDED, and it did not
+land under `5369e20`.** `apps/api/src/email/import/routes.ts` now has a
+`DatabaseError` branch that logs
+`{ errorName, code: err.code, constraint: err.constraint }` and returns the
+500 -- shipped by ticket **`fdeb402`** in commit `f52c5fa` ("Sanitize NUL out
+of the email-import write path, log SQLSTATE on failure"). `5369e20` is still
+**open**, but it is the investigation into the two unexplained 500s, not the
+carrier of this fix; its own comments record `fdeb402` as the related work.
+So the present-tense claim above -- "`failure()` has **no branch for Postgres
+errors**" -- no longer describes the file, and an agent sent to `5369e20` to
+add the logging would find it already there. The generalised lesson (log
+`err.code` and `err.constraint` in every `catch` that logs a database error)
+is unchanged and is still not applied everywhere.
+
 ### Related exception: do not diagnose a RED test run through `rtk`
 
 `rtk`'s test filter is built to show failures only, which is exactly what you
@@ -731,6 +1174,22 @@ rtk git add . && rtk git commit -m "msg" && rtk git push
 ```
 
 ## RTK Commands by Workflow
+
+**Everything from here down is RTK's own generated boilerplate (`rtk init`),
+not a measurement of this project. Audited 2026-12-24:**
+
+- **`rtk lint` and `rtk vitest` are listed below and DO NOT WORK HERE.** They
+  invoke `eslint`/`vitest` directly; re-run 2026-12-24, they fail with
+  `Command "eslint" not found` and `Command "vitest" not found`. The Project
+  Stack and Session Recovery sections both say so; this table was never
+  updated to agree. Use the pnpm workspace scripts.
+- **The savings percentages are the tool's own published claims, not
+  measurements on this repo, and were not verified.** The two that this file
+  does measure elsewhere are `rtk git log -p` (a ~20,000x reduction, because
+  it drops diff bodies -- not a saving) and `rtk` on a red suite (nine lines,
+  nothing diagnosable). Treat a percentage here as advertising.
+- Everything else below was left as the tool generated it. `rtk grep -c` was
+  spot-checked and does run raw as the note claims.
 
 ### Build & Compile (80-90% savings)
 ```bash
