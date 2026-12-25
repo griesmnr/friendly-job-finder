@@ -952,11 +952,28 @@ export interface DocxParagraphsResult {
  * approved change landing on text that is marked deleted, or being
  * silently discarded by a content control. Analysis and scoring read text
  * for a human to react to; nothing they produce gets written back into the
- * user's own file, so a tracked-changes document degrades there the same
- * way it always has (deleted wording may be read as live, which is a real
- * but SEPARATE, undispatched gap -- not silently fixed here, because
- * widening the shared low-level reader would change analysis/scoring
- * behaviour with no ticket covering that decision or its tests).
+ * user's own file, so leaving them alone does not reproduce the harm this
+ * ticket is about.
+ *
+ * MEASURED, not assumed (opus review, 5a9f908): `extractBodyText` below
+ * accumulates visible text from `<w:t>` only (plus `w:tab`/`w:br`/`w:cr`),
+ * and Word, LibreOffice and Google Docs all write a tracked DELETION's run
+ * content as `<w:delText>`, never `<w:t>` -- the only way to get deleted
+ * wording into this extractor is a hand-built `<w:del><w:r><w:t>`, which no
+ * real writer emits. So a tracked-changes document does NOT degrade by
+ * surfacing deleted wording as live: a `<w:del>` paragraph comes back as an
+ * EMPTY LINE (its `<w:delText>` contributes nothing), and an unaccepted
+ * `<w:ins>` -- which DOES wrap a real `<w:t>` -- comes back as ordinary,
+ * present text. What analysis and scoring already saw, before and after
+ * this ticket, is the ACCEPTED view: insertions included, deletions
+ * excluded -- the single most defensible reading of a tracked document,
+ * and not a gap this ticket leaves open. The one residual is cosmetic
+ * (a paragraph that is ENTIRELY a deletion reads as a blank line rather
+ * than being omitted), not the double-reading hazard the edit path is
+ * refused over. Widening this reader to detect the hazard anyway is still
+ * not done here, because there is no live defect it would fix and no
+ * ticket covering a decision to change analysis/scoring behaviour on its
+ * own terms.
  */
 export function extractDocxParagraphs(bytes: Buffer): DocxParagraphsResult {
   const part = readDocumentXml(bytes);
