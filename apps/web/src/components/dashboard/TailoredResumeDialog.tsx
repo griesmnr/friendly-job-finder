@@ -185,30 +185,64 @@ function readableRefusalReason(reason: string): string {
 }
 
 /**
+ * A `TailoredResumeTextBoxWarningDto` narrowed to the user's own decisions
+ * (ticket a59f5e9), plus `originalCount` -- how many `suggestionId`s the
+ * SERVER named for this box, before any rejection removed one client-side.
+ * `originalCount > suggestionIds.length` is exactly the signal
+ * `textBoxWarningCopy` uses to stop quoting `overflowPt`: see its own doc
+ * comment for why.
+ */
+interface LiveTextBoxWarning extends TailoredResumeTextBoxWarningDto {
+  originalCount: number;
+}
+
+/**
  * Hedged, user-facing wording for one text-box layout warning (ticket
- * a59f5e9, fixed up after review F1/F3). NEVER says "will overflow" or
- * "won't fit" -- see `TailoredResumeTextBoxWarningDto.borderline`'s own doc
- * comment: the detector has no font metrics engine and no renderer behind
- * it, a plausible change to one width constant has flipped a verdict in
- * testing, and `borderline: false` is a floor on the estimate, not proof it
- * is right. Shared between the per-card badge and the summary banner so the
+ * a59f5e9, fixed up after review F1/F3/the-narrowing-regression). NEVER
+ * says "will overflow" or "won't fit" -- see
+ * `TailoredResumeTextBoxWarningDto.borderline`'s own doc comment: the
+ * detector has no font metrics engine and no renderer behind it, a
+ * plausible change to one width constant has flipped a verdict in testing,
+ * and `borderline: false` is a floor on the estimate, not proof it is
+ * right. Shared between the per-card badge and the summary banner so the
  * two never drift into saying something different about the same number.
  *
- * TWO GENUINELY DIFFERENT SENTENCES, not two renderings of the same claim:
- * `borderline: true` NEVER quotes a pt figure (quoting one would imply a
- * precision the estimate does not have right at the boundary where it is
- * least trustworthy) and says the estimate cannot call it either way.
- * `borderline: false` names the estimated amount, still hedged as an
- * estimate rather than a measurement.
+ * THREE SENTENCES, not two renderings of the same claim, now that the stale
+ * case has its own branch (checked FIRST, below):
  *
- * SHARED ATTRIBUTION (review F3): `overflowPt` is the box's TOTAL estimated
- * overflow, not this one change's share of it -- a box two changes pushed
- * over by 15.8pt combined is not evidence either change alone overflows it.
- * So when `suggestionIds` names more than one change, the sentence says so
- * rather than letting one card claim sole, quantified responsibility for a
- * shared number.
+ *  1. STALE (`suggestionIds.length < originalCount`). `overflowPt` is the
+ *     server's estimate for the ORIGINAL set of changes in this box, and it
+ *     is never re-queried once a decision changes (no second scoring call --
+ *     same posture the score projection above already has). The moment one
+ *     of that original set is rejected, the number no longer describes the
+ *     document this change would actually land in: whatever is LEFT might
+ *     overflow on its own, might not, and "together with N other(s)" would
+ *     be re-attributing a combined figure to a smaller set that never
+ *     earned it. So this branch drops the pt figure entirely rather than
+ *     re-quote it for survivors -- A REAL REGRESSION CAUGHT BY REVIEW: an
+ *     earlier version of this function kept quoting `overflowPt` for the
+ *     lone survivor under "This change is estimated to run about 15.8pt...",
+ *     which is a confident, sole, quantified claim about a change whose own
+ *     share of that combined number is unknown and may be zero.
+ *  2. `borderline: true` (not stale). NEVER quotes a pt figure (quoting one
+ *     would imply a precision the estimate does not have right at the
+ *     boundary where it is least trustworthy) and says the estimate cannot
+ *     call it either way.
+ *  3. `borderline: false` (not stale). Names the estimated amount, still
+ *     hedged as an estimate rather than a measurement.
+ *
+ * SHARED ATTRIBUTION (review F3), for the non-stale cases: `overflowPt` is
+ * the box's TOTAL estimated overflow, not this one change's share of it --
+ * a box two changes pushed over by 15.8pt combined is not evidence either
+ * change alone overflows it. So when `suggestionIds` (still) names more
+ * than one change, the sentence says so rather than letting one card claim
+ * sole, quantified responsibility for a shared number.
  */
-function textBoxWarningCopy(warning: TailoredResumeTextBoxWarningDto): string {
+function textBoxWarningCopy(warning: LiveTextBoxWarning): string {
+  const stale = warning.suggestionIds.length < warning.originalCount;
+  if (stale) {
+    return "A change that shared this text box has since been rejected, so our earlier combined estimate for it no longer applies to what's left. We haven't re-checked it -- worth a look in Word before you commit.";
+  }
   const others = warning.suggestionIds.length - 1;
   const subject =
     others > 0
@@ -228,8 +262,8 @@ function SuggestionCard({
   suggestion: TailoringSuggestionDto;
   decision: Decision;
   onDecide: (next: Decision) => void;
-  /** This change's entry in `textBoxWarnings`, or null if it has none. */
-  textBoxWarning: TailoredResumeTextBoxWarningDto | null;
+  /** This change's entry in `liveTextBoxWarnings`, or null if it has none. */
+  textBoxWarning: LiveTextBoxWarning | null;
 }) {
   const relocated = suggestion.placement === "relocated";
   return (
@@ -247,6 +281,12 @@ function SuggestionCard({
         <div
           data-testid="textbox-fit-warning"
           data-borderline={textBoxWarning.borderline}
+          // Whether the figure this badge COULD have quoted is stale (see
+          // textBoxWarningCopy's own doc comment) -- a rejection narrowed
+          // the set this box's estimate was computed against. Exposed as
+          // its own attribute so a test can pin "no longer quotes a number"
+          // without parsing prose.
+          data-stale={textBoxWarning.suggestionIds.length < textBoxWarning.originalCount}
           className="mb-2 flex items-start gap-1.5 rounded-md bg-amber-500/15 px-2 py-1 text-xs text-amber-700 dark:text-amber-400"
         >
           <span aria-hidden="true">⚠</span>
@@ -649,14 +689,26 @@ export function TailoredResumeDialog({
    * follows its own instruction teaches her to ignore it. So a rejected
    * `suggestionId` is dropped from every warning's list HERE, client-side,
    * no extra request: a warning named by zero remaining ids disappears
-   * entirely, and one named by fewer ids updates its own "together with N
-   * other" count (see `textBoxWarningCopy`) to the changes actually still
-   * on the table.
+   * entirely.
+   *
+   * `originalCount` is captured BEFORE the filter runs and kept alongside
+   * the narrowed `suggestionIds`, which is what lets `textBoxWarningCopy`
+   * tell "still the full set the server estimated" apart from "narrowed by
+   * a rejection" -- A SECOND REGRESSION CAUGHT BY REVIEW, after F3: the
+   * first version of this narrowing let a lone survivor re-claim the
+   * ORIGINAL combined `overflowPt` as its own ("This change is estimated to
+   * run about 15.8pt..."), which is exactly the sole-quantified-
+   * responsibility claim F3 had just ruled out -- just reached by rejection
+   * instead of by a multi-change warning in the first place. See
+   * `textBoxWarningCopy`'s own doc comment for the fix: once narrowed, the
+   * pt figure is dropped rather than re-attributed, because it describes a
+   * set of changes that no longer exists.
    */
-  const liveTextBoxWarnings = useMemo(() => {
+  const liveTextBoxWarnings: LiveTextBoxWarning[] = useMemo(() => {
     return textBoxWarnings
       .map((warning) => ({
         ...warning,
+        originalCount: warning.suggestionIds.length,
         suggestionIds: warning.suggestionIds.filter((id) => decisions[id] !== "rejected"),
       }))
       .filter((warning) => warning.suggestionIds.length > 0);
@@ -673,7 +725,7 @@ export function TailoredResumeDialog({
    * decision gets made, not only in the summary banner above it.
    */
   const warningsBySuggestionId = useMemo(() => {
-    const map = new Map<string, TailoredResumeTextBoxWarningDto>();
+    const map = new Map<string, LiveTextBoxWarning>();
     for (const warning of liveTextBoxWarnings) {
       for (const suggestionId of warning.suggestionIds) {
         map.set(suggestionId, warning);

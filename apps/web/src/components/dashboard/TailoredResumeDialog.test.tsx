@@ -1244,7 +1244,7 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
     }
   });
 
-  it("tracks the user's OWN decision: rejecting the flagged card drops it from the banner and its badge, without a second request", async () => {
+  it("tracks the user's OWN decision WITHOUT re-attributing a shared figure to the survivor (review: the narrowing regression)", async () => {
     const suggestions = [
       makeSuggestion({
         suggestionId: "word/document.xml#1",
@@ -1306,14 +1306,22 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
     expect(
       within(cards[0] as HTMLElement).queryByTestId("textbox-fit-warning"),
     ).not.toBeInTheDocument();
-    // ...the banner now counts ONE change, not two...
+    // ...the banner still names ONE change still flagged for this box...
     expect(screen.getByTestId("textbox-fit-warnings-section")).toHaveTextContent("1 change");
-    // ...and the SURVIVING card's own copy no longer claims a co-responsible
-    // other -- there is only one change left on the table for this box, so
-    // it reads as sole responsibility again.
+    // ...and -- THE REGRESSION A RE-REVIEW CAUGHT -- the SURVIVING card's
+    // badge must NOT re-claim the ORIGINAL combined 15.8pt as its own sole,
+    // quantified contribution: that number was the server's estimate for
+    // BOTH changes together, never re-queried after the rejection, and the
+    // survivor's own individual share of it is unknown (and may be zero --
+    // the box might fit entirely on its own). So the figure is DROPPED, the
+    // card is marked stale, and "together with" -- which would misreport
+    // who it is still sharing the box with -- is gone too.
     const survivingBadge = within(cards[1] as HTMLElement).getByTestId("textbox-fit-warning");
-    expect(survivingBadge.textContent).toMatch(/^⚠This change is estimated to run about 15\.8pt/);
+    expect(survivingBadge).toHaveAttribute("data-stale", "true");
+    expect(survivingBadge.textContent).not.toMatch(/\d+(\.\d+)?pt\b/);
     expect(survivingBadge.textContent).not.toMatch(/together with/i);
+    expect(survivingBadge.textContent).toMatch(/since been rejected/i);
+    expect(survivingBadge.textContent).toMatch(/no longer applies/i);
 
     // Reject the SECOND (surviving) card too.
     fireEvent.click(within(cards[1] as HTMLElement).getByTestId("reject-suggestion-button"));
@@ -1328,6 +1336,142 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
     expect(vi.mocked(requestTailoredScoreProjection).mock.calls.length).toBe(
       requestCountBefore + 1,
     );
+  });
+
+  it("un-rejecting restores the original shared figure exactly, with no stale state left over", async () => {
+    const suggestions = [
+      makeSuggestion({
+        suggestionId: "word/document.xml#1",
+        requestedAnchor: anchor("Built things.", 1),
+        actualAnchor: anchor("Built things.", 1),
+      }),
+      makeSuggestion({
+        suggestionId: "word/document.xml#4",
+        requestedAnchor: anchor("Led a team.", 4),
+        actualAnchor: anchor("Led a team.", 4),
+        replacementText: "Led a team of six.",
+      }),
+    ];
+    vi.mocked(requestTailoringSuggestions).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        status: "suggested",
+        skippedReason: null,
+        positioning: null,
+        suggestions,
+        refusals: [],
+      },
+    });
+    const requestCountBefore = vi.mocked(requestTailoredScoreProjection).mock.calls.length;
+    vi.mocked(requestTailoredScoreProjection).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        currentScore: 61,
+        currentComponents: null,
+        projectedScore: null,
+        projectedComponents: null,
+        unavailableReason: "scoring_failed",
+        textBoxWarnings: [
+          {
+            suggestionIds: ["word/document.xml#1", "word/document.xml#4"],
+            borderline: false,
+            overflowPt: 15.8,
+          },
+        ],
+      },
+    });
+    render(<TailoredResumeDialog application={makeApplication()} onClose={() => {}} />);
+
+    await waitFor(() => expect(screen.getByTestId("pick-resume-button")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("pick-resume-button"));
+    await screen.findByTestId("textbox-fit-warnings-section");
+    const cards = screen.getAllByTestId("suggestion-card");
+
+    // Reject, confirm it goes stale (same shape the previous test pins)...
+    fireEvent.click(within(cards[0] as HTMLElement).getByTestId("reject-suggestion-button"));
+    expect(within(cards[1] as HTMLElement).getByTestId("textbox-fit-warning")).toHaveAttribute(
+      "data-stale",
+      "true",
+    );
+
+    // ...then un-reject (back to "pending") the same card.
+    fireEvent.click(within(cards[0] as HTMLElement).getByTestId("reject-suggestion-button"));
+
+    // BOTH badges are back, neither stale, and the ORIGINAL shared figure
+    // and phrasing are exactly restored -- no leftover state from having
+    // been narrowed and widened again.
+    expect(screen.getByTestId("textbox-fit-warnings-section")).toHaveTextContent("2 changes");
+    const restoredBadges = screen.getAllByTestId("textbox-fit-warning");
+    expect(restoredBadges).toHaveLength(2);
+    for (const badge of restoredBadges) {
+      expect(badge).toHaveAttribute("data-stale", "false");
+      expect(badge.textContent).toMatch(/together with 1 other in the same text box/i);
+      expect(badge.textContent).toMatch(/15\.8pt/);
+    }
+
+    // STILL no second request through any of this back-and-forth.
+    expect(vi.mocked(requestTailoredScoreProjection).mock.calls.length).toBe(
+      requestCountBefore + 1,
+    );
+  });
+
+  it("pluralizes the box count too, not just the change count, at two boxes", async () => {
+    const suggestions = [
+      makeSuggestion({
+        suggestionId: "word/document.xml#1",
+        requestedAnchor: anchor("Built things.", 1),
+        actualAnchor: anchor("Built things.", 1),
+      }),
+      makeSuggestion({
+        suggestionId: "word/document.xml#4",
+        requestedAnchor: anchor("Led a team.", 4),
+        actualAnchor: anchor("Led a team.", 4),
+        replacementText: "Led a team of six.",
+      }),
+    ];
+    vi.mocked(requestTailoringSuggestions).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        status: "suggested",
+        skippedReason: null,
+        positioning: null,
+        suggestions,
+        refusals: [],
+      },
+    });
+    vi.mocked(requestTailoredScoreProjection).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        currentScore: 61,
+        currentComponents: null,
+        projectedScore: null,
+        projectedComponents: null,
+        unavailableReason: "scoring_failed",
+        // TWO boxes, one change each -- the case the box-count "es" needs
+        // to actually render under, which no earlier test exercised.
+        textBoxWarnings: [
+          { suggestionIds: ["word/document.xml#1"], borderline: false, overflowPt: 5 },
+          { suggestionIds: ["word/document.xml#4"], borderline: false, overflowPt: 6 },
+        ],
+      },
+    });
+    render(<TailoredResumeDialog application={makeApplication()} onClose={() => {}} />);
+
+    await waitFor(() => expect(screen.getByTestId("pick-resume-button")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("pick-resume-button"));
+
+    const banner = await screen.findByTestId("textbox-fit-warnings-section");
+    expect(banner).toHaveTextContent("2 text boxes");
+    expect(banner).toHaveTextContent("2 changes");
+    expect(screen.getAllByTestId("textbox-fit-warning")).toHaveLength(2);
   });
 
   it("shows no layout warning at all when the server reports none -- the common case (no text boxes)", async () => {
