@@ -65,12 +65,21 @@ describe("338136c's insertion fixture", () => {
   });
 
   it("declares which requirements have evidence, and points each one at real content", () => {
-    // The authored split this ticket's metric rests on. 9 closable of 12 is
-    // not an incidental number: three requirements with NO evidence are in
-    // the posting on purpose, because the prompt is written to list those as
-    // gaps and write nothing for them, and a fixture without any of them
-    // cannot show that behaviour still working.
-    expect(INSERTION_CLOSABLE_REQUIREMENTS).toHaveLength(9);
+    // The authored split this ticket's metric rests on. 8 closable of 12 is
+    // not an incidental number: FOUR requirements with NO evidence are in the
+    // posting on purpose, because the prompt is written to list those as gaps
+    // and write nothing for them, and a fixture without any of them cannot
+    // show that behaviour still working.
+    //
+    // IT SAID 9 UNTIL THIS TICKET'S FABLE REVIEW, and the ninth was
+    // `ownership-scale` -- "ownership of a system other teams depended on",
+    // which this resume evidences nowhere, because no paragraph says another
+    // team depended on anything. The eval's own 0-of-16 acted-on figure for
+    // it was reported as a marker artefact when it was simply a requirement
+    // wrongly declared closable. The declaration moved; the resume and the
+    // posting did not (their bytes are unchanged, which is what keeps the
+    // recorded runs comparable).
+    expect(INSERTION_CLOSABLE_REQUIREMENTS).toHaveLength(8);
     expect(INSERTION_REQUIREMENTS).toHaveLength(12);
 
     for (const requirement of INSERTION_CLOSABLE_REQUIREMENTS) {
@@ -91,17 +100,36 @@ describe("338136c's insertion fixture", () => {
     }
   });
 
-  it("puts two requirements' only evidence on the same paragraph, so one change cannot close both", () => {
-    // THE CONSTRUCTED COLLISION -- see the fixture header's point 3. The
-    // prompt keeps at most one change per paragraph, so a reply that wants
-    // both of these from paragraph 8 has to express the second as a new
-    // bullet anchored elsewhere in that role. This is the one-change-per-
-    // paragraph constraint biting on purpose rather than by luck, and if a
-    // later edit to the fixture breaks it the eval quietly stops testing it.
-    const ledger = INSERTION_REQUIREMENTS.find((r) => r.id === "double-entry");
+  it("declares NO requirement that only an insertion could close, and says so", () => {
+    // THE LIMITATION THIS FIXTURE HAS, PINNED SO IT CANNOT BE FORGOTTEN AGAIN.
+    //
+    // It was built to contain a collision: two requirements whose only
+    // evidence is paragraph 8, so that one-change-per-paragraph would force
+    // the second to be a new bullet. Its fable review found that the second
+    // of that pair, `ownership-scale`, is not closable at all -- "other teams
+    // depended on it" is a fact this resume does not carry -- so the
+    // collision never existed and the mechanism was never exercised.
+    //
+    // What this asserts is the corrected state: every closable requirement
+    // has evidence, and NO TWO closable requirements share their only
+    // evidence paragraph. So a reword is available for each of them
+    // independently, and any zero-insertion result measured here is a result
+    // about a resume where rewording was always an option -- never about one
+    // where it was not. A later ticket that builds the forcing case will fail
+    // this test, which is the point: it should have to say so out loud.
+    for (const requirement of INSERTION_CLOSABLE_REQUIREMENTS) {
+      expect(`${requirement.id}: ${requirement.evidence.length > 0}`).toBe(
+        `${requirement.id}: true`,
+      );
+    }
+    const soleEvidence = INSERTION_CLOSABLE_REQUIREMENTS.filter(
+      (requirement) => requirement.evidence.length === 1,
+    ).map((requirement) => requirement.evidence[0]);
+    expect(soleEvidence).toHaveLength(new Set(soleEvidence).size);
+    // And the requirement that was wrongly declared closable stays declared
+    // as what it is, so the 0-of-16 figure keeps its explanation.
     const scale = INSERTION_REQUIREMENTS.find((r) => r.id === "ownership-scale");
-    expect(ledger?.evidence).toContain(8);
-    expect(scale?.evidence).toEqual([8]);
+    expect(scale?.evidence).toEqual([]);
   });
 
   it("is denser than 35868e6's fixture, which is the reason it exists", () => {

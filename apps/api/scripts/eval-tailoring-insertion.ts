@@ -384,42 +384,81 @@ const ADDITION_ECONOMY = [
 ].join("\n");
 
 /**
- * ADDITION_ECONOMY WITH ONE CLAUSE TAKEN OUT, and the clause matters more than
- * its length suggests.
+ * ADDITION_ECONOMY CARRIES TWO SEPARABLE SENTENCES, AND THE FIRST ATTEMPT TO
+ * SPLIT THEM CHANGED BOTH AT ONCE.
  *
- * ADDITION_ECONOMY changed several things at once and produced an insertion,
- * which is exactly the situation where you cannot say what did it. One of the
- * things it changed REVERSES A DECISION ANOTHER TICKET MADE DELIBERATELY: the
- * clause "it is one of several things one line mentions in passing" tells the
- * model to lift a detail out of a line that carries several, which is the
- * move 63dc09e banned and pinned with a test
- * (`expect(TAILORING_PREAMBLE).not.toMatch(/crowded bullet/)`). Its reason is
- * still live: under stands-alone approval, a new line carrying a detail from a
- * paragraph that STAYS leaves the detail in both places whenever only the
- * insertion is approved.
+ * ADDITION_ECONOMY produced an insertion where every other non-forcing variant
+ * produced none, so the question is WHICH of its sentences did it. Two are
+ * candidates, and they have very different consequences:
  *
- * Writing a variant that avoids the banned PHRASE while making the banned
- * RECOMMENDATION would be the same reversal with the evidence hidden. So this
- * variant removes the clause instead and measures whether the rest of the
- * economy framing is enough on its own.
+ *  - CROWDED: "or it is one of several things one line mentions in passing".
+ *    This tells the model to lift a detail out of a line that carries several,
+ *    which is the recommendation 63dc09e banned and pinned with
+ *    `expect(TAILORING_PREAMBLE).not.toMatch(/crowded bullet/)`. Shipping it
+ *    REVERSES that ticket, and 63dc09e's reason is still live: under
+ *    stands-alone approval a new line carrying a detail from a paragraph that
+ *    STAYS leaves the detail in both places whenever only the insertion is
+ *    approved.
+ *  - ANTI_REWORD: "and a reword that squeezes it into a line about something
+ *    else is usually the worse one". This is the only sentence in any variant
+ *    that says a reword can be the WORSE move, and it reverses nothing.
+ *
+ * THE FIRST SPLIT WAS CONFOUNDED AND THIS COMMENT IS ITS CORRECTION.
+ * `addition-economy-narrow` removed BOTH sentences and got 0 in 2 of 2, and
+ * that was reported as attributing the effect to CROWDED. It does not: it
+ * cannot separate the two. It is worse than that, and the reviewer who found
+ * it also found why -- NARROW KEPT the licence covering the only insertion
+ * ever observed ("it is in the role's own summary line above them -- a new
+ * bullet in that role is usually the better change"), since all three
+ * insertions re-word paragraph 8, which IS that role's summary line. So the
+ * narrow variant still licensed the observed insertion and the model declined
+ * anyway, which points at ANTI_REWORD at least as strongly.
+ *
+ * SO THE SPLIT IS RUN AS A 2x2 AND NOT AS ONE CELL. ADDITION_ECONOMY is
+ * both-present and `addition-economy-narrow` is both-absent; the two variants
+ * below are the missing diagonals. Only a design that varies one sentence at a
+ * time can say which one buys the insertion, and only that answer says whether
+ * the decision in front of Nicole reverses 63dc09e or not.
  */
-const ADDITION_ECONOMY_NARROW = ADDITION_ECONOMY.replace(
-  [
-    "posting asks for and none of that role's BULLETS is about it -- it is in the role's summary",
-    "line, or it is one of several things one line mentions in passing -- a new bullet in that",
-    "role is usually the better change, and a reword that squeezes it into a line about something",
-    "else is usually the worse one.",
-  ].join("\n"),
-  [
-    "posting asks for and none of that role's BULLETS is about it -- it is in the role's own",
-    "summary line above them -- a new bullet in that role is usually the better change.",
-  ].join("\n"),
-);
-if (ADDITION_ECONOMY_NARROW === ADDITION_ECONOMY) {
-  throw new Error(
-    "prompt surgery found nothing to replace: ADDITION_ECONOMY's crowded-line clause",
-  );
+const CROWDED_AND_ANTI_REWORD = [
+  "posting asks for and none of that role's BULLETS is about it -- it is in the role's summary",
+  "line, or it is one of several things one line mentions in passing -- a new bullet in that",
+  "role is usually the better change, and a reword that squeezes it into a line about something",
+  "else is usually the worse one.",
+].join("\n");
+
+/** Both sentences gone. The original (confounded) narrow variant. */
+const NEITHER_SENTENCE = [
+  "posting asks for and none of that role's BULLETS is about it -- it is in the role's own",
+  "summary line above them -- a new bullet in that role is usually the better change.",
+].join("\n");
+
+/** CROWDED removed, ANTI_REWORD kept verbatim. */
+const ANTI_REWORD_ONLY = [
+  "posting asks for and none of that role's BULLETS is about it -- it is in the role's summary",
+  "line -- a new bullet in that role is usually the better change, and a reword that squeezes",
+  "it into a line about something else is usually the worse one.",
+].join("\n");
+
+/** ANTI_REWORD removed, CROWDED kept verbatim. */
+const CROWDED_ONLY = [
+  "posting asks for and none of that role's BULLETS is about it -- it is in the role's summary",
+  "line, or it is one of several things one line mentions in passing -- a new bullet in that",
+  "role is usually the better change.",
+].join("\n");
+
+function economyWith(replacement: string, label: string): string {
+  if (!ADDITION_ECONOMY.includes(CROWDED_AND_ANTI_REWORD)) {
+    throw new Error("prompt surgery found nothing to replace: ADDITION_ECONOMY's two sentences");
+  }
+  const built = ADDITION_ECONOMY.replace(CROWDED_AND_ANTI_REWORD, replacement);
+  if (built === ADDITION_ECONOMY) throw new Error(`prompt surgery changed nothing: ${label}`);
+  return built;
 }
+
+const ADDITION_ECONOMY_NARROW = economyWith(NEITHER_SENTENCE, "neither sentence");
+const ADDITION_ECONOMY_ANTI_REWORD_ONLY = economyWith(ANTI_REWORD_ONLY, "anti-reword only");
+const ADDITION_ECONOMY_CROWDED_ONLY = economyWith(CROWDED_ONLY, "crowded only");
 
 function buildVariants(): Variant[] {
   const schema = TAILORING_SCHEMA as unknown as JsonSchema;
@@ -561,12 +600,33 @@ function buildVariants(): Variant[] {
     },
     {
       id: "addition-economy-narrow",
-      tests:
-        "the same economy framing MINUS the clause that reverses 63dc09e's crowded-line decision",
+      tests: "the economy framing minus BOTH separable sentences (the confounded first split)",
       preamble: mustReplace(
         TAILORING_PREAMBLE,
         BEFORE_CHOOSING_CHANGES,
         `${ADDITION_ECONOMY_NARROW}\n\n${BEFORE_CHOOSING_CHANGES}`,
+      ),
+      schema,
+      lengthConstraint: BOUNDED,
+    },
+    {
+      id: "economy-anti-reword-only",
+      tests: "63dc09e's crowded-line clause removed, the anti-reword sentence KEPT",
+      preamble: mustReplace(
+        TAILORING_PREAMBLE,
+        BEFORE_CHOOSING_CHANGES,
+        `${ADDITION_ECONOMY_ANTI_REWORD_ONLY}\n\n${BEFORE_CHOOSING_CHANGES}`,
+      ),
+      schema,
+      lengthConstraint: BOUNDED,
+    },
+    {
+      id: "economy-crowded-only",
+      tests: "the anti-reword sentence removed, 63dc09e's crowded-line clause KEPT",
+      preamble: mustReplace(
+        TAILORING_PREAMBLE,
+        BEFORE_CHOOSING_CHANGES,
+        `${ADDITION_ECONOMY_CROWDED_ONLY}\n\n${BEFORE_CHOOSING_CHANGES}`,
       ),
       schema,
       lengthConstraint: BOUNDED,

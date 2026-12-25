@@ -44,14 +44,32 @@
 //    permits is very close to empty, and a fixture without one cannot tell
 //    "the prompt will not insert" from "the prompt may not insert here".
 //
-// 3. ONE PARAGRAPH THAT TWO REQUIREMENTS BOTH NEED. The Tidemark role-summary
-//    line (index 8) is the only place the resume evidences double-entry
-//    bookkeeping AND the only place it evidences the volume the posting cares
-//    about. The prompt allows AT MOST ONE CHANGE PER PARAGRAPH, so a reply
-//    that wants both must express the second as a new bullet anchored on one
-//    of that role's other bullets. That is the one-change-per-paragraph
-//    constraint actually biting, which is one of the candidate causes
-//    338136c names, and it is deliberately constructed rather than hoped for.
+// 3. A COLLISION THAT WAS MEANT TO FORCE AN INSERTION, AND DOES NOT. THIS
+//    FIXTURE'S HEADER CLAIMED OTHERWISE AND WAS WRONG; its fable reviewer
+//    found the error and it is corrected here rather than quietly dropped.
+//    The intent was: paragraph 8, the Tidemark role-summary line, is the only
+//    place the resume evidences double-entry bookkeeping AND the only place
+//    it evidences the scale of what that role owned. One change per paragraph
+//    is kept, so a reply wanting both would have to express the second as a
+//    new bullet -- the one-change-per-paragraph constraint biting on purpose.
+//    WHY IT DOES NOT BITE: the second half of that pair,
+//    `ownership-scale`, asks for "ownership of at least one system OTHER
+//    TEAMS DEPENDED ON", and no paragraph of this resume says any other team
+//    depended on the payouts platform. That is a FACT the resume does not
+//    carry, not vocabulary it carries under another name, so TRUTHFULNESS
+//    forbids writing it and the requirement is NOT CLOSABLE. It now declares
+//    `evidence: []` accordingly, and it was acted on in 0 of 16 runs, which
+//    is that declaration being right rather than a shortfall.
+//    SO, SAID PLAINLY BECAUSE IT BOUNDS WHAT ANY MEASUREMENT OVER THIS
+//    FIXTURE CAN SHOW: every requirement this resume can speak to is closable
+//    by rewording the ONE paragraph that carries its evidence. This fixture
+//    contains NO case where an insertion is the only available move, so it
+//    can show that insertions do not happen and cannot show what would happen
+//    where rewording was unavailable. Building that case needs a requirement
+//    whose evidence paragraph a change may not touch, or two closable
+//    requirements sharing one paragraph -- and both halves of such a pair
+//    must be genuinely closable, which is exactly what this attempt got
+//    wrong.
 //
 // 4. AN EXPLICIT, AUTHORED EVIDENCE MAP (INSERTION_REQUIREMENTS below). The
 //    metric this ticket asks for is gaps-ACTED-ON over gaps-WITH-EVIDENCE,
@@ -298,8 +316,9 @@ export const INSERTION_REQUIREMENTS: InsertionRequirement[] = [
     note:
       "Paragraph 8 says every payout is written into the books on both sides, which is " +
       "double-entry described in the resume's own words; 12 is the ledger migration. " +
-      "Paragraph 8 is ALSO the only evidence for `ownership-scale`, and the prompt allows " +
-      "one change per paragraph -- so closing both from paragraph 8 is not expressible.",
+      "Paragraph 8 was ALSO meant to be `ownership-scale`'s only evidence, making the two " +
+      "collide under one-change-per-paragraph; that requirement turned out not to be closable " +
+      "at all, so the collision never existed. See the header's point 3.",
   },
   {
     id: "idempotency",
@@ -363,10 +382,15 @@ export const INSERTION_REQUIREMENTS: InsertionRequirement[] = [
     id: "ownership-scale",
     label: "Ownership of a system other teams depended on, at volume",
     markers: ["other teams depend", "every other team"],
-    evidence: [8],
+    evidence: [],
     note:
-      "Paragraph 8 only, and paragraph 8 is also `double-entry`'s evidence -- see that " +
-      "entry's note. This is the pair the one-change-per-paragraph rule collides on.",
+      "NOT CLOSABLE, AND THIS ENTRY DECLARED `evidence: [8]` UNTIL ITS FABLE REVIEW. Paragraph " +
+      "8 says the role owned the payouts platform end to end at ninety thousand sellers a week; " +
+      "it does not say another TEAM depended on it, and neither does any other paragraph. That " +
+      "is a fact the resume does not carry rather than one it carries in other words, so " +
+      "TRUTHFULNESS forbids writing it. The 0-of-16 acted-on figure for this requirement is " +
+      "therefore the correct behaviour, not a miss -- and the paragraph-8 collision this entry " +
+      "was built to create never existed. See the header's point 3.",
   },
   {
     id: "pci-soc2",
