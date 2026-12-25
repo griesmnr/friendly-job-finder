@@ -941,6 +941,133 @@ describe("POST /email-import/scan", () => {
     expect(unchanged.threadId).toBe("thread-A");
   });
 
+  // --------------------------------------------------------------------
+  // Ticket fdeb402: a NUL byte (U+0000) in Gmail-derived content must not
+  // 500 the scan, and a Postgres error on this path must log its SQLSTATE.
+  // Driven through the REAL route and the REAL write path to REAL Postgres
+  // -- not a unit test over a sanitiser in isolation -- because the defect
+  // was that the wiring from message to INSERT had no sanitiser in it at
+  // all, and a test that built its own already-clean input would never
+  // have exercised that wiring.
+  // --------------------------------------------------------------------
+
+  it("ticket fdeb402: a NUL byte in the From header does not 500 the scan, and is stripped before storage", async () => {
+    const h = await harness([
+      {
+        id: "m-nul-sender",
+        sender: "Acme Careers <careers@acme.example>\u0000",
+        subject: "We received your application",
+        receivedAt: daysBefore(3),
+        reading: confirmationReading("Acme", "Backend Engineer"),
+      },
+    ]);
+
+    const response = await scan(h);
+
+    expect(response.statusCode).toBe(201);
+    const body = response.json() as ScanJson;
+    expect(body.createdApplications).toHaveLength(1);
+    expect(body.createdApplications[0]).toMatchObject({
+      company: "Acme",
+      role: "Backend Engineer",
+    });
+
+    const stored = await pool.query<{ sender: string; sender_domain: string | null }>(
+      "SELECT sender, sender_domain FROM email_import_messages WHERE user_id = $1 AND gmail_message_id = $2",
+      [h.userId, "m-nul-sender"],
+    );
+    expect(stored.rows).toHaveLength(1);
+    expect(stored.rows[0].sender).toBe("Acme Careers <careers@acme.example>");
+    expect(stored.rows[0].sender.includes("\u0000")).toBe(false);
+    expect(stored.rows[0].sender_domain).toBe("acme.example");
+  });
+
+  it("ticket fdeb402: NUL bytes in the classifier's company and role are stripped before storage", async () => {
+    const h = await harness([
+      {
+        id: "m-nul-fields",
+        sender: "careers@beta.example",
+        subject: "Your application to Beta",
+        receivedAt: daysBefore(3),
+        reading: confirmationReading("Be\u0000ta Corp", "Senior\u0000 Engineer"),
+      },
+    ]);
+
+    const response = await scan(h);
+
+    expect(response.statusCode).toBe(201);
+    const body = response.json() as ScanJson;
+    expect(body.createdApplications).toHaveLength(1);
+    expect(body.createdApplications[0]).toMatchObject({
+      company: "Beta Corp",
+      role: "Senior Engineer",
+    });
+
+    const stored = await pool.query<{ company: string | null; role: string | null }>(
+      "SELECT company, role FROM email_import_messages WHERE user_id = $1 AND gmail_message_id = $2",
+      [h.userId, "m-nul-fields"],
+    );
+    expect(stored.rows).toEqual([{ company: "Beta Corp", role: "Senior Engineer" }]);
+  });
+
+  it('ticket fdeb402: a Postgres error raised on this path logs its SQLSTATE and constraint, not just the word "error"', async () => {
+    // A MISBEHAVING CLASSIFIER, not the real one: an "application" verdict
+    // naming no company at all, which decideFromReading itself can never
+    // produce (EmailApplicationVerdict's own comment -- "Non-null by
+    // construction: an application verdict without a company is
+    // `uncertain` with reason `no_company` instead"). This is exactly the
+    // shape email_import_messages_application_fields_check exists to
+    // refuse, so it reaches recordEmailImportVerdict's INSERT as a real
+    // 23514 from real Postgres -- the same shape as search-run.test.ts's
+    // "a NOT NULL violation from a misbehaving adapter".
+    const brokenClassifier: EmailApplicationClassifier = {
+      async classify(): Promise<EmailClassifierOutcome> {
+        return {
+          status: "classified",
+          verdict: {
+            verdict: "application",
+            category: "application_confirmation",
+            applicationConfidence: 90,
+            categoryConfidence: distribution({ application_confirmation: 90, other: 10 }),
+            company: null as unknown as string,
+            role: "Support Engineer",
+            evidence: EVIDENCE_SENTINEL,
+          },
+        };
+      },
+    };
+    const h = await harness(
+      [
+        {
+          id: "m-broken",
+          sender: "careers@gamma.example",
+          subject: "Your application to Gamma",
+          receivedAt: daysBefore(3),
+          reading: confirmationReading("Gamma", "Support Engineer"),
+        },
+      ],
+      { classifier: brokenClassifier },
+    );
+    const errorSpy = vi.spyOn(h.app.log, "error");
+
+    const response = await scan(h);
+
+    expect(response.statusCode).toBe(500);
+    expect(response.json()).toEqual({
+      error: "email_import_failed",
+      message:
+        "The email import could not be completed. Nothing was lost -- the scan can be resumed.",
+    });
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        errorName: "error",
+        code: "23514",
+        constraint: "email_import_messages_application_fields_check",
+      }),
+      "email import: unexpected failure",
+    );
+  });
+
   it("requires a session", async () => {
     const h = await harness(MIXED_MAILBOX);
     const response = await h.app.inject({

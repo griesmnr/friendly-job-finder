@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { DatabaseError } from "pg";
 import { requireSession } from "../../auth/session.js";
 import { GoogleOAuthNotConfiguredError } from "../../integrations/google/config.js";
 import { GmailError, GoogleReauthRequiredError } from "../../integrations/google/gmail/client.js";
@@ -286,6 +287,29 @@ function failure(request: FastifyRequest, reply: FastifyReply, err: unknown): Fa
     return reply.code(502).send({
       error: "classifier_failed",
       message: "An email could not be classified just now. The scan can be resumed.",
+    } satisfies ErrorBody);
+  }
+
+  // TICKET fdeb402: a pg `DatabaseError`'s `.name` is the literal string
+  // "error" (see errorName above), so without this branch a deadlock
+  // (40P01), a foreign-key violation (23503), a CHECK violation (23514) and
+  // a NOT NULL violation (23502) were all indistinguishable in the log --
+  // "unexpected failure" and nothing else. `code` is the SQLSTATE and is
+  // always present on a real DatabaseError; `constraint` is only set when
+  // the violation was a constraint (not, say, a deadlock), hence the
+  // `undefined` default rather than a required field. Neither is
+  // mailbox content -- both are Postgres' own fixed vocabulary for what it
+  // rejected, exactly like `reason` on the EmailClassificationError branch
+  // above.
+  if (err instanceof DatabaseError) {
+    request.log.error(
+      { errorName, code: err.code, constraint: err.constraint },
+      "email import: unexpected failure",
+    );
+    return reply.code(500).send({
+      error: "email_import_failed",
+      message:
+        "The email import could not be completed. Nothing was lost -- the scan can be resumed.",
     } satisfies ErrorBody);
   }
 
