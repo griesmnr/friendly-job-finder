@@ -303,6 +303,44 @@ describe("the score projection: text-box layout warnings (ticket a59f5e9)", () =
     }
   });
 
+  it("does NOT attribute a change outside the box, even when it is approved alongside one that is inside it", async () => {
+    // Paragraph 1: "Name", inside the box. Paragraph 2: "Role", inside the
+    // box -- the one that overflows it. Paragraph 3: "Experience", OUTSIDE
+    // the box entirely, also approved in the same request. If attribution
+    // ever stopped checking box membership (e.g. attributed every applied
+    // change rather than just the ones inside THIS box), this would catch
+    // it: #3 must never appear in the warning's suggestionIds.
+    const bytes = buildTestDocxWithBody(
+      `<w:p><w:r>${textBoxDrawing({
+        heightEmu: 1270000,
+        autofit: "<a:noAutofit/>",
+        content: `${p("Name")}${p("Role")}`,
+      })}</w:r></w:p>${p("Experience")}`,
+    );
+    const fixture = await seedUserWithResume("mixed-in-and-out-of-box@example.test", bytes);
+    const app = projectionApp();
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: `/applications/${fixture.applicationId}/tailored-resume/score-projection`,
+        headers: { cookie: fixture.cookie },
+        payload: {
+          resumeId: fixture.resumeId,
+          approved: [
+            suggestion(2, "Role", LONG_HEADLINE),
+            suggestion(3, "Experience", "Ran the billing platform's on-call rotation."),
+          ],
+        },
+      });
+      expect(response.statusCode).toBe(200);
+      const body = response.json<TailoredScoreProjectionResponse>();
+      expect(body.textBoxWarnings).toHaveLength(1);
+      expect(body.textBoxWarnings[0]?.suggestionIds).toEqual([`${DOCUMENT_XML_PART}#2`]);
+    } finally {
+      await app.close();
+    }
+  });
+
   it("is present whether scoring succeeds, fails, or is switched off -- it is read off the same written bytes", async () => {
     // Same two-paragraph box as the first test above -- genuinely
     // overflows after the edit, so this proves textBoxWarnings survives
