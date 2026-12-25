@@ -757,7 +757,7 @@ function assertNoPreferenceMatchesPreA04c2fa(withoutPreference: string): void {
   const digest = sha256(withoutPreference);
   if (digest !== PRE_A04C2FA_PREAMBLE_SHA256) {
     throw new Error(
-      `anchor-preference-removed is NOT 645fe5b's prompt: sha256 ${digest} != ${PRE_A04C2FA_PREAMBLE_SHA256}. The ANCHOR_PREFERENCE literal in this file has drifted from the block tailoring.ts ships, so the arm would be measuring a prompt that never existed.`,
+      `anchor-preference-removed is NOT 645fe5b's prompt: sha256 ${digest} != ${PRE_A04C2FA_PREAMBLE_SHA256}. Either the ANCHOR_PREFERENCE literal here has drifted from the block tailoring.ts ships, or TAILORING_PREAMBLE changed somewhere ELSE since 645fe5b -- measured both ways, a preamble edit outside the block trips this too. Either way the arm would be measuring a prompt that never existed.`,
     );
   }
 }
