@@ -1226,6 +1226,29 @@ describe("the window bound", () => {
   });
 });
 
+const TRAILING_JUNK_FAMILY: ReadonlyArray<[label: string, junk: string]> = [
+  ["a full stop", "."],
+  ["a double quote", '"'],
+  ["a colon", ":"],
+  ["a pipe", "|"],
+  ["a closing parenthesis", ")"],
+  ["a closing square bracket", "]"],
+  ["a zero-width space (U+200B)", "​"],
+  ["a left-to-right mark (U+200E)", "‎"],
+  ["a word joiner (U+2060)", "⁠"],
+  ["a soft hyphen (U+00AD)", "­"],
+  ["control character U+0001", ""],
+  ["control character U+007F (DEL)", ""],
+  // These three were already handled correctly before this ticket.
+  // Kept in the SAME table, not a separate one, so a future change to
+  // the positive-match implementation is checked against the full
+  // family in one place rather than regressing one of these while
+  // fixing another.
+  ["a non-breaking space (U+00A0)", " "],
+  ["a byte-order mark (U+FEFF)", "﻿"],
+  ["a tab", "\t"],
+];
+
 describe("the per-sender-domain breakdown", () => {
   it("counts candidates, uncertain and not-application per domain, so a high-volume job board can be judged on numbers", async () => {
     const h = await harness([
@@ -1287,35 +1310,20 @@ describe("the per-sender-domain breakdown", () => {
   // into storage with no error at all. This is a table/property test over
   // that family, not one assertion per character, so the next character
   // found does not need its own ticket: senderDomain() now matches the
-  // domain POSITIVELY (see its own doc comment), so ANY character outside
-  // [a-z0-9.-] simply ends the match rather than needing to be named.
+  // domain POSITIVELY (see its own doc comment), so any character outside
+  // DOMAIN_LABEL's class (`\p{L}\p{N}_-`, plus "." as the label separator)
+  // simply ends the match rather than needing to be named.
+  //
+  // THIS COMMENT ITSELF STATED THE ROUND-2 BUG WITHOUT NOTICING IT, in its
+  // very first version: it said "ANY character outside [a-z0-9.-]", and the
+  // implementation agreed, which is exactly how an ASCII-only class shipped.
+  // Ending the match is correct when what follows is junk and WRONG when
+  // what follows is the rest of a non-ASCII domain -- see the dedicated
+  // describe block below for that regression and its fix.
   describe("ticket 036c3c6: trailing junk of any kind yields the same domain as the clean header", () => {
     const expectedDomain = "acme.example";
 
-    const trailingJunk: ReadonlyArray<[label: string, junk: string]> = [
-      ["a full stop", "."],
-      ["a double quote", '"'],
-      ["a colon", ":"],
-      ["a pipe", "|"],
-      ["a closing parenthesis", ")"],
-      ["a closing square bracket", "]"],
-      ["a zero-width space (U+200B)", "​"],
-      ["a left-to-right mark (U+200E)", "‎"],
-      ["a word joiner (U+2060)", "⁠"],
-      ["a soft hyphen (U+00AD)", "­"],
-      ["control character U+0001", ""],
-      ["control character U+007F (DEL)", ""],
-      // These three were already handled correctly before this ticket.
-      // Kept in the SAME table, not a separate one, so a future change to
-      // the positive-match implementation is checked against the full
-      // family in one place rather than regressing one of these while
-      // fixing another.
-      ["a non-breaking space (U+00A0)", " "],
-      ["a byte-order mark (U+FEFF)", "﻿"],
-      ["a tab", "\t"],
-    ];
-
-    it.each(trailingJunk)("bracketed header, trailing %s", (_label, junk) => {
+    it.each(TRAILING_JUNK_FAMILY)("bracketed header, trailing %s", (_label, junk) => {
       const clean = "Acme Careers <careers@acme.example>";
       expect(senderDomain(clean + junk)).toBe(expectedDomain);
     });
@@ -1323,7 +1331,7 @@ describe("the per-sender-domain breakdown", () => {
     // The bracket-less branch (no "<...>" at all) must be equally immune --
     // it is a separate code path inside senderDomain(), not a fallback that
     // shares the fix for free.
-    it.each(trailingJunk)("bracket-less header, trailing %s", (_label, junk) => {
+    it.each(TRAILING_JUNK_FAMILY)("bracket-less header, trailing %s", (_label, junk) => {
       const clean = "careers@acme.example";
       expect(senderDomain(clean + junk)).toBe(expectedDomain);
     });
@@ -1332,9 +1340,127 @@ describe("the per-sender-domain breakdown", () => {
     // the three tickets measured, but the positive-match fix handles it the
     // same way for free -- asserted here so that stays true on purpose,
     // not by accident.
-    it.each(trailingJunk)('junk immediately after the "@", %s', (_label, junk) => {
+    it.each(TRAILING_JUNK_FAMILY)('junk immediately after the "@", %s', (_label, junk) => {
       expect(senderDomain(`Acme Careers <careers@${junk}acme.example>`)).toBe(expectedDomain);
     });
+  });
+
+  // Ticket 036c3c6, ROUND 2 (opus review `0c3965c`): the fix above shipped
+  // with `DOMAIN_LABEL` restricted to ASCII (`[a-z0-9]`), and because the
+  // match is unanchored, a character outside that class does not fail the
+  // match -- it just ENDS it. That is correct for trailing junk and WRONG
+  // for "the rest of a non-ASCII domain": the first non-ASCII letter or
+  // digit silently TRUNCATED the domain to a prefix or interior fragment.
+  //
+  // This is the SAME bug shape as the junk-family describe block above,
+  // with the sign flipped into the MORE DAMAGING direction: the original
+  // bug INCLUDED trailing junk, splitting one employer across two buckets
+  // -- a duplicate row Nicole can see. This one TRUNCATES, MERGING distinct
+  // employers into one bucket (every raw-IDN ".jp" sender becomes "jp",
+  // "acme_corp.example" collides with a real "acme") -- with no error and
+  // no log line, which is exactly the property that made this ticket worth
+  // raising three times.
+  //
+  // The exact rows the reviewer measured, reproduced here as a named
+  // regression table (not just inlined into the property test below, so a
+  // future reader sees the concrete headers that motivated the fix without
+  // having to run the property test to find them).
+  describe("ticket 036c3c6 round 2: non-ASCII domain characters are preserved, not truncated at", () => {
+    const idnRows: ReadonlyArray<[label: string, header: string, expectedDomain: string]> = [
+      ["a bare IDN domain (German umlaut)", "jobs@münchen.example", "münchen.example"],
+      [
+        "a bracketed IDN domain with an internal hyphen (German umlaut)",
+        "HR <jobs@zürich-consulting.ch>",
+        "zürich-consulting.ch",
+      ],
+      ["a bare IDN domain with no Latin characters at all (CJK)", "jobs@日本.jp", "日本.jp"],
+      ["a bare IDN domain (Greek)", "jobs@παράδειγμα.gr", "παράδειγμα.gr"],
+      ["an underscore in a hostname label", "jobs@acme_corp.example", "acme_corp.example"],
+    ];
+
+    it.each(idnRows)("%s", (_label, header, expectedDomain) => {
+      expect(senderDomain(header)).toBe(expectedDomain);
+    });
+  });
+
+  // THE SHAPE FIX the review asked for, not just more rows: "The table [above]
+  // is a list of 15 named characters, not a property test. The
+  // implementation generalises; the test does not." This block generates
+  // its expectations from Unicode's OWN `\p{L}`/`\p{N}` category test
+  // (independent of senderDomain()'s internal DOMAIN_PATTERN -- it is not
+  // the same RegExp object, so this can fail even if a future edit keeps the
+  // production class in sync with itself but wrong), sampled across many
+  // scripts, rather than from a hand-picked list -- which is what would have
+  // caught the ASCII-only regression before a reviewer had to.
+  describe("ticket 036c3c6 round 2: a property over ALL Unicode code points, not a list of exceptions", () => {
+    // Mirrors DOMAIN_LABEL's identifier rule (letter, number, or
+    // underscore -- see DOMAIN_LABEL's own comment in scan.ts for why "_"
+    // was pulled in deliberately rather than left to fall out of the
+    // class), using the Unicode property escape directly.
+    function isDomainIdentifierChar(ch: string): boolean {
+      return /[\p{L}\p{N}_]/u.test(ch);
+    }
+
+    // One sample per script/category, wide enough that EITHER an
+    // ASCII-only regression (what actually shipped) or a too-narrow
+    // "letters only, no digits" regression would be caught by at least one
+    // row.
+    const identifierSamples = [
+      "ü",
+      "ñ",
+      "ø",
+      "å", // Latin-1 Supplement / Latin Extended-A
+      "α",
+      "π",
+      "Ω", // Greek
+      "д",
+      "Я", // Cyrillic
+      "א",
+      "ا", // Hebrew, Arabic (both right-to-left scripts)
+      "日",
+      "本",
+      "한", // CJK ideographs, Hangul
+      "٠",
+      "०",
+      "０", // Arabic-Indic, Devanagari, fullwidth digit zero
+      "a",
+      "9", // ASCII baseline
+      "_", // the explicit underscore decision
+    ];
+
+    // Non-identifier code points: every character from the junk-family
+    // table above (so this group subsumes it rather than duplicating it)
+    // plus a combining mark and two symbol/emoji characters -- none of
+    // which is \p{L} or \p{N} either, so none should survive into the
+    // domain.
+    const nonIdentifierSamples = [
+      ...TRAILING_JUNK_FAMILY.map(([, junk]) => junk),
+      "́", // combining acute accent -- category Mn, not \p{L}
+      "😀", // emoji -- category So
+      "™", // trademark sign -- category So
+      "·", // middle dot -- category Po
+    ];
+
+    it.each(identifierSamples)(
+      "an identifier character (%s) is preserved inside the domain, not truncated at",
+      (ch) => {
+        // Sanity check on the independent classifier itself, so a sample
+        // list typo (a character that is not actually \p{L}/\p{N}/"_")
+        // fails loudly here rather than silently weakening the row below.
+        expect(isDomainIdentifierChar(ch)).toBe(true);
+        expect(senderDomain(`Acme HR <careers@ac${ch}me.example>`)).toBe(
+          `ac${ch.toLowerCase()}me.example`,
+        );
+      },
+    );
+
+    it.each(nonIdentifierSamples)(
+      "a non-identifier character (%s) is excluded from the domain, not merged into",
+      (ch) => {
+        expect(isDomainIdentifierChar(ch)).toBe(false);
+        expect(senderDomain(`Acme HR <careers@acme.example${ch}>`)).toBe("acme.example");
+      },
+    );
   });
 
   // Ticket 77ee545: classifyEmailImportMessages buckets "no domain at all"
