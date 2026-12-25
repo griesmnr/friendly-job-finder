@@ -1000,10 +1000,23 @@ export function TailoredResumeDialog({
               data-testid="tailoring-done"
             >
               <p className="text-sm font-medium">Your tailored resume is ready.</p>
+              {/*
+                Ticket 8b352c9: no `download` attribute, and the label no
+                longer names a file. `phase.fileName` is the stale, stored
+                `<source>-tailored.docx` name from before 3387ba3 -- the
+                server now sends the real, differentiated
+                `<Company>-<Role>.docx` name only via Content-Disposition on
+                GET .../tailored-resume/file, not in any field this dialog
+                has. Telling the user "Download resume-tailored.docx" and
+                then handing them a different file is worse than saying
+                nothing. `phase.fileUrl` is a same-origin GET to that plain
+                server route (tailoredResumeFileUrl), never a blob/object
+                URL, so leaving the attribute off just lets the header govern
+                -- nothing here can disagree with it because nothing here
+                says a name at all.
+              */}
               <Button asChild data-testid="download-tailored-resume-link">
-                <a href={phase.fileUrl} download={phase.fileName}>
-                  Download {phase.fileName}
-                </a>
+                <a href={phase.fileUrl}>Download</a>
               </Button>
             </div>
           ) : null}

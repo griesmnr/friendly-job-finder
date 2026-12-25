@@ -3375,9 +3375,22 @@ export function ApplicationRow({
               ? "Tailored"
               : `Tailored, ${tailoredResume.matchScore}%`}
           </span>
+          {/*
+            Ticket 8b352c9: no `download` attribute here. One used to carry
+            `tailoredResume.fileName` -- the stale, undifferentiated
+            `<source>-tailored.docx` name from before 3387ba3 -- and nothing
+            here has the composed `<Company>-<Role>.docx` name to replace it
+            with (GET /applications/:id/tailored-resume's `fileName` field is
+            still the stored name, not the download name; only the server's
+            Content-Disposition header on the file route has the real one).
+            Dropping the attribute removes the disagreement instead of
+            papering over it: this href is a same-origin GET to a plain
+            server route (tailoredResumeFileUrl), never a blob/object URL,
+            so the header always applies and always wins once there is
+            nothing competing with it.
+          */}
           <a
             href={tailoredResumeFileUrl(application.id)}
-            download={tailoredResume.fileName}
             className="text-xs font-medium text-primary hover:underline"
             data-testid="tailored-resume-download-link"
           >
