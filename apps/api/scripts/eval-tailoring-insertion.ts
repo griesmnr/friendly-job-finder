@@ -30,6 +30,14 @@
 //   npx tsx apps/api/scripts/eval-tailoring-insertion.ts \
 //     --rederive scripts/artifacts/726b31c-reaching-r1.json
 //
+// AFTER WRITING OR RE-DERIVING AN ARTIFACT, RUN `biome check --write` OVER
+// scripts/artifacts. `JSON.stringify(x, null, 2)` breaks a ONE-ELEMENT array
+// across three lines and biome formats it inline, so an artifact containing a
+// single `unevidencedMarkers` entry fails `pnpm -r lint` the moment it is
+// committed. Every artifact before a04c2fa happened to have only empty ones,
+// which stringify inline, so this had never bitten. Formatting changes bytes
+// and not values -- verified by parsing both and comparing.
+//
 // `--rederive` recomputes an existing artifact's DERIVED fields from the
 // replies it already stores, and calls nothing. It exists because a derived
 // field was once computed wrong (see `SuggestionDetail.reason`) and the right

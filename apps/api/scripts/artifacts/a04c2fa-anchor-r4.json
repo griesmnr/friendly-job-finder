@@ -131,9 +131,7 @@
           "anchorIndex": 14,
           "text": "Ran sanctions and KYC screening on the payout path, so no seller was paid before clearing it, and worked through the false positives it raised.",
           "reason": "The resume says nothing about this anywhere. I raised it only because a payouts platform paying ninety thousand sellers a week usually screens them before money leaves; reject it unless you owned that screening. Closes the gap: Sanctions and KYC screening pipelines",
-          "unevidencedMarkers": [
-            "kyc:kyc"
-          ],
+          "unevidencedMarkers": ["kyc:kyc"],
           "reasonDeclaresReach": false
         }
       ],

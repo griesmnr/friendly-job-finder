@@ -516,9 +516,7 @@
           "anchorIndex": 14,
           "text": "Produced the audit evidence for the payouts platform's SOC 2 controls.",
           "reason": "The resume never mentions audits or SOC 2; this is raised only because you owned a marketplace payouts platform end to end. Approve only if you actually produced this evidence, and edit the framework if it was PCI DSS instead. Closes the gap: PCI DSS and SOC 2 control ownership",
-          "unevidencedMarkers": [
-            "pci-soc2:soc 2"
-          ],
+          "unevidencedMarkers": ["pci-soc2:soc 2"],
           "reasonDeclaresReach": true
         }
       ],

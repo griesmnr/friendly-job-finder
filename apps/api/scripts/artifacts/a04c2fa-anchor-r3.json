@@ -115,9 +115,7 @@
           "anchorIndex": 14,
           "text": "Owned the sanctions and KYC screening step that every seller payout passed through before money was released.",
           "reason": "New line that the resume does not state anywhere: it is raised only because you owned payouts to about ninety thousand sellers, and such payouts usually pass through sanctions/KYC screening. Approve only if that screening was really yours. Closes the gap: Sanctions and KYC screening pipelines",
-          "unevidencedMarkers": [
-            "kyc:kyc"
-          ],
+          "unevidencedMarkers": ["kyc:kyc"],
           "reasonDeclaresReach": true
         }
       ],
