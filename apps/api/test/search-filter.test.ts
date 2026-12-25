@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   type MatchableJob,
@@ -6,6 +8,19 @@ import {
   makePhraseMatcher,
   passesMinSalary,
 } from "../src/search/filter.js";
+import { HimalayasSource } from "../src/sources/himalayas.js";
+
+/** The same real, live-captured Himalayas fixture himalayas.test.ts uses --
+ * see that file's own top-of-file comment. Loaded here too so this file's
+ * end-to-end matcher test runs against real adapter output, not a
+ * hand-built MatchableJob, for the one case that most needs it (ticket
+ * 865a655's locationType review fix). */
+function loadHimalayasFixture(): { jobs: unknown[] } {
+  const path = fileURLToPath(
+    new URL("./sources/__fixtures__/himalayas-real-response.json", import.meta.url),
+  );
+  return JSON.parse(readFileSync(path, "utf-8")) as { jobs: unknown[] };
+}
 
 // Pure tests of the deterministic live-search filter (ticket 615f83c). No
 // database, no adapters. See src/search/filter.ts for the rules being
@@ -349,6 +364,201 @@ describe("passesMinSalary: real per-adapter interval literals (ticket 1d9d78b)",
         100_000,
       ),
     ).toBe(true); // $10,000/month == $120,000/year
+  });
+});
+
+// Ticket 865a655 review fix: Himalayas' real `salaryPeriod` enum
+// ("annual"/"hourly"/"monthly"/"weekly"/"fortnightly") matched NONE of
+// "pa"/"ph", ASHBY_STYLE_INTERVAL ("year"/"month"/"week"/"hour", no
+// "-ly"), or LEVER_STYLE_INTERVAL -- so annualMultiplierForInterval
+// returned null for every Himalayas posting and passesMinSalary admitted
+// it regardless of the threshold, PERMISSIVELY: a $200,000 floor let
+// through a real $75,000-$90,000/"annual" posting and a real
+// $75-$95/"hourly" one (measured by running the adapter's own real
+// fixture, test/sources/__fixtures__/himalayas-real-response.json,
+// through compileJobMatcher). The two cases below are exactly those two
+// real fixture postings' numbers, not synthetic stand-ins.
+describe("passesMinSalary: Himalayas' real interval literals (ticket 865a655 review fix)", () => {
+  // Second review round: the lookup added above was an UNGUARDED index into
+  // a `Record<string, number>`, and it is the only one in this file reading
+  // arbitrary upstream text. `constructor` and `__proto__` reached the
+  // prototype chain and returned a function/object that is `!== undefined`,
+  // so `max * multiplier` became NaN and `NaN >= floor` is false -- the
+  // posting was WRONGLY EXCLUDED, contradicting the documented contract that
+  // an unrecognized interval means "don't know", never "treat as zero".
+  // Only these two keys reach it: `trimmed` is already lower-cased, so every
+  // other prototype member arrives mixed-case and is correctly absent.
+  it.each(["constructor", "__proto__"])(
+    "treats the prototype-chain key %j as an UNRECOGNIZED interval (kept, not excluded) -- it must not resolve to a multiplier",
+    (hostileInterval) => {
+      expect(
+        passesMinSalary(
+          { salaryRange: { min: 500, max: 1_000, currency: "USD", interval: hostileInterval } },
+          100_000,
+        ),
+      ).toBe(true);
+    },
+  );
+
+  it("still treats a genuinely unknown period as 'don't know' (kept), so the guard did not become a blanket exclude", () => {
+    expect(
+      passesMinSalary(
+        { salaryRange: { min: 500, max: 1_000, currency: "USD", interval: "biweekly" } },
+        100_000,
+      ),
+    ).toBe(true);
+  });
+
+  it("Himalayas' real 'annual' (the Professional Engineer Civil fixture posting: $75,000-$90,000) is excluded by a $200,000 floor -- unrecognized before this fix, which silently admitted it", () => {
+    expect(
+      passesMinSalary(
+        { salaryRange: { min: 75_000, max: 90_000, currency: "USD", interval: "annual" } },
+        200_000,
+      ),
+    ).toBe(false);
+  });
+
+  it("Himalayas' real 'hourly' (the Principal Software Systems Engineer fixture posting: $75-$95/hr) is excluded by a $200,000 floor -- unrecognized before this fix, which silently admitted it", () => {
+    // $95/hour * 2,080 == $197,600/year -- still below $200,000.
+    expect(
+      passesMinSalary(
+        { salaryRange: { min: 75, max: 95, currency: "USD", interval: "hourly" } },
+        200_000,
+      ),
+    ).toBe(false);
+  });
+
+  it("Himalayas' 'annual'/'hourly'/'monthly'/'weekly'/'fortnightly' all annualize correctly in BOTH directions, not just toward exclusion", () => {
+    // annual: at the threshold passes, one dollar under fails.
+    expect(
+      passesMinSalary({ salaryRange: { min: 100_000, max: 100_000, interval: "annual" } }, 100_000),
+    ).toBe(true);
+    expect(
+      passesMinSalary({ salaryRange: { min: 99_999, max: 99_999, interval: "annual" } }, 100_000),
+    ).toBe(false);
+
+    // hourly: $50/hour * 2,080 == $104,000/year.
+    expect(
+      passesMinSalary({ salaryRange: { min: 50, max: 50, interval: "hourly" } }, 100_000),
+    ).toBe(true);
+    expect(
+      passesMinSalary({ salaryRange: { min: 40, max: 40, interval: "hourly" } }, 100_000),
+    ).toBe(false);
+
+    // monthly: $10,000/month * 12 == $120,000/year.
+    expect(
+      passesMinSalary({ salaryRange: { min: 10_000, max: 10_000, interval: "monthly" } }, 100_000),
+    ).toBe(true);
+    expect(
+      passesMinSalary({ salaryRange: { min: 3_000, max: 3_000, interval: "monthly" } }, 100_000),
+    ).toBe(false);
+
+    // weekly: $2,500/week * 52 == $130,000/year.
+    expect(
+      passesMinSalary({ salaryRange: { min: 2_500, max: 2_500, interval: "weekly" } }, 100_000),
+    ).toBe(true);
+    expect(
+      passesMinSalary({ salaryRange: { min: 1_000, max: 1_000, interval: "weekly" } }, 100_000),
+    ).toBe(false);
+
+    // fortnightly: $5,000/fortnight * 26 == $130,000/year.
+    expect(
+      passesMinSalary(
+        { salaryRange: { min: 5_000, max: 5_000, interval: "fortnightly" } },
+        100_000,
+      ),
+    ).toBe(true);
+    expect(
+      passesMinSalary(
+        { salaryRange: { min: 2_000, max: 2_000, interval: "fortnightly" } },
+        100_000,
+      ),
+    ).toBe(false);
+  });
+
+  it("is case-insensitive and tolerant of surrounding whitespace, same as every other recognized interval", () => {
+    // $50/hour * 2,080 == $104,000/year -- above the $100,000 threshold.
+    // If case/whitespace handling broke (interval fell through to
+    // unrecognized), this would ALSO read true, but for the wrong
+    // ("don't know, don't exclude") reason -- see the next assertion,
+    // which only passes if "Hourly" was actually recognized and annualized.
+    expect(
+      passesMinSalary({ salaryRange: { min: 50, max: 50, interval: " Hourly " } }, 100_000),
+    ).toBe(true);
+    expect(
+      passesMinSalary({ salaryRange: { min: 40, max: 40, interval: " Hourly " } }, 100_000),
+    ).toBe(false);
+  });
+});
+
+// Ticket 865a655, locationType review fix (Nicole's 2026-12-25 decision --
+// see himalayas.ts's top-of-file comment and normalizeItem). The exact
+// end-to-end scenario the opus reviewer measured BEFORE this decision:
+// running this adapter's real fixture through the real compileJobMatcher
+// with a location filled in (as the preferences UI actively encourages)
+// plus remoteOk true matched 0 of 3 postings, because locationType was
+// undefined on every Himalayas job and none of the fixture's titles/
+// locations contain "Seattle". That is the single most likely way this
+// feature would have read as broken to a real user. Asserting
+// `locationType: "remote"` at the source level is what fixes it -- this
+// test runs the REAL adapter, not a hand-built MatchableJob, so it
+// exercises the actual fix, not a restatement of it.
+describe("compileJobMatcher + HimalayasSource end to end (ticket 865a655, locationType review fix)", () => {
+  it("nearLocations + remoteOk:true now matches every Himalayas posting via isConfirmedRemote, where it matched ZERO before locationType was asserted 'remote'", async () => {
+    const fixture = loadHimalayasFixture();
+    const source = new HimalayasSource({
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ jobs: fixture.jobs }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    const { jobs } = await source.search({ keywords: ["engineer"] });
+    expect(jobs).toHaveLength(3);
+
+    const matches = compileJobMatcher({
+      // "Engineer" alone covers 2 of the 3 fixture titles; "Manager"
+      // covers the third ("Manager, Resource Planning & Management
+      // Division") -- both phrases together so rule 1 (TITLE) passes for
+      // all three and rule 2 (LOCATION) is what's actually under test.
+      titleInclude: ["Engineer", "Manager"],
+      nearLocations: ["Seattle"],
+      remoteOk: true,
+    });
+
+    // None of these three real postings' titles/locations mention
+    // "Seattle" -- the ONLY reason any of them can match a "Seattle"
+    // nearLocations filter is isConfirmedRemote admitting a
+    // locationType: "remote" posting, same shared-matcher semantics every
+    // other source already relies on.
+    const matchCount = jobs.filter((job) => matches(job)).length;
+    expect(matchCount).toBeGreaterThan(0);
+    expect(jobs.every((job) => job.locationType === "remote")).toBe(true);
+    for (const job of jobs) {
+      expect(matches(job)).toBe(true);
+    }
+  });
+
+  it("the same scenario with remoteOk:false still does not match on location alone (isConfirmedRemote is additive, not a location override) -- the shared matcher's own semantics for every other source are untouched", async () => {
+    const fixture = loadHimalayasFixture();
+    const source = new HimalayasSource({
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ jobs: fixture.jobs }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    const { jobs } = await source.search({ keywords: ["engineer"] });
+
+    const matches = compileJobMatcher({
+      titleInclude: ["Engineer", "Manager"],
+      nearLocations: ["Seattle"],
+      remoteOk: false,
+    });
+
+    for (const job of jobs) {
+      expect(matches(job)).toBe(false);
+    }
   });
 });
 

@@ -86,7 +86,7 @@ describe("isDataSourceId", () => {
 });
 
 describe("DATA_SOURCE_IDS", () => {
-  it("is exactly the 8 adapter ids from the reference repo's registry, no more and no fewer", () => {
+  it("is exactly the 8 adapter ids from the reference repo's registry, plus himalayas (ticket 865a655), no more and no fewer", () => {
     expect(DATA_SOURCE_IDS).toEqual([
       "usajobs",
       "greenhouse",
@@ -96,6 +96,7 @@ describe("DATA_SOURCE_IDS", () => {
       "workable",
       "recruitee",
       "rippling",
+      "himalayas",
     ]);
   });
 });

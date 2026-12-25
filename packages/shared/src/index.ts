@@ -683,8 +683,8 @@ export interface ListApplicationsResponse {
 }
 
 /**
- * The 8 job-source adapters a user's search preferences (ticket 6fd665c)
- * can select from. Names/ids only -- no adapter code lives in this app yet;
+ * The job-source adapters a user's search preferences (ticket 6fd665c) can
+ * select from. Names/ids only -- no adapter code lives in this app yet;
  * these ids match the reference repo's apps/api/src/sources/registry.ts
  * exactly (llm-job-search-orchestrator), so whichever future ticket ports
  * an adapter can key straight off this list instead of inventing an id.
@@ -692,6 +692,11 @@ export interface ListApplicationsResponse {
  * Ordered to match that registry's own listing order, not alphabetically --
  * no behavior depends on the order, but keeping it recognizable against the
  * source of truth makes a future diff against that repo easier to read.
+ *
+ * `himalayas` (ticket 865a655) is appended at the end rather than
+ * interleaved into that borrowed order -- it has no counterpart in the
+ * reference repo's registry.ts at all, so there is no "where that repo put
+ * it" to match.
  */
 export type DataSourceId =
   | "usajobs"
@@ -701,7 +706,8 @@ export type DataSourceId =
   | "smartrecruiters"
   | "workable"
   | "recruitee"
-  | "rippling";
+  | "rippling"
+  | "himalayas";
 
 export const DATA_SOURCE_IDS: readonly DataSourceId[] = [
   "usajobs",
@@ -712,6 +718,7 @@ export const DATA_SOURCE_IDS: readonly DataSourceId[] = [
   "workable",
   "recruitee",
   "rippling",
+  "himalayas",
 ];
 
 export function isDataSourceId(value: string): value is DataSourceId {

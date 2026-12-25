@@ -110,7 +110,7 @@ const MAX_RESUME_NAME_LENGTH = 200;
 export const FIRST_SEARCH_PREFS_SAVE_FLAG = "friendly-job-finder:first-search-prefs-save";
 
 /**
- * Display labels for the 8 known adapter ids. Names only -- no adapter
+ * Display labels for the known adapter ids. Names only -- no adapter
  * code lives in this app yet (ticket 6fd665c); this is just the
  * human-readable label for each checkbox.
  *
@@ -118,6 +118,13 @@ export const FIRST_SEARCH_PREFS_SAVE_FLAG = "friendly-job-finder:first-search-pr
  * now" status area can show the same human-readable names for failed
  * sources instead of raw ids like "smartrecruiters" -- one label map, not
  * two copies to keep in sync.
+ *
+ * `himalayas` (ticket 865a655) is just a checkbox label here, same as
+ * every other id -- NOT the on-screen credit Himalayas' own terms require
+ * next to a displayed posting (see apps/api/src/sources/himalayas.ts's
+ * "ATTRIBUTION IS STILL OWED" note and NormalizedJob.requiredAttribution).
+ * This label map is required to exist for every `DataSourceId` purely to
+ * keep this Record exhaustive; it is not, by itself, that attribution.
  */
 export const DATA_SOURCE_LABELS: Record<DataSourceId, string> = {
   greenhouse: "Greenhouse",
@@ -128,6 +135,7 @@ export const DATA_SOURCE_LABELS: Record<DataSourceId, string> = {
   recruitee: "Recruitee",
   workable: "Workable",
   usajobs: "USAJOBS",
+  himalayas: "Himalayas",
 };
 
 /**
