@@ -1414,6 +1414,28 @@ describe("a reply that cannot be used", () => {
     expect(parseTailoringResponse(reply).changes).toHaveLength(1);
   });
 
+  it("still reads a change whose reply omitted `operation`, from its text field alone", () => {
+    // PARSER COVERAGE THIS FILE USED TO HAVE ONLY BY ACCIDENT. Every fixture
+    // here omitted `operation` until ticket 9ca9c30 typechecked test/ and
+    // RawTailoringChange's discriminated union required it, so each of the
+    // parse tests above was silently also a test of the absent-label path.
+    // That path is deliberate -- see parseTailoringResponse's "THE TEXT FIELD
+    // DECIDES, AND `operation` MAY ONLY AGREE WITH IT" -- so it gets a test
+    // of its own rather than going back to being a side effect of a
+    // fixture's shape.
+    const { operation: _dropped, ...withoutOperation } = billingChange();
+    const [change] = parseTailoringResponse(textReply({ changes: [withoutOperation] })).changes;
+    expect(change.operation).toBe("replace");
+    expect(Object.keys(change).sort()).toEqual([
+      "operation",
+      "originalText",
+      "paragraphIndex",
+      "part",
+      "reason",
+      "replacementText",
+    ]);
+  });
+
   it("ignores any extra field a reply carries, including a score it was told not to send", () => {
     const [change] = parseTailoringResponse(
       textReply({
