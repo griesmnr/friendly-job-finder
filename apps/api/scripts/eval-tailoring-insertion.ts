@@ -1631,12 +1631,26 @@ async function main(): Promise<void> {
         }
       }
       for (const collision of result.anchorCollisions) {
-        console.log(
-          `  ${collision.actedOn ? "anchor spent" : "*** ANCHOR COST A RENAME"}: insertion after ` +
-            `#${collision.anchorIndex}, which is ${collision.soleEvidence ? "the ONLY" : "one of the"} ` +
-            `evidence paragraph(s) for ${collision.requirement}` +
-            `${collision.actedOn ? " (named elsewhere anyway)" : " -- and nothing named it"}`,
-        );
+        // THREE STATES, NOT TWO. The first version of this line printed any
+        // unacted-on collision as "ANCHOR COST A RENAME", which misreported
+        // the third case below: a requirement with two evidence paragraphs
+        // that went unnamed for an unrelated reason (the `review bar` marker
+        // miss) read as an anchor having caused it, while the table column
+        // -- which counts sole-evidence collisions only -- said 0 in the same
+        // run. The console and the column now agree.
+        const where = `insertion after #${collision.anchorIndex}, ${
+          collision.soleEvidence ? "the ONLY" : "one of the"
+        } evidence paragraph(s) for ${collision.requirement}`;
+        if (collision.actedOn) {
+          console.log(`  anchor spent: ${where} (named elsewhere anyway, so it cost nothing)`);
+        } else if (collision.soleEvidence) {
+          console.log(`  *** ANCHOR COST A RENAME: ${where} -- and nothing named it`);
+        } else {
+          console.log(
+            `  anchor spent: ${where} -- nothing named it, BUT another evidence paragraph was ` +
+              "available, so read the fates above before calling the anchor the cause",
+          );
+        }
       }
       if (result.unevidencedHits.length > 0) {
         console.log(
