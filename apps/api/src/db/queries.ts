@@ -4106,21 +4106,41 @@ export async function findResumeFileForUser(
 
 /**
  * Everything the SCORE PROJECTION needs for one (application, resume)
- * pair of `userId`'s (ticket 218d9d9): the posting snapshot to score the
- * tailored document against, and the "before" number.
+ * pair of `userId`'s (ticket 218d9d9): the posting snapshot to score
+ * BOTH documents against.
  *
- * THE BEFORE NUMBER IS READ, NEVER RECOMPUTED. That is the ticket's own
- * requirement and it is what keeps the projection to ONE new AI call
- * rather than two -- `application_resume_scores` already holds the score
- * of the ORIGINAL resume against this posting (saveJobScore above), so
- * there is nothing to ask a model for. `currentScore` is null when that
- * pair has no row: this app's "not scored" state is the ABSENCE of a row
- * (see that table's migration header), and the projection reports the
- * absence rather than paying to fill it.
+ * ==========================================================================
+ * THE BEFORE NUMBER USED TO BE READ HERE. TICKET ff3402d TOOK IT OUT.
+ * ==========================================================================
  *
- * THE SAME POSTING FIELDS THE STORED SCORE WAS COMPUTED FROM, which is
- * what makes the two numbers comparable at all: `a.role`/`a.company` plus
- * the `application_postings` snapshot, assembled exactly as
+ * This function used to join `application_resume_scores` and return that
+ * row's `match_score` and `component_scores` as the projection's "before",
+ * under a comment that said in capitals "THE BEFORE NUMBER IS READ, NEVER
+ * RECOMPUTED" and justified it as keeping the endpoint to one AI call.
+ * That was the defect ticket ff3402d exists to fix, and the saving was
+ * real but was being paid for by the user:
+ *
+ *  - The stored row is a SINGLE SAMPLE of a non-deterministic judge, taken
+ *    at some earlier moment, and the projected number is another single
+ *    sample taken now. The dialog rendered the pair as a delta and
+ *    attributed all of it to the user's edits. 35868e6 measured the scorer
+ *    fifteen times over byte-identical bytes: 32% of pairings show a drop
+ *    on a document that did not change (see SCORE_NOISE_FLOOR in
+ *    packages/shared for the whole table).
+ *  - The stored row can also predate a prompt, a rubric, a model or a
+ *    weighting change -- 5d0c45f replaced the holistic `matchScore` with
+ *    four weighted components mid-project -- so the two numbers need not
+ *    even have been produced by the same scorer.
+ *
+ * So the route now scores the ORIGINAL document itself, in the same
+ * request and through the same client as the tailored one, and this
+ * function answers only the question it can answer from the database.
+ * `saveJobScore`'s rows still exist and the dashboard still reads them;
+ * they are simply not the tailoring dialog's "before" any more.
+ *
+ * THE SAME POSTING FIELDS BOTH SCORING CALLS SEE, which is what makes the
+ * two numbers comparable: `a.role`/`a.company` plus the
+ * `application_postings` snapshot, assembled exactly as
  * findUnscoredScorePairsForUser above assembles them, and returned in that
  * function's own loosely-typed `posting` shape so the one narrowing
  * function (src/search/missingScores.ts's toScorableJob) serves both. A
@@ -4128,38 +4148,24 @@ export async function findResumeFileForUser(
  * distinguishable from an application that is not this user's, because the
  * route answers the first with 409 and the second with 404.
  *
- * OWNERSHIP IS IN THE SQL TWICE, once per table that can be addressed by
- * id: `a.user_id = $1` for the application, and `r.user_id = $1` on the
- * resume the score row is looked up through -- so another user's resumeId
- * yields `currentScore` null rather than that user's score. The route also
- * fetches the resume bytes through findResumeFileForUser (which filters
- * the same way) and 404s on a resume that is not theirs, so this is belt
- * and braces; it is written this way because every function in this
- * section promises it.
+ * OWNERSHIP IS ON THE APPLICATION (`a.user_id = $1`). The second ownership
+ * clause this function used to carry -- `r.user_id = $1` on a `resumes`
+ * join -- existed ONLY to stop another user's resumeId reaching that
+ * user's stored score through the score join. With the score join gone
+ * there is nothing for it to protect, and nothing here reads the resume at
+ * all: the route fetches the bytes through findResumeFileForUser, which
+ * filters by user and 404s, and no caller can get resume-derived data out
+ * of this function. The `resumeId` PARAMETER went with it for the same
+ * reason -- a function that takes an id it never reads invites the next
+ * reader to assume something about that id was checked here.
  */
 export async function findScoreProjectionInputsForUser(
   userId: string,
   applicationId: string,
-  resumeId: string,
 ): Promise<{
   applicationId: string;
   /** Null when the application has no `application_postings` snapshot. */
   posting: UnscoredScorePair["posting"] | null;
-  /** The STORED score of the original resume, or null when never scored. */
-  currentScore: number | null;
-  /**
-   * The STORED score's four components, or null when never scored (ticket
-   * 5d0c45f) -- the "before" half of the tailoring dialog's before/after.
-   * Read, never recomputed, for exactly the reason `currentScore` is: the
-   * app already paid for these numbers once.
-   *
-   * Null is also what a pre-5d0c45f row would read as, and such rows do
-   * not exist (that ticket's migration deleted every row rather than
-   * backfill a component breakdown that was never measured) -- but the
-   * shape check stands anyway, because a jsonb column has no CHECK behind
-   * it and this value is rendered as numbers.
-   */
-  currentComponents: MatchScoreComponents | null;
 } | null> {
   const result = await getPool().query<{
     application_id: string;
@@ -4170,8 +4176,6 @@ export async function findScoreProjectionInputsForUser(
     location_type: string | null;
     pay_type: string | null;
     commitment: string | null;
-    match_score: number | null;
-    component_scores: MatchScoreComponents | null;
   }>(
     `SELECT a.id AS application_id,
             a.role AS title,
@@ -4180,16 +4184,11 @@ export async function findScoreProjectionInputsForUser(
             p.location AS location,
             p.location_type AS location_type,
             p.pay_type AS pay_type,
-            p.commitment AS commitment,
-            s.match_score AS match_score,
-            s.component_scores AS component_scores
+            p.commitment AS commitment
        FROM applications a
        LEFT JOIN application_postings p ON p.application_id = a.id
-       LEFT JOIN resumes r ON r.id = $3 AND r.user_id = $1
-       LEFT JOIN application_resume_scores s
-         ON s.application_id = a.id AND s.resume_id = r.id
       WHERE a.id = $2 AND a.user_id = $1`,
-    [userId, applicationId, resumeId],
+    [userId, applicationId],
   );
   if (result.rows.length === 0) return null;
   const row = result.rows[0];
@@ -4210,8 +4209,6 @@ export async function findScoreProjectionInputsForUser(
             ...(row.pay_type === null ? {} : { payType: row.pay_type }),
             ...(row.commitment === null ? {} : { commitment: row.commitment }),
           },
-    currentScore: row.match_score,
-    currentComponents: isMatchScoreComponents(row.component_scores) ? row.component_scores : null,
   };
 }
 

@@ -129,10 +129,12 @@ export interface BuildAppOptions {
   tailoringSuggester?: TailoringSuggester;
   /**
    * What POST /applications/:id/tailored-resume/score-projection scores
-   * the projected (all-suggestions-applied) document through -- the
-   * existing match scorer, over an in-memory .docx (ticket 218d9d9).
+   * BOTH of its documents through -- the projected
+   * (all-suggestions-applied) one and the user's unmodified resume, two
+   * calls on the one client since ticket ff3402d -- using the existing
+   * match scorer over in-memory .docx bytes (ticket 218d9d9).
    * Defaults to `null`, which means "projection off": the route answers
-   * `scoring_disabled` with no number and no call, the same off-by-default
+   * `scoring_disabled` with no numbers and no calls, the same off-by-default
    * contract as `anthropicClient` and `tailoringSuggester` above, so a
    * test that builds an app without thinking about this can never make a
    * live request.

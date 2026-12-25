@@ -652,13 +652,44 @@ export interface TailoredResumeResponse {
  * WHAT THE SCORE PROJECTION ANSWERS (ticket 218d9d9): "tailoring this gets
  * you from X% to Y%", before the user works through twelve cards.
  *
- * BOTH NUMBERS ARE REAL SCORES OF REAL DOCUMENTS. `projectedScore` is the
- * existing scorer's own answer for the document
+ * ==========================================================================
+ * BOTH NUMBERS ARE MEASURED IN THIS REQUEST. TICKET ff3402d'S WHOLE POINT.
+ * ==========================================================================
+ *
+ * `projectedScore` is the existing scorer's own answer for the document
  * `applyApprovedTailoring(resume, ALL suggestions)` produces in memory --
  * not a number the suggestions model asserted (ticket ee665fb's schema has
- * no field for one, and that stands). `currentScore` is the row already in
- * `application_resume_scores` for this pair, read and never recomputed, so
- * this endpoint adds exactly ONE AI call.
+ * no field for one, and that stands). `baselineScore` is that SAME
+ * scorer's answer for the user's unmodified resume, scored against the
+ * same posting, through the same client, in the same request.
+ *
+ * IT USED TO BE THE STORED `application_resume_scores` ROW, read and never
+ * recomputed, which kept this endpoint to one AI call. That is the defect
+ * ff3402d fixes. Two single samples of a non-deterministic judge taken at
+ * different times -- possibly under different prompts, rubrics, weightings
+ * or models -- were being rendered as a delta with 100% of the difference
+ * attributed to the user's edits. See findScoreProjectionInputsForUser
+ * (src/db/queries.ts) for the removal, and SCORE_NOISE_FLOOR
+ * (packages/shared) for the measurement that forced it.
+ *
+ * WHAT THE SECOND CALL COSTS, MEASURED, not estimated. Recorded
+ * `tailoring_score_projection` usage over its first 10 real calls prices a
+ * projection scoring call at $0.0172 (claude-sonnet-5-5: ~1,940 input,
+ * ~540 output, ~3,167 cache-write tokens, zero cache reads -- a tailored
+ * document's prefix is never warm). The baseline call sends the same
+ * preamble with the UNMODIFIED resume, which is byte-identical to the
+ * prefix `match_scoring` sends for that resume, so inside the 5-minute
+ * cache window it reads that prefix instead of writing one: about $0.0097
+ * warm, $0.0172 cold. Against the whole tailoring action -- one Opus
+ * suggestions call at a measured $0.0961 plus this endpoint -- that is
+ * $0.113 becoming $0.123-$0.130, i.e. +10% to +15%.
+ *
+ * WHAT IT BUYS: the only version of this feature whose headline is not
+ * partly an artefact of when the dashboard happened to score the resume.
+ * It does NOT buy freedom from sampling noise -- two fresh calls are still
+ * two draws -- which is why the band in `compareMatchScores` exists on top
+ * of it. Latency is unchanged: the two calls are issued concurrently, so
+ * the request waits for the slower, not for their sum.
  *
  * `projectedScore` IS NULLABLE AND ITS ABSENCE IS NOT AN ERROR. The whole
  * endpoint is an enhancement: a client that gets no number must still
@@ -668,16 +699,28 @@ export interface TailoredScoreProjectionResponse {
   applicationId: string;
   resumeId: string;
   /**
-   * The STORED score of the original resume against this posting, or null
-   * when this pair has never been scored (no row). Never recomputed --
-   * that would be a second paid call for a number the user has usually
-   * already seen on the dashboard.
+   * 0-100: the real score of the user's UNMODIFIED resume against this
+   * posting, measured in this request by the same scorer and against the
+   * same posting snapshot as `projectedScore`.
+   *
+   * NULL MEANS THE BASELINE CALL FAILED, NOT "never scored". The old
+   * stored-read version was null when the pair had no
+   * `application_resume_scores` row; there is no such case any more, since
+   * the number is produced here rather than looked up. A client must
+   * therefore not say "this resume hasn't been scored yet" -- it must say
+   * the before number could not be worked out this time.
+   *
+   * Null whenever `projectedScore` is null for a whole-endpoint reason
+   * (`scoring_disabled`), and independently null when only this call
+   * failed: a projection with no baseline is still worth rendering, it
+   * just cannot be rendered as a delta.
    */
-  currentScore: number | null;
+  baselineScore: number | null;
   /**
-   * The four sub-scores `currentScore` was derived from, or null when this
-   * pair has never been scored (ticket 5d0c45f). Read from the stored row
-   * beside `currentScore`, never recomputed.
+   * The four sub-scores `baselineScore` was derived from. Null exactly
+   * when `baselineScore` is null -- they come from one scoring call, which
+   * either produced a usable reply or did not (ScoredJobFields is all-null
+   * or all-populated).
    *
    * THE PAIR OF COMPONENT OBJECTS IS THE WHOLE POINT OF 5d0c45f. Nicole
    * got 80% -> 80% and 72% -> 72% out of tailoring on 2026-12-18, and a
@@ -686,7 +729,7 @@ export interface TailoredScoreProjectionResponse {
    * 55 -> 80 under a total that stayed 80 is the second case, and it is
    * only visible with both of these.
    */
-  currentComponents: MatchScoreComponents | null;
+  baselineComponents: MatchScoreComponents | null;
   /**
    * 0-100: the real score of the document with EVERY suggestion applied.
    * Null when no projection could be produced, with `unavailableReason`
@@ -710,7 +753,17 @@ export interface TailoredScoreProjectionResponse {
    * file the user only gets if they accept every suggestion.
    */
   projectedComponents: MatchScoreComponents | null;
-  /** Null exactly when `projectedScore` is a number. */
+  /**
+   * Null exactly when `projectedScore` is a number.
+   *
+   * IT IS ABOUT `projectedScore` ONLY, and has been since ff3402d made the
+   * baseline a measurement rather than a lookup. A request where the
+   * tailored document scored fine and the BASELINE call failed returns
+   * `unavailableReason: null` with `baselineScore: null` -- there is a
+   * projection, it just has no before number to sit beside. Folding that
+   * into this field would tell a client "no projected score" about a
+   * projected score it is holding.
+   */
   unavailableReason: "scoring_disabled" | "scoring_failed" | null;
   /**
    * Text boxes applying EVERY suggestion would push past their declared
@@ -1124,10 +1177,12 @@ export function registerTailoredResumeRoutes(
    * split costs is one HTTP round trip on a path that is already seconds
    * long.
    *
-   * SPENDS REAL MONEY (one SCORING_MODEL call), so every cheap refusal --
+   * SPENDS REAL MONEY (TWO SCORING_MODEL calls since ticket ff3402d -- the
+   * tailored document and the unmodified one), so every cheap refusal --
    * unknown application or resume, no posting snapshot, an unreadable
-   * .docx, a stale anchor -- happens BEFORE the call, the same posture the
-   * suggestions route takes.
+   * .docx, a stale anchor -- happens BEFORE either call, the same posture
+   * the suggestions route takes. The measured price of the pair, and what
+   * the second call buys, are in TailoredScoreProjectionResponse's header.
    *
    * STORES NOTHING. The document it scores exists only in memory and the
    * number describes a hypothetical: `tailored_resumes.match_score` is for
@@ -1161,13 +1216,13 @@ export function registerTailoredResumeRoutes(
         );
       }
 
-      const inputs = await findScoreProjectionInputsForUser(user.id, request.params.id, resumeId);
+      const inputs = await findScoreProjectionInputsForUser(user.id, request.params.id);
       if (inputs === null) return applicationNotFound(reply);
       if (inputs.posting === null) {
         // Same refusal as the suggestions route, for the same reason: with
-        // no stored posting there is nothing to score against -- and the
-        // stored "before" number, if any, was computed from a posting this
-        // one could not reproduce.
+        // no stored posting there is nothing to score against -- neither
+        // document, since both halves of the comparison are scored against
+        // this one snapshot.
         return reply.code(409).send({
           error: "no_posting",
           message:
@@ -1224,8 +1279,8 @@ export function registerTailoredResumeRoutes(
         return {
           applicationId: inputs.applicationId,
           resumeId: resume.id,
-          currentScore: inputs.currentScore,
-          currentComponents: inputs.currentComponents,
+          baselineScore: null,
+          baselineComponents: null,
           projectedScore: null,
           projectedComponents: null,
           unavailableReason: "scoring_disabled",
@@ -1233,55 +1288,99 @@ export function registerTailoredResumeRoutes(
         };
       }
 
-      // THE ONE NEW AI CALL. The real scorer, over the real tailored
-      // bytes -- createClaudeScoreJob extracts the .docx's text itself
-      // (src/matching/scoring.ts), so what reaches the model is the
-      // TAILORED wording, and nothing here re-implements any part of
-      // scoring. The posting comes from the same stored snapshot
-      // `currentScore` was computed from, narrowed by the same
-      // toScorableJob, so the two numbers are comparable.
-      let projectedScore: number | null = null;
-      let projectedComponents: MatchScoreComponents | null = null;
-      try {
-        const score = await createClaudeScoreJob(
-          options.scoreProjectionClient,
-          written.bytes,
-        )(toScorableJob(inputs.posting));
-        // THE PROJECTION INHERITS THE NEW SHAPE FOR FREE, which is exactly
-        // what ticket 5d0c45f needed from it: this route never had its own
-        // schema, prompt or parser -- it calls the one real scorer, so the
-        // components arrive here the moment the scorer returns them, with
-        // nothing here to keep in sync. Taken as a PAIR with matchScore,
-        // never separately: ScoredJobFields is all-null or all-populated.
-        projectedScore = score.matchScore;
-        projectedComponents = score.components;
-      } catch (err) {
-        // DEGRADES, NEVER GATES. A failed or refused scoring call leaves
-        // the suggestions this projection describes perfectly usable and
-        // approvable -- the client simply shows no number. Logged at warn
-        // with the error's class only (never its message, which can echo
-        // model output -- same posture as the usage recorder's errorName).
+      // ==================================================================
+      // THE TWO AI CALLS (ticket ff3402d), ISSUED TOGETHER
+      // ==================================================================
+      //
+      // The real scorer, twice: once over the real tailored bytes and once
+      // over the user's UNMODIFIED resume. createClaudeScoreJob extracts
+      // the .docx's text itself (src/matching/scoring.ts), so what reaches
+      // the model is the actual wording of each document, and nothing here
+      // re-implements any part of scoring. Both see the same posting, from
+      // the same stored snapshot, narrowed by the same toScorableJob --
+      // which is what the word "comparable" has to mean.
+      //
+      // CONCURRENTLY, so the request waits for the slower call rather than
+      // for their sum. `allSettled`, not `all`: a rejected baseline must
+      // not discard a perfectly good projection (nor the reverse), and
+      // `all` would reject the pair on the first failure. Each promise
+      // therefore has to be CREATED before either is awaited -- a `try`
+      // around two sequential `await`s is the shape that silently serialises
+      // them.
+      //
+      // TWO SEPARATE createClaudeScoreJob CALLS, not one scorer reused:
+      // that factory binds the resume content block per resume (it caches
+      // the extracted text and marks the cache breakpoint), so one scorer
+      // cannot score two documents. The two prefixes differ, so they do not
+      // share a prompt-cache entry with each other -- but the baseline's
+      // prefix IS byte-identical to the one `match_scoring` sends for this
+      // resume, so it hits a warm cache whenever this resume was scored in
+      // the last five minutes.
+      //
+      // Both narrowings are hoisted into locals first. TypeScript's
+      // narrowing of `options.scoreProjectionClient` (non-null since the
+      // early return above) and `inputs.posting` (non-null since the 409)
+      // does not survive into a closure, and the alternative to two consts
+      // is two `as` casts asserting what the control flow already proved.
+      const scoringClient = options.scoreProjectionClient;
+      const scorablePosting = toScorableJob(inputs.posting);
+      const scoreDocument = (bytes: Buffer) =>
+        createClaudeScoreJob(scoringClient, bytes)(scorablePosting);
+      const [baseline, projected] = await Promise.allSettled([
+        scoreDocument(resume.fileBytes),
+        scoreDocument(written.bytes),
+      ]);
+
+      // DEGRADES, NEVER GATES, independently per call. A failed or refused
+      // scoring call leaves the suggestions this projection describes
+      // perfectly usable and approvable -- the client simply shows one
+      // number fewer. Logged at warn with the error's class only (never its
+      // message, which can echo model output -- same posture as the usage
+      // recorder's errorName).
+      //
+      // THE PROJECTION INHERITS THE SCORER'S SHAPE FOR FREE, which is
+      // exactly what ticket 5d0c45f needed from it: this route never had
+      // its own schema, prompt or parser, so the components arrive the
+      // moment the scorer returns them, with nothing here to keep in sync.
+      // Taken as a PAIR with matchScore, never separately: ScoredJobFields
+      // is all-null or all-populated.
+      const unwrap = (
+        settled: PromiseSettledResult<Awaited<ReturnType<typeof scoreDocument>>>,
+        which: "baseline" | "projected",
+      ): { score: number | null; components: MatchScoreComponents | null } => {
+        if (settled.status === "fulfilled") {
+          return { score: settled.value.matchScore, components: settled.value.components };
+        }
+        const err: unknown = settled.reason;
         request.log.warn(
           {
             applicationId: inputs.applicationId,
             resumeId: resume.id,
+            half: which,
             errorName: err instanceof Error ? err.name : "unknown",
           },
-          "tailored-resume score projection failed; returning no projected score",
+          "tailored-resume score projection call failed; returning no number for that half",
         );
-      }
+        return { score: null, components: null };
+      };
+      const before = unwrap(baseline, "baseline");
+      const after = unwrap(projected, "projected");
 
       return {
         applicationId: inputs.applicationId,
         resumeId: resume.id,
-        currentScore: inputs.currentScore,
-        currentComponents: inputs.currentComponents,
-        projectedScore,
-        projectedComponents,
+        // NULL HERE MEANS "the baseline call failed", never "never
+        // scored" -- see this field's own doc comment. It is deliberately
+        // NOT folded into `unavailableReason`, which is about the
+        // projection.
+        baselineScore: before.score,
+        baselineComponents: before.components,
+        projectedScore: after.score,
+        projectedComponents: after.components,
         // A scorer that resolved with UNSCORED (unreadable bytes, no API
         // answer it could use) is reported the same way a thrown one is:
         // from the client's side both are "no number this time".
-        unavailableReason: projectedScore === null ? "scoring_failed" : null,
+        unavailableReason: after.score === null ? "scoring_failed" : null,
         textBoxWarnings,
       };
     },

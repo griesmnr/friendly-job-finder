@@ -736,6 +736,53 @@ function fakeScoringClient(reply: BetaMessage | Error): {
   };
 }
 
+/**
+ * A scoring client that answers DIFFERENTLY depending on which document it
+ * was handed (ticket ff3402d), because the projection now makes two calls
+ * and a fake with one canned answer cannot tell them apart.
+ *
+ * The discriminator is the prompt's own content: `APPROVED_TEXT.get(1)`
+ * appears in the TAILORED document and nowhere in the original, and
+ * RESUME_PARAGRAPHS[1] (the paragraph it replaced) appears in the original
+ * and nowhere in the tailored one. So this is not a fake guessing at call
+ * ORDER -- the two requests are issued concurrently and `allSettled` does
+ * not promise the scorer sees them in any particular sequence.
+ *
+ * `baseline` and `tailored` may each be an Error, which is how the
+ * one-half-failed cases are driven.
+ */
+function fakeTwoDocumentScoringClient(
+  baseline: BetaMessage | Error,
+  tailored: BetaMessage | Error,
+): { client: AnthropicMessagesClient; calls: CreateParams[] } {
+  const calls: CreateParams[] = [];
+  return {
+    calls,
+    client: {
+      beta: {
+        messages: {
+          async create(params) {
+            calls.push(params);
+            const prompt = promptText(params as CreateParams);
+            const sawTailoredWording = prompt.includes(APPROVED_TEXT.get(1) as string);
+            const sawOriginalWording = prompt.includes(RESUME_PARAGRAPHS[1]);
+            // Neither or both would mean the route sent something this
+            // test cannot reason about -- louder than a wrong number.
+            if (sawTailoredWording === sawOriginalWording) {
+              throw new Error(
+                `scoring prompt matched neither document exactly (tailored=${sawTailoredWording}, original=${sawOriginalWording})`,
+              );
+            }
+            const answer = sawTailoredWording ? tailored : baseline;
+            if (answer instanceof Error) throw answer;
+            return answer;
+          },
+        },
+      },
+    },
+  };
+}
+
 /** A scoring client that must never be called -- every pre-call refusal
  * uses it, because each of those paths exists to avoid spending money. */
 const neverScored: AnthropicMessagesClient = {
@@ -788,10 +835,13 @@ const PROJECTED_SET = [
 ];
 
 describe("the score projection", () => {
-  it("scores the REAL tailored document, and pairs it with the stored before number", async () => {
+  it("scores the REAL tailored document, and pairs it with a freshly measured before number", async () => {
     const fixture = await seedUser("projection@example.test");
-    await storeScore(fixture.applicationId, fixture.resumeId, 61);
-    const { client, calls } = fakeScoringClient(scoringReply(78));
+    // A stored row EXISTS and says something quite different from what the
+    // scorer will say now. Under the pre-ff3402d design this 99 was the
+    // "before" half of the banner.
+    await storeScore(fixture.applicationId, fixture.resumeId, 99);
+    const { client, calls } = fakeTwoDocumentScoringClient(scoringReply(61), scoringReply(78));
     const app = projectingApp(client);
     try {
       const response = await app.inject({
@@ -802,21 +852,28 @@ describe("the score projection", () => {
       });
       expect(response.statusCode).toBe(200);
       const projection = response.json<TailoredScoreProjectionResponse>();
-      // The before number is the STORED one, read not recomputed -- which
-      // is what keeps this endpoint to exactly one AI call.
-      expect(projection.currentScore).toBe(61);
+      // ======================================================
+      // THE PIN (ticket ff3402d): THE BEFORE NUMBER IS NOT THE STORED ROW.
+      // ======================================================
+      // 61 is what the scorer said about the unmodified document in THIS
+      // request. 99 is the stored `application_resume_scores` row, which
+      // the route no longer reads. A route that went back to reading it
+      // fails here with "expected 99 to be 61", not with a vague shape
+      // complaint.
+      expect(projection.baselineScore).toBe(61);
+      expect(projection.baselineScore).not.toBe(99);
       expect(projection.projectedScore).toBe(78);
       expect(projection.unavailableReason).toBeNull();
-      expect(calls).toHaveLength(1);
+      // TWO calls, deliberately -- this is the cost the ticket accepted.
+      expect(calls).toHaveLength(2);
 
       // TICKET 5d0c45f: the projection INHERITS the component breakdown
-      // from the one real scorer, on both sides. The "before" components
-      // are read off the stored row (never recomputed, same as
-      // currentScore) and the "after" ones come out of this call's reply.
-      // Both halves are needed for the dialog's per-dimension before/after
-      // -- the thing a flat 80% -> 80% headline cannot say -- so this
-      // asserts the pair, not just that the field exists.
-      expect(projection.currentComponents).toEqual({
+      // from the one real scorer, on both sides. Both halves are needed for
+      // the dialog's per-dimension before/after -- the thing a flat
+      // 80% -> 80% headline cannot say -- so this asserts the pair, not
+      // just that the field exists. The "before" components are now a
+      // measurement too, so they must NOT be the stored row's four 99s.
+      expect(projection.baselineComponents).toEqual({
         skillsMatch: 61,
         experienceDepth: 61,
         domainFit: 61,
@@ -829,39 +886,55 @@ describe("the score projection", () => {
         keywordCoverage: 78,
       });
 
-      // THE PROPERTY THIS WHOLE TICKET RESTS ON: the model was handed the
-      // TAILORED wording of every applied paragraph, and none of the
-      // original wording it replaced. Scoring the unmodified resume would
-      // produce a plausible number that means nothing.
-      const prompt = promptText(calls[0]);
+      // THE PROPERTY THIS WHOLE TICKET RESTS ON: one call was handed the
+      // TAILORED wording of every applied paragraph and none of the
+      // original wording it replaced, and the OTHER was handed exactly the
+      // reverse. Scoring the same document twice, or the unmodified one
+      // twice, would produce perfectly plausible numbers that mean nothing.
+      const prompts = calls.map(promptText);
+      const tailoredPrompt = prompts.find((text) =>
+        text.includes(APPROVED_TEXT.get(1) as string),
+      ) as string;
+      const originalPrompt = prompts.find(
+        (text) => !text.includes(APPROVED_TEXT.get(1) as string),
+      ) as string;
+      expect(tailoredPrompt).toBeDefined();
+      expect(originalPrompt).toBeDefined();
       for (const index of [1, 3]) {
-        expect(prompt).toContain(APPROVED_TEXT.get(index) as string);
-        expect(prompt).not.toContain(RESUME_PARAGRAPHS[index]);
+        expect(tailoredPrompt).toContain(APPROVED_TEXT.get(index) as string);
+        expect(tailoredPrompt).not.toContain(RESUME_PARAGRAPHS[index]);
+        // ...and the baseline call saw the user's own words, untouched.
+        expect(originalPrompt).toContain(RESUME_PARAGRAPHS[index]);
+        expect(originalPrompt).not.toContain(APPROVED_TEXT.get(index) as string);
       }
-      // Paragraphs nobody changed are still there -- it is the user's own
-      // resume that was scored, not a fragment of one.
-      expect(prompt).toContain(RESUME_PARAGRAPHS[0]);
-      expect(prompt).toContain(RESUME_PARAGRAPHS[2]);
-      // ...against the same stored posting the before number came from.
-      expect(prompt).toContain(JOB_DESCRIPTION);
-      expect(prompt).toContain("Senior Platform Engineer");
+      // Paragraphs nobody changed are still there in BOTH -- it is the
+      // user's own resume that was scored, not a fragment of one.
+      for (const prompt of [tailoredPrompt, originalPrompt]) {
+        expect(prompt).toContain(RESUME_PARAGRAPHS[0]);
+        expect(prompt).toContain(RESUME_PARAGRAPHS[2]);
+        // ...and BOTH against the same stored posting, which is the other
+        // half of "comparable".
+        expect(prompt).toContain(JOB_DESCRIPTION);
+        expect(prompt).toContain("Senior Platform Engineer");
+      }
 
-      // NOTHING IS STORED: the document scored here only ever existed in
-      // memory, and the stored score still describes the original resume.
+      // NOTHING IS STORED: the documents scored here only ever existed in
+      // memory, and the stale stored score is left exactly as it was --
+      // read-free, but also untouched. The projection is not a backfill.
       const tailored = await pool.query("SELECT 1 FROM tailored_resumes");
       expect(tailored.rows).toHaveLength(0);
       const stored = await pool.query<{ match_score: number }>(
         "SELECT match_score FROM application_resume_scores",
       );
-      expect(stored.rows.map((row) => row.match_score)).toEqual([61]);
+      expect(stored.rows.map((row) => row.match_score)).toEqual([99]);
     } finally {
       await app.close();
     }
   });
 
-  it("reports a missing before number as absent, rather than paying to recompute it", async () => {
+  it("measures a before number even when this pair has NEVER been scored, rather than reporting it absent", async () => {
     const fixture = await seedUser("noscore@example.test");
-    const { client, calls } = fakeScoringClient(scoringReply(74));
+    const { client, calls } = fakeTwoDocumentScoringClient(scoringReply(66), scoringReply(74));
     const app = projectingApp(client);
     try {
       const response = await app.inject({
@@ -872,21 +945,27 @@ describe("the score projection", () => {
       });
       expect(response.statusCode).toBe(200);
       const projection = response.json<TailoredScoreProjectionResponse>();
-      expect(projection.currentScore).toBeNull();
+      // THE CASE THAT USED TO RETURN null AND NOW DOES NOT. "Never scored"
+      // was the absence of an `application_resume_scores` row; the before
+      // number no longer comes from one, so this user gets a real
+      // comparison on their first tailoring instead of a lone number.
+      expect(projection.baselineScore).toBe(66);
+      expect(projection.baselineComponents).toEqual({
+        skillsMatch: 66,
+        experienceDepth: 66,
+        domainFit: 66,
+        keywordCoverage: 66,
+      });
       expect(projection.projectedScore).toBe(74);
-      // No stored row means no "before" breakdown either -- null together,
-      // which is what the dialog reads as "no before/after to draw".
-      expect(projection.currentComponents).toBeNull();
       expect(projection.projectedComponents).toEqual({
         skillsMatch: 74,
         experienceDepth: 74,
         domainFit: 74,
         keywordCoverage: 74,
       });
-      // ONE call, not two: the absent before number is reported as absent,
-      // never scored on the fly.
-      expect(calls).toHaveLength(1);
-      // And it is still absent afterwards -- the projection writes nothing.
+      expect(calls).toHaveLength(2);
+      // Still no row afterwards -- the projection writes nothing, and a
+      // measured baseline is not a cheap way to backfill the dashboard.
       const stored = await pool.query("SELECT 1 FROM application_resume_scores");
       expect(stored.rows).toHaveLength(0);
     } finally {
@@ -916,10 +995,13 @@ describe("the score projection", () => {
       // before/after block, not a missing caption.
       expect(projection.projectedComponents).toBeNull();
       expect(projection.unavailableReason).toBe("scoring_failed");
-      // The before number still comes back, so a failed projection does
-      // not even cost the number we already had.
-      expect(projection.currentScore).toBe(55);
-      expect(calls).toHaveLength(1);
+      // BOTH halves failed here (the fake throws for every call), so there
+      // is no before number either -- and crucially it is NOT the stored 55
+      // reappearing as a consolation prize. A number that survives a total
+      // scoring outage is a number that was not measured.
+      expect(projection.baselineScore).toBeNull();
+      expect(projection.baselineComponents).toBeNull();
+      expect(calls).toHaveLength(2);
 
       // THE POINT: the suggestions this projection described are still
       // fully approvable. Not a gate.
@@ -930,6 +1012,39 @@ describe("the score projection", () => {
         payload: { resumeId: fixture.resumeId, approved: PROJECTED_SET },
       });
       expect(generated.statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("keeps the projection when only the BASELINE call fails, and does not call that a failed projection", async () => {
+    const fixture = await seedUser("half-degrade@example.test");
+    const { client, calls } = fakeTwoDocumentScoringClient(
+      new Error("the baseline call is the one that died"),
+      scoringReply(77),
+    );
+    const app = projectingApp(client);
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: `/applications/${fixture.applicationId}/tailored-resume/score-projection`,
+        headers: { cookie: fixture.cookie },
+        payload: { resumeId: fixture.resumeId, approved: PROJECTED_SET },
+      });
+      expect(response.statusCode).toBe(200);
+      const projection = response.json<TailoredScoreProjectionResponse>();
+      // The surviving half survives. `allSettled`, not `all`: `all` would
+      // have rejected the pair on the baseline's rejection and thrown away
+      // a projection the user had already paid for.
+      expect(projection.projectedScore).toBe(77);
+      expect(projection.projectedComponents).not.toBeNull();
+      expect(projection.baselineScore).toBeNull();
+      expect(projection.baselineComponents).toBeNull();
+      // AND IT IS NOT REPORTED AS A FAILED PROJECTION. `unavailableReason`
+      // is about `projectedScore` alone -- a client told "scoring_failed"
+      // here would hide the number it is holding.
+      expect(projection.unavailableReason).toBeNull();
+      expect(calls).toHaveLength(2);
     } finally {
       await app.close();
     }
@@ -951,7 +1066,12 @@ describe("the score projection", () => {
       expect(projection.projectedScore).toBeNull();
       expect(projection.projectedComponents).toBeNull();
       expect(projection.unavailableReason).toBe("scoring_disabled");
-      expect(projection.currentScore).toBe(48);
+      // NO BEFORE NUMBER EITHER, with scoring switched off -- and
+      // specifically not the stored 48, which is sitting right there in
+      // the database. Returning it would put a number on screen that no
+      // measurement in this request produced.
+      expect(projection.baselineScore).toBeNull();
+      expect(projection.baselineComponents).toBeNull();
     } finally {
       await app.close();
     }
