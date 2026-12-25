@@ -470,17 +470,23 @@ export interface RecordEmailImportVerdictInput {
  *
  * EXPORTED, as well as applied here, so scan.ts can clean `message.sender`
  * before calling senderDomain() on it. That is not this table's concern a
- * second time -- it is a correctness fix one step upstream: senderDomain()
- * anchors its angle-bracket match on a trailing backslash-s-star (optional
- * whitespace) before end of string, and a NUL is not whitespace, so a
- * trailing NUL defeats that anchor and sends the parse down the
- * no-angle-brackets branch instead. By the time the resulting (wrong)
- * domain reaches this function, stripping its NUL only removes the byte --
- * it cannot undo a parse that already went down the wrong branch. So
- * scan.ts cleans the INPUT to senderDomain(); this function still cleans
- * its OUTPUT (and `sender`, `company`, `role`) regardless, because this is
- * the one place every caller's INSERT goes through -- including this
- * file's own tests, which call it directly and bypass scan.ts entirely.
+ * second time -- it is a correctness fix one step upstream, for the SAME
+ * reason this function strips `sender` below regardless: a raw NUL still
+ * cannot be stored, whatever senderDomain() does with it.
+ *
+ * As of ticket 036c3c6, senderDomain() no longer anchors its match on
+ * end-of-string at all (it matches the domain POSITIVELY, from just after
+ * the "@"), so a trailing NUL -- or any other trailing junk -- no longer
+ * sends the parse down the wrong branch the way the old
+ * `/<([^<>]*)>\s*$/`-anchored regex could. The pre-clean in scan.ts is kept
+ * regardless: it is still what keeps the stored `sender` column NUL-free (a
+ * raw NUL stored verbatim still 500s on INSERT, regex or no regex), and
+ * `senderDomain(cleanSender)` reusing that already-clean string costs
+ * nothing and keeps the stored `sender` and `sender_domain` derived from
+ * the same text. This function still cleans its OUTPUT (and `sender`,
+ * `company`, `role`) regardless, because this is the one place every
+ * caller's INSERT goes through -- including this file's own tests, which
+ * call it directly and bypass scan.ts entirely.
  */
 export function stripNul(text: string): string {
   return text.includes("\u0000") ? text.replaceAll("\u0000", "") : text;

@@ -159,29 +159,73 @@ export function toClassifiableEmail(message: GmailMessage): ClassifiableEmail {
 }
 
 /**
+ * One DNS label: alphanumeric, optionally hyphenated, never starting or
+ * ending in a hyphen (the actual DNS rule). Used below as a building block,
+ * not exported -- this is not a hostname validator, see senderDomain()'s own
+ * comment on why a label is allowed to stand alone with no TLD.
+ */
+const DOMAIN_LABEL = "[a-z0-9](?:[a-z0-9-]*[a-z0-9])?";
+
+/**
+ * A domain: one or more DOMAIN_LABELs joined by ".". Matched
+ * case-insensitively and, on purpose, NOT anchored to start or end of
+ * string -- see senderDomain()'s own comment on why an anchor is the bug
+ * this ticket (036c3c6) exists to remove.
+ */
+const DOMAIN_PATTERN = new RegExp(`${DOMAIN_LABEL}(?:\\.${DOMAIN_LABEL})*`, "i");
+
+/**
  * THE DOMAIN OF A From HEADER, lowercased, or null when there isn't one.
  *
- * Parsed from the last "@" of the angle-bracketed address when there is one
- * and of the whole string otherwise, because a display name may itself
+ * Parsed from the last "@" of the LAST angle-bracketed group when there is
+ * one, and of the whole string otherwise, because a display name may itself
  * contain an "@" ("nicole@home <careers@acme.example>") and taking the FIRST
  * one would attribute that mail to the wrong domain. Null -- rather than a
  * guess or an empty string -- for anything with no address in it at all, so
  * the per-domain breakdown has one honest "could not tell" bucket instead of
  * a fake domain.
+ *
+ * THE DOMAIN ITSELF IS MATCHED POSITIVELY (ticket 036c3c6), not carved out by
+ * anchoring a regex on end-of-string and then cleaning known trailing junk.
+ * Three tickets in a row -- 77ee545, fdeb402, this one -- each found a
+ * DIFFERENT trailing character that defeated the old
+ * `/<([^<>]*)>\s*$/` anchor plus a `[>;,\s]+$` cleanup: a NUL, then ASCII
+ * punctuation (`. " : | ) ]`), then invisible Unicode format/control
+ * characters (zero-width space, left-to-right mark, word joiner, soft
+ * hyphen, U+0001, U+007F). Every one of those is a NEW bug under an
+ * end-anchored regex, because any character the cleanup class does not name
+ * survives into the domain untouched -- and stores in Postgres without
+ * complaint, so there is no error, just a real employer silently split
+ * across two sender-domain buckets.
+ *
+ * Matching what a domain actually looks like (DOMAIN_PATTERN, searched from
+ * just after the "@" rather than anchored anywhere) makes trailing junk of
+ * ANY kind simply not part of the match, for the whole class at once rather
+ * than one character at a time -- the fix suggested as "probably right" in
+ * 036c3c6: anchoring on end-of-string is what made every new trailing
+ * character a new ticket. It also means invisible junk BEFORE the domain
+ * (e.g. a stray mark right after "@") is handled the same way, for free.
+ *
+ * DOES NOT require a TLD: "careers@null" really is the four-character domain
+ * "null", not a parse failure -- test/email-import.test.ts's
+ * "careers@null" case depends on this, so DOMAIN_LABEL alone (no leading
+ * dot-label required) is deliberate, not an oversight.
+ *
+ * Junk is excluded from the DOMAIN simply by never being matched; it is NOT
+ * stripped from the stored `sender` column (beyond the NUL fdeb402 already
+ * strips via stripNul), and this does not add any new uncertain/flagged path
+ * for a header carrying such junk. Same call as fdeb402 made for the NUL
+ * case, which generalises here: a stray invisible byte picked up in
+ * transport is not a reason to hide a real application. See cleanSender's
+ * own comment below for where that call was made.
  */
 export function senderDomain(sender: string): string | null {
-  const angled = /<([^<>]*)>\s*$/.exec(sender);
-  const address = (angled === null ? sender : angled[1]).trim();
+  const bracketed = [...sender.matchAll(/<([^<>]*)>/g)];
+  const address = (bracketed.length > 0 ? bracketed[bracketed.length - 1][1] : sender).trim();
   const at = address.lastIndexOf("@");
   if (at < 0) return null;
-  const domain = address
-    .slice(at + 1)
-    .trim()
-    .toLowerCase();
-  // A trailing ">" or stray punctuation would otherwise become part of the
-  // domain and split one sender across two buckets.
-  const cleaned = domain.replace(/[>;,\s]+$/, "");
-  return cleaned === "" ? null : cleaned;
+  const match = DOMAIN_PATTERN.exec(address.slice(at + 1));
+  return match === null ? null : match[0].toLowerCase();
 }
 
 /**
@@ -734,15 +778,19 @@ export async function runEmailImportScanStep(
       }
 
       const verdict = outcome.verdict;
-      // CLEANED ONCE, REUSED FOR BOTH (ticket fdeb402): senderDomain()'s own
-      // regex anchors on end-of-string-after-optional-whitespace, and a NUL
-      // is not whitespace, so parsing the UNCLEANED header can take the
-      // wrong branch and hand back a domain with a stray trailing character
-      // -- see stripNul's own comment in store.ts. Stripping first and
-      // deriving the domain from the clean string is what makes the stored
-      // sender and the stored domain agree, the same reasoning
-      // recordEmailImportVerdict's own doc comment on the thread-id branch
-      // gives for deriving once rather than twice.
+      // CLEANED ONCE, REUSED FOR BOTH (ticket fdeb402, kept as-is by
+      // 036c3c6): a raw NUL still cannot be stored in the `sender` column
+      // (Postgres `text` rejects it, SQLSTATE 22021) whatever senderDomain()
+      // does with it, so this strip has to happen regardless -- see
+      // stripNul's own comment in store.ts. Deriving the domain from the
+      // SAME clean string, rather than deriving it from the raw header a
+      // second time, is what makes the stored sender and the stored domain
+      // agree, the same reasoning recordEmailImportVerdict's own doc
+      // comment on the thread-id branch gives for deriving once rather than
+      // twice. (senderDomain() itself no longer depends on this clean-up to
+      // avoid a wrong branch -- see its own comment on the positive match
+      // ticket 036c3c6 introduced -- but the strip is still required for
+      // the stored `sender` text itself.)
       const cleanSender = stripNul(message.sender);
       await recordEmailImportVerdict({
         userId: scan.userId,
@@ -1529,11 +1577,11 @@ function classifyEmailImportMessages(
     // SENTINEL KEY for "no domain at all" (senderDomain() above returned
     // null), so one Map<string, ...> can hold that bucket alongside every
     // real domain string without the two colliding. A plain "null" would NOT
-    // be safe here: senderDomain() only lowercases and strips trailing
-    // punctuation, it never requires a TLD, so an address like
-    // "careers@null" really does produce the four-character domain string
-    // "null" (see the "keeps the no-domain bucket apart from a sender domain
-    // that is literally the text null" test in email-import.test.ts).
+    // be safe here: senderDomain() lowercases and never requires a TLD, so
+    // an address like "careers@null" really does produce the four-character
+    // domain string "null" (see the "keeps the no-domain bucket apart from a
+    // sender domain that is literally the text null" test in
+    // email-import.test.ts).
     // Prefixing with U+0000 rules that out: `message` here is always a row
     // read back from Postgres (all three callers go through
     // listEmailImportMessagesForScan / listApplicationVerdictMessagesForUser
@@ -1541,11 +1589,13 @@ function classifyEmailImportMessages(
     // 1798100000000, line 209) -- Postgres cannot store a NUL in `text`
     // (SQLSTATE 22021, same error search/run.ts's stripNul cites at its own
     // ingestion point), so `message.senderDomain` provably never contains
-    // one. It is the engine enforcing this, not the From header: senderDomain()
-    // itself does NOT reject a NUL in its input, it would simply pass one
-    // through into a domain string if ever handed one directly. That is the
-    // same property the ORIGINAL literal-NUL sentinel relied on; this is
-    // just the first time it has been written down.
+    // one. It is the engine enforcing this, not the From header: a literal
+    // NUL handed directly to senderDomain() would not even reach the domain
+    // it returns -- as of ticket 036c3c6 the domain is matched positively
+    // (DOMAIN_PATTERN), so a NUL simply is not a character the match can
+    // include, the same as any other trailing junk. That is the same
+    // property the ORIGINAL literal-NUL sentinel relied on; this is just the
+    // first time it has been written down.
     //
     // Written as the \u0000 ESCAPE, not a literal NUL byte, on purpose
     // (ticket 77ee545). Same runtime string either way -- the collision

@@ -1278,13 +1278,73 @@ describe("the per-sender-domain breakdown", () => {
     expect(senderDomain("")).toBe(null);
   });
 
+  // Ticket 036c3c6: the THIRD distinct way a trailing character corrupted
+  // senderDomain(), after 77ee545 (a NUL passes straight into the domain)
+  // and fdeb402 (a trailing NUL defeats the old end-anchored regex). The
+  // reviewer who found this one measured a whole FAMILY of trailing
+  // characters that each defeated the old `/<([^<>]*)>\s*$/` anchor plus
+  // `[>;,\s]+$` cleanup -- some silently, with the wrong domain surviving
+  // into storage with no error at all. This is a table/property test over
+  // that family, not one assertion per character, so the next character
+  // found does not need its own ticket: senderDomain() now matches the
+  // domain POSITIVELY (see its own doc comment), so ANY character outside
+  // [a-z0-9.-] simply ends the match rather than needing to be named.
+  describe("ticket 036c3c6: trailing junk of any kind yields the same domain as the clean header", () => {
+    const expectedDomain = "acme.example";
+
+    const trailingJunk: ReadonlyArray<[label: string, junk: string]> = [
+      ["a full stop", "."],
+      ["a double quote", '"'],
+      ["a colon", ":"],
+      ["a pipe", "|"],
+      ["a closing parenthesis", ")"],
+      ["a closing square bracket", "]"],
+      ["a zero-width space (U+200B)", "​"],
+      ["a left-to-right mark (U+200E)", "‎"],
+      ["a word joiner (U+2060)", "⁠"],
+      ["a soft hyphen (U+00AD)", "­"],
+      ["control character U+0001", ""],
+      ["control character U+007F (DEL)", ""],
+      // These three were already handled correctly before this ticket.
+      // Kept in the SAME table, not a separate one, so a future change to
+      // the positive-match implementation is checked against the full
+      // family in one place rather than regressing one of these while
+      // fixing another.
+      ["a non-breaking space (U+00A0)", " "],
+      ["a byte-order mark (U+FEFF)", "﻿"],
+      ["a tab", "\t"],
+    ];
+
+    it.each(trailingJunk)("bracketed header, trailing %s", (_label, junk) => {
+      const clean = "Acme Careers <careers@acme.example>";
+      expect(senderDomain(clean + junk)).toBe(expectedDomain);
+    });
+
+    // The bracket-less branch (no "<...>" at all) must be equally immune --
+    // it is a separate code path inside senderDomain(), not a fallback that
+    // shares the fix for free.
+    it.each(trailingJunk)("bracket-less header, trailing %s", (_label, junk) => {
+      const clean = "careers@acme.example";
+      expect(senderDomain(clean + junk)).toBe(expectedDomain);
+    });
+
+    // Junk BEFORE the domain (immediately after the "@") is not what any of
+    // the three tickets measured, but the positive-match fix handles it the
+    // same way for free -- asserted here so that stays true on purpose,
+    // not by accident.
+    it.each(trailingJunk)('junk immediately after the "@", %s', (_label, junk) => {
+      expect(senderDomain(`Acme Careers <careers@${junk}acme.example>`)).toBe(expectedDomain);
+    });
+  });
+
   // Ticket 77ee545: classifyEmailImportMessages buckets "no domain at all"
   // (senderDomain() returned null) under a sentinel key so it can share one
   // Map<string, ...> with every real domain string. senderDomain() does not
-  // require a TLD -- it only lowercases and strips trailing punctuation --
-  // so an address like "careers@null" really does produce the plain
-  // four-character domain string "null". If the sentinel were that same
-  // string, this test's two buckets would silently merge into one.
+  // require a TLD -- it lowercases and matches a domain-shaped run of
+  // characters after the "@" (ticket 036c3c6) -- so an address like
+  // "careers@null" really does produce the plain four-character domain
+  // string "null". If the sentinel were that same string, this test's two
+  // buckets would silently merge into one.
   it("keeps the no-domain bucket apart from a sender domain that is literally the text null", async () => {
     const h = await harness([
       {
