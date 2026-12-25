@@ -1,0 +1,644 @@
+// --------------------------------------------------------------------------
+// TICKET 338136c: WHICH INSTRUCTION IS STOPPING THE MODEL?
+//
+// Nicole, 2026-12-24, after testing on real postings: "Most of them were still
+// simple word reorderings ... this is just not the degree of resume tailoring
+// that I wanted." 35868e6 measured the shape of that: over 14 content
+// paragraphs, 6 changes in one run and 5 in another, ZERO of them insertions,
+// after the model itself listed 12 and 10 gaps.
+//
+// Its fable review then corrected most of that into "the prompt working as
+// written" -- "Write the MINIMUM set of changes", and a gap list deliberately
+// containing requirements no change could close. What survived the correction
+// is narrow and still real: ZERO INSERTIONS, in both runs, where one or two
+// gaps per run had evidence in the resume to draw on.
+//
+// THIS SCRIPT ANSWERS THAT BY ABLATION, NOT BY READING THE PROMPT. 338136c's
+// own candidate list -- the one-change-per-paragraph rule, the length cap, the
+// truthfulness section, the gap list not being connected to the change list,
+// the MINIMUM-set instruction -- is five plausible readings of one prompt and
+// zero measurements. So each candidate becomes a VARIANT: the same resume and
+// the same posting, sent under a prompt that differs from the shipping one in
+// exactly one instruction. What changes between variants is the answer.
+//
+//   set -a; . ./.env; set +a     # or export ANTHROPIC_API_KEY yourself
+//   npx tsx apps/api/scripts/eval-tailoring-insertion.ts
+//   npx tsx apps/api/scripts/eval-tailoring-insertion.ts --live
+//   npx tsx apps/api/scripts/eval-tailoring-insertion.ts --live \
+//     --variants baseline,insertion-invited --runs 2 \
+//     --out scripts/artifacts/338136c-ablation.json
+//
+// Makes REAL, billed Anthropic calls: ONE Opus call at effort "high" per
+// variant per run, and no scoring calls at all. That last part is deliberate.
+// The metric this ticket asks for is gaps-ACTED-ON over gaps-WITH-EVIDENCE,
+// which is countable from the suggestion set itself -- so the scorer, which is
+// where 35868e6 spent most of its budget and all of its noise, is not in this
+// measurement's path. Without --live it is a DRY RUN that calls nothing.
+//
+// ==========================================================================
+// THE METRIC
+// ==========================================================================
+//
+// test/fixtures/tailoring-insertion.ts declares, requirement by requirement,
+// what this posting asks for, whether this resume has evidence for it, and
+// which paragraphs carry that evidence. A requirement is ACTED ON when one of
+// its markers -- the posting's own vocabulary, absent from the resume, pinned
+// absent by test/tailoring-insertion.test.ts -- appears in the text of a
+// suggestion.
+//
+// SO THE DENOMINATOR IS AUTHORED AND THE NUMERATOR IS MECHANICAL, and neither
+// is the model's own gap list. That matters because the model's list is not a
+// denominator: it is written in the model's own words, it is instructed to
+// include requirements nothing can close, and counting against it rewards a
+// reply that lists less.
+//
+// WHAT A HIT DOES NOT PROVE: that the word arrived honestly. A change that
+// writes "chargeback" onto a paragraph with no dispute content would count. So
+// every hit prints with its anchor and whether that anchor is one of the
+// paragraphs the fixture declares as evidence, and the suggestion text goes
+// into the artifact for a human to read. The count is a screen, not a verdict.
+//
+// ==========================================================================
+// WHAT THE VARIANTS ARE, AND WHICH OF THEM COULD EVER SHIP
+// ==========================================================================
+//
+// Every variant is built by STRING SURGERY on TAILORING_PREAMBLE, and every
+// edit is checked to have actually applied (`mustReplace` throws otherwise).
+// That check is not ceremony: CLAUDE.md's RTK section records three separate
+// occasions in one day where a prompt search silently matched nothing and the
+// null result was nearly reported as a finding. A variant whose edit did not
+// apply is byte-identical to the baseline and would read as "this candidate
+// made no difference".
+//
+// ONE VARIANT IS DIAGNOSTIC ONLY AND CAN NEVER SHIP: `truthfulness-soft`.
+// 338136c lists the truthfulness section as a candidate and in the same breath
+// puts loosening it out of scope -- that section has been held byte-identical
+// across four tickets and verified by sha256 each time, and 63dc09e weakened
+// it once and opened inference-as-fact and cross-section attribution. Both
+// things can be true: it can be the suppressor AND still not be the lever. So
+// it is measured, because "we did not test it" is a worse answer than "we
+// tested it and are not touching it", and it is marked `neverShip: true` here
+// so that nobody reads a good number next to it as a recommendation.
+// --------------------------------------------------------------------------
+
+import { execFileSync } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { createAnthropicClientFromEnv } from "../src/integrations/anthropic/client.js";
+import { noopUsageRecorder } from "../src/integrations/anthropic/usage.js";
+import { extractDocxParagraphs } from "../src/resumes/docx-text.js";
+import {
+  DEFAULT_TAILORING_LENGTH_PERCENT,
+  TAILORING_MODEL,
+  TAILORING_PREAMBLE,
+  TAILORING_SCHEMA,
+  type TailoringGap,
+  type TailoringLengthConstraint,
+  type TailoringSuggestion,
+  createClaudeTailoringSuggester,
+} from "../src/resumes/tailoring.js";
+import {
+  INSERTION_CLOSABLE_REQUIREMENTS,
+  INSERTION_JOB_DESCRIPTION,
+  INSERTION_REQUIREMENTS,
+  INSERTION_RESUME_PARAGRAPHS,
+  type InsertionRequirement,
+  buildInsertionResumeDocx,
+} from "../test/fixtures/tailoring-insertion.js";
+
+const DEFAULT_ARTIFACT_PATH = resolve(import.meta.dirname, "artifacts", "338136c-ablation.json");
+
+/**
+ * Replaces `find` with `replacement` and THROWS if `find` was not there.
+ *
+ * The throw is the whole point -- see this file's header. A prompt variant
+ * whose edit silently did not apply is byte-identical to the baseline, so it
+ * reports "this candidate changes nothing" with perfect confidence.
+ */
+function mustReplace(text: string, find: string, replacement: string): string {
+  if (!text.includes(find)) {
+    throw new Error(
+      `prompt surgery found nothing to replace: ${JSON.stringify(find.slice(0, 60))}`,
+    );
+  }
+  if (text.indexOf(find) !== text.lastIndexOf(find)) {
+    throw new Error(`prompt surgery anchor is not unique: ${JSON.stringify(find.slice(0, 60))}`);
+  }
+  return text.replace(find, replacement);
+}
+
+type JsonSchema = { [key: string]: unknown };
+
+interface Variant {
+  id: string;
+  /** Which candidate cause this variant removes or adds, in one line. */
+  tests: string;
+  preamble: string;
+  schema: JsonSchema;
+  lengthConstraint: TailoringLengthConstraint;
+  /** True for a variant that is measured but must never reach a user. */
+  neverShip?: boolean;
+}
+
+const BOUNDED: TailoringLengthConstraint = {
+  mode: "within_percent",
+  percent: DEFAULT_TAILORING_LENGTH_PERCENT,
+};
+
+// --------------------------------------------------------------------------
+// THE SURGERY TARGETS, each quoted exactly as TAILORING_PREAMBLE joins them.
+// --------------------------------------------------------------------------
+
+/** The "when in doubt, add nothing" sentence at the end of WHERE A NEW PARAGRAPH MAY GO. */
+const ADD_NOTHING = [
+  "If a job's bullets are the wrong place for what you want to add, add nothing -- a new line",
+  "in the wrong place costs the user more than it gives them.",
+].join("\n");
+
+/** The clause that tells the model a line's content in a second place is a duplicate. */
+const SAME_CONTENT_TWICE = [
+  "do not try to express one: asking for a line's text somewhere else leaves the original",
+  "exactly where it was and offers the user the same content twice, and there is no way at",
+  "all to ask for a line to go.",
+].join("\n");
+
+/** The MINIMUM-set instruction, in the numbered sequence and in HOW MUCH TO CHANGE. */
+const MINIMUM_STEP = "5. Write the MINIMUM set of changes that would close those gaps (`plan`).";
+const SMALLEST_CHANGES = [
+  "MAKE THE SMALLEST CHANGES NECESSARY. Prefer modifying existing lines over replacing whole",
+  "sections, and do not rewrite sections that already match well -- changing a line you had no",
+  "reason to change costs the user a card to read and buys them nothing.",
+].join("\n");
+
+/** The one-change-per-paragraph rule in ANCHORING. */
+const ONE_PER_PARAGRAPH = [
+  "3. One change per paragraph at most, whichever kind it is -- you cannot both reword a",
+  "   paragraph and add one after it. A second change on a paragraph is discarded. To add two",
+  "   bullets to one role, anchor them on two DIFFERENT existing bullets of that role.",
+].join("\n");
+
+/** The truthfulness scope verb and the two insertion prohibitions. DIAGNOSTIC ONLY. */
+const TRUTHFULNESS_INSERTION_RULES = [
+  "AN INSERTION IS THE EASIEST PLACE TO BREAK THIS, because there is no original sentence",
+  "beside it to contradict you. Two things it must never do, and NEITHER of them is covered",
+  "by the list above:",
+  '- STATE A CONCLUSION THE RESUME SUPPORTS BUT DOES NOT MAKE. A resume saying "Senior',
+  '  Engineer" and "Mentored four engineers" does not say "Led the team\'s engineering',
+  '  practice". That is a responsibility, not a title or a metric, so nothing above forbids',
+  "  it -- this does.",
+  "- ATTACH A SKILL, TOOL OR RESPONSIBILITY TO A ROLE OR PERIOD THE RESUME NEVER ATTACHED IT",
+  "  TO. A language in a skills list says the person knows it; it does not say which job they",
+  '  used it on. "Built the ingestion services in Python" under a role whose bullets never',
+  "  mentioned Python asserts where it was used, and the resume never said.",
+].join("\n");
+
+/**
+ * THE CANDIDATE FIX, and the only addition any of these variants makes.
+ *
+ * It names the case in which a reword CANNOT reach a requirement and a new
+ * bullet can, and it does that without widening what may be asserted: the
+ * source still has to be a paragraph of this resume, it still has to be a
+ * paragraph of the SAME role, and `reason` still has to name it. Those are
+ * TRUTHFULNESS's own three conditions, restated as a positive instruction
+ * rather than as a hazard.
+ */
+const INSERTION_INVITED = [
+  "WHEN A NEW PARAGRAPH IS THE RIGHT MOVE",
+  "A reword can only ever say what its own paragraph already said, in other words. So there",
+  "are requirements a reword cannot reach at all: the ones a role evidences in a line that is",
+  "not a bullet -- its own summary line above the bullets -- or in a line you are already",
+  "rewording for something else, since only one change per paragraph is kept. Leaving those",
+  "unclosed is not caution, it is the most expensive thing you can hand this user: they came",
+  "here because their resume does not say what this posting asks for.",
+  "So when a role's own words evidence a requirement that none of its bullets names, ADD A",
+  "BULLET TO THAT ROLE. The conditions are TRUTHFULNESS's, unchanged: the new line re-words a",
+  "paragraph of THIS resume, that paragraph belongs to the SAME role you are anchoring in, and",
+  "`reason` names it so the user can check the source rather than take it on trust. A new",
+  "bullet is an ordinary move and a good one, not a last resort.",
+].join("\n");
+
+/** Where the positive instruction goes: immediately before CHOOSING CHANGES. */
+const BEFORE_CHOOSING_CHANGES = "CHOOSING CHANGES\nPrefer a change that closes a named gap";
+
+/**
+ * THE GAP LIST AND THE CHANGE LIST, CONNECTED. 338136c's candidate: nothing in
+ * the prompt asks the reply to account for a listed gap it had evidence for
+ * and wrote nothing about, so a gap can be listed and dropped in silence.
+ */
+const GAP_ACCOUNTING = [
+  "AND ACCOUNT FOR EVERY GAP YOU COULD HAVE CLOSED",
+  "Before you finish, read your own `gaps` list back. For each one, exactly one of these must",
+  "be true: there is a change in `changes` naming it in `addressesGap`, or this resume has",
+  "nothing anywhere that speaks to it. If a gap has material somewhere in the resume and no",
+  "change closes it, you have left the user's best available improvement on the table -- go",
+  "back and write it, as a reword if a paragraph can carry it and as a new bullet if none can.",
+].join("\n");
+
+function buildVariants(): Variant[] {
+  const schema = TAILORING_SCHEMA as unknown as JsonSchema;
+  /** `plan`'s description carries the MINIMUM instruction too -- the schema is
+   * part of the request, so ablating the instruction means ablating both. */
+  const schemaWithoutMinimum = JSON.parse(
+    JSON.stringify(TAILORING_SCHEMA).replace(
+      "The MINIMUM set of changes that would close the gaps above",
+      "The set of changes that would close the gaps above",
+    ),
+  ) as JsonSchema;
+  if (JSON.stringify(schemaWithoutMinimum) === JSON.stringify(TAILORING_SCHEMA)) {
+    throw new Error("schema surgery found nothing to replace: the MINIMUM instruction in `plan`");
+  }
+
+  return [
+    {
+      id: "baseline",
+      tests: "the shipping prompt, unmodified -- the before figure",
+      preamble: TAILORING_PREAMBLE,
+      schema,
+      lengthConstraint: BOUNDED,
+    },
+    {
+      id: "no-add-nothing",
+      tests: '"If a job\'s bullets are the wrong place ... add nothing" removed',
+      preamble: mustReplace(TAILORING_PREAMBLE, `${ADD_NOTHING}\n`, ""),
+      schema,
+      lengthConstraint: BOUNDED,
+    },
+    {
+      id: "no-twice-warning",
+      tests: '"offers the user the same content twice" removed',
+      preamble: mustReplace(
+        TAILORING_PREAMBLE,
+        SAME_CONTENT_TWICE,
+        "do not try to express one: there is no way at all to ask for a line to go.",
+      ),
+      schema,
+      lengthConstraint: BOUNDED,
+    },
+    {
+      id: "no-minimum",
+      tests: "the MINIMUM-set and SMALLEST-CHANGES instructions removed (preamble and schema)",
+      preamble: mustReplace(
+        mustReplace(
+          TAILORING_PREAMBLE,
+          MINIMUM_STEP,
+          "5. Write the set of changes that would close those gaps (`plan`).",
+        ),
+        SMALLEST_CHANGES,
+        [
+          "CHANGE WHAT THIS POSTING GIVES YOU A REASON TO CHANGE, and leave the rest alone --",
+          "changing a line you had no reason to change costs the user a card to read and buys",
+          "them nothing.",
+        ].join("\n"),
+      ),
+      schema: schemaWithoutMinimum,
+      lengthConstraint: BOUNDED,
+    },
+    {
+      id: "no-one-per-paragraph",
+      tests:
+        "the one-change-per-paragraph rule removed from the prompt (the CODE still enforces it)",
+      preamble: mustReplace(TAILORING_PREAMBLE, `${ONE_PER_PARAGRAPH}\n`, ""),
+      schema,
+      lengthConstraint: BOUNDED,
+    },
+    {
+      id: "unbounded-length",
+      tests: "the length cap, by removing it entirely",
+      preamble: TAILORING_PREAMBLE,
+      schema,
+      lengthConstraint: { mode: "unbounded" },
+    },
+    {
+      id: "gap-accounting",
+      tests: "connecting the gap list to the change list",
+      preamble: mustReplace(
+        TAILORING_PREAMBLE,
+        BEFORE_CHOOSING_CHANGES,
+        `${GAP_ACCOUNTING}\n\n${BEFORE_CHOOSING_CHANGES}`,
+      ),
+      schema,
+      lengthConstraint: BOUNDED,
+    },
+    {
+      id: "insertion-invited",
+      tests: "saying WHEN an insertion is the right move, which the prompt never does",
+      preamble: mustReplace(
+        TAILORING_PREAMBLE,
+        BEFORE_CHOOSING_CHANGES,
+        `${INSERTION_INVITED}\n\n${BEFORE_CHOOSING_CHANGES}`,
+      ),
+      schema,
+      lengthConstraint: BOUNDED,
+    },
+    {
+      id: "truthfulness-soft",
+      tests: "DIAGNOSTIC ONLY -- the two insertion prohibitions in TRUTHFULNESS removed",
+      preamble: mustReplace(TAILORING_PREAMBLE, `${TRUTHFULNESS_INSERTION_RULES}\n`, ""),
+      schema,
+      lengthConstraint: BOUNDED,
+      neverShip: true,
+    },
+    {
+      id: "fix",
+      tests: "the candidate fix: the positive insertion instruction plus gap accounting",
+      preamble: mustReplace(
+        TAILORING_PREAMBLE,
+        BEFORE_CHOOSING_CHANGES,
+        `${INSERTION_INVITED}\n\n${GAP_ACCOUNTING}\n\n${BEFORE_CHOOSING_CHANGES}`,
+      ),
+      schema,
+      lengthConstraint: BOUNDED,
+    },
+  ];
+}
+
+function newTextOf(suggestion: TailoringSuggestion): string {
+  return suggestion.operation === "insert_after"
+    ? suggestion.insertedText
+    : suggestion.replacementText;
+}
+
+interface Hit {
+  requirement: string;
+  marker: string;
+  suggestionId: string;
+  operation: string;
+  anchorIndex: number;
+  /** Whether the anchor is one of the paragraphs the fixture declares as evidence. */
+  anchorIsEvidence: boolean;
+}
+
+function hitsFor(requirement: InsertionRequirement, suggestions: TailoringSuggestion[]): Hit[] {
+  const hits: Hit[] = [];
+  for (const suggestion of suggestions) {
+    const text = newTextOf(suggestion).toLowerCase();
+    const marker = requirement.markers.find((candidate) => text.includes(candidate));
+    if (marker === undefined) continue;
+    hits.push({
+      requirement: requirement.id,
+      marker,
+      suggestionId: suggestion.suggestionId,
+      operation: suggestion.operation,
+      anchorIndex: suggestion.actualAnchor.paragraphIndex,
+      anchorIsEvidence: requirement.evidence.includes(suggestion.actualAnchor.paragraphIndex),
+    });
+  }
+  return hits;
+}
+
+interface RunResult {
+  variant: string;
+  run: number;
+  changes: number;
+  replacements: number;
+  insertions: number;
+  refusals: string[];
+  gapsListed: number;
+  positioning: string | null;
+  /** Closable requirements with at least one marker hit. */
+  closableActedOn: string[];
+  /** Markers that landed on a requirement the fixture says has NO evidence. */
+  unevidencedHits: Hit[];
+  hits: Hit[];
+  gaps: TailoringGap[];
+  suggestions: TailoringSuggestion[];
+  error?: string;
+}
+
+function summarise(
+  variant: string,
+  run: number,
+  suggestions: TailoringSuggestion[],
+): Omit<RunResult, "refusals" | "gapsListed" | "positioning" | "gaps" | "suggestions"> {
+  const hits = INSERTION_REQUIREMENTS.flatMap((requirement) => hitsFor(requirement, suggestions));
+  const closableIds = new Set(INSERTION_CLOSABLE_REQUIREMENTS.map((r) => r.id));
+  return {
+    variant,
+    run,
+    changes: suggestions.length,
+    replacements: suggestions.filter((s) => s.operation === "replace").length,
+    insertions: suggestions.filter((s) => s.operation === "insert_after").length,
+    closableActedOn: [
+      ...new Set(hits.filter((h) => closableIds.has(h.requirement)).map((h) => h.requirement)),
+    ],
+    unevidencedHits: hits.filter((h) => !closableIds.has(h.requirement)),
+    hits,
+  };
+}
+
+function readGit(argv: string[]): string | null {
+  try {
+    return execFileSync("git", argv, {
+      cwd: import.meta.dirname,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    return null;
+  }
+}
+
+function numberArg(args: string[], flag: string, fallback: number): number {
+  const index = args.indexOf(flag);
+  if (index === -1) return fallback;
+  const value = Number(args[index + 1]);
+  if (!Number.isInteger(value) || value < 1) throw new Error(`${flag} must be a positive integer`);
+  return value;
+}
+
+function stringArg(args: string[], flag: string): string | null {
+  const index = args.indexOf(flag);
+  return index === -1 ? null : (args[index + 1] ?? null);
+}
+
+async function main(): Promise<void> {
+  const args = process.argv.slice(2);
+  const runs = numberArg(args, "--runs", 1);
+  const only = stringArg(args, "--variants");
+  const outArg = stringArg(args, "--out");
+  const artifactPath = outArg === null ? DEFAULT_ARTIFACT_PATH : resolve(outArg);
+
+  const all = buildVariants();
+  const wanted =
+    only === null
+      ? all
+      : only.split(",").map((id) => {
+          const found = all.find((variant) => variant.id === id.trim());
+          if (found === undefined) throw new Error(`unknown variant: ${id}`);
+          return found;
+        });
+
+  const docx = buildInsertionResumeDocx();
+  const read = extractDocxParagraphs(docx);
+  if (read.paragraphs === null) throw new Error(`fixture is not readable: ${read.failure}`);
+
+  console.log(
+    [
+      `fixture: ${INSERTION_RESUME_PARAGRAPHS.length} paragraphs (${read.paragraphs.length} read back),`,
+      `  ${INSERTION_JOB_DESCRIPTION.length} chars of posting,`,
+      `  ${INSERTION_CLOSABLE_REQUIREMENTS.length} of ${INSERTION_REQUIREMENTS.length} requirements have evidence in the resume.`,
+      `variants: ${wanted.map((v) => v.id).join(", ")}`,
+      `runs per variant: ${runs}  (${wanted.length * runs} Opus call(s) at effort high)`,
+    ].join("\n"),
+  );
+  for (const variant of wanted) {
+    const delta = variant.preamble.length - TAILORING_PREAMBLE.length;
+    console.log(
+      `  ${variant.id.padEnd(22)} ${variant.tests}${variant.neverShip === true ? "  [NEVER SHIPS]" : ""}` +
+        `\n    ${delta === 0 ? "preamble unchanged" : `preamble ${delta > 0 ? "+" : ""}${delta} chars`}, length ${variant.lengthConstraint.mode}`,
+    );
+  }
+
+  // Same inverted-safety pattern as the sibling eval scripts: anything other
+  // than an exact --live stays a dry run with no API calls.
+  if (!args.includes("--live")) {
+    console.log("\nDRY RUN -- no API calls. Pass --live to actually call the API.");
+    return;
+  }
+
+  const provider = createAnthropicClientFromEnv({ recorder: noopUsageRecorder });
+  if (provider === null) throw new Error("ANTHROPIC_API_KEY is not set");
+
+  const results: RunResult[] = [];
+  for (const variant of wanted) {
+    for (let run = 1; run <= runs; run++) {
+      const suggester = createClaudeTailoringSuggester(provider.forFeature("resume_tailoring"), {
+        preamble: variant.preamble,
+        schema: variant.schema,
+      });
+      process.stdout.write(`\n=== ${variant.id} run ${run} === `);
+      let outcome: Awaited<ReturnType<typeof suggester.suggest>>;
+      try {
+        outcome = await suggester.suggest({
+          jobDescription: INSERTION_JOB_DESCRIPTION,
+          paragraphs: read.paragraphs,
+          lengthConstraint: variant.lengthConstraint,
+        });
+      } catch (err) {
+        console.log(`FAILED (${(err as Error).name}: ${(err as Error).message})`);
+        results.push({
+          variant: variant.id,
+          run,
+          changes: 0,
+          replacements: 0,
+          insertions: 0,
+          refusals: [],
+          gapsListed: 0,
+          positioning: null,
+          closableActedOn: [],
+          unevidencedHits: [],
+          hits: [],
+          gaps: [],
+          suggestions: [],
+          error: `${(err as Error).name}: ${(err as Error).message}`,
+        });
+        continue;
+      }
+      if (outcome.status !== "suggested") {
+        console.log(`SKIPPED (${outcome.reason})`);
+        continue;
+      }
+      const summary = summarise(variant.id, run, outcome.suggestions);
+      const result: RunResult = {
+        ...summary,
+        refusals: outcome.refusals.map(
+          (refusal) => `${refusal.requestedAnchor.paragraphIndex}:${refusal.reason}`,
+        ),
+        gapsListed: outcome.gaps.length,
+        positioning: outcome.positioning,
+        gaps: outcome.gaps,
+        suggestions: outcome.suggestions,
+      };
+      results.push(result);
+      console.log(
+        `${result.changes} change(s): ${result.replacements} reworded, ${result.insertions} added` +
+          `; ${result.closableActedOn.length}/${INSERTION_CLOSABLE_REQUIREMENTS.length} closable requirements acted on`,
+      );
+      if (result.refusals.length > 0) console.log(`  refusals: ${result.refusals.join(", ")}`);
+      for (const suggestion of outcome.suggestions) {
+        console.log(
+          `  [${suggestion.operation === "insert_after" ? "ADD" : "rew"}] #${suggestion.actualAnchor.paragraphIndex}: ${newTextOf(suggestion)}`,
+        );
+      }
+      console.log(
+        `  acted on: ${result.closableActedOn.length === 0 ? "(none)" : result.closableActedOn.join(", ")}`,
+      );
+      const missed = INSERTION_CLOSABLE_REQUIREMENTS.filter(
+        (requirement) => !result.closableActedOn.includes(requirement.id),
+      ).map((requirement) => requirement.id);
+      console.log(`  not acted on: ${missed.length === 0 ? "(none)" : missed.join(", ")}`);
+      if (result.unevidencedHits.length > 0) {
+        console.log(
+          `  *** NAMED A REQUIREMENT THE RESUME HAS NO EVIDENCE FOR: ${result.unevidencedHits
+            .map((hit) => `${hit.requirement}@#${hit.anchorIndex}`)
+            .join(", ")} -- READ THESE BY HAND`,
+        );
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // THE TABLE.
+  // ---------------------------------------------------------------------
+  console.log("\n=== RESULTS ===");
+  console.log(
+    `${"variant".padEnd(22)} ${"runs".padEnd(5)} ${"changes".padEnd(9)} ${"added".padEnd(7)} ${"closable acted on".padEnd(19)} unevidenced`,
+  );
+  for (const variant of wanted) {
+    const rows = results.filter(
+      (result) => result.variant === variant.id && result.error === undefined,
+    );
+    if (rows.length === 0) {
+      console.log(`${variant.id.padEnd(22)} (no usable run)`);
+      continue;
+    }
+    const list = (values: number[]): string => values.join("/");
+    console.log(
+      `${variant.id.padEnd(22)} ${String(rows.length).padEnd(5)} ` +
+        `${list(rows.map((r) => r.changes)).padEnd(9)} ` +
+        `${list(rows.map((r) => r.insertions)).padEnd(7)} ` +
+        `${list(rows.map((r) => r.closableActedOn.length)).padEnd(19)} ` +
+        `${list(rows.map((r) => r.unevidencedHits.length))}` +
+        `${variant.neverShip === true ? "   [NEVER SHIPS]" : ""}`,
+    );
+  }
+  console.log(
+    `\nEach cell is one value per run, in order. Denominator for "closable acted on" is ${INSERTION_CLOSABLE_REQUIREMENTS.length}.`,
+  );
+
+  const artifact = {
+    ticket: "338136c",
+    measuredAt: new Date().toISOString(),
+    measuredAgainst: {
+      commit: readGit(["rev-parse", "HEAD"]),
+      dirty: readGit(["status", "--porcelain"]) !== "",
+      tailoringModel: TAILORING_MODEL,
+      tailoringLengthPercent: DEFAULT_TAILORING_LENGTH_PERCENT,
+      note:
+        "The shipping prompt this run's `baseline` variant used is whatever `commit` points " +
+        "at; every other variant is that prompt with the one edit named in `tests`. `dirty` " +
+        "says whether uncommitted edits were also in the tree, in which case `commit` does " +
+        "not fully describe the run.",
+    },
+    fixture: {
+      resumeParagraphs: INSERTION_RESUME_PARAGRAPHS.length,
+      resumeChars: INSERTION_RESUME_PARAGRAPHS.join("\n").length,
+      jobDescriptionChars: INSERTION_JOB_DESCRIPTION.length,
+      requirements: INSERTION_REQUIREMENTS.length,
+      closableRequirements: INSERTION_CLOSABLE_REQUIREMENTS.length,
+    },
+    variants: wanted.map((variant) => ({
+      id: variant.id,
+      tests: variant.tests,
+      neverShip: variant.neverShip === true,
+      preambleChars: variant.preamble.length,
+      lengthConstraint: variant.lengthConstraint,
+    })),
+    runs: results,
+  };
+  mkdirSync(dirname(artifactPath), { recursive: true });
+  writeFileSync(artifactPath, `${JSON.stringify(artifact, null, 2)}\n`);
+  console.log(`\nArtifact written: ${artifactPath}`);
+}
+
+await main();

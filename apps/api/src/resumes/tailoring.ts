@@ -1975,6 +1975,38 @@ export function resolveTailoringSuggestions(
 }
 
 /**
+ * WHAT THE MODEL IS ASKED, WHEN THE QUESTION ITSELF IS THE EXPERIMENT
+ * (ticket 338136c).
+ *
+ * THIS EXISTS FOR ONE CALLER AND IT IS NOT A PRODUCTION ONE:
+ * scripts/eval-tailoring-insertion.ts, which answers "which instruction in
+ * this prompt is the one suppressing insertions" by sending the SAME resume
+ * and posting under prompts that differ in exactly one instruction. That
+ * question cannot be answered by reading the prompt -- 338136c's whole
+ * premise is that reasoning about it produced three plausible candidates and
+ * no evidence -- and it cannot be answered by a script that reimplements the
+ * call, because a reimplementation drifts from the real one silently and
+ * then measures itself.
+ *
+ * EVERY PRODUCTION PATH PASSES NOTHING HERE and gets TAILORING_PREAMBLE and
+ * TAILORING_SCHEMA exactly as the constants above define them. There is no
+ * environment variable, no config and no route parameter that reaches this;
+ * the only way to change what a user's call asks is to edit those constants,
+ * which is what a ticket does.
+ */
+export interface TailoringPromptOverride {
+  /** Replaces TAILORING_PREAMBLE for this suggester only. */
+  preamble?: string;
+  /**
+   * Replaces TAILORING_SCHEMA for this suggester only. The SDK's own
+   * parameter type, rather than `object`: the schema is the one part of the
+   * request the API validates, and a variant that is not a well-formed
+   * schema must fail here rather than at the API.
+   */
+  schema?: { [key: string]: unknown };
+}
+
+/**
  * One real `messages.create()` call per suggest() that gets past the
  * content checks.
  *
@@ -1983,7 +2015,10 @@ export function resolveTailoringSuggestions(
  */
 export function createClaudeTailoringSuggester(
   client: AnthropicMessagesClient,
+  override: TailoringPromptOverride = {},
 ): TailoringSuggester {
+  const preamble = override.preamble ?? TAILORING_PREAMBLE;
+  const schema = override.schema ?? TAILORING_SCHEMA;
   return {
     async suggest(input): Promise<TailoringOutcome> {
       const paragraphs = selectTailoringParagraphs(input.paragraphs);
@@ -2014,7 +2049,7 @@ export function createClaudeTailoringSuggester(
           // single output (they approve each one by hand). Lower it only
           // with a measurement from scripts/eval-tailoring-suggestions.ts.
           effort: "high",
-          format: { type: "json_schema", schema: TAILORING_SCHEMA },
+          format: { type: "json_schema", schema },
         },
         messages: [
           {
@@ -2022,7 +2057,7 @@ export function createClaudeTailoringSuggester(
             content: [
               {
                 type: "text",
-                text: TAILORING_PREAMBLE,
+                text: preamble,
                 cache_control: { type: "ephemeral" },
               },
               { type: "text", text: buildTailoringSuffix(paragraphs, input) },
