@@ -1,7 +1,7 @@
 import { strFromU8, unzipSync } from "fflate";
 import { describe, expect, it } from "vitest";
 import { applyApprovedTailoring } from "../src/resumes/docx-edit.js";
-import { stripClonedPPr } from "../src/resumes/docx-insert.js";
+import { planInsertion, stripClonedPPr } from "../src/resumes/docx-insert.js";
 import {
   DOCUMENT_XML_PART,
   extractDocxParagraphs,
@@ -375,10 +375,25 @@ describe("the inserted bullet wears middle-bullet formatting", () => {
     ).toBeNull();
   });
 
-  it("clones the paragraph's live properties, not a tracked revision of them", () => {
+  it("clones the paragraph's live properties, not a tracked revision of them (planInsertion, called directly)", () => {
     // A <w:pPrChange> contains a complete <w:pPr> of its own, so the FIRST
     // </w:pPr> after a paragraph's properties open is not necessarily that
     // paragraph's. Counting depth is what keeps a revision out of the clone.
+    //
+    // CALLS planInsertion DIRECTLY rather than going through
+    // applyApprovedTailoring (ticket 5a9f908): a document with a
+    // `w:pPrChange` ANYWHERE in it is now refused wholesale by
+    // applyApprovedTailoring's document-level hazard check, before any
+    // walk or splice -- see the test right after this one, which pins
+    // exactly that refusal on this same fixture. `stripClonedPPr`'s own
+    // contract (never clone a tracked revision onto a new paragraph) is
+    // still correct and worth pinning on its own terms regardless of
+    // whether some caller already ruled the document out -- see
+    // docx-insert.ts's header, "RECONCILING stripClonedPPr'S w:pPrChange
+    // STRIP WITH THE WHOLE-DOCUMENT REFUSAL" -- so this test now exercises
+    // the donor-selection/clone machinery directly, at the layer that
+    // owns that invariant, rather than through a caller that would now
+    // refuse before ever reaching it.
     const tracked =
       '<w:p w:rsidR="00AB12CD"><w:pPr><w:pStyle w:val="ListParagraph"/>' +
       '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="11"/></w:numPr>' +
@@ -399,20 +414,54 @@ describe("the inserted bullet wears middle-bullet formatting", () => {
     expect(walk.paragraphs[1].pPrXml).toContain("<w:pPrChange");
     expect(walk.paragraphs[1].pPrXml?.endsWith("</w:pPr>")).toBe(true);
 
-    const docx = buildTestDocxWithBody(body);
-    const written = applyApprovedTailoring(docx, [
-      { actualAnchor: anchorFor(docx, 1), insertedText: "Added after a tracked paragraph." },
-    ]);
-    const added = insertedParagraphXml(
-      docx,
-      written.bytes as Buffer,
-      "Added after a tracked paragraph.",
-    );
+    const plan = planInsertion(walk.paragraphs, 1, "Added after a tracked paragraph.");
 
     // The revision is stripped; the live formatting is kept.
-    expect(added).not.toContain("w:pPrChange");
-    expect(added).toContain('<w:numId w:val="11"/>');
-    expect(added).toContain('w:left="720"');
+    expect(plan.xml).not.toContain("w:pPrChange");
+    expect(plan.xml).toContain('<w:numId w:val="11"/>');
+    expect(plan.xml).toContain('w:left="720"');
+  });
+
+  it("applyApprovedTailoring now REFUSES this same document outright (ticket 5a9f908), rather than reaching the clone above at all", () => {
+    // The production-path counterpart to the test above: proves the
+    // document-level guard (docx-text.ts's detectDocxContentHazard, wired
+    // into docx-edit.ts's applyApprovedTailoring) catches a w:pPrChange
+    // even when it is nested three levels deep inside a paragraph that
+    // also has ordinary list formatting -- the exact shape that used to
+    // reach stripClonedPPr via a full edit before this ticket.
+    const tracked =
+      '<w:p w:rsidR="00AB12CD"><w:pPr><w:pStyle w:val="ListParagraph"/>' +
+      '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="11"/></w:numPr>' +
+      '<w:ind w:left="720" w:hanging="360"/>' +
+      '<w:pPrChange w:id="1" w:author="Someone" w:date="2026-01-01T00:00:00Z">' +
+      '<w:pPr><w:ind w:left="0"/></w:pPr></w:pPrChange>' +
+      '</w:pPr><w:r><w:t xml:space="preserve">Owned billing.</w:t></w:r></w:p>';
+    const body = [
+      paragraph("Senior Platform Engineer, Northwind Systems"),
+      tracked,
+      paragraph("Mentored engineers.", bulletPPr({ numId: 11 })),
+      paragraph("Skills"),
+    ].join("");
+    const docx = buildTestDocxWithBody(body);
+
+    expect(extractDocxParagraphs(docx)).toEqual({ paragraphs: null, failure: "tracked_changes" });
+    const written = applyApprovedTailoring(docx, [
+      {
+        actualAnchor: {
+          part: DOCUMENT_XML_PART,
+          paragraphIndex: 1,
+          expectedText: "Owned billing.",
+        },
+        insertedText: "Added after a tracked paragraph.",
+      },
+    ]);
+    expect(written).toEqual({
+      bytes: null,
+      applied: [],
+      refused: [],
+      failure: "tracked_changes",
+      textBoxFit: [],
+    });
   });
 });
 
