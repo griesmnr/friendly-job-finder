@@ -65,6 +65,8 @@
         "replace": 1,
         "insert_after": 0
       },
+      "anchorCollisions": [],
+      "missedRequirementNotes": [],
       "insertionDetails": [],
       "suspectReplacements": [],
       "hits": [
@@ -395,6 +397,8 @@
         "replace": 0,
         "insert_after": 0
       },
+      "anchorCollisions": [],
+      "missedRequirementNotes": [],
       "insertionDetails": [],
       "suspectReplacements": [],
       "hits": [
@@ -712,6 +716,16 @@
         "replace": 0,
         "insert_after": 1
       },
+      "anchorCollisions": [
+        {
+          "requirement": "review-bar",
+          "anchorIndex": 14,
+          "suggestionId": "word/document.xml#14",
+          "soleEvidence": false,
+          "actedOn": true
+        }
+      ],
+      "missedRequirementNotes": [],
       "insertionDetails": [
         {
           "suggestionId": "word/document.xml#9",
@@ -1094,6 +1108,32 @@
         "replace": 1,
         "insert_after": 2
       },
+      "anchorCollisions": [
+        {
+          "requirement": "review-bar",
+          "anchorIndex": 14,
+          "suggestionId": "word/document.xml#14",
+          "soleEvidence": false,
+          "actedOn": false
+        }
+      ],
+      "missedRequirementNotes": [
+        {
+          "requirement": "review-bar",
+          "evidence": [
+            {
+              "paragraphIndex": 13,
+              "fate": "reworded",
+              "text": "Set the bar for payment-path changes: read most of what the team shipped and decided what a payment-path test had to cover before anyone merged it."
+            },
+            {
+              "paragraphIndex": 14,
+              "fate": "anchored an insertion",
+              "text": "Reconciled payouts against the settlement files from our banking partners and chased each break down before it reached finance."
+            }
+          ]
+        }
+      ],
       "insertionDetails": [
         {
           "suggestionId": "word/document.xml#9",
@@ -1461,5 +1501,5 @@
       ]
     }
   ],
-  "rederivedAt": "2026-12-25T03:17:21.632Z"
+  "rederivedAt": "2026-12-25T05:49:21.630Z"
 }
