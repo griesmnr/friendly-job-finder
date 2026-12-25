@@ -55,7 +55,7 @@ import type { AnthropicMessagesClient } from "../integrations/anthropic/client.j
  *    its weight, we have to allow insertion."
  *
  *    AND IT HAS BARELY HAPPENED YET: 4 INSERTIONS IN 20 MEASURED RUNS, ALL
- *    OF THEM THE SAME LINE (ticket 338136c, 2026-12-24 --
+ *    OF THEM THE SAME MOVE (ticket 338136c, 2026-12-24 --
  *    scripts/eval-tailoring-insertion.ts and its artifacts, where every
  *    figure here is recomputable; that script's header carries the table and
  *    the caveats, and this summary is deliberately shorter than the evidence
