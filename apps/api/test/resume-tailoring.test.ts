@@ -195,6 +195,54 @@ describe("the request", () => {
     expect(blocks[1].text).not.toContain('"endsSection"');
   });
 
+  it("asks the SHIPPING question unless a caller hands it a different one (ticket 338136c)", async () => {
+    // THE ABLATION SEAM, pinned from both sides. 338136c needed to send the
+    // same resume and posting under prompts differing in exactly one
+    // instruction -- otherwise "which constraint suppresses insertions" is
+    // five readings of one prompt and no evidence -- and the only honest way
+    // to do that was to let its harness replace the question rather than
+    // reimplement the call and measure a copy of it.
+    //
+    // WHAT MUST STAY TRUE IS THAT NO PRODUCTION PATH CAN REACH IT. The
+    // default is checked above (blocks[0].text === TAILORING_PREAMBLE, and
+    // the format === TAILORING_SCHEMA); this checks that passing an EMPTY
+    // override is the same as passing none, so an options object threaded
+    // through by a future caller cannot silently blank the prompt, and that
+    // a real override reaches the wire -- a seam that quietly ignored its
+    // argument would have made every variant in that ablation read
+    // "identical to baseline".
+    const empty = fakeClient(textReply({ changes: [] }));
+    await createClaudeTailoringSuggester(empty.client, {}).suggest(input());
+    const emptyBlocks = empty.calls[0].messages[0].content as { text: string }[];
+    expect(emptyBlocks[0].text).toBe(TAILORING_PREAMBLE);
+    expect(empty.calls[0].output_config?.format).toEqual({
+      type: "json_schema",
+      schema: TAILORING_SCHEMA,
+    });
+
+    const overridden = fakeClient(textReply({ changes: [] }));
+    const schema = { type: "object", properties: {}, additionalProperties: false };
+    await createClaudeTailoringSuggester(overridden.client, {
+      preamble: "ABLATION PREAMBLE",
+      schema,
+    }).suggest(input());
+    const overriddenBlocks = overridden.calls[0].messages[0].content as {
+      text: string;
+      cache_control?: unknown;
+    }[];
+    expect(overriddenBlocks[0].text).toBe("ABLATION PREAMBLE");
+    // Still its own cached block: a variant is byte-stable across its own
+    // runs, so the breakpoint is worth exactly as much as it is normally.
+    expect(overriddenBlocks[0].cache_control).toEqual({ type: "ephemeral" });
+    // And the per-call block is untouched by the override -- the resume and
+    // the posting are the controlled half of the experiment.
+    expect(overriddenBlocks[1].text).toContain(JOB_DESCRIPTION);
+    expect(overridden.calls[0].output_config?.format).toEqual({
+      type: "json_schema",
+      schema,
+    });
+  });
+
   it("asks for no score of any kind -- neither the schema nor the prompt allows one", () => {
     // Scope-out: the epic's "81% to 91%" is measured by re-scoring the
     // tailored file, never asserted by the model about its own work.

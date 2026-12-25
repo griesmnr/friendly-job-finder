@@ -54,6 +54,45 @@ import type { AnthropicMessagesClient } from "../integrations/anthropic/client.j
  *    were supposed to be." Her decision: "if the tailoring is going to pull
  *    its weight, we have to allow insertion."
  *
+ *    AND IT HAS NOT HAPPENED YET: ZERO INSERTIONS, MEASURED, AND THE REASON
+ *    IS THE CONSTRAINT SET RATHER THAN ANY ONE INSTRUCTION (ticket 338136c,
+ *    2026-12-24, fourteen live runs over twelve prompt variants --
+ *    scripts/eval-tailoring-insertion.ts and its artifacts, where every
+ *    figure here is recomputable).
+ *    On a resume dense enough to have something to insert FROM, this prompt
+ *    makes nine changes and names eight of nine evidenced requirements in the
+ *    posting's own vocabulary. Every one of them is a reword. Removing the
+ *    "add nothing" sentence, the "same content twice" warning, the
+ *    MINIMUM-set instruction, the one-change-per-paragraph rule or the length
+ *    cap -- each on its own -- moved the insertion count by ZERO, as did
+ *    adding a gap-accounting step, as did adding a positive instruction
+ *    naming when a new bullet is right, and as did deleting TRUTHFULNESS's
+ *    two insertion prohibitions outright (measured so that "untested" is not
+ *    an answer; it is not the suppressor). A variant that DEMANDED one got
+ *    one, anchored and resolved with no refusals -- so the zeros are the
+ *    model declining, not this file dropping.
+ *    WHY IT DECLINES, AND IT IS RIGHT TO: TRUTHFULNESS requires a new
+ *    paragraph to re-word a paragraph this resume already has. Stands-alone
+ *    approval (point 2) means that paragraph cannot be guaranteed to change
+ *    too -- a reword of the source is a second card the user may reject. So
+ *    EVERY INSERTION THESE RULES PERMIT DUPLICATES CONTENT THAT STAYS, while
+ *    rewording the paragraph that carries the evidence is always available
+ *    and duplicates nothing. Rewording dominates insertion for every
+ *    requirement, on every resume, under these rules.
+ *    THE ONE PROMPT EDIT THAT PRODUCED AN INSERTION (1 in each of 2 runs) was
+ *    an instruction to lift a detail out of a line carrying several -- which
+ *    is exactly the recommendation 63dc09e banned, pinned by
+ *    `not.toMatch(/crowded bullet/)` in test/resume-tailoring.test.ts. The
+ *    same block with that one clause removed gets 0 in each of 2 runs. And
+ *    63dc09e's predicted cost showed up 2 runs out of 2: both insertions
+ *    restate an unchanged paragraph's clause, and both closed a requirement
+ *    another change in the same reply had already closed, so the acted-on
+ *    count is 8 with and 8 without.
+ *    SO WHAT IS LEFT IS A PRODUCT DECISION AND NOT A PROMPT BUG -- whether a
+ *    redundant addition earns its place because a screener reads bullets and
+ *    skims prose. 338136c did not take it: reversing 63dc09e is Nicole's
+ *    call, and both numbers are now on the table for her to make it with.
+ *
  *    AT MOST ONE CHANGE PER PARAGRAPH, WHICHEVER KIND IT IS -- see point 2.
  *    "Rewrite this bullet AND add one after it" is therefore not
  *    expressible, and the cost is named rather than hidden: the model must

@@ -70,6 +70,96 @@
 // apply is byte-identical to the baseline and would read as "this candidate
 // made no difference".
 //
+// ==========================================================================
+// WHAT IT MEASURED, 2026-12-24 -- READ THIS BEFORE RE-RUNNING ANYTHING
+// ==========================================================================
+//
+// Fourteen live runs over twelve variants, artifacts in
+// scripts/artifacts/338136c-ablation-*.json (baseline-r1, then b1..b5 in the
+// order they were taken). Every figure below is recomputable from them.
+//
+//   variant                   runs  changes  INSERTIONS  requirements acted on
+//   baseline                    2     9, 9      0, 0            8, 8
+//   no-add-nothing              1     9         0               8
+//   no-twice-warning            1     9         0               8
+//   no-minimum                  1    10         0               8
+//   no-one-per-paragraph        1     9         0               8
+//   unbounded-length            1     9         0               8
+//   gap-accounting              1     9         0               8
+//   insertion-invited           1     9         0               8
+//   truthfulness-soft           1    10         0               8   [never ships]
+//   insertion-forced            1     9         1               7   [never ships]
+//   addition-economy            2     9, 9      1, 1            8, 8
+//   addition-economy-narrow     2    10, 9      0, 0            8, 8
+//
+// 1. THE SHORTFALL IS NOT VOLUME AND NOT COVERAGE. On a resume of this
+//    density the SHIPPING prompt makes nine changes and names eight of the
+//    nine evidenced requirements in the posting's own vocabulary, twice.
+//    35868e6's 5-6 changes over 14 content paragraphs was its sparse fixture
+//    talking. What Nicole is describing is the KIND of change, not the count:
+//    all nine of those changes are rewordings, which is what she called
+//    "kind of nothing".
+//
+// 2. THE NINTH REQUIREMENT IS A MEASUREMENT ARTEFACT, NOT A MISS. No run of
+//    any variant acted on `ownership-scale`. Its markers are "other teams
+//    depend" / "every other team", which is the posting's phrasing and not a
+//    phrasing any resume bullet would use, and the resume ALREADY opens that
+//    role with "Owned the payouts platform end to end". So treat the real
+//    denominator as 8 and every row above as saturated -- do not read 8/9 as
+//    a one-requirement shortfall.
+//
+// 3. NO SINGLE INSTRUCTION SUPPRESSES INSERTIONS. Removing the "add nothing"
+//    sentence, the "same content twice" warning, the MINIMUM-set instruction
+//    (preamble AND schema), the one-change-per-paragraph rule, and the length
+//    cap -- each on its own -- changed the insertion count by zero. So did
+//    ADDING a gap-accounting step, and so did ADDING a positive instruction
+//    naming when a new bullet is the right move. So did deleting
+//    TRUTHFULNESS's two insertion prohibitions outright, which was measured
+//    precisely so that "we never tested it" is not an answer: it is not the
+//    suppressor either.
+//
+// 4. INSERTIONS ARE REACHABLE. `insertion-forced` demanded one and got one,
+//    anchored and resolved with no refusals -- so the zeros above are the
+//    model declining, not the pipeline dropping. It also cost a requirement
+//    (7, not 8), which is what a quota does and why it is not a fix.
+//
+// 5. THE ONE EDIT THAT PRODUCES AN INSERTION IS THE ONE 63dc09e BANNED. The
+//    only variant that produced an insertion without demanding one is
+//    `addition-economy`, 1 in each of 2 runs; and `addition-economy-narrow`
+//    is the SAME block with one clause removed -- "it is one of several
+//    things one line mentions in passing", i.e. lifting a detail out of a
+//    line that carries several -- and gets 0 in each of 2 runs. That clause
+//    is 63dc09e's banned recommendation, pinned by
+//    `expect(TAILORING_PREAMBLE).not.toMatch(/crowded bullet/)` in
+//    test/resume-tailoring.test.ts.
+//
+// 6. AND ITS COST SHOWED UP, 2 RUNS OUT OF 2, EXACTLY AS 63dc09e PREDICTED.
+//    Both `addition-economy` insertions are the same line -- a new bullet
+//    after paragraph 9 restating paragraph 8's double-entry clause in the
+//    posting's words -- and in both runs paragraph 8 is NOT also reworded, so
+//    the resume ends up saying that clause twice. In both runs another change
+//    had already named double-entry elsewhere, so the insertion closed
+//    nothing the reply had not closed: the acted-on count is 8 with it and 8
+//    without it.
+//
+// SO THE EVIDENCED ANSWER TO "WHY DOES IT STOP" IS NOT AN INSTRUCTION, IT IS
+// THE CONSTRAINT SET. TRUTHFULNESS requires a new paragraph to re-word a
+// paragraph this resume already has. Stands-alone approval means the
+// paragraph it re-words cannot be guaranteed to change too -- a reword of the
+// source is a second card the user may not approve. Therefore every insertion
+// the rules permit duplicates content that stays. And for any requirement the
+// resume evidences, rewording the paragraph that carries the evidence is
+// always available and never duplicates anything. Rewording DOMINATES
+// insertion for every requirement, on every resume, under these rules. The
+// model is not being timid; it is finding the only stable answer.
+//
+// WHAT THAT LEAVES IS A PRODUCT DECISION AND NOT A PROMPT BUG: whether a
+// redundant addition is worth having because a screener reads bullets and
+// skims prose. That reverses 63dc09e deliberately rather than by accident,
+// so it is Nicole's to make, and both numbers are now on the table.
+// NO PROMPT CHANGE SHIPPED WITH THIS SCRIPT. TAILORING_PREAMBLE is
+// byte-identical to what `baseline` above measured.
+//
 // ONE VARIANT IS DIAGNOSTIC ONLY AND CAN NEVER SHIP: `truthfulness-soft`.
 // 338136c lists the truthfulness section as a candidate and in the same breath
 // puts loosening it out of scope -- that section has been held byte-identical
@@ -321,7 +411,9 @@ const ADDITION_ECONOMY_NARROW = ADDITION_ECONOMY.replace(
   ].join("\n"),
 );
 if (ADDITION_ECONOMY_NARROW === ADDITION_ECONOMY) {
-  throw new Error("prompt surgery found nothing to replace: ADDITION_ECONOMY's crowded-line clause");
+  throw new Error(
+    "prompt surgery found nothing to replace: ADDITION_ECONOMY's crowded-line clause",
+  );
 }
 
 function buildVariants(): Variant[] {
