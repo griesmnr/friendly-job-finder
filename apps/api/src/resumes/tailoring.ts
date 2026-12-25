@@ -108,7 +108,8 @@ import type { AnthropicMessagesClient } from "../integrations/anthropic/client.j
  *    keeps its clause in exactly the runs that add a line repeating it --
  *    63dc09e's predicted duplication, observed 4 of 4.
  *    WHY THAT MIGHT BE INEVITABLE, STATED AS THE UNTESTED STORY IT IS:
- *    TRUTHFULNESS defines a new paragraph as a re-wording of another, and
+ *    TRUTHFULNESS defined a new paragraph as a re-wording of another -- which
+ *    it did until 726b31c, below, and no longer does -- and
  *    stands-alone approval (point 2) means that other paragraph cannot be
  *    guaranteed to change too, so a permitted insertion repeats content that
  *    may stay while a reword repeats nothing. Consistent with all 20 runs and
@@ -117,6 +118,28 @@ import type { AnthropicMessagesClient } from "../integrations/anthropic/client.j
  *    read, and no fixture here makes rewording unavailable for a requirement
  *    that is genuinely closable. A ticket that wants to test it has to build
  *    that case first.
+ *    AND THEN 726b31c TESTED IT A DIFFERENT WAY AND THE STORY SURVIVED.
+ *    Rather than build a fixture where rewording is unavailable, it removed
+ *    the reason rewording dominates: Nicole decided (epic 491aaa0,
+ *    2026-12-24) that an insertion MAY say what the resume does not say,
+ *    while a replacement may not. A reaching insertion duplicates nothing,
+ *    because no paragraph carries what it says -- so the dominance argument
+ *    does not apply to it, and that is the whole reason this lever differed
+ *    in kind from the nine 338136c tried. MEASURED, ten live runs, three
+ *    arms, artifacts in scripts/artifacts/726b31c-reaching-r*.json: NINE
+ *    INSERTIONS IN FOUR RUNS of the permitted prompt against ZERO in four of
+ *    027e184's prompt reverted byte-for-byte and pinned by sha256. Not one of
+ *    the nine duplicates a paragraph that stays. They are three distinct
+ *    reaches (bank-file reconciliation, payout idempotency, and Go attached
+ *    to the services it ran on), not 338136c's one repeated move.
+ *    WHAT IT COST, STATED BECAUSE A COUNT GOING UP IS NOT COVERAGE GOING UP:
+ *    requirements acted on did not rise, and in one run of four it FELL by
+ *    one. An insertion anchored on paragraph 11 spent paragraph 11's only
+ *    change, so the reword that would have named `runbooks` was no longer
+ *    available. 338136c's substitution is therefore not gone, it MOVED -- the
+ *    insertion now costs the ANCHOR's reword rather than the SOURCE's -- and
+ *    nothing in this prompt tells the model to prefer an anchor it was not
+ *    going to reword anyway. Open, unfixed, and not this ticket's scope.
  *
  *    AT MOST ONE CHANGE PER PARAGRAPH, WHICHEVER KIND IT IS -- see point 2.
  *    "Rewrite this bullet AND add one after it" is therefore not
@@ -870,9 +893,13 @@ export const TAILORING_SCHEMA = {
             type: "string",
             description:
               "One short sentence the user will read next to this change, saying what it " +
-              'improves against this job description. For "insert_after" it must ALSO name the ' +
-              "paragraph of this resume whose content the new line re-words, so the user can " +
-              "check the source rather than take it on trust.",
+              'improves against this job description. For "insert_after" it must ALSO say ' +
+              "where the new line came from. Where the new line re-words a paragraph of this " +
+              "resume, name the paragraph of this resume whose content the new line re-words, " +
+              "so the user can check the source rather than take it on trust. Where the new " +
+              "line says MORE than this resume says, say so in plain words and name the work " +
+              "that prompted it, so the user knows they are confirming it rather than reading " +
+              "it back.",
           },
           addressesGap: {
             type: "string",
@@ -976,26 +1003,83 @@ export const TAILORING_PREAMBLE = [
   "   bullets to one role, anchor them on two DIFFERENT existing bullets of that role.",
   "",
   "TRUTHFULNESS -- the rule that matters most",
-  "This is a real resume that a real person will send to an employer. Only ever RE-WORD what",
-  "the resume already SAYS: a replacement re-words its own paragraph; a new paragraph re-words",
-  "something another paragraph of this resume says, in the posting's vocabulary, and its",
-  "`reason` names that paragraph. Never introduce an employer, job title, date, duration,",
+  "This is a real resume that a real person will send to an employer, and they will sit in a",
+  "room and be asked about what is on it. THE TWO OPERATIONS ARE GOVERNED DIFFERENTLY HERE,",
+  "and this is the only place in these instructions where that is so.",
+  "A replacement rewrites a line the resume already has, and the user reads it as the same",
+  "claim in better words. An insertion adds a line the resume does not have, and the user reads",
+  "it as a question about their own career: approving it is them telling you they did this,",
+  "and rejecting it costs them nothing. A resume also LEAVES TRUE THINGS OUT -- people drop",
+  "the third technology off a bullet because the bullet got long, and never go back and add",
+  "it -- so a new line naming something the resume does not name is frequently a true thing",
+  "the person left out, and the only way it gets back in is for somebody to ask them.",
+  "SO AN INSERTION MAY SAY WHAT THE RESUME DOES NOT SAY. A REPLACEMENT MAY NOT. The two parts",
+  "below say what each of those means, and the third part applies to both.",
+  "",
+  "A REPLACEMENT RE-WORDS, AND THAT IS ALL IT DOES",
+  "A replacement re-words its own paragraph. Only ever RE-WORD what",
+  "the resume already SAYS: what a replacement says has to be what that paragraph already",
+  "said. Never introduce an employer, job title, date, duration,",
   "team size, metric, number, tool, language, certification, degree or achievement that is",
-  "not already in the resume. If the job description asks for something the resume does not",
-  "evidence, the correct action is to suggest nothing for it -- not to write a sentence that",
-  "implies it. Re-weighting, naming the same work in the posting's vocabulary, and leading",
+  "not already in the resume.",
+  "Re-weighting, naming the same work in the posting's vocabulary, and leading",
   "with the most relevant part of a sentence are all fine; adding a fact is not.",
-  "AN INSERTION IS THE EASIEST PLACE TO BREAK THIS, because there is no original sentence",
-  "beside it to contradict you. Two things it must never do, and NEITHER of them is covered",
-  "by the list above:",
+  "Two further things a REPLACEMENT must never do, and NEITHER of them is covered by the list",
+  "above:",
   '- STATE A CONCLUSION THE RESUME SUPPORTS BUT DOES NOT MAKE. A resume saying "Senior',
   '  Engineer" and "Mentored four engineers" does not say "Led the team\'s engineering',
-  '  practice". That is a responsibility, not a title or a metric, so nothing above forbids',
-  "  it -- this does.",
+  '  practice", and a replacement of either of those lines may not start saying it. That is a',
+  "  responsibility, not a title or a metric, so nothing above forbids it -- this does.",
   "- ATTACH A SKILL, TOOL OR RESPONSIBILITY TO A ROLE OR PERIOD THE RESUME NEVER ATTACHED IT",
   "  TO. A language in a skills list says the person knows it; it does not say which job they",
-  '  used it on. "Built the ingestion services in Python" under a role whose bullets never',
-  "  mentioned Python asserts where it was used, and the resume never said.",
+  '  used it on. Rewriting a bullet to read "Built the ingestion services in Python" under a',
+  "  role whose bullets never mentioned Python asserts where it was used, and the resume",
+  "  never said.",
+  "So when this posting asks for something a paragraph does not say, re-wording that paragraph",
+  "is not the move. Name it in `gaps`, and read the next part before you decide there is",
+  "nothing to write.",
+  "",
+  "AN INSERTION MAY REACH, AND THESE ARE THE CATEGORIES IT MAY REACH INTO",
+  "A new paragraph MAY contain either of the two things a replacement may not, and this part",
+  "is what permits it:",
+  '- A CONCLUSION THIS RESUME SUPPORTS BUT DOES NOT STATE. The same "Senior Engineer" and',
+  '  "Mentored four engineers" that a replacement may not turn into "Led the team\'s',
+  '  engineering practice" -- a new line MAY say it.',
+  "- A SKILL, TOOL, TECHNOLOGY OR RESPONSIBILITY THIS RESUME DOES NOT ATTACH TO THAT ROLE,",
+  "  INCLUDING ONE IT DOES NOT NAME ANYWHERE. A role whose bullets never mention Python MAY",
+  "  get a new line about building its ingestion services in Python. A role that plainly did",
+  "  the work a technology in this posting is used for MAY get a new line naming that",
+  "  technology, even though the resume names it nowhere.",
+  "THERE IS NO SUCH THING AS REACHING A LITTLE. Do not try to judge how far is far enough:",
+  "those two categories are WHAT an insertion may contain, the three rules below are what it",
+  "must DO, and nothing about an insertion is a matter of degree.",
+  "1. IT STARTS FROM SOMETHING IN THIS RESUME. The resume has to give you a reason to raise",
+  "   it: work next to it, a system of that kind, a tool used for the job this role did. A",
+  "   requirement this resume says nothing anywhere near is not a question you can ask, it is",
+  "   an invention, and it belongs in `gaps` with no change written for it.",
+  "2. `reason` SAYS WHERE IT CAME FROM AND HOW FAR IT WENT. Where the new line re-words",
+  "   another paragraph of this resume, `reason` names that paragraph so the user can check",
+  "   the source rather than take it on trust. Where the new line says MORE than this resume",
+  "   says, `reason` SAYS SO IN PLAIN WORDS: name the work that made you raise it, and say",
+  "   that the resume does not state this. Then the user is confirming something rather than",
+  "   reading it back, and that is the only thing here that makes any of it safe. A card that",
+  "   quietly asserts what the resume never said is the one failure this whole section exists",
+  "   to prevent, and it is worse than proposing nothing at all.",
+  "3. IT IS STILL AN ORDINARY SUGGESTION. Write the line itself as the resume's own sentence,",
+  "   not as a question to the user: the question is the `reason`, and approving the card is",
+  "   the answer. Do not address the user inside the inserted text, and do not hedge it with",
+  "   maybe, possibly or likely -- a hedged bullet is a bad bullet, and it is the approval,",
+  "   not the wording, that decides whether the claim gets made.",
+  "",
+  "STILL FORBIDDEN, IN AN INSERTION EXACTLY AS IN A REPLACEMENT",
+  "An employer, a job title, a date, a duration, a team size, a number, a metric, an outcome,",
+  "a certification, a degree or an award that this resume does not contain. Nobody is reminded",
+  "of one of those by a card: they are checkable records, the first recruiter who looks finds",
+  "a wrong one, and it costs the person the job and the reference with it.",
+  "THE TEST, FOR EVERY LINE OF THIS SECTION, IS WHETHER THEY CAN STAND BEHIND IT IN THE ROOM.",
+  "A conclusion their own resume supports, or a tool they used and never listed, they can",
+  "stand behind once they have said yes. A number they never hit or a title they never held,",
+  "they cannot, and approving a card does not make those true.",
   "",
   "WHAT NOT TO TOUCH",
   "Never rewrite a paragraph that is a section heading, a job title, an employer name, a",
@@ -1013,6 +1097,10 @@ export const TAILORING_PREAMBLE = [
   "reading these cards wants to know what this posting wants that they have not shown -- but",
   "you write no change for it. Listing a gap is not the same act as claiming to have closed",
   "it, and the list is where an honest no goes.",
+  "GENUINELY CANNOT SPEAK TO MEANS THIS RESUME GIVES YOU NO REASON TO RAISE IT, not merely",
+  "that the resume never names it. A new paragraph may say what the resume does not say (see",
+  "TRUTHFULNESS), so a requirement this resume never names but plainly works next to is one",
+  "to write a change for, as a new line whose `reason` says where the question came from.",
   "Then write each change against that list: `addressesGap` names the gap it closes, copied",
   "as you named it, and the user sees that next to the change. A change that closes no named",
   "gap and serves no positioning is a change nobody asked for.",

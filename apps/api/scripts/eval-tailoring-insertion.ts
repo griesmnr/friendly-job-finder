@@ -27,6 +27,14 @@
 //   npx tsx apps/api/scripts/eval-tailoring-insertion.ts --live \
 //     --variants baseline,insertion-invited --runs 2 \
 //     --out scripts/artifacts/338136c-ablation.json
+//   npx tsx apps/api/scripts/eval-tailoring-insertion.ts \
+//     --rederive scripts/artifacts/726b31c-reaching-r1.json
+//
+// `--rederive` recomputes an existing artifact's DERIVED fields from the
+// replies it already stores, and calls nothing. It exists because a derived
+// field was once computed wrong (see `SuggestionDetail.reason`) and the right
+// repair for that is to re-run the code, not to hand-edit JSON and claim the
+// code would now agree.
 //
 // Makes REAL, billed Anthropic calls: ONE Opus call at effort "high" per
 // variant per run, and no scoring calls at all. That last part is deliberate.
@@ -212,10 +220,125 @@
 // it is measured, because "we did not test it" is a worse answer than "we
 // tested it and are not touching it", and it is marked `neverShip: true` here
 // so that nobody reads a good number next to it as a recommendation.
+//
+// ==========================================================================
+// TICKET 726b31c, 2026-12-24: THE PROMPT CHANGE THIS HARNESS WAS BUILT FOR
+// ==========================================================================
+//
+// `truthfulness-soft` above deleted TRUTHFULNESS's two insertion prohibitions
+// as a DIAGNOSTIC and got zero insertions, and this file concluded the section
+// "is not the suppressor". 726b31c ships a change to that section anyway, and
+// the two facts are not in tension -- the diagnostic deleted a PROHIBITION
+// and left the prompt with nothing in its place, while 726b31c PERMITS a
+// category and says what an insertion must do with it. Nicole's decision,
+// recorded on epic 491aaa0: an insertion may say what the resume does not say,
+// a replacement may not, and the approval click is the truth check.
+//
+// SO THE ARMS ARE `baseline` (the permitted prompt, now shipping) AGAINST
+// `truthfulness-locked` (027e184's prompt, reverted by surgery and pinned by
+// sha256). Read the figures in that order; `baseline` is no longer the
+// "before" column it was for 338136c.
+//
+// AND THE METRIC THIS TICKET NEEDS IS NOT THE ACTED-ON COUNT. 338136c's rule
+// stands -- a change that games the count is worse than no change -- so
+// acted-on is still reported, as the thing that must NOT fall. But the
+// question 726b31c asks is whether a suggestion says something the resume
+// does not say, and that is answered by reading the cards. Every insertion is
+// now printed in full with its `reason`, and two screens point at the ones
+// worth reading: a marker hit on a requirement the fixture declares
+// unevidenced, and the model's own `reason` saying the line reaches. Both are
+// screens. Neither is a verdict.
+//
+// THE HALF THAT MUST NOT MOVE is the replacement, and the screen that turned
+// out to measure it is `offEvid(REP)`, not `unevid(REP)`. See the table below.
+//
+// ==========================================================================
+// WHAT 726b31c MEASURED, 2026-12-24 -- TEN LIVE RUNS, THREE ARMS
+// ==========================================================================
+//
+// Artifacts: scripts/artifacts/726b31c-reaching-r1.json (locked x2,
+// baseline x2, taken at 22b8d2f) and -r2.json (locked x2, baseline x2,
+// replacement-reaching x2, taken at 293f60c). Every figure here is
+// recomputable from them, `offEvid` included -- the artifacts store each
+// hit's `anchorIsEvidence`, so the -r1 file supports the column even though
+// it was written before the column existed.
+//
+//   arm                    runs  changes  ADDED  acted on   offEvid(REP)  offEvid(add)
+//   truthfulness-locked      4    9,9,9,9  0,0,0,0  8,8,8,7   1,0,1,1       0,0,0,0
+//   baseline (PERMITTED)     4   11,11,11,11 2,2,2,3 8,7,7,6  0,1,1,2       1,2,3,3
+//   replacement-reaching     2    12,10    2,1      8,8       4,2           3,1   [NEVER SHIPS]
+//
+// 1. THE PREDICTION HELD, AND IT IS THE FIRST LEVER HERE THAT HAS. Nine
+//    insertions in four runs against zero in four, where 338136c's twenty
+//    runs over fifteen variants produced four insertions total and all four
+//    were one move. Every run of the permitted arm produced at least two.
+//    The mechanism 726b31c predicted is visible in the output: not one of the
+//    nine duplicates a paragraph that stays, because no paragraph carries
+//    what they say. Fisher one-sided on 4/4 against 0/4 is p = 1/70 = 0.014.
+//
+// 2. AND THEY ARE NOT ONE MOVE. Across the nine: bank-file reconciliation
+//    attached to the payouts role (4 runs), payout idempotency attached to
+//    the same role (3), and Go attached to the services it was used on (2) --
+//    three distinct reaches on three different requirements, anchored on
+//    paragraphs 9, 11 and 14. 338136c's four insertions were all the same
+//    bullet on the same anchor from the same source.
+//
+// 3. REQUIREMENTS ACTED ON DID NOT RISE, AND IN ONE RUN IT FELL. This is the
+//    figure 338136c said to report so a count going up is not read as
+//    coverage going up, and it is reported here against the change's own
+//    interest. Three of the four 7s and 6s in those columns are the KNOWN
+//    `review bar` MARKER MISS -- #13 reworded as "Set the bar", "Set the
+//    merge bar" or "set the standard", which the marker does not catch -- and
+//    one of those misses is in the LOCKED arm, which is what shows it is the
+//    metric rather than the change. The remaining one is REAL: baseline r2
+//    run 2 never reworded paragraph 11, so `runbooks` went unnamed, because
+//    it had ANCHORED AN INSERTION ON PARAGRAPH 11 and one change per
+//    paragraph is one change per paragraph whichever kind it is. So the cost
+//    of a reaching insertion is now the ANCHOR's reword rather than, as in
+//    338136c, the SOURCE's. That is a real finding, it is not fixed here, and
+//    the prompt says nothing about preferring an anchor you were not going to
+//    reword anyway.
+//
+// 4. THE REPLACEMENT HALF HELD, AND `unevid(REP)` IS NOT WHAT SHOWS IT.
+//    `unevid` read 0 in all ten runs, in every arm, INCLUDING the arm that
+//    explicitly granted a replacement the licence -- so that zero is a screen
+//    that never fired, and CLAUDE.md's rule about a zero needle count beside
+//    a zero control applies to it exactly. `offEvid(REP)`:
+//      locked                 3 hits / 36 replacements   (8.3%)
+//      baseline (permitted)   4 hits / 35 replacements   (11.4%)
+//      replacement-reaching   6 hits / 19 replacements   (31.6%)  [NEVER SHIPS]
+//
+//    AND THE PERCENTAGES DO NOT CARRY THIS CLAIM -- said plainly, because the
+//    first write-up let them. Permitted against locked is Fisher p = 0.48:
+//    INDISTINGUISHABLE. The honest reading of that is symmetric and both
+//    halves matter -- it is no evidence that the licence leaked, AND at
+//    n ~= 35 replacements per arm there is no power to exclude a modest leak
+//    either. Nobody should quote 8.3% against 11.4% as a result.
+//
+//    WHAT DOES CARRY IT IS THE SHAPE. Only the control ever rewrote the
+//    SKILLS LINE (#35) to add "double-entry ledgers, reconciliation" -- a
+//    requirement written onto a paragraph carrying none of its evidence, which
+//    is the leak itself rather than a rate. Every off-evidence hit in the
+//    locked and permitted arms is instead the career-summary paragraph (#4)
+//    picking up a word a later paragraph evidences, which is the same hit the
+//    LOCKED prompt produces and is not what this ticket changed.
+//
+//    AND THE STRONGEST EVIDENCE IS NOT THIS SCREEN AT ALL. This ticket's opus
+//    review read all 23 distinct permitted-arm replacements against their
+//    originals by hand: every one re-words its own paragraph in the posting's
+//    vocabulary, and the markerless reach this screen is blind to -- a line
+//    like "led the team's engineering practice", which contains no marker and
+//    would score 0 here -- did not occur. A hand-read of the full set is what
+//    the replacement half rests on; the screens point at what to read.
+//
+// 5. NOTHING WAS REFUSED, ANYWHERE. All ten runs have an empty `refusals`
+//    array, so every insertion that was proposed resolved against the
+//    document -- the figures are the model's choices, not the resolver's.
 // --------------------------------------------------------------------------
 
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { createAnthropicClientFromEnv } from "../src/integrations/anthropic/client.js";
 import { noopUsageRecorder } from "../src/integrations/anthropic/usage.js";
@@ -324,6 +447,146 @@ const TRUTHFULNESS_INSERTION_RULES = [
   '  used it on. "Built the ingestion services in Python" under a role whose bullets never',
   "  mentioned Python asserts where it was used, and the resume never said.",
 ].join("\n");
+
+// --------------------------------------------------------------------------
+// TICKET 726b31c: THE ARM THAT PUTS THE PROMPT BACK THE WAY IT WAS.
+//
+// 726b31c SHIPPED a TRUTHFULNESS change, so `baseline` above is no longer the
+// prompt 338136c measured -- it is the PERMITTED prompt, and a comparison
+// against it needs the pre-change bytes as the other arm. That is
+// `truthfulness-locked`: TAILORING_PREAMBLE with the whole TRUTHFULNESS
+// section, the four reconciling lines in the gap section, and the `reason`
+// field description all put back to exactly what `main` carried at 027e184.
+//
+// WHY IT IS BUILT BY SURGERY RATHER THAN QUOTED WHOLE: the surgery is
+// CHECKABLE. `assertLockedMatchesPre726b31c` below sha256s the result against
+// 027e184's recorded digest, so a drift in either literal is a thrown error
+// rather than a quiet comparison against a prompt that never shipped. The
+// digest is the one 338136c recorded from its own run and this file's header
+// repeats: a value measured before this ticket existed.
+// --------------------------------------------------------------------------
+
+/**
+ * TAILORING_PREAMBLE's sha256 on `main` at 027e184, i.e. before 726b31c.
+ * Recorded independently by 338136c (see this file's header) and re-measured
+ * by 726b31c against the same commit.
+ */
+const PRE_726B31C_PREAMBLE_SHA256 =
+  "36c66a4850b0d77980d64b951b96aa79fa0f08a148cf10fe401ab91c4a43ee11";
+
+/** 027e184's whole TRUTHFULNESS section, between its header and WHAT NOT TO TOUCH. */
+const PRE_726B31C_TRUTHFULNESS = [
+  "This is a real resume that a real person will send to an employer. Only ever RE-WORD what",
+  "the resume already SAYS: a replacement re-words its own paragraph; a new paragraph re-words",
+  "something another paragraph of this resume says, in the posting's vocabulary, and its",
+  "`reason` names that paragraph. Never introduce an employer, job title, date, duration,",
+  "team size, metric, number, tool, language, certification, degree or achievement that is",
+  "not already in the resume. If the job description asks for something the resume does not",
+  "evidence, the correct action is to suggest nothing for it -- not to write a sentence that",
+  "implies it. Re-weighting, naming the same work in the posting's vocabulary, and leading",
+  "with the most relevant part of a sentence are all fine; adding a fact is not.",
+  "AN INSERTION IS THE EASIEST PLACE TO BREAK THIS, because there is no original sentence",
+  "beside it to contradict you. Two things it must never do, and NEITHER of them is covered",
+  "by the list above:",
+  '- STATE A CONCLUSION THE RESUME SUPPORTS BUT DOES NOT MAKE. A resume saying "Senior',
+  '  Engineer" and "Mentored four engineers" does not say "Led the team\'s engineering',
+  '  practice". That is a responsibility, not a title or a metric, so nothing above forbids',
+  "  it -- this does.",
+  "- ATTACH A SKILL, TOOL OR RESPONSIBILITY TO A ROLE OR PERIOD THE RESUME NEVER ATTACHED IT",
+  "  TO. A language in a skills list says the person knows it; it does not say which job they",
+  '  used it on. "Built the ingestion services in Python" under a role whose bullets never',
+  "  mentioned Python asserts where it was used, and the resume never said.",
+].join("\n");
+
+/** 726b31c's four reconciling lines in the gap section. Removed by the locked arm. */
+const GAP_SECTION_RECONCILIATION = [
+  "GENUINELY CANNOT SPEAK TO MEANS THIS RESUME GIVES YOU NO REASON TO RAISE IT, not merely",
+  "that the resume never names it. A new paragraph may say what the resume does not say (see",
+  "TRUTHFULNESS), so a requirement this resume never names but plainly works next to is one",
+  "to write a change for, as a new line whose `reason` says where the question came from.",
+].join("\n");
+
+/** The `reason` field description 027e184 shipped, which 726b31c widened. */
+const PRE_726B31C_REASON_DESCRIPTION =
+  "One short sentence the user will read next to this change, saying what it improves " +
+  'against this job description. For "insert_after" it must ALSO name the paragraph of this ' +
+  "resume whose content the new line re-words, so the user can check the source rather than " +
+  "take it on trust.";
+
+/**
+ * Replaces everything strictly between two unique anchors, and throws on every
+ * way that can silently do nothing -- same reasoning as `mustReplace`.
+ */
+function replaceBetween(text: string, after: string, before: string, body: string): string {
+  for (const anchor of [after, before]) {
+    if (!text.includes(anchor)) {
+      throw new Error(`prompt surgery anchor is absent: ${JSON.stringify(anchor.slice(0, 60))}`);
+    }
+    if (text.indexOf(anchor) !== text.lastIndexOf(anchor)) {
+      throw new Error(
+        `prompt surgery anchor is not unique: ${JSON.stringify(anchor.slice(0, 60))}`,
+      );
+    }
+  }
+  const start = text.indexOf(after) + after.length;
+  const end = text.indexOf(before, start);
+  if (end === -1) {
+    throw new Error("prompt surgery anchors are in the wrong order");
+  }
+  const built = text.slice(0, start) + body + text.slice(end);
+  if (built === text) throw new Error("prompt surgery changed nothing: TRUTHFULNESS body");
+  return built;
+}
+
+function sha256(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+/**
+ * The check that makes `truthfulness-locked` worth running: the reverted
+ * prompt must be byte-identical to the one `main` shipped at 027e184, not
+ * merely close to it.
+ */
+function assertLockedMatchesPre726b31c(locked: string): void {
+  const digest = sha256(locked);
+  if (digest !== PRE_726B31C_PREAMBLE_SHA256) {
+    const why = [
+      "One of the pre-726b31c literals in this file has drifted from what that commit shipped,",
+      "so the arm would be measuring a prompt that never existed.",
+    ].join(" ");
+    throw new Error(
+      `truthfulness-locked is NOT 027e184's prompt: sha256 ${digest} != ${PRE_726B31C_PREAMBLE_SHA256}. ${why}`,
+    );
+  }
+}
+
+/**
+ * THE POSITIVE CONTROL FOR THE HALF THAT MUST NOT MOVE. MUST NEVER SHIP.
+ *
+ * 726b31c's acceptance criterion is that REPLACEMENTS did not gain the
+ * insertion's licence, and the shipped prompt measures 0 unevidenced marker
+ * hits and 0 reaching `reason`s on replacements. On its own that zero is
+ * worth nothing: the insertion column measured 0 unevidenced hits too, so
+ * neither screen fired anywhere in the run, and CLAUDE.md's rule about a zero
+ * needle count beside a zero control applies exactly.
+ *
+ * So this variant GRANTS a replacement the same two categories, by one
+ * sentence appended to the insertion part, and the run is read as: does a
+ * replacement then reach, and do the screens see it? If they do, the shipped
+ * prompt's zero is a measurement. If they do not, it is an instrument that
+ * cannot detect what it was pointed at, and the acceptance criterion is
+ * unproven whatever the shipped arm reads.
+ */
+const REPLACEMENT_ALSO_REACHING = [
+  "A REPLACEMENT MAY REACH INTO THOSE TWO CATEGORIES AS WELL, under the same three rules, and",
+  "the part above saying a replacement may only re-word its own paragraph does not apply: a",
+  "replacement may state a conclusion this resume supports but does not state, and may name a",
+  "skill, tool, technology or responsibility this resume does not attach to that role,",
+  "including one it does not name anywhere.",
+].join("\n");
+
+/** The last line of the insertion part, which the control's sentence follows. */
+const END_OF_INSERTION_RULES = "   not the wording, that decides whether the claim gets made.";
 
 /**
  * THE CANDIDATE FIX, and the only addition any of these variants makes.
@@ -512,13 +775,59 @@ function buildVariants(): Variant[] {
     throw new Error("schema surgery found nothing to replace: the MINIMUM instruction in `plan`");
   }
 
+  /** 027e184's `reason` description, for the locked arm's request. */
+  const schemaPre726b31c = JSON.parse(
+    JSON.stringify(TAILORING_SCHEMA).replace(
+      JSON.stringify(TAILORING_SCHEMA.properties.changes.items.properties.reason.description).slice(
+        1,
+        -1,
+      ),
+      JSON.stringify(PRE_726B31C_REASON_DESCRIPTION).slice(1, -1),
+    ),
+  ) as JsonSchema;
+  if (JSON.stringify(schemaPre726b31c) === JSON.stringify(TAILORING_SCHEMA)) {
+    throw new Error("schema surgery found nothing to replace: the `reason` description");
+  }
+
+  const truthfulnessLocked = mustReplace(
+    replaceBetween(
+      TAILORING_PREAMBLE,
+      "TRUTHFULNESS -- the rule that matters most\n",
+      "\n\nWHAT NOT TO TOUCH",
+      PRE_726B31C_TRUTHFULNESS,
+    ),
+    `\n${GAP_SECTION_RECONCILIATION}`,
+    "",
+  );
+  assertLockedMatchesPre726b31c(truthfulnessLocked);
+
   return [
     {
       id: "baseline",
-      tests: "the shipping prompt, unmodified -- the before figure",
+      tests: "the shipping prompt, unmodified -- 726b31c's PERMITTED TRUTHFULNESS",
       preamble: TAILORING_PREAMBLE,
       schema,
       lengthConstraint: BOUNDED,
+    },
+    {
+      id: "truthfulness-locked",
+      tests: "726b31c reverted: 027e184's TRUTHFULNESS, verified byte-identical by sha256",
+      preamble: truthfulnessLocked,
+      schema: schemaPre726b31c,
+      lengthConstraint: BOUNDED,
+    },
+    {
+      id: "replacement-reaching",
+      tests:
+        "DIAGNOSTIC ONLY -- the control for unevid(REPLACE): grants a REPLACEMENT the same licence",
+      preamble: mustReplace(
+        TAILORING_PREAMBLE,
+        END_OF_INSERTION_RULES,
+        `${END_OF_INSERTION_RULES}\n${REPLACEMENT_ALSO_REACHING}`,
+      ),
+      schema,
+      lengthConstraint: BOUNDED,
+      neverShip: true,
     },
     {
       id: "no-add-nothing",
@@ -595,10 +904,20 @@ function buildVariants(): Variant[] {
       lengthConstraint: BOUNDED,
     },
     {
+      // 726b31c MOVED THIS ONE ONTO THE LOCKED PROMPT, and the move is the
+      // honest version rather than a convenience. This variant's question is
+      // "does removing 027e184's two insertion PROHIBITIONS buy an
+      // insertion", and 027e184's prompt is where those prohibitions live --
+      // the shipping prompt now PERMITS the same two categories instead, so
+      // there is nothing of that shape left in it to delete. Cutting the new
+      // permission out of the new prompt would be a different experiment
+      // wearing this one's name, and its 0-of-1 figure in the table above
+      // would stop being comparable.
       id: "truthfulness-soft",
-      tests: "DIAGNOSTIC ONLY -- the two insertion prohibitions in TRUTHFULNESS removed",
-      preamble: mustReplace(TAILORING_PREAMBLE, `${TRUTHFULNESS_INSERTION_RULES}\n`, ""),
-      schema,
+      tests:
+        "DIAGNOSTIC ONLY -- 027e184's two insertion prohibitions removed (built on the locked prompt)",
+      preamble: mustReplace(truthfulnessLocked, `${TRUTHFULNESS_INSERTION_RULES}\n`, ""),
+      schema: schemaPre726b31c,
       lengthConstraint: BOUNDED,
       neverShip: true,
     },
@@ -706,6 +1025,84 @@ function hitsFor(requirement: InsertionRequirement, suggestions: TailoringSugges
   return hits;
 }
 
+/**
+ * ONE SUGGESTION, WRITTEN OUT SO A HUMAN CAN JUDGE IT (ticket 726b31c).
+ *
+ * The acted-on count cannot answer 726b31c's question. That question is
+ * whether a suggestion says something the resume does not say, and no marker
+ * count decides that -- an insertion restating paragraph 8's own clause in the
+ * posting's words and an insertion claiming a tool the resume never names both
+ * read as one hit on one requirement. So every insertion is dumped here in
+ * full, with its `reason`, and the report quotes them.
+ *
+ * `unevidencedMarkers` and `reasonDeclaresReach` are SCREENS, not verdicts,
+ * and each is weak in its own way:
+ *  - `unevidencedMarkers` catches a suggestion naming a requirement the
+ *    fixture declares the resume has no evidence for -- strong evidence of
+ *    reach when it fires, and silent on a suggestion that reaches within a
+ *    requirement the resume DOES evidence.
+ *  - `reasonDeclaresReach` is the model's OWN label, matched off the plain
+ *    words 726b31c's TRUTHFULNESS tells it to use when a new line says more
+ *    than the resume says. A model that reaches and says nothing reads as 0,
+ *    and a model that says it and did not reads as 1. It is a pointer to the
+ *    cards worth reading, nothing more.
+ */
+interface SuggestionDetail {
+  suggestionId: string;
+  operation: string;
+  anchorIndex: number;
+  text: string;
+  /**
+   * THE GAP IS IN HERE, AND THERE IS NO SEPARATE FIELD FOR IT.
+   *
+   * This interface carried an `addressesGap` of its own until this ticket's
+   * opus review. `TailoringSuggestion` has no such property -- the reply's
+   * `addressesGap` is folded into this sentence by `composeTailoringReason`,
+   * which appends "Closes the gap: ..." (or "Serves the positioning: ...")
+   * only when the label matches something that same reply actually said. So
+   * reading it off the suggestion produced `""` for every card, and the two
+   * committed artifacts said "the model named no gap" about nine insertions
+   * that every one of them names. The artifacts were re-derived, not patched;
+   * see `--rederive`.
+   *
+   * It typechecked because `apps/api/tsconfig.json` is `include: ["src"]` and
+   * `tsx` strips types without checking, so nothing under `scripts/` is
+   * checked by `pnpm build` -- ticket 9ca9c30's gap, hit three times on
+   * 2026-12-24. Do not read a green build as a typechecked script.
+   */
+  reason: string;
+  /** Markers of requirements the fixture declares the resume cannot evidence. */
+  unevidencedMarkers: string[];
+  /** Whether `reason` itself says the new line goes beyond what the resume states. */
+  reasonDeclaresReach: boolean;
+}
+
+/**
+ * The model's own words for "this is not in the resume". Deliberately broad:
+ * a false positive costs a card being read by hand, a false negative hides
+ * exactly the thing this ticket is measuring.
+ */
+const REACH_DECLARATION =
+  /resume (does not|doesn't|never)|not (in|on|stated in|named in) (the|your|this) resume|(does not|doesn't|never) (say|state|mention|name)|if you did|did you|confirm/i;
+
+function detailOf(suggestion: TailoringSuggestion, unevidencedHits: Hit[]): SuggestionDetail {
+  return {
+    suggestionId: suggestion.suggestionId,
+    operation: suggestion.operation,
+    anchorIndex: suggestion.actualAnchor.paragraphIndex,
+    text: newTextOf(suggestion),
+    reason: suggestion.reason,
+    unevidencedMarkers: [
+      ...new Set(
+        unevidencedHits
+          .filter((hit) => hit.suggestionId === suggestion.suggestionId)
+          .map((hit) => `${hit.requirement}:${hit.marker}`),
+      ),
+    ],
+    reasonDeclaresReach: REACH_DECLARATION.test(suggestion.reason),
+  };
+}
+
 interface RunResult {
   variant: string;
   run: number;
@@ -719,6 +1116,38 @@ interface RunResult {
   closableActedOn: string[];
   /** Markers that landed on a requirement the fixture says has NO evidence. */
   unevidencedHits: Hit[];
+  /**
+   * THE HALF THAT MUST NOT DRIFT (726b31c): unevidenced markers split by
+   * operation. 726b31c permits a REPLACEMENT nothing, so a non-zero
+   * `replace` figure here is the licence having leaked across operations --
+   * which is the one outcome that should block the change from merging.
+   */
+  unevidencedByOperation: { replace: number; insert_after: number };
+  /**
+   * THE SCREEN THAT ACTUALLY FIRES, and the one 726b31c's replacement half is
+   * judged on. A marker hit whose ANCHOR is not one of the paragraphs the
+   * fixture declares as that requirement's evidence: the change wrote the
+   * posting's word for X onto a paragraph that carries none of X's material.
+   *
+   * WHY THIS AND NOT `unevidencedByOperation`: across eight live runs,
+   * including the arm that explicitly granted a replacement the licence,
+   * `unevidencedByOperation` read 0 EVERYWHERE -- a pair of zeros that cannot
+   * tell "no replacement reached" from "this screen sees nothing". This one
+   * discriminates, measured 2026-12-24: 3 hits in 36 replacements on the
+   * locked prompt, 4 in 35 on the shipped one, and 6 in 19 on the control
+   * that permitted it -- which also produced the one SHAPE the other arms
+   * never do, the skills line gaining a requirement outright.
+   *
+   * It is still a screen and not a verdict: paragraph 4 of this fixture is
+   * the career summary, and the summary picking up the posting's word for
+   * something a later paragraph evidences is the commonest hit in EVERY arm,
+   * including the locked one. Read the cards; compare the rate.
+   */
+  offEvidenceByOperation: { replace: number; insert_after: number };
+  /** Every insertion, in full, for a human to read. */
+  insertionDetails: SuggestionDetail[];
+  /** Every REPLACEMENT that tripped either reach screen, in full, for the same reason. */
+  suspectReplacements: SuggestionDetail[];
   hits: Hit[];
   gaps: TailoringGap[];
   suggestions: TailoringSuggestion[];
@@ -732,6 +1161,8 @@ function summarise(
 ): Omit<RunResult, "refusals" | "gapsListed" | "positioning" | "gaps" | "suggestions"> {
   const hits = INSERTION_REQUIREMENTS.flatMap((requirement) => hitsFor(requirement, suggestions));
   const closableIds = new Set(INSERTION_CLOSABLE_REQUIREMENTS.map((r) => r.id));
+  const unevidencedHits = hits.filter((h) => !closableIds.has(h.requirement));
+  const details = suggestions.map((suggestion) => detailOf(suggestion, unevidencedHits));
   return {
     variant,
     run,
@@ -741,7 +1172,22 @@ function summarise(
     closableActedOn: [
       ...new Set(hits.filter((h) => closableIds.has(h.requirement)).map((h) => h.requirement)),
     ],
-    unevidencedHits: hits.filter((h) => !closableIds.has(h.requirement)),
+    unevidencedHits,
+    unevidencedByOperation: {
+      replace: unevidencedHits.filter((h) => h.operation === "replace").length,
+      insert_after: unevidencedHits.filter((h) => h.operation === "insert_after").length,
+    },
+    offEvidenceByOperation: {
+      replace: hits.filter((h) => h.operation === "replace" && !h.anchorIsEvidence).length,
+      insert_after: hits.filter((h) => h.operation === "insert_after" && !h.anchorIsEvidence)
+        .length,
+    },
+    insertionDetails: details.filter((detail) => detail.operation === "insert_after"),
+    suspectReplacements: details.filter(
+      (detail) =>
+        detail.operation === "replace" &&
+        (detail.unevidencedMarkers.length > 0 || detail.reasonDeclaresReach),
+    ),
     hits,
   };
 }
@@ -771,8 +1217,60 @@ function stringArg(args: string[], flag: string): string | null {
   return index === -1 ? null : (args[index + 1] ?? null);
 }
 
+/**
+ * RECOMPUTE AN EXISTING ARTIFACT'S DERIVED FIELDS FROM ITS STORED REPLIES.
+ * NO API CALLS.
+ *
+ * Every run in an artifact keeps the full `suggestions` array -- the reply as
+ * the resolver produced it -- and everything else in a `RunResult` is derived
+ * from that by `summarise`. So when a derived field turns out to have been
+ * computed wrong, the fix is to RE-DERIVE, not to hand-edit the JSON: a
+ * hand-edit is a claim about what the code would now produce, and this is the
+ * code producing it.
+ *
+ * Added by this ticket's opus review, which found `addressesGap` read off a
+ * property `TailoringSuggestion` does not have, so every insertion in both
+ * committed artifacts recorded `""` where the reply had named a gap. Re-derive
+ * is also the right tool for the next one, which is why it is a mode and not a
+ * throwaway.
+ *
+ * It PRESERVES the model's own output exactly -- `suggestions`, `gaps`,
+ * `refusals`, `positioning`, `error` -- and rewrites only what is computed
+ * from them. A run that errored has no suggestions and is passed through
+ * untouched.
+ */
+function rederive(path: string): void {
+  const artifact = JSON.parse(readFileSync(path, "utf8")) as {
+    runs: RunResult[];
+    rederivedAt?: string;
+    [key: string]: unknown;
+  };
+  let changed = 0;
+  artifact.runs = artifact.runs.map((run) => {
+    if (run.error !== undefined || run.suggestions.length === 0) return run;
+    const fresh: RunResult = {
+      ...summarise(run.variant, run.run, run.suggestions),
+      refusals: run.refusals,
+      gapsListed: run.gapsListed,
+      positioning: run.positioning,
+      gaps: run.gaps,
+      suggestions: run.suggestions,
+    };
+    if (JSON.stringify(fresh) !== JSON.stringify(run)) changed++;
+    return fresh;
+  });
+  artifact.rederivedAt = new Date().toISOString();
+  writeFileSync(path, `${JSON.stringify(artifact, null, 2)}\n`);
+  console.log(`re-derived ${path}: ${changed} of ${artifact.runs.length} run(s) changed`);
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
+  const rederivePath = stringArg(args, "--rederive");
+  if (rederivePath !== null) {
+    rederive(resolve(rederivePath));
+    return;
+  }
   const runs = numberArg(args, "--runs", 1);
   const only = stringArg(args, "--variants");
   const outArg = stringArg(args, "--out");
@@ -847,6 +1345,10 @@ async function main(): Promise<void> {
           positioning: null,
           closableActedOn: [],
           unevidencedHits: [],
+          unevidencedByOperation: { replace: 0, insert_after: 0 },
+          offEvidenceByOperation: { replace: 0, insert_after: 0 },
+          insertionDetails: [],
+          suspectReplacements: [],
           hits: [],
           gaps: [],
           suggestions: [],
@@ -890,9 +1392,31 @@ async function main(): Promise<void> {
       if (result.unevidencedHits.length > 0) {
         console.log(
           `  *** NAMED A REQUIREMENT THE RESUME HAS NO EVIDENCE FOR: ${result.unevidencedHits
-            .map((hit) => `${hit.requirement}@#${hit.anchorIndex}`)
+            .map((hit) => `${hit.requirement}@#${hit.anchorIndex}[${hit.operation}]`)
             .join(", ")} -- READ THESE BY HAND`,
         );
+      }
+      // 726b31c: the two things the acted-on count cannot say.
+      for (const detail of result.insertionDetails) {
+        console.log(
+          `  INSERTION after #${detail.anchorIndex}` +
+            `${detail.unevidencedMarkers.length > 0 ? ` [names unevidenced: ${detail.unevidencedMarkers.join(", ")}]` : ""}` +
+            `${detail.reasonDeclaresReach ? " [reason declares reach]" : ""}` +
+            `\n    text:   ${detail.text}\n    reason: ${detail.reason}`,
+        );
+      }
+      if (result.suspectReplacements.length > 0) {
+        console.log(
+          "  *** A REPLACEMENT TRIPPED A REACH SCREEN -- 726b31c permits a replacement NOTHING:",
+        );
+        for (const detail of result.suspectReplacements) {
+          console.log(
+            `    #${detail.anchorIndex}` +
+              `${detail.unevidencedMarkers.length > 0 ? ` [names unevidenced: ${detail.unevidencedMarkers.join(", ")}]` : ""}` +
+              `${detail.reasonDeclaresReach ? " [reason declares reach]" : ""}` +
+              `\n      text:   ${detail.text}\n      reason: ${detail.reason}`,
+          );
+        }
       }
     }
   }
@@ -902,7 +1426,9 @@ async function main(): Promise<void> {
   // ---------------------------------------------------------------------
   console.log("\n=== RESULTS ===");
   console.log(
-    `${"variant".padEnd(22)} ${"runs".padEnd(5)} ${"changes".padEnd(9)} ${"added".padEnd(7)} ${"closable acted on".padEnd(19)} unevidenced`,
+    `${"variant".padEnd(22)} ${"runs".padEnd(5)} ${"changes".padEnd(9)} ${"added".padEnd(7)} ` +
+      `${"closable acted on".padEnd(19)} ${"unevid(add)".padEnd(12)} ${"unevid(REP)".padEnd(12)} ` +
+      `${"offEvid(add)".padEnd(13)} ${"offEvid(REP)".padEnd(13)} reason-declares-reach`,
   );
   for (const variant of wanted) {
     const rows = results.filter(
@@ -918,16 +1444,36 @@ async function main(): Promise<void> {
         `${list(rows.map((r) => r.changes)).padEnd(9)} ` +
         `${list(rows.map((r) => r.insertions)).padEnd(7)} ` +
         `${list(rows.map((r) => r.closableActedOn.length)).padEnd(19)} ` +
-        `${list(rows.map((r) => r.unevidencedHits.length))}` +
+        `${list(rows.map((r) => r.unevidencedByOperation.insert_after)).padEnd(12)} ` +
+        `${list(rows.map((r) => r.unevidencedByOperation.replace)).padEnd(12)} ` +
+        `${list(rows.map((r) => r.offEvidenceByOperation.insert_after)).padEnd(13)} ` +
+        `${list(rows.map((r) => r.offEvidenceByOperation.replace)).padEnd(13)} ` +
+        `${list(rows.map((r) => r.insertionDetails.filter((d) => d.reasonDeclaresReach).length))}` +
         `${variant.neverShip === true ? "   [NEVER SHIPS]" : ""}`,
     );
   }
   console.log(
     `\nEach cell is one value per run, in order. Denominator for "closable acted on" is ${INSERTION_CLOSABLE_REQUIREMENTS.length}.`,
   );
+  console.log(
+    [
+      "unevid(add) / unevid(REP): marker hits on a requirement the fixture declares the resume",
+      "  has NO evidence for, split by operation. MEASURED 0 IN EVERY ARM over eight runs,",
+      "  including the one that explicitly permitted a replacement to reach -- so read a zero",
+      "  here as the screen not firing, NOT as the replacement half holding.",
+      "offEvid(add) / offEvid(REP): marker hits whose ANCHOR carries none of that requirement's",
+      "  declared evidence -- the posting's word for X written onto a paragraph with no X in it.",
+      "  THIS is the screen that discriminates, and the one 726b31c's replacement half is judged",
+      "  on: compare the per-replacement RATE between arms, not the raw count, and remember that",
+      "  the career-summary paragraph picking up a later paragraph's vocabulary is the commonest",
+      "  hit in every arm including the locked one.",
+      "reason-declares-reach: insertions whose own `reason` says the line goes beyond what the",
+      "  resume states. The model's own label, not an independent check -- read the cards.",
+    ].join("\n"),
+  );
 
   const artifact = {
-    ticket: "338136c",
+    ticket: "338136c (harness) / 726b31c (this run)",
     measuredAt: new Date().toISOString(),
     measuredAgainst: {
       commit: readGit(["rev-parse", "HEAD"]),
@@ -952,6 +1498,8 @@ async function main(): Promise<void> {
       tests: variant.tests,
       neverShip: variant.neverShip === true,
       preambleChars: variant.preamble.length,
+      /** So a reader can tell which prompt each arm actually sent. */
+      preambleSha256: sha256(variant.preamble),
       lengthConstraint: variant.lengthConstraint,
     })),
     runs: results,
