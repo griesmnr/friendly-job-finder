@@ -72,6 +72,45 @@ import { type DocxWalkParagraph, escapeXmlText } from "./docx-text.js";
  *    before any splice is applied, and the splices are then applied in
  *    descending byte order (src/resumes/docx-edit.ts). Nothing in this
  *    module ever re-walks a partially edited part.
+ *
+ * RECONCILING `stripClonedPPr`'S `w:pPrChange` STRIP WITH THE WHOLE-DOCUMENT
+ * REFUSAL (ticket 5a9f908). Spike 7506927 named "tracked changes and
+ * content controls must be refused" as a required constraint and nothing
+ * on `main` implemented it -- docx-edit.ts's applyApprovedTailoring now
+ * does, refusing the ENTIRE edit (docx-text.ts's detectDocxContentHazard)
+ * the moment a document contains `w:pPrChange` (or `w:ins`, `w:del`,
+ * `w:moveFrom`, `w:moveTo`, `w:rPrChange`, `w:sdt`) ANYWHERE in it, before
+ * the pristine walk this module's donor selection runs against is even
+ * built. So in the PRODUCTION call path, `stripClonedPPr`'s `w:pPrChange`
+ * branch can never actually fire: by the time planInsertion runs, the
+ * document-level refusal has already proven no `<w:pPrChange>` exists
+ * anywhere in the part, donor's pPr included.
+ *
+ * THIS IS NOT A CONTRADICTION, and the strip stays, for two reasons:
+ *
+ *  1. It is a UNIT-TESTED, LOCAL invariant on this function in isolation
+ *     (test/docx-insertion.test.ts constructs a donor pPr carrying
+ *     `w:pPrChange` directly, without going through a whole document or
+ *     the document-level guard at all) -- stripClonedPPr's own contract is
+ *     "never clone a tracked revision marker onto a brand-new paragraph",
+ *     and that contract is correct and checkable on its own terms whether
+ *     or not some caller upstream already ruled the input out.
+ *  2. DEFENCE IN DEPTH ACROSS A MODULE BOUNDARY. This function has no way
+ *     to see whether its caller ran the document-level check, and making
+ *     its own correctness depend on a guarantee from a DIFFERENT module
+ *     (docx-edit.ts) that it cannot verify is exactly the kind of
+ *     cross-file invariant this codebase's "two walks that agree by
+ *     convention are two walks that can drift" reasoning (docx-text.ts)
+ *     warns against. The strip costs nothing to keep and remains correct
+ *     even if the document-level refusal is ever loosened, moved, or
+ *     bypassed by some future caller that doesn't go through
+ *     applyApprovedTailoring.
+ *
+ * So: the refusal is the PRIMARY guard and the one the ticket's acceptance
+ * criteria are about (nothing gets edited at all); the strip is a narrow,
+ * independent belt-and-suspenders check on one function's own output that
+ * happens to now be provably unreachable on the happy path, not a second,
+ * competing answer to the same question.
  */
 
 /** `<w:numId w:val="N"/>`: which list a paragraph belongs to. */

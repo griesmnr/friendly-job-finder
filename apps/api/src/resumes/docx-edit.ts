@@ -15,11 +15,13 @@ import {
 } from "./docx-insert.js";
 import {
   DOCUMENT_XML_PART,
+  type DocxContentHazardReason,
   type DocxExtractionFailure,
   type DocxTextPiece,
   type DocxWalk,
   type DocxWalkParagraph,
   MAX_DOCUMENT_XML_INFLATED_BYTES,
+  detectDocxContentHazard,
   escapeXmlText,
   looksLikeDocxZip,
   walkDocxParagraphs,
@@ -334,7 +336,15 @@ export interface DocxEditOutcome {
   bytes: Buffer | null;
   applied: DocxEditApplication[];
   refused: DocxEditRefusal[];
-  failure: DocxExtractionFailure | null;
+  /**
+   * `DocxContentHazardReason` ("tracked_changes" | "content_control") is
+   * ticket 5a9f908: the package read fine, but the document carries a
+   * construct this engine refuses to edit at all, checked BEFORE the walk
+   * -- see applyApprovedTailoring's own comment for why this is the EDIT
+   * boundary the ticket requires regardless of whatever an upload-time
+   * check also does.
+   */
+  failure: DocxExtractionFailure | DocxContentHazardReason | null;
   /**
    * WHETHER THE TEXT STILL FITS THE TEXT BOXES IT WENT INTO (ticket
    * 580cff3), one entry per text box this edit changed the contents of.
@@ -419,6 +429,18 @@ const ZIP_ENTRY_MTIME = new Date("2026-01-01T00:00:00.000Z");
  * matter. That holds for an insertion exactly as it does for a replacement,
  * and it is the property the whole approve-any-subset review rests on; see
  * this module's header.
+ *
+ * REFUSES THE WHOLE EDIT when the document carries a tracked change or a
+ * content control (ticket 5a9f908), checked right after the package reads
+ * and BEFORE the pristine walk -- no anchor is even resolved, let alone
+ * spliced. THIS IS THE CORRECTNESS BOUNDARY the ticket requires regardless
+ * of any upload-time check: a document uploaded before this ticket shipped
+ * reaches this function exactly like a new one, and this is the one place
+ * that cannot be bypassed by skipping some earlier door. See docx-text.ts's
+ * "TRACKED CHANGES AND CONTENT CONTROLS MUST BE REFUSED" section for what
+ * is detected and why, and this module's own header for why
+ * docx-insert.ts's `stripClonedPPr` still exists alongside this refusal
+ * rather than being replaced by it.
  */
 export function applyApprovedTailoring(
   bytes: Buffer,
@@ -430,6 +452,10 @@ export function applyApprovedTailoring(
   }
 
   const originalXml = strFromU8(pkg.files[DOCUMENT_XML_PART]);
+  const hazard = detectDocxContentHazard(originalXml);
+  if (hazard !== null) {
+    return { bytes: null, applied: [], refused: [], failure: hazard, textBoxFit: [] };
+  }
   const walk = walkDocxParagraphs(originalXml);
   const applied: DocxEditApplication[] = [];
   const refused: DocxEditRefusal[] = [];

@@ -19,7 +19,12 @@ import {
   type DocxEditRefusalReason,
   applyApprovedTailoring,
 } from "./docx-edit.js";
-import { DOCX_CONTENT_TYPE, extractDocxParagraphs } from "./docx-text.js";
+import {
+  DOCX_CONTENT_TYPE,
+  type DocxContentHazardReason,
+  type DocxExtractionFailure,
+  extractDocxParagraphs,
+} from "./docx-text.js";
 import {
   DEFAULT_TAILORING_LENGTH_PERCENT,
   MAX_TAILORING_SUGGESTIONS,
@@ -872,6 +877,46 @@ function applicationNotFound(reply: FastifyReply): FastifyReply {
   });
 }
 
+/**
+ * The message for a `resume_unreadable` 409, across all THREE call sites
+ * below (/suggestions, the score projection, and the apply route) -- one
+ * place rather than three copies that could say different things about the
+ * same failure code.
+ *
+ * TWO OF THE FOUR REASONS ARE NEW (ticket 5a9f908): "tracked_changes" and
+ * "content_control" are a document this engine REFUSES TO EDIT AT ALL
+ * (extractDocxParagraphs / applyApprovedTailoring both now detect this
+ * before doing anything else -- see docx-text.ts's
+ * "TRACKED CHANGES AND CONTENT CONTROLS MUST BE REFUSED"), and the
+ * ticket's own acceptance criterion is that the message name what the user
+ * should do about it: "accept or reject the tracked changes in Word, then
+ * re-upload" is actionable, "This resume could not be read as a .docx
+ * (tracked_changes)" -- the pre-existing generic template below -- is not.
+ * The other two reasons ("not_a_docx", "docx_too_large") genuinely have
+ * nothing more specific to say -- the file is either not readable at all or
+ * too big to process -- so they keep the template unchanged.
+ */
+function resumeUnreadableMessage(failure: DocxExtractionFailure | DocxContentHazardReason): string {
+  switch (failure) {
+    case "tracked_changes":
+      return (
+        "This resume has tracked changes turned on, so Word is keeping both the current wording and " +
+        "whatever was deleted, and we can't safely tell which is which. In Word: Review > Accept All " +
+        "Changes (or Reject All Changes, if the deletions should stay gone), save, and re-upload before " +
+        "tailoring this resume."
+      );
+    case "content_control":
+      return (
+        "This resume contains a content control (a structured field Word manages, like a dropdown or a " +
+        "date picker), and editing text inside one isn't safe -- Word can silently discard the change or " +
+        "break the control. Remove it in Word (select it, then Developer tab > Controls > Remove Content " +
+        "Control, or retype that text as plain text) and re-upload before tailoring this resume."
+      );
+    default:
+      return `This resume could not be read as a .docx (${failure}).`;
+  }
+}
+
 /** `{ resumeId }`, from an unvalidated JSON body. */
 function readResumeId(body: unknown): string | null {
   if (typeof body !== "object" || body === null) return null;
@@ -1130,7 +1175,7 @@ export function registerTailoredResumeRoutes(
       if (read.paragraphs === null) {
         return reply.code(409).send({
           error: "resume_unreadable",
-          message: `This resume could not be read as a .docx (${read.failure}).`,
+          message: resumeUnreadableMessage(read.failure ?? "not_a_docx"),
         });
       }
 
@@ -1257,7 +1302,7 @@ export function registerTailoredResumeRoutes(
       if (written.failure !== null || written.bytes === null) {
         return reply.code(409).send({
           error: "resume_unreadable",
-          message: `This resume could not be read as a .docx (${written.failure}).`,
+          message: resumeUnreadableMessage(written.failure ?? "not_a_docx"),
         });
       }
       if (written.refused.length > 0) {
@@ -1444,7 +1489,7 @@ export function registerTailoredResumeRoutes(
       if (written.failure !== null || written.bytes === null) {
         return reply.code(409).send({
           error: "resume_unreadable",
-          message: `This resume could not be read as a .docx (${written.failure}).`,
+          message: resumeUnreadableMessage(written.failure ?? "not_a_docx"),
         });
       }
       if (written.refused.length > 0) {
