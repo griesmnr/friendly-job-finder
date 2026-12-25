@@ -57,7 +57,8 @@ const DEFAULT_PREFERENCES: Omit<SearchPreferencesResponse, "configured"> = {
  * cities or job titles comes close), but it caps how much one request can
  * force this app to store and echo back on every later GET. dataSources is
  * also capped by MAX_ENTRIES_PER_LIST even though DATA_SOURCE_IDS only has
- * 8 members -- isDataSourceId rejects anything else anyway, so this
+ * 9 members (ticket 865a655 added the 9th, himalayas) -- isDataSourceId
+ * rejects anything else anyway, so this
  * specific cap is mostly belt-and-suspenders there, but it keeps one rule
  * instead of a special case per field.
  */

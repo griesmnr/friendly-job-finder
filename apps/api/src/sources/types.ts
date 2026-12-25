@@ -14,10 +14,17 @@
  * fetch-and-normalize only, nothing here touches the database.
  */
 
-/** The job sources this app has an adapter for -- all 8 originally planned
- * ones, ported across waves fdb379a/aa5723b/3d1b356/b55d61f. A new
- * adapter's `dataSource` must be added here, since `JobSource.dataSource`
- * is typed as `NormalizedJob["dataSource"]`. */
+/** The job sources this app has an adapter for -- the original 8 planned
+ * ones, ported across waves fdb379a/aa5723b/3d1b356/b55d61f, plus
+ * `himalayas` (ticket 865a655). A new adapter's `dataSource` must be added
+ * here, since `JobSource.dataSource` is typed as
+ * `NormalizedJob["dataSource"]`.
+ *
+ * `himalayas` is NOT like the other 8: every one of those is
+ * employer-enumerated (a hand-typed list of company board tokens/slugs
+ * bounds its supply), and USAJOBS aside, none of them run a server-side
+ * search at all -- see himalayas.ts's top-of-file comment for why this one
+ * is both query-driven AND has no employer list to enumerate. */
 export type JobDataSource =
   | "greenhouse"
   | "lever"
@@ -26,7 +33,8 @@ export type JobDataSource =
   | "rippling"
   | "recruitee"
   | "workable"
-  | "usajobs";
+  | "usajobs"
+  | "himalayas";
 
 /**
  * Everything a source adapter can say about one posting. No `id` field --
@@ -81,9 +89,14 @@ export type NormalizedJob = {
    * ticket 6b5cc39 found it does carry real numbers on some postings and
    * widened this adapter to capture them, as the span across every entry
    * sharing a currency and frequency when a posting has several -- see
-   * rippling.ts's own `mapSalaryRange` doc comment), and recruitee.ts (`salary.min`/
+   * rippling.ts's own `mapSalaryRange` doc comment), recruitee.ts (`salary.min`/
    * `max`/`currency`, parsed from the numeric strings the raw API sends --
-   * ticket 6b5cc39). Every other adapter (greenhouse, smartrecruiters,
+   * ticket 6b5cc39), and himalayas.ts (`minSalary`/`maxSalary`/`currency`,
+   * already real numerics on the raw payload -- ticket 865a655; see that
+   * file's header comment for why this is gated on BOTH `minSalary` and
+   * `maxSalary` being actual numbers, not on `salaryPeriod`'s mere
+   * presence, which defaults to `"annual"` even on postings with no salary
+   * disclosed at all). Every other adapter (greenhouse, smartrecruiters,
    * workable) has no equivalent structured field in its own raw API
    * response -- not a lesser-effort omission, see each adapter's own header
    * comment -- so this stays `undefined` there, same as any other "source
@@ -131,6 +144,29 @@ export type NormalizedJob = {
    * tracked application. */
   jobUrl: string;
   postedAt: Date;
+  /**
+   * Set when the SOURCE's own terms require visible, on-screen credit next
+   * to a displayed posting (not just a working apply link) -- `undefined`
+   * for every source that imposes no such condition. Today that is only
+   * himalayas.ts (ticket 865a655): Himalayas' API docs state, in the
+   * `applicationLink` field's own description, "Always link to this when
+   * presenting job results to users, and credit Himalayas
+   * (https://himalayas.app) as the source." `label`/`url` are exactly what
+   * that credit needs to render -- a name and where it should link.
+   *
+   * THE CREDIT ITSELF IS NOT YET RENDERED ANYWHERE. This field only carries
+   * the requirement through the adapter layer so a later, not-yet-built UI
+   * ticket (explicitly out of ticket 865a655's scope -- see himalayas.ts
+   * and search/sources.ts) has the data it needs without re-deriving it.
+   * Until that ticket ships (and wires it all the way through
+   * createApplicationFromSearch/the dashboard, which do not read this
+   * field today), a `NormalizedJob` with this set must not be surfaced to
+   * a user anywhere the credit it names is not ALSO shown -- see
+   * search/sources.ts's own registration comment for the live risk this
+   * creates the moment a user selects "himalayas" as a search source
+   * before that UI ticket lands.
+   */
+  requiredAttribution?: { label: string; url: string };
 };
 
 /** Search inputs common to every source. Add fields here, not per-adapter,
