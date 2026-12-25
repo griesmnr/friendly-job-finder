@@ -395,7 +395,7 @@ export class HimalayasSource implements JobSource {
       }
       for (const record of page.skipped) {
         if (record.externalId !== undefined) {
-          const key = `${record.externalId} ${record.reason}`;
+          const key = `${record.externalId}\u0000${record.reason}`;
           if (seenSkips.has(key)) continue;
           seenSkips.add(key);
         }
