@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
+import { HimalayasSource, createHimalayasSourceFromEnv } from "../../src/sources/himalayas.js";
 import {
   AuthFailedError,
   ForbiddenError,
@@ -10,10 +11,6 @@ import {
   TransientSourceError,
   UnexpectedStatusError,
 } from "../../src/sources/types.js";
-import {
-  HimalayasSource,
-  createHimalayasSourceFromEnv,
-} from "../../src/sources/himalayas.js";
 
 // ---------------------------------------------------------------------------
 // Fixture: a real, live-captured Himalayas response (3 records, chosen —
@@ -57,7 +54,10 @@ function jsonResponse(body: unknown, init?: ResponseInit): Response {
   });
 }
 
-function makeSource(fetchImpl: typeof fetch, extra: Partial<ConstructorParameters<typeof HimalayasSource>[0]> = {}) {
+function makeSource(
+  fetchImpl: typeof fetch,
+  extra: Partial<ConstructorParameters<typeof HimalayasSource>[0]> = {},
+) {
   return new HimalayasSource({ fetchImpl, ...extra });
 }
 
@@ -174,7 +174,11 @@ describe("HimalayasSource — mapping against a real captured response", () => {
   });
 
   it("sends no Authorization header when no API key is configured, and the real Bearer header when one is", async () => {
-    const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(real));
+    // mockImplementation (not mockResolvedValue): a Response body can only
+    // be read once, and this test makes two separate search() calls
+    // against the same fetchImpl -- each needs its own fresh Response
+    // instance, not the same one replayed.
+    const fetchImpl = vi.fn().mockImplementation(async () => jsonResponse(real));
     const unkeyed = makeSource(fetchImpl);
     await unkeyed.search({ keywords: ["engineer"] });
     let headers = (fetchImpl.mock.calls[0]?.[1] as RequestInit).headers as Record<string, string>;
@@ -235,7 +239,8 @@ describe("HimalayasSource — jobUrl is applicationLink, verbatim (ticket 865a65
   it("never constructs jobUrl, even when guid is itself a plausible URL that differs from applicationLink", async () => {
     const item = cloneItem(salariedJob);
     item.guid = "https://himalayas.app/companies/acme/jobs/totally-different-guid-url";
-    item.applicationLink = "https://himalayas.app/companies/acme/jobs/real-apply-link?utm_source=api";
+    item.applicationLink =
+      "https://himalayas.app/companies/acme/jobs/real-apply-link?utm_source=api";
     const fetchImpl = vi.fn().mockResolvedValue(jsonResponse({ jobs: [item] }));
     const source = makeSource(fetchImpl);
 
@@ -405,7 +410,10 @@ describe("HimalayasSource — pagination", () => {
 
     const { jobs } = await source.search({ keywords: ["engineer"] });
 
-    expect(jobs.map((j) => j.externalId)).toEqual(["p#1", "p#2"]);
+    expect(jobs.map((j) => j.externalId)).toEqual([
+      "https://himalayas.app/companies/acme/jobs/p#1",
+      "https://himalayas.app/companies/acme/jobs/p#2",
+    ]);
     expect(fetchImpl).toHaveBeenCalledTimes(3);
     const pages = fetchImpl.mock.calls.map((call) => (call[0] as URL).searchParams.get("page"));
     expect(pages).toEqual(["1", "2", "3"]);
@@ -476,7 +484,14 @@ describe("HimalayasSource — multiple keywords in one search() call (ticket e0a
 
     const result = await source.search({ keywords: ["backend", "frontend", "engineer"] });
 
-    expect(sentQueries(fetchImpl)).toEqual(["backend", "backend", "frontend", "frontend", "engineer", "engineer"]);
+    expect(sentQueries(fetchImpl)).toEqual([
+      "backend",
+      "backend",
+      "frontend",
+      "frontend",
+      "engineer",
+      "engineer",
+    ]);
     expect(result.jobs.map((j) => j.externalId).sort()).toEqual([
       "https://himalayas.app/companies/acme/jobs/a",
       "https://himalayas.app/companies/acme/jobs/b",
@@ -487,7 +502,8 @@ describe("HimalayasSource — multiple keywords in one search() call (ticket e0a
 
   it("paginates each phrase independently: every phrase starts again at page 1", async () => {
     const fetchImpl = routedFetch({
-      backend: (p) => (p <= 2 ? jsonResponse(page([itemFor(`backend#${p}`)])) : jsonResponse(page([]))),
+      backend: (p) =>
+        p <= 2 ? jsonResponse(page([itemFor(`backend#${p}`)])) : jsonResponse(page([])),
       architect: () => jsonResponse(page([])),
     });
     const source = makeSource(fetchImpl);
@@ -525,9 +541,9 @@ describe("HimalayasSource — multiple keywords in one search() call (ticket e0a
 
   it("a failure on a LATER phrase keeps the earlier phrases' postings, reports it as partialFailure, and searches no further phrases", async () => {
     const fetchImpl = routedFetch({
-      backend: () => jsonResponse(page([itemFor("a")])),
+      backend: (p) => (p === 1 ? jsonResponse(page([itemFor("a")])) : jsonResponse(page([]))),
       frontend: () => new Response("slow down", { status: 429 }),
-      engineer: () => jsonResponse(page([itemFor("c")])),
+      engineer: (p) => (p === 1 ? jsonResponse(page([itemFor("c")])) : jsonResponse(page([]))),
     });
     const source = makeSource(fetchImpl);
 
@@ -578,7 +594,9 @@ function slowFetch(latencyMs: number, pagesPerPhrase = 1) {
       if (signal?.aborted) onAbort();
       else signal?.addEventListener("abort", onAbort, { once: true });
     });
-    return pageNumber < pagesPerPhrase
+    // Pages are 1-based (this adapter's real contract). `pagesPerPhrase`
+    // real pages of content, then one empty page to terminate.
+    return pageNumber <= pagesPerPhrase
       ? jsonResponse(page([itemFor(`${q}#${pageNumber}`)]))
       : jsonResponse(page([]));
   });
@@ -681,7 +699,9 @@ describe("HimalayasSource — error classification", () => {
   });
 
   it("classifies HTTP 500/503 as TransientSourceError (retryable)", async () => {
-    const fetchImpl = vi.fn().mockResolvedValue(new Response("Service Unavailable", { status: 503 }));
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(new Response("Service Unavailable", { status: 503 }));
     const source = makeSource(fetchImpl);
 
     const err = await source.search({}).catch((e: unknown) => e);

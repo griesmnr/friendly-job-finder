@@ -643,7 +643,7 @@ function parseSearchResponseShape(body: unknown): HimalayasSearchResponse {
     !Array.isArray((body as Record<string, unknown>).jobs)
   ) {
     throw new MalformedResponseError(
-      "Himalayas response did not match the expected shape (missing \"jobs\" array)",
+      'Himalayas response did not match the expected shape (missing "jobs" array)',
     );
   }
   return body as HimalayasSearchResponse;
@@ -724,7 +724,8 @@ function normalizeItem(item: HimalayasJob): NormalizeResult {
     return { ok: false, externalId, reason: `unparseable pubDate "${postedAtRaw}"` };
   }
 
-  const hasDisclosedSalary = typeof item.minSalary === "number" && typeof item.maxSalary === "number";
+  const hasDisclosedSalary =
+    typeof item.minSalary === "number" && typeof item.maxSalary === "number";
   const payType = hasDisclosedSalary ? mapPayType(item) : undefined;
   const salaryRange = hasDisclosedSalary ? mapSalaryRange(item) : undefined;
   const commitment = mapCommitment(item);
@@ -801,7 +802,12 @@ function mapCommitment(item: HimalayasJob): NormalizedJob["commitment"] | undefi
 function mapPayType(item: HimalayasJob): NormalizedJob["payType"] | undefined {
   const period = item.salaryPeriod?.trim().toLowerCase();
   if (period === "hourly") return "hourly";
-  if (period === "weekly" || period === "fortnightly" || period === "monthly" || period === "annual") {
+  if (
+    period === "weekly" ||
+    period === "fortnightly" ||
+    period === "monthly" ||
+    period === "annual"
+  ) {
     return "salary";
   }
   return undefined;

@@ -87,9 +87,7 @@ describe("createConfiguredSources", () => {
 
     it("is present whether or not HIMALAYAS_API_KEY is set -- it is optional, not a gate", () => {
       expect(createConfiguredSources({}).himalayas).toBeDefined();
-      expect(
-        createConfiguredSources({ HIMALAYAS_API_KEY: "hml_test" }).himalayas,
-      ).toBeDefined();
+      expect(createConfiguredSources({ HIMALAYAS_API_KEY: "hml_test" }).himalayas).toBeDefined();
       expect(createConfiguredSources({ HIMALAYAS_API_KEY: "" }).himalayas).toBeDefined();
     });
   });
