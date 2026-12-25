@@ -6,7 +6,7 @@
   "main": "./dist/server.js",
   "scripts": {
     "dev": "tsx scripts/dev.ts",
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && tsc -p tsconfig.check.json",
     "test": "vitest run",
     "lint": "biome check .",
     "migrate:up": "tsx scripts/migrate.ts up",

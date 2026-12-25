@@ -1,0 +1,11 @@
+{
+  // TYPECHECKS THE TEST FILE `tsconfig.json` EXCLUDES (ticket 9ca9c30).
+  //
+  // `tsconfig.json` emits `dist`, so it `exclude`s `src/**/*.test.ts` to keep
+  // tests out of the published output -- which also meant nothing ever
+  // typechecked them, the same gap apps/api/tsconfig.check.json describes at
+  // length. Same shape of fix: same compiler options, `noEmit`, no exclude.
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "noEmit": true },
+  "exclude": []
+}
