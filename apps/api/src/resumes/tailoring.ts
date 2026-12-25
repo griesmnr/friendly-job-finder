@@ -54,49 +54,63 @@ import type { AnthropicMessagesClient } from "../integrations/anthropic/client.j
  *    were supposed to be." Her decision: "if the tailoring is going to pull
  *    its weight, we have to allow insertion."
  *
- *    AND IT HAS NOT HAPPENED YET: ZERO INSERTIONS, MEASURED, AND THE REASON
- *    IS THE CONSTRAINT SET RATHER THAN ANY ONE INSTRUCTION (ticket 338136c,
- *    2026-12-24, fourteen live runs over twelve prompt variants --
+ *    AND IT HAS BARELY HAPPENED YET: 4 INSERTIONS IN 20 MEASURED RUNS, ALL
+ *    OF THEM THE SAME LINE (ticket 338136c, 2026-12-24 --
  *    scripts/eval-tailoring-insertion.ts and its artifacts, where every
- *    figure here is recomputable).
- *    On a resume dense enough to have something to insert FROM, this prompt
- *    makes nine changes and names eight of nine evidenced requirements in the
- *    posting's own vocabulary. Every one of them is a reword. Removing the
+ *    figure here is recomputable; that script's header carries the table and
+ *    the caveats, and this summary is deliberately shorter than the evidence
+ *    behind it).
+ *    ON A RESUME DENSE ENOUGH TO HAVE SOMETHING TO INSERT FROM, this prompt
+ *    makes nine changes and names all eight evidenced requirements in the
+ *    posting's own vocabulary. Every one of them is a reword. What that
+ *    actually shows is narrower than it looks: every closable requirement in
+ *    that fixture is a ONE-PARAGRAPH VOCABULARY RENAME, which is precisely
+ *    the case the preamble's "THE GAPS WORTH MOST ARE THE ONES THE RESUME
+ *    ALREADY EVIDENCES SOMEWHERE AND NEVER NAMES IN THE POSTING'S WORDS"
+ *    paragraph was written for. So 8 of 8 says this prompt is good at
+ *    renaming and says nothing about the kind of change Nicole asked for.
+ *    AND IT RESIZES 35868e6's VOLUME FINDING RATHER THAN EXPLAINING IT AWAY:
+ *    change count tracks EVIDENCED-REQUIREMENT count, not paragraph count.
+ *    NO SINGLE SMALL EDIT TO THIS PROMPT IS A LARGE LEVER ON INSERTIONS, and
+ *    that is the honest form of it -- not "the instructions are not the
+ *    cause", which a single run per variant cannot support. Removing the
  *    "add nothing" sentence, the "same content twice" warning, the
  *    MINIMUM-set instruction, the one-change-per-paragraph rule or the length
- *    cap -- each on its own -- moved the insertion count by ZERO, as did
- *    adding a gap-accounting step, as did adding a positive instruction
- *    naming when a new bullet is right, and as did deleting TRUTHFULNESS's
- *    two insertion prohibitions outright (measured so that "untested" is not
- *    an answer; it is not the suppressor). A variant that DEMANDED one got
- *    one, anchored and resolved with no refusals -- so the zeros are the
- *    model declining, not this file dropping.
- *    WHY IT DECLINES, AND IT IS RIGHT TO: TRUTHFULNESS requires a new
- *    paragraph to re-word a paragraph this resume already has. Stands-alone
- *    approval (point 2) means that paragraph cannot be guaranteed to change
- *    too -- a reword of the source is a second card the user may reject. So
- *    EVERY INSERTION THESE RULES PERMIT DUPLICATES CONTENT THAT STAYS, while
- *    rewording the paragraph that carries the evidence is always available
- *    and duplicates nothing. Rewording dominates insertion for every
- *    requirement, on every resume, under these rules.
- *    THE ONE PROMPT EDIT THAT PRODUCED AN INSERTION (1 in each of 2 runs) was
- *    an instruction to lift a detail out of a line carrying several -- which
- *    is exactly the recommendation 63dc09e banned, pinned by
- *    `not.toMatch(/crowded bullet/)` in test/resume-tailoring.test.ts. The
- *    same block with that one clause removed gets 0 in each of 2 runs. And
- *    63dc09e's predicted cost showed up 2 runs out of 2: both insertions
- *    restate a clause of paragraph 8, and paragraph 8 is NOT also reworded in
- *    either run, so the document carries that clause twice however the user
- *    approves. What it buys is nothing -- the baseline closes the same
- *    requirement by REWORDING that paragraph, and the acted-on count is 8
- *    either way, so an insertion substitutes for a reword rather than adding
- *    reach. (In run 2 a sibling change named the requirement as well, making
- *    that insertion redundant inside its own reply; in run 1 it did not. The
- *    across-variant comparison is the one that holds.)
- *    SO WHAT IS LEFT IS A PRODUCT DECISION AND NOT A PROMPT BUG -- whether a
- *    redundant addition earns its place because a screener reads bullets and
- *    skims prose. 338136c did not take it: reversing 63dc09e is Nicole's
- *    call, and both numbers are now on the table for her to make it with.
+ *    cap -- each on its own -- produced no insertion; neither did adding a
+ *    gap-accounting step, nor a positive instruction naming when a new bullet
+ *    is right, nor both together, nor deleting TRUTHFULNESS's two insertion
+ *    prohibitions outright (measured so that "untested" is not an answer; it
+ *    is not the suppressor). Thirteen such runs, zero insertions between
+ *    them. A variant that DEMANDED one got one with an empty refusal list --
+ *    as did all 20 runs -- so the zeros are the model declining, not this
+ *    file dropping anything.
+ *    WHICH SENTENCE DOES BUY ONE IS NOT SETTLED, AND IS NOT THE ONE FIRST
+ *    REPORTED. A 2x2 over the two separable sentences of the one block that
+ *    produced insertions points at "a reword that squeezes it into a line
+ *    about something else is usually the worse one" (present: 3 insertions in
+ *    4 runs; absent: 0 in 4; Fisher one-sided p = 0.071), NOT at the
+ *    crowded-line clause (2 in 4 against 1 in 4, uninformative). The first
+ *    write-up attributed it to the crowded-line clause -- 63dc09e's banned
+ *    recommendation -- on the strength of a variant that had removed BOTH
+ *    sentences at once. On this evidence the lever reverses nothing, but
+ *    p = 0.071 over eight runs is a direction and not a result.
+ *    WHAT IS SOLID IS THE SHAPE OF THE MOVE. All 4 insertions are a new
+ *    bullet after paragraph 9 restating paragraph 8's clause, and the
+ *    dichotomy is perfect over 20 runs: a run either rewords paragraph 8 or
+ *    adds a bullet restating it, never both. So an insertion SUBSTITUTES for
+ *    a reword rather than adding reach (8 acted on either way), and the
+ *    source paragraph keeps its clause in exactly the runs that add a line
+ *    repeating it -- 63dc09e's predicted duplication, observed 4 of 4.
+ *    WHY THAT MIGHT BE INEVITABLE, STATED AS THE UNTESTED STORY IT IS:
+ *    TRUTHFULNESS defines a new paragraph as a re-wording of another, and
+ *    stands-alone approval (point 2) means that other paragraph cannot be
+ *    guaranteed to change too, so a permitted insertion repeats content that
+ *    may stay while a reword repeats nothing. Consistent with all 20 runs and
+ *    partly true by definition -- which is why it is not evidence. The `plan`
+ *    field is dropped by the parser, so the model's own reasoning was never
+ *    read, and no fixture here makes rewording unavailable for a requirement
+ *    that is genuinely closable. A ticket that wants to test it has to build
+ *    that case first.
  *
  *    AT MOST ONE CHANGE PER PARAGRAPH, WHICHEVER KIND IT IS -- see point 2.
  *    "Rewrite this bullet AND add one after it" is therefore not

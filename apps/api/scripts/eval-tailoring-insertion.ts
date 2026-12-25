@@ -74,9 +74,14 @@
 // WHAT IT MEASURED, 2026-12-24 -- READ THIS BEFORE RE-RUNNING ANYTHING
 // ==========================================================================
 //
-// Fourteen live runs over twelve variants, artifacts in
-// scripts/artifacts/338136c-ablation-*.json (baseline-r1, then b1..b5 in the
-// order they were taken). Every figure below is recomputable from them.
+// TWENTY live runs over fifteen variants, artifacts in
+// scripts/artifacts/338136c-ablation-*.json (baseline-r1, then b1..b5 and
+// b6-confound, in the order taken). Every figure below is recomputable from
+// them. AN EARLIER VERSION OF THIS BLOCK SAID FOURTEEN RUNS OVER TWELVE
+// VARIANTS AND OMITTED THE `fix` ROW ENTIRELY; its own table summed to 15
+// against a header saying 14. Corrected here, and named rather than quietly
+// fixed, because every "0 of 14" in the first write-up is "0 of 16" as it
+// stood then and "0 of 20" now.
 //
 //   variant                   runs  changes  INSERTIONS  requirements acted on
 //   baseline                    2     9, 9      0, 0            8, 8
@@ -87,83 +92,107 @@
 //   unbounded-length            1     9         0               8
 //   gap-accounting              1     9         0               8
 //   insertion-invited           1     9         0               8
+//   fix                         1     9         0               8
 //   truthfulness-soft           1    10         0               8   [never ships]
 //   insertion-forced            1     9         1               7   [never ships]
 //   addition-economy            2     9, 9      1, 1            8, 8
 //   addition-economy-narrow     2    10, 9      0, 0            8, 8
+//   economy-anti-reword-only    2     9, 9      1, 0            7, 8
+//   economy-crowded-only        2     9, 9      0, 0            8, 8
 //
-// 1. THE SHORTFALL IS NOT VOLUME AND NOT COVERAGE. On a resume of this
-//    density the SHIPPING prompt makes nine changes and names eight of the
-//    nine evidenced requirements in the posting's own vocabulary, twice.
-//    35868e6's 5-6 changes over 14 content paragraphs was its sparse fixture
-//    talking. What Nicole is describing is the KIND of change, not the count:
-//    all nine of those changes are rewordings, which is what she called
-//    "kind of nothing".
+// The denominator is EIGHT, not nine. `ownership-scale` was declared closable
+// and is not -- it asks for ownership of a system other teams depended on,
+// which is a fact this resume does not carry in any wording -- so it was
+// moved to `evidence: []`. See the fixture's header, point 3. The acted-on
+// column is unchanged by that: no run ever acted on it.
 //
-// 2. THE NINTH REQUIREMENT IS A MEASUREMENT ARTEFACT, NOT A MISS. No run of
-//    any variant acted on `ownership-scale`. Its markers are "other teams
-//    depend" / "every other team", which is the posting's phrasing and not a
-//    phrasing any resume bullet would use, and the resume ALREADY opens that
-//    role with "Owned the payouts platform end to end". So treat the real
-//    denominator as 8 and every row above as saturated -- do not read 8/9 as
-//    a one-requirement shortfall.
+// 1. NO SINGLE SMALL EDIT IS A LARGE LEVER. That is what the zeros support,
+//    and it is weaker than "the constraint is not the cause", which is what
+//    the first write-up claimed. Each single-run row bounds its own variant
+//    only loosely -- a lever that fires half the time reads 0 half the time --
+//    but POOLED, thirteen non-forcing non-economy runs with zero insertions
+//    between them is a real bound on how big any one of these edits can be.
+//    Removing the "add nothing" sentence, the "same content twice" warning,
+//    the MINIMUM-set instruction (preamble AND schema), the one-change-per-
+//    paragraph rule, or the length cap -- each on its own -- produced no
+//    insertion. Nor did adding a gap-accounting step, nor a positive
+//    instruction naming when a new bullet is right, nor both together
+//    (`fix`), nor deleting TRUTHFULNESS's two insertion prohibitions
+//    outright -- which was measured precisely so that "untested" is not an
+//    answer, and is not the suppressor either.
 //
-// 3. NO SINGLE INSTRUCTION SUPPRESSES INSERTIONS. Removing the "add nothing"
-//    sentence, the "same content twice" warning, the MINIMUM-set instruction
-//    (preamble AND schema), the one-change-per-paragraph rule, and the length
-//    cap -- each on its own -- changed the insertion count by zero. So did
-//    ADDING a gap-accounting step, and so did ADDING a positive instruction
-//    naming when a new bullet is the right move. So did deleting
-//    TRUTHFULNESS's two insertion prohibitions outright, which was measured
-//    precisely so that "we never tested it" is not an answer: it is not the
-//    suppressor either.
+// 2. INSERTIONS ARE REACHABLE. `insertion-forced` demanded one and got one,
+//    anchored and resolved. ALL TWENTY RUNS HAVE AN EMPTY `refusals` ARRAY,
+//    so no insertion was ever proposed and dropped by the resolver: the zeros
+//    are the model declining, not the pipeline. The quota also cost a
+//    requirement (7, not 8), which is what a quota does and why it is not a
+//    fix.
 //
-// 4. INSERTIONS ARE REACHABLE. `insertion-forced` demanded one and got one,
-//    anchored and resolved with no refusals -- so the zeros above are the
-//    model declining, not the pipeline dropping. It also cost a requirement
-//    (7, not 8), which is what a quota does and why it is not a fix.
+// 3. WHICH SENTENCE BUYS THE INSERTION: A 2x2, AND IT DOES NOT POINT WHERE
+//    THE FIRST WRITE-UP SAID IT DID. `addition-economy` carries two separable
+//    sentences (see CROWDED_AND_ANTI_REWORD below). The first attempt to
+//    split them, `addition-economy-narrow`, REMOVED BOTH -- the crowded-line
+//    clause and "a reword that squeezes it into a line about something else
+//    is usually the worse one" -- and its 0-of-2 was reported as attributing
+//    the effect to the crowded-line clause. It cannot: it varied two things.
+//    And it kept the licence covering every insertion ever observed here, so
+//    it licensed the move and the model declined anyway.
 //
-// 5. THE ONE EDIT THAT PRODUCES AN INSERTION IS THE ONE 63dc09e BANNED. The
-//    only variant that produced an insertion without demanding one is
-//    `addition-economy`, 1 in each of 2 runs; and `addition-economy-narrow`
-//    is the SAME block with one clause removed -- "it is one of several
-//    things one line mentions in passing", i.e. lifting a detail out of a
-//    line that carries several -- and gets 0 in each of 2 runs. That clause
-//    is 63dc09e's banned recommendation, pinned by
-//    `expect(TAILORING_PREAMBLE).not.toMatch(/crowded bullet/)` in
-//    test/resume-tailoring.test.ts.
+//      cell                       crowded  anti-reword  insertions
+//      addition-economy              yes       yes         1, 1
+//      economy-anti-reword-only      no        yes         1, 0
+//      economy-crowded-only          yes       no          0, 0
+//      addition-economy-narrow       no        no          0, 0
 //
-// 6. AND ITS COST SHOWED UP, 2 RUNS OUT OF 2, EXACTLY AS 63dc09e PREDICTED.
-//    Both `addition-economy` insertions are the same line -- a new bullet
-//    after paragraph 9 restating paragraph 8's double-entry clause in the
-//    posting's words, its `reason` naming paragraph 8 as TRUTHFULNESS
-//    requires -- and in NEITHER run is paragraph 8 also reworded, so the
-//    document ends up carrying that clause twice however the user approves.
-//    THE COVERAGE IT BOUGHT IS ZERO, and the honest version of that is
-//    narrower than "it was redundant": in run 2 another change (paragraph 4)
-//    also named double-entry, so there the insertion was redundant inside its
-//    own reply; in run 1 it was the only change naming it. What holds across
-//    both is the comparison that matters -- baseline closes double-entry by
-//    REWORDING paragraph 8, and the acted-on count is 8 either way. The
-//    insertion substitutes for a reword; it does not add reach.
+//    Pooled: the ANTI-REWORD sentence present, 3 insertions in 4 runs;
+//    absent, 0 in 4 (Fisher one-sided p = 1/14 = 0.071). The CROWDED clause
+//    present, 2 in 4; absent, 1 in 4 -- uninformative. So the sentence that
+//    appears to buy the insertion is the one saying A REWORD CAN BE THE WORSE
+//    MOVE, and THAT SENTENCE REVERSES NOTHING: it is not 63dc09e's banned
+//    recommendation, and shipping it would not reverse that ticket.
+//    SAY THE SAMPLE SIZE OUT LOUD: 3/4 against 0/4 at p = 0.071 is a
+//    direction, not a result. It is enough to stop asking Nicole the question
+//    the first write-up framed; it is not enough to ship a prompt change on.
 //
-// SO THE EVIDENCED ANSWER TO "WHY DOES IT STOP" IS NOT AN INSTRUCTION, IT IS
-// THE CONSTRAINT SET. TRUTHFULNESS requires a new paragraph to re-word a
-// paragraph this resume already has. Stands-alone approval means the
-// paragraph it re-words cannot be guaranteed to change too -- a reword of the
-// source is a second card the user may not approve. Therefore every insertion
-// the rules permit duplicates content that stays. And for any requirement the
-// resume evidences, rewording the paragraph that carries the evidence is
-// always available and never duplicates anything. Rewording DOMINATES
-// insertion for every requirement, on every resume, under these rules. The
-// model is not being timid; it is finding the only stable answer.
+// 4. THE ONE MOVE, AND IT IS THE SAME MOVE EVERY TIME. Across all 20 runs
+//    there are exactly 4 insertions, and all 4 are the same line in the same
+//    place: a new bullet after paragraph 9 restating paragraph 8's
+//    double-entry clause, `reason` naming paragraph 8 as TRUTHFULNESS
+//    requires. And the dichotomy is perfect, 20 runs out of 20: every run
+//    that inserts does NOT reword paragraph 8, and every run that does not
+//    insert DOES reword paragraph 8. Never both, never anywhere else.
+//    So the insertion is a SUBSTITUTE for rewording that paragraph, not an
+//    addition to the set -- the acted-on count is 8 either way -- and because
+//    paragraph 8 keeps its clause in exactly the runs that add a bullet
+//    restating it, the document carries that content twice however the user
+//    approves. That is 63dc09e's predicted cost, observed 4 times out of 4.
 //
-// WHAT THAT LEAVES IS A PRODUCT DECISION AND NOT A PROMPT BUG: whether a
-// redundant addition is worth having because a screener reads bullets and
-// skims prose. That reverses 63dc09e deliberately rather than by accident,
-// so it is Nicole's to make, and both numbers are now on the table.
-// NO PROMPT CHANGE SHIPPED WITH THIS SCRIPT. TAILORING_PREAMBLE is
-// byte-identical to what `baseline` above measured.
+// WHAT THE MECHANISM STORY IS, AND WHAT IT IS NOT. TRUTHFULNESS defines a new
+// paragraph as a re-wording of another paragraph of this resume. Stands-alone
+// approval means the paragraph it re-words cannot be guaranteed to change too
+// -- a reword of the source is a second card the user may reject. So an
+// insertion the rules permit repeats content that may stay, while rewording
+// the paragraph carrying the evidence repeats nothing. That is consistent
+// with all 20 runs and it is PARTLY TRUE BY DEFINITION, which is exactly why
+// it is not evidence: the `plan` field is dropped by the parser, so the
+// model's own reasoning was never read, and no variant here makes rewording
+// unavailable. It is a story that fits, not a demonstrated cause.
+//
+// AND THE FIXTURE CANNOT TEST IT. Every closable requirement in it is closable
+// by rewording the ONE paragraph that carries its evidence, so there is no
+// case where an insertion is the only move. The pair that was supposed to
+// create one collided on a requirement that turned out not to be closable at
+// all. Testing the mechanism needs a fixture where rewording is unavailable
+// for a requirement that genuinely is closable, and this is not it.
+//
+// NO PROMPT CHANGE SHIPPED. TAILORING_PREAMBLE is byte-identical to main:
+// 12153 bytes, sha256 36c66a4850b0d779..., checked by evaluating the constant
+// from BOTH files rather than by comparing source text, with the full unique
+// line "TRUTHFULNESS -- the rule that matters most" occurring exactly once at
+// offset 4453. THE FIRST WRITE-UP REPORTED 13046 BYTES AND THAT NUMBER WAS
+// WRONG: 13046 is the character count of the TypeScript ARRAY LITERAL's
+// source text, quotes, commas and indentation included. The identity claim it
+// was attached to was right; the number described a different thing.
 //
 // ONE VARIANT IS DIAGNOSTIC ONLY AND CAN NEVER SHIP: `truthfulness-soft`.
 // 338136c lists the truthfulness section as a candidate and in the same breath
