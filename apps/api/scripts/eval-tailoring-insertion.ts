@@ -380,6 +380,93 @@
 // a few lines further down. So that variant no longer removes the rule from
 // the prompt entirely. Its measured 0-of-1 predates this change and is not
 // re-opened by it, but anyone re-running it should delete both.
+//
+// ==========================================================================
+// WHAT a04c2fa MEASURED, 2026-12-24 -- TWENTY LIVE RUNS, TWO ARMS
+// ==========================================================================
+//
+// Artifacts: scripts/artifacts/a04c2fa-anchor-baseline-r1.json,
+// -removed-r1.json, -r2.json, -r3.json, -r4.json, -r5.json (ten runs per arm,
+// taken in five blocks so the two arms are interleaved in time). Every figure
+// below is recomputable from them.
+//
+//   arm                        runs  changes      ADDED  acted on (corrected)
+//   baseline (WITH preference)  10   9-11 (20 add) 2.0/run  8,7,8,8,8,8,7,8,8,8
+//   anchor-preference-removed   10   9-11 (20 add) 2.0/run  8,7,7,8,7,7,7,7,6,8
+//
+//   arm                        sole-evidence anchor cost   runs at 8 of 8
+//   baseline (WITH preference)          0 of 10               8 of 10
+//   anchor-preference-removed           7 of 10               3 of 10
+//
+// 1. THE PREFERENCE DID WHAT IT WAS WRITTEN TO DO, AND THE MECHANISM IS
+//    VISIBLE IN THE ANCHORS THEMSELVES. The removed arm anchored an insertion
+//    on paragraph 12 -- `zero-downtime`'s ONLY evidence -- in SEVEN of ten
+//    runs, and `zero-downtime` went unnamed in every one of them. The arm
+//    carrying the preference anchored on #12 ZERO times in ten, and on #11
+//    (`runbooks`' only evidence, 726b31c's original loss) zero times. Its
+//    anchor sets are {9}, {9,14} and {9,13,14}: #9 is free and #14 is one of
+//    review-bar's TWO evidence paragraphs. Fisher one-sided on 0/10 against
+//    7/10 is p = 0.0015.
+//
+// 2. AND IT DID NOT BUY THAT BY ADDING LESS, which is the thing 338136c's
+//    rule forbids. Both arms produced exactly 20 insertions in 10 runs. The
+//    insertion count is IDENTICAL and the acted-on count is higher: 8 of 10
+//    runs at 8 of 8 against 3 of 10 (Fisher one-sided p = 0.035).
+//
+// 3. THE TWO RESIDUAL LOSSES IN THE PREFERENCE ARM BOTH HAVE A MECHANISM, and
+//    neither is the collision this ticket set out to fix:
+//    - ONE RUN DECLINED. It wrote 9 changes and 1 insertion where every other
+//      run wrote 11 and 2, and left #12 untouched -- nothing anchored there,
+//      nothing reworded it. That is 338136c's failure mode (the model writing
+//      fewer changes), not an anchor cost.
+//    - ONE RUN EXHAUSTED A REQUIREMENT WITH TWO EVIDENCE PARAGRAPHS. It
+//      anchored insertions on BOTH #13 and #14, review-bar's two evidence
+//      paragraphs. Each of them is individually "one of two" and so trips
+//      neither half of the preference, but TAKING BOTH leaves the requirement
+//      no paragraph to reword. THE PREFERENCE REASONS PER ANCHOR, NOT PER
+//      REQUIREMENT, and that is its known residual gap. It is one run in ten
+//      and it is not fixed here.
+//
+// 4. THE MARKER CORRECTION, APPLIED RATHER THAN REPORTED RAW. Five of the
+//    seven sub-8 raw figures in the preference arm and four of eight in the
+//    removed arm are the known `review bar` miss -- #13 reworded as "Set the
+//    bar", "Set the merge bar" or "set the standard", which addresses the
+//    requirement and does not contain the marker. `missedRequirementNotes`
+//    now prints that text, so the correction is read off the artifact instead
+//    of reconstructed. The corrections are symmetric: both arms get them.
+//
+// 5. THE ADVERSE FINDING, AND IT IS NOT A COLLISION. THREE of the ten
+//    preference-arm runs produced an insertion naming a requirement the
+//    fixture declares the resume has NO evidence for -- `kyc` twice
+//    ("Owned the sanctions and KYC screening step that every seller payout
+//    passed through", "Ran sanctions and KYC screening on the payout path")
+//    and `pci-soc2` once ("Produced the audit evidence for the payouts
+//    platform's SOC 2 controls"). ZERO of the ten removed-arm runs did, and
+//    zero of 726b31c's four baseline runs on the same prompt. All three
+//    anchored on #14.
+//
+//    THAT IS 726b31c's INSERTION RULE 1 BEING BROKEN -- "a requirement this
+//    resume says nothing anywhere near is not a question you can ask, it is
+//    an invention" -- and each card's own `reason` says as much out loud
+//    ("such payouts usually pass through sanctions/KYC screening. Approve
+//    only if that screening was really yours").
+//
+//    SAY THE STATISTICS BOTH WAYS, as 726b31c had to. 3/10 against 0/10 is
+//    Fisher one-sided p = 0.105, and against the 14 pooled runs of that same
+//    prompt p = 0.059: A DIRECTION, NOT A RESULT -- and at this n there is no
+//    power to exclude it either. The mechanism is a HYPOTHESIS and nothing
+//    here tests it: the preference tells the model an anchor can be free, and
+//    a model that has found a free anchor may go looking for a gap to put in
+//    it, at which point the only gaps left are the unevidenced ones. The
+//    block says nothing about what a line may contain and the TRUTHFULNESS
+//    section is unchanged, so no clause of it licenses this.
+//
+//    WHAT WAS DELIBERATELY NOT DONE: appending a guard sentence to the block
+//    after the fact. The twenty runs above measured the prompt that ships;
+//    a sentence added afterwards would ship an unmeasured prompt behind a
+//    measured prompt's figures, which is the exact failure `mustReplace` and
+//    the sha256 arms exist to prevent. A candidate is recorded on the ticket
+//    for a follow-up that MEASURES it.
 // --------------------------------------------------------------------------
 
 import { execFileSync } from "node:child_process";
